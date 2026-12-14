@@ -57,6 +57,8 @@ struct App {
     window: u64,
     /// 提示符前缀，例如 `ruofeng@toolbx the-iris`。
     prompt_prefix: String,
+    /// 是否已经按过一次 Ctrl-C。再按一次就退出。
+    armed: bool,
     dirty: bool,
 }
 
@@ -73,6 +75,7 @@ impl App {
             tokens: 0,
             window: window.max(1),
             prompt_prefix,
+            armed: false,
             dirty: true,
         }
     }
@@ -188,7 +191,13 @@ impl App {
             "●"
         };
         let percent = self.tokens as f64 / self.window as f64 * 100.0;
-        let state = if self.busy { "思考中" } else { "就绪" };
+        let state = if self.armed {
+            "再按一次 Ctrl-C 退出"
+        } else if self.busy {
+            "思考中"
+        } else {
+            "就绪"
+        };
         Line::from(vec![
             Span::styled(
                 format!("{frame} "),
@@ -307,15 +316,22 @@ where
                 continue;
             }
             let control = key.modifiers.contains(KeyModifiers::CONTROL);
+            if !matches!(key.code, KeyCode::Char('c') if control) {
+                app.armed = false;
+            }
 
             match key.code {
                 KeyCode::Char('d') if control => return Ok(()),
                 KeyCode::Char('c') if control => {
+                    if app.armed {
+                        return Ok(());
+                    }
                     if let Some(current) = &pending {
                         current.task.abort();
                     }
                     app.input.clear();
                     app.cursor = 0;
+                    app.armed = true;
                     app.dirty = true;
                 }
                 KeyCode::Esc => {
