@@ -2,10 +2,10 @@
 //!
 //! 对话状态只有一个来源：`Context`。推理只读它，把新消息写回它。
 
-pub mod buffer;
 pub mod context;
 pub mod infer;
+pub mod store;
 
-pub use buffer::BufferTextIO;
 pub use context::{Context, ContextError};
 pub use infer::{DEFAULT_MAX_STEPS, End, InferError, Inference, Run, Step};
+pub use store::{FileStore, MemoryStore, TextStore};

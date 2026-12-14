@@ -35,6 +35,7 @@ use rig_core::{DynModel, ProviderError};
 use thiserror::Error;
 
 use crate::context::Context;
+use crate::store::TextStore;
 
 /// 默认步数上限。
 pub const DEFAULT_MAX_STEPS: usize = 8;
@@ -162,19 +163,29 @@ impl From<ProviderError> for InferError {
 /// 一次推理的配置与执行者。
 ///
 /// 模型来自 rig 的模型句柄，工具来自 rig 的 `DynamicTool`。
-pub struct Inference {
+pub struct Inference<S: TextStore = String> {
     model: DynModel<Completion>,
     tools: Vec<DynamicTool>,
     /// 这次推理的对话。推理只改它，不持有别的消息副本。
-    context: Context,
+    context: Context<S>,
     max_steps: usize,
     temperature: Option<f64>,
     max_tokens: Option<u64>,
 }
 
 impl Inference {
+    /// 从一句用户提问开始，对话里只有这条提问。
+    pub fn from_prompt(model: impl Into<DynModel<Completion>>, prompt: impl Into<String>) -> Self {
+        Self::new(
+            model,
+            Context::from_messages([Message::user(prompt.into())]),
+        )
+    }
+}
+
+impl<S: TextStore> Inference<S> {
     /// 用模型与既有对话建一次推理。模型可以是厂商模型，也可以是测试用模型。
-    pub fn new(model: impl Into<DynModel<Completion>>, context: Context) -> Self {
+    pub fn new(model: impl Into<DynModel<Completion>>, context: Context<S>) -> Self {
         Self {
             model: model.into(),
             tools: Vec::new(),
@@ -185,26 +196,18 @@ impl Inference {
         }
     }
 
-    /// 从一句用户提问开始，对话里只有这条提问。
-    pub fn from_prompt(model: impl Into<DynModel<Completion>>, prompt: impl Into<String>) -> Self {
-        Self::new(
-            model,
-            Context::from_messages([Message::user(prompt.into())]),
-        )
-    }
-
     /// 这次推理的对话，只读。
-    pub fn context(&self) -> &Context {
+    pub fn context(&self) -> &Context<S> {
         &self.context
     }
 
     /// 这次推理的对话，可改。两次推理之间用它加新的提问。
-    pub fn context_mut(&mut self) -> &mut Context {
+    pub fn context_mut(&mut self) -> &mut Context<S> {
         &mut self.context
     }
 
     /// 取出对话，结束这次推理。
-    pub fn into_context(self) -> Context {
+    pub fn into_context(self) -> Context<S> {
         self.context
     }
 
@@ -340,7 +343,7 @@ impl Inference {
 }
 
 /// 检查上下文能不能被推理。
-fn check_prompt(ctx: &Context) -> Result<(), InferError> {
+fn check_prompt<S: TextStore>(ctx: &Context<S>) -> Result<(), InferError> {
     match ctx.messages().last() {
         None => Err(InferError::EmptyContext),
         Some(Message::User { .. }) => Ok(()),
@@ -403,7 +406,7 @@ mod tests {
     }
 
     /// 测试用：跑一次推理，把过程记录与最终上下文一起交回。
-    async fn go(mut inference: Inference) -> (Run, Context) {
+    async fn go<S: TextStore>(mut inference: Inference<S>) -> (Run, Context<S>) {
         let run = inference.run().await.expect("推理不该失败");
         (run, inference.into_context())
     }
@@ -575,16 +578,17 @@ mod tests {
 
     #[tokio::test]
     async fn 空上下文与缺提示都报错() {
-        let mut empty = Inference::new(MockCompletionModel::text("x"), Context::new());
+        let mut empty: Inference = Inference::new(MockCompletionModel::text("x"), Context::new());
         let error = empty.run().await.unwrap_err();
         assert!(matches!(error, InferError::EmptyContext));
 
-        let answered = Context::from_messages([Message::user("问"), Message::assistant("答")]);
+        let answered: Context =
+            Context::from_messages([Message::user("问"), Message::assistant("答")]);
         let mut answered = Inference::new(MockCompletionModel::text("x"), answered);
         let error = answered.run().await.unwrap_err();
         assert!(matches!(error, InferError::MissingPrompt));
 
-        let system_only = Context::from_messages([Message::system("规则")]);
+        let system_only: Context = Context::from_messages([Message::system("规则")]);
         let mut system_only = Inference::new(MockCompletionModel::text("x"), system_only);
         let error = system_only.run().await.unwrap_err();
         assert!(matches!(error, InferError::MissingPrompt));
@@ -593,7 +597,7 @@ mod tests {
     #[tokio::test]
     async fn 模型失败向上报() {
         let model = MockCompletionModel::from_turns([MockTurn::error("厂商拒绝了")]);
-        let context = Context::from_messages([Message::user("问")]);
+        let context: Context = Context::from_messages([Message::user("问")]);
 
         let mut inference = Inference::new(model, context);
         let error = inference.run().await.unwrap_err();
