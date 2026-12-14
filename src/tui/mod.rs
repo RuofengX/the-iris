@@ -126,7 +126,8 @@ impl App {
                 ]));
             }
             if let Some(result) = results.get(index) {
-                block.extend(indent(result, 4, Color::Gray));
+                // 竖线与 ⎿ 同列，形成一条向下的树线。
+                block.extend(indent(result, 2, Color::Gray));
             }
         }
 
