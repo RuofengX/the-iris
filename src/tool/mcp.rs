@@ -1,34 +1,33 @@
 //! MCP 适配：按配置连上服务器，把它的工具接成本项目的工具。
 //!
-//! 协议本身由官方 Rust SDK `rmcp` 实现，这里只做三件事：读配置、按配置选传输
-//! （stdio 子进程或 streamable HTTP）、把 `tools/list` 与 `tools/call` 转成
-//! rig 的 `DynamicTool`。
+//! 协议本身由官方 Rust SDK `rmcp` 实现，连接后的工具适配由 `rig-rmcp` 的
+//! `McpConnection` 与 `McpTool` 实现。这里只做三件上游不接管的事：
+//! 读配置、按配置选传输（stdio 子进程或 streamable HTTP）、把
+//! `RunningService` 交给 `McpConnection`。
 //!
 //! 沙箱与系统调用边界不在这里做。MCP 服务器所在的环境就是智能体运行的环境。
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
 use std::time::Duration;
 
 use http::{HeaderName, HeaderValue};
 use rig_core::completion::message::ToolName;
-use rig_core::tool::{DynamicTool, ToolExecutionError, ToolOutput};
-use rig_core::wasm_compat::WasmBoxedFuture;
-use rmcp::model::{
-    CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig, ContentBlock,
-    Implementation, Tool as McpTool,
-};
-use rmcp::service::RunningService;
+use rig_core::tool::DynamicTool;
+use rig_rmcp::McpConnection;
+use rmcp::model::{ClientCapabilities, ClientConfig, Implementation};
+use rmcp::service::{RunningService, Service};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
-use rmcp::{Peer, RoleClient, ServiceExt};
+use rmcp::{RoleClient, ServiceExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
-use tokio::sync::Mutex;
 
 /// 单次工具调用的默认上限。
+///
+/// `rig-rmcp` 的 `DEFAULT_MCP_TOOL_TIMEOUT` 是 300 秒。这里保留项目自己的
+/// 120 秒，配置项 `timeout_secs` 的语义因此不变。
 const DEFAULT_TIMEOUT_SECS: u64 = 120;
 
 /// 连接方式。
@@ -152,13 +151,8 @@ pub enum McpError {
 ///
 /// 工具各自持有连接，所以丢掉这个句柄不会断掉已经交出去的工具。
 pub struct McpServer {
-    connection: Arc<Connection>,
-}
-
-struct Connection {
     name: String,
-    peer: Peer<RoleClient>,
-    service: Mutex<Option<RunningService<RoleClient, ClientConfig>>>,
+    connection: McpConnection,
     timeout: Duration,
 }
 
@@ -201,7 +195,10 @@ impl McpServer {
     /// 接管一个已经握手完成的连接。
     ///
     /// 用在内存管道上做测试，或者把别人的连接交进来。
-    pub fn attach(service: RunningService<RoleClient, ClientConfig>, name: &str) -> Self {
+    pub fn attach<S: Service<RoleClient>>(
+        service: RunningService<RoleClient, S>,
+        name: &str,
+    ) -> Self {
         Self::attach_with(
             name.to_string(),
             service,
@@ -209,86 +206,57 @@ impl McpServer {
         )
     }
 
-    fn attach_with(
+    fn attach_with<S: Service<RoleClient>>(
         name: String,
-        service: RunningService<RoleClient, ClientConfig>,
+        service: RunningService<RoleClient, S>,
         timeout: Duration,
     ) -> Self {
-        let peer = service.peer().clone();
         Self {
-            connection: Arc::new(Connection {
-                name,
-                peer,
-                service: Mutex::new(Some(service)),
-                timeout,
-            }),
+            name,
+            connection: McpConnection::new(service),
+            timeout,
         }
     }
 
     /// 服务器名。
     pub fn name(&self) -> &str {
-        &self.connection.name
+        &self.name
     }
 
     /// 把服务器上的工具全部取回来，包成 rig 的工具。
+    ///
+    /// `prefix` 为真时工具名加上 `<服务器名>__` 前缀。前缀只改模型看到的
+    /// 名字，调用时仍发给服务器它自己的工具名。
     pub async fn tools(&self, prefix: bool) -> Result<Vec<DynamicTool>, McpError> {
         let tools = self
             .connection
-            .peer
-            .list_all_tools()
+            .tools()
             .await
             .map_err(|error| McpError::ListTools {
-                server: self.connection.name.clone(),
+                server: self.name.clone(),
                 message: error.to_string(),
             })?;
 
         tools
             .into_iter()
-            .map(|tool| self.wrap(tool, prefix))
+            .map(|tool| {
+                let tool = tool.with_timeout(self.timeout);
+                let tool = if prefix {
+                    let local = format!("{}__{}", self.name, tool.definition().name);
+                    let name = ToolName::new(local.clone())
+                        .map_err(|_| McpError::ToolName(local.clone()))?;
+                    tool.with_name(name)
+                } else {
+                    tool
+                };
+                DynamicTool::try_from(tool).map_err(|error| McpError::ToolName(error.to_string()))
+            })
             .collect()
     }
 
     /// 关闭连接。
-    pub async fn shutdown(self) -> Result<(), McpError> {
-        let mut service = self.connection.service.lock().await.take();
-        if let Some(service) = service.as_mut() {
-            service.close().await.map_err(|error| McpError::Handshake {
-                server: self.connection.name.clone(),
-                message: error.to_string(),
-            })?;
-        }
-        Ok(())
-    }
-
-    fn wrap(&self, tool: McpTool, prefix: bool) -> Result<DynamicTool, McpError> {
-        let local = if prefix {
-            format!("{}__{}", self.connection.name, tool.name)
-        } else {
-            tool.name.to_string()
-        };
-        let name = ToolName::new(local.clone()).map_err(|_| McpError::ToolName(local.clone()))?;
-        let description = tool
-            .description
-            .as_deref()
-            .map(str::to_string)
-            .unwrap_or_default();
-        let schema = Value::Object((*tool.input_schema).clone());
-
-        let connection = Arc::clone(&self.connection);
-        let remote = tool.name.to_string();
-        Ok(DynamicTool::new(
-            name,
-            description,
-            schema,
-            move |arguments: Value| -> WasmBoxedFuture<
-                'static,
-                Result<ToolOutput, ToolExecutionError>,
-            > {
-                let connection = Arc::clone(&connection);
-                let remote = remote.clone();
-                Box::pin(async move { connection.call(&remote, arguments).await })
-            },
-        ))
+    pub async fn shutdown(self) {
+        self.connection.close().await;
     }
 }
 
@@ -347,75 +315,6 @@ fn http_config(config: &McpConfig) -> Result<StreamableHttpClientTransportConfig
     Ok(transport)
 }
 
-impl Connection {
-    async fn call(&self, tool: &str, arguments: Value) -> Result<ToolOutput, ToolExecutionError> {
-        let Value::Object(arguments) = arguments else {
-            return Err(ToolExecutionError::other("参数必须是 JSON 对象"));
-        };
-
-        let params = CallToolRequestParams::new(tool.to_string()).with_arguments(arguments);
-        let pending = self.peer.call_tool(params);
-        let result = match tokio::time::timeout(self.timeout, pending).await {
-            Err(_) => {
-                return Err(ToolExecutionError::other(format!(
-                    "MCP 工具 {tool} 超过 {} 秒没有返回",
-                    self.timeout.as_secs()
-                )));
-            }
-            Ok(Err(error)) => {
-                return Err(ToolExecutionError::other(format!(
-                    "MCP 服务器 {} 调用 {tool} 失败: {}",
-                    self.name,
-                    describe(&error)
-                )));
-            }
-            Ok(Ok(result)) => result,
-        };
-
-        let text = result_text(&result);
-        if result.is_error.unwrap_or(false) {
-            Err(ToolExecutionError::other(text))
-        } else {
-            Ok(ToolOutput::text(text))
-        }
-    }
-}
-
-/// 把 MCP 的返回内容拼成一段文本。
-fn result_text(result: &CallToolResult) -> String {
-    let mut parts: Vec<String> = result
-        .content
-        .iter()
-        .filter_map(|block| match block {
-            ContentBlock::Text(text) => Some(text.text.clone()),
-            ContentBlock::Resource(resource) => Some(resource.get_text()),
-            _ => None,
-        })
-        .collect();
-
-    if parts.is_empty()
-        && let Some(structured) = &result.structured_content
-    {
-        parts.push(structured.to_string());
-    }
-
-    if parts.is_empty() {
-        "（工具没有返回可读内容）".to_string()
-    } else {
-        parts.join("\n")
-    }
-}
-
-/// MCP 错误转成一句人话。
-fn describe(error: &rmcp::ServiceError) -> String {
-    match error {
-        rmcp::ServiceError::McpError(data) => format!("{}: {}", data.code.0, data.message),
-        rmcp::ServiceError::Timeout { timeout } => format!("超时 {timeout:?}"),
-        rmcp::ServiceError::TransportClosed => "连接已断开".to_string(),
-        other => other.to_string(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::future::Future;
@@ -423,7 +322,7 @@ mod tests {
 
     use rmcp::handler::server::ServerHandler;
     use rmcp::model::{
-        CallToolRequestParams, CallToolResponse, ContentBlock, ListToolsResult,
+        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ListToolsResult,
         PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool as McpTool,
     };
     use rmcp::service::RequestContext;
@@ -542,7 +441,9 @@ mod tests {
             .find(|tool| tool.name().as_str() == "fail")
             .expect("要有 fail 工具");
         let error = fail.run(json!({})).await.unwrap_err();
-        assert!(error.to_string().contains("故意失败"), "实际: {error}");
+        // 上游把工具自己的输出放在 model_output，诊断文本只写“报了执行错误”。
+        let feedback = error.model_feedback().unwrap_or_default();
+        assert!(feedback.contains("故意失败"), "实际: {feedback}");
     }
 
     #[tokio::test]

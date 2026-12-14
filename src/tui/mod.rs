@@ -299,10 +299,12 @@ where
             }
         }
 
+        // 忙时也要歇一下，否则整机空转。
         if app.busy {
             app.tick = app.tick.wrapping_add(1);
+            tokio::time::sleep(Duration::from_millis(16)).await;
         } else {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::time::sleep(Duration::from_millis(30)).await;
         }
     }
 }
