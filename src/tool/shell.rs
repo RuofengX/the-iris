@@ -6,7 +6,7 @@
 //! 三种运行方式：
 //! - `foreground`：等命令结束，取回退出码与输出，带超时。
 //! - `background`：命令在后台跑，输出写进日志文件，可读可写可杀。
-//! - `tmux`：命令跑在 tmux 会话里，支持交互（发按键、抓屏）。
+//! - `terminal`：命令跑在自带的 PTY 会话里，支持交互（发输入、抓屏）。
 //!
 //! 一个工具多个动作：`run` / `output` / `send` / `kill` / `list`。
 
@@ -24,6 +24,8 @@ use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::Mutex;
+
+use super::terminal::Terminal;
 
 /// 工具名。
 pub const NAME: &str = "shell";
@@ -59,8 +61,8 @@ pub enum Mode {
     Foreground,
     /// 后台运行，输出写日志文件。
     Background,
-    /// 在 tmux 会话里运行，可交互。
-    Tmux,
+    /// 在自带终端会话里运行，可交互。
+    Terminal,
 }
 
 /// 工具参数。
@@ -72,7 +74,7 @@ struct Args {
     command: Option<String>,
     #[serde(default)]
     mode: Mode,
-    /// 会话名，`background` 与 `tmux` 用，默认 `default`。
+    /// 会话名，`background` 与 `terminal` 用，默认 `default`。
     #[serde(default)]
     session: Option<String>,
     /// 前台等待上限，秒。
@@ -81,6 +83,9 @@ struct Args {
     /// `send` 要写入的内容。
     #[serde(default)]
     input: Option<String>,
+    /// `send` 时按原样写入，不补回车。控制字符走这里。
+    #[serde(default)]
+    raw: bool,
     /// `output` 取最后多少行，默认 200。
     #[serde(default)]
     lines: Option<usize>,
@@ -198,8 +203,8 @@ impl Shell {
 enum Session {
     /// 后台进程。
     Background(Box<Background>),
-    /// tmux 会话。
-    Tmux { name: String },
+    /// 自带终端会话。
+    Terminal(Box<Terminal>),
 }
 
 /// 后台进程的句柄。
@@ -295,16 +300,14 @@ impl ShellTool {
                     "已在后台启动，会话 {session}。用 action=output 读输出，action=send 写输入，action=kill 结束。"
                 ))
             }
-            Mode::Tmux => {
-                self.spawn_tmux(script, &session).await?;
-                self.sessions.lock().await.insert(
-                    session.clone(),
-                    Session::Tmux {
-                        name: session.clone(),
-                    },
-                );
+            Mode::Terminal => {
+                let terminal = self.spawn_terminal(script)?;
+                self.sessions
+                    .lock()
+                    .await
+                    .insert(session.clone(), Session::Terminal(Box::new(terminal)));
                 Ok(format!(
-                    "已在 tmux 会话 {session} 里启动。用 action=output 抓屏，action=send 发按键，action=kill 结束。"
+                    "已在终端会话 {session} 里启动。用 action=output 抓屏，action=send 发输入（raw=true 时按原样写，可送控制字符），action=kill 结束。"
                 ))
             }
         }
@@ -325,12 +328,7 @@ impl ShellTool {
                 };
                 Ok(tail(&text, lines))
             }
-            Some(Session::Tmux { name }) => {
-                let name = name.clone();
-                drop(sessions);
-                let text = tmux(&["capture-pane", "-p", "-t", &name]).await?;
-                Ok(tail(&text, lines))
-            }
+            Some(Session::Terminal(terminal)) => Ok(tail(&terminal.screen(), lines)),
             None => Err(format!("没有名为 {session} 的会话")),
         }
     }
@@ -360,11 +358,13 @@ impl ShellTool {
                 }
                 Ok(format!("已向会话 {session} 写入 {input}"))
             }
-            Some(Session::Tmux { name }) => {
-                let name = name.clone();
-                drop(sessions);
-                tmux(&["send-keys", "-t", &name, "--", input]).await?;
-                tmux(&["send-keys", "-t", &name, "Enter"]).await?;
+            Some(Session::Terminal(terminal)) => {
+                let result = if args.raw {
+                    terminal.send_raw(input.as_bytes()).await
+                } else {
+                    terminal.send(input).await
+                };
+                result.map_err(|error| format!("写终端失败: {error}"))?;
                 Ok(format!("已向会话 {session} 发送 {input}"))
             }
             None => Err(format!("没有名为 {session} 的会话")),
@@ -387,27 +387,45 @@ impl ShellTool {
                     Err(error) => format!("已发出结束信号，等待失败: {error}"),
                 })
             }
-            Session::Tmux { name } => {
-                tmux(&["kill-session", "-t", &name]).await?;
-                Ok(format!("已结束 tmux 会话 {session}"))
+            Session::Terminal(mut terminal) => {
+                terminal
+                    .kill()
+                    .await
+                    .map_err(|error| format!("结束终端失败: {error}"))?;
+                Ok(format!("已结束终端会话 {session}"))
             }
         }
     }
 
     async fn list(&self) -> Result<String, String> {
-        let sessions = self.sessions.lock().await;
+        let mut sessions = self.sessions.lock().await;
         if sessions.is_empty() {
             return Ok("没有会话".to_string());
         }
-        let mut names: Vec<_> = sessions.iter().collect();
-        names.sort_by_key(|(name, _)| (*name).clone());
+
+        let mut entries: Vec<(&String, &mut Session)> = sessions.iter_mut().collect();
+        entries.sort_by(|left, right| left.0.cmp(right.0));
+
         let mut text = String::new();
-        for (name, session) in names {
-            let kind = match session {
-                Session::Background(_) => "background",
-                Session::Tmux { .. } => "tmux",
+        for (name, session) in entries {
+            let (kind, state) = match session {
+                Session::Background(background) => (
+                    "background",
+                    match background.child.try_wait() {
+                        Ok(None) => "running",
+                        _ => "ended",
+                    },
+                ),
+                Session::Terminal(terminal) => (
+                    "terminal",
+                    if terminal.is_running() {
+                        "running"
+                    } else {
+                        "ended"
+                    },
+                ),
             };
-            text.push_str(&format!("{name}\t{kind}\n"));
+            text.push_str(&format!("{name}\t{kind}\t{state}\n"));
         }
         Ok(text)
     }
@@ -429,7 +447,7 @@ impl ShellTool {
             ),
             Ok(Err(error)) => format!("命令启动失败: {error}"),
             Err(_) => format!(
-                "命令超过 {} 秒未结束，已终止。可以改用 mode=background 或 mode=tmux。",
+                "命令超过 {} 秒未结束，已终止。可以改用 mode=background 或 mode=terminal。",
                 timeout.as_secs()
             ),
         }
@@ -464,36 +482,18 @@ impl ShellTool {
         Ok((child, stdin, log))
     }
 
-    async fn spawn_tmux(&self, script: &str, session: &str) -> Result<(), String> {
-        let mut command = Command::new("tmux");
-        command
-            .arg("new-session")
-            .arg("-d")
-            .arg("-s")
-            .arg(session)
-            .arg("--")
-            .arg(self.shell.path())
-            .args(self.shell.flags())
-            .arg(script);
-        let output = command
-            .output()
-            .await
-            .map_err(|error| format!("tmux 不可用: {error}"))?;
-        if output.status.success() {
-            return Ok(());
-        }
-        Err(format!(
-            "tmux 启动失败: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ))
+    fn spawn_terminal(&self, script: &str) -> Result<Terminal, String> {
+        let mut command = pty_process::Command::new(self.shell.path());
+        command = command.args(self.shell.flags()).arg(script);
+        Terminal::spawn(command).map_err(|error| format!("启动终端失败: {error}"))
     }
 }
 
 /// 工具描述。
 const DESCRIPTION: &str = "\
-在系统外壳里执行命令、或者管理后台与 tmux 会话。\
+在系统外壳里执行命令、或者管理后台与终端会话。\
 action=run 执行命令，mode=foreground 等它结束，mode=background 放后台跑，\
-mode=tmux 放进 tmux 会话以便交互。\
+mode=terminal 放进自带终端会话以便交互。\
 action=output 读会话输出，action=send 写输入，action=kill 结束会话，action=list 列出会话。";
 
 /// 参数模式。
@@ -512,12 +512,12 @@ fn schema() -> Value {
             },
             "mode": {
                 "type": "string",
-                "enum": ["foreground", "background", "tmux"],
+                "enum": ["foreground", "background", "terminal"],
                 "description": "命令怎么跑，默认 foreground"
             },
             "session": {
                 "type": "string",
-                "description": "会话名，后台与 tmux 用，默认 default"
+                "description": "会话名，后台与终端用，默认 default"
             },
             "timeout_secs": {
                 "type": "integer",
@@ -526,6 +526,10 @@ fn schema() -> Value {
             "input": {
                 "type": "string",
                 "description": "action=send 要写入的内容"
+            },
+            "raw": {
+                "type": "boolean",
+                "description": "action=send 时按原样写入，不补回车"
             },
             "lines": {
                 "type": "integer",
@@ -577,24 +581,6 @@ fn report(code: Option<i32>, stdout: &str, stderr: &str) -> String {
     text
 }
 
-/// 调用 tmux。
-async fn tmux(args: &[&str]) -> Result<String, String> {
-    let output = Command::new("tmux")
-        .args(args)
-        .output()
-        .await
-        .map_err(|error| format!("tmux 不可用: {error}"))?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-    } else {
-        Err(format!(
-            "tmux {} 失败: {}",
-            args.first().copied().unwrap_or(""),
-            String::from_utf8_lossy(&output.stderr).trim()
-        ))
-    }
-}
-
 #[cfg(windows)]
 fn find(names: &[&str]) -> Option<PathBuf> {
     use std::env;
@@ -623,15 +609,9 @@ mod tests {
             session: None,
             timeout_secs: Some(15),
             input: None,
+            raw: false,
             lines: Some(50),
         }
-    }
-
-    fn tmux_available() -> bool {
-        std::process::Command::new("tmux")
-            .arg("-V")
-            .output()
-            .is_ok_and(|output| output.status.success())
     }
 
     #[tokio::test]
@@ -707,7 +687,7 @@ mod tests {
         assert!(tool.execute(request).await.is_err());
     }
 
-    /// 等会话里出现 `needle`，最多等三秒。tmux 服务器冷启动比固定等待更慢。
+    /// 等会话里出现 `needle`，最多等三秒。
     async fn wait_for(tool: &ShellTool, session: &str, needle: &str) -> String {
         let mut last = String::new();
         for _ in 0..30 {
@@ -724,16 +704,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tmux_会话可交互() {
-        if !tmux_available() {
-            return;
-        }
-        let name = format!("iris-test-{}", std::process::id());
+    async fn 终端会话可交互() {
+        let name = format!("iris-pty-{}", std::process::id());
         let tool = ShellTool::new();
 
         let mut start = args(Action::Run);
         start.command = Some("cat".to_string());
-        start.mode = Mode::Tmux;
+        start.mode = Mode::Terminal;
         start.session = Some(name.clone());
         tool.execute(start).await.unwrap();
 

@@ -1,12 +1,15 @@
 //! 对外工具：系统外壳，以及把外部 MCP 服务器的工具接进来。
 //!
 //! 工具：
-//! - [`ShellTool`]：调用系统自带外壳，支持前台、后台、tmux 三种运行方式。
+//! - [`ShellTool`]：调用系统自带外壳，支持前台、后台、自带终端三种运行方式。
 //!
 //! 沙箱、系统调用限制这类边界不在这里做，交给 MCP 服务器所在的环境。
 
+pub mod mcp;
 mod shell;
+mod terminal;
 
+pub use mcp::{McpConfig, McpError, McpServer};
 pub use shell::{Action, Mode, Shell, ShellTool};
 
 use rig_core::tool::DynamicTool;
@@ -35,6 +38,22 @@ impl Toolbox {
     pub fn shell(self) -> Self {
         let tool = ShellTool::new();
         self.push(tool.tool())
+    }
+
+    /// 加一批现成的工具。
+    pub fn extend(mut self, tools: impl IntoIterator<Item = DynamicTool>) -> Self {
+        self.tools.extend(tools);
+        self
+    }
+
+    /// 连一个 MCP 服务器，把它上面的工具全部加进来。
+    ///
+    /// 工具各自持有连接，所以这里连完就把服务器句柄放下也没关系。
+    pub async fn mcp(self, config: mcp::McpConfig) -> Result<Self, mcp::McpError> {
+        let prefix = config.prefix_tools;
+        let server = mcp::McpServer::connect(config).await?;
+        let tools = server.tools(prefix).await?;
+        Ok(self.extend(tools))
     }
 
     /// 取出全部工具。
