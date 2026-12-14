@@ -49,7 +49,7 @@ use crate::context::{Context, ContextError};
 use crate::store::{MemoryStore, TextStore};
 
 /// 默认步数上限。
-pub const DEFAULT_MAX_STEPS: usize = 8;
+pub const DEFAULT_MAX_STEPS: usize = 300;
 
 /// 推理的一步：一次模型回复加上它要的工具结果。
 #[derive(Debug, Clone, PartialEq)]

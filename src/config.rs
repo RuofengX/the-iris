@@ -95,7 +95,7 @@ impl Default for Agent {
     fn default() -> Self {
         Self {
             system_prompt: String::new(),
-            max_steps: 8,
+            max_steps: 300,
             temperature: None,
         }
     }
@@ -276,7 +276,7 @@ mod tests {
     fn 默认值可用() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let config = Config::default();
-        assert_eq!(config.agent.max_steps, 8);
+        assert_eq!(config.agent.max_steps, 300);
         assert_eq!(config.storage.chats_dir, "~/.agents/chats");
         assert!(config.system_prompt().is_none());
         assert!(config.mcp.servers.is_empty());
@@ -290,7 +290,7 @@ mod tests {
 
         let (created, fresh) = Config::load_or_create(&path).unwrap();
         assert!(fresh);
-        assert_eq!(created.agent.max_steps, 8);
+        assert_eq!(created.agent.max_steps, 300);
 
         let again = Config::load(&path).unwrap();
         assert_eq!(again.agent.max_steps, created.agent.max_steps);
