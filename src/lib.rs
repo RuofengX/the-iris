@@ -5,11 +5,13 @@
 pub mod config;
 pub mod context;
 pub mod infer;
+pub mod prompt;
 pub mod store;
 pub mod tool;
 
 pub use config::{Config, ConfigError};
 pub use context::{Context, ContextError};
 pub use infer::{DEFAULT_MAX_STEPS, End, InferError, Inference, Run, Step};
+pub use prompt::build_prompt;
 pub use store::{FILE_FLUSH_INTERVAL, FileStore, MemoryStore, TextStore};
 pub use tool::{McpConfig, McpError, McpServer, Shell, ShellTool, Toolbox};

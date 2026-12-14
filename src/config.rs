@@ -15,23 +15,6 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// 默认系统提示词。只有一个 shell 工具，所以提示词里也只描述它。
-pub const DEFAULT_SYSTEM_PROMPT: &str = "\
-你是一个运行在 iris 里的编码助手，负责查看文件、执行命令、修改代码。
-
-可用工具只有一个 `shell`：
-- action=run 执行命令。mode=foreground 等它结束；mode=background 放后台，用
-  action=output 读日志、action=send 写输入、action=kill 结束；mode=terminal
-  放进自带终端会话，适合需要交互的程序。
-- action=output 读会话输出，action=send 写输入，action=kill 结束会话，
-  action=list 列出会话。
-
-规则：
-- 回答保持简短。
-- 涉及文件时写清路径。
-- 需要看目录、磁盘、进程时直接用 shell，不要猜。
-- 一次命令只做一件事，读清输出再决定下一步。";
-
 /// 配置加载失败。
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -67,6 +50,8 @@ pub struct Config {
     pub agent: Agent,
     /// 对话文件位置。
     pub storage: Storage,
+    /// 外部 MCP 服务器。
+    pub mcp: Mcp,
 }
 
 /// 模型提供方。按 OpenAI 兼容协议连接。
@@ -98,7 +83,7 @@ impl Default for Provider {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Agent {
-    /// 系统提示词。留空用内置的。
+    /// 系统提示词。留空就按实际工具自动生成。
     pub system_prompt: String,
     /// 一次推理最多走几步。
     pub max_steps: usize,
@@ -114,6 +99,14 @@ impl Default for Agent {
             temperature: None,
         }
     }
+}
+
+/// 外部 MCP 服务器。
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Mcp {
+    /// 要连的服务器。连不上只警告，不影响启动。
+    pub servers: Vec<crate::tool::McpConfig>,
 }
 
 /// 存储位置。
@@ -171,12 +164,13 @@ impl Config {
             .filter(|key| !key.trim().is_empty())
     }
 
-    /// 生效的系统提示词。
-    pub fn system_prompt(&self) -> &str {
-        if self.agent.system_prompt.trim().is_empty() {
-            DEFAULT_SYSTEM_PROMPT
+    /// 手写的系统提示词。留空表示按工具自动生成。
+    pub fn system_prompt(&self) -> Option<&str> {
+        let prompt = self.agent.system_prompt.trim();
+        if prompt.is_empty() {
+            None
         } else {
-            &self.agent.system_prompt
+            Some(&self.agent.system_prompt)
         }
     }
 
@@ -284,7 +278,8 @@ mod tests {
         let config = Config::default();
         assert_eq!(config.agent.max_steps, 8);
         assert_eq!(config.storage.chats_dir, "~/.agents/chats");
-        assert!(config.system_prompt().contains("shell"));
+        assert!(config.system_prompt().is_none());
+        assert!(config.mcp.servers.is_empty());
     }
 
     #[test]
@@ -300,6 +295,41 @@ mod tests {
         let again = Config::load(&path).unwrap();
         assert_eq!(again.agent.max_steps, created.agent.max_steps);
         assert!(path.exists());
+
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn 能读_mcp_服务器表() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let path = std::env::temp_dir().join("the-iris-config-mcp.toml");
+        std::fs::write(
+            &path,
+            r#"
+[[mcp.servers]]
+name = "fs"
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
+prefix_tools = true
+
+[[mcp.servers]]
+name = "remote"
+transport = "http"
+url = "https://example.com/mcp"
+"#,
+        )
+        .unwrap();
+
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config.mcp.servers.len(), 2);
+        assert_eq!(config.mcp.servers[0].name, "fs");
+        assert_eq!(config.mcp.servers[0].args.len(), 3);
+        assert!(config.mcp.servers[0].prefix_tools);
+        assert!(config.mcp.servers[1].is_http());
+        assert_eq!(
+            config.mcp.servers[1].url.as_deref(),
+            Some("https://example.com/mcp")
+        );
 
         std::fs::remove_file(&path).unwrap();
     }

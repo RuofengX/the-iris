@@ -3,12 +3,12 @@
 //! 用法：
 //! - `iris` 进交互界面。
 //! - `iris 查看下磁盘用量` 直接跑一遍，把回答打到标准输出。
+//! - 默认不给模型系统外壳。要执行命令就加 `--allow-shell`。
 //!
 //! 配置在 `~/.config/iris/config.toml`，缺了会按默认值生成。
 //! 对话文件写在 `~/.agents/chats/` 下，一条消息一行 JSON。
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -20,20 +20,29 @@ use rig_core::DynModel;
 use rig_core::completion::Message;
 use rig_core::operation::Completion;
 use rig_core::providers::openai::OpenAIConfig;
+use rig_core::tool::DynamicTool;
 use the_iris::config::{Config, expand_home};
+use the_iris::prompt::build_prompt;
 use the_iris::store::FileStore;
-use the_iris::tool::ShellTool;
+use the_iris::tool::{McpServer, Toolbox};
 use the_iris::{Context, Inference};
 use tokio::task::JoinHandle;
 
 /// 后台推理任务：跑完把上下文与结果一起交回。
 type PendingRun = JoinHandle<(Context<FileStore>, Result<String, String>)>;
 
+/// 命令行参数。
+struct Args {
+    allow_shell: bool,
+    prompt: String,
+}
+
 /// 交互界面与一次性执行共用的模型句柄。
 struct Session {
     model: DynModel<Completion>,
-    /// 外壳工具只建一次，多次推理共用它的会话表。
-    shell: Arc<ShellTool>,
+    /// 工具只建一次，多次推理共用同一批，外壳的会话表也随之保留。
+    tools: Vec<DynamicTool>,
+    system_prompt: String,
     max_steps: usize,
     temperature: Option<f64>,
     model_name: String,
@@ -50,28 +59,100 @@ impl Drop for TerminalGuard {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args = parse_args();
+
     let config_path = config_path();
     let (config, created) = Config::load_or_create(&config_path)?;
     if created {
         eprintln!("已生成配置：{}", config_path.display());
     }
 
-    let session = Session::build(&config)?;
+    let tools = build_tools(&config, args.allow_shell).await;
+    let session = Session::build(&config, tools)?;
+
     let chats = config.chats_dir();
     std::fs::create_dir_all(&chats)?;
+    let context = open_chat(&chats, &session.system_prompt).await?;
 
-    let prompt = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
-    let context = open_chat(&chats, &config).await?;
-
-    if prompt.trim().is_empty() {
-        interactive(context, session, &config).await
+    if args.prompt.trim().is_empty() {
+        interactive(context, session).await
     } else {
-        one_shot(prompt, context, session).await
+        one_shot(args.prompt, context, session).await
     }
 }
 
+/// 读命令行。`--` 之后的全部当作提示词。
+fn parse_args() -> Args {
+    let mut allow_shell = false;
+    let mut words: Vec<String> = Vec::new();
+    let mut literal = false;
+
+    for argument in std::env::args().skip(1) {
+        if literal {
+            words.push(argument);
+            continue;
+        }
+        match argument.as_str() {
+            "--" => literal = true,
+            "--allow-shell" => allow_shell = true,
+            "-h" | "--help" => {
+                println!(
+                    "iris - 终端里的编码助手\n\n\
+                     用法：\n  iris [--allow-shell] [提示词...]\n\n\
+                     选项：\n  \
+                     --allow-shell  给模型系统外壳工具。默认不给。\n  \
+                     -h, --help     显示这段帮助。\n  \
+                     -V, --version  显示版本。\n\n\
+                     不带提示词就进交互界面。"
+                );
+                std::process::exit(0);
+            }
+            "-V" | "--version" => {
+                println!("iris {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
+            other => words.push(other.to_string()),
+        }
+    }
+
+    Args {
+        allow_shell,
+        prompt: words.join(" "),
+    }
+}
+
+/// 按配置组装工具。MCP 连不上只警告，不影响启动。
+async fn build_tools(config: &Config, allow_shell: bool) -> Vec<DynamicTool> {
+    let mut toolbox = Toolbox::new();
+    if allow_shell {
+        toolbox = toolbox.shell();
+    }
+
+    for server in &config.mcp.servers {
+        let name = server.name.clone();
+        let prefix = server.prefix_tools;
+        match McpServer::connect(server.clone()).await {
+            Ok(connection) => match connection.tools(prefix).await {
+                Ok(tools) => {
+                    let count = tools.len();
+                    toolbox = toolbox.extend(tools);
+                    eprintln!("MCP {name}：接入 {count} 个工具");
+                }
+                Err(error) => eprintln!("警告：MCP {name} 取工具失败：{error}"),
+            },
+            Err(error) => eprintln!("警告：MCP {name} 连不上：{error}"),
+        }
+    }
+
+    let tools = toolbox.into_tools();
+    if tools.is_empty() {
+        eprintln!("提示：这次没有可用工具。加 --allow-shell 可启用系统外壳。");
+    }
+    tools
+}
+
 impl Session {
-    fn build(config: &Config) -> Result<Self, Box<dyn std::error::Error>> {
+    fn build(config: &Config, tools: Vec<DynamicTool>) -> Result<Self, Box<dyn std::error::Error>> {
         if config.provider.model.trim().is_empty() {
             return Err(format!(
                 "配置里没有模型名。请编辑 {} 的 provider.model。",
@@ -92,9 +173,16 @@ impl Session {
         let model: DynModel<Completion> =
             provider.completion(config.provider.model.clone()).erase();
 
+        // 手写的提示词优先，留空就按这次真正的工具生成。
+        let system_prompt = config
+            .system_prompt()
+            .map(str::to_string)
+            .unwrap_or_else(|| build_prompt(&tools));
+
         Ok(Self {
             model,
-            shell: ShellTool::new(),
+            tools,
+            system_prompt,
             max_steps: config.agent.max_steps.max(1),
             temperature: config.agent.temperature,
             model_name: config.provider.model.clone(),
@@ -103,7 +191,7 @@ impl Session {
 
     fn inference(&self, context: Context<FileStore>) -> Inference<FileStore> {
         let mut inference = Inference::new(self.model.clone(), context)
-            .with_tools([self.shell.tool()])
+            .with_tools(self.tools.clone())
             .with_max_steps(self.max_steps);
         if let Some(temperature) = self.temperature {
             inference = inference.with_temperature(temperature);
@@ -123,7 +211,7 @@ fn config_path() -> PathBuf {
 /// 新开一个对话文件，并写入系统提示词。
 async fn open_chat(
     chats: &Path,
-    config: &Config,
+    system_prompt: &str,
 ) -> Result<Context<FileStore>, Box<dyn std::error::Error>> {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -134,7 +222,7 @@ async fn open_chat(
     let mut context = Context::<FileStore>::open(&path).await?;
     if context.is_empty() {
         context
-            .push(Message::system(config.system_prompt().to_string()))
+            .push(Message::system(system_prompt.to_string()))
             .await;
     }
     Ok(context)
@@ -214,7 +302,6 @@ impl App {
 async fn interactive(
     context: Context<FileStore>,
     session: Session,
-    config: &Config,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut app = App::new();
     let mut context = Some(context);
@@ -225,11 +312,19 @@ async fn interactive(
     if let Some(current) = &context {
         app.messages = current.len();
         app.chars = current.text().chars().count();
-        app.push_block("系统", Color::DarkGray, config.system_prompt());
+        app.push_block("系统", Color::DarkGray, &session.system_prompt);
     }
 
     loop {
-        terminal.draw(|frame| render(frame, &mut app, &session.model_name, pending.is_some()))?;
+        terminal.draw(|frame| {
+            render(
+                frame,
+                &mut app,
+                &session.model_name,
+                session.tools.len(),
+                pending.is_some(),
+            )
+        })?;
 
         while event::poll(Duration::ZERO)? {
             let Event::Key(key) = event::read()? else {
@@ -337,7 +432,7 @@ async fn interactive(
 }
 
 /// 画一帧。滚动位置在这里算，因为要拿到视口高度。
-fn render(frame: &mut ratatui::Frame, app: &mut App, model_name: &str, busy: bool) {
+fn render(frame: &mut ratatui::Frame, app: &mut App, model_name: &str, tools: usize, busy: bool) {
     let [conversation, status, input] = Layout::vertical([
         Constraint::Min(3),
         Constraint::Length(1),
@@ -363,8 +458,8 @@ fn render(frame: &mut ratatui::Frame, app: &mut App, model_name: &str, busy: boo
             Style::default().fg(Color::Black).bg(Color::Cyan),
         ),
         Span::raw(format!(
-            " {} 条消息 · 上下文 {} 字",
-            app.messages, app.chars
+            " {} 条消息 · 上下文 {} 字 · 工具 {} 个",
+            app.messages, app.chars, tools
         )),
         Span::raw(format!(" · {state}")),
         Span::raw(" · Esc 退出"),
@@ -408,13 +503,13 @@ mod tests {
 
     use super::*;
 
+    /// 画一帧，返回去掉空白的缓冲文本。
     fn draw(app: &mut App) -> String {
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         terminal
-            .draw(|frame| render(frame, app, "deepseek-chat", false))
+            .draw(|frame| render(frame, app, "deepseek-chat", 0, false))
             .unwrap();
         let buffer = terminal.backend().buffer();
-        // 宽字符占两格，后面那格是空的，比较前先去掉空白。
         buffer
             .content()
             .iter()

@@ -23,7 +23,7 @@ use rmcp::service::RunningService;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
 use rmcp::{Peer, RoleClient, ServiceExt};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 use tokio::sync::Mutex;
@@ -32,7 +32,7 @@ use tokio::sync::Mutex;
 const DEFAULT_TIMEOUT_SECS: u64 = 120;
 
 /// 连接方式。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Transport {
     /// 启动子进程，走标准输入输出。
@@ -43,7 +43,7 @@ pub enum Transport {
 }
 
 /// 一个 MCP 服务器的连接配置。
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct McpConfig {
     /// 服务器名。工具加前缀时也用它。
