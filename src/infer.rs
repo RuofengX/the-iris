@@ -1,0 +1,635 @@
+//! 推理：把上下文交给模型，一直跑到模型不再要工具为止。
+//!
+//! # 语义
+//!
+//! 一次推理不是一次请求。它是这样的循环：
+//!
+//! 1. 把整个上下文和工具定义交给模型。
+//! 2. 模型产出一个回复：思考块、文本块、工具调用，可能同时有。
+//! 3. 把这个回复原样写回上下文，连同它来自哪个厂商与模型、为什么停下。
+//! 4. 回复里有工具调用，就逐个执行，把结果作为工具结果消息写回上下文，回到第 1 步。
+//! 5. 回复里没有工具调用，或者模型停下来了，一次推理结束。
+//!
+//! # 复用什么，不复用什么
+//!
+//! 模型调用用 rig 的 `DynModel<Completion>`：厂商、传输、请求折叠全由 rig 负责。
+//! 工具用 rig 的 `DynamicTool`：定义、参数校验、执行、错误到模型反馈的转换都由它负责。
+//! 不复用的是 rig 的 agent 运行时：它的 `Agent` 自带消息历史，历史才是它的状态。
+//! 本项目的约束相反，上下文是唯一状态，所以循环自己写。循环短，换来可审计、可重放。
+//!
+//! # 不变量
+//!
+//! - 模型回复整块入栈。思考块与厂商原生块都在，下一轮才能被正确重放。
+//! - 工具失败不中断推理。失败作为错误结果回填，模型据此改主意。
+//! - 步数上限一定存在。没有上限的工具循环是事故。
+//! - 推理不写隐藏状态。上下文之外没有另一份消息副本。
+
+use rig_core::completion::message::{StopReason, ToolCall, ToolResult};
+use rig_core::completion::{
+    AssistantContent, AssistantMessage, CompletionRequest, Message, ToolDefinition, Usage,
+};
+use rig_core::operation::Completion;
+use rig_core::tool::{DynamicTool, ToolExecutionError, ToolResult as DispatchResult};
+use rig_core::{DynModel, ProviderError};
+use thiserror::Error;
+
+use crate::context::Context;
+
+/// 默认步数上限。
+pub const DEFAULT_MAX_STEPS: usize = 8;
+
+/// 一次工具调用及其结果。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolCallRecord {
+    /// 模型发出的调用。
+    pub call: ToolCall,
+    /// 写进上下文的那条工具结果。失败时 `is_error` 为真。
+    pub result: ToolResult,
+}
+
+/// 推理的一步：一次模型回复加上它要的工具结果。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Step {
+    /// 模型这一步输出的全部块，按厂商给的顺序：思考、文本、工具调用。
+    pub reply: Vec<AssistantContent>,
+    /// 模型为什么停下。
+    pub stop: StopReason,
+    /// 这一步的工具调用与结果，顺序与调用一致。
+    pub tools: Vec<ToolCallRecord>,
+}
+
+impl Step {
+    /// 这一步的文本块拼成的字符串。
+    pub fn text(&self) -> String {
+        join(&self.reply, |block| match block {
+            AssistantContent::Text(text) => Some(text.text.as_str()),
+            _ => None,
+        })
+    }
+
+    /// 这一步的思考块拼成的字符串。
+    pub fn reasoning(&self) -> String {
+        join(&self.reply, |block| match block {
+            AssistantContent::Reasoning(reasoning) => Some(reasoning.text.as_str()),
+            _ => None,
+        })
+    }
+}
+
+/// 一次推理为什么结束。
+#[derive(Debug, Clone, PartialEq)]
+pub enum End {
+    /// 模型给出了回答，没有更多的工具调用。
+    Answer,
+    /// 达到步数上限，工具调用还有未完成的部分。
+    MaxSteps,
+    /// 模型要调工具，但这次推理没有注册任何工具。
+    UnresolvedToolCalls,
+    /// 模型这一轮失败：被拒、被截断、被取消。这一轮不会重放。
+    Failed(StopReason),
+}
+
+impl End {
+    /// 是否正常给出了回答。
+    pub fn is_answer(&self) -> bool {
+        matches!(self, Self::Answer)
+    }
+}
+
+/// 一次推理的过程记录。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Run {
+    /// 每一步，按发生顺序。
+    pub steps: Vec<Step>,
+    /// 全程累计的用量。
+    pub usage: Usage,
+    /// 为什么结束。
+    pub end: End,
+}
+
+impl Run {
+    /// 最后一步。
+    pub fn last_step(&self) -> Option<&Step> {
+        self.steps.last()
+    }
+
+    /// 全部文本块拼成的字符串。
+    pub fn text(&self) -> String {
+        self.steps
+            .iter()
+            .map(Step::text)
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// 最后一步的文本。正常结束时这就是回答。
+    pub fn answer(&self) -> Option<String> {
+        self.last_step().map(Step::text)
+    }
+
+    /// 全部思考块拼成的字符串。
+    pub fn reasoning(&self) -> String {
+        self.steps
+            .iter()
+            .map(Step::reasoning)
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// 全程的工具调用与结果。
+    pub fn tool_calls(&self) -> impl Iterator<Item = &ToolCallRecord> {
+        self.steps.iter().flat_map(|step| step.tools.iter())
+    }
+}
+
+/// 推理失败的原因。
+#[derive(Debug, Error)]
+pub enum InferError {
+    /// 上下文没有消息，模型没有可推理的东西。
+    #[error("上下文没有消息")]
+    EmptyContext,
+
+    /// 上下文的最后一条不是提示，模型没有要回答的东西。
+    #[error("上下文的最后一条消息不是用户或工具结果，模型没有可回答的提示")]
+    MissingPrompt,
+
+    /// 模型调用失败。传输层或厂商拒绝了这次请求。
+    #[error("模型调用失败: {0}")]
+    Model(Box<ProviderError>),
+}
+
+impl From<ProviderError> for InferError {
+    fn from(error: ProviderError) -> Self {
+        Self::Model(Box::new(error))
+    }
+}
+
+/// 一次推理的配置与执行者。
+///
+/// 模型来自 rig 的模型句柄，工具来自 rig 的 `DynamicTool`。
+pub struct Inference {
+    model: DynModel<Completion>,
+    tools: Vec<DynamicTool>,
+    max_steps: usize,
+    temperature: Option<f64>,
+    max_tokens: Option<u64>,
+}
+
+impl Inference {
+    /// 只用模型，没有工具。传进来的可以是厂商模型，也可以是测试用模型。
+    pub fn new(model: impl Into<DynModel<Completion>>) -> Self {
+        Self {
+            model: model.into(),
+            tools: Vec::new(),
+            max_steps: DEFAULT_MAX_STEPS,
+            temperature: None,
+            max_tokens: None,
+        }
+    }
+
+    /// 换上工具集合。同名工具以后注册的为准。
+    pub fn with_tools(mut self, tools: impl IntoIterator<Item = DynamicTool>) -> Self {
+        self.tools = tools.into_iter().collect();
+        self
+    }
+
+    /// 设置步数上限。传 0 会当 1 处理，不会空转。
+    pub fn with_max_steps(mut self, max_steps: usize) -> Self {
+        self.max_steps = max_steps.max(1);
+        self
+    }
+
+    /// 设置采样温度。
+    pub fn with_temperature(mut self, temperature: f64) -> Self {
+        self.temperature = Some(temperature);
+        self
+    }
+
+    /// 设置单步输出上限。
+    pub fn with_max_tokens(mut self, max_tokens: u64) -> Self {
+        self.max_tokens = Some(max_tokens);
+        self
+    }
+
+    /// 跑一次推理，把每一步都写回 `ctx`。
+    ///
+    /// 返回过程记录。上下文在返回前已经含有全部新消息，无论结束方式如何。
+    pub async fn run(&self, ctx: &mut Context) -> Result<Run, InferError> {
+        check_prompt(ctx)?;
+
+        let mut run = Run {
+            steps: Vec::new(),
+            usage: Usage::default(),
+            end: End::Answer,
+        };
+
+        for _ in 0..self.max_steps {
+            let response = self.model.call(self.request(ctx)).await?;
+            run.usage += response.usage;
+
+            let stop = response.stop();
+            let reply = response.choice;
+            let calls = tool_calls(&reply);
+
+            // 回复整块入栈：思考、原生块、来源、结束原因都留着。
+            let assistant = AssistantMessage::new(reply.clone())
+                .with_origin(response.origin)
+                .with_stop(stop.clone());
+            ctx.push(Message::Assistant(assistant));
+
+            if stop.is_failure() {
+                run.end = End::Failed(stop.clone());
+                run.steps.push(Step {
+                    reply,
+                    stop,
+                    tools: Vec::new(),
+                });
+                return Ok(run);
+            }
+
+            if calls.is_empty() {
+                run.end = End::Answer;
+                run.steps.push(Step {
+                    reply,
+                    stop,
+                    tools: Vec::new(),
+                });
+                return Ok(run);
+            }
+
+            if self.tools.is_empty() {
+                run.end = End::UnresolvedToolCalls;
+                run.steps.push(Step {
+                    reply,
+                    stop,
+                    tools: Vec::new(),
+                });
+                return Ok(run);
+            }
+
+            let mut records = Vec::with_capacity(calls.len());
+            for call in calls {
+                let outcome = self.run_tool(&call).await;
+                let result = call.answer(&outcome);
+                records.push(ToolCallRecord { call, result });
+            }
+            let results = records.iter().map(|record| record.result.clone()).collect();
+            ctx.push(Message::tool_results(results));
+            run.steps.push(Step {
+                reply,
+                stop,
+                tools: records,
+            });
+        }
+
+        run.end = End::MaxSteps;
+        Ok(run)
+    }
+
+    /// 按当前上下文拼一个请求。
+    fn request(&self, ctx: &Context) -> CompletionRequest {
+        CompletionRequest::from(ctx.messages().to_vec())
+            .tools(self.definitions())
+            .temperature(self.temperature)
+            .max_tokens(self.max_tokens)
+    }
+
+    /// 工具定义，顺序与注册一致。
+    fn definitions(&self) -> Vec<ToolDefinition> {
+        self.tools.iter().map(DynamicTool::definition).collect()
+    }
+
+    /// 执行一次工具调用。失败也给出结果，交给模型判断。
+    async fn run_tool(&self, call: &ToolCall) -> DispatchResult {
+        let name = call.function.name.as_str();
+        if let Some(invalid) = &call.function.invalid_arguments {
+            return DispatchResult::failed(ToolExecutionError::other(format!(
+                "参数不是 JSON 对象: {invalid}"
+            )));
+        }
+        let Some(tool) = self.tools.iter().find(|tool| tool.name().as_str() == name) else {
+            return DispatchResult::failed(ToolExecutionError::not_found(format!(
+                "没有名为 {name} 的工具"
+            )));
+        };
+        let arguments = serde_json::Value::Object(call.function.arguments.clone());
+        match tool.run(arguments).await {
+            Ok(output) => DispatchResult::success(output),
+            Err(error) => DispatchResult::failed(error),
+        }
+    }
+}
+
+/// 检查上下文能不能被推理。
+fn check_prompt(ctx: &Context) -> Result<(), InferError> {
+    match ctx.messages().last() {
+        None => Err(InferError::EmptyContext),
+        Some(Message::User { .. }) => Ok(()),
+        Some(Message::Assistant(_) | Message::System { .. }) => Err(InferError::MissingPrompt),
+    }
+}
+
+/// 回复里的全部工具调用，保持顺序。
+fn tool_calls(reply: &[AssistantContent]) -> Vec<ToolCall> {
+    reply
+        .iter()
+        .filter_map(|block| match block {
+            AssistantContent::ToolCall(call) => Some(call.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// 按取块规则拼接文本，块之间换行。
+fn join<'a>(
+    reply: &'a [AssistantContent],
+    pick: impl Fn(&'a AssistantContent) -> Option<&'a str>,
+) -> String {
+    reply.iter().filter_map(pick).collect::<Vec<_>>().join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use rig_core::completion::message::{ToolName, ToolResultContent};
+    use rig_core::completion::{AssistantContent, Message, Usage};
+    use rig_core::test_utils::{MOCK_PROVIDER, MockCompletionModel, MockTurn};
+    use rig_core::tool::{ToolExecutionError, ToolOutput};
+    use rig_core::wasm_compat::WasmBoxedFuture;
+    use serde_json::json;
+
+    use super::*;
+
+    /// 只认 add 的测试工具。
+    fn adder() -> DynamicTool {
+        DynamicTool::new(
+            ToolName::new("add").unwrap(),
+            "两个数相加",
+            json!({"type": "object", "properties": {"a": {"type": "number"}, "b": {"type": "number"}}}),
+            |arguments: serde_json::Value| -> WasmBoxedFuture<
+                'static,
+                Result<ToolOutput, ToolExecutionError>,
+            > {
+                Box::pin(async move {
+                    let numbers = (
+                        arguments.get("a").and_then(|value| value.as_i64()),
+                        arguments.get("b").and_then(|value| value.as_i64()),
+                    );
+                    match numbers {
+                        (Some(a), Some(b)) => Ok(ToolOutput::text((a + b).to_string())),
+                        _ => Err(ToolExecutionError::other("缺少 a 或 b")),
+                    }
+                })
+            },
+        )
+    }
+
+    fn usage() -> Usage {
+        Usage::new()
+            .input_tokens(10)
+            .output_tokens(5)
+            .total_tokens(15)
+    }
+
+    #[tokio::test]
+    async fn 一次回答() {
+        let model = MockCompletionModel::text("你好。");
+        let mut ctx = Context::from_messages([Message::user("你好")]);
+
+        let run = Inference::new(model).run(&mut ctx).await.unwrap();
+
+        assert_eq!(run.end, End::Answer);
+        assert_eq!(run.steps.len(), 1);
+        assert_eq!(run.answer().unwrap(), "你好。");
+        assert_eq!(ctx.len(), 2);
+        assert!(ctx.text().contains("\"role\":\"assistant\""));
+    }
+
+    #[tokio::test]
+    async fn 工具调用后继续() {
+        let model = MockCompletionModel::from_turns([
+            MockTurn::tool_call("call_1", "add", json!({"a": 1, "b": 2})),
+            MockTurn::text("等于 3。"),
+        ]);
+        let mut ctx = Context::from_messages([Message::user("1 加 2 是多少")]);
+
+        let run = Inference::new(model)
+            .with_tools([adder()])
+            .run(&mut ctx)
+            .await
+            .unwrap();
+
+        assert_eq!(run.end, End::Answer);
+        assert_eq!(run.steps.len(), 2);
+        assert_eq!(run.steps[0].tools.len(), 1);
+        assert!(!run.steps[0].tools[0].result.is_error);
+        assert_eq!(
+            run.steps[0].tools[0].result.content,
+            vec![ToolResultContent::text("3")]
+        );
+        assert_eq!(run.answer().unwrap(), "等于 3。");
+
+        // 上下文：用户、模型的工具调用、工具结果、模型的回答。
+        assert_eq!(ctx.len(), 4);
+        assert!(matches!(ctx[2], Message::User { .. }));
+        assert!(!ctx.text().contains("\"is_error\""));
+        assert_eq!(Context::parse(ctx.text()).unwrap(), ctx);
+    }
+
+    #[tokio::test]
+    async fn 第二次请求带上了工具结果() {
+        let model = MockCompletionModel::from_turns([
+            MockTurn::tool_call("call_1", "add", json!({"a": 1, "b": 2})),
+            MockTurn::text("好"),
+        ]);
+        let mut ctx = Context::from_messages([Message::user("加")]);
+
+        Inference::new(model.clone())
+            .with_tools([adder()])
+            .run(&mut ctx)
+            .await
+            .unwrap();
+
+        let requests = model.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].chat_history.len(), 1);
+        assert_eq!(requests[1].chat_history.len(), 3);
+        assert_eq!(requests[1].tools.len(), 1);
+        assert_eq!(requests[1].tools[0].name, ToolName::new("add").unwrap());
+    }
+
+    #[tokio::test]
+    async fn 工具失败回填而不中断() {
+        let model = MockCompletionModel::from_turns([
+            MockTurn::tool_call("call_1", "add", json!({"a": 1})),
+            MockTurn::text("参数不全。"),
+        ]);
+        let mut ctx = Context::from_messages([Message::user("加")]);
+
+        let run = Inference::new(model)
+            .with_tools([adder()])
+            .run(&mut ctx)
+            .await
+            .unwrap();
+
+        assert_eq!(run.end, End::Answer);
+        assert!(run.steps[0].tools[0].result.is_error);
+        match &run.steps[0].tools[0].result.content[0] {
+            ToolResultContent::Text(text) => assert_eq!(text.text, "缺少 a 或 b"),
+            other => panic!("期望文本结果，实得 {other:?}"),
+        }
+        assert!(ctx.text().contains("\"is_error\":true"));
+    }
+
+    #[tokio::test]
+    async fn 未注册的工具也回填() {
+        let model = MockCompletionModel::from_turns([
+            MockTurn::tool_call("call_1", "multiply", json!({})),
+            MockTurn::text("没有这个工具。"),
+        ]);
+        let mut ctx = Context::from_messages([Message::user("乘")]);
+
+        let run = Inference::new(model)
+            .with_tools([adder()])
+            .run(&mut ctx)
+            .await
+            .unwrap();
+
+        assert_eq!(run.end, End::Answer);
+        assert!(run.steps[0].tools[0].result.is_error);
+    }
+
+    #[tokio::test]
+    async fn 步数上限挡住无限循环() {
+        let model = MockCompletionModel::from_turns(std::iter::repeat_n(
+            MockTurn::tool_call("call_1", "add", json!({"a": 1, "b": 2})),
+            5,
+        ));
+        let mut ctx = Context::from_messages([Message::user("加")]);
+
+        let run = Inference::new(model)
+            .with_tools([adder()])
+            .with_max_steps(2)
+            .run(&mut ctx)
+            .await
+            .unwrap();
+
+        assert_eq!(run.end, End::MaxSteps);
+        assert_eq!(run.steps.len(), 2);
+        // 每一步：模型回复加工具结果。
+        assert_eq!(ctx.len(), 1 + 2 * 2);
+        assert!(!run.end.is_answer());
+    }
+
+    #[tokio::test]
+    async fn 没有工具却要调工具() {
+        let model = MockCompletionModel::from_turns([MockTurn::from_contents([
+            AssistantContent::tool_call("call_1", ToolName::new("add").unwrap(), json!({})),
+            AssistantContent::text("先算"),
+        ])]);
+        let mut ctx = Context::from_messages([Message::user("加")]);
+
+        let run = Inference::new(model).run(&mut ctx).await.unwrap();
+
+        assert_eq!(run.end, End::UnresolvedToolCalls);
+        assert_eq!(run.steps.len(), 1);
+        // 模型的回复留在上下文里，工具结果没有。
+        assert_eq!(ctx.len(), 2);
+        assert_eq!(run.text(), "先算");
+    }
+
+    #[tokio::test]
+    async fn 思考块保留并可重放() {
+        let model = MockCompletionModel::from_turns([MockTurn::from_contents([
+            AssistantContent::reasoning("先想一下。"),
+            AssistantContent::text("答"),
+        ])]);
+        let mut ctx = Context::from_messages([Message::user("问")]);
+
+        let run = Inference::new(model).run(&mut ctx).await.unwrap();
+
+        assert_eq!(run.reasoning(), "先想一下。");
+        assert_eq!(run.answer().unwrap(), "答");
+        assert!(ctx.text().contains("先想一下。"));
+        assert_eq!(Context::parse(ctx.text()).unwrap(), ctx);
+    }
+
+    #[tokio::test]
+    async fn 空上下文与缺提示都报错() {
+        let mut empty = Context::new();
+        let error = Inference::new(MockCompletionModel::text("x"))
+            .run(&mut empty)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, InferError::EmptyContext));
+
+        let mut answered = Context::from_messages([Message::user("问"), Message::assistant("答")]);
+        let error = Inference::new(MockCompletionModel::text("x"))
+            .run(&mut answered)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, InferError::MissingPrompt));
+
+        let mut system_only = Context::from_messages([Message::system("规则")]);
+        let error = Inference::new(MockCompletionModel::text("x"))
+            .run(&mut system_only)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, InferError::MissingPrompt));
+    }
+
+    #[tokio::test]
+    async fn 模型失败向上报() {
+        let model = MockCompletionModel::from_turns([MockTurn::error("厂商拒绝了")]);
+        let mut ctx = Context::from_messages([Message::user("问")]);
+
+        let error = Inference::new(model).run(&mut ctx).await.unwrap_err();
+
+        assert!(matches!(error, InferError::Model(_)));
+        // 失败的那次调用没有往上下文写东西。
+        assert_eq!(ctx.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn 用量累加() {
+        let model = MockCompletionModel::from_turns([
+            MockTurn::tool_call("call_1", "add", json!({"a": 1, "b": 2})).with_usage(usage()),
+            MockTurn::text("3").with_usage(usage()),
+        ]);
+        let mut ctx = Context::from_messages([Message::user("加")]);
+
+        let run = Inference::new(model)
+            .with_tools([adder()])
+            .run(&mut ctx)
+            .await
+            .unwrap();
+
+        assert_eq!(run.steps.len(), 2);
+        assert_eq!(run.usage.total_tokens, Some(30));
+        assert_eq!(run.usage.input_tokens, Some(20));
+        assert_eq!(run.tool_calls().count(), 1);
+    }
+
+    /// 回复的来源要跟着写进上下文，否则厂商原生块无法重放。
+    #[tokio::test]
+    async fn 来源写进上下文() {
+        let model =
+            MockCompletionModel::from_turns([MockTurn::from_contents([AssistantContent::text(
+                "答",
+            )])]);
+        let mut ctx = Context::from_messages([Message::user("问")]);
+
+        Inference::new(model).run(&mut ctx).await.unwrap();
+
+        let text = ctx.text();
+        assert!(text.contains("\"origin\""));
+        match &ctx[1] {
+            Message::Assistant(assistant) => {
+                let origin = assistant.origin.as_ref().expect("回答必须带来源");
+                assert_eq!(origin.provider, MOCK_PROVIDER);
+            }
+            other => panic!("期望回答消息，实得 {other:?}"),
+        }
+    }
+}

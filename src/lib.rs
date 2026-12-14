@@ -1,0 +1,11 @@
+//! the-iris：以上下文为中心的推理骨架。
+//!
+//! 对话状态只有一个来源：`Context`。推理只读它，把新消息写回它。
+
+pub mod buffer;
+pub mod context;
+pub mod infer;
+
+pub use buffer::BufferTextIO;
+pub use context::{Context, ContextError};
+pub use infer::{DEFAULT_MAX_STEPS, End, InferError, Inference, Run, Step, ToolCallRecord};

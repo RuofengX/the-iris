@@ -1,0 +1,15 @@
+[package]
+name = "the-iris"
+version = "0.1.0"
+edition = "2024"
+# rig 0.46 的下限。系统 rustc 是 1.96，所以要进 nix devShell。
+rust-version = "1.97.1"
+
+[dependencies]
+rig-core = { version = "0.46", default-features = false, features = ["reqwest", "rustls"] }
+serde_json = "1"
+thiserror = "2"
+
+[dev-dependencies]
+rig-core = { version = "0.46", default-features = false, features = ["reqwest", "rustls", "test-utils"] }
+tokio = { version = "1", features = ["macros", "rt"] }
