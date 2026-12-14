@@ -7,6 +7,7 @@ pub mod context;
 pub mod infer;
 pub mod prompt;
 pub mod store;
+pub mod tui;
 pub mod tool;
 
 pub use config::{Config, ConfigError};
