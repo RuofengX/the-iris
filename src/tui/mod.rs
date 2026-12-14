@@ -556,7 +556,15 @@ fn assistant_block(answer: &str) -> Vec<Line<'static>> {
     lines
         .into_iter()
         .enumerate()
-        .map(|(index, line)| if index == 0 { line } else { gutter(line, "  ") })
+        .map(|(index, line)| {
+            if index == 0 {
+                return line;
+            }
+            // 模型输出只缩进，不加沟槽。
+            let mut spans = vec![Span::raw("  ")];
+            spans.extend(line.spans);
+            Line::from(spans)
+        })
         .collect()
 }
 
