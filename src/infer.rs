@@ -24,12 +24,23 @@
 //! - 步数上限一定存在。没有上限的工具循环是事故。
 //! - 推理不写隐藏状态。`Inference` 持有 `Context`，`run()` 前后是同一个对象，
 //!   没有第二份消息副本。
+//!
+//! # 流式
+//!
+//! 模型调用走 rig 的流式入口。`run_streaming` 一边读流一边把 [`InferEvent`]
+//! 推给回调，`run` 是空回调的特例，两者语义完全相同。
+//!
+//! - 事件只用于显示。上下文仍然在每一步结束时整块写入，与一次性路径一致。
+//! - 一次 `Ok` 返回恰好推一条 `Finished`，且它是最后一条。出错时没有 `Finished`。
+//! - 工具调用只在流结束后统一执行。参数分片只用于显示，执行取流里已解析的定稿。
 
+use futures::StreamExt;
 use rig_core::completion::message::{StopReason, ToolCall, ToolResult};
 use rig_core::completion::{
     AssistantContent, AssistantMessage, CompletionRequest, Message, ToolDefinition, Usage,
 };
 use rig_core::operation::Completion;
+use rig_core::streaming::{Item, PartKind, StreamEvent};
 use rig_core::tool::{DynamicTool, ToolExecutionError, ToolResult as DispatchResult};
 use rig_core::{DynModel, ProviderError};
 use thiserror::Error;
@@ -141,6 +152,41 @@ impl Run {
     }
 }
 
+/// 推理过程中推给界面的事件。
+///
+/// 事件只是通知，不改变推理行为。界面按需显示，不认识的变体直接忽略。
+///
+/// 一次 `run_streaming` 调用里 `Finished` 恰好出现一次，并且是最后一条事件。
+/// 出错时没有 `Finished`，错误从返回值给出。
+#[derive(Debug, Clone, PartialEq)]
+pub enum InferEvent {
+    /// 一步开始。`step` 从 0 起。
+    StepStarted { step: usize },
+    /// 回答文本增量。片段可能带换行，也可能为空以外的任意长度。
+    Text { delta: String },
+    /// 思考增量。
+    Reasoning { delta: String },
+    /// 工具调用开始，名字已定。定稿时的名字以 `ToolCallFinished` 为准。
+    ToolCallStarted { name: String },
+    /// 工具调用参数增量，原始 JSON 片段，只用于显示。
+    ///
+    /// 片段不带调用 id。一步里有多个调用时，不同调用的片段会交错到达，
+    /// 无法按事件自身区分归属。要拼装完整参数请用 `ToolCallFinished`。
+    ToolCallArguments { delta: String },
+    /// 工具调用定稿，参数已解析成对象。
+    ToolCallFinished { call: ToolCall },
+    /// 一步结束。`usage` 只是这一步的用量。
+    StepFinished {
+        step: usize,
+        stop: StopReason,
+        usage: Usage,
+    },
+    /// 一个工具执行完毕，结果已写回上下文。
+    ToolFinished { name: String, failed: bool },
+    /// 整次推理结束。`usage` 是全程累计的。
+    Finished { end: End, usage: Usage },
+}
+
 /// 推理失败的原因。
 #[derive(Debug, Error)]
 pub enum InferError {
@@ -248,14 +294,34 @@ impl<S: TextStore> Inference<S> {
     /// 跑一次推理，把每一步都写回自己的上下文。
     ///
     /// 返回过程记录。上下文在返回前已经含有全部新消息，无论结束方式如何。
+    ///
+    /// 不关心中间状态时用它。它等价于空回调的
+    /// [`run_streaming`](Self::run_streaming)。
     pub async fn run(&mut self) -> Result<Run, InferError> {
+        self.run_streaming(|_| {}).await
+    }
+
+    /// 跑一次推理，一边跑一边把事件推给 `on_event`。
+    ///
+    /// 语义与 [`run`](Self::run) 完全相同：上下文在返回前已含全部新消息，
+    /// 返回同一个过程记录。区别只是多了一条事件通道。
+    ///
+    /// 事件在调用者线程上同步推送，回调里不要长时间阻塞，否则会拖慢读流。
+    /// 要跨线程显示，就在回调里往通道发送。
+    pub async fn run_streaming<F>(&mut self, mut on_event: F) -> Result<Run, InferError>
+    where
+        F: FnMut(InferEvent) + Send,
+    {
         // 幂等：上下文末尾已经是回答，就不再请求模型。
         if already_answered(&self.context)? {
-            return Ok(Run {
-                steps: Vec::new(),
-                usage: Usage::default(),
-                end: End::AlreadyAnswered,
-            });
+            return Ok(emit_finished(
+                Run {
+                    steps: Vec::new(),
+                    usage: Usage::default(),
+                    end: End::AlreadyAnswered,
+                },
+                &mut on_event,
+            ));
         }
 
         let mut run = Run {
@@ -264,9 +330,46 @@ impl<S: TextStore> Inference<S> {
             end: End::Answer,
         };
 
-        for _ in 0..self.max_steps {
-            let response = self.model.call(self.request()).await?;
-            run.usage += response.usage;
+        for step in 0..self.max_steps {
+            on_event(InferEvent::StepStarted { step });
+
+            // 流只用于显示。定稿、用量、来源都从结束帧取，与一次性路径同源。
+            let mut stream = self.model.stream(self.request())?;
+            while let Some(item) = stream.next().await {
+                match item? {
+                    Item::Event(StreamEvent::Text { text, .. }) => {
+                        on_event(InferEvent::Text { delta: text });
+                    }
+                    Item::Event(StreamEvent::Reasoning { text, .. }) => {
+                        on_event(InferEvent::Reasoning { delta: text });
+                    }
+                    Item::Event(StreamEvent::Start {
+                        kind: PartKind::ToolCall,
+                        name: Some(name),
+                        ..
+                    }) => {
+                        on_event(InferEvent::ToolCallStarted {
+                            name: name.as_str().to_owned(),
+                        });
+                    }
+                    Item::Event(StreamEvent::Arguments { json, .. }) => {
+                        on_event(InferEvent::ToolCallArguments { delta: json });
+                    }
+                    Item::Event(StreamEvent::End {
+                        content: AssistantContent::ToolCall(call),
+                        ..
+                    }) => {
+                        on_event(InferEvent::ToolCallFinished { call });
+                    }
+                    // 厂商私有载荷，rig 不建模，界面也不用。
+                    Item::Unknown(_) => {}
+                    // 其余事件：各 part 的开合与图片、原生块，界面不用。
+                    Item::Event(_) => {}
+                }
+            }
+            let response = stream.finish().await?;
+            let step_usage = response.usage;
+            run.usage += step_usage;
 
             let stop = response.stop();
             let reply = response.choice;
@@ -278,6 +381,12 @@ impl<S: TextStore> Inference<S> {
                 .with_stop(stop.clone());
             self.context.push(Message::Assistant(assistant)).await;
 
+            on_event(InferEvent::StepFinished {
+                step,
+                stop: stop.clone(),
+                usage: step_usage,
+            });
+
             if stop.is_failure() {
                 run.end = End::Failed(stop.clone());
                 run.steps.push(Step {
@@ -285,7 +394,7 @@ impl<S: TextStore> Inference<S> {
                     stop,
                     tools: Vec::new(),
                 });
-                return Ok(run);
+                return Ok(emit_finished(run, &mut on_event));
             }
 
             if calls.is_empty() {
@@ -295,7 +404,7 @@ impl<S: TextStore> Inference<S> {
                     stop,
                     tools: Vec::new(),
                 });
-                return Ok(run);
+                return Ok(emit_finished(run, &mut on_event));
             }
 
             if self.tools.is_empty() {
@@ -305,7 +414,7 @@ impl<S: TextStore> Inference<S> {
                     stop,
                     tools: Vec::new(),
                 });
-                return Ok(run);
+                return Ok(emit_finished(run, &mut on_event));
             }
 
             let mut results = Vec::with_capacity(calls.len());
@@ -316,6 +425,12 @@ impl<S: TextStore> Inference<S> {
             self.context
                 .push(Message::tool_results(results.clone()))
                 .await;
+            for result in &results {
+                on_event(InferEvent::ToolFinished {
+                    name: result.name.as_str().to_owned(),
+                    failed: result.is_error,
+                });
+            }
             run.steps.push(Step {
                 reply,
                 stop,
@@ -324,7 +439,7 @@ impl<S: TextStore> Inference<S> {
         }
 
         run.end = End::MaxSteps;
-        Ok(run)
+        Ok(emit_finished(run, &mut on_event))
     }
 
     /// 按当前上下文拼一个请求。
@@ -361,6 +476,15 @@ impl<S: TextStore> Inference<S> {
     }
 }
 
+/// 推最后一条事件，然后把记录交回。
+fn emit_finished(run: Run, on_event: &mut impl FnMut(InferEvent)) -> Run {
+    on_event(InferEvent::Finished {
+        end: run.end.clone(),
+        usage: run.usage,
+    });
+    run
+}
+
 /// 上下文能不能立刻推理。返回 true 表示已经有回答，这次不用跑。
 fn already_answered<S: TextStore>(ctx: &Context<S>) -> Result<bool, InferError> {
     match ctx.messages().last() {
@@ -393,8 +517,8 @@ fn join<'a>(
 #[cfg(test)]
 mod tests {
     use rig_core::completion::message::{ToolName, ToolResultContent};
-    use rig_core::completion::{AssistantContent, Message, Usage};
-    use rig_core::test_utils::{MOCK_PROVIDER, MockCompletionModel, MockTurn};
+    use rig_core::completion::{Message, Usage};
+    use rig_core::test_utils::{MOCK_PROVIDER, MockCompletionModel, MockStreamEvent};
     use rig_core::tool::{ToolExecutionError, ToolOutput};
     use rig_core::wasm_compat::WasmBoxedFuture;
     use serde_json::json;
@@ -438,9 +562,55 @@ mod tests {
             .total_tokens(15)
     }
 
+    /// 一轮流式回复：给定事件后面补一个结束帧，用量可以指定。
+    fn ending_with(mut events: Vec<MockStreamEvent>, usage: Usage) -> Vec<MockStreamEvent> {
+        events.push(MockStreamEvent::final_response(usage));
+        events
+    }
+
+    /// 一轮流式回复，用量全空。
+    fn turn(events: impl IntoIterator<Item = MockStreamEvent>) -> Vec<MockStreamEvent> {
+        ending_with(events.into_iter().collect(), Usage::default())
+    }
+
+    /// 测试用：跑一次推理并收集全部事件。
+    async fn go_streaming<S: TextStore>(
+        mut inference: Inference<S>,
+    ) -> (Run, Context<S>, Vec<InferEvent>) {
+        let mut events = Vec::new();
+        let run = inference
+            .run_streaming(|event| events.push(event))
+            .await
+            .expect("推理不该失败");
+        (run, inference.into_context(), events)
+    }
+
+    /// 事件里某一类的全部载荷。
+    fn pick<'a, T>(
+        events: &'a [InferEvent],
+        pick_one: impl Fn(&'a InferEvent) -> Option<T>,
+    ) -> Vec<T> {
+        events.iter().filter_map(pick_one).collect()
+    }
+
+    fn texts(events: &[InferEvent]) -> Vec<&str> {
+        pick(events, |event| match event {
+            InferEvent::Text { delta } => Some(delta.as_str()),
+            _ => None,
+        })
+    }
+
+    fn finished(events: &[InferEvent]) -> Vec<(End, Usage)> {
+        pick(events, |event| match event {
+            InferEvent::Finished { end, usage } => Some((end.clone(), *usage)),
+            _ => None,
+        })
+    }
+
     #[tokio::test]
     async fn 一次回答() {
-        let model = MockCompletionModel::text("你好。");
+        let model =
+            MockCompletionModel::from_stream_turns([turn([MockStreamEvent::text("你好。")])]);
         let (run, ctx) = go(Inference::new(
             model,
             Context::from_messages([Message::user("你好")]).await,
@@ -456,9 +626,13 @@ mod tests {
 
     #[tokio::test]
     async fn 工具调用后继续() {
-        let model = MockCompletionModel::from_turns([
-            MockTurn::tool_call("call_1", "add", json!({"a": 1, "b": 2})),
-            MockTurn::text("等于 3。"),
+        let model = MockCompletionModel::from_stream_turns([
+            turn([MockStreamEvent::tool_call(
+                "call_1",
+                "add",
+                json!({"a": 1, "b": 2}),
+            )]),
+            turn([MockStreamEvent::text("等于 3。")]),
         ]);
         let (run, ctx) = go(Inference::new(
             model,
@@ -486,9 +660,13 @@ mod tests {
 
     #[tokio::test]
     async fn 第二次请求带上了工具结果() {
-        let model = MockCompletionModel::from_turns([
-            MockTurn::tool_call("call_1", "add", json!({"a": 1, "b": 2})),
-            MockTurn::text("好"),
+        let model = MockCompletionModel::from_stream_turns([
+            turn([MockStreamEvent::tool_call(
+                "call_1",
+                "add",
+                json!({"a": 1, "b": 2}),
+            )]),
+            turn([MockStreamEvent::text("好")]),
         ]);
         let context = Context::from_messages([Message::user("加")]).await;
 
@@ -504,9 +682,9 @@ mod tests {
 
     #[tokio::test]
     async fn 工具失败回填而不中断() {
-        let model = MockCompletionModel::from_turns([
-            MockTurn::tool_call("call_1", "add", json!({"a": 1})),
-            MockTurn::text("参数不全。"),
+        let model = MockCompletionModel::from_stream_turns([
+            turn([MockStreamEvent::tool_call("call_1", "add", json!({"a": 1}))]),
+            turn([MockStreamEvent::text("参数不全。")]),
         ]);
         let (run, ctx) = go(Inference::new(
             model,
@@ -526,9 +704,9 @@ mod tests {
 
     #[tokio::test]
     async fn 未注册的工具也回填() {
-        let model = MockCompletionModel::from_turns([
-            MockTurn::tool_call("call_1", "multiply", json!({})),
-            MockTurn::text("没有这个工具。"),
+        let model = MockCompletionModel::from_stream_turns([
+            turn([MockStreamEvent::tool_call("call_1", "multiply", json!({}))]),
+            turn([MockStreamEvent::text("没有这个工具。")]),
         ]);
         let (run, _ctx) = go(Inference::new(
             model,
@@ -543,8 +721,12 @@ mod tests {
 
     #[tokio::test]
     async fn 步数上限挡住无限循环() {
-        let model = MockCompletionModel::from_turns(std::iter::repeat_n(
-            MockTurn::tool_call("call_1", "add", json!({"a": 1, "b": 2})),
+        let model = MockCompletionModel::from_stream_turns(std::iter::repeat_n(
+            turn([MockStreamEvent::tool_call(
+                "call_1",
+                "add",
+                json!({"a": 1, "b": 2}),
+            )]),
             5,
         ));
         let (run, ctx) = go(Inference::new(
@@ -564,9 +746,9 @@ mod tests {
 
     #[tokio::test]
     async fn 没有工具却要调工具() {
-        let model = MockCompletionModel::from_turns([MockTurn::from_contents([
-            AssistantContent::tool_call("call_1", ToolName::new("add").unwrap(), json!({})),
-            AssistantContent::text("先算"),
+        let model = MockCompletionModel::from_stream_turns([turn([
+            MockStreamEvent::text("先算"),
+            MockStreamEvent::tool_call("call_1", "add", json!({})),
         ])]);
         let (run, ctx) = go(Inference::new(
             model,
@@ -583,9 +765,9 @@ mod tests {
 
     #[tokio::test]
     async fn 思考块保留并可重放() {
-        let model = MockCompletionModel::from_turns([MockTurn::from_contents([
-            AssistantContent::reasoning("先想一下。"),
-            AssistantContent::text("答"),
+        let model = MockCompletionModel::from_stream_turns([turn([
+            MockStreamEvent::reasoning("先想一下。"),
+            MockStreamEvent::text("答"),
         ])]);
         let (run, ctx) = go(Inference::new(
             model,
@@ -601,34 +783,49 @@ mod tests {
 
     #[tokio::test]
     async fn 已经有回答时直接退出() {
-        let model = MockCompletionModel::text("不该被调用");
+        let model =
+            MockCompletionModel::from_stream_turns([turn([MockStreamEvent::text("不该被调用")])]);
         let context: Context =
             Context::from_messages([Message::user("问"), Message::assistant("答")]).await;
         let mut inference = Inference::new(model.clone(), context);
+        let mut events = Vec::new();
 
-        let run = inference.run().await.unwrap();
+        let run = inference
+            .run_streaming(|event| events.push(event))
+            .await
+            .unwrap();
 
         assert_eq!(run.end, End::AlreadyAnswered);
         assert!(run.steps.is_empty());
         assert_eq!(model.requests().len(), 0, "幂等时不该请求模型");
         assert_eq!(inference.context().len(), 2, "上下文原样不动");
+        // 幂等也推一条结束事件，界面不必分辨两种返回路。
+        assert_eq!(
+            events,
+            vec![InferEvent::Finished {
+                end: End::AlreadyAnswered,
+                usage: Usage::default(),
+            }]
+        );
     }
 
     #[tokio::test]
     async fn 空上下文与缺提示都报错() {
-        let mut empty: Inference = Inference::new(MockCompletionModel::text("x"), Context::new());
+        let model = MockCompletionModel::from_stream_turns([turn([MockStreamEvent::text("x")])]);
+        let mut empty: Inference = Inference::new(model.clone(), Context::new());
         let error = empty.run().await.unwrap_err();
         assert!(matches!(error, InferError::EmptyContext));
 
         let system_only: Context = Context::from_messages([Message::system("规则")]).await;
-        let mut system_only = Inference::new(MockCompletionModel::text("x"), system_only);
+        let mut system_only = Inference::new(model, system_only);
         let error = system_only.run().await.unwrap_err();
         assert!(matches!(error, InferError::MissingPrompt));
     }
 
     #[tokio::test]
     async fn 模型失败向上报() {
-        let model = MockCompletionModel::from_turns([MockTurn::error("厂商拒绝了")]);
+        let model =
+            MockCompletionModel::from_stream_turns([vec![MockStreamEvent::error("厂商拒绝了")]]);
         let context: Context = Context::from_messages([Message::user("问")]).await;
 
         let mut inference = Inference::new(model, context);
@@ -641,9 +838,16 @@ mod tests {
 
     #[tokio::test]
     async fn 用量累加() {
-        let model = MockCompletionModel::from_turns([
-            MockTurn::tool_call("call_1", "add", json!({"a": 1, "b": 2})).with_usage(usage()),
-            MockTurn::text("3").with_usage(usage()),
+        let model = MockCompletionModel::from_stream_turns([
+            ending_with(
+                vec![MockStreamEvent::tool_call(
+                    "call_1",
+                    "add",
+                    json!({"a": 1, "b": 2}),
+                )],
+                usage(),
+            ),
+            ending_with(vec![MockStreamEvent::text("3")], usage()),
         ]);
         let (run, _ctx) = go(Inference::new(
             model,
@@ -661,10 +865,7 @@ mod tests {
     /// 回复的来源要跟着写进上下文，否则厂商原生块无法重放。
     #[tokio::test]
     async fn 来源写进上下文() {
-        let model =
-            MockCompletionModel::from_turns([MockTurn::from_contents([AssistantContent::text(
-                "答",
-            )])]);
+        let model = MockCompletionModel::from_stream_turns([turn([MockStreamEvent::text("答")])]);
         let context = Context::from_messages([Message::user("问")]).await;
 
         let (_, ctx) = go(Inference::new(model, context)).await;
@@ -678,5 +879,154 @@ mod tests {
             }
             other => panic!("期望回答消息，实得 {other:?}"),
         }
+    }
+
+    /// 增量拼起来就是终稿。界面不需要另存一份回答。
+    #[tokio::test]
+    async fn 文本增量拼起来等于回答() {
+        let model = MockCompletionModel::from_stream_turns([turn([
+            MockStreamEvent::text("你"),
+            MockStreamEvent::text("好"),
+            MockStreamEvent::text("。"),
+        ])]);
+        let context = Context::from_messages([Message::user("问")]).await;
+
+        let (run, _ctx, events) = go_streaming(Inference::new(model, context)).await;
+
+        let joined: String = texts(&events).concat();
+        assert_eq!(joined, "你好。");
+        assert_eq!(Some(joined), run.answer());
+    }
+
+    /// 分片的工具调用只定稿一次，参数已解析成对象。
+    #[tokio::test]
+    async fn 分片工具调用只定稿一次() {
+        let model = MockCompletionModel::from_stream_turns([
+            turn([
+                MockStreamEvent::tool_call_name_delta("call_1", "add"),
+                MockStreamEvent::tool_call_arguments_delta("call_1", "{\"a\": 1,"),
+                MockStreamEvent::tool_call_arguments_delta("call_1", " \"b\": 2}"),
+                MockStreamEvent::tool_call_end("call_1"),
+            ]),
+            turn([MockStreamEvent::text("3")]),
+        ]);
+
+        let (run, _ctx, events) = go_streaming(
+            Inference::new(model, Context::from_messages([Message::user("加")]).await)
+                .with_tools([adder()]),
+        )
+        .await;
+
+        assert_eq!(
+            pick(&events, |event| match event {
+                InferEvent::ToolCallStarted { name } => Some(name.clone()),
+                _ => None,
+            }),
+            vec!["add".to_string()]
+        );
+
+        let deltas: String = pick(&events, |event| match event {
+            InferEvent::ToolCallArguments { delta } => Some(delta.as_str()),
+            _ => None,
+        })
+        .concat();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&deltas).unwrap(),
+            json!({"a": 1, "b": 2})
+        );
+
+        let calls = pick(&events, |event| match event {
+            InferEvent::ToolCallFinished { call } => Some(call.clone()),
+            _ => None,
+        });
+        assert_eq!(calls.len(), 1, "分片只应该定稿一次：{events:?}");
+        assert_eq!(calls[0].function.name.as_str(), "add");
+        assert_eq!(
+            serde_json::Value::Object(calls[0].function.arguments.clone()),
+            json!({"a": 1, "b": 2})
+        );
+        assert_eq!(run.end, End::Answer);
+    }
+
+    /// 两步推理：步结束两次，总结束一次，用量一致。
+    #[tokio::test]
+    async fn 两步推理的步结束与总结束() {
+        let model = MockCompletionModel::from_stream_turns([
+            ending_with(
+                vec![MockStreamEvent::tool_call(
+                    "call_1",
+                    "add",
+                    json!({"a": 1, "b": 2}),
+                )],
+                usage(),
+            ),
+            ending_with(vec![MockStreamEvent::text("3")], usage()),
+        ]);
+
+        let (run, _ctx, events) = go_streaming(
+            Inference::new(model, Context::from_messages([Message::user("加")]).await)
+                .with_tools([adder()]),
+        )
+        .await;
+
+        assert_eq!(
+            pick(&events, |event| match event {
+                InferEvent::StepStarted { step } => Some(*step),
+                _ => None,
+            }),
+            vec![0, 1]
+        );
+        assert_eq!(
+            pick(&events, |event| match event {
+                InferEvent::StepFinished { step, .. } => Some(*step),
+                _ => None,
+            }),
+            vec![0, 1]
+        );
+        assert_eq!(
+            pick(&events, |event| match event {
+                InferEvent::ToolFinished { name, failed } => Some((name.clone(), *failed)),
+                _ => None,
+            }),
+            vec![("add".to_string(), false)]
+        );
+
+        let ends = finished(&events);
+        assert_eq!(ends.len(), 1, "总结束只能推一次：{events:?}");
+        assert_eq!(ends[0].0, End::Answer);
+        assert_eq!(ends[0].1, run.usage);
+        assert_eq!(run.usage.total_tokens, Some(30));
+        assert_eq!(
+            events.last(),
+            Some(&InferEvent::Finished {
+                end: End::Answer,
+                usage: run.usage,
+            })
+        );
+    }
+
+    /// 流没有收尾帧：报模型错误，上下文不新增助手消息。
+    #[tokio::test]
+    async fn 流没有收尾时报错且不写回上下文() {
+        let model = MockCompletionModel::from_stream_turns([vec![MockStreamEvent::text("半截")]]);
+        let context: Context = Context::from_messages([Message::user("问")]).await;
+        let mut inference = Inference::new(model, context);
+        let mut events = Vec::new();
+
+        let error = inference
+            .run_streaming(|event| events.push(event))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, InferError::Model(_)), "实得 {error:?}");
+        assert_eq!(inference.context().len(), 1);
+        assert!(
+            !inference
+                .context()
+                .messages()
+                .iter()
+                .any(|message| matches!(message, Message::Assistant(_)))
+        );
+        assert!(finished(&events).is_empty(), "出错时不推总结束：{events:?}");
     }
 }

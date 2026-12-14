@@ -2867,6 +2867,7 @@ name = "the-iris"
 version = "0.1.0"
 dependencies = [
  "crossterm",
+ "futures",
  "http",
  "pty-process",
  "ratatui",
