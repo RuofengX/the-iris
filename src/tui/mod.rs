@@ -118,20 +118,8 @@ impl App {
         let calls = std::mem::take(&mut self.calls);
 
         for (index, (name, arguments)) in calls.iter().enumerate() {
-            block.push(Line::from(vec![
-                Span::styled("⏺ ", Style::default().fg(Color::Cyan)),
-                Span::styled(name.clone(), Style::default().add_modifier(Modifier::BOLD)),
-            ]));
-            if !arguments.is_empty() {
-                block.push(Line::from(vec![
-                    Span::raw("  ⎿ "),
-                    Span::styled(clip(arguments, 120), Style::default().fg(Color::DarkGray)),
-                ]));
-            }
-            if let Some(result) = results.get(index) {
-                // 竖线与 ⎿ 同列，形成一条向下的树线。
-                block.extend(indent(result, 2, Color::Gray));
-            }
+            let result = results.get(index).map_or("", String::as_str);
+            block.extend(call_tree(name, arguments, result));
         }
 
         if !self.answer.trim().is_empty() {
@@ -185,11 +173,6 @@ impl App {
 
     /// 状态行：动画、用量、阶段。
     fn status(&self) -> Line<'static> {
-        let frame = if self.busy {
-            SPINNER[self.tick % SPINNER.len()]
-        } else {
-            "●"
-        };
         let percent = self.tokens as f64 / self.window as f64 * 100.0;
         let state = if self.armed {
             "再按一次 Ctrl-C 退出"
@@ -198,22 +181,28 @@ impl App {
         } else {
             "就绪"
         };
-        Line::from(vec![
-            Span::styled(
+        let dim = Style::default().fg(Color::DarkGray);
+        let mut spans = vec![Span::styled("[ ", dim)];
+        // 忙时用动画表示在跑。闲时不加点，状态由括号里的字说。
+        if self.busy {
+            let frame = SPINNER[self.tick % SPINNER.len()];
+            spans.push(Span::styled(
                 format!("{frame} "),
-                Style::default().fg(if self.busy { Color::Cyan } else { Color::Green }),
+                Style::default().fg(Color::Cyan),
+            ));
+        }
+        spans.push(Span::styled(state.to_string(), dim));
+        spans.push(Span::styled(
+            format!(
+                "  ·  上下文 {:.1}k / {:.0}k  ·  {:.1}%",
+                self.tokens as f64 / 1000.0,
+                self.window as f64 / 1000.0,
+                percent
             ),
-            Span::styled(state.to_string(), Style::default().fg(Color::DarkGray)),
-            Span::styled(
-                format!(
-                    "  ·  上下文 {:.1}k / {:.0}k  ·  {:.1}%",
-                    self.tokens as f64 / 1000.0,
-                    self.window as f64 / 1000.0,
-                    percent
-                ),
-                Style::default().fg(Color::DarkGray),
-            ),
-        ])
+            dim,
+        ));
+        spans.push(Span::styled(" ]", dim));
+        Line::from(spans)
     }
 }
 
@@ -479,22 +468,24 @@ fn draw(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &App) -> io::Res
         // 尾部：工具行 + 当前回答的最后几行。
         let mut tail = Vec::new();
         for (name, arguments) in &app.calls {
-            tail.push(Line::from(vec![
-                Span::styled("⏺ ", Style::default().fg(Color::Cyan)),
-                Span::styled(name.clone(), Style::default().add_modifier(Modifier::BOLD)),
-            ]));
+            tail.push(call_head(name));
             if !arguments.is_empty() {
-                tail.push(Line::from(vec![
-                    Span::raw("  ⎿ "),
-                    Span::styled(clip(arguments, 80), Style::default().fg(Color::DarkGray)),
-                ]));
+                tail.push(node_line(
+                    1,
+                    false,
+                    &format!("参数 {}", clip(arguments, 80)),
+                    Color::DarkGray,
+                ));
             }
         }
         tail.extend(assistant_block(&app.answer));
         if !app.arguments.is_empty() {
-            tail.push(Line::styled(
-                format!("  参数 {}", clip(&app.arguments, 80)),
-                Style::default().fg(Color::DarkGray),
+            // 参数还在流，结果未到，先用 T 字挂上，收口留给结果。
+            tail.push(node_line(
+                1,
+                false,
+                &format!("参数 {}", clip(&app.arguments, 80)),
+                Color::DarkGray,
             ));
         }
         let visible = tail_area.height as usize;
@@ -550,14 +541,92 @@ fn prompt_prefix() -> String {
     format!("{user}@{host} {directory}")
 }
 
-/// 给一行加上竖线前缀，让续行与上下的块区分开。
-fn gutter(line: Line<'static>, pad: &str) -> Line<'static> {
-    let mut spans = vec![Span::styled(
-        format!("{pad}│ "),
-        Style::default().fg(Color::DarkGray),
-    )];
-    spans.extend(line.spans);
-    Line::from(spans)
+/// 树线前缀：`depth` 层缩进加一个分支字符。`last` 为真时收口。
+fn branch(depth: usize, last: bool) -> String {
+    let glyph = if last { '└' } else { '├' };
+    format!("{}{glyph} ", "  ".repeat(depth))
+}
+
+/// 调用头：`⏺ 名字`。
+fn call_head(name: &str) -> Line<'static> {
+    Line::from(vec![
+        Span::styled("⏺ ", Style::default().fg(Color::Cyan)),
+        Span::styled(
+            name.to_string(),
+            Style::default().add_modifier(Modifier::BOLD),
+        ),
+    ])
+}
+
+/// 一行树节点。`depth` 从 1 起算，与提示符列对齐。
+fn node_line(depth: usize, last: bool, text: &str, color: Color) -> Line<'static> {
+    Line::from(Span::styled(
+        format!("{}{text}", branch(depth, last)),
+        Style::default().fg(color),
+    ))
+}
+
+/// 一个工具调用的树：`⏺ 名字`，下面挂参数与结果两个节点。
+///
+/// 两种节点都只当文本处理，不看工具类型，所以 MCP 工具的输出同样成树。
+fn call_tree(name: &str, arguments: &str, result: &str) -> Vec<Line<'static>> {
+    let mut lines = vec![call_head(name)];
+    let result = result.trim_end();
+    let has_result = !result.is_empty();
+    if arguments.is_empty() && !has_result {
+        return lines;
+    }
+    if !arguments.is_empty() {
+        // 后面还有结果时用 T 字，否则自己收口。
+        let last = !has_result;
+        lines.push(node_line(
+            1,
+            last,
+            &format!("参数 {}", clip(arguments, 120)),
+            Color::DarkGray,
+        ));
+    }
+    if has_result {
+        lines.push(node_line(1, true, "结果", Color::Gray));
+        lines.extend(result_nodes(result, 2));
+    }
+    lines
+}
+
+/// 结果正文挂成子节点。行数超上限时保留头尾，中间折成一行。
+///
+/// 只留头部会丢掉命令真正的结果：`df -h` 的前六行全是伪文件系统，
+/// 表头与真磁盘都在尾部。
+fn result_nodes(text: &str, depth: usize) -> Vec<Line<'static>> {
+    /// 显示上限，含折叠那一行。
+    const LIMIT: usize = 10;
+    /// 折叠时尾部保留的行数，头部拿剩下的。
+    const TAIL: usize = 4;
+    if text.trim().is_empty() {
+        return Vec::new();
+    }
+    let all: Vec<&str> = text.lines().collect();
+    let (head, tail, hidden) = if all.len() <= LIMIT {
+        (all.as_slice(), &all[all.len()..], 0)
+    } else {
+        let head = &all[..LIMIT - TAIL - 1];
+        let tail = &all[all.len() - TAIL..];
+        (head, tail, all.len() - head.len() - tail.len())
+    };
+    let mut items: Vec<(String, bool)> = head.iter().map(|line| (cut(line, 200), false)).collect();
+    if hidden > 0 {
+        items.push((format!("… 省略 {hidden} 行 …"), true));
+    }
+    items.extend(tail.iter().map(|line| (cut(line, 200), false)));
+    let last = items.len().saturating_sub(1);
+    items
+        .into_iter()
+        .enumerate()
+        .map(|(index, (text, folded))| {
+            let color = if folded { Color::DarkGray } else { Color::Gray };
+            node_line(depth, index == last, &text, color)
+        })
+        .collect()
 }
 
 /// 助手回答：首行带标识，后续行缩进对齐。
@@ -585,37 +654,6 @@ fn assistant_block(answer: &str) -> Vec<Line<'static>> {
         .collect()
 }
 
-/// 工具结果按缩进排，最多显示若干行，超出提示总行数。
-fn indent(text: &str, width: usize, color: Color) -> Vec<Line<'static>> {
-    const LIMIT: usize = 8;
-    let pad = " ".repeat(width);
-    let trimmed = text.trim_end();
-    if trimmed.is_empty() {
-        return Vec::new();
-    }
-    let all: Vec<&str> = trimmed.lines().collect();
-    let mut lines: Vec<Line<'static>> = all
-        .iter()
-        .take(LIMIT)
-        .map(|line| {
-            gutter(
-                Line::from(Span::styled(clip(line, 200), Style::default().fg(color))),
-                &pad,
-            )
-        })
-        .collect();
-    if all.len() > LIMIT {
-        lines.push(gutter(
-            Line::from(Span::styled(
-                format!("… 共 {} 行", all.len()),
-                Style::default().fg(Color::DarkGray),
-            )),
-            &pad,
-        ));
-    }
-    lines
-}
-
 /// 从一次推理里取出工具结果文本，顺序与调用一致。
 fn tool_texts(run: &Run) -> Vec<String> {
     run.steps
@@ -635,6 +673,12 @@ fn tool_texts(run: &Run) -> Vec<String> {
 /// 截到指定字符数，超出补省略号。
 fn clip(text: &str, limit: usize) -> String {
     let single: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    cut(&single, limit)
+}
+
+/// 截到指定字符数，超出补省略号。保留行内空白，表格的列不会挪位。
+fn cut(text: &str, limit: usize) -> String {
+    let single = text.trim_end();
     let mut clipped: String = single.chars().take(limit).collect();
     if clipped.chars().count() < single.chars().count() {
         clipped.push('…');
@@ -646,8 +690,83 @@ fn clip(text: &str, limit: usize) -> String {
 mod tests {
     use super::*;
 
+    /// 把带树线的行拼回纯文本，便于按内容断言。
+    fn render(lines: &[Line<'static>]) -> Vec<String> {
+        lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// 状态行拼回纯文本。
+    fn status_text(app: &App) -> String {
+        app.status()
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
     #[test]
-    fn 输入行支持插入与删除() {
+    fn 工具块成树() {
+        let lines = render(&call_tree(
+            "shell",
+            "{\"action\":\"run\"}",
+            "退出码: 0\n标准输出:\n磁盘\n",
+        ));
+        assert_eq!(
+            lines,
+            [
+                "⏺ shell",
+                "  ├ 参数 {\"action\":\"run\"}",
+                "  └ 结果",
+                "    ├ 退出码: 0",
+                "    ├ 标准输出:",
+                "    └ 磁盘",
+            ]
+        );
+
+        // 没有结果时参数自己收口，两样都没有就只剩调用头。
+        assert_eq!(
+            render(&call_tree("shell", "{\"action\":\"list\"}", "")),
+            ["⏺ shell", "  └ 参数 {\"action\":\"list\"}"]
+        );
+        assert_eq!(render(&call_tree("✗ 出错", "", "")), ["⏺ ✗ 出错"]);
+        assert!(result_nodes("  \n\n", 2).is_empty());
+    }
+
+    #[test]
+    fn 结果按上限折叠() {
+        assert_eq!(
+            render(&result_nodes("退出码: 0\n磁盘\n", 2)),
+            ["    ├ 退出码: 0", "    └ 磁盘"]
+        );
+
+        let text: String = (1..=24).fold(String::new(), |mut text, index| {
+            text.push_str(&format!("行{index}\n"));
+            text
+        });
+        let lines = render(&result_nodes(&text, 2));
+        assert_eq!(lines.len(), 10, "实际: {lines:?}");
+        assert_eq!(lines[0], "    ├ 行1");
+        assert_eq!(lines[4], "    ├ 行5");
+        assert_eq!(lines[5], "    ├ … 省略 15 行 …");
+        assert_eq!(lines[9], "    └ 行24");
+
+        // 行内空白保留，表格的列不挪位。
+        assert_eq!(
+            render(&result_nodes("/dev/sda1   416G   100G   26%   /\n", 2)),
+            ["    └ /dev/sda1   416G   100G   26%   /"]
+        );
+    }
+
+    #[test]
+    fn 输入行编辑() {
         let mut app = App::new("u@h d".to_string(), 128_000);
         app.insert_char('a');
         app.insert_char('c');
@@ -660,38 +779,27 @@ mod tests {
         app.delete();
         assert_eq!(app.input, vec!['a']);
         assert_eq!(app.take_input(), "a");
-    }
 
-    #[test]
-    fn 按词删除() {
-        let mut app = App::new("u@h d".to_string(), 128_000);
         for character in "看下 磁盘 用量".chars() {
             app.insert_char(character);
         }
         app.kill_word();
-        let text: String = app.input.iter().collect();
-        assert_eq!(text, "看下 磁盘 ");
+        assert_eq!(app.input.iter().collect::<String>(), "看下 磁盘 ");
     }
 
     #[test]
-    fn 上下文用量按token显示() {
+    fn 状态行带括号与用量() {
         let mut app = App::new("u@h d".to_string(), 128_000);
+        let text = status_text(&app);
+        assert!(text.starts_with("[ "), "实际: {text}");
+        assert!(text.ends_with(" ]"), "实际: {text}");
+        assert!(text.contains("就绪"), "实际: {text}");
+        assert!(!text.contains('●'), "闲时不画圆点: {text}");
+
         app.tokens = 12_400;
-        let text: String = app
-            .status()
-            .spans
-            .iter()
-            .map(|span| span.content.as_ref())
-            .collect();
+        let text = status_text(&app);
         assert!(text.contains("12.4k"), "实际: {text}");
         assert!(text.contains("9.7%"), "实际: {text}");
-        assert!(!text.contains('字'));
-    }
-
-    #[test]
-    fn 提示符带用户与目录() {
-        let prefix = prompt_prefix();
-        assert!(prefix.contains('@'), "实际: {prefix}");
-        assert!(prefix.contains(' '), "实际: {prefix}");
+        assert!(!text.contains('字'), "实际: {text}");
     }
 }

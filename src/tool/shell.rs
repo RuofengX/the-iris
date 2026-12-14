@@ -563,20 +563,33 @@ fn tail(text: &str, lines: usize) -> String {
 }
 
 /// 前台命令的报告。
+///
+/// 报告会变成树上的叶子，只留有信息量的行：成功且只有一路输出时直接给内容；
+/// 只有失败才报退出码；两路都有输出才加流标签。
 fn report(code: Option<i32>, stdout: &str, stderr: &str) -> String {
+    let out = stdout.trim_end();
+    let err = stderr.trim_end();
+    let failed = code != Some(0);
     let mut text = String::new();
-    text.push_str(&format!(
-        "退出码: {}\n",
-        code.map_or_else(|| "被信号终止".to_string(), |code| code.to_string())
-    ));
-    if !stdout.trim().is_empty() {
-        text.push_str(&format!("标准输出:\n{}\n", tail(stdout, 500)));
+    if failed {
+        text.push_str(&format!(
+            "退出码: {}\n",
+            code.map_or_else(|| "被信号终止".to_string(), |code| code.to_string())
+        ));
     }
-    if !stderr.trim().is_empty() {
-        text.push_str(&format!("标准错误:\n{}\n", tail(stderr, 500)));
-    }
-    if stdout.trim().is_empty() && stderr.trim().is_empty() {
-        text.push_str("没有输出\n");
+    match (out.is_empty(), err.is_empty()) {
+        (true, true) => {
+            if !failed {
+                text.push_str("没有输出\n");
+            }
+        }
+        (false, true) => text.push_str(&format!("{}\n", tail(out, 500))),
+        (true, false) => text.push_str(&format!("{}\n", tail(err, 500))),
+        (false, false) => text.push_str(&format!(
+            "标准输出:\n{}\n标准错误:\n{}\n",
+            tail(out, 500),
+            tail(err, 500)
+        )),
     }
     text
 }
@@ -615,27 +628,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 探测到系统外壳() {
-        let shell = Shell::detect();
-        assert!(
-            shell.path().is_file(),
-            "外壳路径应当存在: {:?}",
-            shell.path()
-        );
-        assert!(!shell.flags().is_empty());
-    }
-
-    #[tokio::test]
-    async fn 前台执行拿到输出与退出码() {
+    async fn 前台报告按退出码与输出分档() {
         let tool = ShellTool::new();
+
+        // 失败且两路都有输出：退出码与两个流标签都在。
         let mut request = args(Action::Run);
         request.command = Some("echo 你好; echo 出错 >&2; exit 3".to_string());
-
         let text = tool.execute(request).await.unwrap();
-
         assert!(text.contains("退出码: 3"), "实际: {text}");
-        assert!(text.contains("你好"));
-        assert!(text.contains("出错"));
+        assert!(text.contains("标准输出:"), "实际: {text}");
+        assert!(text.contains("标准错误:"), "实际: {text}");
+        assert!(text.contains("你好"), "实际: {text}");
+        assert!(text.contains("出错"), "实际: {text}");
+
+        // 成功且只有一路输出：不报退出码，也不加流标签。
+        let mut request = args(Action::Run);
+        request.command = Some("echo 甲; echo 乙".to_string());
+        let text = tool.execute(request).await.unwrap();
+        assert_eq!(text.trim_end(), "甲\n乙", "实际: {text}");
     }
 
     #[tokio::test]

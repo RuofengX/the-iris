@@ -39,22 +39,14 @@ mod tests {
     }
 
     #[test]
-    fn 标题与段落() {
-        let text = text_of(&render("# 标题\n\n正文一句。"));
+    fn 渲染块级与行内元素() {
+        let text = text_of(&render(
+            "# 标题\n\n正文一句。\n\n- 一\n- 二\n\n```rust\nlet a = 1;\n```\n\n看 `df -h` 一眼",
+        ));
         assert!(text.contains("标题"), "实际: {text}");
-        assert!(text.contains("正文一句。"));
-    }
-
-    #[test]
-    fn 列表与代码块() {
-        let text = text_of(&render("- 一\n- 二\n\n```rust\nlet a = 1;\n```"));
+        assert!(text.contains("正文一句。"), "实际: {text}");
         assert!(text.contains('一'), "实际: {text}");
-        assert!(text.contains("let a = 1;"));
-    }
-
-    #[test]
-    fn 行内代码保留内容() {
-        let text = text_of(&render("看 `df -h` 一眼"));
+        assert!(text.contains("let a = 1;"), "实际: {text}");
         assert!(text.contains("df -h"), "实际: {text}");
     }
 }

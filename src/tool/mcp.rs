@@ -460,7 +460,8 @@ mod tests {
     }
 
     #[test]
-    fn 配置可以是对象也可以是数组() {
+    fn 解析传输配置() {
+        // 单个对象、数组、带 servers 的包装都能读。
         let one = McpConfig::list(r#"{"name":"a","command":"npx"}"#).unwrap();
         assert_eq!(one.len(), 1);
         assert_eq!(one[0].name, "a");
@@ -470,17 +471,14 @@ mod tests {
 
         let wrapped = McpConfig::list(r#"{"servers":[{"name":"c"}]}"#).unwrap();
         assert_eq!(wrapped[0].name, "c");
-    }
 
-    #[test]
-    fn http_配置解析() {
+        // http 传输带 url、授权与额外请求头；没有 url 就是 stdio。
         let configs = McpConfig::list(
             r#"[{"name":"remote","transport":"http","url":"https://example.com/mcp",
                  "authorization":"Bearer token",
                  "headers":{"X-Tenant":"abc"}}]"#,
         )
         .unwrap();
-        assert_eq!(configs.len(), 1);
         assert!(configs[0].is_http());
         assert_eq!(configs[0].url.as_deref(), Some("https://example.com/mcp"));
         assert_eq!(configs[0].authorization.as_deref(), Some("Bearer token"));

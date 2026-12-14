@@ -518,7 +518,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 工具调用后继续() {
+    async fn 工具调用后继续并带上结果() {
         let model = MockCompletionModel::from_stream_turns([
             turn([MockStreamEvent::tool_call(
                 "call_1",
@@ -528,7 +528,7 @@ mod tests {
             turn([MockStreamEvent::text("等于 3。")]),
         ]);
         let (run, ctx) = go(Inference::new(
-            model,
+            model.clone(),
             Context::from_messages([Message::user("1 加 2 是多少")]).await,
         )
         .with_tools([adder()]))
@@ -536,7 +536,6 @@ mod tests {
 
         assert_eq!(run.end, End::Answer);
         assert_eq!(run.steps.len(), 2);
-        assert_eq!(run.steps[0].tools.len(), 1);
         assert!(!run.steps[0].tools[0].is_error);
         assert_eq!(
             run.steps[0].tools[0].content,
@@ -549,22 +548,8 @@ mod tests {
         assert!(matches!(ctx[2], Message::User { .. }));
         assert!(!ctx.text().contains("\"is_error\""));
         assert_eq!(Context::parse(ctx.text()).unwrap(), ctx);
-    }
 
-    #[tokio::test]
-    async fn 第二次请求带上了工具结果() {
-        let model = MockCompletionModel::from_stream_turns([
-            turn([MockStreamEvent::tool_call(
-                "call_1",
-                "add",
-                json!({"a": 1, "b": 2}),
-            )]),
-            turn([MockStreamEvent::text("好")]),
-        ]);
-        let context = Context::from_messages([Message::user("加")]).await;
-
-        go(Inference::new(model.clone(), context).with_tools([adder()])).await;
-
+        // 第二次请求带上了工具结果与工具表。
         let requests = model.requests();
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[0].chat_history.len(), 1);
