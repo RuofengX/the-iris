@@ -5,7 +5,9 @@
 pub mod context;
 pub mod infer;
 pub mod store;
+pub mod tool;
 
 pub use context::{Context, ContextError};
 pub use infer::{DEFAULT_MAX_STEPS, End, InferError, Inference, Run, Step};
 pub use store::{FILE_FLUSH_INTERVAL, FileStore, MemoryStore, TextStore};
+pub use tool::{Shell, ShellTool, Toolbox};

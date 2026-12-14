@@ -1,0 +1,59 @@
+//! 对外工具：系统外壳，以及把外部 MCP 服务器的工具接进来。
+//!
+//! 工具：
+//! - [`ShellTool`]：调用系统自带外壳，支持前台、后台、tmux 三种运行方式。
+//!
+//! 沙箱、系统调用限制这类边界不在这里做，交给 MCP 服务器所在的环境。
+
+mod shell;
+
+pub use shell::{Action, Mode, Shell, ShellTool};
+
+use rig_core::tool::DynamicTool;
+
+/// 一组待交给推理的工具。
+///
+/// 顺序就是注册顺序，`definitions()` 与执行查表都用它。
+#[derive(Default)]
+pub struct Toolbox {
+    tools: Vec<DynamicTool>,
+}
+
+impl Toolbox {
+    /// 空工具箱。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 加一个工具。
+    pub fn push(mut self, tool: DynamicTool) -> Self {
+        self.tools.push(tool);
+        self
+    }
+
+    /// 加系统外壳工具。
+    pub fn shell(self) -> Self {
+        let tool = ShellTool::new();
+        self.push(tool.tool())
+    }
+
+    /// 取出全部工具。
+    pub fn into_tools(self) -> Vec<DynamicTool> {
+        self.tools
+    }
+
+    /// 只读视图。
+    pub fn tools(&self) -> &[DynamicTool] {
+        &self.tools
+    }
+
+    /// 工具数量。
+    pub fn len(&self) -> usize {
+        self.tools.len()
+    }
+
+    /// 是否没有工具。
+    pub fn is_empty(&self) -> bool {
+        self.tools.is_empty()
+    }
+}
