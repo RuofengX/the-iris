@@ -6,7 +6,7 @@ edition = "2024"
 rust-version = "1.97.1"
 
 [dependencies]
-tokio = { version = "1", features = ["fs", "macros", "rt", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "macros", "rt", "time"] }
 rig-core = { version = "0.46", default-features = false, features = ["reqwest", "rustls"] }
 serde_json = "1"
 thiserror = "2"

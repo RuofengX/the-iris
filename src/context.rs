@@ -79,7 +79,7 @@ impl Context {
 impl Context<FileStore> {
     /// 用文件当底层：读入现有内容，之后的改动由存储按固定间隔落盘。
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, ContextError> {
-        Self::from_store(FileStore::open(path).await?).await
+        Self::from_store(FileStore::open(path).await?)
     }
 }
 
@@ -93,11 +93,11 @@ impl<S: TextStore> Context<S> {
     }
 
     /// 接管一块已经装着文本的存储，解析成上下文。
-    pub async fn from_store(store: S) -> Result<Self, ContextError> {
+    ///
+    /// 只读不写：存储里的文本已经是对应的记录，重写只会把文件清空。
+    pub fn from_store(store: S) -> Result<Self, ContextError> {
         let messages = parse_lines(store.as_str())?;
-        let mut context = Self { store, messages };
-        context.rewrite().await;
-        Ok(context)
+        Ok(Self { store, messages })
     }
 
     // -- 读取 --------------------------------------------------------------
@@ -380,23 +380,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 文件底层自动落盘() {
+    async fn 文件底层按间隔落盘() {
         let path = std::env::temp_dir().join("the-iris-context-file-store.jsonl");
         let _ = tokio::fs::remove_file(&path).await;
 
         let mut context = Context::<FileStore>::open(&path).await.unwrap();
         assert!(context.is_empty());
 
-        context.push(Message::user("存盘")).await;
-        context.push(Message::assistant("读回")).await;
+        // 首次写入立刻落盘。
+        context.push(Message::user("一")).await;
+        let reopened = Context::<FileStore>::open(&path).await.unwrap();
+        assert_eq!(reopened.len(), 1);
 
-        // 落盘由存储自己按间隔完成，调用方不用 flush。
+        // 间隔内的写入先留在内存。
+        context.push(Message::assistant("二")).await;
+        let reopened = Context::<FileStore>::open(&path).await.unwrap();
+        assert_eq!(reopened.len(), 1);
+        assert_eq!(context.len(), 2);
+
+        // 过了间隔再写一条，前两条一起落盘。
         tokio::time::sleep(
-            crate::store::FILE_FLUSH_INTERVAL + std::time::Duration::from_millis(150),
+            crate::store::FILE_FLUSH_INTERVAL + std::time::Duration::from_millis(60),
         )
         .await;
+        context.push(Message::user("三")).await;
         let reopened = Context::<FileStore>::open(&path).await.unwrap();
-        assert_eq!(reopened.messages(), context.messages());
+        assert_eq!(reopened.len(), 3);
 
         tokio::fs::remove_file(&path).await.unwrap();
     }
