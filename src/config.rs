@@ -245,12 +245,25 @@ fn set_path(value: &mut toml::Value, path: &[String], raw: &str) -> Result<bool,
 
 /// 把开头的 `~` 换成家目录。
 pub fn expand_home(path: &str) -> std::path::PathBuf {
-    if let Some(rest) = path.strip_prefix("~/")
-        && let Some(home) = std::env::var_os("HOME")
-    {
-        return std::path::PathBuf::from(home).join(rest);
+    // 只为几行代码引依赖不划算，这里自己处理 `~` 与 `~/`。
+    // shortcut: 不支持 `~用户` 写法，需要时换 shellexpand。
+    let Some(rest) = path.strip_prefix('~') else {
+        return std::path::PathBuf::from(path);
+    };
+    if !rest.is_empty() && !rest.starts_with('/') && !rest.starts_with('\\') {
+        return std::path::PathBuf::from(path);
     }
-    std::path::PathBuf::from(path)
+
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from);
+    match home {
+        Some(home) => {
+            let rest = rest.trim_start_matches(['/', '\\']);
+            home.join(rest)
+        }
+        None => std::path::PathBuf::from(path),
+    }
 }
 
 #[cfg(test)]

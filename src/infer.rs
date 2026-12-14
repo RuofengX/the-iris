@@ -382,7 +382,7 @@ impl<S: TextStore> Inference<S> {
                 "没有名为 {name} 的工具"
             )));
         };
-        let arguments = serde_json::Value::Object(call.function.arguments.clone());
+        let arguments = call.function.arguments_value();
         match tool.run(arguments).await {
             Ok(output) => DispatchResult::success(output),
             Err(error) => DispatchResult::failed(error),
@@ -402,12 +402,10 @@ fn already_answered<S: TextStore>(ctx: &Context<S>) -> Result<bool, InferError> 
 
 /// 回复里的全部工具调用，保持顺序。
 fn tool_calls(reply: &[AssistantContent]) -> Vec<ToolCall> {
-    reply
-        .iter()
-        .filter_map(|block| match block {
-            AssistantContent::ToolCall(call) => Some(call.clone()),
-            _ => None,
-        })
+    // rig 已给出同样的筛选，这里只补一次 clone。
+    AssistantMessage::new(reply.to_vec())
+        .tool_calls()
+        .cloned()
         .collect()
 }
 

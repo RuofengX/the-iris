@@ -118,8 +118,7 @@ impl App {
                 content: rig_core::completion::AssistantContent::ToolCall(call),
                 ..
             } => {
-                let arguments =
-                    serde_json::Value::Object(call.function.arguments.clone()).to_string();
+                let arguments = call.function.arguments_value().to_string();
                 self.tools.push(Line::from(vec![
                     Span::raw("  ⎿ "),
                     Span::styled(clip(&arguments, 100), Style::default().fg(Color::DarkGray)),
@@ -151,7 +150,10 @@ where
     F: Fn(Context<FileStore>) -> Inference<FileStore>,
 {
     let _screen = Screen;
-    let mut terminal = setup()?;
+    // 内联视口要读终端光标位置。管道或哑终端读不到，直接说明白。
+    let mut terminal = setup().map_err(|error| {
+        format!("这个终端不支持内联视口（读不到光标位置）：{error}。请在真实终端里运行。")
+    })?;
     let mut app = App {
         messages: context.len(),
         chars: context.text().chars().count(),
