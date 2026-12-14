@@ -1,22 +1,20 @@
-//! 对话上下文：一块文本存储上的消息记录表。
+//! 对话上下文：一块流式文本存储上的消息记录表。
 //!
 //! 上下文保存整段对话的消息。每条消息占一行 JSON，用的是 `rig` 的
 //! `Message` 序列化格式。所以底层文本既是可读的对话记录，也是无损的存档。
 //! 推理时只读 `messages()` 交给 rig。
 //!
-//! 消息列表是活状态，底层文本是它的序列化镜像。两个方向都只走本模块的方法，
-//! 所以文本和消息不会各说一套。底层由类型参数决定，见 [`crate::store`]。
+//! 消息列表是活状态，底层文本是它的镜像。两个方向都只走本模块的方法。
+//! 写入是流式的：加一条消息就追加一行，立刻交给存储，落盘时机由存储决定。
+//! 需要重排记录的操作（插入、替换、删除）才整段重写。
 
-use std::fmt;
-use std::fs;
-use std::io;
 use std::ops::Index;
 use std::path::Path;
 
 use rig_core::completion::Message;
 use thiserror::Error;
 
-use crate::store::{FileStore, TextStore};
+use crate::store::{FileStore, MemoryStore, TextStore};
 
 /// 上下文操作可能出现的错误。
 #[derive(Debug, Error)]
@@ -31,9 +29,9 @@ pub enum ContextError {
         source: serde_json::Error,
     },
 
-    /// 读写文件失败。
-    #[error("读写上下文文件失败: {0}")]
-    Io(#[from] io::Error),
+    /// 读写存储失败。
+    #[error("读写上下文失败: {0}")]
+    Io(#[from] std::io::Error),
 
     /// 消息下标越界。
     #[error("消息下标越界: {index}")]
@@ -43,39 +41,45 @@ pub enum ContextError {
     },
 }
 
-/// 一段对话的全部消息，附一块保存序列化文本的存储。
+/// 一段对话的全部消息，附一块流式文本存储。
 ///
-/// 底层由类型参数 `S` 决定，默认 `String`。每加一条消息就整体重写一次底层。
+/// 底层由类型参数 `S` 决定，默认 [`MemoryStore`]。
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct Context<S: TextStore = String> {
+pub struct Context<S: TextStore = MemoryStore> {
     store: S,
     messages: Vec<Message>,
 }
 
 impl Context {
-    /// 空上下文，底层是 `String`。
+    /// 空上下文，底层是内存存储。
     pub fn new() -> Self {
-        Self::with_store(String::new())
+        Self::with_store(MemoryStore::new())
     }
 
-    /// 用一批消息建上下文，底层是 `String`。
-    pub fn from_messages(messages: impl IntoIterator<Item = Message>) -> Self {
+    /// 用一批消息建上下文，底层是内存存储。
+    pub async fn from_messages(messages: impl IntoIterator<Item = Message>) -> Self {
         let mut context = Self::new();
-        context.extend(messages);
+        context.extend(messages).await;
         context
     }
 
     /// 从 JSON 行文本恢复上下文。空行跳过。
-    ///
-    /// 解析后会重写底层文本，所以格式会被统一。
     pub fn parse(text: impl Into<String>) -> Result<Self, ContextError> {
-        let text = text.into();
-        Self::parse_with(String::new(), &text)
+        let store = MemoryStore::from_text(text);
+        let messages = parse_lines(store.as_str())?;
+        Ok(Self { store, messages })
     }
 
     /// 从文件读回上下文。
-    pub fn load(path: impl AsRef<Path>) -> Result<Self, ContextError> {
-        Self::parse(fs::read_to_string(path)?)
+    pub async fn load(path: impl AsRef<Path>) -> Result<Self, ContextError> {
+        Self::parse(tokio::fs::read_to_string(path).await?)
+    }
+}
+
+impl Context<FileStore> {
+    /// 用文件当底层：读入现有内容，之后的改动由存储按固定间隔落盘。
+    pub async fn open(path: impl AsRef<Path>) -> Result<Self, ContextError> {
+        Self::from_store(FileStore::open(path).await?).await
     }
 }
 
@@ -88,38 +92,22 @@ impl<S: TextStore> Context<S> {
         }
     }
 
-    /// 接管一块已经装着文本的底层存储，解析成上下文。
-    pub fn from_store(store: S) -> Result<Self, ContextError> {
+    /// 接管一块已经装着文本的存储，解析成上下文。
+    pub async fn from_store(store: S) -> Result<Self, ContextError> {
         let messages = parse_lines(store.as_str())?;
-        Ok(Self { store, messages }.synced())
-    }
-
-    /// 用 `store` 当底层，解析 `text`。
-    fn parse_with(store: S, text: &str) -> Result<Self, ContextError> {
-        let messages = parse_lines(text)?;
-        Ok(Self { store, messages }.synced())
-    }
-
-    /// 把内容落到持久层。`String` 与内存存储不做任何事。
-    pub fn flush(&mut self) -> Result<(), ContextError> {
-        self.store.flush()?;
-        Ok(())
-    }
-
-    /// 把上下文写入文件，每条消息一行 JSON。
-    pub fn save(&self, path: impl AsRef<Path>) -> Result<(), ContextError> {
-        fs::write(path, self.store.as_str())?;
-        Ok(())
+        let mut context = Self { store, messages };
+        context.rewrite().await;
+        Ok(context)
     }
 
     // -- 读取 --------------------------------------------------------------
 
-    /// 整段对话，按 any 请求需要的顺序。
+    /// 整段对话，按 rig 请求需要的顺序。
     pub fn messages(&self) -> &[Message] {
         &self.messages
     }
 
-    /// 缓冲区里的完整文本。
+    /// 底层存储里的完整文本。
     pub fn text(&self) -> &str {
         self.store.as_str()
     }
@@ -154,64 +142,81 @@ impl<S: TextStore> Context<S> {
         self.messages.iter()
     }
 
-    // -- 修改 --------------------------------------------------------------
+    // -- 写入 --------------------------------------------------------------
 
-    /// 在末尾追加一条消息。
-    pub fn push(&mut self, message: Message) {
+    /// 在末尾追加一条消息。只追加，不重写。
+    pub async fn push(&mut self, message: Message) {
+        let line = encode(&message);
+        self.store.push_str(&line).await;
         self.messages.push(message);
-        self.store.replace(&serialize(&self.messages));
     }
 
     /// 在末尾追加多条消息。
-    pub fn extend(&mut self, messages: impl IntoIterator<Item = Message>) {
-        self.messages.extend(messages);
-        self.store.replace(&serialize(&self.messages));
+    pub async fn extend(&mut self, messages: impl IntoIterator<Item = Message>) {
+        let mut text = String::new();
+        let mut added = Vec::new();
+        for message in messages {
+            text.push_str(&encode(&message));
+            added.push(message);
+        }
+        self.store.push_str(&text).await;
+        self.messages.extend(added);
     }
 
     /// 在 `index` 处插入一条消息。下标超出末尾时追加到末尾。
-    pub fn insert(&mut self, index: usize, message: Message) {
-        let index = index.min(self.messages.len());
-        self.messages.insert(index, message);
-        self.store.replace(&serialize(&self.messages));
+    pub async fn insert(&mut self, index: usize, message: Message) {
+        let position = index.min(self.messages.len());
+        self.messages.insert(position, message);
+        self.rewrite().await;
     }
 
     /// 换掉 `index` 处的消息。
-    pub fn set(&mut self, index: usize, message: Message) -> Result<(), ContextError> {
-        let slot = self
-            .messages
-            .get_mut(index)
-            .ok_or(ContextError::Index { index })?;
-        *slot = message;
-        self.store.replace(&serialize(&self.messages));
+    pub async fn set(&mut self, index: usize, message: Message) -> Result<(), ContextError> {
+        let position = check_index(index, self.messages.len())?;
+        self.messages[position] = message;
+        self.rewrite().await;
         Ok(())
     }
 
     /// 删掉 `index` 处的消息并返回它。
-    pub fn remove(&mut self, index: usize) -> Option<Message> {
-        if index >= self.messages.len() {
-            return None;
-        }
-        let message = self.messages.remove(index);
-        self.store.replace(&serialize(&self.messages));
-        Some(message)
+    pub async fn remove(&mut self, index: usize) -> Result<Message, ContextError> {
+        let position = check_index(index, self.messages.len())?;
+        let message = self.messages.remove(position);
+        self.rewrite().await;
+        Ok(message)
     }
 
     /// 删掉最后一条消息并返回它。
-    pub fn pop(&mut self) -> Option<Message> {
+    pub async fn pop(&mut self) -> Option<Message> {
         let message = self.messages.pop()?;
-        self.store.replace(&serialize(&self.messages));
+        self.rewrite().await;
         Some(message)
     }
 
     /// 删掉全部消息。
-    pub fn clear(&mut self) {
+    pub async fn clear(&mut self) {
         self.messages.clear();
-        self.store.replace("");
+        self.store.clear().await;
+    }
+
+    /// 把上下文写入文件，每条消息一行 JSON。
+    pub async fn save(&self, path: impl AsRef<Path>) -> Result<(), ContextError> {
+        tokio::fs::write(path, self.text()).await?;
+        Ok(())
     }
 
     /// 取出消息列表，不再保留上下文。
     pub fn into_messages(self) -> Vec<Message> {
         self.messages
+    }
+
+    // -- 内部实现 ----------------------------------------------------------
+
+    /// 整段重写底层文本。只有结构变动才走这条路。
+    async fn rewrite(&mut self) {
+        let text = serialize(&self.messages);
+        self.store.clear().await;
+        self.store.push_str(&text).await;
     }
 }
 
@@ -241,56 +246,20 @@ impl<S: TextStore> IntoIterator for Context<S> {
     }
 }
 
-impl<S: TextStore + Default> FromIterator<Message> for Context<S> {
-    fn from_iter<I: IntoIterator<Item = Message>>(iter: I) -> Self {
-        let mut context = Self::with_store(S::default());
-        context.extend(iter);
-        context
-    }
-}
-
-impl<S: TextStore> Extend<Message> for Context<S> {
-    fn extend<I: IntoIterator<Item = Message>>(&mut self, iter: I) {
-        Context::<S>::extend(self, iter);
-    }
-}
-
-impl From<Vec<Message>> for Context {
-    fn from(messages: Vec<Message>) -> Self {
-        Self::from_messages(messages)
-    }
-}
-
-impl<S: TextStore> fmt::Display for Context<S> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.store.as_str())
-    }
-}
-
-impl Context<FileStore> {
-    /// 用文件当底层：读入现有内容，之后的改动由 `flush` 落盘。
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, ContextError> {
-        Self::from_store(FileStore::open(path)?)
-    }
-}
-
-impl<S: TextStore> Context<S> {
-    /// 重写底层文本，再交回自己，便于链式构造。
-    fn synced(mut self) -> Self {
-        self.store.replace(&serialize(&self.messages));
-        self
-    }
+/// 把一条消息编成一行 JSON。
+///
+/// `Message` 的字段只有字符串、整数和 `serde_json::Value`，序列化不会失败。
+fn encode(message: &Message) -> String {
+    let mut line = serde_json::to_string(message).expect("消息一定能序列化");
+    line.push('\n');
+    line
 }
 
 /// 把消息列表编成 JSON 行文本。
-///
-/// `Message` 的字段只有字符串、整数和 `serde_json::Value`，序列化不会失败。
 fn serialize(messages: &[Message]) -> String {
     let mut text = String::new();
     for message in messages {
-        let line = serde_json::to_string(message).expect("消息一定能序列化");
-        text.push_str(&line);
-        text.push('\n');
+        text.push_str(&encode(message));
     }
     text
 }
@@ -312,72 +281,83 @@ fn parse_lines(text: &str) -> Result<Vec<Message>, ContextError> {
     Ok(messages)
 }
 
+/// 把下标换算成正数，越界就报错。
+fn check_index(index: usize, length: usize) -> Result<usize, ContextError> {
+    if index >= length {
+        return Err(ContextError::Index { index });
+    }
+    Ok(index)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn 行数(context: &Context) -> usize {
-        context.text().lines().count()
-    }
-
-    #[test]
-    fn 追加后缓冲区同步() {
+    #[tokio::test]
+    async fn 追加后文本同步() {
         let mut context = Context::new();
         assert!(context.is_empty());
 
-        context.push(Message::system("用中文简短回答。"));
-        context.push(Message::user("你好\n世界"));
-        context.push(Message::assistant("你好。"));
+        context.push(Message::system("规则")).await;
+        context.push(Message::user("你好\n世界")).await;
+        context.push(Message::assistant("你好。")).await;
 
         assert_eq!(context.len(), 3);
-        assert_eq!(行数(&context), 3);
-        assert_eq!(context.text().matches('\n').count(), 3);
-        assert!(context.text().contains("你好\\n世界"));
+        let text = context.text();
+        assert_eq!(text.lines().count(), 3);
+        assert!(text.contains("你好\\n世界"));
         assert_eq!(context.last(), Some(&Message::assistant("你好。")));
     }
 
-    #[test]
-    fn 插入替换删除() {
-        let mut context = Context::from_messages([Message::user("一"), Message::assistant("二")]);
-        context.insert(1, Message::user("中间"));
+    #[tokio::test]
+    async fn 插入替换删除整段重写() {
+        let mut context =
+            Context::from_messages([Message::user("一"), Message::assistant("二")]).await;
+        context.insert(1, Message::user("中间")).await;
         assert_eq!(context.len(), 3);
         assert_eq!(context[1], Message::user("中间"));
 
-        context.set(1, Message::assistant("换过")).unwrap();
+        context.set(1, Message::assistant("换过")).await.unwrap();
         assert_eq!(context[1], Message::assistant("换过"));
-        assert!(context.set(9, Message::user("x")).is_err());
+        assert!(matches!(
+            context.set(9, Message::user("x")).await,
+            Err(ContextError::Index { index: 9 })
+        ));
         assert_eq!(context.len(), 3);
 
-        context.insert(99, Message::user("末尾"));
+        context.insert(99, Message::user("末尾")).await;
         assert_eq!(context.last(), Some(&Message::user("末尾")));
 
-        assert_eq!(context.remove(1), Some(Message::assistant("换过")));
-        assert_eq!(context.remove(99), None);
-        assert_eq!(context.pop(), Some(Message::user("末尾")));
-        assert_eq!(行数(&context), 2);
+        assert_eq!(context.remove(1).await.unwrap(), Message::assistant("换过"));
+        assert!(matches!(
+            context.remove(99).await,
+            Err(ContextError::Index { index: 99 })
+        ));
+        assert_eq!(context.pop().await, Some(Message::user("末尾")));
+        assert_eq!(context.text().lines().count(), 2);
 
-        context.clear();
+        context.clear().await;
         assert!(context.is_empty());
         assert!(context.text().is_empty());
     }
 
-    #[test]
-    fn 文本往返() {
+    #[tokio::test]
+    async fn 文本往返() {
         let messages = vec![
             Message::system("规则"),
             Message::user("第一问"),
             Message::assistant("第一答"),
             Message::user("第二问"),
         ];
-        let context = Context::from_messages(messages.clone());
-        let again = Context::parse(context.text()).unwrap();
+        let context = Context::from_messages(messages.clone()).await;
+        let text = context.text();
+        let again = Context::parse(text).unwrap();
         assert_eq!(again.messages(), messages.as_slice());
-        assert!(!again.is_empty());
         assert_eq!(again, context);
     }
 
-    #[test]
-    fn 坏行报出行号() {
+    #[tokio::test]
+    async fn 坏行报出行号() {
         let text =
             "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"好\"}]}\n不是 JSON\n";
         match Context::parse(text) {
@@ -386,35 +366,38 @@ mod tests {
         }
     }
 
-    #[test]
-    fn 文件底层落盘() {
-        let path = std::env::temp_dir().join("the-iris-context-file-store.jsonl");
-        let _ = fs::remove_file(&path);
-
-        let mut context = Context::<FileStore>::open(&path).unwrap();
-        assert!(context.is_empty());
-
-        context.push(Message::user("存盘"));
-        context.push(Message::assistant("读回"));
-        assert!(!path.exists(), "替换只改内存，不写盘");
-
-        context.flush().unwrap();
-        let reopened = Context::<FileStore>::open(&path).unwrap();
-        assert_eq!(reopened.messages(), context.messages());
-        assert_eq!(reopened.text(), context.text());
-
-        fs::remove_file(&path).unwrap();
-    }
-
-    #[test]
-    fn 存盘与读盘() {
+    #[tokio::test]
+    async fn 存盘与读盘() {
         let path = std::env::temp_dir().join("the-iris-context-test.jsonl");
-        let context = Context::from_messages([Message::user("存盘"), Message::assistant("读回")]);
-        context.save(&path).unwrap();
+        let context =
+            Context::from_messages([Message::user("存盘"), Message::assistant("读回")]).await;
+        context.save(&path).await.unwrap();
 
-        let again = Context::load(&path).unwrap();
+        let again = Context::load(&path).await.unwrap();
         assert_eq!(again, context);
         assert_eq!(again.text(), context.text());
-        fs::remove_file(&path).unwrap();
+        tokio::fs::remove_file(&path).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn 文件底层自动落盘() {
+        let path = std::env::temp_dir().join("the-iris-context-file-store.jsonl");
+        let _ = tokio::fs::remove_file(&path).await;
+
+        let mut context = Context::<FileStore>::open(&path).await.unwrap();
+        assert!(context.is_empty());
+
+        context.push(Message::user("存盘")).await;
+        context.push(Message::assistant("读回")).await;
+
+        // 落盘由存储自己按间隔完成，调用方不用 flush。
+        tokio::time::sleep(
+            crate::store::FILE_FLUSH_INTERVAL + std::time::Duration::from_millis(150),
+        )
+        .await;
+        let reopened = Context::<FileStore>::open(&path).await.unwrap();
+        assert_eq!(reopened.messages(), context.messages());
+
+        tokio::fs::remove_file(&path).await.unwrap();
     }
 }

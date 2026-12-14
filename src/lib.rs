@@ -8,4 +8,4 @@ pub mod store;
 
 pub use context::{Context, ContextError};
 pub use infer::{DEFAULT_MAX_STEPS, End, InferError, Inference, Run, Step};
-pub use store::{FileStore, MemoryStore, TextStore};
+pub use store::{FILE_FLUSH_INTERVAL, FileStore, MemoryStore, TextStore};

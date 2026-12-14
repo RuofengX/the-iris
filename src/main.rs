@@ -1,13 +1,15 @@
 use rig_core::completion::Message;
 use the_iris::Context;
 
-fn main() {
+#[tokio::main]
+async fn main() {
     let mut context = Context::new();
-    context.push(Message::system("用中文简短回答。"));
-    context.push(Message::user("你好"));
+    context.push(Message::system("用中文简短回答。")).await;
+    context.push(Message::user("你好")).await;
 
-    println!("{}", context.text());
+    let text = context.text();
+    println!("{text}");
 
-    let again = Context::parse(context.text()).expect("自己写出的文本应当能解析");
+    let again = Context::parse(text).expect("自己写出的文本应当能解析");
     println!("消息条数: {}", again.len());
 }

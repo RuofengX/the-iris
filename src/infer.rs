@@ -34,8 +34,8 @@ use rig_core::tool::{DynamicTool, ToolExecutionError, ToolResult as DispatchResu
 use rig_core::{DynModel, ProviderError};
 use thiserror::Error;
 
-use crate::context::Context;
-use crate::store::TextStore;
+use crate::context::{Context, ContextError};
+use crate::store::{MemoryStore, TextStore};
 
 /// 默认步数上限。
 pub const DEFAULT_MAX_STEPS: usize = 8;
@@ -81,6 +81,9 @@ pub enum End {
     UnresolvedToolCalls,
     /// 模型这一轮失败：被拒、被截断、被取消。这一轮不会重放。
     Failed(StopReason),
+
+    /// 上下文里已经有回答，这次推理什么都不做。
+    AlreadyAnswered,
 }
 
 impl End {
@@ -152,6 +155,10 @@ pub enum InferError {
     /// 模型调用失败。传输层或厂商拒绝了这次请求。
     #[error("模型调用失败: {0}")]
     Model(Box<ProviderError>),
+
+    /// 读写上下文失败。
+    #[error("读写上下文失败: {0}")]
+    Context(#[from] ContextError),
 }
 
 impl From<ProviderError> for InferError {
@@ -163,7 +170,7 @@ impl From<ProviderError> for InferError {
 /// 一次推理的配置与执行者。
 ///
 /// 模型来自 rig 的模型句柄，工具来自 rig 的 `DynamicTool`。
-pub struct Inference<S: TextStore = String> {
+pub struct Inference<S: TextStore = MemoryStore> {
     model: DynModel<Completion>,
     tools: Vec<DynamicTool>,
     /// 这次推理的对话。推理只改它，不持有别的消息副本。
@@ -175,10 +182,13 @@ pub struct Inference<S: TextStore = String> {
 
 impl Inference {
     /// 从一句用户提问开始，对话里只有这条提问。
-    pub fn from_prompt(model: impl Into<DynModel<Completion>>, prompt: impl Into<String>) -> Self {
+    pub async fn from_prompt(
+        model: impl Into<DynModel<Completion>>,
+        prompt: impl Into<String>,
+    ) -> Self {
         Self::new(
             model,
-            Context::from_messages([Message::user(prompt.into())]),
+            Context::from_messages([Message::user(prompt.into())]).await,
         )
     }
 }
@@ -239,7 +249,14 @@ impl<S: TextStore> Inference<S> {
     ///
     /// 返回过程记录。上下文在返回前已经含有全部新消息，无论结束方式如何。
     pub async fn run(&mut self) -> Result<Run, InferError> {
-        check_prompt(&self.context)?;
+        // 幂等：上下文末尾已经是回答，就不再请求模型。
+        if already_answered(&self.context)? {
+            return Ok(Run {
+                steps: Vec::new(),
+                usage: Usage::default(),
+                end: End::AlreadyAnswered,
+            });
+        }
 
         let mut run = Run {
             steps: Vec::new(),
@@ -259,7 +276,7 @@ impl<S: TextStore> Inference<S> {
             let assistant = AssistantMessage::new(reply.clone())
                 .with_origin(response.origin)
                 .with_stop(stop.clone());
-            self.context.push(Message::Assistant(assistant));
+            self.context.push(Message::Assistant(assistant)).await;
 
             if stop.is_failure() {
                 run.end = End::Failed(stop.clone());
@@ -296,7 +313,9 @@ impl<S: TextStore> Inference<S> {
                 let outcome = self.run_tool(call).await;
                 results.push(call.answer(&outcome));
             }
-            self.context.push(Message::tool_results(results.clone()));
+            self.context
+                .push(Message::tool_results(results.clone()))
+                .await;
             run.steps.push(Step {
                 reply,
                 stop,
@@ -342,12 +361,13 @@ impl<S: TextStore> Inference<S> {
     }
 }
 
-/// 检查上下文能不能被推理。
-fn check_prompt<S: TextStore>(ctx: &Context<S>) -> Result<(), InferError> {
+/// 上下文能不能立刻推理。返回 true 表示已经有回答，这次不用跑。
+fn already_answered<S: TextStore>(ctx: &Context<S>) -> Result<bool, InferError> {
     match ctx.messages().last() {
         None => Err(InferError::EmptyContext),
-        Some(Message::User { .. }) => Ok(()),
-        Some(Message::Assistant(_) | Message::System { .. }) => Err(InferError::MissingPrompt),
+        Some(Message::User { .. }) => Ok(false),
+        Some(Message::Assistant(_)) => Ok(true),
+        Some(Message::System { .. }) => Err(InferError::MissingPrompt),
     }
 }
 
@@ -423,7 +443,7 @@ mod tests {
         let model = MockCompletionModel::text("你好。");
         let (run, ctx) = go(Inference::new(
             model,
-            Context::from_messages([Message::user("你好")]),
+            Context::from_messages([Message::user("你好")]).await,
         ))
         .await;
 
@@ -442,7 +462,7 @@ mod tests {
         ]);
         let (run, ctx) = go(Inference::new(
             model,
-            Context::from_messages([Message::user("1 加 2 是多少")]),
+            Context::from_messages([Message::user("1 加 2 是多少")]).await,
         )
         .with_tools([adder()]))
         .await;
@@ -470,7 +490,7 @@ mod tests {
             MockTurn::tool_call("call_1", "add", json!({"a": 1, "b": 2})),
             MockTurn::text("好"),
         ]);
-        let context = Context::from_messages([Message::user("加")]);
+        let context = Context::from_messages([Message::user("加")]).await;
 
         go(Inference::new(model.clone(), context).with_tools([adder()])).await;
 
@@ -488,10 +508,11 @@ mod tests {
             MockTurn::tool_call("call_1", "add", json!({"a": 1})),
             MockTurn::text("参数不全。"),
         ]);
-        let (run, ctx) = go(
-            Inference::new(model, Context::from_messages([Message::user("加")]))
-                .with_tools([adder()]),
+        let (run, ctx) = go(Inference::new(
+            model,
+            Context::from_messages([Message::user("加")]).await,
         )
+        .with_tools([adder()]))
         .await;
 
         assert_eq!(run.end, End::Answer);
@@ -509,10 +530,11 @@ mod tests {
             MockTurn::tool_call("call_1", "multiply", json!({})),
             MockTurn::text("没有这个工具。"),
         ]);
-        let (run, _ctx) = go(
-            Inference::new(model, Context::from_messages([Message::user("乘")]))
-                .with_tools([adder()]),
+        let (run, _ctx) = go(Inference::new(
+            model,
+            Context::from_messages([Message::user("乘")]).await,
         )
+        .with_tools([adder()]))
         .await;
 
         assert_eq!(run.end, End::Answer);
@@ -525,11 +547,12 @@ mod tests {
             MockTurn::tool_call("call_1", "add", json!({"a": 1, "b": 2})),
             5,
         ));
-        let (run, ctx) = go(
-            Inference::new(model, Context::from_messages([Message::user("加")]))
-                .with_tools([adder()])
-                .with_max_steps(2),
+        let (run, ctx) = go(Inference::new(
+            model,
+            Context::from_messages([Message::user("加")]).await,
         )
+        .with_tools([adder()])
+        .with_max_steps(2))
         .await;
 
         assert_eq!(run.end, End::MaxSteps);
@@ -547,7 +570,7 @@ mod tests {
         ])]);
         let (run, ctx) = go(Inference::new(
             model,
-            Context::from_messages([Message::user("加")]),
+            Context::from_messages([Message::user("加")]).await,
         ))
         .await;
 
@@ -566,7 +589,7 @@ mod tests {
         ])]);
         let (run, ctx) = go(Inference::new(
             model,
-            Context::from_messages([Message::user("问")]),
+            Context::from_messages([Message::user("问")]).await,
         ))
         .await;
 
@@ -577,18 +600,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn 已经有回答时直接退出() {
+        let model = MockCompletionModel::text("不该被调用");
+        let context: Context =
+            Context::from_messages([Message::user("问"), Message::assistant("答")]).await;
+        let mut inference = Inference::new(model.clone(), context);
+
+        let run = inference.run().await.unwrap();
+
+        assert_eq!(run.end, End::AlreadyAnswered);
+        assert!(run.steps.is_empty());
+        assert_eq!(model.requests().len(), 0, "幂等时不该请求模型");
+        assert_eq!(inference.context().len(), 2, "上下文原样不动");
+    }
+
+    #[tokio::test]
     async fn 空上下文与缺提示都报错() {
         let mut empty: Inference = Inference::new(MockCompletionModel::text("x"), Context::new());
         let error = empty.run().await.unwrap_err();
         assert!(matches!(error, InferError::EmptyContext));
 
-        let answered: Context =
-            Context::from_messages([Message::user("问"), Message::assistant("答")]);
-        let mut answered = Inference::new(MockCompletionModel::text("x"), answered);
-        let error = answered.run().await.unwrap_err();
-        assert!(matches!(error, InferError::MissingPrompt));
-
-        let system_only: Context = Context::from_messages([Message::system("规则")]);
+        let system_only: Context = Context::from_messages([Message::system("规则")]).await;
         let mut system_only = Inference::new(MockCompletionModel::text("x"), system_only);
         let error = system_only.run().await.unwrap_err();
         assert!(matches!(error, InferError::MissingPrompt));
@@ -597,7 +629,7 @@ mod tests {
     #[tokio::test]
     async fn 模型失败向上报() {
         let model = MockCompletionModel::from_turns([MockTurn::error("厂商拒绝了")]);
-        let context: Context = Context::from_messages([Message::user("问")]);
+        let context: Context = Context::from_messages([Message::user("问")]).await;
 
         let mut inference = Inference::new(model, context);
         let error = inference.run().await.unwrap_err();
@@ -613,10 +645,11 @@ mod tests {
             MockTurn::tool_call("call_1", "add", json!({"a": 1, "b": 2})).with_usage(usage()),
             MockTurn::text("3").with_usage(usage()),
         ]);
-        let (run, _ctx) = go(
-            Inference::new(model, Context::from_messages([Message::user("加")]))
-                .with_tools([adder()]),
+        let (run, _ctx) = go(Inference::new(
+            model,
+            Context::from_messages([Message::user("加")]).await,
         )
+        .with_tools([adder()]))
         .await;
 
         assert_eq!(run.steps.len(), 2);
@@ -632,7 +665,7 @@ mod tests {
             MockCompletionModel::from_turns([MockTurn::from_contents([AssistantContent::text(
                 "答",
             )])]);
-        let context = Context::from_messages([Message::user("问")]);
+        let context = Context::from_messages([Message::user("问")]).await;
 
         let (_, ctx) = go(Inference::new(model, context)).await;
 
