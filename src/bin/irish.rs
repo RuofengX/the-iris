@@ -36,6 +36,8 @@ struct Session {
     tools: Vec<DynamicTool>,
     system_prompt: String,
     temperature: Option<f64>,
+    /// 模型的上下文窗口，单位 token。
+    window: u64,
 }
 
 #[tokio::main]
@@ -61,7 +63,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             config.provider.model,
             session.tools.len()
         );
-        let window = config.provider.context_window.max(1);
+        let window = session.window.max(1);
         the_iris::tui::run(context, &greeting, window, |context| {
             session.inference(context)
         })
@@ -163,6 +165,13 @@ impl Session {
         let model: DynModel<Completion> =
             provider.completion(config.provider.model.clone()).erase();
 
+        // 窗口优先取 rig 目录里的记录，模型不在目录里时用配置兜底。
+        let window = model
+            .spec()
+            .and_then(|spec| spec.context_window)
+            .map(u64::from)
+            .unwrap_or(config.provider.context_window);
+
         // 手写的提示词优先，留空就按这次真正的工具生成。
         let system_prompt = config
             .system_prompt()
@@ -174,6 +183,7 @@ impl Session {
             tools,
             system_prompt,
             temperature: config.agent.temperature,
+            window,
         })
     }
 

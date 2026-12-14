@@ -66,7 +66,9 @@ pub struct Provider {
     pub api_key_env: String,
     /// 单次请求上限，秒。
     pub timeout_secs: u64,
-    /// 模型的上下文窗口，单位 token。状态行按它算占用百分比。
+    /// 模型的上下文窗口，单位 token。
+    ///
+    /// 只在 rig 的目录里查不到这个模型时才用。查得到就以目录为准。
     pub context_window: u64,
 }
 
