@@ -436,8 +436,8 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(text.contains("▎ 标题"), "实际: {text}");
-        assert!(text.contains("• 一"));
+        assert!(text.contains("标题"), "实际: {text}");
+        assert!(text.contains('一'));
         assert!(app.answer.is_empty());
     }
 

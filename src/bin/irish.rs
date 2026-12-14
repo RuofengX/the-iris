@@ -1,8 +1,8 @@
-//! iris：终端里的编码助手。
+//! irish：终端里的编码助手，行为贴近 shell。
 //!
 //! 用法：
-//! - `iris` 进交互界面。
-//! - `iris 查看下磁盘用量` 直接跑一遍，回答边生成边打印。
+//! - `irish` 进交互界面。
+//! - `irish 查看下磁盘用量` 直接跑一遍，回答边生成边打印。
 //! - 默认不给模型系统外壳。要执行命令就加 `--allow-shell`。
 //!
 //! 配置在 `~/.config/iris/config.toml`，缺了会按默认值生成。
@@ -57,7 +57,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if args.prompt.trim().is_empty() {
         let banner = format!(
-            "iris · {} · 工具 {} 个 · Esc 退出",
+            "irish · {} · 工具 {} 个 · Esc 退出",
             config.provider.model,
             session.tools.len()
         );
@@ -83,8 +83,8 @@ fn parse_args() -> Args {
             "--allow-shell" => allow_shell = true,
             "-h" | "--help" => {
                 println!(
-                    "iris - 终端里的编码助手\n\n\
-                     用法：\n  iris [--allow-shell] [提示词...]\n\n\
+                    "irish - 终端里的编码助手\n\n\
+                     用法：\n  irish [--allow-shell] [提示词...]\n\n\
                      选项：\n  \
                      --allow-shell  给模型系统外壳工具。默认不给。\n  \
                      -h, --help     显示这段帮助。\n  \
@@ -94,7 +94,7 @@ fn parse_args() -> Args {
                 std::process::exit(0);
             }
             "-V" | "--version" => {
-                println!("iris {}", env!("CARGO_PKG_VERSION"));
+                println!("irish {}", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
             }
             other => words.push(other.to_string()),
