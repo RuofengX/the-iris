@@ -38,15 +38,6 @@ use crate::context::Context;
 /// 默认步数上限。
 pub const DEFAULT_MAX_STEPS: usize = 8;
 
-/// 一次工具调用及其结果。
-#[derive(Debug, Clone, PartialEq)]
-pub struct ToolCallRecord {
-    /// 模型发出的调用。
-    pub call: ToolCall,
-    /// 写进上下文的那条工具结果。失败时 `is_error` 为真。
-    pub result: ToolResult,
-}
-
 /// 推理的一步：一次模型回复加上它要的工具结果。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Step {
@@ -54,8 +45,9 @@ pub struct Step {
     pub reply: Vec<AssistantContent>,
     /// 模型为什么停下。
     pub stop: StopReason,
-    /// 这一步的工具调用与结果，顺序与调用一致。
-    pub tools: Vec<ToolCallRecord>,
+    /// 这一步的工具结果，顺序与调用一致。`ToolResult` 带调用 id 与工具名，
+    /// 所以每条结果都能对回 `reply` 里的调用。
+    pub tools: Vec<ToolResult>,
 }
 
 impl Step {
@@ -138,8 +130,8 @@ impl Run {
             .join("\n")
     }
 
-    /// 全程的工具调用与结果。
-    pub fn tool_calls(&self) -> impl Iterator<Item = &ToolCallRecord> {
+    /// 全程的工具结果。
+    pub fn tool_results(&self) -> impl Iterator<Item = &ToolResult> {
         self.steps.iter().flat_map(|step| step.tools.iter())
     }
 }
@@ -269,18 +261,16 @@ impl Inference {
                 return Ok(run);
             }
 
-            let mut records = Vec::with_capacity(calls.len());
-            for call in calls {
-                let outcome = self.run_tool(&call).await;
-                let result = call.answer(&outcome);
-                records.push(ToolCallRecord { call, result });
+            let mut results = Vec::with_capacity(calls.len());
+            for call in &calls {
+                let outcome = self.run_tool(call).await;
+                results.push(call.answer(&outcome));
             }
-            let results = records.iter().map(|record| record.result.clone()).collect();
-            ctx.push(Message::tool_results(results));
+            ctx.push(Message::tool_results(results.clone()));
             run.steps.push(Step {
                 reply,
                 stop,
-                tools: records,
+                tools: results,
             });
         }
 
@@ -423,9 +413,9 @@ mod tests {
         assert_eq!(run.end, End::Answer);
         assert_eq!(run.steps.len(), 2);
         assert_eq!(run.steps[0].tools.len(), 1);
-        assert!(!run.steps[0].tools[0].result.is_error);
+        assert!(!run.steps[0].tools[0].is_error);
         assert_eq!(
-            run.steps[0].tools[0].result.content,
+            run.steps[0].tools[0].content,
             vec![ToolResultContent::text("3")]
         );
         assert_eq!(run.answer().unwrap(), "等于 3。");
@@ -474,11 +464,11 @@ mod tests {
             .unwrap();
 
         assert_eq!(run.end, End::Answer);
-        assert!(run.steps[0].tools[0].result.is_error);
-        match &run.steps[0].tools[0].result.content[0] {
-            ToolResultContent::Text(text) => assert_eq!(text.text, "缺少 a 或 b"),
-            other => panic!("期望文本结果，实得 {other:?}"),
-        }
+        assert!(run.steps[0].tools[0].is_error);
+        assert_eq!(
+            run.steps[0].tools[0].content[0].as_text(),
+            Some("缺少 a 或 b")
+        );
         assert!(ctx.text().contains("\"is_error\":true"));
     }
 
@@ -497,7 +487,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(run.end, End::Answer);
-        assert!(run.steps[0].tools[0].result.is_error);
+        assert!(run.steps[0].tools[0].is_error);
     }
 
     #[tokio::test]
@@ -608,7 +598,7 @@ mod tests {
         assert_eq!(run.steps.len(), 2);
         assert_eq!(run.usage.total_tokens, Some(30));
         assert_eq!(run.usage.input_tokens, Some(20));
-        assert_eq!(run.tool_calls().count(), 1);
+        assert_eq!(run.tool_results().count(), 1);
     }
 
     /// 回复的来源要跟着写进上下文，否则厂商原生块无法重放。
