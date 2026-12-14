@@ -8,12 +8,13 @@
 //! 对话文件写在 `~/.agents/chats/` 下，一条消息一行 JSON。
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-use ratatui::layout::{Constraint, Layout};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Text};
+use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use rig_core::DynModel;
 use rig_core::completion::Message;
@@ -21,6 +22,7 @@ use rig_core::operation::Completion;
 use rig_core::providers::openai::OpenAIConfig;
 use the_iris::config::{Config, expand_home};
 use the_iris::store::FileStore;
+use the_iris::tool::ShellTool;
 use the_iris::{Context, Inference};
 use tokio::task::JoinHandle;
 
@@ -31,10 +33,19 @@ type PendingRun = JoinHandle<(Context<FileStore>, Result<String, String>)>;
 struct Session {
     model: DynModel<Completion>,
     /// 外壳工具只建一次，多次推理共用它的会话表。
-    shell: std::sync::Arc<the_iris::tool::ShellTool>,
+    shell: Arc<ShellTool>,
     max_steps: usize,
     temperature: Option<f64>,
     model_name: String,
+}
+
+/// 进交互界面后，离开作用域就还原终端。
+struct TerminalGuard;
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        ratatui::restore();
+    }
 }
 
 #[tokio::main]
@@ -83,7 +94,7 @@ impl Session {
 
         Ok(Self {
             model,
-            shell: the_iris::tool::ShellTool::new(),
+            shell: ShellTool::new(),
             max_steps: config.agent.max_steps.max(1),
             temperature: config.agent.temperature,
             model_name: config.provider.model.clone(),
@@ -152,7 +163,10 @@ async fn one_shot(
 struct App {
     lines: Vec<Line<'static>>,
     input: String,
-    scroll: u16,
+    /// 是否贴住底部。用户往上翻就关掉，回到最底再打开。
+    follow: bool,
+    /// 关闭贴底后的滚动位置，单位是显示行。
+    offset: u16,
     state: String,
     /// 上下文里的消息条数。
     messages: usize,
@@ -165,7 +179,8 @@ impl App {
         Self {
             lines: Vec::new(),
             input: String::new(),
-            scroll: u16::MAX,
+            follow: true,
+            offset: 0,
             state: "就绪".to_string(),
             messages: 0,
             chars: 0,
@@ -192,7 +207,7 @@ impl App {
         }
         self.lines.extend(lines);
         self.lines.push(Line::default());
-        self.scroll = u16::MAX;
+        self.follow = true;
     }
 }
 
@@ -204,9 +219,9 @@ async fn interactive(
     let mut app = App::new();
     let mut context = Some(context);
     let mut pending: Option<PendingRun> = None;
+    let _guard = TerminalGuard;
     let mut terminal = ratatui::init();
 
-    // 打开时把已有消息画出来（新对话里只有系统提示词）。
     if let Some(current) = &context {
         app.messages = current.len();
         app.chars = current.text().chars().count();
@@ -214,7 +229,7 @@ async fn interactive(
     }
 
     loop {
-        draw(&mut terminal, &app, &session, pending.is_some())?;
+        terminal.draw(|frame| render(frame, &mut app, &session.model_name, pending.is_some()))?;
 
         while event::poll(Duration::ZERO)? {
             let Event::Key(key) = event::read()? else {
@@ -225,12 +240,8 @@ async fn interactive(
             }
 
             match key.code {
-                KeyCode::Esc => {
-                    ratatui::restore();
-                    return Ok(());
-                }
+                KeyCode::Esc => return Ok(()),
                 KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    ratatui::restore();
                     return Ok(());
                 }
                 KeyCode::Enter => {
@@ -248,6 +259,7 @@ async fn interactive(
                     current.push(Message::user(prompt)).await;
                     app.messages = current.len();
                     app.chars = current.text().chars().count();
+
                     let inference = session.inference(current);
                     pending = Some(tokio::spawn(async move {
                         let mut inference = inference;
@@ -271,10 +283,25 @@ async fn interactive(
                         app.input.push(character);
                     }
                 }
-                KeyCode::Up => app.scroll = app.scroll.saturating_sub(3),
-                KeyCode::Down => app.scroll = app.scroll.saturating_add(3),
-                KeyCode::PageUp => app.scroll = app.scroll.saturating_sub(20),
-                KeyCode::PageDown => app.scroll = app.scroll.saturating_add(20),
+                KeyCode::Up => {
+                    app.follow = false;
+                    app.offset = app.offset.saturating_sub(3);
+                }
+                KeyCode::Down => {
+                    app.offset = app.offset.saturating_add(3);
+                }
+                KeyCode::PageUp => {
+                    app.follow = false;
+                    app.offset = app.offset.saturating_sub(20);
+                }
+                KeyCode::PageDown => {
+                    app.offset = app.offset.saturating_add(20);
+                }
+                KeyCode::End => app.follow = true,
+                KeyCode::Home => {
+                    app.follow = false;
+                    app.offset = 0;
+                }
                 _ => {}
             }
         }
@@ -309,49 +336,128 @@ async fn interactive(
     }
 }
 
-fn draw(
-    terminal: &mut ratatui::DefaultTerminal,
-    app: &App,
-    session: &Session,
-    busy: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    terminal.draw(|frame| {
-        let [conversation, status, input] = Layout::vertical([
-            Constraint::Min(3),
-            Constraint::Length(1),
-            Constraint::Length(3),
-        ])
-        .areas(frame.area());
+/// 画一帧。滚动位置在这里算，因为要拿到视口高度。
+fn render(frame: &mut ratatui::Frame, app: &mut App, model_name: &str, busy: bool) {
+    let [conversation, status, input] = Layout::vertical([
+        Constraint::Min(3),
+        Constraint::Length(1),
+        Constraint::Length(3),
+    ])
+    .areas(frame.area());
 
-        let body = Text::from(app.lines.clone());
-        let paragraph = Paragraph::new(body)
-            .wrap(Wrap { trim: false })
-            .scroll((app.scroll, 0))
-            .block(Block::default().borders(Borders::ALL).title(" 对话 "));
-        frame.render_widget(paragraph, conversation);
+    let scroll = resolve_scroll(app, conversation);
+    let paragraph = Paragraph::new(Text::from(app.lines.clone()))
+        .wrap(Wrap { trim: false })
+        .scroll((scroll, 0))
+        .block(Block::default().borders(Borders::ALL).title(" 对话 "));
+    frame.render_widget(paragraph, conversation);
 
-        let state = if busy {
-            "思考中…"
-        } else {
-            app.state.as_str()
-        };
-        let status_line = Line::from(vec![
-            ratatui::text::Span::styled(
-                format!(" {} ", session.model_name),
-                Style::default().fg(Color::Black).bg(Color::Cyan),
-            ),
-            ratatui::text::Span::raw(format!(
-                " {} 条消息 · 上下文 {} 字",
-                app.messages, app.chars
-            )),
-            ratatui::text::Span::raw(format!(" · {state}")),
-            ratatui::text::Span::raw(" · Esc 退出"),
-        ]);
-        frame.render_widget(Paragraph::new(status_line), status);
+    let state = if busy {
+        "思考中…"
+    } else {
+        app.state.as_str()
+    };
+    let status_line = Line::from(vec![
+        Span::styled(
+            format!(" {model_name} "),
+            Style::default().fg(Color::Black).bg(Color::Cyan),
+        ),
+        Span::raw(format!(
+            " {} 条消息 · 上下文 {} 字",
+            app.messages, app.chars
+        )),
+        Span::raw(format!(" · {state}")),
+        Span::raw(" · Esc 退出"),
+    ]);
+    frame.render_widget(Paragraph::new(status_line), status);
 
-        let input_box = Paragraph::new(app.input.as_str())
-            .block(Block::default().borders(Borders::ALL).title(" 输入 "));
-        frame.render_widget(input_box, input);
-    })?;
-    Ok(())
+    let input_box = Paragraph::new(app.input.as_str())
+        .block(Block::default().borders(Borders::ALL).title(" 输入 "));
+    frame.render_widget(input_box, input);
+}
+
+/// 算出这一帧的滚动位置，并把结果写回界面状态。
+fn resolve_scroll(app: &mut App, area: Rect) -> u16 {
+    let inner_width = area.width.saturating_sub(2).max(1) as usize;
+    let inner_height = area.height.saturating_sub(2);
+
+    let total: u16 = app
+        .lines
+        .iter()
+        .map(|line| {
+            let width = line.width();
+            let wrapped = width.div_ceil(inner_width);
+            wrapped.max(1) as u16
+        })
+        .sum();
+
+    let max_scroll = total.saturating_sub(inner_height);
+    let scroll = if app.follow {
+        max_scroll
+    } else {
+        app.offset.min(max_scroll)
+    };
+    app.offset = scroll;
+    scroll
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    use super::*;
+
+    fn draw(app: &mut App) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| render(frame, app, "deepseek-chat", false))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        // 宽字符占两格，后面那格是空的，比较前先去掉空白。
+        buffer
+            .content()
+            .iter()
+            .flat_map(|cell| cell.symbol().chars())
+            .filter(|character| !character.is_whitespace())
+            .collect()
+    }
+
+    #[test]
+    fn 对话区画出内容() {
+        let mut app = App::new();
+        app.push_block("系统", Color::DarkGray, "你好，这是系统提示词");
+        app.input.push_str("看看磁盘");
+
+        let text = draw(&mut app);
+        assert!(text.contains("系统提示词"), "实际画出的内容：{text}");
+        assert!(text.contains("看看磁盘"));
+        assert!(text.contains("deepseek-chat"));
+    }
+
+    #[test]
+    fn 贴底时看到最后一行() {
+        let mut app = App::new();
+        for index in 0..100 {
+            app.push_block("你", Color::Cyan, &format!("第 {index} 行"));
+        }
+
+        let text = draw(&mut app);
+        assert!(text.contains("第99行"), "实际画出的内容：{text}");
+        assert!(!text.contains("第0行"));
+    }
+
+    #[test]
+    fn 往上翻就停在原处() {
+        let mut app = App::new();
+        for index in 0..100 {
+            app.push_block("你", Color::Cyan, &format!("第 {index} 行"));
+        }
+
+        app.follow = false;
+        app.offset = 0;
+        let text = draw(&mut app);
+        assert!(text.contains("第0行"), "实际画出的内容：{text}");
+        assert!(!text.contains("第99行"));
+    }
 }
