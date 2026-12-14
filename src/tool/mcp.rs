@@ -166,6 +166,7 @@ impl McpServer {
     /// 起进程、握手，拿到可用的服务器。
     pub async fn connect(config: McpConfig) -> Result<Self, McpError> {
         let name = server_name(&config);
+        let timeout = Duration::from_secs(config.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS));
         let client = ClientConfig::new(
             ClientCapabilities::default(),
             Implementation::new(name.clone(), env!("CARGO_PKG_VERSION")),
@@ -194,15 +195,34 @@ impl McpServer {
             }
         };
 
+        Ok(Self::attach_with(name, service, timeout))
+    }
+
+    /// 接管一个已经握手完成的连接。
+    ///
+    /// 用在内存管道上做测试，或者把别人的连接交进来。
+    pub fn attach(service: RunningService<RoleClient, ClientConfig>, name: &str) -> Self {
+        Self::attach_with(
+            name.to_string(),
+            service,
+            Duration::from_secs(DEFAULT_TIMEOUT_SECS),
+        )
+    }
+
+    fn attach_with(
+        name: String,
+        service: RunningService<RoleClient, ClientConfig>,
+        timeout: Duration,
+    ) -> Self {
         let peer = service.peer().clone();
-        Ok(Self {
+        Self {
             connection: Arc::new(Connection {
                 name,
                 peer,
                 service: Mutex::new(Some(service)),
-                timeout: Duration::from_secs(config.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS)),
+                timeout,
             }),
-        })
+        }
     }
 
     /// 服务器名。
@@ -398,48 +418,109 @@ fn describe(error: &rmcp::ServiceError) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::future::Future;
+    use std::sync::Arc;
+
+    use rmcp::handler::server::ServerHandler;
+    use rmcp::model::{
+        CallToolRequestParams, CallToolResponse, ContentBlock, ListToolsResult,
+        PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool as McpTool,
+    };
+    use rmcp::service::RequestContext;
+    use rmcp::transport::async_rw::AsyncRwTransport;
+    use rmcp::{RoleServer, ServiceExt};
     use serde_json::json;
 
-    fn python() -> Option<String> {
-        for candidate in ["python3", "python"] {
-            let ok = std::process::Command::new(candidate)
-                .arg("--version")
-                .output()
-                .is_ok_and(|output| output.status.success());
-            if ok {
-                return Some(candidate.to_string());
-            }
+    use super::*;
+
+    /// 测试服务器：echo 回显，fail 报错。
+    #[derive(Clone)]
+    struct Fixture;
+
+    fn schema(value: serde_json::Value) -> Arc<serde_json::Map<String, serde_json::Value>> {
+        Arc::new(value.as_object().cloned().unwrap_or_default())
+    }
+
+    impl ServerHandler for Fixture {
+        fn get_info(&self) -> ServerConfig {
+            ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
         }
-        None
+
+        fn list_tools(
+            &self,
+            _request: Option<PaginatedRequestParams>,
+            _context: RequestContext<RoleServer>,
+        ) -> impl Future<Output = Result<ListToolsResult, rmcp::ErrorData>> + Send + '_ {
+            std::future::ready(Ok(ListToolsResult::with_all_items(vec![
+                McpTool::new(
+                    "echo",
+                    "回声",
+                    schema(json!({
+                        "type": "object",
+                        "properties": {"text": {"type": "string"}},
+                        "required": ["text"],
+                    })),
+                ),
+                McpTool::new("fail", "总是失败", schema(json!({"type": "object"}))),
+            ])))
+        }
+
+        fn call_tool(
+            &self,
+            request: CallToolRequestParams,
+            _context: RequestContext<RoleServer>,
+        ) -> impl Future<Output = Result<CallToolResponse, rmcp::ErrorData>> + Send + '_ {
+            let text = match request.name.as_ref() {
+                "echo" => {
+                    let value = request
+                        .arguments
+                        .as_ref()
+                        .and_then(|arguments| arguments.get("text"))
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    CallToolResult::success(vec![ContentBlock::text(format!("回声: {value}"))])
+                }
+                "fail" => CallToolResult::error(vec![ContentBlock::text("故意失败")]),
+                other => {
+                    CallToolResult::error(vec![ContentBlock::text(format!("未知工具 {other}"))])
+                }
+            };
+            std::future::ready(Ok(CallToolResponse::Complete(text)))
+        }
     }
 
-    fn fixture() -> std::path::PathBuf {
-        let path = std::env::temp_dir().join("the-iris-mcp-fixture.py");
-        std::fs::write(&path, include_str!("mcp_fixture.py")).expect("写测试服务器失败");
-        path
-    }
+    /// 在内存管道上起一对服务端与客户端。
+    async fn pair() -> (
+        RunningService<RoleServer, Fixture>,
+        RunningService<RoleClient, ClientConfig>,
+    ) {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (client_read, client_write) = tokio::io::split(client_io);
+        let (server_read, server_write) = tokio::io::split(server_io);
 
-    async fn connect(name: &str, prefix: bool) -> Option<McpServer> {
-        let interpreter = python()?;
-        let config = McpConfig {
-            name: name.to_string(),
-            command: interpreter,
-            args: vec!["-u".to_string(), fixture().display().to_string()],
-            prefix_tools: prefix,
-            timeout_secs: Some(10),
-            ..McpConfig::default()
-        };
-        Some(McpServer::connect(config).await.expect("连接失败"))
+        let client_transport = AsyncRwTransport::<RoleClient, _, _>::new(client_read, client_write);
+        let server_transport = AsyncRwTransport::<RoleServer, _, _>::new(server_read, server_write);
+
+        let client = ClientConfig::new(
+            ClientCapabilities::default(),
+            Implementation::new("the-iris-test", "0.1.0"),
+        );
+        let (server, client) = tokio::join!(
+            Fixture.serve(server_transport),
+            client.serve(client_transport)
+        );
+        (
+            server.expect("服务器握手失败"),
+            client.expect("客户端握手失败"),
+        )
     }
 
     #[tokio::test]
     async fn 列出并调用工具() {
-        let Some(server) = connect("fixture", false).await else {
-            return;
-        };
+        let (_server, client) = pair().await;
+        let mcp = McpServer::attach(client, "fixture");
 
-        let tools = server.tools(false).await.unwrap();
+        let tools = mcp.tools(false).await.unwrap();
         assert_eq!(tools.len(), 2);
 
         let echo = tools
@@ -448,39 +529,46 @@ mod tests {
             .expect("要有 echo 工具");
         let output = echo.run(json!({"text": "喂"})).await.unwrap();
         assert_eq!(output.as_text(), Some("回声: 喂"));
-
-        server.shutdown().await.unwrap();
     }
 
     #[tokio::test]
     async fn 失败结果变成错误() {
-        let Some(server) = connect("fixture", false).await else {
-            return;
-        };
-        let tools = server.tools(false).await.unwrap();
+        let (_server, client) = pair().await;
+        let mcp = McpServer::attach(client, "fixture");
+
+        let tools = mcp.tools(false).await.unwrap();
         let fail = tools
             .iter()
             .find(|tool| tool.name().as_str() == "fail")
             .expect("要有 fail 工具");
-
         let error = fail.run(json!({})).await.unwrap_err();
         assert!(error.to_string().contains("故意失败"), "实际: {error}");
-
-        server.shutdown().await.unwrap();
     }
 
     #[tokio::test]
     async fn 前缀避免撞名() {
-        let Some(server) = connect("fixture", true).await else {
-            return;
-        };
-        let tools = server.tools(true).await.unwrap();
+        let (_server, client) = pair().await;
+        let mcp = McpServer::attach(client, "fixture");
+
+        let tools = mcp.tools(true).await.unwrap();
         assert!(
             tools
                 .iter()
                 .all(|tool| tool.name().as_str().starts_with("fixture__"))
         );
-        server.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn 配置可以是对象也可以是数组() {
+        let one = McpConfig::list(r#"{"name":"a","command":"npx"}"#).unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].name, "a");
+
+        let many = McpConfig::list(r#"[{"name":"a"},{"name":"b"}]"#).unwrap();
+        assert_eq!(many.len(), 2);
+
+        let wrapped = McpConfig::list(r#"{"servers":[{"name":"c"}]}"#).unwrap();
+        assert_eq!(wrapped[0].name, "c");
     }
 
     #[test]
@@ -502,18 +590,5 @@ mod tests {
 
         let stdio = McpConfig::list(r#"{"command":"npx"}"#).unwrap();
         assert!(!stdio[0].is_http());
-    }
-
-    #[test]
-    fn 配置可以是对象也可以是数组() {
-        let one = McpConfig::list(r#"{"name":"a","command":"npx"}"#).unwrap();
-        assert_eq!(one.len(), 1);
-        assert_eq!(one[0].name, "a");
-
-        let many = McpConfig::list(r#"[{"name":"a"},{"name":"b"}]"#).unwrap();
-        assert_eq!(many.len(), 2);
-
-        let wrapped = McpConfig::list(r#"{"servers":[{"name":"c"}]}"#).unwrap();
-        assert_eq!(wrapped[0].name, "c");
     }
 }
