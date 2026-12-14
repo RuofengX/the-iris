@@ -45,10 +45,10 @@ struct App {
     cursor: usize,
     /// 当前回答的原文，流式累积。
     answer: String,
-    /// 当前回答里已经出现的工具调用行。
-    tools: Vec<Line<'static>>,
     /// 正在收的参数片段，只用于显示。
     arguments: String,
+    /// 这一轮里的工具调用，按出现顺序：名字与参数。
+    calls: Vec<(String, String)>,
     busy: bool,
     tick: usize,
     /// 上一次请求的输入 token 数。
@@ -66,8 +66,8 @@ impl App {
             input: Vec::new(),
             cursor: 0,
             answer: String::new(),
-            tools: Vec::new(),
             arguments: String::new(),
+            calls: Vec::new(),
             busy: false,
             tick: 0,
             tokens: 0,
@@ -90,13 +90,7 @@ impl App {
                 ..
             } => {
                 if let Some(name) = name {
-                    self.tools.push(Line::from(vec![
-                        Span::styled("⏺ ", Style::default().fg(Color::Cyan)),
-                        Span::styled(
-                            name.to_string(),
-                            Style::default().add_modifier(Modifier::BOLD),
-                        ),
-                    ]));
+                    self.calls.push((name.to_string(), String::new()));
                 }
                 self.arguments.clear();
             }
@@ -106,21 +100,38 @@ impl App {
                 ..
             } => {
                 let arguments = call.function.arguments_value().to_string();
-                self.tools.push(Line::from(vec![
-                    Span::raw("  ⎿ "),
-                    Span::styled(clip(&arguments, 100), Style::default().fg(Color::DarkGray)),
-                ]));
+                if let Some(last) = self.calls.last_mut() {
+                    last.1 = arguments;
+                }
                 self.arguments.clear();
             }
             _ => {}
         }
     }
 
-    /// 把跑完的回答与工具行拼成一块待插入历史的行。
-    fn take_block(&mut self) -> Vec<Line<'static>> {
-        let mut block = std::mem::take(&mut self.tools);
+    /// 把跑完的工具调用、结果与回答拼成一块待插入历史的行。
+    fn take_block(&mut self, results: &[String]) -> Vec<Line<'static>> {
+        let mut block = Vec::new();
+        let calls = std::mem::take(&mut self.calls);
+
+        for (index, (name, arguments)) in calls.iter().enumerate() {
+            block.push(Line::from(vec![
+                Span::styled("⏺ ", Style::default().fg(Color::Cyan)),
+                Span::styled(name.clone(), Style::default().add_modifier(Modifier::BOLD)),
+            ]));
+            if !arguments.is_empty() {
+                block.push(Line::from(vec![
+                    Span::raw("  ⎿ "),
+                    Span::styled(clip(arguments, 120), Style::default().fg(Color::DarkGray)),
+                ]));
+            }
+            if let Some(result) = results.get(index) {
+                block.extend(indent(result, 4, Color::Gray));
+            }
+        }
+
         if !self.answer.trim().is_empty() {
-            block.extend(markdown::render(&self.answer));
+            block.extend(assistant_block(&self.answer));
         }
         self.answer.clear();
         block
@@ -245,6 +256,8 @@ where
 
     let mut pending: Option<Pending> = None;
     let mut context = Some(context);
+    // 本轮工具结果的文本，跑完一起渲染。
+    let mut results_text: Vec<String> = Vec::new();
 
     loop {
         if let Some(current) = &mut pending {
@@ -262,24 +275,20 @@ where
                     if let Some(tokens) = run.usage.input_tokens {
                         app.tokens = tokens;
                     }
+                    results_text = tool_texts(&run);
                     context = Some(returned);
                 }
                 Ok((returned, Err(error))) => {
                     context = Some(returned);
-                    app.tools.push(Line::styled(
-                        format!("✗ {error}"),
-                        Style::default().fg(Color::Red),
-                    ));
+                    app.calls.push((format!("✗ {error}"), String::new()));
                 }
                 Err(error) => {
-                    app.tools.push(Line::styled(
-                        format!("✗ {error}"),
-                        Style::default().fg(Color::Red),
-                    ));
+                    app.calls.push((format!("✗ {error}"), String::new()));
                 }
             }
             app.busy = false;
-            let block = app.take_block();
+            let results = std::mem::take(&mut results_text);
+            let block = app.take_block(&results);
             insert(&mut terminal, block)?;
             app.dirty = true;
         }
@@ -451,8 +460,20 @@ fn draw(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &App) -> io::Res
         frame.render_widget(Paragraph::new(app.status()), status_area);
 
         // 尾部：工具行 + 当前回答的最后几行。
-        let mut tail = app.tools.clone();
-        tail.extend(markdown::render(&app.answer));
+        let mut tail = Vec::new();
+        for (name, arguments) in &app.calls {
+            tail.push(Line::from(vec![
+                Span::styled("⏺ ", Style::default().fg(Color::Cyan)),
+                Span::styled(name.clone(), Style::default().add_modifier(Modifier::BOLD)),
+            ]));
+            if !arguments.is_empty() {
+                tail.push(Line::from(vec![
+                    Span::raw("  ⎿ "),
+                    Span::styled(clip(arguments, 80), Style::default().fg(Color::DarkGray)),
+                ]));
+            }
+        }
+        tail.extend(assistant_block(&app.answer));
         if !app.arguments.is_empty() {
             tail.push(Line::styled(
                 format!("  参数 {}", clip(&app.arguments, 80)),
@@ -510,6 +531,74 @@ fn prompt_prefix() -> String {
         })
         .unwrap_or_else(|| "~".to_string());
     format!("{user}@{host} {directory}")
+}
+
+/// 助手回答：首行带标识，后续行缩进对齐。
+fn assistant_block(answer: &str) -> Vec<Line<'static>> {
+    let mut lines = markdown::render(answer);
+    if lines.is_empty() {
+        return lines;
+    }
+    let first = lines.remove(0);
+    let mut spans = vec![Span::styled("◆ ", Style::default().fg(Color::Green))];
+    spans.extend(first.spans);
+    lines.insert(0, Line::from(spans));
+    lines
+        .into_iter()
+        .enumerate()
+        .map(|(index, line)| {
+            if index == 0 {
+                return line;
+            }
+            let mut spans = vec![Span::raw("  ")];
+            spans.extend(line.spans);
+            Line::from(spans)
+        })
+        .collect()
+}
+
+/// 工具结果按缩进排，最多显示若干行，超出提示总行数。
+fn indent(text: &str, width: usize, color: Color) -> Vec<Line<'static>> {
+    const LIMIT: usize = 8;
+    let pad = " ".repeat(width);
+    let trimmed = text.trim_end();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let all: Vec<&str> = trimmed.lines().collect();
+    let mut lines: Vec<Line<'static>> = all
+        .iter()
+        .take(LIMIT)
+        .map(|line| {
+            Line::from(Span::styled(
+                format!("{pad}{}", clip(line, 200)),
+                Style::default().fg(color),
+            ))
+        })
+        .collect();
+    if all.len() > LIMIT {
+        lines.push(Line::from(Span::styled(
+            format!("{pad}… 共 {} 行", all.len()),
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+    lines
+}
+
+/// 从一次推理里取出工具结果文本，顺序与调用一致。
+fn tool_texts(run: &Run) -> Vec<String> {
+    run.steps
+        .iter()
+        .flat_map(|step| step.tools.iter())
+        .map(|result| {
+            result
+                .content
+                .iter()
+                .filter_map(|block| block.as_text())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .collect()
 }
 
 /// 截到指定字符数，超出补省略号。
