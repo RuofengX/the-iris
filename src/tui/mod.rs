@@ -533,6 +533,16 @@ fn prompt_prefix() -> String {
     format!("{user}@{host} {directory}")
 }
 
+/// 给一行加上竖线前缀，让续行与上下的块区分开。
+fn gutter(line: Line<'static>, pad: &str) -> Line<'static> {
+    let mut spans = vec![Span::styled(
+        format!("{pad}│ "),
+        Style::default().fg(Color::DarkGray),
+    )];
+    spans.extend(line.spans);
+    Line::from(spans)
+}
+
 /// 助手回答：首行带标识，后续行缩进对齐。
 fn assistant_block(answer: &str) -> Vec<Line<'static>> {
     let mut lines = markdown::render(answer);
@@ -546,14 +556,7 @@ fn assistant_block(answer: &str) -> Vec<Line<'static>> {
     lines
         .into_iter()
         .enumerate()
-        .map(|(index, line)| {
-            if index == 0 {
-                return line;
-            }
-            let mut spans = vec![Span::raw("  ")];
-            spans.extend(line.spans);
-            Line::from(spans)
-        })
+        .map(|(index, line)| if index == 0 { line } else { gutter(line, "  ") })
         .collect()
 }
 
@@ -570,17 +573,20 @@ fn indent(text: &str, width: usize, color: Color) -> Vec<Line<'static>> {
         .iter()
         .take(LIMIT)
         .map(|line| {
-            Line::from(Span::styled(
-                format!("{pad}{}", clip(line, 200)),
-                Style::default().fg(color),
-            ))
+            gutter(
+                Line::from(Span::styled(clip(line, 200), Style::default().fg(color))),
+                &pad,
+            )
         })
         .collect();
     if all.len() > LIMIT {
-        lines.push(Line::from(Span::styled(
-            format!("{pad}… 共 {} 行", all.len()),
-            Style::default().fg(Color::DarkGray),
-        )));
+        lines.push(gutter(
+            Line::from(Span::styled(
+                format!("… 共 {} 行", all.len()),
+                Style::default().fg(Color::DarkGray),
+            )),
+            &pad,
+        ));
     }
     lines
 }
