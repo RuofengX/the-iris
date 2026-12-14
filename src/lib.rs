@@ -8,7 +8,6 @@ pub mod infer;
 pub mod prompt;
 pub mod store;
 pub mod tool;
-pub mod tui;
 
 pub use config::{Config, ConfigError};
 pub use context::{Context, ContextError};

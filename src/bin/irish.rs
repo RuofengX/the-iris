@@ -16,13 +16,18 @@ use rig_core::DynModel;
 use rig_core::completion::Message;
 use rig_core::operation::Completion;
 use rig_core::providers::openai::OpenAIConfig;
-use rig_core::streaming::{Item, StreamEvent};
+use rig_core::streaming::{Item, PartKind, StreamEvent};
 use rig_core::tool::DynamicTool;
 use the_iris::config::{Config, expand_home};
 use the_iris::prompt::build_prompt;
 use the_iris::store::FileStore;
 use the_iris::tool::{McpServer, Toolbox};
 use the_iris::{Context, Inference};
+
+/// 终端颜色。shell 程序用转义序列即可，不必引界面库。
+const CYAN: &str = "\x1b[36m";
+const RESET: &str = "\x1b[0m";
+const DIM: &str = "\x1b[2m";
 
 /// 命令行参数。
 struct Args {
@@ -56,12 +61,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let context = open_chat(&chats, &session.system_prompt).await?;
 
     if args.prompt.trim().is_empty() {
-        let banner = format!(
-            "irish · {} · 工具 {} 个 · Esc 退出",
-            config.provider.model,
-            session.tools.len()
-        );
-        the_iris::tui::run(context, &banner, |context| session.inference(context)).await
+        interactive(context, session).await
     } else {
         one_shot(args.prompt, context, session).await
     }
@@ -209,6 +209,107 @@ async fn open_chat(
             .await;
     }
     Ok(context)
+}
+
+/// 交互模式：像 shell 一样一行一问，回答直接打进终端。
+///
+/// 不做全屏界面，也不自己管光标。输入交给终端自己回显与编辑，
+/// 输出顺序就是打印顺序，翻页与复制都用终端原生能力。
+async fn interactive(
+    mut context: Context<FileStore>,
+    session: Session,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut stdout = std::io::stdout();
+    let tools = session.tools.len();
+
+    loop {
+        write!(stdout, "{CYAN}❯{RESET} ")?;
+        stdout.flush()?;
+
+        let line = tokio::select! {
+            line = read_line() => line,
+            _ = tokio::signal::ctrl_c() => {
+                println!();
+                continue;
+            }
+        };
+        let Some(line) = line else {
+            break;
+        };
+
+        let prompt = line.trim().to_string();
+        if prompt.is_empty() {
+            continue;
+        }
+        if matches!(prompt.as_str(), "exit" | "quit") {
+            break;
+        }
+
+        context.push(Message::user(prompt)).await;
+        let mut inference = session.inference(context);
+
+        write!(stdout, "{DIM}⠋ 思考中{RESET}")?;
+        stdout.flush()?;
+        let mut streaming = false;
+
+        let result = tokio::select! {
+            result = inference.run_streaming(|item| {
+                if let Item::Event(StreamEvent::Text { text, .. }) = item {
+                    if !streaming {
+                        // 擦掉等待提示，回答就直接接在后面。
+                        print!("\r\x1b[K");
+                        streaming = true;
+                    }
+                    print!("{text}");
+                    let _ = std::io::stdout().flush();
+                } else if let Item::Event(StreamEvent::Start {
+                    kind: PartKind::ToolCall,
+                    name: Some(name),
+                    ..
+                }) = item
+                {
+                    if streaming {
+                        println!();
+                        streaming = false;
+                    }
+                    println!("{CYAN}⏺{RESET} {name}");
+                }
+            }) => Some(result),
+            _ = tokio::signal::ctrl_c() => {
+                println!("{DIM}已中断{RESET}");
+                None
+            }
+        };
+
+        if streaming || result.is_some() {
+            println!();
+        }
+        match result {
+            Some(Ok(_)) => {}
+            Some(Err(error)) => println!("{error}"),
+            None => {}
+        }
+
+        context = inference.into_context();
+        let _ = tools;
+    }
+
+    Ok(())
+}
+
+/// 读一行。终端处于常规模式，行编辑由终端负责。
+async fn read_line() -> Option<String> {
+    tokio::task::spawn_blocking(|| {
+        let mut line = String::new();
+        match std::io::stdin().read_line(&mut line) {
+            Ok(0) => None,
+            Ok(_) => Some(line),
+            Err(_) => None,
+        }
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// 一次性执行：边收边打印。
