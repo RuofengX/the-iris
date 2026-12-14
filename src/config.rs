@@ -66,6 +66,8 @@ pub struct Provider {
     pub api_key_env: String,
     /// 单次请求上限，秒。
     pub timeout_secs: u64,
+    /// 模型的上下文窗口，单位 token。状态行按它算占用百分比。
+    pub context_window: u64,
 }
 
 impl Default for Provider {
@@ -75,6 +77,7 @@ impl Default for Provider {
             base_url: None,
             api_key_env: "OPENAI_API_KEY".to_string(),
             timeout_secs: 120,
+            context_window: 128_000,
         }
     }
 }

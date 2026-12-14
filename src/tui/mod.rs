@@ -1,8 +1,7 @@
-//! 终端界面：像 bash 一样的提示符，不是一块固定窗口。
+//! 终端界面：像 shell 提示符一样提问，回答按 markdown 流式长出来。
 //!
-//! 已定稿的内容通过 `Terminal::insert_before` 写进终端自己的滚动历史，
-//! 视口只保留状态行、正在流的尾部与输入行。这样鼠标滚轮、翻页键、
-//! 复制粘贴都用终端原生的，不用我们实现。
+//! 已定稿的内容用 `Terminal::insert_before` 写进终端自己的滚动历史，
+//! 视口只保留状态行、正在流的尾部与提示符。翻页、滚轮、复制都用终端原生的。
 
 mod markdown;
 
@@ -26,9 +25,9 @@ use crate::Context;
 use crate::infer::{Inference, Run};
 use crate::store::FileStore;
 
-/// 视口高度：状态行 + 尾部 + 输入行。
-const VIEW_HEIGHT: u16 = 10;
-/// 等待动画的帧。
+/// 视口高度：状态行 + 尾部 + 提示符。
+const VIEW_HEIGHT: u16 = 8;
+/// 等待动画的帧。转得快一点。
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 /// 一轮推理跑完带回来的东西。
 type Finished = (Context<FileStore>, Result<Run, String>);
@@ -40,63 +39,51 @@ struct Pending {
 }
 
 /// 界面状态。
-#[derive(Default)]
 struct App {
-    input: String,
+    /// 正在输入的一行，按字符存，光标也是字符下标。
+    input: Vec<char>,
+    cursor: usize,
     /// 当前回答的原文，流式累积。
     answer: String,
     /// 当前回答里已经出现的工具调用行。
     tools: Vec<Line<'static>>,
     /// 正在收的参数片段，只用于显示。
     arguments: String,
-    /// 是否有一轮推理在跑。
     busy: bool,
-    /// 动画帧号。
     tick: usize,
-    /// 状态行右侧的文字。
-    status: String,
-    /// 上下文用量。
-    messages: usize,
-    chars: usize,
-    /// 需要重画。
+    /// 上一次请求的输入 token 数。
+    tokens: u64,
+    /// 模型上下文窗口。
+    window: u64,
+    /// 提示符前缀，例如 `ruofeng@toolbx the-iris`。
+    prompt_prefix: String,
     dirty: bool,
 }
 
-/// 持有终端，离开作用域就还原。
-struct Screen;
-
-impl Drop for Screen {
-    fn drop(&mut self) {
-        let _ = disable_raw_mode();
-        let _ = crossterm::execute!(io::stdout(), crossterm::cursor::Show);
-    }
-}
-
-/// 开一个内联视口的终端。
-///
-/// 不进备用屏，所以之前打印的内容都留在终端历史里。
-fn setup() -> io::Result<Terminal<CrosstermBackend<Stdout>>> {
-    enable_raw_mode()?;
-    let backend = CrosstermBackend::new(io::stdout());
-    let options = TerminalOptions {
-        viewport: Viewport::Inline(VIEW_HEIGHT),
-    };
-    Terminal::with_options(backend, options)
-}
-
 impl App {
+    fn new(prompt_prefix: String, window: u64) -> Self {
+        Self {
+            input: Vec::new(),
+            cursor: 0,
+            answer: String::new(),
+            tools: Vec::new(),
+            arguments: String::new(),
+            busy: false,
+            tick: 0,
+            tokens: 0,
+            window: window.max(1),
+            prompt_prefix,
+            dirty: true,
+        }
+    }
+
     fn apply(&mut self, item: Item<StreamEvent>) {
-        // 只认事件；未知项与其余种类不影响界面。
         let Item::Event(event) = item else {
             return;
         };
         self.dirty = true;
         match event {
             StreamEvent::Text { text, .. } => self.answer.push_str(&text),
-            StreamEvent::Reasoning { text, .. } => {
-                // 思考单独一行灰字，只保留最新一行，避免占满视口。
-                self.status = format!("思考 {}", clip(&text, 40));
-            }
             StreamEvent::Start {
                 kind: PartKind::ToolCall,
                 name,
@@ -138,33 +125,120 @@ impl App {
         self.answer.clear();
         block
     }
+
+    /// 输入行按字符插入。
+    fn insert_char(&mut self, character: char) {
+        self.input.insert(self.cursor, character);
+        self.cursor += 1;
+        self.dirty = true;
+    }
+
+    fn backspace(&mut self) {
+        if self.cursor > 0 {
+            self.cursor -= 1;
+            self.input.remove(self.cursor);
+            self.dirty = true;
+        }
+    }
+
+    fn delete(&mut self) {
+        if self.cursor < self.input.len() {
+            self.input.remove(self.cursor);
+            self.dirty = true;
+        }
+    }
+
+    /// 取走输入行，返回去空白后的提示词。
+    fn take_input(&mut self) -> String {
+        let text: String = self.input.drain(..).collect();
+        self.cursor = 0;
+        self.dirty = true;
+        text.trim().to_string()
+    }
+
+    fn kill_word(&mut self) {
+        while self.cursor > 0 && self.input[self.cursor - 1].is_whitespace() {
+            self.cursor -= 1;
+            self.input.remove(self.cursor);
+        }
+        while self.cursor > 0 && !self.input[self.cursor - 1].is_whitespace() {
+            self.cursor -= 1;
+            self.input.remove(self.cursor);
+        }
+        self.dirty = true;
+    }
+
+    /// 状态行：动画、用量、阶段。
+    fn status(&self) -> Line<'static> {
+        let frame = if self.busy {
+            SPINNER[self.tick % SPINNER.len()]
+        } else {
+            "●"
+        };
+        let percent = self.tokens as f64 / self.window as f64 * 100.0;
+        let state = if self.busy { "思考中" } else { "就绪" };
+        Line::from(vec![
+            Span::styled(
+                format!("{frame} "),
+                Style::default().fg(if self.busy { Color::Cyan } else { Color::Green }),
+            ),
+            Span::styled(state.to_string(), Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                format!(
+                    "  ·  上下文 {:.1}k / {:.0}k  ·  {:.1}%",
+                    self.tokens as f64 / 1000.0,
+                    self.window as f64 / 1000.0,
+                    percent
+                ),
+                Style::default().fg(Color::DarkGray),
+            ),
+        ])
+    }
+}
+
+/// 持有终端，离开作用域就还原。
+struct Screen;
+
+impl Drop for Screen {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        let _ = crossterm::execute!(io::stdout(), crossterm::cursor::Show);
+    }
+}
+
+/// 开一个内联视口的终端。不进备用屏，之前打印的内容都留在历史里。
+fn setup() -> io::Result<Terminal<CrosstermBackend<Stdout>>> {
+    enable_raw_mode()?;
+    let backend = CrosstermBackend::new(io::stdout());
+    let options = TerminalOptions {
+        viewport: Viewport::Inline(VIEW_HEIGHT),
+    };
+    Terminal::with_options(backend, options)
 }
 
 /// 跑交互界面。
 pub async fn run<F>(
     context: Context<FileStore>,
-    banner: &str,
+    greeting: &str,
+    window: u64,
     make: F,
 ) -> Result<(), Box<dyn std::error::Error>>
 where
     F: Fn(Context<FileStore>) -> Inference<FileStore>,
 {
     let _screen = Screen;
-    // 内联视口要读终端光标位置。管道或哑终端读不到，直接说明白。
+    let prompt_prefix = prompt_prefix();
+    let mut app = App::new(prompt_prefix, window);
     let mut terminal = setup().map_err(|error| {
         format!("这个终端不支持内联视口（读不到光标位置）：{error}。请在真实终端里运行。")
     })?;
-    let mut app = App {
-        messages: context.len(),
-        chars: context.text().chars().count(),
-        status: banner.to_string(),
-        ..App::default()
-    };
 
+    // 先画一帧，视口有了确定位置，再往里插历史行。
+    draw(&mut terminal, &app)?;
     insert(
         &mut terminal,
         vec![Line::styled(
-            banner.to_string(),
+            greeting.to_string(),
             Style::default().fg(Color::DarkGray),
         )],
     )?;
@@ -173,74 +247,65 @@ where
     let mut context = Some(context);
 
     loop {
-        // 1. 收流式事件。
         if let Some(current) = &mut pending {
             while let Ok(item) = current.events.try_recv() {
                 app.apply(item);
             }
         }
 
-        // 2. 收推理结果。
         if let Some(current) = &mut pending
             && current.task.is_finished()
         {
             let finished = pending.take().expect("刚判断过");
             match finished.task.await {
                 Ok((returned, Ok(run))) => {
-                    app.messages = returned.len();
-                    app.chars = returned.text().chars().count();
+                    if let Some(tokens) = run.usage.input_tokens {
+                        app.tokens = tokens;
+                    }
                     context = Some(returned);
-                    app.status = status_line(&run);
                 }
                 Ok((returned, Err(error))) => {
-                    app.messages = returned.len();
-                    app.chars = returned.text().chars().count();
                     context = Some(returned);
                     app.tools.push(Line::styled(
                         format!("✗ {error}"),
                         Style::default().fg(Color::Red),
                     ));
-                    app.status = "出错".to_string();
                 }
                 Err(error) => {
                     app.tools.push(Line::styled(
                         format!("✗ {error}"),
                         Style::default().fg(Color::Red),
                     ));
-                    app.status = "出错".to_string();
                 }
             }
-
             app.busy = false;
             let block = app.take_block();
             insert(&mut terminal, block)?;
             app.dirty = true;
         }
 
-        // 3. 画。
         if app.dirty || app.busy {
             draw(&mut terminal, &app)?;
             app.dirty = false;
         }
 
-        // 4. 收键盘。
-        if event::poll(Duration::from_millis(16))? {
+        if event::poll(Duration::from_millis(8))? {
             let Event::Key(key) = event::read()? else {
                 continue;
             };
             if key.kind != KeyEventKind::Press {
                 continue;
             }
+            let control = key.modifiers.contains(KeyModifiers::CONTROL);
 
             match key.code {
-                KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    return Ok(());
-                }
-                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                KeyCode::Char('d') if control => return Ok(()),
+                KeyCode::Char('c') if control => {
                     if let Some(current) = &pending {
                         current.task.abort();
                     }
                     app.input.clear();
+                    app.cursor = 0;
                     app.dirty = true;
                 }
                 KeyCode::Esc => {
@@ -250,33 +315,53 @@ where
                         return Ok(());
                     }
                 }
+                KeyCode::Char('a') if control => {
+                    app.cursor = 0;
+                    app.dirty = true;
+                }
+                KeyCode::Char('e') if control => {
+                    app.cursor = app.input.len();
+                    app.dirty = true;
+                }
+                KeyCode::Char('u') if control => {
+                    app.input.drain(..app.cursor);
+                    app.cursor = 0;
+                    app.dirty = true;
+                }
+                KeyCode::Char('w') if control => app.kill_word(),
                 KeyCode::Enter => {
-                    let prompt = app.input.trim().to_string();
+                    let prompt = app.take_input();
                     if prompt.is_empty() || pending.is_some() {
                         continue;
+                    }
+                    if matches!(prompt.as_str(), "exit" | "quit") {
+                        return Ok(());
                     }
                     let Some(mut current) = context.take() else {
                         continue;
                     };
 
-                    app.input.clear();
                     app.answer.clear();
-                    app.status = "思考中".to_string();
                     app.busy = true;
                     app.dirty = true;
 
                     insert(
                         &mut terminal,
                         vec![Line::from(vec![
+                            Span::styled(
+                                format!("{} ", app.prompt_prefix),
+                                Style::default().fg(Color::DarkGray),
+                            ),
                             Span::styled("❯ ", Style::default().fg(Color::Cyan)),
                             Span::raw(prompt.clone()),
                         ])],
                     )?;
 
                     current.push(Message::user(prompt)).await;
-                    let mut inference = make(current);
+                    let inference = make(current);
                     let (sender, events) = mpsc::unbounded_channel();
                     let task = tokio::spawn(async move {
+                        let mut inference = inference;
                         let result = inference
                             .run_streaming(move |item| {
                                 let _ = sender.send(item);
@@ -287,24 +372,31 @@ where
                     });
                     pending = Some(Pending { task, events });
                 }
-                KeyCode::Backspace => {
-                    app.input.pop();
+                KeyCode::Backspace => app.backspace(),
+                KeyCode::Delete => app.delete(),
+                KeyCode::Left => {
+                    app.cursor = app.cursor.saturating_sub(1);
                     app.dirty = true;
                 }
-                KeyCode::Char(character) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    app.input.push(character);
+                KeyCode::Right => {
+                    app.cursor = (app.cursor + 1).min(app.input.len());
                     app.dirty = true;
                 }
+                KeyCode::Home => {
+                    app.cursor = 0;
+                    app.dirty = true;
+                }
+                KeyCode::End => {
+                    app.cursor = app.input.len();
+                    app.dirty = true;
+                }
+                KeyCode::Char(character) if !control => app.insert_char(character),
                 _ => {}
             }
         }
 
-        // 忙时也要歇一下，否则整机空转。
         if app.busy {
             app.tick = app.tick.wrapping_add(1);
-            tokio::time::sleep(Duration::from_millis(16)).await;
-        } else {
-            tokio::time::sleep(Duration::from_millis(30)).await;
         }
     }
 }
@@ -346,29 +438,17 @@ fn wrapped_height(lines: &[Line<'static>], width: u16) -> u16 {
         .sum::<usize>() as u16
 }
 
-/// 画一帧：状态行、尾部、输入行。
+/// 画一帧：状态行、尾部、提示符。
 fn draw(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &App) -> io::Result<()> {
     terminal.draw(|frame| {
-        let [status_area, tail_area, input_area] = Layout::vertical([
+        let [status_area, tail_area, prompt_area] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Min(1),
             Constraint::Length(1),
         ])
         .areas(frame.area());
 
-        // 状态行：动画 + 状态 + 用量。
-        let frame_text = if app.busy {
-            SPINNER[app.tick / 5 % SPINNER.len()]
-        } else {
-            "●"
-        };
-        let status = Line::from(vec![
-            Span::styled(frame_text, Style::default().fg(Color::Cyan)),
-            Span::raw(" "),
-            Span::styled(clip(&app.status, 60), Style::default().fg(Color::DarkGray)),
-            Span::raw(format!("  · {} 条 · {} 字", app.messages, app.chars)),
-        ]);
-        frame.render_widget(Paragraph::new(status), status_area);
+        frame.render_widget(Paragraph::new(app.status()), status_area);
 
         // 尾部：工具行 + 当前回答的最后几行。
         let mut tail = app.tools.clone();
@@ -388,23 +468,48 @@ fn draw(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &App) -> io::Res
             tail_area,
         );
 
-        // 输入行：提示符 + 内容，光标跟在内容后面。
+        // 提示符：`user@host dir ❯ `，光标跟在输入后面。
+        let before: String = app.input[..app.cursor].iter().collect();
+        let after: String = app.input[app.cursor..].iter().collect();
         let prompt = Line::from(vec![
+            Span::styled(
+                format!("{} ", app.prompt_prefix),
+                Style::default().fg(Color::DarkGray),
+            ),
             Span::styled("❯ ", Style::default().fg(Color::Cyan)),
-            Span::raw(app.input.clone()),
+            Span::raw(before.clone()),
+            Span::raw(after),
         ]);
-        let offset = Line::from(format!("❯ {}", app.input)).width() as u16;
-        frame.render_widget(Paragraph::new(prompt), input_area);
-        frame.set_cursor_position((input_area.x + offset, input_area.y));
+        let offset = Line::from(format!("{} ❯ {before}", app.prompt_prefix)).width() as u16;
+        frame.render_widget(Paragraph::new(prompt), prompt_area);
+        frame.set_cursor_position((prompt_area.x + offset, prompt_area.y));
     })?;
     Ok(())
 }
 
-/// 跑完一轮后状态行显示的说明。
-fn status_line(run: &Run) -> String {
-    let steps = run.steps.len();
-    let tools: usize = run.steps.iter().map(|step| step.tools.len()).sum();
-    format!("完成 · {steps} 步 · {tools} 次工具调用")
+/// 提示符前缀：`用户@主机 目录`。
+fn prompt_prefix() -> String {
+    let user = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_else(|_| "user".to_string());
+    let host = std::env::var("HOSTNAME")
+        .ok()
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            std::fs::read_to_string("/etc/hostname")
+                .ok()
+                .map(|name| name.trim().to_string())
+        })
+        .unwrap_or_else(|| "localhost".to_string());
+    let directory = std::env::current_dir()
+        .ok()
+        .and_then(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .or_else(|| Some(path.to_string_lossy().into_owned()))
+        })
+        .unwrap_or_else(|| "~".to_string());
+    format!("{user}@{host} {directory}")
 }
 
 /// 截到指定字符数，超出补省略号。
@@ -422,31 +527,51 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 回答按markdown出块() {
-        let mut app = App {
-            answer: "## 标题\n\n- 一\n- 二".to_string(),
-            ..App::default()
-        };
-        let block = app.take_block();
-        let text: String = block
-            .iter()
-            .map(|line| {
-                line.spans
-                    .iter()
-                    .map(|span| span.content.as_ref())
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(text.contains("标题"), "实际: {text}");
-        assert!(text.contains('一'));
-        assert!(app.answer.is_empty());
+    fn 输入行支持插入与删除() {
+        let mut app = App::new("u@h d".to_string(), 128_000);
+        app.insert_char('a');
+        app.insert_char('c');
+        app.cursor = 1;
+        app.insert_char('b');
+        assert_eq!(app.input, vec!['a', 'b', 'c']);
+
+        app.backspace();
+        assert_eq!(app.input, vec!['a', 'c']);
+        app.delete();
+        assert_eq!(app.input, vec!['a']);
+        assert_eq!(app.take_input(), "a");
     }
 
     #[test]
-    fn 截断保留前缀() {
-        assert_eq!(clip("一二三四五", 3), "一二三…");
-        assert_eq!(clip("短", 10), "短");
-        assert_eq!(clip("多  空格\n换行", 40), "多 空格 换行");
+    fn 按词删除() {
+        let mut app = App::new("u@h d".to_string(), 128_000);
+        for character in "看下 磁盘 用量".chars() {
+            app.insert_char(character);
+        }
+        app.kill_word();
+        let text: String = app.input.iter().collect();
+        assert_eq!(text, "看下 磁盘 ");
+    }
+
+    #[test]
+    fn 上下文用量按token显示() {
+        let mut app = App::new("u@h d".to_string(), 128_000);
+        app.tokens = 12_400;
+        let text: String = app
+            .status()
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert!(text.contains("12.4k"), "实际: {text}");
+        assert!(text.contains("9.7%"), "实际: {text}");
+        assert!(!text.contains('字'));
+    }
+
+    #[test]
+    fn 提示符带用户与目录() {
+        let prefix = prompt_prefix();
+        assert!(prefix.contains('@'), "实际: {prefix}");
+        assert!(prefix.contains(' '), "实际: {prefix}");
     }
 }

@@ -56,12 +56,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let context = open_chat(&chats, &session.system_prompt).await?;
 
     if args.prompt.trim().is_empty() {
-        let banner = format!(
-            "irish · {} · 工具 {} 个 · Esc 退出",
+        let greeting = format!(
+            "irish · {} · 工具 {} 个 · exit 退出",
             config.provider.model,
             session.tools.len()
         );
-        the_iris::tui::run(context, &banner, |context| session.inference(context)).await
+        let window = config.provider.context_window.max(1);
+        the_iris::tui::run(context, &greeting, window, |context| {
+            session.inference(context)
+        })
+        .await
     } else {
         one_shot(args.prompt, context, session).await
     }
