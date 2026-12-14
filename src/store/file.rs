@@ -1,7 +1,7 @@
 //! 文件存储：写入按时间间隔落盘，不做后台任务。
 
 use std::future::Future;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -17,6 +17,7 @@ use super::{FILE_FLUSH_INTERVAL, TextStore};
 /// 追加只写增量；内容被截断过就整份重写。
 ///
 /// 进程退出前要落盘的内容，用 [`TextStore::flush`] 明确写一次。
+/// 存储被丢弃时也会把没落盘的部分同步写出去，所以正常作用域结束时不会丢。
 pub struct FileStore {
     text: String,
     path: PathBuf,
@@ -89,6 +90,42 @@ impl FileStore {
 
         self.written = self.text.len();
         self.last_write = Some(Instant::now());
+        Ok(())
+    }
+}
+
+impl Drop for FileStore {
+    /// 丢弃时把还没落盘的部分同步写出去。
+    ///
+    /// `Drop` 不能 await，这里用同步写。对话文本通常只有几十 KB，代价可以忽略。
+    /// 失败无法上报，只能忽略；要确认落盘请显式调用 [`TextStore::flush`]。
+    fn drop(&mut self) {
+        let _ = self.write_pending_sync();
+    }
+}
+
+impl FileStore {
+    /// 同步版本的落盘，只有 `Drop` 用。
+    fn write_pending_sync(&mut self) -> io::Result<()> {
+        if self.written == self.text.len() {
+            return Ok(());
+        }
+
+        if self.written < self.text.len() {
+            if let Some(parent) = self.path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)?;
+            file.write_all(&self.text.as_bytes()[self.written..])?;
+            file.flush()?;
+        } else {
+            std::fs::write(&self.path, &self.text)?;
+        }
+
+        self.written = self.text.len();
         Ok(())
     }
 }
@@ -192,6 +229,30 @@ mod tests {
         store.truncate(3).await;
         store.flush().await.unwrap();
         assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), "甲");
+
+        tokio::fs::remove_file(&path).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn 丢弃时把没落盘的写出去() {
+        let path = temp_path("the-iris-file-drop.txt");
+        let _ = tokio::fs::remove_file(&path).await;
+
+        let mut store = FileStore::open(&path).await.unwrap();
+        store.push_str("第一行\n").await;
+        store.push_str("第二行\n").await;
+        assert_eq!(
+            tokio::fs::read_to_string(&path).await.unwrap(),
+            "第一行\n",
+            "第二条还在内存里"
+        );
+
+        drop(store);
+        assert_eq!(
+            tokio::fs::read_to_string(&path).await.unwrap(),
+            "第一行\n第二行\n",
+            "丢弃时补齐"
+        );
 
         tokio::fs::remove_file(&path).await.unwrap();
     }
