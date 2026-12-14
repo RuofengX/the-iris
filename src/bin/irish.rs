@@ -10,7 +10,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rig_core::DynModel;
 use rig_core::completion::Message;
@@ -58,13 +58,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let context = open_chat(&chats, &session.system_prompt).await?;
 
     if args.prompt.trim().is_empty() {
-        let greeting = format!(
-            "irish · {} · 工具 {} 个 · exit 退出",
-            config.provider.model,
-            session.tools.len()
-        );
         let window = session.window.max(1);
-        the_iris::tui::run(context, &greeting, window, |context| {
+        let retry = the_iris::tui::Retry {
+            attempts: config.agent.retries,
+            backoff: Duration::from_secs(config.agent.backoff_secs),
+        };
+        the_iris::tui::run(context, &config.provider.model, window, retry, |context| {
             session.inference(context)
         })
         .await

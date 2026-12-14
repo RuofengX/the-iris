@@ -85,13 +85,28 @@ impl Default for Provider {
 }
 
 /// 智能体行为。
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Agent {
     /// 系统提示词。留空就按实际工具自动生成。
     pub system_prompt: String,
     /// 采样温度。
     pub temperature: Option<f64>,
+    /// 模型调用失败后的重试次数。0 表示不重试。
+    pub retries: usize,
+    /// 首次重试的等待秒数，之后每次翻倍，封顶一分钟。
+    pub backoff_secs: u64,
+}
+
+impl Default for Agent {
+    fn default() -> Self {
+        Self {
+            system_prompt: String::new(),
+            temperature: None,
+            retries: 3,
+            backoff_secs: 5,
+        }
+    }
 }
 
 /// 外部 MCP 服务器。
@@ -283,6 +298,8 @@ mod tests {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let config = Config::default();
         assert_eq!(config.storage.chats_dir, "~/.agents/chats");
+        assert_eq!(config.agent.retries, 3);
+        assert_eq!(config.agent.backoff_secs, 5);
         assert!(config.system_prompt().is_none());
         assert!(config.mcp.servers.is_empty());
     }
