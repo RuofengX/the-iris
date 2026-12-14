@@ -80,25 +80,13 @@ impl Default for Provider {
 }
 
 /// 智能体行为。
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Agent {
     /// 系统提示词。留空就按实际工具自动生成。
     pub system_prompt: String,
-    /// 一次推理最多走几步。
-    pub max_steps: usize,
     /// 采样温度。
     pub temperature: Option<f64>,
-}
-
-impl Default for Agent {
-    fn default() -> Self {
-        Self {
-            system_prompt: String::new(),
-            max_steps: 300,
-            temperature: None,
-        }
-    }
 }
 
 /// 外部 MCP 服务器。
@@ -276,7 +264,6 @@ mod tests {
     fn 默认值可用() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let config = Config::default();
-        assert_eq!(config.agent.max_steps, 300);
         assert_eq!(config.storage.chats_dir, "~/.agents/chats");
         assert!(config.system_prompt().is_none());
         assert!(config.mcp.servers.is_empty());
@@ -290,10 +277,10 @@ mod tests {
 
         let (created, fresh) = Config::load_or_create(&path).unwrap();
         assert!(fresh);
-        assert_eq!(created.agent.max_steps, 300);
+        assert_eq!(created.agent.temperature, None);
 
         let again = Config::load(&path).unwrap();
-        assert_eq!(again.agent.max_steps, created.agent.max_steps);
+        assert_eq!(again.storage.chats_dir, created.storage.chats_dir);
         assert!(path.exists());
 
         std::fs::remove_file(&path).unwrap();
@@ -338,24 +325,18 @@ url = "https://example.com/mcp"
     fn 环境变量可以覆盖标量() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let path = std::env::temp_dir().join("the-iris-config-env.toml");
-        std::fs::write(
-            &path,
-            "agent = { max_steps = 3 }\nprovider = { model = \"a\" }\n",
-        )
-        .unwrap();
+        std::fs::write(&path, "provider = { model = \"a\" }\n").unwrap();
 
         // SAFETY: 测试单线程改环境变量，只影响本进程。
         unsafe {
-            std::env::set_var("IRIS_AGENT__MAX_STEPS", "9");
             std::env::set_var("IRIS_PROVIDER__MODEL", "b");
         }
         let config = Config::load(&path).unwrap();
         unsafe {
-            std::env::remove_var("IRIS_AGENT__MAX_STEPS");
             std::env::remove_var("IRIS_PROVIDER__MODEL");
         }
 
-        assert_eq!(config.agent.max_steps, 9);
+        assert!(config.agent.system_prompt.is_empty());
         assert_eq!(config.provider.model, "b");
         std::fs::remove_file(&path).unwrap();
     }
@@ -364,7 +345,7 @@ url = "https://example.com/mcp"
     fn 未知变量会报错() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let path = std::env::temp_dir().join("the-iris-config-bad-env.toml");
-        std::fs::write(&path, "agent = { max_steps = 3 }\n").unwrap();
+        std::fs::write(&path, "provider = { model = \"a\" }\n").unwrap();
 
         unsafe {
             std::env::set_var("IRIS_AGENT__NOPE", "1");
