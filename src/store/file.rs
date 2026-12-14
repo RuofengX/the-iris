@@ -100,33 +100,27 @@ impl Drop for FileStore {
     /// `Drop` 不能 await，这里用同步写。对话文本通常只有几十 KB，代价可以忽略。
     /// 失败无法上报，只能忽略；要确认落盘请显式调用 [`TextStore::flush`]。
     fn drop(&mut self) {
-        let _ = self.write_pending_sync();
-    }
-}
-
-impl FileStore {
-    /// 同步版本的落盘，只有 `Drop` 用。
-    fn write_pending_sync(&mut self) -> io::Result<()> {
         if self.written == self.text.len() {
-            return Ok(());
+            return;
         }
 
         if self.written < self.text.len() {
             if let Some(parent) = self.path.parent() {
-                std::fs::create_dir_all(parent)?;
+                let _ = std::fs::create_dir_all(parent);
             }
-            let mut file = std::fs::OpenOptions::new()
+            if let Ok(mut file) = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(&self.path)?;
-            file.write_all(&self.text.as_bytes()[self.written..])?;
-            file.flush()?;
+                .open(&self.path)
+            {
+                let _ = file.write_all(&self.text.as_bytes()[self.written..]);
+                let _ = file.flush();
+            }
         } else {
-            std::fs::write(&self.path, &self.text)?;
+            let _ = std::fs::write(&self.path, &self.text);
         }
 
         self.written = self.text.len();
-        Ok(())
     }
 }
 
