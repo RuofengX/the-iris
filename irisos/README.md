@@ -8,6 +8,14 @@
 
 - 这些部署文件本身已准备并做了静态校验（见「校验与未验证项」），但**没有实际构建过 bootc 镜像，也没有在 bootc 主机上运行验证过**。
 - 工作区已实现 `core`、`infer`、`skill`、`boxes`、`khala` 与 shell 化的 `irish`（brush）；`irisos/config/config.toml` 中的 `[infer]` 仍需按需填写（默认全注释：至少一个 client 与一个 agent 才能启动）。本目录仍包含对实现的假设，见「对其他 worker 的假设与待对齐项」。
+- 2026-12-15 验证：`podman build -f irisos/Containerfile -t localhost/irisos:dev irisos/`
+  成功（`bootc container lint` 11 通过 / 3 警告）。`bootc-image-builder` 在当前
+  toolbx 里跑不了（需 rootful podman，而 rootful podman 需要 session D-Bus），
+  所以改用 Fedora Cloud 45 镜像在 libvirt（`qemu:///session`，user 网络）起 VM，
+  cloud-init 拉取二进制与配置、跑 `provision.sh`：provision 返回 0，
+  `iris-infer` 与 `iris-skill`/`iris-khala`/`iris-boxes` 四个服务 active，
+  `/agents/sandbox/.well-known/agent-card.json` 返回正常，`iris` 的登录 shell 是
+  `/usr/bin/irish` 且 `irish -c` 可用。bootc 镜像本身的启动未验证。
 - 镜像、仓库、内核 cmdline 中都不包含任何密钥。密钥只通过 systemd credentials 交给 `iris-infer.service`。
 
 ## 1. 目录与安装位置
