@@ -71,7 +71,8 @@
 - `crates/infer`：A2A 推理服务完成（多智能体路由、bearer 鉴权、会话落库、
   流式/取消、任务 metadata 的按任务 MCP 与谱系）。
 - `crates/khala`：SQLite 三库、秘密图 ID、读/写/节点三套 MCP 端点、A2A 节点推理。
-- `crates/skill`、`crates/agentbox`：上一批已完成；`crates/irish`：改造中。
+- `crates/skill`、`crates/agentbox`：已完成；`crates/irish`：brush 交互 shell +
+  A2A 聊天完成。
 - `irisos/`：bootc 镜像与 systemd 单元（infer/khala/skill/agentbox）；
   `irisos/config/config.toml` 已写入 `[infer]`、`[khala]` 与 MCP 例子。
 

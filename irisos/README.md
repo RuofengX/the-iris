@@ -225,7 +225,7 @@ sudo systemctl restart iris-infer.service
 | kargs | `cat /proc/cmdline` | 包含预期的 `irisos.*` 非敏感键，不含任何密钥 |
 | 配置链 | `sudo cat /etc/iris/config.toml`（如有）与 `IRIS_*` 环境变量测试 | 优先级符合：默认 < `/usr/share` < `/etc` < cmdline < `IRIS_*` |
 
-说明：在 `irish` 实现为 shell、`infer`/`skill`/`agentbox` 实现完成之前，上表中涉及这些服务的启动与 SSH 交互项预计会失败；这属于实现进度问题，不是部署脚本的验证结论。
+说明：各服务已在工作区实现，未在真实 bootc 主机上验证；上表涉及启动与 SSH 交互的项需上机复核。
 
 ## 9. 对其他 worker 的假设与待对齐项
 
