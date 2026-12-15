@@ -27,7 +27,7 @@ backoff_secs = 5
 [daemon]
 # 守护进程监听地址。读端点用这个路径，写端点是 `khala.sock.write`。
 socket_path = "~/.agents/khala.sock"
-# iris-core 保留字段；khala 改用 [khala].db_dir 下的 SQLite 存储，不再扫描这个目录。
+# core 保留字段；khala 改用 [khala].db_dir 下的 SQLite 存储，不再扫描这个目录。
 graphs_dir = "~/.agents/graphs"
 # 同时保留的图数量上限。
 max_graphs = 16

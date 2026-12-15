@@ -1,4 +1,4 @@
-//! 把 iris-core 的推理接到 a2a-server-lf 的 `AgentExecutor` 上。
+//! 把 core 的推理接到 a2a-server-lf 的 `AgentExecutor` 上。
 //!
 //! # 语义
 //!
@@ -33,7 +33,7 @@ use rig_core::streaming::{Item, StreamEvent};
 use rig_core::tool::DynamicTool;
 use tokio::sync::mpsc;
 
-use iris_core::{Cancel, End, Inference, McpConfig, McpServer, SessionStore, TaskScope};
+use core::{Cancel, End, Inference, McpConfig, McpServer, SessionStore, TaskScope};
 
 /// 请求 metadata 里的按任务 MCP 服务器列表（`McpConfig` 的 JSON 数组）。
 pub const METADATA_MCP: &str = "iris.mcp";
@@ -452,7 +452,7 @@ fn task_mcp(ctx: &ExecutorContext) -> Result<Vec<McpConfig>, A2AError> {
     })
 }
 
-fn store_error(error: iris_core::StoreError) -> A2AError {
+fn store_error(error: core::StoreError) -> A2AError {
     A2AError::internal(format!("会话存储失败: {error}"))
 }
 

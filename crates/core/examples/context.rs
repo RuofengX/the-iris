@@ -1,4 +1,4 @@
-use iris_core::{Context, SessionStore};
+use core::{Context, SessionStore};
 use rig_core::completion::Message;
 
 #[tokio::main]

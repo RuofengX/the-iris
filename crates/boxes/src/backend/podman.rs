@@ -206,7 +206,7 @@ impl ContainerBackend for PodmanBackend {
                 existing.labels.get(LABEL_MANAGED).map(String::as_str) == Some(MANAGED_VALUE);
             if !managed {
                 return Err(BackendError::Runtime(format!(
-                    "容器名 {} 已被非 agentbox 容器占用，拒绝接管或删除",
+                    "容器名 {} 已被非 boxes 容器占用，拒绝接管或删除",
                     spec.name
                 )));
             }
@@ -224,7 +224,7 @@ impl ContainerBackend for PodmanBackend {
                     ..existing
                 });
             }
-            // 同名容器是旧的 agentbox 规格（例如镜像或限制变了）：重建容器，
+            // 同名容器是旧的 boxes 规格（例如镜像或限制变了）：重建容器，
             // 保留宿主工作目录里的数据。
             self.remove_container(&spec.name).await?;
         }
@@ -423,7 +423,7 @@ impl ContainerBackend for PodmanBackend {
                 "/bin/sh".to_string(),
                 "-c".to_string(),
                 KILL_SCRIPT.to_string(),
-                "agentbox".to_string(),
+                "boxes".to_string(),
                 pid_file.to_string(),
             ],
             env: Vec::new(),
@@ -479,9 +479,9 @@ mod tests {
         labels.insert(LABEL_SPEC.to_string(), "fp123".to_string());
         ContainerSpec {
             tenant: "alice".to_string(),
-            name: "agentbox-alice".to_string(),
+            name: "boxes-alice".to_string(),
             image: "docker.io/library/debian:12-slim".to_string(),
-            workspace_host: std::path::PathBuf::from("/home/u/.agents/agentbox/workspaces/alice"),
+            workspace_host: std::path::PathBuf::from("/home/u/.agents/boxes/workspaces/alice"),
             allow_pull: false,
             read_only_root: true,
             network_mode: "none".to_string(),
@@ -533,7 +533,7 @@ mod tests {
         assert_eq!(binds.len(), 1);
         assert_eq!(
             binds[0],
-            "/home/u/.agents/agentbox/workspaces/alice:/workspace:rw,Z"
+            "/home/u/.agents/boxes/workspaces/alice:/workspace:rw,Z"
         );
         // 绝不把 Podman socket 或宿主根挂进容器。
         assert!(!binds.iter().any(|bind| bind.contains("podman.sock")));
@@ -553,17 +553,17 @@ mod tests {
         let mut spec = sample_spec();
         spec.read_only_root = false;
         spec.selinux_relabel = false;
-        spec.network_mode = "agentbox-net".to_string();
+        spec.network_mode = "boxes-net".to_string();
         spec.limits.cpus = 0.5;
         let body = build_create_body(&spec);
         let host = body.host_config.unwrap();
         assert_eq!(host.readonly_rootfs, Some(false));
-        assert_eq!(host.network_mode.as_deref(), Some("agentbox-net"));
+        assert_eq!(host.network_mode.as_deref(), Some("boxes-net"));
         assert_eq!(host.nano_cpus, Some(500_000_000));
         let binds = host.binds.unwrap();
         assert_eq!(
             binds[0],
-            "/home/u/.agents/agentbox/workspaces/alice:/workspace:rw"
+            "/home/u/.agents/boxes/workspaces/alice:/workspace:rw"
         );
         assert_eq!(host.privileged, Some(false));
         assert_eq!(host.cap_drop, Some(vec!["ALL".to_string()]));
@@ -574,7 +574,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "需要本机 rootless Podman socket 与本地镜像；用法见 crates/agentbox/README.md"]
+    #[ignore = "需要本机 rootless Podman socket 与本地镜像；用法见 crates/boxes/README.md"]
     async fn 真实_podman_端到端() {
         use std::sync::Arc;
 
@@ -587,16 +587,16 @@ mod tests {
         use crate::test_util::TempDir;
 
         let dir = TempDir::new("podman-it");
-        let socket = std::env::var("AGENTBOX_TEST_PODMAN_SOCKET")
+        let socket = std::env::var("BOXES_TEST_PODMAN_SOCKET")
             .unwrap_or_else(|_| default_podman_socket());
-        let image = std::env::var("AGENTBOX_TEST_IMAGE")
+        let image = std::env::var("BOXES_TEST_IMAGE")
             .unwrap_or_else(|_| "docker.io/library/debian:12-slim".to_string());
         let config = Config {
             podman_socket: socket,
             image,
             allow_image_pull: false,
             workspace_root: dir.0.join("workspaces").to_string_lossy().into_owned(),
-            socket_path: dir.0.join("agentbox.sock").to_string_lossy().into_owned(),
+            socket_path: dir.0.join("boxes.sock").to_string_lossy().into_owned(),
             idle_ttl_secs: 60,
             ..Config::default()
         };
@@ -622,9 +622,9 @@ mod tests {
         };
 
         let mut request = shell_args(ShellAction::Run);
-        request.command = Some("echo agentbox-it".to_string());
+        request.command = Some("echo boxes-it".to_string());
         let text = shell::execute(&service, &state, request).await.unwrap();
-        assert!(text.contains("agentbox-it"), "实际: {text}");
+        assert!(text.contains("boxes-it"), "实际: {text}");
         assert!(text.contains("退出码: 0"), "实际: {text}");
 
         let mut request = shell_args(ShellAction::Run);

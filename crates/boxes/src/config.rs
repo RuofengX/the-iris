@@ -1,10 +1,10 @@
 //! 配置：TOML 文件加环境变量覆盖。
 //!
-//! 环境变量用 `AGENTBOX_` 前缀，层级用双下划线，例如：
-//! - `AGENTBOX_PODMAN_SOCKET=unix:///tmp/podman.sock`
-//! - `AGENTBOX_IMAGE=docker.io/library/debian:12-slim`
-//! - `AGENTBOX_NETWORK_MODE=none`
-//! - `AGENTBOX_LIMITS__MEMORY_MB=1024`
+//! 环境变量用 `BOXES_` 前缀，层级用双下划线，例如：
+//! - `BOXES_PODMAN_SOCKET=unix:///tmp/podman.sock`
+//! - `BOXES_IMAGE=docker.io/library/debian:12-slim`
+//! - `BOXES_NETWORK_MODE=none`
+//! - `BOXES_LIMITS__MEMORY_MB=1024`
 //!
 //! 优先级：环境变量高于文件。
 
@@ -36,7 +36,7 @@ pub enum ConfigError {
     Invalid(String),
 }
 
-/// agentbox 全部配置。
+/// boxes 全部配置。
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Config {
@@ -46,7 +46,7 @@ pub struct Config {
     pub image: String,
     /// 是否允许本地缺少镜像时自动拉取。默认关闭。
     pub allow_image_pull: bool,
-    /// 对外监听的 Unix 域套接字路径（`agentbox serve` 与 `agentbox mcp`）。
+    /// 对外监听的 Unix 域套接字路径（`boxes serve` 与 `boxes mcp`）。
     pub socket_path: String,
     /// 每租户持久工作目录的根目录（挂到容器 `/workspace`）。
     pub workspace_root: String,
@@ -76,8 +76,8 @@ impl Default for Config {
             podman_socket: default_podman_socket(),
             image: "docker.io/library/debian:12-slim".to_string(),
             allow_image_pull: false,
-            socket_path: "~/.agents/agentbox.sock".to_string(),
-            workspace_root: "~/.agents/agentbox/workspaces".to_string(),
+            socket_path: "~/.agents/boxes.sock".to_string(),
+            workspace_root: "~/.agents/boxes/workspaces".to_string(),
             idle_ttl_secs: 1800,
             reaper_interval_secs: 60,
             read_only_root: true,
@@ -170,21 +170,21 @@ impl Default for FsConfig {
 }
 
 impl Config {
-    /// 缺省配置路径：遵循 XDG，缺省 `~/.config/iris/agentbox.toml`。
+    /// 缺省配置路径：遵循 XDG，缺省 `~/.config/iris/boxes.toml`。
     pub fn default_path() -> PathBuf {
         if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME")
             && !dir.is_empty()
         {
-            return PathBuf::from(dir).join("iris").join("agentbox.toml");
+            return PathBuf::from(dir).join("iris").join("boxes.toml");
         }
-        expand_home("~/.config/iris/agentbox.toml")
+        expand_home("~/.config/iris/boxes.toml")
     }
 
     /// 读一个配置文件，环境变量覆盖文件值，并校验配置。
     pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let figment = Figment::new()
             .merge(Toml::file(path))
-            .merge(Env::prefixed("AGENTBOX_").split("__"));
+            .merge(Env::prefixed("BOXES_").split("__"));
         let config: Config = figment
             .extract()
             .map_err(|error| ConfigError::Figment(error.to_string()))?;
@@ -205,7 +205,7 @@ impl Config {
             std::fs::create_dir_all(parent)?;
         }
         let text = format!(
-            "# the-iris agentbox 配置文件\n# 环境变量可用 AGENTBOX_ 前缀覆盖，嵌套用双下划线。\n\n{}",
+            "# the-iris boxes 配置文件\n# 环境变量可用 BOXES_ 前缀覆盖，嵌套用双下划线。\n\n{}",
             Config::default().to_toml()?
         );
         std::fs::write(path, text)?;
@@ -428,7 +428,7 @@ mod tests {
     fn 部分_toml_用默认值补齐并可被环境变量覆盖() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = TempDir::new("config-partial");
-        let path = dir.0.join("agentbox.toml");
+        let path = dir.0.join("boxes.toml");
         std::fs::write(
             &path,
             "image = \"docker.io/library/almalinux:10-minimal\"\n[limits]\nmemory_mb = 1024\n",
@@ -437,20 +437,20 @@ mod tests {
 
         // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
         unsafe {
-            std::env::set_var("AGENTBOX_NETWORK_MODE", "agentbox-net");
-            std::env::set_var("AGENTBOX_IDLE_TTL_SECS", "42");
+            std::env::set_var("BOXES_NETWORK_MODE", "boxes-net");
+            std::env::set_var("BOXES_IDLE_TTL_SECS", "42");
         }
         let config = Config::load(&path).unwrap();
         // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
         unsafe {
-            std::env::remove_var("AGENTBOX_NETWORK_MODE");
-            std::env::remove_var("AGENTBOX_IDLE_TTL_SECS");
+            std::env::remove_var("BOXES_NETWORK_MODE");
+            std::env::remove_var("BOXES_IDLE_TTL_SECS");
         }
 
         assert_eq!(config.image, "docker.io/library/almalinux:10-minimal");
         assert_eq!(config.limits.memory_mb, 1024);
         assert_eq!(config.limits.cpus, 1.0);
-        assert_eq!(config.network_mode, "agentbox-net");
+        assert_eq!(config.network_mode, "boxes-net");
         assert_eq!(config.idle_ttl_secs, 42);
         assert!(config.read_only_root);
     }
@@ -459,7 +459,7 @@ mod tests {
     fn 首次加载会生成默认配置() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = TempDir::new("config-create");
-        let path = dir.0.join("nested").join("agentbox.toml");
+        let path = dir.0.join("nested").join("boxes.toml");
         assert!(!path.exists());
         let (config, created) = Config::load_or_create(&path).unwrap();
         assert!(created);
@@ -537,11 +537,11 @@ mod tests {
         let saved = std::env::var_os("XDG_CONFIG_HOME");
         // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
         unsafe {
-            std::env::set_var("XDG_CONFIG_HOME", "/tmp/agentbox-xdg");
+            std::env::set_var("XDG_CONFIG_HOME", "/tmp/boxes-xdg");
         }
         assert_eq!(
             Config::default_path(),
-            PathBuf::from("/tmp/agentbox-xdg/iris/agentbox.toml")
+            PathBuf::from("/tmp/boxes-xdg/iris/boxes.toml")
         );
         // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
         unsafe {
@@ -576,9 +576,9 @@ mod tests {
     #[test]
     fn 展开家目录() {
         let home = std::env::var_os("HOME").map(PathBuf::from);
-        let expanded = expand_home("~/.agents/agentbox.sock");
+        let expanded = expand_home("~/.agents/boxes.sock");
         if let Some(home) = home {
-            assert_eq!(expanded, home.join(".agents/agentbox.sock"));
+            assert_eq!(expanded, home.join(".agents/boxes.sock"));
         }
         assert_eq!(expand_home("/tmp/a"), PathBuf::from("/tmp/a"));
     }

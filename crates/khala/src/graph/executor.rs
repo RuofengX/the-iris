@@ -37,7 +37,7 @@ use rig_core::completion::Usage;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
 
-use iris_core::infer::Cancel;
+use core::infer::Cancel;
 
 use super::add_usage;
 use super::input::{self, NodeInput};

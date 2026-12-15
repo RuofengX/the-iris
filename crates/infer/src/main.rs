@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
-use iris_core::config::Config;
+use core::config::Config;
 
 /// 命令行参数。
 #[derive(Parser)]

@@ -9,7 +9,7 @@
 
 use std::io::{IsTerminal, Write};
 
-use iris_core::Cancel;
+use core::Cancel;
 use irish::chat::{Chat, ChatError, Turn, Update};
 use irish::cli::{self, Invocation};
 use irish::config::Config;

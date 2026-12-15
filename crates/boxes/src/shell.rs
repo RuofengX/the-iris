@@ -265,7 +265,7 @@ script=$2
 umask 077
 mkdir -p "$dir" || exit 125
 if command -v setsid >/dev/null 2>&1; then
-  exec setsid -w /bin/sh -c 'echo $$ > "$1/pid"; exec /bin/sh -c "$2"' agentbox "$dir" "$script"
+  exec setsid -w /bin/sh -c 'echo $$ > "$1/pid"; exec /bin/sh -c "$2"' boxes "$dir" "$script"
 else
   echo $$ > "$dir/pid"
   exec /bin/sh -c "$script"
@@ -276,7 +276,7 @@ static SESSION_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn next_session_dir() -> String {
     let id = SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("/tmp/agentbox-{}-{id}", std::process::id())
+    format!("/tmp/boxes-{}-{id}", std::process::id())
 }
 
 fn wrapper_cmd(dir: &str, script: &str) -> Vec<String> {
@@ -284,7 +284,7 @@ fn wrapper_cmd(dir: &str, script: &str) -> Vec<String> {
         "/bin/sh".to_string(),
         "-c".to_string(),
         WRAPPER.to_string(),
-        "agentbox".to_string(),
+        "boxes".to_string(),
         dir.to_string(),
         script.to_string(),
     ]
@@ -587,7 +587,7 @@ async fn run_foreground(
         }
         Err(_) => {
             if let Err(error) = backend.kill_process_group(&container, &pid_file).await {
-                eprintln!("agentbox：前台超时后结束进程组失败：{error}");
+                eprintln!("boxes：前台超时后结束进程组失败：{error}");
             }
             kill_guard.disarm();
             Ok(format_timeout(
@@ -942,8 +942,8 @@ mod tests {
         assert!(text.contains("超过 1 秒"), "实际: {text}");
         let kills = backend.kill_calls();
         assert_eq!(kills.len(), 1);
-        assert_eq!(kills[0].0, "agentbox-alice");
-        assert!(kills[0].1.starts_with("/tmp/agentbox-") && kills[0].1.ends_with("/pid"));
+        assert_eq!(kills[0].0, "boxes-alice");
+        assert!(kills[0].1.starts_with("/tmp/boxes-") && kills[0].1.ends_with("/pid"));
         assert_eq!(backend.running_execs(), 0);
     }
 
@@ -1055,12 +1055,12 @@ mod tests {
         let dyn_backend: Arc<dyn ContainerBackend> = backend.clone();
         let guard = KillGuard {
             backend: dyn_backend,
-            container: "agentbox-alice".to_string(),
-            pid_file: "/tmp/agentbox-x/pid".to_string(),
+            container: "boxes-alice".to_string(),
+            pid_file: "/tmp/boxes-x/pid".to_string(),
             armed: true,
         };
         drop(guard);
         wait_until(|| backend.kill_calls().len() == 1).await;
-        assert_eq!(backend.kill_calls()[0].1, "/tmp/agentbox-x/pid");
+        assert_eq!(backend.kill_calls()[0].1, "/tmp/boxes-x/pid");
     }
 }

@@ -27,8 +27,8 @@ use axum::Router;
 use rig_core::tool::DynamicTool;
 use thiserror::Error;
 
-use iris_core::config::{Config, InferAgent};
-use iris_core::{A2aCardBuilder, A2aToolError, McpError, SessionStore, Toolbox};
+use core::config::{Config, InferAgent};
+use core::{A2aCardBuilder, A2aToolError, McpError, SessionStore, Toolbox};
 
 use crate::executor::{AgentRuntime, InferExecutor, Shared};
 
@@ -41,11 +41,11 @@ pub enum InferError {
 
     /// 模型构造失败。
     #[error("构建模型失败: {0}")]
-    Model(#[from] iris_core::config::ModelError),
+    Model(#[from] core::config::ModelError),
 
     /// 会话数据库打不开。
     #[error("打开会话数据库失败: {0}")]
-    Store(#[from] iris_core::StoreError),
+    Store(#[from] core::StoreError),
 
     /// 连不上智能体要用的 MCP 服务器。
     #[error("连接 MCP 服务器失败: {0}")]

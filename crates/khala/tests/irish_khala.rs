@@ -8,8 +8,8 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use iris_core::config::Config;
-use iris_core::tool::{McpConfig, McpServer};
+use core::config::Config;
+use core::tool::{McpConfig, McpServer};
 use khala::config::KhalaConfig;
 use rig_core::tool::ToolExecutionError;
 use serde_json::{Value, json};

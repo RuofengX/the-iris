@@ -9,15 +9,15 @@
 1. **协议版本【核实】**：最新规范是 **v1.0.1**（2026-05-28 发布，前版 v1.0.0 2026-03-12，v0.3.0 2025-07-30）。线上协议版本用 `Major.Minor`，即 `"1.0"`。来源：<https://a2a-protocol.org/latest/specification/>、<https://github.com/a2aproject/A2A/releases/tag/v1.0.1>、<https://github.com/a2aproject/A2A/blob/v1.0.1/specification/a2a.proto>。
 2. **Rust 选型【核实 + 建议】**：协议层优先用官方 `a2aproject/a2a-rs` 发布的 **`a2a-lf 0.4.3` + `a2a-server-lf 0.6.0` + `a2a-client-lf 0.3.0`**（Apache-2.0，活跃）。
    - 社区 `tomtom215/a2a-rust`（`a2a-protocol-* 0.16.0`，Apache-2.0）更全，有 SQLite/Postgres store、优雅关闭、TCK 自述 87/115 MUST；但非官方且带自有扩展，建议作为备选而非首选。
-   - **`rig-a2a 0.47.14`**（MIT）直接命中“A2A 服务端 + 远端 AgentCard 变 DynamicTool”，但只支持 rig 0.47（当前工程是 rig-core 0.46），且服务端包装的是 `rig_agent::Agent` 自带历史，与项目“Context 是唯一状态”冲突。推荐协议用官方 SDK，客户端卡片适配在 iris-core 做薄层；是否升级 rig 0.47 复用 `rig-a2a` 客户端需先验证。
-3. **infer 架构【建议】**：以官方 `a2a-server-lf` 的 `DefaultRequestHandler` + 自研 `AgentExecutor` 桥接 `iris-core::Inference`：
+   - **`rig-a2a 0.47.14`**（MIT）直接命中“A2A 服务端 + 远端 AgentCard 变 DynamicTool”，但只支持 rig 0.47（当前工程是 rig-core 0.46），且服务端包装的是 `rig_agent::Agent` 自带历史，与项目“Context 是唯一状态”冲突。推荐协议用官方 SDK，客户端卡片适配在 core 做薄层；是否升级 rig 0.47 复用 `rig-a2a` 客户端需先验证。
+3. **infer 架构【建议】**：以官方 `a2a-server-lf` 的 `DefaultRequestHandler` + 自研 `AgentExecutor` 桥接 `core::Inference`：
    - `contextId` 对应一个会话（一个 `Context<FileStore>` 文件），`taskId` 对应一次 `Inference` 运行；多轮用相同 `contextId` 新建 task。
    - 用官方路由：`/.well-known/agent-card.json` 卡片、`/jsonrpc` JSON-RPC、`/rest` HTTP+JSON；流式直接复用其 SSE 与多订阅广播。
-   - 复用 `iris-core` 的 `Inference`、`Context`、`Toolbox`、`McpServer`；自研部分集中在 AgentExecutor、事件映射、会话注册表、取消/递归防护、鉴权中间件、持久化 TaskStore（如需）。
+   - 复用 `core` 的 `Inference`、`Context`、`Toolbox`、`McpServer`；自研部分集中在 AgentExecutor、事件映射、会话注册表、取消/递归防护、鉴权中间件、持久化 TaskStore（如需）。
    - MVP 建议 `streaming=true`、`pushNotifications=false`、`extendedAgentCard=false`，JSON-RPC + SSE 足够；gRPC 后续再说。
-4. **AgentCard → DynamicTool【建议】**：一张卡一个工具，参数为通用 `{message, context_id?, task_id?}`；`skills` 写进工具描述，不按 skill 拆工具（A2A `SendMessage` 没有标准 skill 路由字段）。工具返回 JSON 摘要（`reply/context_id/state/data/files/task_id`）+ 图片内容块；失败转为工具错误。该能力放 **`iris-core` 的 `tool` 模块**，作为 `Toolbox` 可装配组件，不放进 `Inference` 循环内部。`rig-a2a` 的 `RemoteAgent::into_tool()` 已实现类似语义，可作参考。
+4. **AgentCard → DynamicTool【建议】**：一张卡一个工具，参数为通用 `{message, context_id?, task_id?}`；`skills` 写进工具描述，不按 skill 拆工具（A2A `SendMessage` 没有标准 skill 路由字段）。工具返回 JSON 摘要（`reply/context_id/state/data/files/task_id`）+ 图片内容块；失败转为工具错误。该能力放 **`core` 的 `tool` 模块**，作为 `Toolbox` 可装配组件，不放进 `Inference` 循环内部。`rig-a2a` 的 `RemoteAgent::into_tool()` 已实现类似语义，可作参考。
 5. **自己调自己【建议】**：默认走本机 loopback HTTP 到自己的 A2A 服务（走标准协议，不做旁路）；子任务必须使用**独立 Context**，不共享父 Context；通过 `Message.metadata` 传任务谱系并**在 infer 服务端权威计算/校验深度**；工具侧与服务端双重限制最大深度、超时、每根任务预算、并发上限；外层取消时显式 `CancelTask` 子任务（A2A 没有自动级联取消）。这些都要自研。
-6. **agentbox【核实 + 待确认】**：本地项目和 `~/Coding` 没有同名模块；网上有多个互不相关的 `agentbox` 项目（Meta FAIR 的分布式容器编排、TwillAI 的 TypeScript 沙盒 SDK、madarco 的并行沙盒 VM 等），没有唯一标准含义。“infer 内置 agentbox 模块作稳健运行环境”最可能指会话运行时/监督层，也可能指沙盒执行环境（会与 toolbox 重叠），需要用户确认。
+6. **boxes【核实 + 待确认】**：本地项目和 `~/Coding` 没有同名模块；网上有多个互不相关的 `boxes` 项目（Meta FAIR 的分布式容器编排、TwillAI 的 TypeScript 沙盒 SDK、madarco 的并行沙盒 VM 等），没有唯一标准含义。“infer 内置 boxes 模块作稳健运行环境”最可能指会话运行时/监督层，也可能指沙盒执行环境（会与 toolbox 重叠），需要用户确认。
 7. **最大架构风险【建议】**：khala 节点推理移到 infer 后，节点当前的进程内 `graph` 角色工具、actor 权限、工具白名单是 khala 进程内的 `DynamicTool`，**标准 A2A 不会把调用方工具定义传给远端 agent**。必须先决定节点工具如何执行（khala MCP 暴露 + per-task 凭据、或第一阶段保留 khala 本地推理），否则不能直接切换。另有官方服务端无内置 Bearer 鉴权、TaskStore 仅内存、单端点多 Agent 路由未定义、`Inference` 工具执行期间不响应取消等坑，详见第 6 节。
 
 ---
@@ -140,17 +140,17 @@
 ### 2.3 `rig-a2a`：直接命中，但当前版本与状态模型冲突【核实，解包 0.47.14 源码】
 
 - 仓库：<https://github.com/pingedbrain/rig-contrib>；crate：<https://crates.io/crates/rig-a2a>；MIT；0.47.14（2026-12-03）；MSRV 1.97.1；仓库 2 stars，创建于 2026-11-26。
-- 依赖：官方 `a2a-lf ^0.4`、`a2a-server-lf ^0.6`、`a2a-client-lf ^0.3`，以及 **`rig-core ^0.47.1`、`rig-agent ^0.47.1`、`rig-memory ^0.47.1`**。没有 rig 0.46 兼容版；`DynamicTool` 类型来自不同 crate 版本，不能互相传给 `iris-core`。
+- 依赖：官方 `a2a-lf ^0.4`、`a2a-server-lf ^0.6`、`a2a-client-lf ^0.3`，以及 **`rig-core ^0.47.1`、`rig-agent ^0.47.1`、`rig-memory ^0.47.1`**。没有 rig 0.46 兼容版；`DynamicTool` 类型来自不同 crate 版本，不能互相传给 `core`。
 - 能力：
   - 服务端：`A2aServer::new(agent, url).into_router()`，卡片在 `/.well-known/agent-card.json`，JSON-RPC 在 `/jsonrpc`，REST 在 `/rest`，v0.3 在 `/v03`；SSE、任务 get/list/cancel、按 `contextId` 的会话历史；默认限制：32 并发任务、10 分钟运行、1000 会话、32k history token、2 MiB 请求、bearer token、Host 白名单、push 默认关闭且需 bearer+HTTPS 白名单、扩展卡、扩展、OTel（可选）。
   - 客户端：`RemoteAgent::connect(url).await?.into_tool()?` 返回 `DynamicTool`；工具名由卡片名归一化为 `[a-z0-9_]`、最多 64 字符、空则 `remote_agent`；描述含卡片名/描述和 skills 列表；参数 `{message: string, context_id?: string}`；输出 JSON（`reply/context_id/state/data/files`）+ 图片内容块（≤5 MiB）；默认超时 300 秒；支持 v1.0 和 v0.3；卡片上限 1 MiB。
 - **不能直接用于本项目的原因**：
   1. 当前工程 `rig-core = "0.46"`，`rig-a2a` 需要 rig 0.47。
-  2. 服务端包装 `rig_agent::Agent` 及其自身历史模型，不是 `iris-core::Inference` + `Context` 唯一状态。
+  2. 服务端包装 `rig_agent::Agent` 及其自身历史模型，不是 `core::Inference` + `Context` 唯一状态。
   3. 客户端工具没有自调用递归深度、任务取消级联（`RemoteAgent` 没有公开 cancel 方法；dropping HTTP 不会取消远端 task）；没有把 `taskId` 返回给模型。
   4. 项目很新（2 stars，首个 release 2026-11-26）。
 
-**建议**：把 `rig-a2a` 当作客户端适配的参考实现；是否升级 rig 0.47 后复用 `RemoteAgent` 客户端，作为独立升级验证选项；服务端仍用官方 `a2a-server-lf` + 自研 `AgentExecutor`。若坚持 rig 0.46，则在 `iris-core` 写薄适配，并在提交信息说明“无法复用 rig-a2a：版本不兼容 + 状态模型不兼容”。
+**建议**：把 `rig-a2a` 当作客户端适配的参考实现；是否升级 rig 0.47 后复用 `RemoteAgent` 客户端，作为独立升级验证选项；服务端仍用官方 `a2a-server-lf` + 自研 `AgentExecutor`。若坚持 rig 0.46，则在 `core` 写薄适配，并在提交信息说明“无法复用 rig-a2a：版本不兼容 + 状态模型不兼容”。
 
 ### 2.4 本机 `~/Coding/a2a_gateway/gateway` 的实现与可复用性【核实】
 
@@ -161,30 +161,30 @@
 
 ---
 
-## 3. 用现有 rig 0.46 + iris-core 实现 infer 的可行架构
+## 3. 用现有 rig 0.46 + core 实现 infer 的可行架构
 
 ### 3.1 现状与约束【核实】
 
-- `crates/iris-core/src/infer.rs`：`Inference` 持有 `DynModel<Completion>`、`Vec<DynamicTool>`、唯一 `Context<S>`、温度、max_tokens、可选 `Cancel`。`run_streaming_with_tools` 流式调用模型；每步把回复写回 Context；执行工具并写回结果；流事件原样透传 `rig_core::streaming::Item<StreamEvent>`，只用于显示；没有步开始/结束/工具开始事件。取消是协作式 `Cancel`（AtomicBool），在步开始、每个流项后、工具执行前后检查；**`run_tool` 直接 await 工具完成，工具执行期间不会被打断**。流式回调同步执行在推理任务线程。
-- `crates/iris-core/src/context.rs`：`Context<FileStore>` 按 JSONL 消息行存对话；`FileStore` 按间隔落盘并在 Drop 时同步刷新。Context 是普通可变对象，非线程共享；并发写需要外部串行化。
-- `crates/iris-core/src/config.rs`：配置只有 provider/providers/agent/storage/mcp/daemon，无 infer 配置；`Provider::api_key()` 只读环境变量，没有凭证文件支持。
-- `crates/iris-core/src/tool/mod.rs`：`Toolbox` 包装 `Vec<DynamicTool>`；`mcp.rs` 通过 `rig-rmcp` 把 MCP 工具适配为 `DynamicTool`，支持 stdio 与 Streamable HTTP；`ShellTool` 是本地进程外壳。
+- `crates/core/src/infer.rs`：`Inference` 持有 `DynModel<Completion>`、`Vec<DynamicTool>`、唯一 `Context<S>`、温度、max_tokens、可选 `Cancel`。`run_streaming_with_tools` 流式调用模型；每步把回复写回 Context；执行工具并写回结果；流事件原样透传 `rig_core::streaming::Item<StreamEvent>`，只用于显示；没有步开始/结束/工具开始事件。取消是协作式 `Cancel`（AtomicBool），在步开始、每个流项后、工具执行前后检查；**`run_tool` 直接 await 工具完成，工具执行期间不会被打断**。流式回调同步执行在推理任务线程。
+- `crates/core/src/context.rs`：`Context<FileStore>` 按 JSONL 消息行存对话；`FileStore` 按间隔落盘并在 Drop 时同步刷新。Context 是普通可变对象，非线程共享；并发写需要外部串行化。
+- `crates/core/src/config.rs`：配置只有 provider/providers/agent/storage/mcp/daemon，无 infer 配置；`Provider::api_key()` 只读环境变量，没有凭证文件支持。
+- `crates/core/src/tool/mod.rs`：`Toolbox` 包装 `Vec<DynamicTool>`；`mcp.rs` 通过 `rig-rmcp` 把 MCP 工具适配为 `DynamicTool`，支持 stdio 与 Streamable HTTP；`ShellTool` 是本地进程外壳。
 - `crates/irish/src/main.rs`：启动时构建 `Vec<DynamicTool>`（shell + MCP），Session 持有模型/工具/系统提示；TUI 用 `Inference::run_streaming`。
 - `crates/khala/src/graph/executor.rs`：每次节点尝试新建节点上下文文件、`Context<FileStore>`，调用 `Inference::new(model, context).with_tools(tools).with_cancel(...)`，持全局模型并发信号量；节点工具由 `graph_tools` 提供，包括 `graph` 角色工具、白名单 MCP 工具和可选 shell。
 - `crates/khala/src/daemon/registry.rs`：khala 自己用 `Config::build_model` 调模型，`App::from_config` 连接 MCP 并调 `graph_tools`。
 
 ### 3.2 推荐分层与复用/自研边界
 
-新建 `crates/infer`（二进制 crate，加入 workspace，依赖 `iris-core`）：
+新建 `crates/infer`（二进制 crate，加入 workspace，依赖 `core`）：
 
 | 层 | 推荐实现 | 复用/自研 |
 |---|---|---|
 | 协议类型、错误、JSON-RPC 类型 | `a2a-lf 0.4.3`（package rename `a2a`） | 复用 |
 | HTTP 服务、路由、SSE、任务生命周期、TaskStore trait、推送、扩展卡、版本检查 | `a2a-server-lf 0.6.0` + `axum` | 复用 |
 | A2A 客户端（irish/khala 或 infer 自调用） | `a2a-client-lf 0.3.0` | 复用 |
-| Agent 执行桥接 | 自研 `InferExecutor: a2a_server::AgentExecutor`：接收 `ExecutorContext`，按 `context_id` 找/建会话，跑 `iris-core::Inference`，把事件转成 `StreamResponse` | 自研（项目独有编排） |
+| Agent 执行桥接 | 自研 `InferExecutor: a2a_server::AgentExecutor`：接收 `ExecutorContext`，按 `context_id` 找/建会话，跑 `core::Inference`，把事件转成 `StreamResponse` | 自研（项目独有编排） |
 | 会话与上下文 | 自研 session registry：`contextId -> Session`（`Context<FileStore>` + 队列 + 元数据）；文件路径 `<state_dir>/contexts/<safe-id>.jsonl` | 复用 `Context<FileStore>`，自研注册/调度 |
-| 模型 | `iris-core::config::Config::build_model`；每 agent 配置模型引用；infer 独占凭证 | 复用/小改 config |
+| 模型 | `core::config::Config::build_model`；每 agent 配置模型引用；infer 独占凭证 | 复用/小改 config |
 | 工具 | 每个 agent 装配 `Toolbox`：MCP（skill/toolbox/khala）、shell（如需要）、A2A 卡片工具 | 复用 `McpServer`、`DynamicTool`；新增卡片适配 |
 | 卡片 | 自研从配置生成 `AgentCard`（`StaticAgentCard` 或动态 producer） | 自研生成逻辑，类型复用 |
 | 鉴权 | axum middleware（Bearer，cards 公开；或 `RequestAuthorizer`） | 自研薄中间件 |
@@ -239,7 +239,7 @@
 
 ### 3.6 以 HTTP 服务供 systemd 运行
 
-- 二进制：`infer`（建议子命令 `infer serve`，参数 `--config`，复用 `iris-core::config` 增加 `[infer]` 段：listen addr、agent 列表、state_dir、max_concurrency、max_run_duration、bearer token 环境变量/credential、terminal_task_limit 等）。
+- 二进制：`infer`（建议子命令 `infer serve`，参数 `--config`，复用 `core::config` 增加 `[infer]` 段：listen addr、agent 列表、state_dir、max_concurrency、max_run_duration、bearer token 环境变量/credential、terminal_task_limit 等）。
 - 监听：本机建议 `127.0.0.1:<port>`；卡片 URL 配成 `http://127.0.0.1:<port>`。**规范偏差**：规范 §4.4.6 要求生产 HTTP 接口 URL 为绝对 HTTPS；本地 loopback 可信边界下用 HTTP + Bearer 是工程折中，需明确记录；跨主机/多用户访问启用 TLS（`a2a-server-lf` 提供 rustls `tls` 模块或前置反代）。
 - systemd：`iris-infer.service`，专用用户或 `DynamicUser=yes`，独占 provider API key，用 `LoadCredentialEncrypted=`/`$CREDENTIALS_DIRECTORY`；`Restart=on-failure`、`TimeoutStopSec=15`；`StateDirectory=iris-infer`、`NoNewPrivileges=yes`、`ProtectSystem=strict`、`ProtectHome=yes`、`PrivateTmp=yes`。当前 `Provider::api_key()` 只读环境变量，需要加 credential 文件读取。
 - 优雅关闭：监听 SIGTERM/SIGINT → 停止接受新请求 → 取消在飞任务（给 `Cancel`，短超时等待）→ flush 所有 Context<FileStore> → 退出。axum `with_graceful_shutdown` 可停接受，但正在运行的推理任务需要自己的任务注册表取消。若未来做 socket activation，官方 axum 组合没有现成 `sd_listen_fds`，需额外 `listenfd` 集成，建议先 `Type=simple`。
@@ -250,12 +250,12 @@
 
 - **khala 节点推理迁移【关键阻塞点】**：
   - 现有 khala 节点在 `crates/khala/src/graph/executor.rs:801-844` 用 `Inference`，工具来自 `ToolsFactory`：`graph` 角色工具绑定 `GraphHandle` 与 `Actor`，外部 MCP 工具按 `Agent.tools` 白名单过滤，shell 可选（`daemon/tools.rs`）。这些 `DynamicTool` 回调在 khala 进程内，**A2A `SendMessage` 只携带消息，不携带调用方工具定义**。
-  - 方案 1（推荐先做 MCP 桥）：khala 暴露受限 MCP 端点（已有 `graph` MCP 工具，但当前外部 MCP 等同 system actor；需要按会话/节点签发 scoped token 并让 `graph` 操作按调用者身份受限），infer 的节点 agent 通过 `iris-core::McpServer` 连接该 MCP，并用 A2A 消息 metadata/提示说明 graph id、node id、actor。
+  - 方案 1（推荐先做 MCP 桥）：khala 暴露受限 MCP 端点（已有 `graph` MCP 工具，但当前外部 MCP 等同 system actor；需要按会话/节点签发 scoped token 并让 `graph` 操作按调用者身份受限），infer 的节点 agent 通过 `core::McpServer` 连接该 MCP，并用 A2A 消息 metadata/提示说明 graph id、node id、actor。
   - 方案 2：第一阶段保留 khala 本地推理，只在 khala 需要委派子 agent 时通过 A2A 卡片工具调用 infer；等 MCP scoped graph 工具做完再迁。
   - 方案 3：khala 发送完整消息历史给 infer 的“纯补全”技能并回收 tool calls，要求非标准协议回传 tool call，不建议。
   - 需要用户决策：节点工具（尤其 `graph` 写操作的 actor 权限）如何跨服务执行；否则“khala 推理由 A2A 交给 infer”会在第一步卡住。
 - **irish**：现有 `Session` 在启动时构建 `Vec<DynamicTool>`，可以在 `build_tools` 里加载 infer 的 AgentCard 并加入卡片工具；本地 `Inference` + 本地 shell/MCP 工具保留。远程工具在模型工具循环中只返回最终结果，TUI 的流式文本不会展示远端中间输出。若希望 irish 交互主循环直接显示 infer 的流式回答，则需 irish 直接调用 `a2a-client-lf` 的 `SendStreamingMessage` 并订阅 SSE，而不是仅作为 DynamicTool；可同时保留“A2A 默认工具”用于模型主动委派。需要明确交互方式。
-- 其他服务：infer 的 agent 通过 `iris-core::McpServer` 连接 `skill`、`toolbox`、`khala` 的 MCP；toolbox 的 rootless Podman 沙盒是工具执行边界，infer 只做推理调度；如果 agentbox 指沙盒，则会与 toolbox 重复。
+- 其他服务：infer 的 agent 通过 `core::McpServer` 连接 `skill`、`toolbox`、`khala` 的 MCP；toolbox 的 rootless Podman 沙盒是工具执行边界，infer 只做推理调度；如果 boxes 指沙盒，则会与 toolbox 重复。
 
 ---
 
@@ -298,15 +298,15 @@
   - **循环检测**：可选维护调用链 agent 标识/卡片 URL 的循环检查；最大深度已能防无限循环；预算/超时兜底。
   - **工具名/卡片**：自调用卡片工具与外部卡片工具同样生成；不要因“自己”特殊放行无限递归；默认策略建议允许但受限，或配置 `allow_self=false` 关闭。
 
-### 4.4 归属：iris-core 还是各服务外部装配【建议】
+### 4.4 归属：core 还是各服务外部装配【建议】
 
-**推荐：放 `iris-core` 的 `tool` 模块（通用卡片→DynamicTool 适配器），不放进 `Inference` 循环内部。**
+**推荐：放 `core` 的 `tool` 模块（通用卡片→DynamicTool 适配器），不放进 `Inference` 循环内部。**
 
-- 理由：`Inference::with_tools` 已接受任意 `DynamicTool`，循环本身不应知道 A2A 协议；`iris-core` 已有 `Toolbox`、`McpServer` 适配模式；`Toolbox` 是统一装配点，卡片工具作为其中一个来源，infer/irish/khala 节点都能复用。
-- 具体实现：`crates/iris-core/src/tool/a2a.rs`（或独立模块）：`AgentCardTool::new(card, client, policy)` → `DynamicTool`；`Toolbox::a2a_card(...)` 或 `Toolbox::a2a_cards(cards)`；依赖 `a2a-lf` + `a2a-client-lf`（轻量，不引入 axum/server）。若未来升级 rig 0.47，可在该适配器内部委托给 `rig_a2a::RemoteAgent::into_tool()`，保持上层 API 不变。
+- 理由：`Inference::with_tools` 已接受任意 `DynamicTool`，循环本身不应知道 A2A 协议；`core` 已有 `Toolbox`、`McpServer` 适配模式；`Toolbox` 是统一装配点，卡片工具作为其中一个来源，infer/irish/khala 节点都能复用。
+- 具体实现：`crates/core/src/tool/a2a.rs`（或独立模块）：`AgentCardTool::new(card, client, policy)` → `DynamicTool`；`Toolbox::a2a_card(...)` 或 `Toolbox::a2a_cards(cards)`；依赖 `a2a-lf` + `a2a-client-lf`（轻量，不引入 axum/server）。若未来升级 rig 0.47，可在该适配器内部委托给 `rig_a2a::RemoteAgent::into_tool()`，保持上层 API 不变。
 - 自调用策略（深度、取消、隔离）作为适配器的 `policy`/`RunScope` 参数，由 infer executor 在每次任务构造工具时注入；`Inference` 不需要知道 A2A。
 - 与 MCP 工具的关系：二者都产出 `DynamicTool`，并存于 `Vec<DynamicTool>`。MCP 工具 = 能力/动作（shell、文件、skill、toolbox 沙盒、khala 图查询）；A2A 卡片工具 = 委派给另一个完整 agent。不要用 MCP 包装 A2A agent 作为首选。
-- 与现有工具名冲突：MCP 已有 `<server>__` 前缀（`iris-core/src/tool/mcp.rs`），khala 保留 `graph`/`shell` 名字；A2A 工具建议默认 `a2a_` 前缀并统一冲突处理。
+- 与现有工具名冲突：MCP 已有 `<server>__` 前缀（`core/src/tool/mcp.rs`），khala 保留 `graph`/`shell` 名字；A2A 工具建议默认 `a2a_` 前缀并统一冲突处理。
 - 必要的 `Inference` 通用增强：工具执行期间响应取消（`select!` / 传取消上下文）、可选把调用 ID/任务 scope 放入 ToolContext；这不属于 A2A 特有逻辑，但缺了它卡片工具取消传播做不好。
 
 ### 4.5 对 infer 服务侧的要求【建议】
@@ -321,7 +321,7 @@
 
 ---
 
-## 5. `agentbox` 调研【核实 + 推测】
+## 5. `boxes` 调研【核实 + 推测】
 
 ### 5.1 本地与网上查到的同名项目
 
@@ -332,13 +332,13 @@
   - `madarco/agentbox`（600 stars）：并行沙盒 VM 中运行多个 agent 的 TypeScript 工具。
   - `rcarmo/agentbox`（155 stars）：Docker 化编码 agent 沙盒。
   - 另有 `savannahfeder/agentbox`、`devilcoolyue/agentbox`、`Michaelliv/agentbox`、`langgenius/dify-agentbox`、`thecodacus/agentbox`、`shenxianpeng.dev/agentbox` 等。
-  - 没有统一规范或官方“agentbox”概念，全是同名不同项目。
+  - 没有统一规范或官方“boxes”概念，全是同名不同项目。
 
 ### 5.2 可能含义与建议
 
-1. **会话/任务运行时监督层**（最贴合 infer）：管理多个 A2A 会话/任务的生命周期、上下文持久化、每 context 串行队列、取消、超时、并发、优雅关闭、崩溃恢复、配额；类似 khala 的每图 session actor。与 toolbox 不重叠，推荐按这个理解，并可命名为 `agentbox`。
-2. **沙盒化执行环境**：隔离文件系统、进程、网络，运行 agent 工具或代码。这**与 toolbox（rootless Podman 沙盒 MCP）职责重叠**；infer 若内置沙盒会形成两个执行边界，需明确分工（toolbox 负责受控工具执行，infer 的 agentbox 只负责会话运行时）。
-3. **集成外部 AgentBox 项目**：语言/平台/架构都不匹配，不能作为 Rust 内置模块直接复用；若用户指某个具体项目需要给出链接。
+1. **会话/任务运行时监督层**（最贴合 infer）：管理多个 A2A 会话/任务的生命周期、上下文持久化、每 context 串行队列、取消、超时、并发、优雅关闭、崩溃恢复、配额；类似 khala 的每图 session actor。与 toolbox 不重叠，推荐按这个理解，并可命名为 `boxes`。
+2. **沙盒化执行环境**：隔离文件系统、进程、网络，运行 agent 工具或代码。这**与 toolbox（rootless Podman 沙盒 MCP）职责重叠**；infer 若内置沙盒会形成两个执行边界，需明确分工（toolbox 负责受控工具执行，infer 的 boxes 只负责会话运行时）。
+3. **集成外部 Boxes 项目**：语言/平台/架构都不匹配，不能作为 Rust 内置模块直接复用；若用户指某个具体项目需要给出链接。
 
 **需要用户确认**（见第 6 节问题 1）。
 
@@ -350,12 +350,12 @@
 
 1. **协议标准**：实现 A2A **v1.0.1 线协议 `1.0`**；用官方 `a2a-lf`/`a2a-server-lf`/`a2a-client-lf`。不要复用 `a2a_gateway` 的卡片或不完整服务端；若需支持 v0.3 客户端，单独做 v0.3 适配面。
 2. **SDK 选型**：首选官方三件套（Apache-2.0、官方维护、v1.0、JSON-RPC+REST+SSE+任务生命周期+扩展点齐全）。次选 `tomtom215/a2a-protocol-* 0.16.0`，仅当确实需要 SQLite/Postgres TaskStore、内建鉴权/限流、优雅关闭等运维特性，并接受非官方与自有扩展；先用官方 SDK 做 MVP。`rig-a2a` 仅作参考或升级 rig 0.47 后复用客户端 `RemoteAgent`；不采用其服务端包装 `rig_agent::Agent`。
-3. **infer 边界**：新建 `crates/infer`，复用 `iris-core::Inference/Context/Toolbox/McpServer`；自研 `AgentExecutor` 桥接 + session registry + 事件翻译 + 取消映射 + 鉴权中间件 + 可选持久化 TaskStore。`contextId` = 会话文件；`taskId` = 一次推理；同 context 串行、跨 context 并发；全局并发信号量 + 超时 + terminal task 上限。路由：`/jsonrpc`、`/rest`、`/.well-known/agent-card.json`；MVP 只 JSON-RPC + SSE；`pushNotifications=false`、`extendedAgentCard=false`。部署：`infer serve` 系统服务，loopback TCP + Bearer；凭证用 systemd credentials（需给 `Provider` 加 credential 文件读取）；SIGTERM 优雅取消并 flush Context；TLS 留到跨主机场景。
-4. **AgentCard 工具**：在 `iris-core/src/tool/a2a.rs` 提供卡片→`DynamicTool` 适配（基于 `a2a-client-lf` + `a2a-lf`，或升级 rig 0.47 后委托 rig-a2a 客户端），接入 `Toolbox`。一张卡一个工具，命名归一化 + `a2a_` 前缀 + 冲突处理；参数 `{message, context_id?, task_id?}`；工具内部用流式或 `returnImmediately` 拿到 taskId，支持取消；返回 JSON 摘要 + 图片；失败转为工具错误。不把 A2A 逻辑塞进 `Inference` 循环；但建议给 `Inference` 加通用取消传播（工具执行期间可取消）。
+3. **infer 边界**：新建 `crates/infer`，复用 `core::Inference/Context/Toolbox/McpServer`；自研 `AgentExecutor` 桥接 + session registry + 事件翻译 + 取消映射 + 鉴权中间件 + 可选持久化 TaskStore。`contextId` = 会话文件；`taskId` = 一次推理；同 context 串行、跨 context 并发；全局并发信号量 + 超时 + terminal task 上限。路由：`/jsonrpc`、`/rest`、`/.well-known/agent-card.json`；MVP 只 JSON-RPC + SSE；`pushNotifications=false`、`extendedAgentCard=false`。部署：`infer serve` 系统服务，loopback TCP + Bearer；凭证用 systemd credentials（需给 `Provider` 加 credential 文件读取）；SIGTERM 优雅取消并 flush Context；TLS 留到跨主机场景。
+4. **AgentCard 工具**：在 `core/src/tool/a2a.rs` 提供卡片→`DynamicTool` 适配（基于 `a2a-client-lf` + `a2a-lf`，或升级 rig 0.47 后委托 rig-a2a 客户端），接入 `Toolbox`。一张卡一个工具，命名归一化 + `a2a_` 前缀 + 冲突处理；参数 `{message, context_id?, task_id?}`；工具内部用流式或 `returnImmediately` 拿到 taskId，支持取消；返回 JSON 摘要 + 图片；失败转为工具错误。不把 A2A 逻辑塞进 `Inference` 循环；但建议给 `Inference` 加通用取消传播（工具执行期间可取消）。
 5. **自调用**：默认允许但受限，或配置 `allow_self=false`；走本机 loopback A2A；子任务独立 context；服务端权威计算深度（metadata 谱系 + 扩展声明）；maxDepth/超时/每根任务预算/并发上限；父取消显式 `CancelTask` 子任务；工具按每次任务 scope 构造，绑定 taskId/depth/cancel。
 6. **khala**：先不要切断 khala 本地节点推理。把“节点工具如何跨 A2A 执行”作为独立设计任务：把 `graph` 角色工具与外部白名单工具通过 khala MCP 暴露为按任务/节点限制的 scoped MCP，infer 节点 agent 作为 MCP 客户端调用；或者第一阶段 khala 保留本地推理、仅对子代理委派使用 A2A。明确 actor 权限与凭据后，再把节点推理整体迁到 infer。
 7. **irish**：把 infer 的 AgentCard 作为默认工具（`build_tools` 时加载卡片加入 `Toolbox`）；本地 `Inference`/TUI 保留；若需要交互式流式显示 infer 回答，增加直接 A2A streaming 客户端路径，与“作为工具委派”并存。
-8. **agentbox**：先向用户确认定义；若指会话运行时监督层，可直接作为 infer 内部模块名（session registry + 任务生命周期 + flush/恢复）；若指沙盒，则明确与 toolbox 的分工，不要重复实现。
+8. **boxes**：先向用户确认定义；若指会话运行时监督层，可直接作为 infer 内部模块名（session registry + 任务生命周期 + flush/恢复）；若指沙盒，则明确与 toolbox 的分工，不要重复实现。
 
 ### 6.2 风险与坑（按严重度）
 
@@ -374,13 +374,13 @@
 
 ### 6.3 待用户确认的问题
 
-1. **agentbox 具体指什么？** 是“会话/任务运行时监督层”（生命周期、上下文持久化、并发、取消、恢复），还是“沙盒执行环境”（若后者，与 toolbox 如何分工）？是否要求重启恢复/崩溃恢复？是否有指定外部项目？
+1. **boxes 具体指什么？** 是“会话/任务运行时监督层”（生命周期、上下文持久化、并发、取消、恢复），还是“沙盒执行环境”（若后者，与 toolbox 如何分工）？是否要求重启恢复/崩溃恢复？是否有指定外部项目？
 2. **“单进程多智能体会话”指什么？** 是一个 Agent 进程内多个并发 context/会话，还是多个不同 Agent/角色/卡片？若是后者，希望按什么路由（tenant、metadata、独立端口/路径、每 Agent 一个卡片）？
 3. **是否需要兼容 A2A v0.3 客户端**？还是只支持 v1.0？若需要，是否接受单独的 `/v03` 适配面？
 4. **是否接受将 rig-core 从 0.46 升级到 0.47** 以复用 `rig-a2a` 客户端？还是保持 0.46，采用官方 SDK + 自研薄卡片适配？
 5. **khala 节点工具如何处理？** `graph` 角色工具/actor 权限和外部 MCP 白名单能否改为 khala MCP + per-task 凭据供 infer 调用？还是第一阶段保留 khala 本地推理、只做 A2A 委派？
 6. **Task/TaskStore 持久化要求**：重启后是否需要 GetTask/ListTasks 仍可查历史？任务/上下文保留多久、清理策略？
-7. **鉴权与传输**：仅本机 loopback HTTP + Bearer 是否可接受（记录偏离规范 HTTPS 的取舍）？是否需要多用户隔离、TLS、mTLS、OAuth/OIDC？是否接受 systemd credentials 并给 `iris-core` 增加 `api_key_file`？
+7. **鉴权与传输**：仅本机 loopback HTTP + Bearer 是否可接受（记录偏离规范 HTTPS 的取舍）？是否需要多用户隔离、TLS、mTLS、OAuth/OIDC？是否接受 systemd credentials 并给 `core` 增加 `api_key_file`？
 8. **自调用默认策略**：默认开启（有深度上限）还是默认关闭、按 Agent 配置开启？最大深度、并发、单任务超时、每根任务子任务数/预算取值？
 9. **功能范围**：MVP 是否只需 JSON-RPC + SSE + Get/Cancel/Subscribe/List？是否需要 HTTP+JSON REST、gRPC、push notifications、extended agent card？
 10. **卡片工具命名/拆分**：一张卡一个工具是否可接受？工具名前缀/冲突策略（如 `a2a_`）？是否需要按 skill 拆工具并接受 metadata 路由？是否允许模型传 `context_id`/`task_id`？
@@ -396,6 +396,6 @@
 - 官方 Rust SDK：<https://github.com/a2aproject/a2a-rs>、<https://crates.io/crates/a2a-lf>、<https://crates.io/crates/a2a-server-lf>、<https://crates.io/crates/a2a-client-lf>
 - 社区 SDK：<https://github.com/tomtom215/a2a-rust>、<https://github.com/emillindfors/a2a-rs>、<https://github.com/qntx/ra2a>
 - `rig-a2a`：<https://crates.io/crates/rig-a2a>、<https://github.com/pingedbrain/rig-contrib>
-- 本机项目：`crates/iris-core/src/infer.rs`、`crates/iris-core/src/context.rs`、`crates/iris-core/src/tool/`、`crates/iris-core/src/config.rs`、`crates/khala/src/graph/executor.rs`、`crates/khala/src/daemon/tools.rs`、`crates/khala/src/daemon/registry.rs`、`crates/irish/src/main.rs`、`docs/research/irisos.md`
+- 本机项目：`crates/core/src/infer.rs`、`crates/core/src/context.rs`、`crates/core/src/tool/`、`crates/core/src/config.rs`、`crates/khala/src/graph/executor.rs`、`crates/khala/src/daemon/tools.rs`、`crates/khala/src/daemon/registry.rs`、`crates/irish/src/main.rs`、`docs/research/irisos.md`
 - 本机网关：`~/Coding/a2a_gateway/gateway/`
-- agentbox 候选：<https://github.com/facebookresearch/agentbox>、<https://github.com/TwillAI/agentbox-sdk>、<https://github.com/madarco/agentbox>、<https://github.com/rcarmo/agentbox>、<https://github.com/savannahfeder/agentbox>
+- boxes 候选：<https://github.com/facebookresearch/agentbox>、<https://github.com/TwillAI/agentbox-sdk>、<https://github.com/madarco/agentbox>、<https://github.com/rcarmo/agentbox>、<https://github.com/savannahfeder/agentbox>

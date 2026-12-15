@@ -3,7 +3,7 @@
 //! ```text
 //! 读端点：MCP 客户端 --stdio--> khala mcp                  --Unix 套接字--> khala serve
 //! 写端点：MCP 客户端 --stdio--> khala mcp --endpoint write --Unix 套接字--> khala serve
-//! 节点端点：infer/agentbox --stdio--> khala node-mcp --socket <token.sock> --> 每尝试 MCP
+//! 节点端点：infer/boxes --stdio--> khala node-mcp --socket <token.sock> --> 每尝试 MCP
 //! ```
 //!
 //! - `registry`：应用全局状态 [`App`] 与图注册表 [`Registry`]，从 `graphs.db` 恢复。

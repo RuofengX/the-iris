@@ -1,27 +1,27 @@
-//! agentbox 命令行入口。
+//! boxes 命令行入口。
 //!
-//! - `agentbox serve`：监听 Unix 域套接字，按租户管理 rootless Podman 容器，
+//! - `boxes serve`：监听 Unix 域套接字，按租户管理 rootless Podman 容器，
 //!   提供 MCP 工具。启动时对账孤儿容器，后台定期回收空闲容器。
-//! - `agentbox mcp --tenant <id>`：把标准输入输出桥接到守护进程，连接绑定
+//! - `boxes mcp --tenant <id>`：把标准输入输出桥接到守护进程，连接绑定
 //!   到指定租户。
 //!
-//! 配置路径：`--config` 优先，其次 `XDG_CONFIG_HOME/iris/agentbox.toml`，
-//! 缺省 `~/.config/iris/agentbox.toml`；文件不存在时按默认值生成。
+//! 配置路径：`--config` 优先，其次 `XDG_CONFIG_HOME/iris/boxes.toml`，
+//! 缺省 `~/.config/iris/boxes.toml`；文件不存在时按默认值生成。
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use agentbox::backend::podman::PodmanBackend;
-use agentbox::config::Config;
-use agentbox::daemon;
-use agentbox::service::Service;
+use boxes::backend::podman::PodmanBackend;
+use boxes::config::Config;
+use boxes::daemon;
+use boxes::service::Service;
 use clap::{Parser, Subcommand};
 
 /// 命令行参数。
 #[derive(Parser)]
 #[command(
-    name = "agentbox",
+    name = "boxes",
     version,
     about = "the-iris rootless Podman 沙盒 MCP 服务"
 )]
@@ -50,7 +50,7 @@ enum Command {
 #[tokio::main]
 async fn main() {
     if let Err(error) = run().await {
-        eprintln!("agentbox: {error}");
+        eprintln!("boxes: {error}");
         std::process::exit(1);
     }
 }
@@ -69,7 +69,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let service = Arc::new(Service::new(config.clone(), backend)?);
             let report = service.reconcile().await?;
             eprintln!(
-                "agentbox 启动对账完成：接管 {} 个容器，清理 {} 个孤儿容器",
+                "boxes 启动对账完成：接管 {} 个容器，清理 {} 个孤儿容器",
                 report.adopted, report.removed
             );
 
@@ -87,20 +87,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         ticker.tick().await;
                         let removed = service.reap_idle(Instant::now()).await;
                         if !removed.is_empty() {
-                            eprintln!("agentbox：空闲回收租户容器: {}", removed.join(", "));
+                            eprintln!("boxes：空闲回收租户容器: {}", removed.join(", "));
                         }
                     }
                 }
             });
 
-            eprintln!("agentbox 正在监听 {}", socket.display());
+            eprintln!("boxes 正在监听 {}", socket.display());
             let mut result: Result<(), Box<dyn std::error::Error>> = Ok(());
             tokio::select! {
                 served = daemon::serve_unix(listener, Arc::clone(&service)) => {
                     result = served.map_err(Into::into);
                 }
                 _ = shutdown_signal() => {
-                    eprintln!("agentbox 收到退出信号，停止运行中的租户容器");
+                    eprintln!("boxes 收到退出信号，停止运行中的租户容器");
                 }
             }
             reaper.abort();
@@ -108,7 +108,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             match tokio::fs::remove_file(&socket).await {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => eprintln!("agentbox：删除套接字 {} 失败：{error}", socket.display()),
+                Err(error) => eprintln!("boxes：删除套接字 {} 失败：{error}", socket.display()),
             }
             result?;
         }
@@ -123,7 +123,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 async fn shutdown_signal() {
     let ctrl_c = async {
         if let Err(error) = tokio::signal::ctrl_c().await {
-            eprintln!("agentbox：监听 Ctrl-C 失败：{error}");
+            eprintln!("boxes：监听 Ctrl-C 失败：{error}");
         }
     };
     #[cfg(unix)]
@@ -133,7 +133,7 @@ async fn shutdown_signal() {
                 let _ = signal.recv().await;
             }
             Err(error) => {
-                eprintln!("agentbox：监听 SIGTERM 失败：{error}");
+                eprintln!("boxes：监听 SIGTERM 失败：{error}");
                 std::future::pending::<()>().await;
             }
         }

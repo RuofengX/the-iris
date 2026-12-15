@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use iris_core::config::Config;
+use core::config::Config;
 use khala::config::{A2aConfig, KhalaConfig};
 use khala::daemon::{self, App};
 use khala::graph::{

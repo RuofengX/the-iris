@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-iris-core = { path = "../iris-core" }
+core = { path = "../core" }
 tokio.workspace = true
 ratatui.workspace = true
 crossterm.workspace = true

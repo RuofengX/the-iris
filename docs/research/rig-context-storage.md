@@ -6,7 +6,7 @@
 
 能，而且 rig 官方已经有一整套面向数据库的持久化层：
 
-1. **rig-core 本身不管持久化**。`CompletionRequest` 只吃消息切片，`Message` 与 `Conversation` 都可 serde；存哪里由宿主决定。当前 `iris-core::Context` 就是自己抽的 `TextStore`（JSONL 文件 / 内存）。
+1. **rig-core 本身不管持久化**。`CompletionRequest` 只吃消息切片，`Message` 与 `Conversation` 都可 serde；存哪里由宿主决定。当前 `core::Context` 就是自己抽的 `TextStore`（JSONL 文件 / 内存）。
 2. **官方持久化 crate 是 `rig-memory` 0.46.0**（MIT，与当前 `rig-core 0.46.0` 配套）。它把会话存储抽象成 `Store` / `AsyncStore`，文档明确写着 `load_async`/`save_async` 可把会话存进任意 `AsyncStore`，**“such as a database or IndexedDB”**。
 3. **官方已有现成数据库实现**：
    - `rig-sqlite 0.46.0`，启用 `memory` feature 后提供 `SqliteSessionStore`（`impl AsyncStore`）；
@@ -46,7 +46,7 @@
   - 错误约定：读不存在的日志/文件返回 `io::ErrorKind::NotFound`；名字经 `check_name`/`check_log_name` 拒绝路径穿越。
 - 存储格式 `FORMAT = "rig-session/4"`：每个 agent 一个日志，外加一个 `session` 日志，格式是每条记录一行 JSON（`Stamp { n, seq, t }` + header / state / change / retired）；写入时字符串经 `rig_core::redact::json_text` 脱敏，防止密钥落到日志。
 - 现成实现：`MemoryStore`（内存）、`DirStore`（feature `fs`，目录/文件）、`Files`/`DirFiles`/`PluginFiles`；以及官方的 SQLite / Postgres store（见下）。
-- 与 `rig-agent 0.46.0` 集成：builder 提供 `.memory(store: impl rig_memory::AsyncStore)`（`rig-agent-0.46.0/src/agent/builder.rs:412-438`）。本项目 `iris-core` 用自己的 `Inference` 循环，没有用 `rig-agent`，需要在每轮前后调用 `load_async`/`save_async`，或把 `Context` 改成基于 `Conversation` + `rig-memory`。
+- 与 `rig-agent 0.46.0` 集成：builder 提供 `.memory(store: impl rig_memory::AsyncStore)`（`rig-agent-0.46.0/src/agent/builder.rs:412-438`）。本项目 `core` 用自己的 `Inference` 循环，没有用 `rig-agent`，需要在每轮前后调用 `load_async`/`save_async`，或把 `Context` 改成基于 `Conversation` + `rig-memory`。
 
 ## 3. 官方数据库实现
 
@@ -81,9 +81,9 @@
 - 依赖：`rusqlite 0.32 bundled`、`tokio-rusqlite 0.6`、`sqlite-vec 0.1`；即使只开 `memory` feature，这些依赖仍会编译（但运行时 session store 不需要初始化 `sqlite-vec` 扩展）。
 - 与 khala 检索的关系：如果只想按问题/关键词检索（FTS5）不需要它；如果要语义检索，这是一个现成的 SQLite 向量后端，但需要 embedding 模型与 `sqlite-vec` 扩展。
 
-## 4. 与当前 iris-core 的关系
+## 4. 与当前 core 的关系
 
-源码：`crates/iris-core/src/context.rs`、`src/store/mod.rs`、`src/store/file.rs`。
+源码：`crates/core/src/context.rs`、`src/store/mod.rs`、`src/store/file.rs`。
 
 - 当前 `Context<S: TextStore>` 的抽象是“像 String 的文本存储”：`as_str(&self) -> &str`、`len`、`push_str`、`truncate`、`clear`、`flush`。消息列表常驻内存，底层保存 JSONL 文本（每条消息一行）；`FileStore` 每 100ms 合并落盘，`MemoryStore` 在内存。
 - 要实现数据库版 `TextStore` 是可行的：建一张会话表（或复用现有 SQLite 库的表），`from_store`/`as_str` 时把整段文本读入内存，`push_str` 追加、`truncate` 重写、`flush` 提交；不用改 `Inference` 与 `Context`。但这是**整段文本存库**，受 `as_str() -> &str` 约束，不能按消息做 SQL 查询/行级增量，内存占用与重写成本同文件版一样。
@@ -95,7 +95,7 @@
 
 ## 5. 建议
 
-1. **若要给 iris-core / infer 的会话加数据库后端**：优先选 `rig-memory + rig-sqlite`，复用官方日志格式、并发校验、脱敏、压缩与 conformance；`Context` 可保留为运行时唯一状态，或在会话边界用 `Conversation` + `load_async`/`save_async` 持久化。
+1. **若要给 core / infer 的会话加数据库后端**：优先选 `rig-memory + rig-sqlite`，复用官方日志格式、并发校验、脱敏、压缩与 conformance；`Context` 可保留为运行时唯一状态，或在会话边界用 `Conversation` + `load_async`/`save_async` 持久化。
 2. **若数据库 schema 必须与其他服务共库或走 MySQL**：实现 `rig_memory::AsyncStore`（或 `Store`），不要自造会话格式与并发协议；用 `check_store` 做契约测试。
 3. **若只是想把现有 JSONL 文本放进 SQLite**：实现 `TextStore` 最小，但要接受“整段文本”模型与无法按消息查询的代价。
 4. **若目标是上下文可检索**：会话存储（rig-memory）与检索索引分开；索引可作为可重建派生层（FTS/向量），权威会话仍在 store 的日志里。

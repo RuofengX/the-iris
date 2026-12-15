@@ -37,7 +37,7 @@
 
 ## 其他约定
 
-- 工作区分三个 crate：`crates/iris-core`（公用抽象）、`crates/irish`（人机对话）、`crates/khala`（图推理框架，MCP 服务端）；irish 与 khala 互不依赖。
+- 工作区分三个 crate：`crates/core`（公用抽象）、`crates/irish`（人机对话）、`crates/khala`（图推理框架，MCP 服务端）；irish 与 khala 互不依赖。
 - 中文注释与文档，禁用 emoji。
 - 一切接口异步（tokio）。
 - 上下文是对话的唯一状态来源，推理只读写它。

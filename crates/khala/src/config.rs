@@ -1,8 +1,8 @@
 //! khala 自己的配置段：`[khala]`。
 //!
-//! `iris-core` 的 [`iris_core::config::Config`] 负责原有字段（守护进程套接字、
-//! 并发配置等）；本模块读取同一份配置文件里的 `[khala]` 段，不修改 `iris-core`。
-//! 优先级与 `iris-core` 一致：代码默认值 < `/usr/share/iris/config.toml` <
+//! `core` 的 [`core::config::Config`] 负责原有字段（守护进程套接字、
+//! 并发配置等）；本模块读取同一份配置文件里的 `[khala]` 段，不修改 `core`。
+//! 优先级与 `core` 一致：代码默认值 < `/usr/share/iris/config.toml` <
 //! `/etc/iris/config.toml` < 给定用户配置 < `IRIS_*` 环境变量（双下划线分层）。
 //! `IRIS_KHALA__DB_DIR`、`IRIS_KHALA__A2A__CARD_URL` 等覆盖对应字段。
 //!
@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use figment::Figment;
 use figment::providers::{Env, Format, Toml};
-use iris_core::config::{ConfigSources, expand_home};
+use core::config::{ConfigSources, expand_home};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 

@@ -6,7 +6,7 @@
 #
 # 假设（skill 由其他 worker 实现，详见 irisos/README.md）：
 # - 支持 `serve` 子命令常驻运行；
-# - 读取 XDG 配置与 iris-core 配置链，使用用户级 socket（如
+# - 读取 XDG 配置与 core 配置链，使用用户级 socket（如
 #   $XDG_RUNTIME_DIR/iris/skill.sock 0600，具体路径以实现为准）；
 # - 若后续要提供 stdio 代理，约定 `skill mcp`（供 iris 配置 [[mcp.servers]] 使用）。
 

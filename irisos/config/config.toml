@@ -1,6 +1,6 @@
 # irisOS 镜像默认配置：安装到 /usr/share/iris/config.toml。
 #
-# 配置优先级（iris-core 读链，最终以实现为准）：
+# 配置优先级（core 读链，最终以实现为准）：
 #   默认值 < /usr/share/iris/config.toml（本文件）< /etc/iris/config.toml
 #   < 内核 cmdline 的 irisos.* < IRIS_* 环境变量
 #
@@ -88,10 +88,10 @@ bearer_token_env = "IRIS_KHALA_A2A_TOKEN"
 # args = ["mcp"]
 # prefix_tools = true
 
-# agentbox：沙盒（agentbox serve 常驻 + agentbox mcp --tenant <id> stdio 代理）。
+# boxes：沙盒（boxes serve 常驻 + boxes mcp --tenant <id> stdio 代理）。
 # [[mcp.servers]]
-# name = "agentbox"
-# command = "/usr/bin/agentbox"
+# name = "boxes"
+# command = "/usr/bin/boxes"
 # args = ["mcp", "--tenant", "iris"]
 # prefix_tools = true
 
@@ -104,7 +104,7 @@ bearer_token_env = "IRIS_KHALA_A2A_TOKEN"
 # 文件路径）或 token_env（环境变量名）。这里只写名字，不写密钥值。
 #
 # 不设上下文窗口、回合数、步数、深度、超时或预算等硬限制，只通过
-# CancelTask 显式取消。智能体要用的环境（如 agentbox 沙盒、skill、khala）
+# CancelTask 显式取消。智能体要用的环境（如 boxes 沙盒、skill、khala）
 # 通过各自的 MCP 服务器提供。
 #
 # 卡片地址：<public_url>/agents/<id>/.well-known/agent-card.json
@@ -127,19 +127,19 @@ bearer_token_env = "IRIS_KHALA_A2A_TOKEN"
 # token_file = "iris-infer-client-irish"
 # # token_env = "IRIS_INFER_TOKEN_IRISH"
 
-# 默认沙盒智能体：工具走 agentbox（MCP），聊天在沙盒里跑。
+# 默认沙盒智能体：工具走 boxes（MCP），聊天在沙盒里跑。
 # [[infer.agents]]
 # id = "sandbox"
 # name = "iris 沙盒助手"
-# description = "在 agentbox 沙盒里执行命令与文件操作"
+# description = "在 boxes 沙盒里执行命令与文件操作"
 # version = "1.0"
 # model = ""                      # 空用默认 provider 的 model；可写 "provider/模型"
 # allow_self = false              # 自调用默认关闭
 # default = true                  # 根卡片指向它
 #
 # [[infer.agents.mcp]]
-# name = "agentbox"
-# command = "/usr/bin/agentbox"
+# name = "boxes"
+# command = "/usr/bin/boxes"
 # args = ["mcp", "--tenant", "default"]
 # prefix_tools = true
 

@@ -1,7 +1,7 @@
-//! agentbox 守护进程与传输层。
+//! boxes 守护进程与传输层。
 //!
 //! ```text
-//! MCP 客户端 --stdio--> agentbox mcp --tenant <id> --Unix 套接字--> agentbox serve
+//! MCP 客户端 --stdio--> boxes mcp --tenant <id> --Unix 套接字--> boxes serve
 //! ```
 //!
 //! 每条 Unix 连接先发一行 JSON 前言 `{"tenant":"<id>"}`，守护进程校验租户
@@ -23,7 +23,7 @@ use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 
-use crate::mcp::AgentBoxHandler;
+use crate::mcp::BoxesHandler;
 use crate::service::Service;
 use crate::tenant::validate_tenant;
 
@@ -40,7 +40,7 @@ struct Hello {
 #[derive(Debug, Error)]
 pub enum DaemonError {
     /// 套接字路径被一个正在运行的服务占用。
-    #[error("已有 agentbox 正在监听 {path}，请先停掉它或换一个套接字路径")]
+    #[error("已有 boxes 正在监听 {path}，请先停掉它或换一个套接字路径")]
     AlreadyRunning {
         /// 套接字路径。
         path: PathBuf,
@@ -64,7 +64,7 @@ pub enum DaemonError {
     },
 
     /// 连不上守护进程。
-    #[error("连不上 agentbox（{path}）: {source}。请先运行 agentbox serve。")]
+    #[error("连不上 boxes（{path}）: {source}。请先运行 boxes serve。")]
     Connect {
         /// 套接字路径。
         path: PathBuf,
@@ -194,7 +194,7 @@ pub async fn serve_unix(listener: UnixListener, service: Arc<Service>) -> Result
         let service = Arc::clone(&service);
         tokio::spawn(async move {
             if let Err(error) = serve_connection(stream, service).await {
-                eprintln!("agentbox：MCP 连接结束：{error}");
+                eprintln!("boxes：MCP 连接结束：{error}");
             }
         });
     }
@@ -239,7 +239,7 @@ async fn serve_connection(
     service: Arc<Service>,
 ) -> Result<(), DaemonError> {
     let (tenant, rest) = read_hello(&mut stream).await?;
-    let handler = AgentBoxHandler::new(service, tenant).map_err(DaemonError::InvalidTenant)?;
+    let handler = BoxesHandler::new(service, tenant).map_err(DaemonError::InvalidTenant)?;
     let (read_half, write_half) = stream.into_split();
     let reader = AsyncReadExt::chain(std::io::Cursor::new(rest), read_half);
     let transport = AsyncRwTransport::<RoleServer, _, _>::new(reader, write_half);
@@ -254,7 +254,7 @@ async fn serve_connection(
     Ok(())
 }
 
-/// 把标准输入输出桥接到正在运行的 agentbox，并声明绑定租户。
+/// 把标准输入输出桥接到正在运行的 boxes，并声明绑定租户。
 pub async fn proxy_stdio(socket_path: impl AsRef<Path>, tenant: &str) -> Result<(), DaemonError> {
     validate_tenant(tenant).map_err(DaemonError::InvalidTenant)?;
     let (reader, writer) = stdio_pipes();
@@ -329,7 +329,7 @@ mod tests {
         let transport = AsyncRwTransport::<RoleClient, _, _>::new(read, write);
         let client = ClientConfig::new(
             ClientCapabilities::default(),
-            Implementation::new("agentbox-test", "0.1.0"),
+            Implementation::new("boxes-test", "0.1.0"),
         );
         client.serve(transport).await.expect("握手失败")
     }
@@ -359,7 +359,7 @@ mod tests {
     #[tokio::test]
     async fn 套接字文件权限是_0600_且不覆盖普通文件() {
         let dir = TempDir::new("daemon-perm");
-        let socket = dir.0.join("agentbox.sock");
+        let socket = dir.0.join("boxes.sock");
         let listener = bind_unix(&socket).await.unwrap();
         let mode = std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
@@ -386,7 +386,7 @@ mod tests {
     async fn unix_套接字上绑定租户并调用工具() {
         let (dir, backend, service) = setup().await;
         backend.add_plan("echo", MockPlan::stdout("ok\n", 0));
-        let socket = dir.0.join("agentbox.sock");
+        let socket = dir.0.join("boxes.sock");
         let listener = bind_unix(&socket).await.unwrap();
         let server = tokio::spawn(serve_unix(listener, service));
 
@@ -394,7 +394,7 @@ mod tests {
         let info = alice.peer().peer_info().expect("缺少握手信息");
         assert_eq!(
             info.server_info.as_ref().map(|info| info.name.as_str()),
-            Some("agentbox")
+            Some("boxes")
         );
         let tools = alice.peer().list_tools(None).await.unwrap();
         assert_eq!(tools.tools.len(), 8);
@@ -414,7 +414,7 @@ mod tests {
         .await;
         assert_ne!(result.is_error, Some(true), "实际: {}", text(&result));
         assert!(text(&result).contains("ok"), "实际: {}", text(&result));
-        assert_eq!(backend.container_names(), vec!["agentbox-alice"]);
+        assert_eq!(backend.container_names(), vec!["boxes-alice"]);
 
         // 另一条连接绑定 bob，看不到 alice 的文件。
         let bob = connect_bound(&socket, "bob").await;
@@ -427,7 +427,7 @@ mod tests {
         );
         assert_eq!(
             backend.container_names(),
-            vec!["agentbox-alice", "agentbox-bob"]
+            vec!["boxes-alice", "boxes-bob"]
         );
 
         alice.cancel().await.unwrap();
@@ -438,7 +438,7 @@ mod tests {
     #[tokio::test]
     async fn 非法连接前言被拒绝并关闭连接() {
         let (dir, _backend, service) = setup().await;
-        let socket = dir.0.join("agentbox.sock");
+        let socket = dir.0.join("boxes.sock");
         let listener = bind_unix(&socket).await.unwrap();
         let server = tokio::spawn(serve_unix(listener, service));
 
@@ -458,7 +458,7 @@ mod tests {
     #[tokio::test]
     async fn 代理桥接把_duplex_上的_mcp_绑定租户() {
         let (dir, backend, service) = setup().await;
-        let socket = dir.0.join("agentbox.sock");
+        let socket = dir.0.join("boxes.sock");
         let listener = bind_unix(&socket).await.unwrap();
         let server = tokio::spawn(serve_unix(listener, service));
 
@@ -474,7 +474,7 @@ mod tests {
         let transport = AsyncRwTransport::<RoleClient, _, _>::new(client_read, client_write);
         let client = ClientConfig::new(
             ClientCapabilities::default(),
-            Implementation::new("agentbox-test", "0.1.0"),
+            Implementation::new("boxes-test", "0.1.0"),
         );
         let client = client.serve(transport).await.expect("握手失败");
 
@@ -487,7 +487,7 @@ mod tests {
         )
         .await;
         assert_ne!(result.is_error, Some(true), "实际: {}", text(&result));
-        assert_eq!(backend.container_names(), vec!["agentbox-alice"]);
+        assert_eq!(backend.container_names(), vec!["boxes-alice"]);
 
         client.cancel().await.unwrap();
         let proxy_result = tokio::time::timeout(Duration::from_secs(5), proxy)
@@ -507,12 +507,12 @@ mod tests {
         let error = bridge(read, write, &socket, "alice").await.unwrap_err();
         assert!(matches!(error, DaemonError::Connect { .. }));
         let message = error.to_string();
-        assert!(message.contains("agentbox serve"), "实际: {message}");
+        assert!(message.contains("boxes serve"), "实际: {message}");
     }
 
     #[tokio::test]
     async fn 代理_stdio_先校验租户() {
-        let error = proxy_stdio("/tmp/agentbox-does-not-exist.sock", "../bad")
+        let error = proxy_stdio("/tmp/boxes-does-not-exist.sock", "../bad")
             .await
             .unwrap_err();
         assert!(matches!(error, DaemonError::InvalidTenant(_)));

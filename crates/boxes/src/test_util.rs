@@ -19,7 +19,7 @@ impl TempDir {
     pub fn new(label: &str) -> Self {
         let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "the-iris-agentbox-{}-{label}-{id}",
+            "the-iris-boxes-{}-{label}-{id}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -38,7 +38,7 @@ impl Drop for TempDir {
 pub fn test_config(dir: &TempDir) -> Config {
     Config {
         workspace_root: dir.0.join("workspaces").to_string_lossy().into_owned(),
-        socket_path: dir.0.join("agentbox.sock").to_string_lossy().into_owned(),
+        socket_path: dir.0.join("boxes.sock").to_string_lossy().into_owned(),
         podman_socket: "unix:///run/user/0/podman/podman.sock".to_string(),
         ..Config::default()
     }

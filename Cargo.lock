@@ -88,26 +88,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "agentbox"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "base64 0.22.1",
- "bollard",
- "clap",
- "figment",
- "futures",
- "libc",
- "rmcp",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "thiserror 2.0.21",
- "tokio",
- "toml 0.9.12+spec-1.1.0",
-]
-
-[[package]]
 name = "ahash"
 version = "0.8.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -581,6 +561,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "boxes"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "bollard",
+ "clap",
+ "figment",
+ "futures",
+ "libc",
+ "rmcp",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml 0.9.12+spec-1.1.0",
+]
+
+[[package]]
 name = "brush-builtins"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -935,6 +935,32 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "affbf0190ed2caf063e3def54ff444b449371d55c58e513a95ab98eca50adb49"
 dependencies = [
  "unicode-segmentation",
+]
+
+[[package]]
+name = "core"
+version = "0.1.0"
+dependencies = [
+ "a2a-client-lf",
+ "a2a-lf",
+ "a2a-server-lf",
+ "axum",
+ "base64 0.23.1",
+ "figment",
+ "futures",
+ "http",
+ "rig-core",
+ "rig-memory",
+ "rig-rmcp",
+ "rig-sqlite",
+ "rmcp",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rusqlite",
+ "toml 0.9.12+spec-1.1.0",
 ]
 
 [[package]]
@@ -2088,8 +2114,8 @@ dependencies = [
  "a2a-server-lf",
  "axum",
  "clap",
+ "core",
  "futures",
- "iris-core",
  "rig-core",
  "serde",
  "serde_json",
@@ -2153,32 +2179,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 
 [[package]]
-name = "iris-core"
-version = "0.1.0"
-dependencies = [
- "a2a-client-lf",
- "a2a-lf",
- "a2a-server-lf",
- "axum",
- "base64 0.23.1",
- "figment",
- "futures",
- "http",
- "rig-core",
- "rig-memory",
- "rig-rmcp",
- "rig-sqlite",
- "rmcp",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "thiserror 2.0.21",
- "tokio",
- "tokio-rusqlite",
- "toml 0.9.12+spec-1.1.0",
-]
-
-[[package]]
 name = "irish"
 version = "0.1.0"
 dependencies = [
@@ -2189,10 +2189,10 @@ dependencies = [
  "brush-builtins",
  "brush-core",
  "brush-interactive",
+ "core",
  "crossterm",
  "figment",
  "futures",
- "iris-core",
  "ratatui",
  "serde",
  "serde_json",
@@ -2407,9 +2407,9 @@ dependencies = [
  "a2a-client-lf",
  "a2a-lf",
  "clap",
+ "core",
  "figment",
  "futures",
- "iris-core",
  "rand 0.8.8",
  "rig-core",
  "rmcp",

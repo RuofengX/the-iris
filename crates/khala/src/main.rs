@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use iris_core::config::Config;
+use core::config::Config;
 use khala::config::KhalaConfig;
 use khala::daemon::{self, App, ReadHandler, WriteHandler};
 

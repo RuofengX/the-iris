@@ -216,4 +216,4 @@ args = ["mcp"]   # 可加 "--config", "/path/to/skill.toml"
 prefix_tools = true
 ```
 
-irish 目前通过 `iris_core::tool::McpServer` 把 MCP tools 转成 `DynamicTool`，因此可立刻使用 `skills_list`/`skill_load`/`skill_read`/`skill_validate`（以及需要时的写工具）。二期可在 `iris-core` 基于 `rmcp::Peer<RoleClient>` 暴露 `skills/list` 等原生 SEP-2640 客户端能力，并把第 1 层元数据注入 `<available_skills>`、按 origin 标注不可信内容、在激活时校验 digest 与逐技能批准；这些是待确认的产品决策。
+irish 目前通过 `core::tool::McpServer` 把 MCP tools 转成 `DynamicTool`，因此可立刻使用 `skills_list`/`skill_load`/`skill_read`/`skill_validate`（以及需要时的写工具）。二期可在 `core` 基于 `rmcp::Peer<RoleClient>` 暴露 `skills/list` 等原生 SEP-2640 客户端能力，并把第 1 层元数据注入 `<available_skills>`、按 origin 标注不可信内容、在激活时校验 digest 与逐技能批准；这些是待确认的产品决策。

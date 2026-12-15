@@ -2,7 +2,7 @@
 
 日期 2026-12-15。范围：把老的单图设计改成常驻守护进程。对内跑多张图，对外只开一个 MCP 接口。
 
-实现说明：原 `irisd` 已更名为 `khala`，代码拆为三个 crate：`crates/iris-core`（公用抽象）、`crates/irish`（人机对话）、`crates/khala`（图推理框架，`khala serve` / `khala mcp`）。irish 不启动 khala，由用户在 irish 配置里用 `[[mcp.servers]]` 以 stdio 接入；最终集成留给 the-iris OS 项目。共享经验库概念见 `docs/design/khala-concepts.md`。
+实现说明：原 `irisd` 已更名为 `khala`，代码拆为三个 crate：`crates/core`（公用抽象）、`crates/irish`（人机对话）、`crates/khala`（图推理框架，`khala serve` / `khala mcp`）。irish 不启动 khala，由用户在 irish 配置里用 `[[mcp.servers]]` 以 stdio 接入；最终集成留给 the-iris OS 项目。共享经验库概念见 `docs/design/khala-concepts.md`。
 
 ## 老设计
 

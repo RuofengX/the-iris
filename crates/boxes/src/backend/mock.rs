@@ -270,7 +270,7 @@ impl ContainerBackend for MockBackend {
                 existing.labels.get(LABEL_MANAGED).map(String::as_str) == Some(MANAGED_VALUE);
             if !managed {
                 return Err(BackendError::Runtime(format!(
-                    "容器名 {} 已被非 agentbox 容器占用，拒绝接管或删除",
+                    "容器名 {} 已被非 boxes 容器占用，拒绝接管或删除",
                     spec.name
                 )));
             }
@@ -364,13 +364,13 @@ impl ContainerBackend for MockBackend {
         let mut script = request.cmd.join(" ");
         if request.cmd.len() >= 6
             && request.cmd[0] == "/bin/sh"
-            && request.cmd[2].contains("agentbox")
+            && request.cmd[2].contains("boxes")
         {
             dir = Some(request.cmd[4].clone());
             script = request.cmd[5].clone();
         } else {
             for argument in &request.cmd {
-                if argument.starts_with("/tmp/agentbox-") && argument.ends_with("/pid") {
+                if argument.starts_with("/tmp/boxes-") && argument.ends_with("/pid") {
                     dir = Path::new(argument)
                         .parent()
                         .map(|parent| parent.display().to_string());

@@ -1,4 +1,4 @@
-//! agentbox 的 MCP 服务端：`shell` 与 `fs_*` 工具。
+//! boxes 的 MCP 服务端：`shell` 与 `fs_*` 工具。
 //!
 //! 处理器在构造时绑定租户；工具参数里没有也不可能选租户，模型只能操作
 //! 绑定租户的容器与工作目录。工具失败返回 `CallToolResult::error` 文本，不抛
@@ -40,12 +40,12 @@ pub const TOOL_FS_EDIT: &str = "fs_edit";
 
 /// 绑定租户的 MCP 服务端处理器。
 #[derive(Clone)]
-pub struct AgentBoxHandler {
+pub struct BoxesHandler {
     service: Arc<Service>,
     tenant: String,
 }
 
-impl AgentBoxHandler {
+impl BoxesHandler {
     /// 为指定租户创建处理器；租户 id 不合法时拒绝。
     pub fn new(service: Arc<Service>, tenant: impl Into<String>) -> Result<Self, String> {
         let tenant = tenant.into();
@@ -287,10 +287,10 @@ async fn dispatch(
     }
 }
 
-impl ServerHandler for AgentBoxHandler {
+impl ServerHandler for BoxesHandler {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("agentbox", env!("CARGO_PKG_VERSION")))
+            .with_server_info(Implementation::new("boxes", env!("CARGO_PKG_VERSION")))
     }
 
     fn list_tools(
@@ -350,7 +350,7 @@ mod tests {
         tenant: &str,
     ) -> RunningService<RoleClient, ClientConfig> {
         let (server_io, client_io) = tokio::io::duplex(256 * 1024);
-        let handler = AgentBoxHandler::new(service, tenant).unwrap();
+        let handler = BoxesHandler::new(service, tenant).unwrap();
         tokio::spawn(async move {
             let (read, write) = tokio::io::split(server_io);
             let transport = AsyncRwTransport::<RoleServer, _, _>::new(read, write);
@@ -362,7 +362,7 @@ mod tests {
         let transport = AsyncRwTransport::<RoleClient, _, _>::new(read, write);
         let client = ClientConfig::new(
             ClientCapabilities::default(),
-            Implementation::new("agentbox-test", "0.1.0"),
+            Implementation::new("boxes-test", "0.1.0"),
         );
         client.serve(transport).await.expect("握手失败")
     }
@@ -401,7 +401,7 @@ mod tests {
         let info = client.peer().peer_info().expect("缺少握手信息");
         assert_eq!(
             info.server_info.as_ref().map(|info| info.name.as_str()),
-            Some("agentbox")
+            Some("boxes")
         );
         let tools = client.peer().list_tools(None).await.unwrap();
         let mut names: Vec<String> = tools
@@ -492,7 +492,7 @@ mod tests {
         assert!(
             !backend
                 .container_names()
-                .contains(&"agentbox-bob".to_string()),
+                .contains(&"boxes-bob".to_string()),
             "不应访问其他租户容器"
         );
 
@@ -536,7 +536,7 @@ mod tests {
         );
         assert_eq!(
             backend.container_names(),
-            vec!["agentbox-alice", "agentbox-bob"]
+            vec!["boxes-alice", "boxes-bob"]
         );
 
         let result = call(
@@ -560,6 +560,6 @@ mod tests {
         let dir = TempDir::new("mcp-handler");
         let service =
             Arc::new(Service::new(test_config(&dir), Arc::new(MockBackend::new())).unwrap());
-        assert!(AgentBoxHandler::new(service, "../bad").is_err());
+        assert!(BoxesHandler::new(service, "../bad").is_err());
     }
 }

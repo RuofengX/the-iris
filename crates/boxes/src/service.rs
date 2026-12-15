@@ -1,7 +1,7 @@
 //! 多租户服务状态：懒创建容器、启动对账、空闲回收。
 //!
 //! 一个租户对应一个容器和一个宿主工作目录；容器是易失资源，工作目录是
-//! 持久数据。租户容器通过标签 `iris.agentbox.*` 标识，daemon 重启后按标签
+//! 持久数据。租户容器通过标签 `iris.boxes.*` 标识，daemon 重启后按标签
 //! 对账：合法且规格一致的容器被接管，其余带管理标签的孤儿容器被删除。
 
 use std::collections::HashMap;
@@ -159,7 +159,7 @@ impl Drop for ActiveExecGuard {
     }
 }
 
-/// agentbox 守护进程共享状态。
+/// boxes 守护进程共享状态。
 #[derive(Clone)]
 pub struct Service {
     config: Arc<Config>,
@@ -226,7 +226,7 @@ impl Service {
     fn spec_fingerprint(&self, tenant: &str, workspace: &Path, user: &str) -> String {
         let limits: &Limits = &self.config.limits;
         let mut hasher = Sha256::new();
-        hasher.update(b"agentbox-spec-v1");
+        hasher.update(b"boxes-spec-v1");
         for part in [
             tenant.to_string(),
             workspace.display().to_string(),
@@ -419,10 +419,10 @@ impl Service {
             if state.container_info().is_some() {
                 let name = container_name(&tenant);
                 if let Err(error) = self.backend.stop_container(&name).await {
-                    eprintln!("agentbox：停止空闲容器 {name} 失败：{error}");
+                    eprintln!("boxes：停止空闲容器 {name} 失败：{error}");
                 }
                 if let Err(error) = self.backend.remove_container(&name).await {
-                    eprintln!("agentbox：删除空闲容器 {name} 失败：{error}");
+                    eprintln!("boxes：删除空闲容器 {name} 失败：{error}");
                 }
             }
             state.clear_sessions();
@@ -458,7 +458,7 @@ impl Service {
             if state.container_info().is_some() {
                 let name = container_name(&tenant);
                 if let Err(error) = self.backend.stop_container(&name).await {
-                    eprintln!("agentbox：退出时停止容器 {name} 失败：{error}");
+                    eprintln!("boxes：退出时停止容器 {name} 失败：{error}");
                 }
             }
             state.clear_sessions();
@@ -524,8 +524,8 @@ mod tests {
         let state = service.ensure_ready("alice").await.unwrap();
         assert_eq!(backend.creates(), 1);
         assert!(state.workspace().is_dir());
-        assert_eq!(state.container_name(), "agentbox-alice");
-        assert_eq!(backend.container_names(), vec!["agentbox-alice"]);
+        assert_eq!(state.container_name(), "boxes-alice");
+        assert_eq!(backend.container_names(), vec!["boxes-alice"]);
 
         // 再次调用复用已有容器。
         let again = service.ensure_ready("alice").await.unwrap();
@@ -539,7 +539,7 @@ mod tests {
         assert_ne!(state.workspace(), bob.workspace());
         assert_eq!(
             backend.container_names(),
-            vec!["agentbox-alice", "agentbox-bob"]
+            vec!["boxes-alice", "boxes-bob"]
         );
     }
 
@@ -593,7 +593,7 @@ mod tests {
         let service2 = make_service(&dir, &backend, config);
         service2.ensure_ready("alice").await.unwrap();
         assert_eq!(backend.creates(), 2);
-        assert_eq!(backend.removes(), vec!["agentbox-alice"]);
+        assert_eq!(backend.removes(), vec!["boxes-alice"]);
         assert_eq!(
             std::fs::read_to_string(workspace.join("keep.txt")).unwrap(),
             "data"
@@ -615,12 +615,12 @@ mod tests {
         let removed = service.reap_idle(now + Duration::from_secs(5)).await;
         assert!(removed.is_empty());
         assert!(backend.stops().is_empty());
-        assert_eq!(backend.container_names(), vec!["agentbox-alice"]);
+        assert_eq!(backend.container_names(), vec!["boxes-alice"]);
 
         let removed = service.reap_idle(now + Duration::from_secs(11)).await;
         assert_eq!(removed, vec!["alice"]);
-        assert_eq!(backend.stops(), vec!["agentbox-alice"]);
-        assert_eq!(backend.removes(), vec!["agentbox-alice"]);
+        assert_eq!(backend.stops(), vec!["boxes-alice"]);
+        assert_eq!(backend.removes(), vec!["boxes-alice"]);
         assert!(backend.container_names().is_empty());
         assert!(workspace.join("data.txt").exists());
         assert!(
@@ -661,7 +661,7 @@ mod tests {
             .reap_idle(Instant::now() + Duration::from_secs(100))
             .await;
         assert_eq!(removed, vec!["alice"]);
-        assert_eq!(backend.removes(), vec!["agentbox-alice"]);
+        assert_eq!(backend.removes(), vec!["boxes-alice"]);
     }
 
     #[tokio::test]
@@ -672,9 +672,9 @@ mod tests {
 
         let probe = make_service(&dir, &backend, config.clone());
         let spec = probe.container_spec("alice").unwrap();
-        backend.insert_container("agentbox-alice", spec.labels.clone(), true);
+        backend.insert_container("boxes-alice", spec.labels.clone(), true);
         backend.insert_container(
-            "agentbox-bob",
+            "boxes-bob",
             MockBackend::labels_for("bob", "old-fingerprint"),
             true,
         );
@@ -682,18 +682,18 @@ mod tests {
         bad_labels.insert(LABEL_MANAGED.to_string(), MANAGED_VALUE.to_string());
         bad_labels.insert(LABEL_TENANT.to_string(), "../evil".to_string());
         bad_labels.insert(LABEL_SPEC.to_string(), "fp".to_string());
-        backend.insert_container("agentbox-evil", bad_labels, true);
+        backend.insert_container("boxes-evil", bad_labels, true);
         backend.insert_container("wrong-name", MockBackend::labels_for("carol", "fp"), true);
 
         let service = make_service(&dir, &backend, config);
         let report = service.reconcile().await.unwrap();
         assert_eq!(report.adopted, 1, "实际: {report:?}");
         assert_eq!(report.removed, 3, "实际: {report:?}");
-        assert_eq!(backend.container_names(), vec!["agentbox-alice"]);
+        assert_eq!(backend.container_names(), vec!["boxes-alice"]);
         assert_eq!(backend.creates(), 0);
 
         let state = service.tenant_state("alice").unwrap();
-        assert_eq!(state.container_info().unwrap().name, "agentbox-alice");
+        assert_eq!(state.container_info().unwrap().name, "boxes-alice");
         service.ensure_ready("alice").await.unwrap();
         assert_eq!(backend.creates(), 0);
     }
@@ -702,15 +702,15 @@ mod tests {
     async fn 对账不碰非管理容器_同名冲突拒绝接管() {
         let dir = TempDir::new("svc-foreign");
         let backend = Arc::new(MockBackend::new());
-        backend.insert_container("agentbox-alice", HashMap::new(), true);
+        backend.insert_container("boxes-alice", HashMap::new(), true);
         let service = make_service(&dir, &backend, test_config(&dir));
 
         let report = service.reconcile().await.unwrap();
         assert_eq!(report, ReconcileReport::default());
-        assert_eq!(backend.container_names(), vec!["agentbox-alice"]);
+        assert_eq!(backend.container_names(), vec!["boxes-alice"]);
 
         let error = service.ensure_ready("alice").await.unwrap_err();
-        assert!(error.contains("非 agentbox"), "实际: {error}");
+        assert!(error.contains("非 boxes"), "实际: {error}");
         assert_eq!(backend.creates(), 0);
         assert!(backend.removes().is_empty());
     }
@@ -726,7 +726,7 @@ mod tests {
         service.shutdown().await;
         let mut stops = backend.stops();
         stops.sort();
-        assert_eq!(stops, vec!["agentbox-alice", "agentbox-bob"]);
+        assert_eq!(stops, vec!["boxes-alice", "boxes-bob"]);
         assert!(
             service
                 .tenant_state("alice")
@@ -763,7 +763,7 @@ mod tests {
         );
 
         let mut changed = config;
-        changed.network_mode = "agentbox-net".to_string();
+        changed.network_mode = "boxes-net".to_string();
         let service2 = make_service(&dir, &backend, changed);
         let alice2 = service2.container_spec("alice").unwrap();
         assert_ne!(alice.fingerprint, alice2.fingerprint);

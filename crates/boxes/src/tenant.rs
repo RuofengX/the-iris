@@ -8,14 +8,14 @@ use std::fmt;
 /// 租户 id 最大长度。
 pub const MAX_TENANT_LEN: usize = 48;
 /// 容器名前缀。
-pub const CONTAINER_PREFIX: &str = "agentbox-";
+pub const CONTAINER_PREFIX: &str = "boxes-";
 
-/// 标识容器由 agentbox 管理的标签键。
-pub const LABEL_MANAGED: &str = "iris.agentbox.managed";
+/// 标识容器由 boxes 管理的标签键。
+pub const LABEL_MANAGED: &str = "iris.boxes.managed";
 /// 标识租户的标签键。
-pub const LABEL_TENANT: &str = "iris.agentbox.tenant";
+pub const LABEL_TENANT: &str = "iris.boxes.tenant";
 /// 标识容器规格指纹的标签键。
-pub const LABEL_SPEC: &str = "iris.agentbox.spec";
+pub const LABEL_SPEC: &str = "iris.boxes.spec";
 /// 管理标签的值。
 pub const MANAGED_VALUE: &str = "true";
 
@@ -123,6 +123,6 @@ mod tests {
 
     #[test]
     fn 容器名带固定前缀() {
-        assert_eq!(container_name("alice"), "agentbox-alice");
+        assert_eq!(container_name("alice"), "boxes-alice");
     }
 }

@@ -137,7 +137,7 @@ impl SessionStore {
                 }
                 entries.push(Entry::from(message.clone()));
             }
-            stored.set_entries(entries, Author::plugin("iris-core"));
+            stored.set_entries(entries, Author::plugin("core"));
         }
         save_async(&self.inner, name, &mut stored).await?;
         Ok(())

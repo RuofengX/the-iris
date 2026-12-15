@@ -10,7 +10,7 @@
 #      iris-admin（shell /bin/bash，wheel 组）；root 保持 /bin/bash 不改；
 #   3. 确认 /etc/shells 含 /usr/bin/irish；
 #   4. 开启 iris 的 linger，并启用用户级 podman.socket、iris-skill、
-#      iris-khala、iris-agentbox；
+#      iris-khala、iris-boxes；
 #   5. 把 provider API key 用 systemd-creds 加密写入
 #      /var/lib/iris/credstore/iris-infer-api-key（root:root 0600）并重启
 #      iris-infer.service；
@@ -30,7 +30,7 @@ CRED_DIR="/var/lib/iris/credstore"
 CRED_PATH="${CRED_DIR}/${CRED_NAME}"
 INFER_UNIT="iris-infer.service"
 PODMAN_SOCKET="podman.socket"
-USER_UNITS=(iris-skill.service iris-khala.service iris-agentbox.service)
+USER_UNITS=(iris-skill.service iris-khala.service iris-boxes.service)
 FAILURES=0
 PRIMARY_UID=""
 

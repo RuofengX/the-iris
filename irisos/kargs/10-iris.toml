@@ -1,7 +1,7 @@
 # /usr/lib/bootc/kargs.d/10-iris.toml
 #
 # bootc 会把本文件的 kargs 数组写入 bootloader 条目（/boot/loader/entries），
-# 内核启动后在 /proc/cmdline 中可见。iris-core 原生解析其中 irisos.* 前缀的
+# 内核启动后在 /proc/cmdline 中可见。core 原生解析其中 irisos.* 前缀的
 # token，映射到 IRIS_* 配置键：
 #   irisos.provider.model=deepseek-chat -> IRIS_PROVIDER__MODEL
 #   irisos.provider.base_url=...        -> IRIS_PROVIDER__BASE_URL

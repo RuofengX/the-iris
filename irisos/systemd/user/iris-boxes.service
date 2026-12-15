@@ -1,4 +1,4 @@
-# irisOS agentbox 用户服务（rootless Podman 沙盒 MCP 服务）。
+# irisOS boxes 用户服务（rootless Podman 沙盒 MCP 服务）。
 #
 # 运行在 iris 用户的 systemd --user 下，需要 loginctl enable-linger iris。
 # 镜像构建期无法 systemctl --user enable，由首次启动 provisioning 执行。
@@ -7,23 +7,23 @@
 # socket 路径 $XDG_RUNTIME_DIR/podman/podman.sock）。这里用 Wants=/After= 声明依赖，
 # provisioning 另外执行 systemctl --user enable --now podman.socket 以保证开机启动。
 #
-# 注意：agentbox 需要 user namespace、newuidmap/newgidmap 与 rootless Podman，
+# 注意：boxes 需要 user namespace、newuidmap/newgidmap 与 rootless Podman，
 # 不要为它套用 NoNewPrivileges=yes、严格 ProtectSystem= 等会阻断 rootless podman
 # 的沙箱选项。
 #
-# 假设（agentbox 由其他 worker 实现，详见 irisos/README.md）：
+# 假设（boxes 由其他 worker 实现，详见 irisos/README.md）：
 # - 支持 `serve` 子命令常驻运行；
-# - 读取 XDG 配置与 iris-core 配置链，使用用户级 socket（路径以实现为准）；
-# - 若后续要提供 stdio 代理，约定 `agentbox mcp`（供 iris 配置使用）。
+# - 读取 XDG 配置与 core 配置链，使用用户级 socket（路径以实现为准）；
+# - 若后续要提供 stdio 代理，约定 `boxes mcp`（供 iris 配置使用）。
 
 [Unit]
-Description=irisOS agentbox 沙盒 MCP 服务（用户级）
+Description=irisOS boxes 沙盒 MCP 服务（用户级）
 Wants=podman.socket
 After=podman.socket
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/agentbox serve
+ExecStart=/usr/bin/boxes serve
 Restart=on-failure
 RestartSec=2
 TimeoutStopSec=15

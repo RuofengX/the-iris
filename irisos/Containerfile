@@ -9,13 +9,13 @@
 #   install -Dm0755 target/release/khala    irisos/dist/khala
 #   install -Dm0755 target/release/infer    irisos/dist/infer
 #   install -Dm0755 target/release/skill    irisos/dist/skill
-#   install -Dm0755 target/release/agentbox irisos/dist/agentbox
-# 其中 irish/khala 已有实现，infer/skill/agentbox 由其他 crate/worker 提供；
+#   install -Dm0755 target/release/boxes irisos/dist/boxes
+# 其中 irish/khala 已有实现，infer/skill/boxes 由其他 crate/worker 提供；
 # 对应 crate 尚未实现时二进制只是空桩，服务不会正常工作，详见 README。
 #
 # bootc 注意事项：
 # - 不要在构建期执行 podman pull/build（嵌套 OCI 层与 whiteout 问题）；
-#   agentbox 的沙箱镜像由运行时管理。
+#   boxes 的沙箱镜像由运行时管理。
 # - 镜像里不放入任何密钥；密钥只通过首次启动 provision.sh 用 systemd-creds
 #   加密写入 /var/lib/iris/credstore/。
 # - /etc 是机器本地持久状态；人类用户与 /etc/iris/config.toml 不烤进镜像。
@@ -31,7 +31,7 @@ ARG BASE_IMAGE=quay.io/fedora/fedora-bootc:45
 FROM ${BASE_IMAGE}
 
 # 基础镜像已含 bootc、kernel、systemd、NetworkManager 等。显式安装本镜像需要：
-# - podman：rootless 沙盒运行时（agentbox）及用户级 podman.socket/podman.service
+# - podman：rootless 沙盒运行时（boxes）及用户级 podman.socket/podman.service
 # - openssh-server：ssh/scp/sftp 登录与回归
 # - sudo：break-glass 管理员的 wheel 提权
 # - shadow-utils：useradd/usermod 等（provision.sh 使用）
@@ -52,8 +52,8 @@ COPY dist/irish /usr/bin/irish
 COPY dist/khala /usr/bin/khala
 COPY dist/infer /usr/bin/infer
 COPY dist/skill /usr/bin/skill
-COPY dist/agentbox /usr/bin/agentbox
-RUN chmod 0755 /usr/bin/irish /usr/bin/khala /usr/bin/infer /usr/bin/skill /usr/bin/agentbox
+COPY dist/boxes /usr/bin/boxes
+RUN chmod 0755 /usr/bin/irish /usr/bin/khala /usr/bin/infer /usr/bin/skill /usr/bin/boxes
 
 # 镜像默认配置放 /usr/share；机器本地覆盖放 /etc/iris/config.toml。
 # 配置优先级与字段说明见 config/config.toml 顶部注释与 README。
@@ -66,7 +66,7 @@ RUN chmod 0644 /usr/share/iris/config.toml
 COPY systemd/system/iris-infer.service /usr/lib/systemd/system/iris-infer.service
 COPY systemd/user/iris-skill.service /usr/lib/systemd/user/iris-skill.service
 COPY systemd/user/iris-khala.service /usr/lib/systemd/user/iris-khala.service
-COPY systemd/user/iris-agentbox.service /usr/lib/systemd/user/iris-agentbox.service
+COPY systemd/user/iris-boxes.service /usr/lib/systemd/user/iris-boxes.service
 
 # 系统用户与目录：iris-infer 是系统用户（sysusers）；人类主用户由 provisioning 创建。
 COPY sysusers/iris.conf /usr/lib/sysusers.d/iris.conf

@@ -1,6 +1,6 @@
 //! irish 自己读的配置：只有 `[a2a]` 一段。
 //!
-//! `iris-core` 的 [`iris_core::config::Config`] 还没有 A2A 接线的字段，
+//! `core` 的 [`core::config::Config`] 还没有 A2A 接线的字段，
 //! 所以 irish 用同一套来源顺序（镜像配置、机器配置、用户配置加 `IRIS_*`
 //! 环境变量）只读自己需要的那一段；其余字段忽略。
 //!
@@ -9,7 +9,7 @@
 
 use figment::Figment;
 use figment::providers::{Env, Format, Toml};
-use iris_core::config::ConfigSources;
+use core::config::ConfigSources;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -85,13 +85,13 @@ impl Endpoint {
 impl Config {
     /// 按标准来源链读配置。
     pub fn load() -> Result<Self, ConfigError> {
-        let user = iris_core::config::Config::default_path();
+        let user = core::config::Config::default_path();
         Self::load_sources(&ConfigSources::standard(user))
     }
 
     /// 按给定来源读配置：镜像、机器、用户配置文件，再加 `IRIS_*` 环境变量。
     ///
-    /// 内核命令行里的 `irisos.*` 不读：那一条路径要复用 `iris-core` 的私有
+    /// 内核命令行里的 `irisos.*` 不读：那一条路径要复用 `core` 的私有
     /// provider，目前先只走文件与环境变量。
     pub fn load_sources(sources: &ConfigSources) -> Result<Self, ConfigError> {
         let mut figment = Figment::new();

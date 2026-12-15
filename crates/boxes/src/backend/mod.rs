@@ -80,7 +80,7 @@ impl BackendError {
 pub struct ContainerSpec {
     /// 租户 id。
     pub tenant: String,
-    /// 容器名 `agentbox-<tenant>`。
+    /// 容器名 `boxes-<tenant>`。
     pub name: String,
     /// 镜像。
     pub image: String,

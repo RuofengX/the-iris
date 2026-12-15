@@ -114,9 +114,9 @@
 
 约束值只含简单字符（建议 `[A-Za-z0-9._:/@?&=+%-]`），拒绝空白、引号、反斜杠、换行；不要依赖 shell eval。
 
-#### 方案 A（推荐）：`iris-core::Config` 原生读取启动参数
+#### 方案 A（推荐）：`core::Config` 原生读取启动参数
 
-在 `iris-core/src/config.rs` 的 Figment 加载链里增加一个 `kernel cmdline` 源（或先读 `/proc/cmdline` 解析成 `IRIS_*` 覆盖值），这样 `infer`、`khala`、`irish` 共享同一套解析逻辑，也避免 `irish` 登录 shell 拿不到 systemd `EnvironmentFile` 的问题。当前 `Config::load` 只有 `Toml::file` + `Env::prefixed("IRIS_")`（`crates/iris-core/src/config.rs:230-236`），`Config::load_or_create` 会写默认文件；新增源时需明确优先级。
+在 `core/src/config.rs` 的 Figment 加载链里增加一个 `kernel cmdline` 源（或先读 `/proc/cmdline` 解析成 `IRIS_*` 覆盖值），这样 `infer`、`khala`、`irish` 共享同一套解析逻辑，也避免 `irish` 登录 shell 拿不到 systemd `EnvironmentFile` 的问题。当前 `Config::load` 只有 `Toml::file` + `Env::prefixed("IRIS_")`（`crates/core/src/config.rs:230-236`），`Config::load_or_create` 会写默认文件；新增源时需明确优先级。
 
 建议优先级：默认值 < `/usr/share/iris/config.toml` < `/etc/iris/config.toml` < `/proc/cmdline` 的 `irisos.*` < `IRIS_*` 环境变量 < CLI 参数。这个优先级需要产品确认，尤其是用户 `~/.config/iris/config.toml` 是否应覆盖启动参数。
 
@@ -154,7 +154,7 @@ ExecStart=/usr/libexec/iris-kargs /run/iris/kargs.env
 WantedBy=multi-user.target
 ```
 
-生成 `/run/iris/kargs.env`（0644，**只放非敏感值**），系统服务 `EnvironmentFile=-/run/iris/kargs.env`。注意：`EnvironmentFile` 不会自动进入登录 shell 的环境；`irish` 作为登录 shell 必须直接读 `/proc/cmdline` 或 `/run/iris/kargs.env`，或在 `iris-core` 的配置加载里读。系统服务与用户服务属于不同 manager，`Before=` 不能跨 manager 排序。
+生成 `/run/iris/kargs.env`（0644，**只放非敏感值**），系统服务 `EnvironmentFile=-/run/iris/kargs.env`。注意：`EnvironmentFile` 不会自动进入登录 shell 的环境；`irish` 作为登录 shell 必须直接读 `/proc/cmdline` 或 `/run/iris/kargs.env`，或在 `core` 的配置加载里读。系统服务与用户服务属于不同 manager，`Before=` 不能跨 manager 排序。
 
 #### 密钥：只给 infer，用 systemd credentials
 
@@ -178,7 +178,7 @@ Environment=IRIS_API_KEY_FILE=%d/iris-infer-api-key
 
 - 默认 `systemd-creds encrypt` 会用 TPM2 和/或 host key；无 TPM 时退化为 `/var/lib/systemd/credential.secret`（root-only）。机器重装后需要重新注入。
 - 放 `/var` 是因为 `bootc rollback` 不会回滚 `/var`，而 `/etc` 可能回到旧部署。
-- 当前 `Provider::api_key()` 只读环境变量（`crates/iris-core/src/config.rs:94-98`，`irish/src/main.rs:149-151`，`khala/src/daemon/registry.rs:155` 的 `Config::build_model`），**没有 credential 文件支持**。落地需要给 `Provider` 增加 `api_key_file`/credential 读取，或让 infer 原生读 `$CREDENTIALS_DIRECTORY`。
+- 当前 `Provider::api_key()` 只读环境变量（`crates/core/src/config.rs:94-98`，`irish/src/main.rs:149-151`，`khala/src/daemon/registry.rs:155` 的 `Config::build_model`），**没有 credential 文件支持**。落地需要给 `Provider` 增加 `api_key_file`/credential 读取，或让 infer 原生读 `$CREDENTIALS_DIRECTORY`。
 - **目标架构下，irish/khala/skill/toolbox 都不应持有 provider API key**：它们只连接 infer，由 infer 唯一持有上游密钥。
 
 ---
@@ -207,7 +207,7 @@ Environment=IRIS_API_KEY_FILE=%d/iris-infer-api-key
 
 ### 3.3 当前代码对服务化的影响【核实】
 
-- `irish` 目前没有 `--config` 参数，只按 `XDG_CONFIG_HOME/iris/config.toml` 或 `~/.config/iris/config.toml` 读取（`crates/irish/src/main.rs:70-71`、`:193-199`；`crates/iris-core/src/config.rs:268-274`）。系统服务可用 `khala --config /etc/iris/config.toml`，但 irish 若要读系统配置需增加 `--config`/环境变量或改默认路径。
+- `irish` 目前没有 `--config` 参数，只按 `XDG_CONFIG_HOME/iris/config.toml` 或 `~/.config/iris/config.toml` 读取（`crates/irish/src/main.rs:70-71`、`:193-199`；`crates/core/src/config.rs:268-274`）。系统服务可用 `khala --config /etc/iris/config.toml`，但 irish 若要读系统配置需增加 `--config`/环境变量或改默认路径。
 - `khala serve` 默认把 socket 和 graphs 放 `~/.agents`；作为系统服务运行需显式设 `IRIS_DAEMON__SOCKET_PATH`、`IRIS_DAEMON__GRAPHS_DIR`，并保证服务用户有 `HOME` 或绝对路径；当前 socket 固定 0600，不适合多用户共享。
 - `irish` 当前直接使用 `config.provider`，不解析命名 `providers`（`crates/irish/src/main.rs:141-159`）；`khala` 使用 `Config::build_model` 并直接调用模型（`crates/khala/src/daemon/registry.rs:155`）。目标架构中的“khala 经 infer 推理、irish 走 A2A”尚未实现。
 
@@ -357,14 +357,14 @@ RUN bootc container lint
 
 ### 5.4 待确认问题
 
-1. **单用户还是多租户**：irisOS 是单主用户 appliance 还是多用户 OS？这决定 `infer`/`toolbox` 是系统服务还是用户服务；如果 `infer` 的 agentbox 需要调用 `toolbox`，两者必须能访问同一个 rootless podman/sandbox 命名空间，当前“infer 系统服务 + toolbox 用户服务”不能直接互通。
+1. **单用户还是多租户**：irisOS 是单主用户 appliance 还是多用户 OS？这决定 `infer`/`toolbox` 是系统服务还是用户服务；如果 `infer` 的 boxes 需要调用 `toolbox`，两者必须能访问同一个 rootless podman/sandbox 命名空间，当前“infer 系统服务 + toolbox 用户服务”不能直接互通。
 2. **base 发行版与架构**：Fedora bootc 45、CentOS Stream 9/10 还是 AlmaLinux？目标架构（x86_64/arm64）影响 kernel cmdline 上限和可用 systemd 版本。
 3. **密钥注入与轮换**：目标机器是否有 TPM2？密钥由安装器、cloud-init、首次启动脚本还是外部密钥服务注入？谁有权轮换/吊销？是否需要多 provider 密钥？
 4. **cmdline 配置协议与优先级**：`irisos.*` 的键名、支持字段（是否支持命名 provider）、与 `/etc/iris/config.toml` 和 `IRIS_*` 环境变量的优先级；机器覆盖是安装时 `--karg` 还是装后 `loader-entries`；如何避免镜像内置键和机器覆盖重复。
 5. **服务通信与鉴权**：A2A 使用 Unix socket 还是 loopback TCP？若是 loopback，如何保证多用户下只有授权用户可连（token/credential/防火墙）？`skill` 是否只读系统 skill 目录还是必须读用户目录？
 6. **irish 作为 shell 的边界**：是否接受 `irish` 对 `-c`/非 TTY 委托给 bash？还是要求真正实现一个 shell？`--print` 与登录 shell 的关系、TUI 退出后的行为、无模型配置时是否回退 bash、哪些用户允许使用 bash。
 7. **更新与回滚策略**：是否启用自动 `bootc-fetch-apply-updates.timer`？`/etc` 是否保持持久（还是 transient）？rollback 后 `/etc/shells`、用户 shell 的变化如何验收？
-8. **当前代码改造顺序**：先做 `iris-core` 的 cmdline 配置源与 credential 文件读取，还是先做 infer/A2A 拆分？在 infer 完成前，当前 `irish`/`khala` 直连模型如何安全地拿到密钥。
+8. **当前代码改造顺序**：先做 `core` 的 cmdline 配置源与 credential 文件读取，还是先做 infer/A2A 拆分？在 infer 完成前，当前 `irish`/`khala` 直连模型如何安全地拿到密钥。
 
 ---
 
@@ -393,7 +393,7 @@ RUN bootc container lint
 
 **本机代码与文件**
 
-- `crates/iris-core/src/config.rs`
+- `crates/core/src/config.rs`
 - `crates/irish/src/main.rs`、`crates/irish/src/tui/mod.rs`
 - `crates/khala/src/main.rs`、`crates/khala/src/daemon/mod.rs`、`crates/khala/src/daemon/registry.rs`
 - `~/Coding/iRIS/智瞳/deploy/Containerfile`、`README.md`、`quadlet/iris-*.container`、`quadlet/iris.pod`

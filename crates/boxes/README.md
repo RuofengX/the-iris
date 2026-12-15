@@ -1,27 +1,27 @@
-# agentbox
+# boxes
 
-`agentbox` 是 the-iris 的 rootless Podman 沙盒服务（原 toolbox，改名以避免与
-`iris-core::Toolbox` 混淆）。它按租户管理容器，以 MCP 服务器形式向智能体暴露
-`shell` 与 `fs_*` 工具；infer 的会话环境交给 agentbox。
+`boxes` 是 the-iris 的 rootless Podman 沙盒服务（原 toolbox，改名以避免与
+`core::Toolbox` 混淆）。它按租户管理容器，以 MCP 服务器形式向智能体暴露
+`shell` 与 `fs_*` 工具；infer 的会话环境交给 boxes。
 
 ## 架构
 
 ```text
-MCP 客户端 --stdio--> agentbox mcp --tenant <id>
+MCP 客户端 --stdio--> boxes mcp --tenant <id>
                           |  Unix 域套接字（0600），首行 JSON 前言 {"tenant":"<id>"}
                           v
-                     agentbox serve
+                     boxes serve
                           |  bollard（Docker 兼容 API）
                           v
               用户 rootless podman.socket
                           |
-        每租户一个容器 agentbox-<tenant>
-        宿主目录 ~/.agents/agentbox/workspaces/<tenant> --> /workspace
+        每租户一个容器 boxes-<tenant>
+        宿主目录 ~/.agents/boxes/workspaces/<tenant> --> /workspace
 ```
 
-- `agentbox serve`：守护进程，监听 Unix 域套接字（权限 `0600`），按租户懒创建
+- `boxes serve`：守护进程，监听 Unix 域套接字（权限 `0600`），按租户懒创建
   容器，定时回收空闲容器，启动时按标签对账清理孤儿容器。
-- `agentbox mcp --tenant <id>`：stdio 代理。连接先向守护进程发送租户前言，守护
+- `boxes mcp --tenant <id>`：stdio 代理。连接先向守护进程发送租户前言，守护
   进程校验租户 id 后把这条 MCP 会话绑定到该租户；工具参数里没有租户选项，模型
   无法选择或越权访问其他租户容器。
 
@@ -35,23 +35,23 @@ systemctl --user enable --now podman.socket
 podman pull docker.io/library/debian:12-slim
 
 # 启动守护进程；首次运行会生成默认配置
-agentbox serve
+boxes serve
 
 # 另一个进程/客户端：把 stdio MCP 连接绑定到租户 alice
-agentbox mcp --tenant alice
+boxes mcp --tenant alice
 ```
 
-配置路径：`--config <path>` 优先，其次 `XDG_CONFIG_HOME/iris/agentbox.toml`，
-缺省 `~/.config/iris/agentbox.toml`。文件不存在时按默认值生成。
+配置路径：`--config <path>` 优先，其次 `XDG_CONFIG_HOME/iris/boxes.toml`，
+缺省 `~/.config/iris/boxes.toml`。文件不存在时按默认值生成。
 
-默认配置如下（`agentbox serve` 生成的 TOML 与之等价）：
+默认配置如下（`boxes serve` 生成的 TOML 与之等价）：
 
 ```toml
 podman_socket = "unix:///run/user/1000/podman/podman.sock" # 缺省由 XDG_RUNTIME_DIR/uid 推导
 image = "docker.io/library/debian:12-slim"
 allow_image_pull = false
-socket_path = "~/.agents/agentbox.sock"
-workspace_root = "~/.agents/agentbox/workspaces"
+socket_path = "~/.agents/boxes.sock"
+workspace_root = "~/.agents/boxes/workspaces"
 idle_ttl_secs = 1800
 reaper_interval_secs = 60
 read_only_root = true
@@ -79,14 +79,14 @@ max_list_entries = 1000
 max_read_lines = 2000
 ```
 
-环境变量用 `AGENTBOX_` 前缀覆盖，嵌套用双下划线，例如：
+环境变量用 `BOXES_` 前缀覆盖，嵌套用双下划线，例如：
 
 ```sh
-AGENTBOX_PODMAN_SOCKET=unix:///run/user/1000/podman/podman.sock \
-AGENTBOX_IMAGE=docker.io/library/almalinux:10-minimal \
-AGENTBOX_NETWORK_MODE=none \
-AGENTBOX_LIMITS__MEMORY_MB=1024 \
-agentbox serve
+BOXES_PODMAN_SOCKET=unix:///run/user/1000/podman/podman.sock \
+BOXES_IMAGE=docker.io/library/almalinux:10-minimal \
+BOXES_NETWORK_MODE=none \
+BOXES_LIMITS__MEMORY_MB=1024 \
+boxes serve
 ```
 
 ### 镜像要求
@@ -116,8 +116,8 @@ agentbox serve
 - `/tmp` 与 `/run` 是受限 tmpfs：`/tmp` 使用 `noexec,nosuid,nodev`；
 - `memory_mb`、`cpus`、`pids_limit`、`nofile` 来自配置，分别映射到内存、
   nano_cpus、pids 限制与 ulimit；
-- 容器带标签 `iris.agentbox.managed=true`、`iris.agentbox.tenant=<id>`、
-  `iris.agentbox.spec=<规格指纹>`；
+- 容器带标签 `iris.boxes.managed=true`、`iris.boxes.tenant=<id>`、
+  `iris.boxes.spec=<规格指纹>`；
 - 绝不把 `podman.socket`、宿主根目录或家目录挂进租户容器，也不提供 `--privileged`
   或 `cap_add` 入口。
 
@@ -129,7 +129,7 @@ agentbox serve
 
 - **租户校验**：租户 id 必须以 ASCII 字母或数字开头，只允许 ASCII 字母、数字、
   下划线和连字符，最长 48 字符；拒绝 `.`、`/`、空白与 `..`。租户 id 用于容器名
-  `agentbox-<tenant>`、标签、宿主工作目录名，避免路径穿越与标签注入。
+  `boxes-<tenant>`、标签、宿主工作目录名，避免路径穿越与标签注入。
 - **一租户一容器**：每租户宿主持久工作目录
   `<workspace_root>/<tenant>`（权限 `0700`）挂到容器 `/workspace`；容器是易失
   资源，工作目录是持久数据。配置变化（镜像、限制、网络、挂载等）会改变规格指纹，
@@ -141,8 +141,8 @@ agentbox serve
   命令与运行中的后台会话都计入活跃。
 - **启动对账**：`serve` 启动时查询带管理标签的全部容器（含已停止）：租户标签
   合法、容器名匹配且规格指纹与当前配置一致的容器被接管；其余带管理标签的孤儿
-  容器被删除。只处理带 `iris.agentbox.managed=true` 的容器，绝不碰宿主上其他
-  容器；同名但非 agentbox 管理的容器会报错拒绝接管/删除。
+  容器被删除。只处理带 `iris.boxes.managed=true` 的容器，绝不碰宿主上其他
+  容器；同名但非 boxes 管理的容器会报错拒绝接管/删除。
 - **会话表**：后台 shell 会话按租户放在守护进程状态里，同一租户的多个 MCP 连接
   共享；不同租户互不可见。
 
@@ -165,7 +165,7 @@ agentbox serve
 - `action=kill`：按 pid 文件杀掉容器内进程组并移除会话。
 - `action=list`：列出会话、类型与状态（`running` / `exited(code)`）。
 
-实现细节：每条命令由 wrapper 启动，wrapper 在容器 `/tmp/agentbox-<pid>-<n>/pid`
+实现细节：每条命令由 wrapper 启动，wrapper 在容器 `/tmp/boxes-<pid>-<n>/pid`
 记录 pid/pgid，并优先用 `setsid -w` 建立独立进程组（进程退出码由 setsid 透传）。
 前台超时与调用取消（`KillGuard` 析构时异步触发）都会尽力在容器内终止该进程组，
 避免后台进程泄漏。后台会话结束时通过 `inspect_exec` 取退出码。
@@ -204,7 +204,7 @@ fs 工具直接操作该宿主目录，而不是走 Podman archive API（避免 
 文件与符号链接行为）以及 rmcp duplex / Unix 套接字传输：
 
 ```sh
-cargo test -p agentbox
+cargo test -p boxes
 ```
 
 覆盖：租户校验、配置解析与环境变量覆盖、容器规格安全默认（纯函数检查创建
@@ -219,16 +219,16 @@ Unix 套接字权限与连接前言校验、stdio 代理桥接。
 
 ```sh
 podman pull docker.io/library/debian:12-slim
-cargo test -p agentbox -- --ignored
+cargo test -p boxes -- --ignored
 
 # 指定套接字或镜像：
-AGENTBOX_TEST_PODMAN_SOCKET=unix:///run/user/1000/podman/podman.sock \
-AGENTBOX_TEST_IMAGE=docker.io/library/debian:12-slim \
-cargo test -p agentbox -- --ignored --nocapture
+BOXES_TEST_PODMAN_SOCKET=unix:///run/user/1000/podman/podman.sock \
+BOXES_TEST_IMAGE=docker.io/library/debian:12-slim \
+cargo test -p boxes -- --ignored --nocapture
 ```
 
 该测试用真实容器验证前台 shell、后台会话输出与 kill、fs 读写，并在结束时删除
-容器；如果中途 panic，可能残留 `agentbox-it-<pid>` 容器，需要手工 `podman rm -f`。
+容器；如果中途 panic，可能残留 `boxes-it-<pid>` 容器，需要手工 `podman rm -f`。
 
 ## 复用与自研边界
 
@@ -236,7 +236,7 @@ cargo test -p agentbox -- --ignored --nocapture
   骨架照搬 khala 的 Unix 套接字多连接 + stdio 代理模式。
 - 容器 API：复用 `bollard` 0.22（Docker 兼容层，连接时协商 API 版本）和
   `bollard` 的 exec/create/inspect/list/remove 类型；不自造模型或 Podman 客户端。
-- 配置：复用 `figment` + `toml`（与 iris-core 一致的环境变量覆盖方式）；
+- 配置：复用 `figment` + `toml`（与 core 一致的环境变量覆盖方式）；
   base64 用 `base64`，指纹用 `sha2`。
 - 自研部分仅为项目独有编排：租户校验、容器规格与标签/指纹、生命周期与对账、
   空闲回收、shell wrapper 与会话表、fs 路径校验、MCP 工具分发。未自造 JSON-RPC

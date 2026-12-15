@@ -14,7 +14,7 @@ use brush_interactive::{
     InputBackend, InteractiveOptions, InteractivePrompt, InteractiveShell, ReadResult, ShellError,
     ShellRef, UIOptions,
 };
-use iris_core::Cancel;
+use core::Cancel;
 use tokio::sync::{Mutex, mpsc};
 
 use crate::chat::Chat;

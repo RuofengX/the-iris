@@ -161,7 +161,7 @@ Frontmatter 规范字段：
 | 原语 | 适配性 | 依据 |
 | --- | --- | --- |
 | **resources + SEP-2640 扩展方法** | **标准、首选**。skill 文件作为资源，`skills/list` 列目录与 manifest，`skills/get` 单条，`resources/read` 读字节，`resources/directory/read`（可选）列目录；Claude Code 2.1.331+ 已支持 MCP skills | SEP-2640 规范；`code.claude.com/docs/en/skills` 的「Skills from MCP servers」 |
-| **tools** | **必须同时提供**。多数 MCP 客户端/框架只接工具（the-iris 当前也是）；SEP-2640 没有写方法，写入只能走工具；工具可承载 `skill_search`、`skill_validate`、`skill_write` 等扩展能力 | `crates/iris-core/src/tool/mcp.rs` 当前只把 MCP tools 转成 `DynamicTool` |
+| **tools** | **必须同时提供**。多数 MCP 客户端/框架只接工具（the-iris 当前也是）；SEP-2640 没有写方法，写入只能走工具；工具可承载 `skill_search`、`skill_validate`、`skill_write` 等扩展能力 | `crates/core/src/tool/mcp.rs` 当前只把 MCP tools 转成 `DynamicTool` |
 | **prompts** | 不适合作为主载体。`prompts/list`+`prompts/get` 是用户选择的模板，模型不能自主激活，也没有文件清单/校验/目录概念；可作为人工快捷入口的补充，v1 不做 | rmcp ServerHandler 默认 `list_prompts`/`get_prompt` 未实现 |
 
 ### 3.2 rmcp 3.12/3.13 已提供的能力（源码核实）
@@ -227,8 +227,8 @@ Frontmatter 规范字段：
 
 **irish 如何发现并按需加载（现状核实 + 建议）：**
 
-- 现状：`crates/irish/src/main.rs` 的 `build_tools()` 遍历 `config.mcp.servers`，用 `iris_core::tool::McpServer::connect` 拿 `tools()` 包成 `DynamicTool`；`crates/iris-core/src/tool/mcp.rs` 只暴露 `tools(prefix)`，没有暴露 resources/skills。`rig-rmcp` 0.46.0 的 `McpConnection` 有 `resources()`、`read_resource()`、`resource_context()`，但没有 skills 包装；`McpConnection::peer()` 返回 `ServerSink = Peer<RoleClient>`，可直接调 `peer.list_all_skills()`、`peer.get_skill(...)`、`peer.read_resource(...)`。
-- 建议分两期：一期把 skill 服务当普通 MCP server，通过 `skills_list`/`skill_load`/`skill_read` 工具接入，irish 不改代码即可用；二期在 `iris-core` 暴露 skills 客户端（基于 rmcp Peer），irish 注入 `<available_skills>`、激活工具校验后加载正文、按 origin 标注（SEP 安全要求：MCP 提供的 skill 内容视为不可信输入，必须带服务器标识；执行宿主代码/放行 `allowed-tools` 需逐 skill 用户批准）。
+- 现状：`crates/irish/src/main.rs` 的 `build_tools()` 遍历 `config.mcp.servers`，用 `core::tool::McpServer::connect` 拿 `tools()` 包成 `DynamicTool`；`crates/core/src/tool/mcp.rs` 只暴露 `tools(prefix)`，没有暴露 resources/skills。`rig-rmcp` 0.46.0 的 `McpConnection` 有 `resources()`、`read_resource()`、`resource_context()`，但没有 skills 包装；`McpConnection::peer()` 返回 `ServerSink = Peer<RoleClient>`，可直接调 `peer.list_all_skills()`、`peer.get_skill(...)`、`peer.read_resource(...)`。
+- 建议分两期：一期把 skill 服务当普通 MCP server，通过 `skills_list`/`skill_load`/`skill_read` 工具接入，irish 不改代码即可用；二期在 `core` 暴露 skills 客户端（基于 rmcp Peer），irish 注入 `<available_skills>`、激活工具校验后加载正文、按 origin 标注（SEP 安全要求：MCP 提供的 skill 内容视为不可信输入，必须带服务器标识；执行宿主代码/放行 `allowed-tools` 需逐 skill 用户批准）。
 
 ---
 
@@ -246,7 +246,7 @@ Frontmatter 规范字段：
 1. **协议与模型全部复用 `rmcp`**：使用 `rmcp::model::{Skill, SkillFrontmatter, SkillResource, SkillResources, validate_skills, sha256_digest}` 等类型；服务端实现 `list_skills`/`get_skill`/`read_resource_directory`/`list_resources`/`read_resource`；客户端用 `Peer<RoleClient>` 方法；YAML 用 `yaml_serde = "0.10"`（rmcp 同款）。
 2. **只自研「多根目录服务」这一层**（按项目规则在提交信息写明为什么不复用 `SkillCatalog`）：多根发现与配置、根别名 URI 命名空间、symlink 跟随/去重/断链诊断、忽略规则与扫描边界、嵌套策略；惰性读取（不把全量语料常驻内存）；文件监视与 `reload`；可写根、原子写、并发校验、原文本 frontmatter 保留；宽严分档校验与 diagnostics。
 3. **双表面**：SEP-2640 标准方法与 resources（给 Claude Code 等原生 host 与后续 irish）；兼容工具面 `skills_list`/`skill_load`/`skill_read`/`skill_validate` + 单独写工具（默认关闭或独立端点）。
-4. **irish 分期接入**：一期 skill 服务当普通 MCP server，通过工具加载，无需改 irish；二期 `iris-core` 暴露 skills 客户端（基于 rmcp Peer），irish 注入第 1 层目录、激活工具校验后加载正文、控制预算与 origin 标注。
+4. **irish 分期接入**：一期 skill 服务当普通 MCP server，通过工具加载，无需改 irish；二期 `core` 暴露 skills 客户端（基于 rmcp Peer），irish 注入第 1 层目录、激活工具校验后加载正文、控制预算与 origin 标注。
 5. **服务形态**：参考 khala 的 `serve` + `mcp`（Unix 套接字 + stdio 代理）模式可以共享监视与写状态、多客户端看到同一索引；若只服务 irish，简单 stdio server 也够用。这是待确认项。
 
 ### 5.2 主要风险
@@ -274,6 +274,6 @@ Frontmatter 规范字段：
 
 ### 5.4 核实与推测的边界
 
-- **已核实**：rmcp 3.12.0/3.13.0 的 skill 类型、ServerHandler 方法、客户端方法、`skills-fs` 特性与 `SkillCatalog` 实现细节；the-iris Cargo.toml 请求 3.12、Cargo.lock 为 3.13.0、未启用 `skills-fs`、无 yaml/cap 依赖；本机各 skills 目录的路径、文件数、大小、symlink、frontmatter 字段统计与嵌套情况；`iris-core`/`irish` 当前 MCP 接入方式；外部 khala 的 `skill/khala-write`；Agent Skills 规范与客户端实现指南；SEP-2640 规范；Claude Code、Codex、pi、OpenCode 官方文档与 pi 源码；AGENTS.md 官网；vercel-labs/skills 的支持矩阵与 lock 格式；crates.io 上的 skrills/agent-skills 等。
+- **已核实**：rmcp 3.12.0/3.13.0 的 skill 类型、ServerHandler 方法、客户端方法、`skills-fs` 特性与 `SkillCatalog` 实现细节；the-iris Cargo.toml 请求 3.12、Cargo.lock 为 3.13.0、未启用 `skills-fs`、无 yaml/cap 依赖；本机各 skills 目录的路径、文件数、大小、symlink、frontmatter 字段统计与嵌套情况；`core`/`irish` 当前 MCP 接入方式；外部 khala 的 `skill/khala-write`；Agent Skills 规范与客户端实现指南；SEP-2640 规范；Claude Code、Codex、pi、OpenCode 官方文档与 pi 源码；AGENTS.md 官网；vercel-labs/skills 的支持矩阵与 lock 格式；crates.io 上的 skrills/agent-skills 等。
 - **部分/第三方来源**：Codex 旧路径 deprecated 状态与「不读 `.claude/skills`」来自 PR/第三方汇总；pi 各根之间精确加载顺序分处源码与文档；OpenCode 的 `permission.skill` 来自第三方文章；rmcp 服务器层是否在其它位置自动补 `ttlMs/cacheScope` 未完全确认；rmcp 服务器发送 `list_changed` 的 API 名称未核实。
 - **未核实/推测**：除 Claude Code、rmcp、Python SDK 之外的客户端对 SEP-2640 的支持矩阵；`notify-debouncer-full` 版本/可用性；skill 服务最终形态（取决于 5.3 第 1 条）。

@@ -30,7 +30,7 @@ use super::serve_unix;
 use super::session::GraphHandle;
 use crate::graph::{Actor, AttemptBinder, AttemptGrant, AttemptScope, GraphError, Role, WriteOp};
 use crate::util::attempt_token;
-use iris_core::infer::Cancel;
+use core::infer::Cancel;
 
 /// 节点作用域 MCP 工具：提交本次尝试的结果。
 pub const NODE_TOOL_SUBMIT: &str = "submit";

@@ -1,6 +1,6 @@
 //! 图注册表与应用全局状态。
 //!
-//! [`App`] 持有两份配置（`iris-core` 的通用配置与 `[khala]` 段）、三个独立
+//! [`App`] 持有两份配置（`core` 的通用配置与 `[khala]` 段）、三个独立
 //! SQLite 库（图谱/经验/方法）、A2A 派发器、节点作用域注册表与图 id 到会话
 //! 句柄的注册表。每张图一个独立的会话任务，独立调度与落盘，图之间不共享
 //! 可变状态。
@@ -18,7 +18,7 @@ use crate::graph::{
 };
 use crate::store::Stores;
 use crate::util::secret_graph_id;
-use iris_core::config::Config;
+use core::config::Config;
 
 use super::a2a::A2aDispatcher;
 use super::attempts::{AttemptRegistry, NodeScoper};

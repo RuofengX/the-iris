@@ -11,7 +11,7 @@
    - Podman API 用 **`bollard`** 0.22（Apache-2.0，Podman 一等支持），不用已偏旧的 `podman-api`；
    - 一个租户一个固定配置容器 + 持久工作目录卷；shell 走 `podman exec`，fs 先限制在租户工作目录；
    - 部署为 bootc 上的 systemd 用户服务（专用普通用户 + linger + 用户 `podman.socket`）。
-2. **可直接复用的最大块**：the-iris 已有 `rmcp` 客户端封装（`crates/iris-core/src/tool/mcp.rs`）和 `khala` 的 `rmcp` Unix 套接字服务端模式；接入 toolbox 不需要新写客户端适配。
+2. **可直接复用的最大块**：the-iris 已有 `rmcp` 客户端封装（`crates/core/src/tool/mcp.rs`）和 `khala` 的 `rmcp` Unix 套接字服务端模式；接入 toolbox 不需要新写客户端适配。
 3. **不建议直接用**：`container-use`（已归档）、`podman-mcp-server`（容器管理工具，不是租户 shell/fs）、Docker MCP Gateway（MCP 服务器容器网关，不是租户沙箱）、`podman-api`（版本旧）、`the-machine` 的自写 MCP。
 4. **最大风险**：rootless Podman 是共享内核隔离，不是强安全边界；MCP 服务持有 Podman socket 等价持有该用户的完全控制权，绝不能把任意 Podman 参数或 socket 暴露给租户/模型。
 
@@ -38,7 +38,7 @@
 | Anthropic Sandbox Runtime（srt） | TypeScript，Apache-2.0 | 研究预览 beta | 用 `bwrap`（Linux）或 `sandbox-exec`（macOS）约束任意进程，代理做网络过滤；可用来包裹本地 MCP 服务器；无容器/多租户 | 可在宿主侧给工具箱 MCP 进程再加一层，但不是租户容器方案。来源：[GitHub](https://github.com/anthropic-experimental/sandbox-runtime) |
 | `jonra/agentbox` | Rust，Apache-2.0 | 0 stars，2026-11 创建，实验性 | libkrun microVM 的轻量 Docker 替代，带 MCP server，主要面向 macOS（Linux 需 KVM + 自建 libkrun） | 不成熟，不建议作为依赖；仅作“Rust + MCP + 沙盒”参考。来源：[GitHub](https://github.com/jonra/agentbox) |
 
-`[核实]` 另外搜到多个同名 `agentbox`（如 Docker+gVisor 的 Node 项目 `agentboxes`、TS 聊天沙盒 `thecodacus/agentbox`、`TwillAI/agentbox-sdk`），彼此无关，均不是成熟标准件。
+`[核实]` 另外搜到多个同名 `boxes`（如 Docker+gVisor 的 Node 项目 `boxeses`、TS 聊天沙盒 `thecodacus/agentbox`、`TwillAI/agentbox-sdk`），彼此无关，均不是成熟标准件。
 
 ### 1.2 本机 `~/Coding` 相关项目
 
@@ -151,7 +151,7 @@
 5. **MCP 鉴权与路由**：
    - **stdio**：天然单租户；客户端启动时通过 env/配置传 tenant（MCP 2026-07-28 规定 stdio 不应走 OAuth）。适合本地各连一个租户进程；或做 `toolbox mcp` stdio 代理到常驻 daemon 的 Unix socket（复用 khala 的 `serve` + `mcp` 模式，socket 权限 0600）。
    - **Streamable HTTP**：多租户。MCP 2026-07-28 已移除协议级 session 和 GET 流；HTTP 端点应校验 `Origin`/`Host`（rmcp `StreamableHttpServerConfig` 的 `allowed_hosts` 默认只允许 loopback，`allowed_origins` 默认空表示不校验，生产要显式配置）；鉴权用 Bearer token（MCP 规范基于 OAuth 2.1，token→tenant 映射；内部只绑 localhost 时可先静态 token，但需明确这是偏离 OAuth 规范的简化）。
-   - the-iris 现有 `iris-core/src/tool/mcp.rs` 已支持 stdio 与 HTTP、`authorization` 头和自定义 header、120 秒调用超时，可直接连 toolbox。
+   - the-iris 现有 `core/src/tool/mcp.rs` 已支持 stdio 与 HTTP、`authorization` 头和自定义 header、120 秒调用超时，可直接连 toolbox。
 
 ---
 
@@ -160,10 +160,10 @@
 ### 4.1 the-iris 已有代码（重要发现）
 
 `[核实]`：
-- `crates/iris-core/src/tool/mod.rs` 已定义一个 **`Toolbox`** 结构（本地工具集合：`DynamicTool` 列表 + `shell()` + `mcp(config)`），并注明“沙箱、系统调用限制不在这里做，交给 MCP 服务器所在的环境”。**这个命名与用户新架构的 toolbox 概念重叠，建议新服务换名或明确区分**。
-- `crates/iris-core/src/tool/shell.rs`：`ShellTool`，工具名 `shell`，动作 `run/output/send/kill/list`，模式 `foreground/background/terminal`；默认前台超时 120 秒，单次输出截断 32 KiB；terminal 模式基于 PTY。
-- `crates/iris-core/src/tool/terminal.rs`：`pty-process` + `vt100`，50x160、2000 行回滚；当前在宿主直接起 shell。
-- `crates/iris-core/src/tool/mcp.rs`：`McpServer::connect` 按配置选 stdio 或 Streamable HTTP，把工具包成 rig 的 `DynamicTool`。
+- `crates/core/src/tool/mod.rs` 已定义一个 **`Toolbox`** 结构（本地工具集合：`DynamicTool` 列表 + `shell()` + `mcp(config)`），并注明“沙箱、系统调用限制不在这里做，交给 MCP 服务器所在的环境”。**这个命名与用户新架构的 toolbox 概念重叠，建议新服务换名或明确区分**。
+- `crates/core/src/tool/shell.rs`：`ShellTool`，工具名 `shell`，动作 `run/output/send/kill/list`，模式 `foreground/background/terminal`；默认前台超时 120 秒，单次输出截断 32 KiB；terminal 模式基于 PTY。
+- `crates/core/src/tool/terminal.rs`：`pty-process` + `vt100`，50x160、2000 行回滚；当前在宿主直接起 shell。
+- `crates/core/src/tool/mcp.rs`：`McpServer::connect` 按配置选 stdio 或 Streamable HTTP，把工具包成 rig 的 `DynamicTool`。
 - `crates/khala/src/daemon/{mod.rs,mcp.rs}`：已用 `rmcp::ServerHandler` 实现服务端，`serve_unix`（Unix socket，每条连接一个 rmcp async-rw 会话）和 `khala mcp`（stdio 桥接到 socket）；工具错误用 `CallToolResult::error` 返回文本错误码而非 JSON-RPC 异常。**这是新建 toolbox 服务应直接照搬的内部骨架**。
 
 ### 4.2 shell 工具实现方式对比
@@ -186,13 +186,13 @@
 | Podman archive API | GET/PUT tar 读写容器内文件 | 可访问非挂载路径；整文件 tar 效率低；有 tar 安全历史；需严格校验 | 仅用于容器内系统文件的特例工具，不做通用读写主路径 |
 | `podman exec` 调容器内 `cat/rg/find` | 借助容器里的工具做搜索 | 搜索行为与容器环境一致；每次有 exec 开销；仍受输出截断 | 可作为 search 备选 |
 
-### 4.4 与 `agentbox` 的关系
+### 4.4 与 `boxes` 的关系
 
 `[核实]`：
-- 在 the-iris master `8efb8c3` 及当前 worktree 中 **没有 `agentbox` 代码或文档**（全仓 grep 无匹配）。
-- 现有 `iris-core::tool::Toolbox` 是进程内工具集合，不是容器沙箱模块。
-- 外部多个同名 `agentbox` 项目均不成熟且无关。
-- `[待确认]` “infer 提到的内置 agentbox 模块”具体指：infer/irish 里的内置工具封装层？还是 toolbox 服务的客户端别名？还是希望采用某个现成 agentbox 作为沙箱实现？在明确前，不建议以 `agentbox` 命名新代码，避免和现有 `Toolbox` 及外部项目混淆。
+- 在 the-iris master `8efb8c3` 及当前 worktree 中 **没有 `boxes` 代码或文档**（全仓 grep 无匹配）。
+- 现有 `core::tool::Toolbox` 是进程内工具集合，不是容器沙箱模块。
+- 外部多个同名 `boxes` 项目均不成熟且无关。
+- `[待确认]` “infer 提到的内置 boxes 模块”具体指：infer/irish 里的内置工具封装层？还是 toolbox 服务的客户端别名？还是希望采用某个现成 boxes 作为沙箱实现？在明确前，不建议以 `boxes` 命名新代码，避免和现有 `Toolbox` 及外部项目混淆。
 
 ---
 
@@ -212,7 +212,7 @@ bootc 主机
     │    ├─ reaper：空闲 TTL、启动对账、卷保留
     │    ├─ MCP 工具：shell.*、fs.*（workspace 限定）
     │    └─ 对外：stdio 代理/Unix socket（本地）+ 可选 Streamable HTTP + Bearer/OAuth（多租户）
-    └─ irish / khala / infer 通过 iris-core 现有 McpServer 连接 toolbox
+    └─ irish / khala / infer 通过 core 现有 McpServer 连接 toolbox
   bootc 镜像内置：podman、toolbox 镜像（或 tar 预载）、Quadlet/unit、软件清单
 ```
 
@@ -226,12 +226,12 @@ bootc 主机
 |---|---|---|---|---|
 | MCP 协议 | `rmcp`（服务端 + 客户端 + 可能的 OAuth） | 3.12/3.13，Apache-2.0 | 已在 the-iris 依赖 | 直接复用 |
 | MCP 服务端骨架 | khala `ServerHandler` + Unix socket 多连接 + stdio 代理 | 项目内 | `crates/khala/src/daemon/` | 照搬模式 |
-| MCP 客户端 | `iris-core::tool::mcp::McpServer`（stdio/HTTP） | 项目内 | `crates/iris-core/src/tool/mcp.rs` | 直接复用 |
+| MCP 客户端 | `core::tool::mcp::McpServer`（stdio/HTTP） | 项目内 | `crates/core/src/tool/mcp.rs` | 直接复用 |
 | Podman 客户端 | `bollard` 0.22 | Apache-2.0 | 需新增依赖 | 首选；必要时保留 podman CLI 降级路径 |
 | 容器运行时 | rootless Podman 6.x + podman.socket + 用户 systemd/linger | Apache-2.0 | bootc 镜像安装 | 复用，不在代码里实现运行时 |
 | 容器配置/回收 | iRIS `sandbox.rs` 的 30 分钟 TTL、60 秒 reaper、卷保留、容器标签模式 | 项目内 | `~/Coding/iRIS/智瞳/crates/iris-gateway/src/sandbox.rs` | 借鉴并改造（关闭 bridge/SYS_ADMIN/FUSE） |
-| shell 交互 | `iris-core::tool::terminal`（pty-process 0.5 + vt100 0.18） | 项目内 | `crates/iris-core/src/tool/terminal.rs` | 包 `podman exec -it` 复用 |
-| shell 一次性 | 现有 `ShellTool` 的 action/mode 语义；pi-rs 截断策略参考 | 项目内；pi-rs 无许可证不可复制 | `crates/iris-core/src/tool/shell.rs` | 借鉴 |
+| shell 交互 | `core::tool::terminal`（pty-process 0.5 + vt100 0.18） | 项目内 | `crates/core/src/tool/terminal.rs` | 包 `podman exec -it` 复用 |
+| shell 一次性 | 现有 `ShellTool` 的 action/mode 语义；pi-rs 截断策略参考 | 项目内；pi-rs 无许可证不可复制 | `crates/core/src/tool/shell.rs` | 借鉴 |
 | fs 工具 | 官方 filesystem MCP（Node，可评估）或最小 Rust 实现；archive 仅特例 | Apache-2.0/MIT 过渡 | 官方仓库 | 二选一，按 Node 运行时接受度拍板 |
 | 镜像定义/清单 | iRIS `images/iris-sandbox` 的 Containerfile + manifest 导出流程 | 项目内 | `~/Coding/iRIS/智瞳/images/iris-sandbox/` | 借鉴裁剪 |
 | 强隔离备选 | microsandbox（Rust/KVM）或 gVisor/VM | Apache-2.0 | GitHub | 仅威胁模型要求超出容器时考虑 |
@@ -247,15 +247,15 @@ bootc 主机
 7. **租户容器共享**：一租户一容器意味着同租户多个 agent 共享 fs/进程，彼此可读写/干扰；若需要 agent 间隔离必须拆租户或拆临时容器。
 8. **可写根 vs 只读根**：只读根安全但无法持久安装软件；可写根需要磁盘配额与快照策略。
 9. **MCP 2026-07-28 变化**：HTTP 传输移除协议级 session 和 GET 流；多租户鉴权要在每请求做；同时配置 `allowed_hosts`/`allowed_origins` 防 DNS rebinding。
-10. **工具调用超时**：现有 iris-core MCP 客户端默认 120 秒；长 shell 命令会被客户端提前超时，需要工具侧异步任务/后台模式或调整 timeout。
+10. **工具调用超时**：现有 core MCP 客户端默认 120 秒；长 shell 命令会被客户端提前超时，需要工具侧异步任务/后台模式或调整 timeout。
 11. **Podman API 版本与兼容层**：Docker 兼容层不保证实现所有 Docker 行为；bollard 的 Podman 支持需在目标 Podman 6.x 上实测 exec 流、archive、build、TTY resize；必要时 CLI 回退。
-12. **命名冲突**：the-iris 已有 `iris-core::tool::Toolbox`，新服务/新 crate 不要复用同名。
+12. **命名冲突**：the-iris 已有 `core::tool::Toolbox`，新服务/新 crate 不要复用同名。
 
 ### 5.4 待确认问题
 
 1. **租户粒度与容器生命周期**：租户是用户、会话还是 agent？一个租户一个容器是长期常驻还是空闲回收后重建？thinking-machine 的设计是“一次一容器”，是否统一？同租户多 agent 是否需要互隔离？
 2. **根文件系统策略**：租户是否需要持久安装软件/修改系统？只读根 + 卷是否满足？允许可写根时磁盘配额和快照怎么做？
-3. **agentbox 与 infer 的预期**：infer 说的内置 agentbox 是客户端封装、工具箱别名，还是某个第三方沙箱？接口形态（MCP 工具调用还是进程内嵌入）？新服务叫什么名，如何与现有 `Toolbox` 区分？
+3. **boxes 与 infer 的预期**：infer 说的内置 boxes 是客户端封装、工具箱别名，还是某个第三方沙箱？接口形态（MCP 工具调用还是进程内嵌入）？新服务叫什么名，如何与现有 `Toolbox` 区分？
 4. **网络与密钥**：默认完全断网还是允许受控出网（allowlist/代理）？是否需要把模型/平台密钥注入租户容器？密钥不落容器 env 的约束是否保留？
 5. **部署账号与宿主机**：toolboxd 用哪个普通用户跑 rootless Podman？bootc 是否允许 enable linger / 用户级 unit？镜像构建与预载路径、存储盘大小、SELinux 策略是否可接受？
 6. **MCP 形态**：先做本地 Unix socket + stdio 代理，还是一步到位多租户 Streamable HTTP？外部客户端是否需要接入？是否需要完整 OAuth 2.1 还是内部 Bearer 即可？
@@ -267,4 +267,4 @@ bootc 主机
 ### 本次核实与未核实清单
 
 - `[核实]` 已读：the-iris worktree 源码与 git 历史、`Cargo.toml`/`Cargo.lock`、本地 `~/.cargo/registry` 的 `rmcp-3.12.0` 源码、本机 `podman 6.2.1` 的 `podman info` 与 nix 仓中的 `podman.socket`/`podman.service`、`/etc/subuid`；本机 `~/Coding/iRIS/智瞳`、`thinking-machine`、`pi-rs`、`the-machine` 相关文件；外网项目 README/LICENSE/版本页和 Podman 官方文档。
-- `[未核实]` 未在本机实际启动 rootless 容器，未验证 `--read-only`/seccomp/`--userns=keep-id`/资源限制在目标 bootc 上的行为；未用 `bollard` 实测连接 Podman 6.2.1 的 exec/archive/build；未在 bootc 目标机验证用户 systemd socket、linger 和 SELinux；未实测 microsandbox/e2b；未确认当前 2.4.3 版官方 filesystem server 是否修复了 hardlink 绕过；未确认 “agentbox” 的具体指代。
+- `[未核实]` 未在本机实际启动 rootless 容器，未验证 `--read-only`/seccomp/`--userns=keep-id`/资源限制在目标 bootc 上的行为；未用 `bollard` 实测连接 Podman 6.2.1 的 exec/archive/build；未在 bootc 目标机验证用户 systemd socket、linger 和 SELinux；未实测 microsandbox/e2b；未确认当前 2.4.3 版官方 filesystem server 是否修复了 hardlink 绕过；未确认 “boxes” 的具体指代。

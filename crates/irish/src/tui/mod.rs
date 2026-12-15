@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use ::a2a::TaskState;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
-use iris_core::Cancel;
+use core::Cancel;
 use ratatui::backend::CrosstermBackend;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};

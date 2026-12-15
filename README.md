@@ -6,12 +6,12 @@ the-iris 项目的 Rust 工作区：以上下文为中心的 agent 基础件，�
 
 ```text
 crates/
-  iris-core/   公用抽象：Context、Inference、TextStore、工具与 MCP 客户端、共享配置与模型构造
+  core/   公用抽象：Context、Inference、TextStore、工具与 MCP 客户端、共享配置与模型构造
   irish/       人机对话：终端界面、提示词、基础 agent loop（后续兼容 skill、AGENTS.md 生态）
   khala/       图推理框架：多图调度与 MCP 服务端（khala serve / khala mcp）
 ```
 
-- `irish` 与 `khala` 互不依赖，只共同依赖 `iris-core`。
+- `irish` 与 `khala` 互不依赖，只共同依赖 `core`。
 - `irish` 不做 `khala` 的启动流程；用户在 irish 配置里写 `[[mcp.servers]]`，以 stdio 调用 `khala mcp` 接入图推理能力。
 - 操作系统/裸金属层面的集成留给 the-iris OS 项目。
 

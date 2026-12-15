@@ -22,8 +22,8 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 
 use infer::{AgentRuntime, METADATA_PARENT, Shared, assemble, build_card};
-use iris_core::config::InferAgent;
-use iris_core::{SessionStore, TaskScope};
+use core::config::InferAgent;
+use core::{SessionStore, TaskScope};
 
 const AGENT: &str = "test";
 const TOKEN: &str = "t0k";

@@ -7,9 +7,9 @@
 ## 0. 结论先行
 
 1. **【核实】irish 已有可复用骨架，但当前不是 shell，而是编码助手 TUI。** `Context`/`FileStore`、`Inference` 推理循环、`DynamicTool`/`Toolbox`、MCP 客户端、流式 TUI、协作取消与重试都可以继续用；冲突集中在系统提示、CLI 语义、启动依赖、会话路径、输入层和命令执行层。
-2. **【建议】A2A 默认工具应当是 `iris-core` 的“AgentCard 即 DynamicTool”机制，而不是另写一个通用 `a2a` 工具，也不建议默认包成 MCP。** irish 启动时发现 infer 的 AgentCard，每张卡片生成一个 `DynamicTool`；模型按卡片名称、描述和 skills 选择委托。`Inference` 循环无需为 A2A 特判，基本同步调用可以直接走现有工具链路。
+2. **【建议】A2A 默认工具应当是 `core` 的“AgentCard 即 DynamicTool”机制，而不是另写一个通用 `a2a` 工具，也不建议默认包成 MCP。** irish 启动时发现 infer 的 AgentCard，每张卡片生成一个 `DynamicTool`；模型按卡片名称、描述和 skills 选择委托。`Inference` 循环无需为 A2A 特判，基本同步调用可以直接走现有工具链路。
 3. **【核实】A2A 库应选 `a2a-lf` 0.4.x + `a2a-client-lf` 0.3.x。** 两者分别提供 v1.0 类型和异步 JSON-RPC/REST/SSE 客户端，仓库已有 `reqwest 0.13.5`，版本能对上。`~/Coding/a2a_gateway/gateway` 虽然声明了 `a2a-lf = "0.3"`，但源码没有使用它，而是手写 JSON-RPC/SSE 和一张旧形状的 Agent Card，不能直接当模板。
-4. **【核实】当前仓库没有 `infer` 服务。** 工作区只有 `iris-core`、`irish`、`khala` 三个 crate；infer 的 AgentCard 地址、认证、`supportedInterfaces`、流式能力和任务语义都未实现，必须作为待确认项。
+4. **【核实】当前仓库没有 `infer` 服务。** 工作区只有 `core`、`irish`、`khala` 三个 crate；infer 的 AgentCard 地址、认证、`supportedInterfaces`、流式能力和任务语义都未实现，必须作为待确认项。
 5. **【核实】skill 必须渐进披露。** 本机两个用户技能根下共有 22 个唯一顶层 `SKILL.md`，合计 248,267 字节；若整份装入上下文约 6.2 万 token，而只列 `name + description + 路径` 约 2.8k token。本机最大的单个 `SKILL.md` 为 30,970 字节，且技能目录还含大量 `references/`、`scripts/`、`assets/`。
 6. **【核实 + 建议】khala 保持 MCP 服务；skill 更符合 irisOS 的独立 skill 服务方向，但需要分两期接：** 一期用 MCP 兼容工具（`skills_list` / `skill_load` / `skill_read`）让当前 irish 直接可用；二期利用 `rmcp` 已内置的 SEP-2640 skills 协议（`rmcp 3.13.0`）注入目录和原生加载。
 7. **【核实 + 建议】irish 当前不能直接设为登录 shell。** 启动即要求模型名和 API key；没有 `-c`/脚本/非 TTY 语义；TUI 会直接进入 raw mode；没有历史、补全和普通命令执行。最低可行方案是增加 shell 分发入口：交互 TTY 且无参数进入 irish TUI，其余情况 `exec` 回退到真实 shell（如 `/bin/bash`）。
@@ -27,7 +27,7 @@
 - `Config::load` 合并 `Toml::file` 与 `Env::prefixed("IRIS_").split("__")`；环境变量优先于文件（`config.rs:230-237`）。
 - `load_or_create` 在文件不存在时按默认值生成；默认 `provider.model` 为空、`mcp.servers` 为空、`storage.chats_dir = "~/.agents/chats"`（`config.rs:244-256,135-147`）。
 - 配置包含 `[provider]`、`[providers.<name>]`、`[agent]`、`[storage]`、`[[mcp.servers]]`、`[daemon]`（`config.rs:45-60`）。
-- **注意**：`irish` 的 `Session::build` 直接使用默认 `config.provider`，不解析 `[providers.<name>]`；`iris-core` 已有 `Config::resolve_model` 与 `Config::build_model` 可复用（`main.rs:140-159`、`config.rs:276-339`）。
+- **注意**：`irish` 的 `Session::build` 直接使用默认 `config.provider`，不解析 `[providers.<name>]`；`core` 已有 `Config::resolve_model` 与 `Config::build_model` 可复用（`main.rs:140-159`、`config.rs:276-339`）。
 - `provider.timeout_secs` 当前没有接入 `Session::build` 的模型客户端构造；`agent.system_prompt` 若填写会完全覆盖自动生成的提示词（`main.rs:168-172`）。
 
 **启动依赖**【核实】：`main` 先加载配置、连接 MCP、构建 `Session`（要求模型名和密钥），然后才创建 chats 目录并分支到 `--print` / TUI（`main.rs:68-105,149-151`）。缺少模型或密钥时，连 `--print` 和普通 shell 场景都无法启动。
@@ -89,11 +89,11 @@
 
 ### 2.1 结论：用“卡片即工具”，不要另写通用 A2A 工具，也不要默认接 MCP
 
-【建议】把 A2A 客户端和卡片适配放在 `iris-core`，由 `irish` 在启动/刷新时发现 AgentCard，并把每张卡片包成一个 `DynamicTool`：
+【建议】把 A2A 客户端和卡片适配放在 `core`，由 `irish` 在启动/刷新时发现 AgentCard，并把每张卡片包成一个 `DynamicTool`：
 
 | 方案 | 做法 | 评价 |
 | --- | --- | --- |
-| A. 内置卡片工具（推荐） | `iris-core::a2a` 提供 `AgentCard -> DynamicTool`；irish 自动发现 infer 卡片并放入 `Toolbox` | 与现有 `Inference`、`Toolbox`、`prompt.rs`、TUI 最自然；模型看到的是“一个可委托的子代理”；复用 `a2a-lf`/`a2a-client-lf` |
+| A. 内置卡片工具（推荐） | `core::a2a` 提供 `AgentCard -> DynamicTool`；irish 自动发现 infer 卡片并放入 `Toolbox` | 与现有 `Inference`、`Toolbox`、`prompt.rs`、TUI 最自然；模型看到的是“一个可委托的子代理”；复用 `a2a-lf`/`a2a-client-lf` |
 | B. A2A 接 MCP | 写一个 A2A MCP 服务，在 `[[mcp.servers]]` 配置 | 多一个进程和配置；当前 `McpServer` 只能取 tools，流式/取消/进度无法直接进 TUI；没必要作为默认 |
 | C. 单个通用 `a2a` 工具 | schema 暴露 `agent` / `operation` / `message` | 工具少但模型要自己记 agent 名单和操作；与补充需求“卡片即工具”相反 |
 
@@ -120,7 +120,7 @@ enabled = false
 
 发现流程：读取配置，HTTP GET 卡片 URL（A2A v1.0 标准位置 `/.well-known/agent-card.json`）；用 `a2a-lf` 的 `AgentCard` 反序列化，不另造字段结构；需要认证时用 `a2a-client-lf` 的 `AuthInterceptor::bearer` / 自定义 header，`token_env` 指向环境变量或系统 credential；每张卡片生成一个 `DynamicTool` 加入 `Toolbox`；连接失败只警告，不阻止 shell/AI 启动，最好异步发现或按需重试；会话中途刷新卡片时需同步更新 `Context` 里的系统提示（`open_chat` 只在上下文为空时写系统提示，`main.rs:212-217`）。
 
-**注意**：当前仓库没有 infer 服务（`Cargo.toml` 只有 iris-core/irish/khala），infer 的地址、认证、卡片形状和流式语义都未核实。
+**注意**：当前仓库没有 infer 服务（`Cargo.toml` 只有 core/irish/khala），infer 的地址、认证、卡片形状和流式语义都未核实。
 
 ### 2.3 工具 schema 应暴露哪些操作
 
@@ -254,12 +254,12 @@ prefix_tools = true   # 建议：避免 graphs/graph 与未来工具撞名
 
 【建议】**优先作为独立 skill MCP 服务，但分两期接入 irish**；如果要先让 irish 单机可用，内置扫描可作为过渡，但不要长期维护两套。
 
-理由：目标架构中已有 `skill` 用户服务的位置；`rmcp` 3.12/3.13 已内置 SEP-2640 Skills 扩展的类型、服务端/客户端方法（本仓库 `Cargo.lock` 解析为 `rmcp 3.13.0`；`rmcp-3.13.0/src/model/skill.rs:38,152,237`、`service/client.rs:1698,1728,2293`）。但当前 `iris-core` 的 MCP 客户端只暴露 `tools()`，没有 resources/skills；`rig-rmcp 0.46.0` 的 `McpConnection::peer()` 可拿到 `ServerSink`，理论上可直接调用 `list_all_skills` / `get_skill` / `read_resource`。上游 `rmcp::SkillCatalog` 不能直接当本地多根索引：单根、跳过隐藏目录、拒绝 symlink、单 skill 512 文件/16 MiB 硬限、全量字节快照、无 watch/写回（`rmcp-3.13.0/src/handler/server/skill_catalog.rs:113,116,160`；`docs/research/skill.md`）。本机 `~/.pi/agent/skills` 有 12 个 symlink，`design-taste-frontend`/`impeccable`/`police-skills` 会超限，所以应复用 `rmcp` 协议类型/方法，但自研多根聚合、symlink、去重、信任和预算这一层。SEP-2640 明确规定：通过 `resources/read` 读 `SKILL.md` 不等于激活技能；宿主必须走技能加载路径、校验 manifest/digest 并按需批准；技能内容是 untrusted input，需显示来源，代码执行/`allowed-tools` 需逐 skill 批准。
+理由：目标架构中已有 `skill` 用户服务的位置；`rmcp` 3.12/3.13 已内置 SEP-2640 Skills 扩展的类型、服务端/客户端方法（本仓库 `Cargo.lock` 解析为 `rmcp 3.13.0`；`rmcp-3.13.0/src/model/skill.rs:38,152,237`、`service/client.rs:1698,1728,2293`）。但当前 `core` 的 MCP 客户端只暴露 `tools()`，没有 resources/skills；`rig-rmcp 0.46.0` 的 `McpConnection::peer()` 可拿到 `ServerSink`，理论上可直接调用 `list_all_skills` / `get_skill` / `read_resource`。上游 `rmcp::SkillCatalog` 不能直接当本地多根索引：单根、跳过隐藏目录、拒绝 symlink、单 skill 512 文件/16 MiB 硬限、全量字节快照、无 watch/写回（`rmcp-3.13.0/src/handler/server/skill_catalog.rs:113,116,160`；`docs/research/skill.md`）。本机 `~/.pi/agent/skills` 有 12 个 symlink，`design-taste-frontend`/`impeccable`/`police-skills` 会超限，所以应复用 `rmcp` 协议类型/方法，但自研多根聚合、symlink、去重、信任和预算这一层。SEP-2640 明确规定：通过 `resources/read` 读 `SKILL.md` 不等于激活技能；宿主必须走技能加载路径、校验 manifest/digest 并按需批准；技能内容是 untrusted input，需显示来源，代码执行/`allowed-tools` 需逐 skill 批准。
 
 **分期建议**：
 - **一期（兼容当前 irish）**：skill MCP 服务暴露只读工具 `skills_list`、`skill_load`、`skill_read`；irish 不改 MCP 客户端即可用。可选 `skill_validate`，写工具默认不暴露。`skills_list` 只返回顶层 skill 的 `name`、`description`、`uri`/`source`；`skill_load` 返回 `SKILL.md` 正文 + 元数据 + 文件清单（不预读 resources）；`skill_read` 按 manifest 读单个支持文件，拒绝 `..`、绝对路径、symlink 逃逸，有大小限制。
-- **二期（原生 host 能力）**：`iris-core` 暴露基于 `rmcp` `Peer` 的 skills 客户端；irish 调用 `list_all_skills` 获取元数据，注入系统提示的 `<available_skills>`，激活时校验并加载正文；技能元数据不占 MCP 工具定义，预算更可控。
-- **内置扫描过渡**：若暂时没有 skill 服务，可在 `iris-core`/irish 做只读多根扫描（`~/.agents/skills`、项目 `.agents/skills`、可选 `~/.pi/agent/skills`），通过 `skill` 工具加载；但会重复服务端逻辑，只作为临时开关。
+- **二期（原生 host 能力）**：`core` 暴露基于 `rmcp` `Peer` 的 skills 客户端；irish 调用 `list_all_skills` 获取元数据，注入系统提示的 `<available_skills>`，激活时校验并加载正文；技能元数据不占 MCP 工具定义，预算更可控。
+- **内置扫描过渡**：若暂时没有 skill 服务，可在 `core`/irish 做只读多根扫描（`~/.agents/skills`、项目 `.agents/skills`、可选 `~/.pi/agent/skills`），通过 `skill` 工具加载；但会重复服务端逻辑，只作为临时开关。
 
 ### 3.3 真实语料与上下文预算
 
@@ -403,16 +403,16 @@ irish --shell               # 显式退出 AI 外壳，exec 真实 shell（救�
 | --- | --- | --- | --- |
 | **P0** | Shell 分发入口 + 延迟 AI 初始化 | `crates/irish/src/main.rs` | TTY 无参数进 TUI；`-c`/脚本/非 TTY 回退真实 shell；缺模型/key 不阻止 shell；`--print` 独立 |
 | **P0** | 中性系统提示 + 动态 cwd | `prompt.rs`、`main.rs` | 去掉“编码助手”硬编码；注入 cwd/shell；保留工具列表；处理 `agent.system_prompt` 覆盖 |
-| **P0** | `iris-core` A2A 卡片工具 MVP | 新 `crates/iris-core/src/a2a/` | 使用 `a2a-lf`/`a2a-client-lf`；`AgentCard -> DynamicTool`；发现/认证/命名/结果/错误/超时；不暴露通用 `a2a` 工具 |
+| **P0** | `core` A2A 卡片工具 MVP | 新 `crates/core/src/a2a/` | 使用 `a2a-lf`/`a2a-client-lf`；`AgentCard -> DynamicTool`；发现/认证/命名/结果/错误/超时；不暴露通用 `a2a` 工具 |
 | **P0** | irish 接入 infer 默认卡片 | `main.rs`、`config.rs` | 新增 `[a2a]` 配置；启动/异步发现；失败不阻塞；与 MCP/shell 一起放入 `Toolbox`；用 `Config::build_model` 替代重复模型构造 |
 | **P0** | Shell 命令执行 MVP | `crates/irish/src/` | 默认 `$` 模式；`?`/显式前缀进 AI；普通命令挂起 TUI 后交给回退 shell；宿主内建 `cd/export/exit`；管道/重定向由真实 shell 处理；`$SHELL` 排除自身 |
-| **P0** | 会话/存储分离 | `main.rs`、`iris-core` | 普通 shell 命令不创建 chat 文件；chat 文件名用唯一 ID；XDG state 存历史；`--print` 不落聊天（或显式开启） |
-| **P0** | 技能接入（先一期） | skill MCP / `iris-core`/`irish` | skill MCP 提供 `skills_list`/`skill_load`/`skill_read`；irish 系统提示说明；或内置只读扫描作为临时开关；不列嵌套全部 |
+| **P0** | 会话/存储分离 | `main.rs`、`core` | 普通 shell 命令不创建 chat 文件；chat 文件名用唯一 ID；XDG state 存历史；`--print` 不落聊天（或显式开启） |
+| **P0** | 技能接入（先一期） | skill MCP / `core`/`irish` | skill MCP 提供 `skills_list`/`skill_load`/`skill_read`；irish 系统提示说明；或内置只读扫描作为临时开关；不列嵌套全部 |
 | **P0** | khala 默认配置/懒连接 | `config.rs`、`main.rs` | `[[mcp.servers]]` 默认/示例条目；MCP 连接异步或有超时；连不上只提示；`prefix_tools` 统一策略 |
-| **P1** | A2A 进度流与取消 | `iris-core`/`irish` TUI | `ToolContext::with_scope` 传 `Cancel`/进度 sink；`Inference::run_tool` 改用 `run_with`；TUI 增加 `ToolProgress`；Ctrl-C 发 `CancelTask` |
-| **P1** | 自调用卡片与递归防护 | `iris-core`/`irish` | 本地 executor 或 loopback A2A server；`max_depth`/`max_steps`；嵌套去掉 self/A2A 工具；调用链防环；UI 嵌套进度 |
+| **P1** | A2A 进度流与取消 | `core`/`irish` TUI | `ToolContext::with_scope` 传 `Cancel`/进度 sink；`Inference::run_tool` 改用 `run_with`；TUI 增加 `ToolProgress`；Ctrl-C 发 `CancelTask` |
+| **P1** | 自调用卡片与递归防护 | `core`/`irish` | 本地 executor 或 loopback A2A server；`max_depth`/`max_steps`；嵌套去掉 self/A2A 工具；调用链防环；UI 嵌套进度 |
 | **P1** | TUI 输入/终端补齐 | `crates/irish/src/tui/` | 历史（Up/Down/Ctrl-R）、Tab 命令/路径补全、bracketed paste、Resize、TUI suspend/resume、修 Esc/Ctrl-D/exit 语义 |
-| **P1** | skill 原生 SEP-2640 二期 | `iris-core` MCP 客户端 / skill 服务 | 暴露 `McpConnection::peer()`；`list_all_skills`/`get_skill`/`read_resource`；元数据注入系统提示、digest/审批/来源；预算控制 |
+| **P1** | skill 原生 SEP-2640 二期 | `core` MCP 客户端 / skill 服务 | 暴露 `McpConnection::peer()`；`list_all_skills`/`get_skill`/`read_resource`；元数据注入系统提示、digest/审批/来源；预算控制 |
 | **P1** | `--print` 完善 | `irish/src/main.rs` | 支持 stdin；stdout/stderr 分离；可选 JSON；错误退出码；不依赖 MCP 阻塞 |
 | **P2** | 完整 shell 语义/作业控制 | shell 集成 | 持久 shell/PTY、alias/函数/`$?`/`jobs/fg/bg`、登录 profile；或明确回退真实 shell 的边界 |
 | **P2** | irish 自己的 A2A 服务面 | `a2a-server-lf` 或本地 transport | 只有需要被外部 A2A 对端调用时才做；loopback/Unix socket 与鉴权待定 |
@@ -477,7 +477,7 @@ let tools = toolbox.into_tools();
 
 ## 6. 主要来源与核实边界
 
-**仓库代码（本次已读）**：`README.md`、`docs/guide/khala.md`；`crates/irish/src/{main.rs,lib.rs,prompt.rs,tui/mod.rs,tui/markdown.rs}`；`crates/iris-core/src/{config.rs,context.rs,infer.rs,lib.rs,store/*,tool/*}`；`crates/khala/src/{main.rs,daemon/*}`；`docs/research/codex-tui.md`、`docs/research/rig-streaming.md`。
+**仓库代码（本次已读）**：`README.md`、`docs/guide/khala.md`；`crates/irish/src/{main.rs,lib.rs,prompt.rs,tui/mod.rs,tui/markdown.rs}`；`crates/core/src/{config.rs,context.rs,infer.rs,lib.rs,store/*,tool/*}`；`crates/khala/src/{main.rs,daemon/*}`；`docs/research/codex-tui.md`、`docs/research/rig-streaming.md`。
 
 **本地外部参考（只读）**：`~/Coding/a2a_gateway/gateway/Cargo.toml`、`Cargo.lock`、`crates/a2a-gw/src/gateway.rs`；`~/Coding/a2a_gateway/docs/IRIS-A2A-接入指南.md`、`DESIGN.md`；`~/Coding/pi-rs`；`~/Coding/opencode`；`~/.agents/skills/*/SKILL.md`、`~/.pi/agent/skills/*/SKILL.md`；`~/.cargo/registry/src/.../a2a-lf-0.4.3`、`rmcp-3.13.0`、`rig-core-0.46.0`、`rig-rmcp-0.46.0`。
 

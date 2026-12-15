@@ -2,13 +2,13 @@
 //!
 //! # 复用评估
 //!
-//! 优先评估了 `iris_core::tool::a2a::A2aCardBuilder`：它把一张卡片变成 rig 的
+//! 优先评估了 `core::tool::a2a::A2aCardBuilder`：它把一张卡片变成 rig 的
 //! `DynamicTool`，但工具参数只有 `{message, context_id, task_id}`，无法把
 //! `khala.graph_id` / `khala.node_id` / `khala.attempt` / 节点作用域 MCP 描述
 //! 放进 A2A `metadata`（研究 §4.3、§4.6 要求凭据走 metadata，不信任模型参数）；
 //! 且它是面向模型工具的面，不直接返回任务终态供节点写回。
 //!
-//! 所以这里走官方 `a2a-client-lf`（与 `iris-core::tool::a2a` 同一路径）：
+//! 所以这里走官方 `a2a-client-lf`（与 `core::tool::a2a` 同一路径）：
 //! `AgentCardResolver` 取卡片，`A2AClientFactory::create_from_card` 协商传输，
 //! `SendStreamingMessage` / `SendMessage` + `GetTask` / `CancelTask` 都是官方方法。
 //! 本模块只补 khala 需要的三件事：
@@ -272,7 +272,7 @@ async fn run_streaming(
     message: Message,
     metadata: HashMap<String, Value>,
     guard: &mut CancelGuard,
-    cancel: &iris_core::infer::Cancel,
+    cancel: &core::infer::Cancel,
 ) -> Result<CardReply, CallError> {
     let request = SendMessageRequest {
         message,
@@ -332,7 +332,7 @@ async fn run_blocking(
     message: Message,
     metadata: HashMap<String, Value>,
     guard: &mut CancelGuard,
-    cancel: &iris_core::infer::Cancel,
+    cancel: &core::infer::Cancel,
 ) -> Result<CardReply, CallError> {
     let request = SendMessageRequest {
         message,
@@ -389,7 +389,7 @@ enum Waited<T> {
 
 async fn wait_or_cancel<F: Future>(
     future: F,
-    cancel: &iris_core::infer::Cancel,
+    cancel: &core::infer::Cancel,
 ) -> Waited<F::Output> {
     tokio::select! {
         biased;
@@ -398,7 +398,7 @@ async fn wait_or_cancel<F: Future>(
     }
 }
 
-async fn sleep_or_cancel(duration: Duration, cancel: &iris_core::infer::Cancel) -> bool {
+async fn sleep_or_cancel(duration: Duration, cancel: &core::infer::Cancel) -> bool {
     tokio::select! {
         biased;
         _ = cancel.cancelled() => true,

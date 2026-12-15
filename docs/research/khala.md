@@ -9,7 +9,7 @@
 - 方法论库需要两类东西：可复用的**方法图**（结构、契约、元属性）和结构化的**经验**（question/answer/evidence/scope/tags/verify）。当前 `Graph` 混合了“方法”和“一次运行”，`lessons` 还是自由文本列表，需要分概念。
 - 存储建议保持“权威文档仍是 `graph.toml` + JSONL，原子写、可 git diff”；另外增加**可重建的派生索引**。首选 SQLite + FTS5（`rusqlite`，MIT），不要用图数据库替代权威存储。这样能解决“可查询”与“不引入 SQLite”的表面冲突：不把 SQLite 作为权威存储，只作为可删除、可重建的索引。
 - A2A 客户端/服务端建议优先用官方 Rust SDK `a2a-lf`/`a2a-client-lf`/`a2a-server-lf`（Apache-2.0，A2A v1）。`rig-a2a` 的 `RemoteAgent::into_tool()` 现成满足“AgentCard 即 DynamicTool”，但它依赖 `rig-core ^0.47.1`，与本仓库 `rig-core 0.46` 不兼容，需要先评估升级 rig。
-- “卡片即工具、包含自己”放在 `iris-core` 更合适；但对 khala 有三个直接影响：必须补递归深度/步数上限、取消传播、节点级令牌。当前 `Inference` 没有步数上限，且工具执行期间不响应取消；当前 khala 的节点权限只按 `Agent.id` 判断，嵌套子代理可能提交或取消父节点。
+- “卡片即工具、包含自己”放在 `core` 更合适；但对 khala 有三个直接影响：必须补递归深度/步数上限、取消传播、节点级令牌。当前 `Inference` 没有步数上限，且工具执行期间不响应取消；当前 khala 的节点权限只按 `Agent.id` 判断，嵌套子代理可能提交或取消父节点。
 
 ## 1. 现有 Rust khala 的职责边界与耦合点
 
@@ -21,10 +21,10 @@
 | 调度与会话 | `crates/khala/src/graph/executor.rs:118-192`（`Control`/`ExecutorConfig`）、`:213-222`（`Executor`）、`:316-411`（`step`/`run`）、`:421-438`（`start_frontier`）、`:608-660`（`start_node`）、`:666-724`（结果写回）；`crates/khala/src/daemon/session.rs:258-350`（每图会话循环）、`:110-188`（`GraphHandle`） | 每图一个 tokio 会话任务；外部请求、节点结果、节点工具写图都通过通道串行进入会话 |
 | 存储 | `crates/khala/src/daemon/storage.rs:1-16`（布局）、`:128-134`（`save_graph`）、`:136-151`（`log.jsonl` 镜像修复）；`crates/khala/src/graph/model.rs:803-831`（`Graph::load/save`）；`crates/khala/src/daemon/registry.rs:343-393`（启动扫描恢复） | 图文档 TOML；节点上下文与日志 JSONL；临时文件加 rename 原子写 |
 | MCP 接口 | `crates/khala/src/daemon/mcp.rs:51-131`、`crates/khala/src/daemon/ops.rs:40-114,120-367`、`crates/khala/src/daemon/mod.rs:124-288`、`crates/khala/src/main.rs:33-85` | 两个工具 `graphs`、`graph`，参数统一 `op`+`args`；Unix 套接字权限 0600，`khala mcp` 是 stdio 代理；外部 MCP 客户端等同 `Actor::system()`（`ops.rs:112`） |
-| 模型调用与模型配置 | `crates/khala/src/graph/executor.rs:70-78`（`ModelFactory`/`TryModelFactory`）、`:792-800`；`crates/khala/src/daemon/registry.rs:151-157`；`crates/iris-core/src/config.rs:47-78,284-339` | `Agent.model` 是 `provider/model` 字符串；密钥、base_url、模型名都在 iris-core 配置里 |
+| 模型调用与模型配置 | `crates/khala/src/graph/executor.rs:70-78`（`ModelFactory`/`TryModelFactory`）、`:792-800`；`crates/khala/src/daemon/registry.rs:151-157`；`crates/core/src/config.rs:47-78,284-339` | `Agent.model` 是 `provider/model` 字符串；密钥、base_url、模型名都在 core 配置里 |
 | 工具装配与工具循环 | `crates/khala/src/graph/executor.rs:81`（`ToolsFactory`）、`:213-222`、`:790-815`；`crates/khala/src/daemon/session.rs:75`（`GraphToolsFactory`）；`crates/khala/src/daemon/tools.rs:46-57,89-110,116-153,159-180` | 角色 `graph` 工具始终可用；外部 MCP 工具按 `Agent.tools` 精确匹配；`shell` 默认关闭 |
 | 上下文构建 | `crates/khala/src/graph/input.rs:32-107,110-131`；`crates/khala/src/graph/executor.rs:858-903,749,801-831` | 图切片由 khala 拼；系统提示、工具定义与对话会话也在 khala 里；重试会删掉并重建节点上下文文件 |
-| 取消、重试、用量 | `crates/khala/src/graph/executor.rs:64,118-121,140-147,465-520,752-774,196-207,908-946`；`crates/iris-core/src/infer.rs:295-298,381-395,443-452` | 取消是本地协作式标记，不是网络任务取消；重试用 `retries + 1` 次；用量直接复用 rig 的 `Usage` |
+| 取消、重试、用量 | `crates/khala/src/graph/executor.rs:64,118-121,140-147,465-520,752-774,196-207,908-946`；`crates/core/src/infer.rs:295-298,381-395,443-452` | 取消是本地协作式标记，不是网络任务取消；重试用 `retries + 1` 次；用量直接复用 rig 的 `Usage` |
 
 ### 1.2 当前耦合点（已核实）
 
@@ -168,7 +168,7 @@ khala（MCP 服务端 + A2A 客户端）
 
 infer
   ├─ A2A server（AgentCard、任务/上下文、流式、取消）
-  ├─ iris-core Inference（上下文 + 工具循环）
+  ├─ core Inference（上下文 + 工具循环）
   ├─ MCP tools（toolbox、skill、khala 节点 graph 工具）
   └─ AgentCard 作为 DynamicTool（含自己的卡片）
 ```
@@ -253,10 +253,10 @@ graph cancel / close / delete / 进程 shutdown
 ### 4.7 如何避免循环依赖
 
 **编译期（crate）**
-- `iris-core` 保持基础库：通用 `Inference`、`Context`、A2A 客户端/卡片工具适配（如果放这里）、配置；不依赖 khala/infer/irish。
+- `core` 保持基础库：通用 `Inference`、`Context`、A2A 客户端/卡片工具适配（如果放这里）、配置；不依赖 khala/infer/irish。
 - `khala` 不依赖 `infer` crate，不依赖 `rig-agent`/模型 provider；只依赖 A2A 客户端协议类型以及共享配置（不再用 `Inference`/`Context`/`FileStore`/`ToolsFactory`；相关依赖会收缩）。
-- `infer` 依赖 `iris-core` 和 A2A server SDK，不依赖 `khala`；它调用 khala 只是作为外部 MCP 服务。
-- `irish` 依赖 `iris-core`，通过协议连接 infer/khala/skill，不依赖 khala crate。
+- `infer` 依赖 `core` 和 A2A server SDK，不依赖 `khala`；它调用 khala 只是作为外部 MCP 服务。
+- `irish` 依赖 `core`，通过协议连接 infer/khala/skill，不依赖 khala crate。
 
 **运行期（服务调用环）**
 - khala → infer（A2A）；infer → khala（MCP graph 工具）形成运行期环。破环办法是保持现有“图会话单写者 + 消息通道 + `select!` 同时处理请求/结果”：A2A 派发必须 `spawn` 成任务，结果走 `outcome_tx`；会话循环在等待节点结果时仍能处理 infer 发来的 `GraphRequest::Write`。不要阻塞等待网络返回。
@@ -273,15 +273,15 @@ graph cancel / close / delete / 进程 shutdown
 4. **`khala mcp` 代理**：增加 `--write` 或 `--socket` 参数；默认连接读端点，写客户端显式连接写端点并带令牌。当前只是字节桥接，加端点选择即可复用。
 5. **工具命名兼容**：短期可保留 `graphs`/`graph` 名字，只改变各端点注册的操作；长期再引入 `search`/`method`/`experience` 等语义化工具。外部 system 能力应收敛到写/管理端点，节点端点永远不是 system。
 
-### 4.9 补充需求：iris-core 的 AgentCard 即 DynamicTool（含自调用）
+### 4.9 补充需求：core 的 AgentCard 即 DynamicTool（含自调用）
 
-这是父线程转来的新增要求，放在 `iris-core` 的推理循环里实现。与 khala 的关系是：节点被交给 infer 后，节点里的模型可以把 A2A 智能体卡片当工具派发子代理，包括自己。
+这是父线程转来的新增要求，放在 `core` 的推理循环里实现。与 khala 的关系是：节点被交给 infer 后，节点里的模型可以把 A2A 智能体卡片当工具派发子代理，包括自己。
 
 **4.9.1 现成实现与版本事实**
 
 - `rig-a2a 0.47.14` 的 `RemoteAgent::into_tool()` 已经做了“卡片即工具”：工具名取自 AgentCard，参数是 `message` 和可选 `context_id`，返回 JSON（`reply`、`context_id`、`state`、`data`、`files`）及图片；`RemoteAgent` 还提供 `connect`/`card`/`stream`/`send`。符合需求，但依赖 `rig-core ^0.47.1`，与当前工作区 `rig-core 0.46` 不兼容。
-- 官方 `a2a-lf`/`a2a-client-lf`（Apache-2.0）提供 A2A v1 类型、客户端（含 AgentCard 协商、传输抽象、任务管理）和服务端框架。若不想升级 rig，可在 `iris-core` 写一个薄 `DynamicTool` 适配器，内部用 `a2a-client-lf` 发消息/流/取消；这是协议适配胶水，不是重造协议。
-- `iris-core` 的 `Inference` 自己写循环，与 rig Agent 自带历史的设计冲突，因此不建议用 `rig-a2a` 的 `A2aServer` 包 `rig-agent` 作为 infer 的核心，除非接受两套状态；更一致的做法是 `a2a-server-lf` + `iris-core::Inference`。
+- 官方 `a2a-lf`/`a2a-client-lf`（Apache-2.0）提供 A2A v1 类型、客户端（含 AgentCard 协商、传输抽象、任务管理）和服务端框架。若不想升级 rig，可在 `core` 写一个薄 `DynamicTool` 适配器，内部用 `a2a-client-lf` 发消息/流/取消；这是协议适配胶水，不是重造协议。
+- `core` 的 `Inference` 自己写循环，与 rig Agent 自带历史的设计冲突，因此不建议用 `rig-a2a` 的 `A2aServer` 包 `rig-agent` 作为 infer 的核心，除非接受两套状态；更一致的做法是 `a2a-server-lf` + `core::Inference`。
 
 **4.9.2 对 khala 节点生命周期的影响**
 
@@ -316,7 +316,7 @@ graph cancel / close / delete / 进程 shutdown
 
 **4.9.7 避免循环依赖**
 
-- 把卡片→`DynamicTool` 的适配放在 `iris-core`，它只依赖 `a2a-client-lf` + rig-core 类型（或升级后的 rig-a2a），不依赖 khala/infer/irish；infer 在自身进程里组装“自己的卡片 + 远程卡片”工具列表，不通过 khala 中转。
+- 把卡片→`DynamicTool` 的适配放在 `core`，它只依赖 `a2a-client-lf` + rig-core 类型（或升级后的 rig-a2a），不依赖 khala/infer/irish；infer 在自身进程里组装“自己的卡片 + 远程卡片”工具列表，不通过 khala 中转。
 - khala 仍只依赖 A2A 客户端类型，不理解 AgentCard 工具；`infer` 不依赖 khala crate，只把 khala 当 MCP 工具服务器。
 
 ## 5. 结论与待确认问题
@@ -326,8 +326,8 @@ graph cancel / close / delete / 进程 shutdown
 1. **职责切分**：khala 保留图状态机、调度、存储、MCP 服务、方法论库与经验检索；把模型配置、工具装配、系统提示、对话上下文、`Inference` 循环、模型并发全部交给 infer。执行器只把 `NodeWorker` 换成 A2A 任务派发器，`NodeOutcome` 与图写回逻辑尽量不变。
 2. **语义模型**：把“方法图（可复用模板）”“运行图（一次执行）”“经验（question/answer/evidence/scope/tags/verify）”分开；给方法节点补 `does/returns/check/op/resolve_when` 等契约，给经验补结构化字段与追加式 verify；保留现有 `contexts` 的不可变 SHA-256 去重作为证据层。
 3. **存储**：权威层继续 TOML/JSONL + 原子写 + git diff；新增可重建 SQLite/FTS5 派生索引（`rusqlite`，MIT），不作为真源；拒绝 SurrealDB（BSL）、Oxigraph/Kuzu（第二套图模型）作为当前方案。更新 `docs/design/khala-concepts.md:34,51-55` 的表述，明确“不引入 SQLite 作为权威存储”。
-4. **A2A 与 MCP**：khala 用官方 `a2a-lf`/`a2a-client-lf` 作为 A2A 客户端，infer 用 `a2a-server-lf` + iris-core `Inference`；`Agent.model` 改为 A2A 智能体/卡片引用；`graph` 工具通过节点作用域 MCP 令牌回接 khala；外部工具/shell 移到 infer/toolbox；外部 MCP 拆成只读库端点、写/管理端点、节点工具端点。
-5. **AgentCard 工具**：放在 iris-core；优先评估升级 rig 后用 `rig-a2a::RemoteAgent::into_tool()`，否则用官方 a2a-client-lf 做薄适配。必须补 `Inference` 步数上限、卡片递归深度/预算、工具执行期取消监听、infer 容量防死锁，以及 khala 节点级令牌（修复当前按 Agent id 授权导致子代理可 submit/cancel 父节点的风险）。
+4. **A2A 与 MCP**：khala 用官方 `a2a-lf`/`a2a-client-lf` 作为 A2A 客户端，infer 用 `a2a-server-lf` + core `Inference`；`Agent.model` 改为 A2A 智能体/卡片引用；`graph` 工具通过节点作用域 MCP 令牌回接 khala；外部工具/shell 移到 infer/toolbox；外部 MCP 拆成只读库端点、写/管理端点、节点工具端点。
+5. **AgentCard 工具**：放在 core；优先评估升级 rig 后用 `rig-a2a::RemoteAgent::into_tool()`，否则用官方 a2a-client-lf 做薄适配。必须补 `Inference` 步数上限、卡片递归深度/预算、工具执行期取消监听、infer 容量防死锁，以及 khala 节点级令牌（修复当前按 Agent id 授权导致子代理可 submit/cancel 父节点的风险）。
 
 ### 5.2 待确认问题
 
@@ -341,7 +341,7 @@ graph cancel / close / delete / 进程 shutdown
 8. **存储方案确认**：是否接受“权威文件 + 派生 SQLite 索引”？如果坚持“任何 SQLite 都不用”，是否接受 `tantivy` + 自写排序/过滤的额外胶水？经验文件用每条目一个 TOML 还是 append-only JSONL（以及 verify 事件如何存）？
 9. **经验/方法库的具体字段与检索**：经验是否完全采用 Python khala 的 `question/answer/evidence/scope/tags/confidence/kind/ttl/verify`？方法图是否要引入 `does/returns/check/op/resolve_when` 与 `MethodCapsule` 统计？检索第一版做 FTS + 结构化过滤，是否明确不做 embedding/向量？
 10. **AgentCard 自调用策略**：哪些智能体允许把自身 AgentCard 作为工具？最大递归深度/步数/token/时间预算多少？等待子任务时 infer 的并发槽如何分配，能否保证不出现父任务占槽等子任务的死锁？
-11. **A2A SDK 选择**：是否接受把工作区 `rig-core`/`rig-rmcp` 从 0.46 升级到 0.47 以直接使用 `rig-a2a`？若不升级，是否同意用官方 `a2a-lf`/`a2a-client-lf`/`a2a-server-lf` 写薄适配？infer 的服务端是否用 `a2a-server-lf` + iris-core `Inference`（推荐，保持“上下文是唯一状态”）？
+11. **A2A SDK 选择**：是否接受把工作区 `rig-core`/`rig-rmcp` 从 0.46 升级到 0.47 以直接使用 `rig-a2a`？若不升级，是否同意用官方 `a2a-lf`/`a2a-client-lf`/`a2a-server-lf` 写薄适配？infer 的服务端是否用 `a2a-server-lf` + core `Inference`（推荐，保持“上下文是唯一状态”）？
 12. **传输与部署**：A2A 默认是 HTTP/JSON-RPC（或 REST/gRPC）；本地服务是否只绑定 localhost/Unix？khala 的 MCP 目前只有 Unix 套接字 + stdio，拆分读/写端点是用两个 Unix 套接字还是以后提供 HTTP 路径？
 
 ### 5.3 已核实 / 未验证与假设说明

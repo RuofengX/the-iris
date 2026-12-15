@@ -7,7 +7,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use iris_core::config::Config;
+use core::config::Config;
 use rmcp::RoleClient;
 use rmcp::ServiceExt;
 use rmcp::model::{

@@ -8,7 +8,7 @@
 //! `A2AClientFactory::create_from_card` 协商接口，`AuthInterceptor::bearer` 加鉴权，
 //! `send_streaming_message` / `send_message` / `get_task` / `cancel_task` 是官方方法。
 //!
-//! 为什么不复用 `iris-core::tool::a2a`：那边是给模型用的「卡片即工具」，一次
+//! 为什么不复用 `core::tool::a2a`：那边是给模型用的「卡片即工具」，一次
 //! 调用结束后才把结果拼成一个 `ToolOutput`，中间过程不对外暴露，也没有
 //! 「继续同一对话」外的流式界面语义；irish 要的是把增量文本实时画到终端、按
 //! Ctrl-C 后立刻回到提示符。两边共用同一个官方客户端，只是用途不同。
@@ -26,7 +26,7 @@ use a2a_client::agent_card::AgentCardResolver;
 use a2a_client::auth::AuthInterceptor;
 use a2a_client::{A2AClient, A2AClientFactory, Transport};
 use futures::StreamExt;
-use iris_core::Cancel;
+use core::Cancel;
 use thiserror::Error;
 
 use crate::config::{A2a, Endpoint};
@@ -443,7 +443,7 @@ fn settled_state(state: &TaskState) -> bool {
 
 /// 把流式事件累积成最终回答。
 ///
-/// 文本取舍与 `iris-core::tool::a2a` 的工具回复一致：直接 `Message` 优先；
+/// 文本取舍与 `core::tool::a2a` 的工具回复一致：直接 `Message` 优先；
 /// 否则完成状态或没有状态消息时用 artifact 文本；再否则用状态消息；
 /// 都没有就用工作过程里的进度文本。
 #[derive(Default)]

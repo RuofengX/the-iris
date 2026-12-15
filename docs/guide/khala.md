@@ -4,11 +4,11 @@ khala 是 the-iris 项目里的图推理框架：图是唯一状态，节点是�
 
 仓库是一个 Cargo 工作区，分三个 crate：
 
-- `crates/iris-core`：公用抽象，上下文 `Context`、推理 `Inference`、文本存储 `TextStore`、工具与 MCP 客户端、共享配置与模型构造。
+- `crates/core`：公用抽象，上下文 `Context`、推理 `Inference`、文本存储 `TextStore`、工具与 MCP 客户端、共享配置与模型构造。
 - `crates/irish`：聚焦人机对话的编码助手，带 TUI 与基础 agent loop；不依赖 khala，也不启动 khala。
 - `crates/khala`：本指南的主角，图推理框架，二进制 `khala` 提供 `serve` 与 `mcp` 两个子命令。
 
-irish 与 khala 互不依赖，只共同依赖 `iris-core`。在 irish 里使用 khala 的方式是用户在 irish 配置中用 `[[mcp.servers]]` 以 stdio 调 `khala mcp`（见「在 irish 配置里接入 khala」）。最终的系统集成发生在 the-iris OS / 裸金属项目中。
+irish 与 khala 互不依赖，只共同依赖 `core`。在 irish 里使用 khala 的方式是用户在 irish 配置中用 `[[mcp.servers]]` 以 stdio 调 `khala mcp`（见「在 irish 配置里接入 khala」）。最终的系统集成发生在 the-iris OS / 裸金属项目中。
 
 本文按当前代码整理，覆盖 `khala` 的构建运行、配置、MCP 接口、节点智能体、存储恢复与完整示例。示例配置见 [`docs/examples/khala.toml`](../examples/khala.toml)。
 
@@ -206,7 +206,7 @@ IRIS_STORAGE__CHATS_DIR=/tmp/chats
 
 ## 4. 在 irish 配置里接入 khala
 
-irish 不启动 khala，也不依赖 khala crate；两者是工作区里平级的两个 crate，只共同依赖 `iris-core`。用户自己在 irish 读取的配置（缺省 `~/.config/iris/config.toml`）里加一条 `[[mcp.servers]]`，以 stdio 调 `khala mcp`：
+irish 不启动 khala，也不依赖 khala crate；两者是工作区里平级的两个 crate，只共同依赖 `core`。用户自己在 irish 读取的配置（缺省 `~/.config/iris/config.toml`）里加一条 `[[mcp.servers]]`，以 stdio 调 `khala mcp`：
 
 ```toml
 [[mcp.servers]]
@@ -436,7 +436,7 @@ khala 暴露两个 MCP 工具：`graphs`（全局掌握）与 `graph`（单图�
 - 外部工具按**名字精确匹配**才给节点。若外部服务器配置了 `prefix_tools = true`，工具名已经带 `<服务器名>__` 前缀，白名单里必须写全名（例如 `fs__read`，只写 `fs` 或 `read` 都不会匹配）。
 - 白名单里不认识的工具名被忽略，不报错。
 - `graph` 与 `shell` 是进程内保留名：外部 MCP 里同名的工具会被跳过，不能顶掉进程内的角色 `graph` 工具或系统外壳；重名时先加入的胜出。
-- 系统外壳默认关闭：默认 `Agent.tools` 为空，节点只有 `graph` 工具。把字符串 `shell` 加进某个智能体的 `tools`，该智能体的节点才会得到 `shell`；外壳工具就是 `iris_core::tool::ShellTool`（与 irish 的 `--allow-shell` 同一个）。`khala` 的真实入口以 `graph_tools(external, true)` 构造，`allow_shell` 为 true，实际是否给出由 `Agent.tools` 白名单决定。
+- 系统外壳默认关闭：默认 `Agent.tools` 为空，节点只有 `graph` 工具。把字符串 `shell` 加进某个智能体的 `tools`，该智能体的节点才会得到 `shell`；外壳工具就是 `core::tool::ShellTool`（与 irish 的 `--allow-shell` 同一个）。`khala` 的真实入口以 `graph_tools(external, true)` 构造，`allow_shell` 为 true，实际是否给出由 `Agent.tools` 白名单决定。
 - `khala serve` 启动时连接配置里的每个外部 MCP 服务器一次；连不上或列工具失败只向 stderr 打警告并继续，节点只拿不到对应工具，`graph` 工具不受影响。
 
 ### 节点上下文
@@ -580,7 +580,7 @@ khala --config ~/.config/iris/khala.toml serve
 预期返回 `{"rev": 3}`。继续加两个 worker 节点（`needs` 先不写，下一步用 `link` 连边）：
 
 ```json
-{"op": "add_node", "args": {"graph": "plan-demo", "rev": 3, "id": "research", "title": "收集 khala 行为", "agent": "worker", "payload": "阅读 crates/iris-core/src/config.rs 与 crates/khala/src/daemon/，列出配置项、MCP 操作与错误码"}}
+{"op": "add_node", "args": {"graph": "plan-demo", "rev": 3, "id": "research", "title": "收集 khala 行为", "agent": "worker", "payload": "阅读 crates/core/src/config.rs 与 crates/khala/src/daemon/，列出配置项、MCP 操作与错误码"}}
 ```
 
 返回 `{"rev": 4}`。
