@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use iris_core::config::{Config, expand_home};
-use iris_core::store::FileStore;
+use iris_core::store::SessionStore;
 use iris_core::tool::{McpServer, Toolbox};
 use iris_core::{Context, Inference};
 use irish::prompt::build_prompt;
@@ -78,16 +78,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let chats = config.chats_dir();
     std::fs::create_dir_all(&chats)?;
-    let context = open_chat(&chats, &session.system_prompt).await?;
+    let (store, session_name, context) = open_chat(&chats, &session.system_prompt).await?;
 
     if args.print {
         let prompt = args.prompt();
         if prompt.trim().is_empty() {
             return Err("--print 需要提示词。例如 irish --print 看下磁盘".into());
         }
-        one_shot(prompt, context, session).await
+        one_shot(prompt, context, session, store, session_name).await
     } else {
-        let window = session.window.max(1);
+        let window = session.window;
         let initial = Some(args.prompt()).filter(|text| !text.trim().is_empty());
         let retry = irish::tui::Retry {
             attempts: config.agent.retries,
@@ -99,6 +99,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             window,
             retry,
             initial,
+            store,
+            session_name,
             |context| session.inference(context),
         )
         .await
@@ -158,12 +160,12 @@ impl Session {
         let model: DynModel<Completion> =
             provider.completion(config.provider.model.clone()).erase();
 
-        // 窗口优先取 rig 目录里的记录，模型不在目录里时用配置兜底。
+        // 窗口只用于界面显示 token 进度；模型目录里没有记录时不显示窗口。
         let window = model
             .spec()
             .and_then(|spec| spec.context_window)
             .map(u64::from)
-            .unwrap_or(config.provider.context_window);
+            .unwrap_or(0);
 
         // 手写的提示词优先，留空就按这次真正的工具生成。
         let system_prompt = config
@@ -180,7 +182,7 @@ impl Session {
         })
     }
 
-    fn inference(&self, context: Context<FileStore>) -> Inference<FileStore> {
+    fn inference(&self, context: Context) -> Inference {
         let mut inference =
             Inference::new(self.model.clone(), context).with_tools(self.tools.clone());
         if let Some(temperature) = self.temperature {
@@ -198,31 +200,37 @@ fn config_path() -> PathBuf {
     expand_home("~/.config/iris/config.toml")
 }
 
-/// 新开一个对话文件，并写入系统提示词。
+/// 新开一个对话会话，并写入系统提示词。
+///
+/// 对话存在 chats_dir 下的 `irish.db`（SQLite 会话存储），每次启动新会话名，
+/// 与以前每次新建一个聊天文件的行为一致。
 async fn open_chat(
     chats: &Path,
     system_prompt: &str,
-) -> Result<Context<FileStore>, Box<dyn std::error::Error>> {
+) -> Result<(SessionStore, String, Context), Box<dyn std::error::Error>> {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|since| since.as_secs())
         .unwrap_or_default();
-    let path = chats.join(format!("chat-{stamp}.jsonl"));
-
-    let mut context = Context::<FileStore>::open(&path).await?;
+    let name = format!("chat-{stamp}");
+    let store = SessionStore::open(chats.join("irish.db")).await?;
+    let mut context = store.load(&name).await?;
     if context.is_empty() {
         context
             .push(Message::system(system_prompt.to_string()))
             .await;
+        store.save(&name, &context).await?;
     }
-    Ok(context)
+    Ok((store, name, context))
 }
 
-/// 一次性执行：边收边打印。
+/// 一次性执行：边收边打印，结束后保存会话。
 async fn one_shot(
     prompt: String,
-    context: Context<FileStore>,
+    context: Context,
     session: Session,
+    store: SessionStore,
+    session_name: String,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut inference = session.inference(context);
     inference.context_mut().push(Message::user(prompt)).await;
@@ -237,6 +245,7 @@ async fn one_shot(
             }
         })
         .await?;
+    store.save(&session_name, inference.context()).await?;
 
     if wrote {
         println!();

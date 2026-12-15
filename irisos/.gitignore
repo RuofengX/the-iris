@@ -1,0 +1,2 @@
+# 构建产物暂存目录（由 nix devShell 中 cargo build 后复制而来，不入库）
+/dist/

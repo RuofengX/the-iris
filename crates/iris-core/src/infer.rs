@@ -21,7 +21,8 @@
 //!
 //! - 模型回复整块入栈。思考块与厂商原生块都在，下一轮才能被正确重放。
 //! - 工具失败不中断推理。失败作为错误结果回填，模型据此改主意。
-//! - 步数上限一定存在。没有上限的工具循环是事故。
+//! - 不设步数、深度或超时硬上限。只通过 [`Cancel`] 在检查点与工具执行期间响应
+//!   取消。
 //! - 推理不写隐藏状态。`Inference` 持有 `Context`，`run()` 前后是同一个对象，
 //!   没有第二份消息副本。
 //!
@@ -40,12 +41,22 @@
 //!
 //! # 取消
 //!
-//! 取消是协作式的。[`Cancel`] 只置一个标记，推理在下一个检查点自己收手，
-//! 上下文随返回值一起交回调用方。检查点有三处：每步开始、流里每收到一项之后、
-//! 每次工具执行前后。
+//! 取消是协作式的。[`Cancel`] 置位后推理在下一个检查点自己收手，
+//! 上下文随返回值一起交回调用方。检查点有四类：每步开始、流里每收到一项之后、
+//! 每次工具执行前后，以及工具执行期间（用 `select!` 等待取消，取消时 drop 工具
+//! future 并为正在执行的调用补一条中断结果）。
 //!
 //! 收手时上下文保持自洽：已完成的回复整块入栈，半截回复不入栈，
 //! 工具调用与工具结果数量相等。结束原因是 [`End::Cancelled`]。
+//!
+//! # 工具上下文
+//!
+//! 每次执行工具都会建一个 `rig` 的 `ToolContext`：
+//! - 设置了 [`TaskScope`] 时，把它作为可序列化的入站值注入，工具用
+//!   `context.get::<TaskScope>()` 读取；
+//! - 设置了 [`Cancel`] 时，把取消句柄作为运行时 scope 注入，需要取消能力的工具
+//!   （如 A2A 卡片工具）用 `context.scope::<Cancel>()` 读取。运行时 scope 不参与
+//!   序列化，也不进入 `TaskScope` 数据。
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -57,12 +68,16 @@ use rig_core::completion::{
 };
 use rig_core::operation::Completion;
 use rig_core::streaming::{Item, StreamEvent};
-use rig_core::tool::{DynamicTool, ToolExecutionError, ToolResult as DispatchResult};
+use rig_core::tool::{
+    ContextValue, DynamicTool, ToolContext, ToolExecutionError, ToolOutput,
+    ToolResult as DispatchResult,
+};
 use rig_core::{DynModel, ProviderError};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tokio::sync::watch;
 
 use crate::context::{Context, ContextError};
-use crate::store::{MemoryStore, TextStore};
 
 /// 推理的一步：一次模型回复加上它要的工具结果。
 #[derive(Debug, Clone, PartialEq)]
@@ -191,12 +206,26 @@ impl From<ProviderError> for InferError {
     }
 }
 
-/// 取消标记。置位后下一次检查点会结束推理。
+/// 取消标记。置位后下一次检查点会结束推理，也可以 await 等待取消发生。
 ///
-/// 句柄可以克隆，克隆共享同一个标记。所以界面与推理任务各持一份，
-/// 谁置位另一方都能看到。
-#[derive(Debug, Clone, Default)]
-pub struct Cancel(Arc<AtomicBool>);
+/// 句柄可以克隆，克隆共享同一个标记与通知。所以界面、推理任务与工具各持一份，
+/// 谁置位另一方都能看到；工具执行期间用 [`Cancel::cancelled`] 在 `select!` 里监听。
+#[derive(Debug, Clone)]
+pub struct Cancel {
+    flag: Arc<AtomicBool>,
+    /// 值从 `false` 变成 `true` 时唤醒所有等待者；已经取消后再 subscribe 也会看到 `true`。
+    notify: watch::Sender<bool>,
+}
+
+impl Default for Cancel {
+    fn default() -> Self {
+        let (notify, _receiver) = watch::channel(false);
+        Self {
+            flag: Arc::new(AtomicBool::new(false)),
+            notify,
+        }
+    }
+}
 
 impl Cancel {
     /// 新建一个未置位的标记。
@@ -204,29 +233,104 @@ impl Cancel {
         Self::default()
     }
 
-    /// 请求取消。
+    /// 请求取消。可重复调用，幂等。
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.flag.store(true, Ordering::Relaxed);
+        self.notify.send_replace(true);
     }
 
     /// 是否已被取消。
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.flag.load(Ordering::Relaxed)
     }
+
+    /// 等待取消发生；已经取消时立刻返回。
+    ///
+    /// 用 watch 通道而不是单纯的 `Notify`，避免“先查标记再 await”之间丢唤醒。
+    pub async fn cancelled(&self) {
+        let mut receiver = self.notify.subscribe();
+        if *receiver.borrow() {
+            return;
+        }
+        while receiver.changed().await.is_ok() {
+            if *receiver.borrow() {
+                return;
+            }
+        }
+    }
+}
+
+/// 一次推理任务的作用域：只放可序列化的数据，不放开销、通道或原子。
+///
+/// 每次执行工具时自动注入 `ToolContext`（实现 `ContextValue`），工具用
+/// `context.get::<TaskScope>()` / `context.require::<TaskScope>()` 读取。
+/// 需要取消句柄这类运行时能力时，用 `ToolContext::scope::<Cancel>()` 读取
+/// 推理注入的运行时 scope，不要把句柄塞进这个结构。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskScope {
+    /// 当前推理所属的 A2A/图任务 id。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    /// 当前会话上下文 id。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_id: Option<String>,
+    /// 父任务 id；顶层任务为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_task_id: Option<String>,
+    /// 服务端计算的调用深度；顶层任务为 0。
+    #[serde(default)]
+    pub depth: u32,
+}
+
+impl TaskScope {
+    /// 一个空作用域。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 设置任务 id。
+    pub fn task_id(mut self, task_id: impl Into<String>) -> Self {
+        self.task_id = Some(task_id.into());
+        self
+    }
+
+    /// 设置上下文 id。
+    pub fn context_id(mut self, context_id: impl Into<String>) -> Self {
+        self.context_id = Some(context_id.into());
+        self
+    }
+
+    /// 设置父任务 id。
+    pub fn parent_task_id(mut self, parent_task_id: impl Into<String>) -> Self {
+        self.parent_task_id = Some(parent_task_id.into());
+        self
+    }
+
+    /// 设置调用深度。
+    pub fn depth(mut self, depth: u32) -> Self {
+        self.depth = depth;
+        self
+    }
+}
+
+impl ContextValue for TaskScope {
+    const KEY: &'static str = "iris.task_scope";
 }
 
 /// 一次推理的配置与执行者。
 ///
-/// 模型来自 rig 的模型句柄，工具来自 rig 的 `DynamicTool`。
-pub struct Inference<S: TextStore = MemoryStore> {
+/// 模型来自 rig 的模型句柄，工具来自 rig 的 `DynamicTool`，对话状态是唯一的
+/// [`Context`]。
+pub struct Inference {
     model: DynModel<Completion>,
     tools: Vec<DynamicTool>,
     /// 这次推理的对话。推理只改它，不持有别的消息副本。
-    context: Context<S>,
+    context: Context,
     temperature: Option<f64>,
-    max_tokens: Option<u64>,
     /// 取消标记。没设置就一直跑到底。
     cancel: Option<Cancel>,
+    /// 每次工具调用注入 `ToolContext` 的任务作用域。
+    task_scope: Option<TaskScope>,
 }
 
 impl Inference {
@@ -240,33 +344,31 @@ impl Inference {
             Context::from_messages([Message::user(prompt.into())]).await,
         )
     }
-}
 
-impl<S: TextStore> Inference<S> {
     /// 用模型与既有对话建一次推理。模型可以是厂商模型，也可以是测试用模型。
-    pub fn new(model: impl Into<DynModel<Completion>>, context: Context<S>) -> Self {
+    pub fn new(model: impl Into<DynModel<Completion>>, context: Context) -> Self {
         Self {
             model: model.into(),
             tools: Vec::new(),
             context,
             temperature: None,
-            max_tokens: None,
             cancel: None,
+            task_scope: None,
         }
     }
 
     /// 这次推理的对话，只读。
-    pub fn context(&self) -> &Context<S> {
+    pub fn context(&self) -> &Context {
         &self.context
     }
 
     /// 这次推理的对话，可改。两次推理之间用它加新的提问。
-    pub fn context_mut(&mut self) -> &mut Context<S> {
+    pub fn context_mut(&mut self) -> &mut Context {
         &mut self.context
     }
 
     /// 取出对话，结束这次推理。
-    pub fn into_context(self) -> Context<S> {
+    pub fn into_context(self) -> Context {
         self.context
     }
 
@@ -282,19 +384,26 @@ impl<S: TextStore> Inference<S> {
         self
     }
 
-    /// 设置单步输出上限。
-    pub fn with_max_tokens(mut self, max_tokens: u64) -> Self {
-        self.max_tokens = Some(max_tokens);
-        self
-    }
-
     /// 接上一个取消标记。
     ///
     /// 置位后推理在下一个检查点收手，正常返回 `Ok`，`run.end` 是
     /// [`End::Cancelled`]。上下文不受影响，随返回值一起交回。
+    /// 工具执行期间也会监听同一个标记：取消时 drop 工具 future，并给正在执行的
+    /// 调用写回一条中断结果。
     pub fn with_cancel(mut self, cancel: Cancel) -> Self {
         self.cancel = Some(cancel);
         self
+    }
+
+    /// 设置每次工具调用注入的任务作用域。
+    pub fn with_task_scope(mut self, scope: TaskScope) -> Self {
+        self.task_scope = Some(scope);
+        self
+    }
+
+    /// 本次推理的任务作用域，只读。
+    pub fn task_scope(&self) -> Option<&TaskScope> {
+        self.task_scope.as_ref()
     }
 
     /// 是否已被要求取消。没有设置标记时永远为假。
@@ -394,7 +503,11 @@ impl<S: TextStore> Inference<S> {
                 }
             }
             let response = stream.finish().await?;
-            run.usage += response.usage;
+            // rig 0.47 的 Usage 加法会把未报告用量的一轮标成 incomplete；保持
+            // 原有累计行为，只累加真正报告了用量的一轮。
+            if response.usage.is_reported() {
+                run.usage += response.usage;
+            }
 
             let stop = response.stop();
             let reply = response.choice;
@@ -477,7 +590,6 @@ impl<S: TextStore> Inference<S> {
         CompletionRequest::from(self.context.messages().to_vec())
             .tools(self.definitions())
             .temperature(self.temperature)
-            .max_tokens(self.max_tokens)
     }
 
     /// 工具定义，顺序与注册一致。
@@ -486,6 +598,10 @@ impl<S: TextStore> Inference<S> {
     }
 
     /// 执行一次工具调用。失败也给出结果，交给模型判断。
+    ///
+    /// 每次调用新建 `ToolContext`：任务作用域作为可序列化的入站值注入，取消句柄
+    /// 作为运行时 scope 注入。等待工具执行时用 `select!` 监听取消；取消时 drop
+    /// 工具 future，并给这一条调用返回中断结果，保证调用与结果数量相等。
     async fn run_tool(&self, call: &ToolCall) -> DispatchResult {
         let name = call.function.name.as_str();
         if let Some(invalid) = &call.function.invalid_arguments {
@@ -498,10 +614,39 @@ impl<S: TextStore> Inference<S> {
                 "没有名为 {name} 的工具"
             )));
         };
+
+        let mut context = ToolContext::new();
+        if let Some(scope) = &self.task_scope {
+            if let Err(error) = context.insert(scope.clone()) {
+                return DispatchResult::failed(ToolExecutionError::other(format!(
+                    "注入任务作用域失败: {error}"
+                )));
+            }
+        }
+        if let Some(cancel) = &self.cancel {
+            context = context.with_scope(Arc::new(cancel.clone()));
+        }
+
         let arguments = call.function.arguments_value();
-        match tool.run(arguments).await {
-            Ok(output) => DispatchResult::success(output),
-            Err(error) => DispatchResult::failed(error),
+        let running = tool.run_with(&mut context, arguments);
+        enum ToolOutcome {
+            Finished(Result<ToolOutput, ToolExecutionError>),
+            Cancelled,
+        }
+        let outcome = match &self.cancel {
+            Some(cancel) => {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => ToolOutcome::Cancelled,
+                    result = running => ToolOutcome::Finished(result),
+                }
+            }
+            None => ToolOutcome::Finished(running.await),
+        };
+        match outcome {
+            ToolOutcome::Cancelled => cancelled_running(),
+            ToolOutcome::Finished(Ok(output)) => DispatchResult::success(output),
+            ToolOutcome::Finished(Err(error)) => DispatchResult::failed(error),
         }
     }
 }
@@ -513,8 +658,15 @@ fn interrupted() -> DispatchResult {
     DispatchResult::failed(ToolExecutionError::other("已中断，未执行"))
 }
 
+/// 正在执行的工具调用被取消时，写回的结果。
+///
+/// 工具 future 已被 drop；这条结果与工具调用配对，模型下一轮能看到发生了什么。
+fn cancelled_running() -> DispatchResult {
+    DispatchResult::failed(ToolExecutionError::other("已取消，工具执行被中断"))
+}
+
 /// 上下文能不能立刻推理。返回 true 表示已经有回答，这次不用跑。
-fn already_answered<S: TextStore>(ctx: &Context<S>) -> Result<bool, InferError> {
+fn already_answered(ctx: &Context) -> Result<bool, InferError> {
     match ctx.messages().last() {
         None => Err(InferError::EmptyContext),
         Some(Message::User { .. }) => Ok(false),
@@ -542,6 +694,10 @@ fn join<'a>(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
     use rig_core::completion::message::{ToolName, ToolResultContent};
     use rig_core::completion::{AssistantContent, Message, Usage};
     use rig_core::streaming::{PartKind, StreamEvent};
@@ -577,7 +733,7 @@ mod tests {
     }
 
     /// 测试用：跑一次推理，把过程记录与最终上下文一起交回。
-    async fn go<S: TextStore>(mut inference: Inference<S>) -> (Run, Context<S>) {
+    async fn go(mut inference: Inference) -> (Run, Context) {
         let run = inference.run().await.expect("推理不该失败");
         (run, inference.into_context())
     }
@@ -601,9 +757,7 @@ mod tests {
     }
 
     /// 测试用：跑一次推理并收集回调收到的全部流项。
-    async fn go_streaming<S: TextStore>(
-        mut inference: Inference<S>,
-    ) -> (Run, Context<S>, Vec<Item<StreamEvent>>) {
+    async fn go_streaming(mut inference: Inference) -> (Run, Context, Vec<Item<StreamEvent>>) {
         let mut events = Vec::new();
         let run = inference
             .run_streaming(|item| events.push(item))
@@ -637,7 +791,7 @@ mod tests {
         assert_eq!(run.steps.len(), 1);
         assert_eq!(run.answer().unwrap(), "你好。");
         assert_eq!(ctx.len(), 2);
-        assert!(ctx.text().contains("\"role\":\"assistant\""));
+        assert!(matches!(ctx[1], Message::Assistant(_)));
     }
 
     #[tokio::test]
@@ -669,8 +823,11 @@ mod tests {
         // 上下文：用户、模型的工具调用、工具结果、模型的回答。
         assert_eq!(ctx.len(), 4);
         assert!(matches!(ctx[2], Message::User { .. }));
-        assert!(!ctx.text().contains("\"is_error\""));
-        assert_eq!(Context::parse(ctx.text()).unwrap(), ctx);
+        assert_eq!(ctx[2].results().count(), 1, "工具结果写回上下文");
+        assert!(
+            !ctx[2].results().next().unwrap().is_error,
+            "成功的工具结果不是错误"
+        );
 
         // 第二次请求带上了工具结果与工具表。
         let requests = model.requests();
@@ -700,7 +857,8 @@ mod tests {
             run.steps[0].tools[0].content[0].as_text(),
             Some("缺少 a 或 b")
         );
-        assert!(ctx.text().contains("\"is_error\":true"));
+        let result = ctx[2].results().next().expect("工具结果在上下文里");
+        assert!(result.is_error);
     }
 
     #[tokio::test]
@@ -753,8 +911,16 @@ mod tests {
 
         assert_eq!(run.reasoning(), "先想一下。");
         assert_eq!(run.answer().unwrap(), "答");
-        assert!(ctx.text().contains("先想一下。"));
-        assert_eq!(Context::parse(ctx.text()).unwrap(), ctx);
+        match &ctx[1] {
+            Message::Assistant(assistant) => assert!(
+                assistant.content.iter().any(|block| matches!(
+                    block,
+                    AssistantContent::Reasoning(reasoning) if reasoning.text == "先想一下。"
+                )),
+                "思考块应该入栈"
+            ),
+            other => panic!("期望回答消息，实得 {other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -765,7 +931,6 @@ mod tests {
             Context::from_messages([Message::user("问"), Message::assistant("答")]).await;
         let mut inference = Inference::new(model.clone(), context);
         let mut events = Vec::new();
-
         let run = inference
             .run_streaming(|event| events.push(event))
             .await
@@ -840,8 +1005,6 @@ mod tests {
 
         let (_, ctx) = go(Inference::new(model, context)).await;
 
-        let text = ctx.text();
-        assert!(text.contains("\"origin\""));
         match &ctx[1] {
             Message::Assistant(assistant) => {
                 let origin = assistant.origin.as_ref().expect("回答必须带来源");
@@ -1031,7 +1194,7 @@ mod tests {
             ]),
             turn([MockStreamEvent::text("7")]),
         ]);
-        let context = Context::from_messages([Message::user("加")]).await;
+        let context = Context::from_messages([Message::user("问")]).await;
         let mut inference = Inference::new(model, context).with_tools([adder()]);
         // 两个回调同时拿着同一份记录，所以用能跨线程的互斥量。
         let order = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1194,5 +1357,183 @@ mod tests {
         let result = interrupted();
         assert!(result.is_error(), "中断要算失败结果");
         assert_eq!(result.output().as_text(), Some("已中断，未执行"));
+
+        let running = cancelled_running();
+        assert!(running.is_error());
+        assert_eq!(running.output().as_text(), Some("已取消，工具执行被中断"));
+    }
+
+    #[tokio::test]
+    async fn 未报告用量不污染累计用量() {
+        let model = MockCompletionModel::from_stream_turns([turn([MockStreamEvent::text("答")])]);
+        let (run, _ctx) = go(Inference::new(
+            model,
+            Context::from_messages([Message::user("问")]).await,
+        ))
+        .await;
+        assert_eq!(run.usage, Usage::default());
+        assert!(run.usage.tokens_complete());
+    }
+
+    #[tokio::test]
+    async fn 取消通知可等待() {
+        let cancel = Cancel::new();
+        assert!(!cancel.is_cancelled());
+
+        let waiter = cancel.clone();
+        let waiting = async move { waiter.cancelled().await };
+        tokio::pin!(waiting);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut waiting)
+                .await
+                .is_err(),
+            "未取消时不应立即完成"
+        );
+
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(1), &mut waiting)
+            .await
+            .expect("取消后应很快唤醒");
+        assert!(cancel.is_cancelled());
+
+        // 已经取消的句柄再等待也立即返回。
+        tokio::time::timeout(Duration::from_millis(50), cancel.cancelled())
+            .await
+            .expect("已取消应立即返回");
+    }
+
+    /// 工具 sleep 时取消：立刻收手，drop 工具 future，并给正在执行的调用写回配对结果。
+    #[tokio::test]
+    async fn 工具执行期间取消立即返回并配平() {
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let tool_dropped = dropped.clone();
+        let slow = DynamicTool::new(
+            ToolName::new("slow").unwrap(),
+            "慢工具",
+            json!({"type": "object"}),
+            move |_arguments: serde_json::Value| -> WasmBoxedFuture<
+                'static,
+                Result<ToolOutput, ToolExecutionError>,
+            > {
+                let tool_dropped = tool_dropped.clone();
+                Box::pin(async move {
+                    let _guard = DropFlag(tool_dropped);
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    Ok(ToolOutput::text("完成"))
+                })
+            },
+        );
+        let model = MockCompletionModel::from_stream_turns([
+            turn([MockStreamEvent::tool_call("call_1", "slow", json!({}))]),
+            turn([MockStreamEvent::text("第二轮不该开始")]),
+        ]);
+        let cancel = Cancel::new();
+        let mut inference = Inference::new(
+            model.clone(),
+            Context::from_messages([Message::user("等")]).await,
+        )
+        .with_tools([slow])
+        .with_cancel(cancel.clone());
+
+        let trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            trigger.cancel();
+        });
+
+        let started = std::time::Instant::now();
+        let run = inference.run().await.expect("取消不是错误");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "取消必须立刻返回，耗时 {:?}",
+            started.elapsed()
+        );
+        assert_eq!(run.end, End::Cancelled);
+        assert!(dropped.load(Ordering::SeqCst), "工具 future 应被 drop");
+        assert_eq!(model.requests().len(), 1, "不该进入下一轮");
+        assert_eq!(run.steps.len(), 1);
+        assert_eq!(run.steps[0].tools.len(), 1, "正在执行的调用也要有结果");
+        assert!(run.steps[0].tools[0].is_error);
+        assert!(
+            run.steps[0].tools[0].content[0]
+                .as_text()
+                .unwrap()
+                .contains("取消")
+        );
+
+        // 上下文：提问、带 tool_call 的回复、配对的取消结果。
+        let ctx = inference.context();
+        assert_eq!(ctx.len(), 3);
+        let call = match &ctx[1] {
+            Message::Assistant(assistant) => assistant
+                .tool_calls()
+                .next()
+                .cloned()
+                .expect("回复里应有 tool_call"),
+            other => panic!("期望回复消息，实得 {other:?}"),
+        };
+        let result = ctx[2].results().next().expect("上下文里应有工具结果");
+        assert_eq!(result.call, call.id);
+        assert_eq!(result.name, call.function.name);
+        assert!(result.is_error);
+        assert!(result.content[0].as_text().unwrap().contains("取消"));
+    }
+
+    /// 每次工具调用都自动注入任务作用域与取消句柄。
+    #[tokio::test]
+    async fn 任务作用域与取消句柄注入工具上下文() {
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let seen_in_tool = seen.clone();
+        let tool = DynamicTool::new_with_context(
+            ToolName::new("inspect").unwrap(),
+            "检查上下文",
+            json!({"type": "object"}),
+            move |context: &mut ToolContext, _arguments: serde_json::Value| {
+                let seen = seen_in_tool.clone();
+                Box::pin(async move {
+                    let scope = context
+                        .require::<TaskScope>()
+                        .map_err(ToolExecutionError::from)?;
+                    let cancel = context
+                        .scope::<Cancel>()
+                        .ok_or_else(|| ToolExecutionError::other("缺少取消句柄"))?;
+                    *seen.lock().unwrap() = Some((scope, cancel.is_cancelled()));
+                    Ok(ToolOutput::text("ok"))
+                })
+            },
+        );
+        let scope = TaskScope::new()
+            .task_id("task-1")
+            .context_id("ctx-1")
+            .parent_task_id("parent")
+            .depth(2);
+        let cancel = Cancel::new();
+        let model = MockCompletionModel::from_stream_turns([
+            turn([MockStreamEvent::tool_call("call_1", "inspect", json!({}))]),
+            turn([MockStreamEvent::text("好")]),
+        ]);
+        let mut inference =
+            Inference::new(model, Context::from_messages([Message::user("看看")]).await)
+                .with_tools([tool])
+                .with_task_scope(scope.clone())
+                .with_cancel(cancel);
+
+        let run = inference.run().await.unwrap();
+        assert_eq!(run.end, End::Answer);
+        let (seen_scope, seen_cancelled) = seen.lock().unwrap().clone().expect("工具应被调用");
+        assert_eq!(seen_scope, scope);
+        assert!(!seen_cancelled);
+
+        // TaskScope 是 ContextValue，可以按 rig 的约定在 ToolContext 里往返。
+        let mut context = ToolContext::new();
+        context.insert(scope.clone()).unwrap();
+        assert_eq!(context.require::<TaskScope>().unwrap(), scope);
     }
 }

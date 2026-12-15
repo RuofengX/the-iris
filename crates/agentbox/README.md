@@ -1,0 +1,275 @@
+# agentbox
+
+`agentbox` 是 the-iris 的 rootless Podman 沙盒服务（原 toolbox，改名以避免与
+`iris-core::Toolbox` 混淆）。它按租户管理容器，以 MCP 服务器形式向智能体暴露
+`shell` 与 `fs_*` 工具；infer 的会话环境交给 agentbox。
+
+## 架构
+
+```text
+MCP 客户端 --stdio--> agentbox mcp --tenant <id>
+                          |  Unix 域套接字（0600），首行 JSON 前言 {"tenant":"<id>"}
+                          v
+                     agentbox serve
+                          |  bollard（Docker 兼容 API）
+                          v
+              用户 rootless podman.socket
+                          |
+        每租户一个容器 agentbox-<tenant>
+        宿主目录 ~/.agents/agentbox/workspaces/<tenant> --> /workspace
+```
+
+- `agentbox serve`：守护进程，监听 Unix 域套接字（权限 `0600`），按租户懒创建
+  容器，定时回收空闲容器，启动时按标签对账清理孤儿容器。
+- `agentbox mcp --tenant <id>`：stdio 代理。连接先向守护进程发送租户前言，守护
+  进程校验租户 id 后把这条 MCP 会话绑定到该租户；工具参数里没有租户选项，模型
+  无法选择或越权访问其他租户容器。
+
+## 用法
+
+```sh
+# 启用 rootless Podman 用户套接字（长期运行还需要 loginctl enable-linger <user>）
+systemctl --user enable --now podman.socket
+
+# 预先准备镜像（默认不自动拉取）
+podman pull docker.io/library/debian:12-slim
+
+# 启动守护进程；首次运行会生成默认配置
+agentbox serve
+
+# 另一个进程/客户端：把 stdio MCP 连接绑定到租户 alice
+agentbox mcp --tenant alice
+```
+
+配置路径：`--config <path>` 优先，其次 `XDG_CONFIG_HOME/iris/agentbox.toml`，
+缺省 `~/.config/iris/agentbox.toml`。文件不存在时按默认值生成。
+
+默认配置如下（`agentbox serve` 生成的 TOML 与之等价）：
+
+```toml
+podman_socket = "unix:///run/user/1000/podman/podman.sock" # 缺省由 XDG_RUNTIME_DIR/uid 推导
+image = "docker.io/library/debian:12-slim"
+allow_image_pull = false
+socket_path = "~/.agents/agentbox.sock"
+workspace_root = "~/.agents/agentbox/workspaces"
+idle_ttl_secs = 1800
+reaper_interval_secs = 60
+read_only_root = true
+network_mode = "none"
+selinux_relabel = true
+tmpfs_size_mb = 64
+
+[limits]
+memory_mb = 512
+cpus = 1.0
+pids_limit = 128
+nofile = 1024
+
+[shell]
+default_timeout_secs = 120
+max_timeout_secs = 600
+max_output_bytes = 32768
+max_session_buffer_bytes = 65536
+max_sessions = 16
+
+[fs]
+max_read_bytes = 262144
+max_write_bytes = 1048576
+max_list_entries = 1000
+max_read_lines = 2000
+```
+
+环境变量用 `AGENTBOX_` 前缀覆盖，嵌套用双下划线，例如：
+
+```sh
+AGENTBOX_PODMAN_SOCKET=unix:///run/user/1000/podman/podman.sock \
+AGENTBOX_IMAGE=docker.io/library/almalinux:10-minimal \
+AGENTBOX_NETWORK_MODE=none \
+AGENTBOX_LIMITS__MEMORY_MB=1024 \
+agentbox serve
+```
+
+### 镜像要求
+
+- 镜像需有 `/bin/sh`（`shell` 与 wrapper 依赖）。
+- 推荐带 `setsid`（util-linux 或 busybox）用于建立独立进程组，超时/取消/kill
+  时按进程组清理；缺失时退化为只杀记录的 pid。
+- 容器保活命令是 `sleep infinity`；镜像缺少 `sleep` 或 `sleep` 不支持 `infinity`
+  时需换成带 coreutils 的镜像。
+- 默认镜像 `docker.io/library/debian:12-slim` 满足以上要求；`almalinux:10-minimal`
+  等也可配置，但需自行确认镜像内命令。
+- 默认 `allow_image_pull = false`：本地缺少镜像时报错并提示先 `podman pull`，
+  避免守护进程静默访问网络。设为 `true` 才允许按需拉取。
+
+## 容器规格与安全默认
+
+容器规格全部由服务端按配置构造，模型不能传入镜像、挂载、特权参数或任意 Podman
+选项。默认值：
+
+- rootless Podman；`userns=keep-id`，以宿主 `uid:gid` 运行；
+- 根文件系统只读（`read_only_root = true`，可配置覆盖）；`/workspace` 是唯一
+  可写 bind 挂载（默认 `:rw,Z`，SELinux 重标记可用 `selinux_relabel` 关闭）；
+- `cap_drop = ["ALL"]`，`no-new-privileges`，不覆盖 seccomp（使用 Podman 默认
+  seccomp profile）；
+- 默认 `network_mode = "none"`。可配置为受控网络名（字母、数字、下划线、连字符、
+  点），但拒绝 `host` 与 `container:` 等共享用法；模型无法指定网络；
+- `/tmp` 与 `/run` 是受限 tmpfs：`/tmp` 使用 `noexec,nosuid,nodev`；
+- `memory_mb`、`cpus`、`pids_limit`、`nofile` 来自配置，分别映射到内存、
+  nano_cpus、pids 限制与 ulimit；
+- 容器带标签 `iris.agentbox.managed=true`、`iris.agentbox.tenant=<id>`、
+  `iris.agentbox.spec=<规格指纹>`；
+- 绝不把 `podman.socket`、宿主根目录或家目录挂进租户容器，也不提供 `--privileged`
+  或 `cap_add` 入口。
+
+> rootless Podman 是共享内核隔离，不是强安全边界；rootless 的资源配置还依赖
+> cgroups v2 与 systemd 控制器委托。需要抵御真正恶意的多租户代码时，应换用
+> microVM 等更强隔离方案。
+
+## 租户、容器与会话
+
+- **租户校验**：租户 id 必须以 ASCII 字母或数字开头，只允许 ASCII 字母、数字、
+  下划线和连字符，最长 48 字符；拒绝 `.`、`/`、空白与 `..`。租户 id 用于容器名
+  `agentbox-<tenant>`、标签、宿主工作目录名，避免路径穿越与标签注入。
+- **一租户一容器**：每租户宿主持久工作目录
+  `<workspace_root>/<tenant>`（权限 `0700`）挂到容器 `/workspace`；容器是易失
+  资源，工作目录是持久数据。配置变化（镜像、限制、网络、挂载等）会改变规格指纹，
+  下次使用时重建容器，工作目录保留。
+- **懒创建**：第一次工具调用时才确保容器存在；同一租户并发请求由生命周期锁
+  串行化，不会重复创建。
+- **空闲回收**：守护进程按 `reaper_interval_secs` 周期检查，超过 `idle_ttl_secs`
+  没有活跃 exec 且无工具调用的租户会被 stop + remove 容器，工作目录保留。前台
+  命令与运行中的后台会话都计入活跃。
+- **启动对账**：`serve` 启动时查询带管理标签的全部容器（含已停止）：租户标签
+  合法、容器名匹配且规格指纹与当前配置一致的容器被接管；其余带管理标签的孤儿
+  容器被删除。只处理带 `iris.agentbox.managed=true` 的容器，绝不碰宿主上其他
+  容器；同名但非 agentbox 管理的容器会报错拒绝接管/删除。
+- **会话表**：后台 shell 会话按租户放在守护进程状态里，同一租户的多个 MCP 连接
+  共享；不同租户互不可见。
+
+## MCP 工具
+
+工具失败统一返回 `CallToolResult::error` 文本（以「错误:」开头），参数非法会给出
+具体字段校验错误；工具参数结构使用 `deny_unknown_fields`，传入 `tenant` 等未知
+字段会直接报错。
+
+### `shell`
+
+在租户容器内通过 `podman exec`（bollard exec API）执行命令，工作目录 `/workspace`。
+
+- `action=run` 且默认 `mode=background`：立即返回会话名与提示。
+- `mode=foreground`（`timeout_secs`，默认 120，上限 600）：等待结束，返回退出码、
+  `标准输出:`、`标准错误:`。超时会在容器内按进程组杀掉命令并返回超时提示。
+- `action=output`：读会话输出尾部（默认最后 200 行，环形缓冲，默认 64 KiB）；
+  会话结束后附带退出码状态行。
+- `action=send`：写标准输入；默认自动补换行，`raw=true` 按原样写入。
+- `action=kill`：按 pid 文件杀掉容器内进程组并移除会话。
+- `action=list`：列出会话、类型与状态（`running` / `exited(code)`）。
+
+实现细节：每条命令由 wrapper 启动，wrapper 在容器 `/tmp/agentbox-<pid>-<n>/pid`
+记录 pid/pgid，并优先用 `setsid -w` 建立独立进程组（进程退出码由 setsid 透传）。
+前台超时与调用取消（`KillGuard` 析构时异步触发）都会尽力在容器内终止该进程组，
+避免后台进程泄漏。后台会话结束时通过 `inspect_exec` 取退出码。
+
+### `fs_*`
+
+所有 fs 工具只能访问工作目录 `/workspace`（即宿主上的租户工作目录），不是任意
+容器系统文件访问工具。路径参数只允许相对路径，也接受 `/workspace/...` 前缀；
+绝对路径出界、`..`、NUL 会被拒绝。
+
+- `fs_read`：`path`、可选 `offset`/`limit`、`encoding=auto|text|base64`。文本按行
+  切片（`offset` 行偏移，默认 0；`limit` 行数，默认 200）；二进制自动或显式按
+  base64 返回（`offset`/`limit` 为字节）。单次最多读取 `max_read_bytes`。
+- `fs_write`：`path`、`content`、可选 `encoding=utf8|base64`。自动创建父目录；
+  默认编码 UTF-8；拒绝写入符号链接或目录；单次上限 `max_write_bytes`。
+- `fs_edit`：`path`、`old_string`、`new_string`、可选 `replace_all`。默认要求
+  `old_string` 唯一匹配，否则报错；只编辑 UTF-8 文本。
+- `fs_list`：`path`（默认 `.`）、`recursive`（默认 false）、`max_depth`（默认
+  1/递归 3，最大 16）。不跟随符号链接；结果受 `max_list_entries` 限制并标记
+  `truncated`。
+- `fs_stat`：返回 `kind`、`size`、`symlink`；符号链接会校验目标不逃逸工作目录。
+- `fs_mkdir`：自动建父目录；已存在的目录返回 `created=false`。
+- `fs_remove`：删除文件/目录；非空目录必须显式 `recursive=true`；不能删除工作
+  目录本身；符号链接只删除链接本身。
+
+安全实现路径：宿主工作目录由每租户的 bind mount 与容器 `/workspace` 共享，
+fs 工具直接操作该宿主目录，而不是走 Podman archive API（避免 tar 历史安全问题
+与整目录传输开销，也与 `docs/research/toolbox.md` 推荐的 v1 主路径一致）。路径
+校验先在语法层拒绝 `..`、出界绝对路径与 NUL，再对已存在路径做 `canonicalize`
+并要求仍在工作目录内；写入/创建/删除时对最近已存在祖先做同样检查，并额外拒绝
+通过最终符号链接写入。删除符号链接只删除链接本身。
+
+## 测试
+
+默认测试不依赖 Podman、容器或网络，使用内存 mock 后端、真实宿主临时目录（验证
+文件与符号链接行为）以及 rmcp duplex / Unix 套接字传输：
+
+```sh
+cargo test -p agentbox
+```
+
+覆盖：租户校验、配置解析与环境变量覆盖、容器规格安全默认（纯函数检查创建
+body）、容器生命周期（懒创建、复用、TTL 回收、活跃 exec 保护、孤儿对账、非管理
+容器保护、退出停止）、shell 参数校验与前后台会话管理（mock exec 输出/输入/kill、
+超时 kill、取消守卫）、fs 拒绝穿越与符号链接逃逸、大小限制、base64 往返、MCP 工具
+调用与错误文本、租户隔离（处理器绑定、文件与会话互不可见、拒绝 tenant 参数）、
+Unix 套接字权限与连接前言校验、stdio 代理桥接。
+
+真实 Podman 集成测试标记为 `#[ignore]`，需要本机 rootless Podman 套接字和已预载
+的镜像（不拉取、不访问网络）。先确保 `podman.socket` 可用并预载镜像，再运行：
+
+```sh
+podman pull docker.io/library/debian:12-slim
+cargo test -p agentbox -- --ignored
+
+# 指定套接字或镜像：
+AGENTBOX_TEST_PODMAN_SOCKET=unix:///run/user/1000/podman/podman.sock \
+AGENTBOX_TEST_IMAGE=docker.io/library/debian:12-slim \
+cargo test -p agentbox -- --ignored --nocapture
+```
+
+该测试用真实容器验证前台 shell、后台会话输出与 kill、fs 读写，并在结束时删除
+容器；如果中途 panic，可能残留 `agentbox-it-<pid>` 容器，需要手工 `podman rm -f`。
+
+## 复用与自研边界
+
+- MCP 协议、服务端 `ServerHandler`、stdio/AsyncRw 传输：复用官方 `rmcp`；服务端
+  骨架照搬 khala 的 Unix 套接字多连接 + stdio 代理模式。
+- 容器 API：复用 `bollard` 0.22（Docker 兼容层，连接时协商 API 版本）和
+  `bollard` 的 exec/create/inspect/list/remove 类型；不自造模型或 Podman 客户端。
+- 配置：复用 `figment` + `toml`（与 iris-core 一致的环境变量覆盖方式）；
+  base64 用 `base64`，指纹用 `sha2`。
+- 自研部分仅为项目独有编排：租户校验、容器规格与标签/指纹、生命周期与对账、
+  空闲回收、shell wrapper 与会话表、fs 路径校验、MCP 工具分发。未自造 JSON-RPC
+  服务器或终端屏幕模拟。
+
+## 已知限制与待确认点
+
+1. **隔离强度**：rootless Podman 共享内核，适合作为单用户沙盒；恶意多租户需要
+   microVM 等更强边界。
+2. **租户粒度**：当前租户 = 一个容器 + 一个工作目录；同租户多个 agent/会话共享
+   fs 与进程，彼此不隔离。租户应代表用户、会话还是 agent 仍待确认。
+3. **镜像与软件清单**：默认 `debian:12-slim`；`almalinux:10-minimal` 等需确认
+   `/bin/sh`、`sleep infinity` 与 `setsid` 是否可用。镜像更新时需预载或允许拉取。
+4. **网络策略**：默认完全断网；可配置单个受控网络名，但没有 per-tenant 网络
+  allowlist/代理，也没有密钥注入机制。默认断网与受控出网策略待确认。
+5. **cgroups 委托**：rootless 默认通常只委托 `memory`/`pids`；要让 `cpus`、IO
+  限制生效，需要在宿主机为用户 systemd 配置 `Delegate=`，上线前用 `podman info`
+   验证。
+6. **SELinux `:Z`**：默认开启以适配 Fedora bootc；非 SELinux 主机或宿主目录不
+   希望被重标记时设 `selinux_relabel = false`。
+7. **fs 并发与 TOCTOU**：`canonicalize` 校验与后续文件操作之间存在同一用户下的
+   竞态窗口（容器内进程可同时改符号链接）；这是本地单用户沙盒的已知残留风险。
+   更强实现可在后续改用 `openat2`/`RESOLVE_BENEATH` 或容器内 helper。
+8. **大文件读取**：`fs_read` 单次从文件开头读取最多 `max_read_bytes` 字节；
+   `offset`/`limit` 在本次读取窗口内生效，超过上限的文件会被截断并标记
+   `truncated_by_size`，无法跳到窗口之后的尾部。
+9. **守护进程重启**：优雅退出会停止已知租户容器（保留容器与工作目录，下次启动
+   对账接管）；异常崩溃时容器和其中后台进程可能继续运行，下次启动对账会接管或
+   清理容器，内存中的会话表丢失。
+10. **Podman API 兼容性**：默认单测只用 mock；真实 Podman 的 exec 流、archive
+    之外的路径、资源限制、`userns=keep-id` 与网络模式需在目标 Podman/bootc 上
+    跑 `#[ignore]` 集成测试确认。
+11. **传输与鉴权**：只提供本地 Unix 套接字（0600）+ stdio 代理，没有 Streamable
+    HTTP、多用户鉴权或 OAuth；连接前言的租户绑定是内部协议，不是外部公开协议。
+12. **持久化**：未使用 SQLite；状态由 Podman 标签 + 宿主工作目录派生。快照/
+    备份工作目录、删除租户、磁盘配额尚未实现。

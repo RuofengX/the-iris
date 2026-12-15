@@ -1,27 +1,52 @@
-//! 配置：TOML 文件加环境变量覆盖。
+//! 配置：多来源 TOML 加环境变量覆盖。
 //!
 //! 本模块不携带默认配置文件，只提供按路径读取的接口。要不要生成文件、
 //! 生成到哪里，由调用方决定。
 //!
-//! 环境变量用 `IRIS_` 前缀，层级用双下划线，例如：
+//! 优先级从低到高：
+//! 1. 代码默认值；
+//! 2. `/usr/share/iris/config.toml`（镜像自带）；
+//! 3. `/etc/iris/config.toml`（机器本地）；
+//! 4. 用户配置（如 `~/.config/iris/config.toml`）；
+//! 5. `/proc/cmdline` 里的 `irisos.*` 启动参数；
+//! 6. `IRIS_*` 环境变量。
+//!
+//! 环境变量层级用双下划线，例如：
 //! - `IRIS_PROVIDER__MODEL`
 //! - `IRIS_PROVIDERS__FAST__MODEL`
 //! - `IRIS_AGENT__MAX_STEPS`
 //! - `IRIS_DAEMON__SOCKET_PATH`
 //! - `IRIS_STORAGE__CHATS_DIR`
 //!
-//! 优先级：环境变量高于文件。
+//! 内核启动参数用 `irisos.` 前缀，`.` 分隔配置路径，例如
+//! `irisos.provider.model=deepseek-chat` 映射到 `provider.model`；
+//! `irisos.providers.fast.model=...` 映射到 `providers.fast.model`。
+//! 只接受简单安全值字符；含 `key`/`secret`/`token` 等字样的段直接被拒绝，
+//! 密钥不得写进全员可读的启动参数。
+//!
+//! 模型密钥不写入配置或日志：支持 `api_key_file`、`IRIS_API_KEY_FILE`、
+//! `$CREDENTIALS_DIRECTORY/iris-infer-api-key` 与 `api_key_env` 指名的环境变量。
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use figment::Figment;
 use figment::providers::{Env, Format, Toml};
+use figment::value::{Dict, Value as FigmentValue};
+use figment::{Figment, Metadata, Profile, Provider as FigmentProvider};
 use rig_core::DynModel;
 use rig_core::operation::Completion;
 use rig_core::providers::openai::OpenAIConfig;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+/// 镜像自带的配置文件路径，优先级高于默认值，低于机器本地配置。
+pub const SYSTEM_SHARE_CONFIG: &str = "/usr/share/iris/config.toml";
+/// 机器本地的系统配置文件路径。
+pub const SYSTEM_CONFIG: &str = "/etc/iris/config.toml";
+/// 内核命令行文件路径。
+pub const KERNEL_CMDLINE: &str = "/proc/cmdline";
+/// systemd 凭证目录里的默认密钥文件名。
+pub const DEFAULT_CREDENTIAL_NAME: &str = "iris-infer-api-key";
 
 /// 配置加载失败。
 #[derive(Debug, Error)]
@@ -69,12 +94,13 @@ pub struct Provider {
     pub base_url: Option<String>,
     /// 从哪个环境变量读密钥。
     pub api_key_env: String,
+    /// 密钥文件路径或凭证名。留空时按 [`Provider::api_key`] 的顺序查找。
+    ///
+    /// 带路径分隔符时作为文件路径（支持 `~`）；裸名字在
+    /// `$CREDENTIALS_DIRECTORY` 下查找。
+    pub api_key_file: Option<String>,
     /// 单次请求上限，秒。
     pub timeout_secs: u64,
-    /// 模型的上下文窗口，单位 token。
-    ///
-    /// 只在 rig 的目录里查不到这个模型时才用。查得到就以目录为准。
-    pub context_window: u64,
 }
 
 impl Default for Provider {
@@ -83,18 +109,83 @@ impl Default for Provider {
             model: String::new(),
             base_url: None,
             api_key_env: "OPENAI_API_KEY".to_string(),
+            api_key_file: None,
             timeout_secs: 120,
-            context_window: 128_000,
         }
     }
 }
 
 impl Provider {
-    /// 生效的密钥。从 `api_key_env` 指名的环境变量读。
+    /// 生效的密钥。
+    ///
+    /// 优先级从高到低，空内容或读不到的文件自动跳过：
+    /// 1. 本配置的 `api_key_file`（带路径分隔符按路径读并展开 `~`，裸名字在
+    ///    `$CREDENTIALS_DIRECTORY` 下找）；
+    /// 2. 环境变量 `IRIS_API_KEY_FILE` 指名的文件（同样规则）；
+    /// 3. `$CREDENTIALS_DIRECTORY/iris-infer-api-key`（systemd 凭证约定名）；
+    /// 4. `api_key_env` 指名的环境变量。
+    ///
+    /// 文件优先于环境变量：systemd 凭证只对服务进程可读，适合长期部署；环境变量
+    /// 保留给开发与旧调用方。密钥不进日志，也不允许从内核命令行设置。
     pub fn api_key(&self) -> Option<String> {
-        std::env::var(&self.api_key_env)
-            .ok()
-            .filter(|key| !key.trim().is_empty())
+        self.api_key_file
+            .as_deref()
+            .and_then(read_key_spec)
+            .or_else(|| {
+                std::env::var("IRIS_API_KEY_FILE")
+                    .ok()
+                    .as_deref()
+                    .and_then(read_key_spec)
+            })
+            .or_else(read_default_credential)
+            .or_else(|| {
+                let name = self.api_key_env.trim();
+                if name.is_empty() {
+                    return None;
+                }
+                std::env::var(name).ok().and_then(non_empty)
+            })
+    }
+}
+
+/// 按文件规格读密钥：带路径分隔符的当路径，裸名字在凭证目录下找。
+fn read_key_spec(spec: &str) -> Option<String> {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return None;
+    }
+    let path = if spec.contains('/') || spec.contains('\\') {
+        expand_home(spec)
+    } else {
+        let dir = std::env::var_os("CREDENTIALS_DIRECTORY")?;
+        if dir.is_empty() {
+            return None;
+        }
+        PathBuf::from(dir).join(spec)
+    };
+    read_key_file(&path)
+}
+
+/// 读 systemd credentials 目录里的默认密钥文件。
+fn read_default_credential() -> Option<String> {
+    let dir = std::env::var_os("CREDENTIALS_DIRECTORY")?;
+    if dir.is_empty() {
+        return None;
+    }
+    read_key_file(&PathBuf::from(dir).join(DEFAULT_CREDENTIAL_NAME))
+}
+
+fn read_key_file(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    non_empty(text)
+}
+
+fn non_empty(text: String) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
     }
 }
 
@@ -212,25 +303,46 @@ pub enum ModelError {
     #[error("模型引用缺少模型名。请写 `模型名` 或 `provider/模型名`，或在配置里设置 model。")]
     MissingModel,
 
-    /// 密钥环境变量没设。
-    #[error("缺少密钥。请设置环境变量 {env}（{provider} 的 api_key_env）。")]
+    /// 密钥环境变量、文件与 systemd 凭证都没找到。
+    #[error(
+        "缺少密钥。请配置 {provider} 的 api_key_file、IRIS_API_KEY_FILE 或 $CREDENTIALS_DIRECTORY/{credential} 凭证，或设置环境变量 {env}。"
+    )]
     MissingKey {
         /// 选中的 provider 在配置里的位置。
         provider: String,
         /// 密钥环境变量名。
         env: String,
+        /// 默认 systemd 凭证名。
+        credential: String,
     },
 }
 
 impl Config {
-    /// 读一个配置文件。文件值在前，环境变量覆盖在后。
-    ///
-    /// 环境变量用 `IRIS_` 前缀，层级用双下划线，例如
-    /// `IRIS_PROVIDER__MODEL=deepseek-chat`。
+    /// 读配置。优先级从低到高：默认值 < `/usr/share/iris/config.toml` <
+    /// `/etc/iris/config.toml` < 给定用户配置 < `/proc/cmdline` 的 `irisos.*` <
+    /// `IRIS_*` 环境变量。缺失的文件跳过。
     pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
-        let figment = Figment::new()
-            .merge(Toml::file(path))
-            .merge(Env::prefixed("IRIS_").split("__"));
+        Self::load_sources(&ConfigSources::standard(path))
+    }
+
+    /// 按给定的全部来源加载配置。测试可以注入临时文件路径与命令行字符串，
+    /// 不依赖真实 `/proc/cmdline`。
+    pub fn load_sources(sources: &ConfigSources) -> Result<Self, ConfigError> {
+        let mut figment = Figment::new();
+        for path in [&sources.share, &sources.system]
+            .into_iter()
+            .chain(sources.user.iter())
+        {
+            // figment 的 Toml::file 对不存在的文件给空字典，不报错。
+            figment = figment.merge(Toml::file(path));
+        }
+        let cmdline = parse_kernel_cmdline(&sources.cmdline);
+        if !cmdline.is_empty() {
+            figment = figment.merge(CmdlineProvider(cmdline));
+        }
+        if sources.env {
+            figment = figment.merge(Env::prefixed("IRIS_").split("__"));
+        }
         figment
             .extract()
             .map_err(|error| ConfigError::Figment(error.to_string()))
@@ -260,7 +372,7 @@ impl Config {
         Ok(toml::to_string_pretty(self)?)
     }
 
-    /// 生效的密钥。从默认 provider 的 `api_key_env` 指名的环境变量读。
+    /// 生效的密钥。按默认 provider 的 [`Provider::api_key`] 规则查找。
     pub fn api_key(&self) -> Option<String> {
         self.provider.api_key()
     }
@@ -316,7 +428,7 @@ impl Config {
     /// 按模型引用构造 rig 的模型客户端。
     ///
     /// 所有 provider 都按 OpenAI 兼容协议连接，与 `irish` 的建法一致。
-    /// 只构造客户端，不发网络请求；密钥从所选 provider 的 `api_key_env` 读。
+    /// 只构造客户端，不发网络请求；密钥按所选 provider 的 [`Provider::api_key`] 读。
     pub fn build_model(&self, model: &str) -> Result<DynModel<Completion>, ModelError> {
         let resolved = self.resolve_model(model)?;
         let key = resolved
@@ -325,6 +437,7 @@ impl Config {
             .ok_or_else(|| ModelError::MissingKey {
                 provider: resolved.provider_label(),
                 env: resolved.config.api_key_env.clone(),
+                credential: DEFAULT_CREDENTIAL_NAME.to_string(),
             })?;
 
         let mut openai = OpenAIConfig::new(key);
@@ -380,6 +493,151 @@ impl Config {
     }
 }
 
+/// 配置来源。优先级从低到高：`share` < `system` < `user` < `cmdline` < 环境变量。
+#[derive(Debug, Clone)]
+pub struct ConfigSources {
+    /// 镜像自带配置，默认 [`SYSTEM_SHARE_CONFIG`]。
+    pub share: PathBuf,
+    /// 机器本地系统配置，默认 [`SYSTEM_CONFIG`]。
+    pub system: PathBuf,
+    /// 用户配置；`None` 表示没有。
+    pub user: Option<PathBuf>,
+    /// 内核命令行原始文本。
+    pub cmdline: String,
+    /// 是否读取 `IRIS_*` 环境变量。
+    pub env: bool,
+}
+
+impl ConfigSources {
+    /// 标准来源链：系统配置 + 给定用户配置 + `/proc/cmdline` + 环境变量。
+    pub fn standard(user: impl AsRef<Path>) -> Self {
+        Self {
+            share: PathBuf::from(SYSTEM_SHARE_CONFIG),
+            system: PathBuf::from(SYSTEM_CONFIG),
+            user: Some(user.as_ref().to_path_buf()),
+            cmdline: read_kernel_cmdline(),
+            env: true,
+        }
+    }
+}
+
+/// 读 `/proc/cmdline` 文本。文件不存在或读不到时返回空串（非 Linux 环境）。
+pub fn read_kernel_cmdline() -> String {
+    std::fs::read_to_string(KERNEL_CMDLINE).unwrap_or_default()
+}
+
+/// 解析内核命令行原始文本里的 `irisos.*` 配置项，返回配置路径到值的映射。
+///
+/// - 只接受 `irisos.<路径>=<值>`；路径用 `.` 分段，每段限 ASCII 字母、数字、
+///   `_`、`-`，统一转小写；
+/// - 值只允许 `[A-Za-z0-9._:/@?&=+%-~,]`，拒绝空白、引号、反斜杠、换行等；
+/// - 任何含 `key`/`secret`/`token`/`password`/`credential` 的段都拒绝，
+///   包括 `api_key_env`（密钥环境变量名请写进配置文件）；
+/// - 参数之间用空格分隔；非法参数静默跳过；同名参数后者覆盖前者。
+///
+/// 这个函数只吃字符串，不读真实 `/proc/cmdline`，方便单测。
+pub fn parse_kernel_cmdline(raw: &str) -> BTreeMap<String, String> {
+    let mut values = BTreeMap::new();
+    let trimmed = raw.trim_end_matches(['\n', '\r']);
+    for token in trimmed.split(' ') {
+        let Some(rest) = token.strip_prefix("irisos.") else {
+            continue;
+        };
+        let Some((path, value)) = rest.split_once('=') else {
+            continue;
+        };
+        if path.is_empty() || value.is_empty() || !valid_cmdline_value(value) {
+            continue;
+        }
+        let mut segments = Vec::new();
+        let mut valid = true;
+        for segment in path.split('.') {
+            if !valid_config_segment(segment) || sensitive_segment(segment) {
+                valid = false;
+                break;
+            }
+            segments.push(segment.to_ascii_lowercase());
+        }
+        if !valid {
+            continue;
+        }
+        values.insert(segments.join("."), value.to_string());
+    }
+    values
+}
+
+/// 配置路径转成对应的环境变量名，例如 `provider.model` -> `IRIS_PROVIDER__MODEL`。
+pub fn config_path_to_env(path: &str) -> String {
+    let upper = path
+        .split('.')
+        .map(str::to_ascii_uppercase)
+        .collect::<Vec<_>>()
+        .join("__");
+    format!("IRIS_{upper}")
+}
+
+fn valid_config_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+}
+
+/// 拒绝看起来像密钥的配置段；宁可少接一个字段，也不让密钥进全员可读的 cmdline。
+fn sensitive_segment(segment: &str) -> bool {
+    let lower = segment.to_ascii_lowercase();
+    ["key", "secret", "token", "password", "credential"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
+fn valid_cmdline_value(value: &str) -> bool {
+    value.chars().all(|ch| {
+        ch.is_ascii_alphanumeric()
+            || matches!(
+                ch,
+                '.' | '_' | '-' | ':' | '/' | '@' | '?' | '&' | '=' | '+' | '%' | ',' | '~'
+            )
+    })
+}
+
+/// Figment 提供方：把解析好的 `irisos.*` 覆盖项按配置路径嵌套成字典。
+struct CmdlineProvider(BTreeMap<String, String>);
+
+impl FigmentProvider for CmdlineProvider {
+    fn metadata(&self) -> Metadata {
+        Metadata::named("kernel cmdline irisos.*")
+    }
+
+    fn data(&self) -> Result<figment::value::Map<Profile, Dict>, figment::Error> {
+        let mut dict = Dict::new();
+        for (path, value) in &self.0 {
+            let parsed: FigmentValue = match value.parse() {
+                Ok(value) => value,
+                Err(never) => match never {},
+            };
+            let nested = figment::util::nest(path, parsed)
+                .into_dict()
+                .expect("配置路径非空，必能嵌套成字典");
+            merge_dict(&mut dict, nested);
+        }
+        Ok(Profile::Default.collect(dict))
+    }
+}
+
+fn merge_dict(target: &mut Dict, source: Dict) {
+    for (key, value) in source {
+        match (target.get_mut(&key), value) {
+            (Some(FigmentValue::Dict(_, existing)), FigmentValue::Dict(_, incoming)) => {
+                merge_dict(existing, incoming);
+            }
+            (_, value) => {
+                target.insert(key, value);
+            }
+        }
+    }
+}
+
 /// 把开头的 `~` 换成家目录。
 pub fn expand_home(path: &str) -> std::path::PathBuf {
     // 只为几行代码引依赖不划算，这里自己处理 `~` 与 `~/`。
@@ -430,6 +688,7 @@ mod tests {
         assert_eq!(config.agent.backoff_secs, 5);
         assert!(config.system_prompt().is_none());
         assert!(config.mcp.servers.is_empty());
+        assert!(config.provider.api_key_file.is_none());
     }
 
     #[test]
@@ -688,8 +947,12 @@ model_concurrency = 3
 
         let env = "IRIS_TEST_MISSING_PROVIDER_KEY";
         // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+        let saved_credentials = std::env::var_os("CREDENTIALS_DIRECTORY");
+        let saved_key_file = std::env::var_os("IRIS_API_KEY_FILE");
         unsafe {
             std::env::remove_var(env);
+            std::env::remove_var("CREDENTIALS_DIRECTORY");
+            std::env::remove_var("IRIS_API_KEY_FILE");
         }
         config.providers.insert(
             "fast".to_string(),
@@ -705,6 +968,7 @@ model_concurrency = 3
             ModelError::MissingKey {
                 provider,
                 env: name,
+                ..
             } => {
                 assert_eq!(provider, "providers.fast");
                 assert_eq!(name, env);
@@ -726,6 +990,14 @@ model_concurrency = 3
         // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
         unsafe {
             std::env::remove_var(env);
+            match saved_credentials {
+                Some(value) => std::env::set_var("CREDENTIALS_DIRECTORY", value),
+                None => std::env::remove_var("CREDENTIALS_DIRECTORY"),
+            }
+            match saved_key_file {
+                Some(value) => std::env::set_var("IRIS_API_KEY_FILE", value),
+                None => std::env::remove_var("IRIS_API_KEY_FILE"),
+            }
         }
         if let Err(error) = built {
             panic!("构造失败: {error}");
@@ -785,5 +1057,232 @@ model_concurrency = 3
         assert_eq!(config.providers["fast"].model, "b");
         assert_eq!(config.daemon.max_graphs, 7);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn 内核启动参数解析与映射() {
+        let raw = "quiet irisos.provider.model=deepseek-chat \
+            irisos.providers.fast.model=fast-chat \
+            irisos.provider.base_url=https://api.example.com/v1 \
+            irisos.provider.timeout_secs=60 loglevel=7\n";
+        let parsed = parse_kernel_cmdline(raw);
+        assert_eq!(
+            parsed.get("provider.model").map(String::as_str),
+            Some("deepseek-chat")
+        );
+        assert_eq!(
+            parsed.get("providers.fast.model").map(String::as_str),
+            Some("fast-chat")
+        );
+        assert_eq!(
+            parsed.get("provider.base_url").map(String::as_str),
+            Some("https://api.example.com/v1")
+        );
+        assert_eq!(
+            parsed.get("provider.timeout_secs").map(String::as_str),
+            Some("60")
+        );
+        assert_eq!(config_path_to_env("provider.model"), "IRIS_PROVIDER__MODEL");
+        assert_eq!(
+            config_path_to_env("providers.fast.model"),
+            "IRIS_PROVIDERS__FAST__MODEL"
+        );
+    }
+
+    #[test]
+    fn 危险值与密钥段被拒绝() {
+        for raw in [
+            "irisos.provider.model=\"deepseek chat\"",
+            "irisos.provider.model=deep\\seek",
+            "irisos.provider.model=a'b",
+            "irisos.provider.model=sk-abc\nirisos.provider.base_url=x",
+            "irisos.provider.model=a\tb",
+            "irisos.provider.api_key=sk-1",
+            "irisos.provider.api_key_env=OPENAI_API_KEY",
+            "irisos.auth.token=abc",
+            "irisos.provider.secret=x",
+            "irisos.provider.password=x",
+            "irisos.provider.credential=x",
+            "irisos.provider.model=",
+            "irisos..model=x",
+            "irisos.provider/model=x",
+        ] {
+            let parsed = parse_kernel_cmdline(raw);
+            assert!(parsed.is_empty(), "{raw:?} 应被拒绝，实得 {parsed:?}");
+        }
+    }
+
+    #[test]
+    fn 配置优先级链() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let share = temp_config_path("priority-share");
+        let system = temp_config_path("priority-system");
+        let user = temp_config_path("priority-user");
+        std::fs::write(
+            &share,
+            "[provider]\nmodel = \"share-model\"\nbase_url = \"https://share.example.com\"\ntimeout_secs = 30\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &system,
+            "[provider]\nmodel = \"system-model\"\n[daemon]\nmax_graphs = 4\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &user,
+            "[provider]\nmodel = \"user-model\"\n[daemon]\nmax_graphs = 6\n",
+        )
+        .unwrap();
+
+        let sources = ConfigSources {
+            share: share.clone(),
+            system: system.clone(),
+            user: Some(user.clone()),
+            cmdline: "quiet irisos.provider.model=cmdline-model \
+                irisos.daemon.max_graphs=7 irisos.provider.api_key=leak"
+                .to_string(),
+            env: false,
+        };
+        let config = Config::load_sources(&sources).unwrap();
+        assert_eq!(
+            config.provider.model, "cmdline-model",
+            "cmdline 高于用户配置"
+        );
+        assert_eq!(
+            config.provider.base_url.as_deref(),
+            Some("https://share.example.com")
+        );
+        assert_eq!(config.provider.timeout_secs, 30);
+        assert_eq!(config.daemon.max_graphs, 7);
+        assert!(
+            config.provider.api_key_file.is_none(),
+            "密钥类 cmdline 被拒绝"
+        );
+
+        // 没有命令行时：用户配置覆盖 /etc，/etc 覆盖 /usr/share。
+        let without_cmdline = ConfigSources {
+            cmdline: String::new(),
+            ..sources.clone()
+        };
+        let config = Config::load_sources(&without_cmdline).unwrap();
+        assert_eq!(config.provider.model, "user-model");
+        assert_eq!(config.daemon.max_graphs, 6);
+
+        let only_system = ConfigSources {
+            user: None,
+            ..without_cmdline.clone()
+        };
+        let config = Config::load_sources(&only_system).unwrap();
+        assert_eq!(config.provider.model, "system-model");
+        assert_eq!(config.daemon.max_graphs, 4);
+
+        // 环境变量最高：覆盖 cmdline。
+        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+        unsafe {
+            std::env::set_var("IRIS_PROVIDER__MODEL", "env-model");
+            std::env::set_var("IRIS_DAEMON__MAX_GRAPHS", "9");
+        }
+        let with_env = ConfigSources {
+            env: true,
+            ..sources.clone()
+        };
+        let config = Config::load_sources(&with_env).unwrap();
+        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+        unsafe {
+            std::env::remove_var("IRIS_PROVIDER__MODEL");
+            std::env::remove_var("IRIS_DAEMON__MAX_GRAPHS");
+        }
+        assert_eq!(config.provider.model, "env-model");
+        assert_eq!(config.daemon.max_graphs, 9);
+        assert_eq!(config.provider.timeout_secs, 30);
+
+        let _ = std::fs::remove_file(&share);
+        let _ = std::fs::remove_file(&system);
+        let _ = std::fs::remove_file(&user);
+    }
+
+    #[test]
+    fn 密钥文件与凭证优先级() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let key_env = "IRIS_TEST_KEY_FILE_CHAIN";
+        let saved_dir = std::env::var_os("CREDENTIALS_DIRECTORY");
+        let saved_file = std::env::var_os("IRIS_API_KEY_FILE");
+        let saved_key = std::env::var_os(key_env);
+
+        let explicit = temp_config_path("key-explicit");
+        let env_file = temp_config_path("key-env-file");
+        std::fs::write(&explicit, "file-key\n").unwrap();
+        std::fs::write(&env_file, "envfile-key\n").unwrap();
+        let cred_dir = temp_config_path("cred-dir");
+        std::fs::create_dir_all(&cred_dir).unwrap();
+        std::fs::write(cred_dir.join(DEFAULT_CREDENTIAL_NAME), "cred-key\n").unwrap();
+
+        let provider = Provider {
+            api_key_env: key_env.to_string(),
+            api_key_file: Some(explicit.display().to_string()),
+            ..Provider::default()
+        };
+        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+        unsafe {
+            std::env::set_var(key_env, "env-key");
+            std::env::set_var("IRIS_API_KEY_FILE", &env_file);
+            std::env::set_var("CREDENTIALS_DIRECTORY", &cred_dir);
+        }
+        assert_eq!(provider.api_key().as_deref(), Some("file-key"));
+
+        let no_file = Provider {
+            api_key_file: None,
+            ..provider.clone()
+        };
+        assert_eq!(no_file.api_key().as_deref(), Some("envfile-key"));
+        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+        unsafe {
+            std::env::remove_var("IRIS_API_KEY_FILE");
+        }
+        assert_eq!(no_file.api_key().as_deref(), Some("cred-key"));
+
+        let bare = Provider {
+            api_key_file: Some(DEFAULT_CREDENTIAL_NAME.to_string()),
+            ..provider.clone()
+        };
+        assert_eq!(bare.api_key().as_deref(), Some("cred-key"));
+
+        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+        unsafe {
+            std::env::remove_var("CREDENTIALS_DIRECTORY");
+        }
+        assert_eq!(no_file.api_key().as_deref(), Some("env-key"));
+        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+        unsafe {
+            std::env::remove_var(key_env);
+        }
+        assert_eq!(no_file.api_key(), None);
+
+        // build_model 同样能用 file 凭据。
+        let mut config = Config::default();
+        config.provider.model = "file-model".to_string();
+        config.provider.api_key_file = Some(explicit.display().to_string());
+        config.provider.api_key_env = "IRIS_TEST_KEY_ABSENT".to_string();
+        assert!(config.build_model("file-model").is_ok());
+
+        // 恢复环境。
+        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+        unsafe {
+            match saved_dir {
+                Some(value) => std::env::set_var("CREDENTIALS_DIRECTORY", value),
+                None => std::env::remove_var("CREDENTIALS_DIRECTORY"),
+            }
+            match saved_file {
+                Some(value) => std::env::set_var("IRIS_API_KEY_FILE", value),
+                None => std::env::remove_var("IRIS_API_KEY_FILE"),
+            }
+            match saved_key {
+                Some(value) => std::env::set_var(key_env, value),
+                None => std::env::remove_var(key_env),
+            }
+        }
+        let _ = std::fs::remove_file(&explicit);
+        let _ = std::fs::remove_file(&env_file);
+        let _ = std::fs::remove_dir_all(&cred_dir);
     }
 }

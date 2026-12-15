@@ -1,0 +1,21 @@
+[package]
+name = "agentbox"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+async-trait = "0.1"
+base64 = "0.22"
+bollard.workspace = true
+clap.workspace = true
+figment.workspace = true
+futures.workspace = true
+libc = "0.2"
+rmcp = { workspace = true, features = ["macros", "server", "transport-async-rw", "transport-io"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true

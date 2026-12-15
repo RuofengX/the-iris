@@ -35,8 +35,8 @@ pub fn build_prompt(tools: &[DynamicTool]) -> String {
 
     if tools.iter().any(|tool| tool.name().as_str() == "shell") {
         text.push_str(
-            "- shell 的 mode 取 foreground 时等命令结束；长期运行的程序取 background 或 terminal，\
-             再用 output、send、kill 操作会话。\n",
+            "- shell 的 mode 默认是 background，action=run 启动后立刻返回；需要等结果时才用 foreground（带超时），\
+             之后用 output、send、kill 操作会话。\n",
         );
     }
 

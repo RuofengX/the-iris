@@ -1,21 +1,26 @@
 [workspace]
 resolver = "3"
-members = ["crates/iris-core", "crates/irish", "crates/khala"]
+members = ["crates/iris-core", "crates/irish", "crates/khala", "crates/infer", "crates/skill", "crates/agentbox"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-# rig 0.46 的下限。系统 rustc 是 1.96，所以要进 nix devShell。
+# rig 0.47 的下限。系统 rustc 是 1.96，所以要进 nix devShell。
 rust-version = "1.97.1"
 
 [workspace.dependencies]
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
-rig-core = { version = "0.46", default-features = false, features = ["reqwest", "rustls"] }
+rig-core = { version = "0.47.2", default-features = false, features = ["reqwest", "rustls"] }
+rig-memory = "0.47.2"
+rig-sqlite = { version = "0.47.2", features = ["memory"] }
+rig-a2a = "0.47.14"
+a2a-lf = "0.4.3"
+a2a-server-lf = "0.6.0"
+a2a-client-lf = "0.3.0"
 ratatui = { version = "0.30", features = ["scrolling-regions"] }
 crossterm = "0.29"
 tui-markdown = { version = "0.3", default-features = false }
-pty-process = { version = "0.5", features = ["async"] }
-vt100 = "0.18"
+
 rmcp = { version = "3.12", default-features = false, features = [
     "client",
     "transport-child-process",
@@ -28,6 +33,12 @@ serde_json = "1"
 sha2 = "0.10"
 thiserror = "2"
 futures = "0.3"
-rig-rmcp = "0.46"
+rig-rmcp = "0.47.2"
+# 与 rig-sqlite 0.47.2 使用同一套 SQLite 依赖链，避免 libsqlite3-sys links 冲突。
+rusqlite = { version = "0.32", features = ["bundled"] }
+tokio-rusqlite = { version = "0.6", features = ["bundled"] }
+bollard = "0.22"
 clap = { version = "4.6.10", features = ["derive"] }
 figment = { version = "0.10.19", features = ["toml", "env"] }
+axum = "0.8"
+base64 = "0.23"

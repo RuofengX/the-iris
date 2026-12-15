@@ -1,0 +1,219 @@
+# skill：the-iris 技能库 MCP 服务端
+
+独立的技能库服务端二进制：聚合多个传统 skills 目录（`SKILL.md`），底层用 SQLite 只存索引与元数据，正文与支持文件始终直接读磁盘原文件（零拷贝），通过 MCP 同时暴露 SEP-2640 技能扩展与兼容性工具面。
+
+```text
+MCP 客户端 --stdio--> skill mcp --Unix 套接字--> skill serve（SQLite 索引 + 多根扫描）
+```
+
+## 为什么不直接复用 `rmcp::SkillCatalog`
+
+项目硬规则要求先找现成实现。评估过的现成方案：
+
+| 方案 | 结论 |
+| --- | --- |
+| `rmcp::SkillCatalog`（`skills-fs` 特性） | 单根；跳过所有 `.` 开头条目（丢 `~/.codex/skills/.system`）；不跟随 symlink（丢 `~/.pi/agent/skills` 下 12 个 symlink）；512 文件 / 16 MiB 直接跳过（会跳过 `design-taste-frontend`、`impeccable`、`police-skills`）；全量文件字节快照进内存；只读、无写回、无刷新策略；嵌套技能全部单独列出会撑爆列表。无法满足多根零拷贝、可写根与渐进披露要求。 |
+| 每根一个 `SkillCatalog` | URI 默认是 `skill://<path>/SKILL.md`，多根同名/路径冲突；上述限制仍然存在。 |
+| symlink farm 汇总目录 | 真实语料本身已有大量 symlink 与断链，写回目标混乱且易成环。 |
+| 导入/复制到库自有目录 | 破坏零拷贝，与 `npx skills`、git 管理的技能目录脱节。 |
+| bind mount | 需要系统权限，不适合普通用户进程。 |
+
+因此只自研「多根目录聚合服务」这一层；其余全部复用上游：
+
+- 协议、类型与校验：`rmcp` 的 `ServerHandler`、`Skill`、`SkillFrontmatter`、`SkillResource`、`SkillResources`、`Skill::validate`、`ListSkillsResult`、`GetSkillResult`、`AsyncRwTransport`、`stdio_pipes`、`notify_resource_list_changed`。
+- YAML：`yaml_serde` 0.10（与 rmcp 的 `skills-fs` 使用同一解析器）。
+- SQLite：workspace 的 `rusqlite`（0.32 bundled）与 `tokio-rusqlite` 0.6，不引入第二套 SQLite 链接。
+- 其余：`base64`、`mime_guess`、`percent-encoding`、`sha2`、`clap`、`toml`、`serde`/`serde_json`、`thiserror`。
+
+`skill` 的 `Cargo.toml` 启用了 `rmcp` 的 `server`、`transport-async-rw`、`transport-io` 特性（workspace 已有 `client` 等特性），没有启用 `skills-fs`。
+
+## CLI 用法
+
+```sh
+# 常驻守护进程：监听 Unix 域套接字（0600）；Ctrl-C / SIGTERM 优雅退出并删除套接字
+skill serve [--config <path>]
+
+# stdio 代理：把标准输入输出桥接到守护进程
+skill mcp [--config <path>]
+```
+
+配置路径遵循 XDG：`--config` 优先，其次 `$XDG_CONFIG_HOME/iris/skill.toml`，缺省 `~/.config/iris/skill.toml`。文件不存在时首次运行生成默认配置并在 stderr 提示。
+
+## 配置格式
+
+默认生成的配置（字段均可用配置覆盖）：
+
+```toml
+socket = "~/.agents/skill.sock"   # 守护进程 Unix 套接字
+db = "~/.agents/skill.db"         # SQLite 索引库
+
+include_nested = false   # 默认是否列出嵌套技能；也可在 skills_list 传 nested=true
+cache_ttl_ms = 5000      # 列表/读取结果的缓存提示（毫秒）
+page_size = 50           # 列表分页每页条数
+max_read_bytes = 1048576 # 单文件读取/写入上限（字节）
+max_response_bytes = 8388608 # 单次列表响应的大致字节上限，超过时用游标分页
+max_scan_depth = 8       # 根扫描最大递归深度
+
+[[roots]]
+alias = "agents"
+path = "~/.agents/skills"
+writable = true
+
+[[roots]]
+alias = "claude"
+path = "~/.claude/skills"
+
+[[roots]]
+alias = "pi"
+path = "~/.pi/agent/skills"
+
+[[roots]]
+alias = "codex"
+path = "~/.codex/skills"
+include_hidden = true    # 扫描 .codex/skills/.system 等隐藏目录
+```
+
+- 路径开头的 `~` / `~/` 按 `HOME` 展开（不支持 `~user`）；相对路径相对配置文件所在目录解析。
+- 不存在的根目录不会导致启动失败：跳过并记录 `root_missing` 诊断，stderr 也会打印 warning。
+- `alias` 只能包含 ASCII 字母数字与 `-_.`，不能以 `-` 开头，且不能重复；alias 是 URI 命名空间。
+- 默认只有 `agents` 可写；其余根只读。把某根设为 `writable = true` 才会允许写工具写入。
+- 默认未自动扫描 `<cwd>/.agents/skills` 等项目根；需要时在配置中追加只读或可写根（是否做项目自动发现与信任门留待产品确认）。
+
+## 扫描、聚合与渐进披露规则
+
+### 目录发现
+
+- 一个目录包含普通文件 `SKILL.md` 即被识别为一个技能。根目录自身的 `SKILL.md` 不作为技能（给 `root_skill_md_ignored` 诊断）。
+- 默认只列顶层技能：已位于某个技能目录内部（祖先目录有 `SKILL.md`）的技能记为 `nested = true`，不出现在默认列表里；仍会被索引，可通过 `skills_list(nested=true)`、配置 `include_nested = true` 或显式 uri 按需访问。父技能的文件清单仍包含其嵌套子树文件（与 SEP-2640 一致）。
+- 隐藏目录：`.git`、`node_modules` 始终跳过；其他 `.` 开头条目默认跳过，根的 `include_hidden = true` 时扫描（默认 `codex` 根打开，从而导入 `.codex/skills/.system` 下的技能）。
+- 跟随 symlink：根下的 symlink 目录会被解析到规范真实路径，并记录规范路径到 SQLite；断链记为 `dangling_symlink` 后跳过。技能目录内部的 symlink 解析后必须仍位于该技能目录内，否则记 `symlink_escape` 跳过；目录环用已访问规范路径防止死循环。
+- 非 UTF-8 名称、特殊文件（FIFO/设备等）跳过并记诊断；不设 512 文件 / 16 MiB 硬限，扫描上限由 `max_scan_depth`、`max_read_bytes` 与 `max_response_bytes` 控制。
+
+### 去重与重名
+
+- 同一真实目录（规范路径相同）被多根或 symlink 指向时只保留一个。优先级排序键：可写根优先、非嵌套优先、配置顺序、根内相对目录路径。被淘汰来源记 `duplicate_skill`（info）诊断；保留项的 `source` 是获胜根别名。
+- 不同真实目录但技能名相同：**全部保留**（URI 含根别名，互不冲突），列表同时展示并用 `source` 区分；按 `name` 调用 `skill_load` 或写工具时返回 `ambiguous_name` 与候选列表（含 uri/source），需改用 `uri`。全局诊断中有 `duplicate_name` 警告。
+- 极少数目录名与名字不一致可能撞 URI：只保留优先级高者并记 `duplicate_uri`。
+
+### 宽松 frontmatter 与诊断
+
+- YAML 解析失败、缺少 frontmatter/结束分隔符、非映射、缺 `name`/`description`、类型不符都只记诊断，不阻断读取：`name` 缺失时用目录名，`description` 缺失时空串。
+- `name` 不合规时自动规范化成可用名字并记 `invalid_name`；是否合法直接复用 `rmcp::model::Skill::validate`（含 NFKC 与 Unicode 类别规则），避免与上游分歧。URI 最后一段始终等于对外提供的技能名。
+- 超长 description（>1024）、列表型 `allowed-tools`/`compatibility`、`metadata` 非字符串值、`name` 与目录名不一致等记为 warning，值按宽松方式保留。
+- 额外扩展字段原样保留在 frontmatter 中；原始 frontmatter 内部文本（`raw_frontmatter`）存入 SQLite，用于写回时保留原有排版与注释。
+- `disable-model-invocation: true`（或 `disable_model_invocation`、字符串 `"true"`）的技能从 `skills_list` 与 SEP-2640 `skills/list`、`resources/list` 中隐藏（仍可按 uri 直接加载用于诊断）。
+- 常见诊断码：`root_missing`、`root_unreadable`、`root_not_dir`、`dangling_symlink`、`symlink_escape`、`duplicate_skill`、`duplicate_name`、`duplicate_uri`、`duplicate_directory`、`missing_frontmatter`、`unclosed_frontmatter`、`invalid_frontmatter`、`frontmatter_not_mapping`、`missing_name`、`invalid_name`、`name_mismatch`、`missing_description`、`invalid_description`、`description_too_long`、`allowed_tools_not_string`、`compatibility_*`、`metadata_*`、`unreadable_file`、`unreadable_directory`、`unsupported_file`、`non_utf8_name`、`too_deep`、`root_skill_md_ignored`。
+
+## URI 约定
+
+- 技能：`skill://<root-alias>/<name>/SKILL.md`；嵌套技能为 `skill://<root-alias>/<父路径...>/<name>/SKILL.md`。
+- 若技能目录名与技能名不一致，URI 在目录路径后追加 `<name>`，保证最后一段仍等于技能名且不会与兄弟目录撞名（例如 `skill://alias/foo/bar/SKILL.md`）。
+- 支持文件：在技能基础 URI 后接相对路径，路径段按 RFC 3986 百分号编码（保留字母数字与 `-._~`）。
+- `.system` 等隐藏容器目录出现在 URI 路径中（如 `skill://codex/.system/imagegen/SKILL.md`）。
+
+## SQLite 索引存什么
+
+- `roots`：根配置与根目录 mtime、规范路径、优先级。
+- `skills`：根别名/顺序/优先级、相对目录、规范真实路径、URI、name/description、frontmatter（JSON）、原始 frontmatter 文本、`SKILL.md` 摘要/大小/mtime、技能目录 mtime、嵌套/禁用标志、诊断。
+- `skill_files`：文件清单（相对路径、大小、mtime、`sha256:` 摘要），含 `SKILL.md`。
+- `diagnostics`：全局扫描诊断。
+- **不存 `SKILL.md` 正文**，也不存支持文件内容；读取正文/文件时直接打开磁盘原文件（零拷贝）。数据库默认在 `~/.agents/skill.db`，可配置。
+
+### 索引何时刷新
+
+- 启动 `skill serve` 时执行一次全量扫描导入。
+- 写工具成功后只重扫受影响的技能目录并更新索引，同时尽力发送 `notifications/resources/list_changed`（只发给当前连接；其它连接在下次请求时通过刷新检查或直接看到最新索引）。
+- 每个读/写请求前做惰性 mtime 检查：
+  - 根目录 mtime 变化或根配置变化 -> 全量重扫所有根（发现新增/删除的顶层技能）。
+  - 单个技能目录 mtime 或 `SKILL.md` 的 size/mtime 变化 -> 只重扫该技能；`SKILL.md` 消失 -> 从索引移除。
+- 没有文件监视器。未触及上述 mtime 的深层支持文件新增/修改不会立即进入 SEP-2640 清单摘要，但 `skill_read` / `resources/read` 总是读磁盘当前内容；重启服务或通过写工具写入会刷新。`SKILL.md` 内容与 `description` 等元数据在外部修改后会按上述规则刷新。
+
+## MCP 表面
+
+### 能力声明
+
+`initialize` 返回 `tools`、`resources`（含 `listChanged`），以及扩展：
+
+```json
+{ "extensions": { "io.modelcontextprotocol/skills": { "directoryRead": true } } }
+```
+
+### SEP-2640 标准方法
+
+| 方法 | 行为 |
+| --- | --- |
+| `skills/list` | 可见技能分页列表（默认顶层、隐藏禁用项；`page_size` 与 `max_response_bytes` 控制分页，游标为偏移量字符串）。每个 `Skill` 含 `uri`、完整 `frontmatter`、`resources` 完整文件清单（`uri`/`sha256:` digest/size），`_meta.source` 与 `_meta.nested`。 |
+| `skills/get` | 按 `SKILL.md` URI 返回单个 `Skill`，未知 URI 返回 `-32602`。 |
+| `resources/list` | 列出可见技能的 `SKILL.md` 资源（分页）。 |
+| `resources/read` | 读取 `SKILL.md` 或技能内支持文件；文本返回 `text`，二进制返回 base64 `blob`，带 mimeType；受 `max_read_bytes` 限制，路径限制在技能目录内。 |
+| `resources/directory/read` | 列技能根或子目录的直接子项（文件 + `inode/directory` 目录），支持游标分页；带 source/digest 元数据。 |
+
+`skills/list`、`skills/get`、`resources/list`、`resources/read`、`resources/directory/read` 的结果都显式设置 `ttlMs = cache_ttl_ms` 与 `cacheScope = "private"`；按 SEP 规范与 rmcp 行为，对协商到 2026-07-28 的对端保留缓存提示，对旧协议对端由 rmcp 剥离。
+
+### 兼容性工具面
+
+所有客户端（包括当前 irish 的通用 MCP 工具适配）都可用。工具失败返回 `CallToolResult::error` 文本（`{"error":{"code","message","details"?}}`），不抛 JSON-RPC 协议错误；成功返回简洁 JSON 文本。
+
+| 工具 | 主要参数 | 返回 |
+| --- | --- | --- |
+| `skills_list` | 可选 `query`（name/description 子串，忽略大小写）、`source`（根别名）、`nested`（默认取配置） | `{"count","skills":[{"name","description","uri","source","nested"}]}`，只返回第 1 层元数据；隐藏禁用项 |
+| `skill_load` | `uri` 或 `name` | `{"name","description","uri","source","nested","disabled","digest","size","frontmatter","body","files":[{"path","uri","size","digest"}],"diagnostics"}`；`body` 为去掉 frontmatter 的 Markdown 正文；`files` 只列支持文件不预读 |
+| `skill_read` | `uri`、`path`（相对技能目录） | `{"uri","path","size","digest","mime_type","encoding":"utf8"|"base64","content"}`；拒绝 `..`/绝对路径/symlink 逃逸/特殊文件/超限 |
+| `skill_validate` | 可选 `uri`/`name`；都不给时返回全局扫描诊断与有诊断的技能汇总 | `{"ok","name","uri","source","diagnostics"}` 或 `{"ok","skill_count","diagnostics","skills_with_diagnostics"}` |
+| `skill_create` | `name`、`description`、可选 `body`、`source`、`frontmatter` 对象及其余顶层字段（作为额外 frontmatter 字段） | `{"created":true,"name","uri","source","digest","size"}`；只允许可写根，目标目录必须不存在 |
+| `skill_write` | `uri`/`name`；`content`（完整替换）或 `body`/`frontmatter_patch` 至少之一；必填 `expected_digest` | `{"updated":true,"name","uri","source","digest","size"}`；摘要不符返回 `digest_mismatch`；不支持改名 |
+| `skill_write_file` | `uri`/`name`、`path`、`content`、可选 `encoding`（`utf8` 默认或 `base64`）、可选 `expected_digest` | `{"written":true,"skill_uri","uri","path","size","digest"}`；不能写 `SKILL.md` |
+| `skill_delete` | `uri`/`name`、必填 `expected_digest` | `{"deleted":true,"name","uri","source"}`；递归删除技能目录并清理索引 |
+
+常见错误码：`invalid_arguments`、`invalid_name`、`invalid_path`、`path_escape`、`symlink_not_allowed`、`not_regular_file`、`too_large`、`not_found`、`ambiguous_name`、`already_exists`、`read_only_root`、`read_only`、`unknown_root`、`digest_mismatch`、`invalid_skill_md`、`db_error`、`io_error`、`internal_error`、`unknown_tool`。
+
+## 写入安全与语义
+
+- 只允许写 `writable = true` 的根；技能目录的规范真实路径必须在可写根的规范路径之内（可写根里的 symlink 指向根外会被拒绝）。
+- 路径校验逐段进行：拒绝绝对路径、Windows 盘符、`..`/`.`/空段、反斜杠、NUL、`.git`/`node_modules`；`skill_write_file` 逐段拒绝任何已存在的 symlink，目标必须是普通文件（或不存在），拒绝目录与 FIFO/设备等特殊文件。
+- 原子写：同目录隐藏临时文件（`.<name>.tmp-<pid>-<纳秒时间戳>`）写入 + `sync_all` + `rename`；失败清理临时文件。
+- `expected_digest`：`skill_write` 与 `skill_delete` 必填，同时校验数据库摘要与实际磁盘 `SKILL.md` 摘要（以磁盘为准）；`skill_write_file` 可选，提供时校验目标文件当前摘要（目标不存在也视为不匹配）。不匹配返回 `digest_mismatch` 与 expected/actual 细节。
+- `skill_write` 的 body-only / `frontmatter_patch` 保留未改动 frontmatter 块的原始文本与注释；被 patch 的顶层键重新序列化为 YAML，`null` 表示删除该键；未改动块原样拼接。
+- 写入后重新解析/扫描技能并更新 SQLite 索引，然后尝试发送 `resources/list_changed`。
+- `skill_delete` 递归删除规范技能目录（`std::fs::remove_dir_all`，不跟随目录内 symlink）；要求技能目录本身不是 symlink 且位于可写根内；同时删除嵌套子技能的索引。
+- 工具层默认不按「只读/读写」分开进程或开关：把可写根全部设为 `writable = false`（或删掉可写根）即可整体禁用写入。
+
+## 测试
+
+```sh
+cargo test -p skill
+```
+
+覆盖范围：
+
+- 单元测试：配置默认值与解析、宽松 frontmatter 解析/写回补丁/YAML 转义、URI 编解码与路径校验、扫描（symlink、断链、隐藏目录、嵌套、去重、symlink 逃逸、坏文件仅诊断）、传输层（套接字权限 0600、旧套接字清理、duplex 桥接、错误提示）。
+- 集成测试：多根聚合与来源可见性、重名候选、嵌套默认隐藏与 `include_nested`/参数开启、禁用技能隐藏、`skill_read` 文本/base64/穿越/绝对路径/symlink 逃逸/大小限制、`skill_validate`、创建/写入/正文与 frontmatter patch/完整替换/`skill_write_file`/`skill_delete`、摘要冲突、只读根拒绝、原子写无临时文件残留、写后重读一致与索引更新、外部修改的 mtime 刷新、MCP duplex 上的 SEP-2640 方法（`skills/list`、`skills/get`、`resources/list`、`resources/read`、`resources/directory/read`）、工具面成功/失败文本、分页、`list_changed` 通知、配置 `include_nested`。
+- CLI 冒烟测试：真实启动 `skill serve`（Unix 套接字、权限与清理）、经套接字握手列工具与调用、`skill mcp` stdio 代理握手/列工具/调用、SIGTERM 优雅退出并删除套接字。
+
+## 已知限制与待确认点
+
+- 没有文件监视器：索引刷新依赖启动扫描、写工具更新与请求前的 mtime 检查（见「索引何时刷新」）；深层支持文件变更可能延迟到重启或技能目录/`SKILL.md` 变化。
+- 启动全量扫描会为支持文件流式计算 `sha256:` 摘要并写入 SQLite；大技能（如 39 MB）首次启动会有一次读盘开销，后续请求只读元数据。若需要可改为惰性计算或配置开关。
+- 写工具只通知当前 MCP 连接；没有跨连接广播；同一 SQLite 库被多个 `skill serve` 进程共用时只依赖 SQLite 与文件系统原子性，没有跨进程互斥（正常部署应为单实例 + 套接字互斥）。
+- 重名技能采取「全部保留 + 按名加载报候选」策略而非遮蔽；调用方按 `source`/`uri` 区分。
+- 不执行技能脚本，也不在工具输出中暴露本地真实路径（规范路径存在 SQLite 中）；若 irish 需要运行 `scripts/`，需要后续决定是否返回 `base_dir`/真实路径以及逐技能用户批准流程。
+- 未做项目级技能目录的自动发现与 trust gate；项目根通过配置显式加入。
+- SEP-2640 的 2026-07-28 无初始化握手模式未在自动化测试中覆盖（测试客户端使用 2025-11-25 握手）；缓存提示已显式设置，旧协议下由 rmcp 按规范剥离。
+- `skill_delete` 会递归删除整个技能目录，虽然有 `expected_digest` 保护，仍需调用方谨慎。
+- 未集成 `npx skills` 的 lock 文件检测；建议不要把由它管理的目录设为可写根。
+- 非 UTF-8 文件名跳过并诊断；非 UTF-8 `SKILL.md` 有损解析并诊断。
+
+### irish 接入（待确认）
+
+一期无需改 irish，直接按普通 MCP server 配置：
+
+```toml
+[[mcp.servers]]
+name = "skills"
+transport = "stdio"
+command = "skill"
+args = ["mcp"]   # 可加 "--config", "/path/to/skill.toml"
+prefix_tools = true
+```
+
+irish 目前通过 `iris_core::tool::McpServer` 把 MCP tools 转成 `DynamicTool`，因此可立刻使用 `skills_list`/`skill_load`/`skill_read`/`skill_validate`（以及需要时的写工具）。二期可在 `iris-core` 基于 `rmcp::Peer<RoleClient>` 暴露 `skills/list` 等原生 SEP-2640 客户端能力，并把第 1 层元数据注入 `<available_skills>`、按 origin 标注不可信内容、在激活时校验 digest 与逐技能批准；这些是待确认的产品决策。

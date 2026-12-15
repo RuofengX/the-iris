@@ -32,3 +32,16 @@ pub use model::{
     LogEntry, MAX_CONTEXTS, MAX_ID_LEN, MAX_LOG, MAX_NODES, Node, NodeStatus, Role, WriteOp,
     valid_id,
 };
+
+/// 累加用量。
+///
+/// rig 0.47 的 `Usage +=` 会把未报告用量的一轮标成 `incomplete`（rig 0.46 没有这个
+/// 语义）。为保持 khala 原有累计行为，未报告用量的轮次不改变累计值。
+pub(crate) fn add_usage(
+    total: &mut rig_core::completion::Usage,
+    usage: rig_core::completion::Usage,
+) {
+    if usage.is_reported() {
+        *total += usage;
+    }
+}

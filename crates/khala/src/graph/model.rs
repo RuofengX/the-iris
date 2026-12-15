@@ -651,7 +651,7 @@ static SAVE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// 图 id 与节点 id 的最大长度（字节）。
 ///
-/// 节点 id 会拼进 `<节点 id>.jsonl` 的文件名，限制长度避免运行期文件名过长。
+/// 节点 id 会拼进 `<节点 id>.db` 的文件名，限制长度避免运行期文件名过长。
 pub const MAX_ID_LEN: usize = 64;
 
 /// 单图节点数上限（含已取代的历史节点）。

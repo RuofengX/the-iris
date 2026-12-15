@@ -1127,7 +1127,12 @@ async fn 落盘内容与重启读回() {
     let on_disk = Graph::load(storage::graph_path(&graph_dir)).await.unwrap();
     assert_eq!(on_disk, graph);
 
-    let node_ctx = std::fs::read_to_string(storage::nodes_dir(&graph_dir).join("a.jsonl")).unwrap();
+    let node_store =
+        iris_core::store::SessionStore::open(storage::nodes_dir(&graph_dir).join("a.db"))
+            .await
+            .unwrap();
+    let node_messages = node_store.load("context").await.unwrap().into_messages();
+    let node_ctx = serde_json::to_string(&node_messages).unwrap();
     assert!(node_ctx.contains("答案"), "实际：{node_ctx}");
     assert!(node_ctx.contains("目标 g1"), "实际：{node_ctx}");
 
@@ -3142,7 +3147,7 @@ async fn delete_等在飞任务退出后删目录且不被旧任务重建() {
     assert_eq!(view.graph.nodes[0].id, "goal");
     assert_eq!(view.graph.rev, 2);
     assert!(
-        !storage::nodes_dir(&graph_dir).join("a.jsonl").exists(),
+        !storage::nodes_dir(&graph_dir).join("a.db").exists(),
         "旧 worker 不应污染新图"
     );
     let on_disk = Graph::load(storage::graph_path(&graph_dir)).await.unwrap();

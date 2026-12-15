@@ -1,0 +1,22 @@
+# irisOS khala 用户服务（图推理 MCP 服务端）。
+#
+# 运行在 iris 用户的 systemd --user 下，需要 loginctl enable-linger iris。
+# 镜像构建期无法 systemctl --user enable，由首次启动 provisioning 执行。
+#
+# 当前 crates/khala 已实现 `khala serve` 与 `khala mcp`（stdio 代理到
+# ~/.agents/khala.sock，0600）；默认读 XDG 配置 ~/.config/iris/config.toml。
+# 注意：iris-core 的配置链（/usr/share/iris/config.toml、/etc/iris/config.toml）
+# 与 irisos.* 启动参数解析由另一个 worker 加入，最终路径以该实现为准。
+
+[Unit]
+Description=irisOS khala 图推理 MCP 服务（用户级）
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/khala serve
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=15
+
+[Install]
+WantedBy=default.target

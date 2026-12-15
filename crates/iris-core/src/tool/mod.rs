@@ -1,16 +1,21 @@
-//! 对外工具：系统外壳，以及把外部 MCP 服务器的工具接进来。
+//! 对外工具：系统外壳、A2A 智能体卡片与外部 MCP 服务器的工具。
 //!
 //! 工具：
-//! - [`ShellTool`]：调用系统自带外壳，支持前台、后台、自带终端三种运行方式。
+//! - [`ShellTool`]：调用系统自带外壳；默认后台运行，也可以显式前台等待。
+//! - [`a2a`]：把一张 A2A `AgentCard` 变成 `DynamicTool`，一张卡一个工具。
+//! - [`mcp`]：把外部 MCP 服务器的工具接成 `DynamicTool`。
 //!
 //! 沙箱、系统调用限制这类边界不在这里做，交给 MCP 服务器所在的环境。
 
+pub mod a2a;
 pub mod mcp;
 mod shell;
-mod terminal;
 
+pub use a2a::{A2aCardBuilder, A2aToolError, AgentCard, DEFAULT_PREFIX};
 pub use mcp::{McpConfig, McpError, McpServer};
 pub use shell::{Action, Mode, Shell, ShellTool};
+
+use std::collections::HashSet;
 
 use rig_core::tool::DynamicTool;
 
@@ -54,6 +59,36 @@ impl Toolbox {
         let server = mcp::McpServer::connect(config).await?;
         let tools = server.tools(prefix).await?;
         Ok(self.extend(tools))
+    }
+
+    /// 加一张 A2A AgentCard 对应的工具（默认前缀 `a2a_`，自调用关闭）。
+    pub async fn a2a_card(self, card: AgentCard) -> Result<Self, A2aToolError> {
+        self.a2a_tool(A2aCardBuilder::new(card)).await
+    }
+
+    /// 加多张 A2A 卡片工具；与已有工具或同批卡片撞名时自动加短哈希后缀。
+    pub async fn a2a_cards(
+        self,
+        cards: impl IntoIterator<Item = AgentCard>,
+    ) -> Result<Self, A2aToolError> {
+        let mut toolbox = self;
+        for card in cards {
+            toolbox = toolbox.a2a_tool(A2aCardBuilder::new(card)).await?;
+        }
+        Ok(toolbox)
+    }
+
+    /// 用自定义选项（前缀、显式名、鉴权、自调用开关等）加一张 A2A 卡片工具。
+    pub async fn a2a_tool(mut self, builder: A2aCardBuilder) -> Result<Self, A2aToolError> {
+        let taken: HashSet<String> = self
+            .tools
+            .iter()
+            .map(|tool| tool.name().as_str().to_string())
+            .collect();
+        let name = builder.unique_name(&taken);
+        let tool = builder.with_name_override(name).build().await?;
+        self.tools.push(tool);
+        Ok(self)
     }
 
     /// 取出全部工具。

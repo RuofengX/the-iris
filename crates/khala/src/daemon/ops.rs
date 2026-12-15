@@ -14,6 +14,7 @@ use rig_core::completion::Usage;
 
 use crate::graph::{
     Actor, Agent, EdgeKind, Entry, Graph, GraphError, GraphStatus, Node, NodeStatus, Role, WriteOp,
+    add_usage,
 };
 
 use super::error::OpError;
@@ -217,7 +218,7 @@ pub(crate) async fn call_graph_op(
             let graph = &view.graph;
             let mut usage = Usage::default();
             for node in &graph.nodes {
-                usage += node.usage;
+                add_usage(&mut usage, node.usage);
             }
             let usage = to_value(&usage)?;
             let criteria = to_value(&graph.criteria)?;

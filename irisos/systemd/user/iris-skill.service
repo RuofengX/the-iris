@@ -1,0 +1,24 @@
+# irisOS skill 用户服务（MCP 技能服务）。
+#
+# 运行在 iris 用户的 systemd --user 下，需要 loginctl enable-linger iris 才能
+# 在开机后（未登录时）运行。镜像构建期无法 systemctl --user enable，
+# 由首次启动 provisioning 执行 enable --now。
+#
+# 假设（skill 由其他 worker 实现，详见 irisos/README.md）：
+# - 支持 `serve` 子命令常驻运行；
+# - 读取 XDG 配置与 iris-core 配置链，使用用户级 socket（如
+#   $XDG_RUNTIME_DIR/iris/skill.sock 0600，具体路径以实现为准）；
+# - 若后续要提供 stdio 代理，约定 `skill mcp`（供 iris 配置 [[mcp.servers]] 使用）。
+
+[Unit]
+Description=irisOS skill MCP 技能服务（用户级）
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/skill serve
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=15
+
+[Install]
+WantedBy=default.target

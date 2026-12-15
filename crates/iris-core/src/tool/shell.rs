@@ -3,10 +3,9 @@
 //! 自动探测默认外壳：Unix 先看 `$SHELL`，再退到 bash / zsh / sh；
 //! Windows 先看 `pwsh`，再退到 `powershell` 与 `cmd`。
 //!
-//! 三种运行方式：
-//! - `foreground`：等命令结束，取回退出码与输出，带超时。
-//! - `background`：命令在后台跑，输出写进日志文件，可读可写可杀。
-//! - `terminal`：命令跑在自带的 PTY 会话里，支持交互（发输入、抓屏）。
+//! 默认后台运行：`mode=background` 启动后立刻返回，输出写进日志文件，
+//! 之后可以读输出、写输入、结束会话。需要等待命令结果的调用方显式指定
+//! `mode=foreground`，此时才等命令结束并带超时。
 //!
 //! 一个工具多个动作：`run` / `output` / `send` / `kill` / `list`。
 
@@ -24,8 +23,6 @@ use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::Mutex;
-
-use super::terminal::Terminal;
 
 /// 工具名。
 pub const NAME: &str = "shell";
@@ -56,13 +53,11 @@ pub enum Action {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
-    /// 等命令结束。
+    /// 后台运行，启动后立刻返回，输出写日志文件。这是默认方式。
     #[default]
-    Foreground,
-    /// 后台运行，输出写日志文件。
     Background,
-    /// 在自带终端会话里运行，可交互。
-    Terminal,
+    /// 等命令结束，取回退出码与输出。只有调用方明确要求时才用。
+    Foreground,
 }
 
 /// 工具参数。
@@ -74,7 +69,7 @@ struct Args {
     command: Option<String>,
     #[serde(default)]
     mode: Mode,
-    /// 会话名，`background` 与 `terminal` 用，默认 `default`。
+    /// 会话名，后台会话用，默认 `default`。
     #[serde(default)]
     session: Option<String>,
     /// 前台等待上限，秒。
@@ -83,9 +78,6 @@ struct Args {
     /// `send` 要写入的内容。
     #[serde(default)]
     input: Option<String>,
-    /// `send` 时按原样写入，不补回车。控制字符走这里。
-    #[serde(default)]
-    raw: bool,
     /// `output` 取最后多少行，默认 200。
     #[serde(default)]
     lines: Option<usize>,
@@ -199,14 +191,6 @@ impl Shell {
     }
 }
 
-/// 一个会话。
-enum Session {
-    /// 后台进程。
-    Background(Box<Background>),
-    /// 自带终端会话。
-    Terminal(Box<Terminal>),
-}
-
 /// 后台进程的句柄。
 struct Background {
     child: Child,
@@ -217,7 +201,7 @@ struct Background {
 /// shell 工具本体。会话表在多个调用之间共享。
 pub struct ShellTool {
     shell: Shell,
-    sessions: Mutex<HashMap<String, Session>>,
+    sessions: Mutex<HashMap<String, Background>>,
 }
 
 impl ShellTool {
@@ -292,22 +276,12 @@ impl ShellTool {
             }
             Mode::Background => {
                 let (child, stdin, log) = self.spawn_background(script, &session).await?;
-                self.sessions.lock().await.insert(
-                    session.clone(),
-                    Session::Background(Box::new(Background { child, stdin, log })),
-                );
-                Ok(format!(
-                    "已在后台启动，会话 {session}。用 action=output 读输出，action=send 写输入，action=kill 结束。"
-                ))
-            }
-            Mode::Terminal => {
-                let terminal = self.spawn_terminal(script)?;
                 self.sessions
                     .lock()
                     .await
-                    .insert(session.clone(), Session::Terminal(Box::new(terminal)));
+                    .insert(session.clone(), Background { child, stdin, log });
                 Ok(format!(
-                    "已在终端会话 {session} 里启动。用 action=output 抓屏，action=send 发输入（raw=true 时按原样写，可送控制字符），action=kill 结束。"
+                    "已在后台启动，会话 {session}。用 action=output 读输出，action=send 写输入，action=kill 结束。"
                 ))
             }
         }
@@ -319,7 +293,7 @@ impl ShellTool {
 
         let mut sessions = self.sessions.lock().await;
         match sessions.get_mut(&session) {
-            Some(Session::Background(background)) => {
+            Some(background) => {
                 let log = background.log.clone();
                 let text = match tokio::fs::read_to_string(&log).await {
                     Ok(text) => text,
@@ -328,7 +302,6 @@ impl ShellTool {
                 };
                 Ok(tail(&text, lines))
             }
-            Some(Session::Terminal(terminal)) => Ok(tail(&terminal.screen(), lines)),
             None => Err(format!("没有名为 {session} 的会话")),
         }
     }
@@ -342,7 +315,7 @@ impl ShellTool {
 
         let mut sessions = self.sessions.lock().await;
         match sessions.get_mut(&session) {
-            Some(Session::Background(background)) => {
+            Some(background) => {
                 let Some(stdin) = background.stdin.as_mut() else {
                     return Err("这个后台会话没有标准输入".to_string());
                 };
@@ -358,43 +331,23 @@ impl ShellTool {
                 }
                 Ok(format!("已向会话 {session} 写入 {input}"))
             }
-            Some(Session::Terminal(terminal)) => {
-                let result = if args.raw {
-                    terminal.send_raw(input.as_bytes()).await
-                } else {
-                    terminal.send(input).await
-                };
-                result.map_err(|error| format!("写终端失败: {error}"))?;
-                Ok(format!("已向会话 {session} 发送 {input}"))
-            }
             None => Err(format!("没有名为 {session} 的会话")),
         }
     }
 
     async fn kill(&self, args: &Args) -> Result<String, String> {
         let session = session_name(args);
-        let Some(entry) = self.sessions.lock().await.remove(&session) else {
+        let Some(background) = self.sessions.lock().await.remove(&session) else {
             return Err(format!("没有名为 {session} 的会话"));
         };
 
-        match entry {
-            Session::Background(background) => {
-                let mut child = background.child;
-                let _ = child.start_kill();
-                let status = child.wait().await;
-                Ok(match status {
-                    Ok(status) => format!("已结束后台会话 {session}，{status}"),
-                    Err(error) => format!("已发出结束信号，等待失败: {error}"),
-                })
-            }
-            Session::Terminal(mut terminal) => {
-                terminal
-                    .kill()
-                    .await
-                    .map_err(|error| format!("结束终端失败: {error}"))?;
-                Ok(format!("已结束终端会话 {session}"))
-            }
-        }
+        let mut child = background.child;
+        let _ = child.start_kill();
+        let status = child.wait().await;
+        Ok(match status {
+            Ok(status) => format!("已结束后台会话 {session}，{status}"),
+            Err(error) => format!("已发出结束信号，等待失败: {error}"),
+        })
     }
 
     async fn list(&self) -> Result<String, String> {
@@ -403,29 +356,16 @@ impl ShellTool {
             return Ok("没有会话".to_string());
         }
 
-        let mut entries: Vec<(&String, &mut Session)> = sessions.iter_mut().collect();
+        let mut entries: Vec<(&String, &mut Background)> = sessions.iter_mut().collect();
         entries.sort_by(|left, right| left.0.cmp(right.0));
 
         let mut text = String::new();
-        for (name, session) in entries {
-            let (kind, state) = match session {
-                Session::Background(background) => (
-                    "background",
-                    match background.child.try_wait() {
-                        Ok(None) => "running",
-                        _ => "ended",
-                    },
-                ),
-                Session::Terminal(terminal) => (
-                    "terminal",
-                    if terminal.is_running() {
-                        "running"
-                    } else {
-                        "ended"
-                    },
-                ),
+        for (name, background) in entries {
+            let state = match background.child.try_wait() {
+                Ok(None) => "running",
+                _ => "ended",
             };
-            text.push_str(&format!("{name}\t{kind}\t{state}\n"));
+            text.push_str(&format!("{name}\tbackground\t{state}\n"));
         }
         Ok(text)
     }
@@ -447,7 +387,7 @@ impl ShellTool {
             ),
             Ok(Err(error)) => format!("命令启动失败: {error}"),
             Err(_) => format!(
-                "命令超过 {} 秒未结束，已终止。可以改用 mode=background 或 mode=terminal。",
+                "命令超过 {} 秒未结束，已终止。可以改用默认的后台模式，再用 action=output、action=send、action=kill 管理会话。",
                 timeout.as_secs()
             ),
         }
@@ -481,20 +421,13 @@ impl ShellTool {
         let stdin = child.stdin.take();
         Ok((child, stdin, log))
     }
-
-    fn spawn_terminal(&self, script: &str) -> Result<Terminal, String> {
-        let mut command = pty_process::Command::new(self.shell.path());
-        command = command.args(self.shell.flags()).arg(script);
-        Terminal::spawn(command).map_err(|error| format!("启动终端失败: {error}"))
-    }
 }
 
 /// 工具描述。
 const DESCRIPTION: &str = "\
-在系统外壳里执行命令、或者管理后台与终端会话。\
-action=run 执行命令，mode=foreground 等它结束，mode=background 放后台跑，\
-mode=terminal 放进自带终端会话以便交互。\
-action=output 读会话输出，action=send 写输入，action=kill 结束会话，action=list 列出会话。";
+在系统外壳里执行命令、管理后台会话。\
+action=run 默认在后台启动并立刻返回，用 action=output 读输出、action=send 写输入、\
+action=kill 结束会话、action=list 列出会话；需要等待命令结束时可显式指定 mode=foreground（带 timeout_secs）。";
 
 /// 参数模式。
 fn schema() -> Value {
@@ -512,24 +445,20 @@ fn schema() -> Value {
             },
             "mode": {
                 "type": "string",
-                "enum": ["foreground", "background", "terminal"],
-                "description": "命令怎么跑，默认 foreground"
+                "enum": ["background", "foreground"],
+                "description": "命令怎么跑，默认 background（启动后立刻返回）"
             },
             "session": {
                 "type": "string",
-                "description": "会话名，后台与终端用，默认 default"
+                "description": "后台会话名，默认 default"
             },
             "timeout_secs": {
                 "type": "integer",
-                "description": "前台等待上限，秒，默认 120"
+                "description": "mode=foreground 时的等待上限，秒，默认 120"
             },
             "input": {
                 "type": "string",
                 "description": "action=send 要写入的内容"
-            },
-            "raw": {
-                "type": "boolean",
-                "description": "action=send 时按原样写入，不补回车"
             },
             "lines": {
                 "type": "integer",
@@ -618,13 +547,47 @@ mod tests {
         Args {
             action,
             command: None,
-            mode: Mode::Foreground,
+            mode: Mode::default(),
             session: None,
             timeout_secs: Some(15),
             input: None,
-            raw: false,
             lines: Some(50),
         }
+    }
+
+    #[test]
+    fn 默认后台且描述不再提终端() {
+        assert_eq!(Mode::default(), Mode::Background);
+        let parameters = schema();
+        let modes = parameters["properties"]["mode"]["enum"]
+            .as_array()
+            .expect("mode 枚举");
+        assert_eq!(modes, &[json!("background"), json!("foreground")]);
+        assert!(!DESCRIPTION.contains("terminal"));
+        assert!(!parameters.to_string().contains("terminal"));
+    }
+
+    /// 不带 mode 的 run 默认后台：启动后立刻返回，不阻塞调用方。
+    #[tokio::test]
+    async fn 默认_run_不阻塞() {
+        let tool = ShellTool::new();
+        let name = format!("iris-default-bg-{}", std::process::id());
+        let mut start = args(Action::Run);
+        start.command = Some("sleep 30".to_string());
+        start.session = Some(name.clone());
+
+        let started = std::time::Instant::now();
+        let text = tool.execute(start).await.unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "默认 run 必须立刻返回，实际耗时 {:?}",
+            started.elapsed()
+        );
+        assert!(text.contains("已在后台启动"), "实际: {text}");
+
+        let mut stop = args(Action::Kill);
+        stop.session = Some(name);
+        tool.execute(stop).await.unwrap();
     }
 
     #[tokio::test]
@@ -633,6 +596,7 @@ mod tests {
 
         // 失败且两路都有输出：退出码与两个流标签都在。
         let mut request = args(Action::Run);
+        request.mode = Mode::Foreground;
         request.command = Some("echo 你好; echo 出错 >&2; exit 3".to_string());
         let text = tool.execute(request).await.unwrap();
         assert!(text.contains("退出码: 3"), "实际: {text}");
@@ -643,6 +607,7 @@ mod tests {
 
         // 成功且只有一路输出：不报退出码，也不加流标签。
         let mut request = args(Action::Run);
+        request.mode = Mode::Foreground;
         request.command = Some("echo 甲; echo 乙".to_string());
         let text = tool.execute(request).await.unwrap();
         assert_eq!(text.trim_end(), "甲\n乙", "实际: {text}");
@@ -652,6 +617,7 @@ mod tests {
     async fn 前台超时会被终止() {
         let tool = ShellTool::new();
         let mut request = args(Action::Run);
+        request.mode = Mode::Foreground;
         request.command = Some("tail -f /dev/null".to_string());
         request.timeout_secs = Some(1);
 
@@ -661,27 +627,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 后台会话可读可杀() {
+    async fn 后台会话可读可写可杀() {
         let tool = ShellTool::new();
+        let name = format!("iris-test-bg-{}", std::process::id());
         let mut start = args(Action::Run);
-        start.command = Some("printf '甲\n'; tail -f /dev/null".to_string());
-        start.mode = Mode::Background;
-        start.session = Some("iris-test-bg".to_string());
-        tool.execute(start).await.unwrap();
+        start.command = Some("cat".to_string());
+        start.session = Some(name.clone());
+        let started = tool.execute(start).await.unwrap();
+        assert!(started.contains("已在后台启动"), "实际: {started}");
 
-        tokio::time::sleep(Duration::from_millis(300)).await;
-
-        let mut output = args(Action::Output);
-        output.session = Some("iris-test-bg".to_string());
-        let text = tool.execute(output).await.unwrap();
-        assert!(text.contains("甲"), "实际: {text}");
+        let mut send = args(Action::Send);
+        send.session = Some(name.clone());
+        send.input = Some("喂".to_string());
+        tool.execute(send).await.unwrap();
+        let text = wait_for(&tool, &name, "喂").await;
+        assert!(text.contains("喂"), "实际: {text}");
 
         let mut list = args(Action::List);
         list.action = Action::List;
-        assert!(tool.execute(list).await.unwrap().contains("iris-test-bg"));
+        assert!(tool.execute(list).await.unwrap().contains(&name));
 
         let mut stop = args(Action::Kill);
-        stop.session = Some("iris-test-bg".to_string());
+        stop.session = Some(name);
         tool.execute(stop).await.unwrap();
 
         let mut list = args(Action::List);
@@ -711,30 +678,6 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         last
-    }
-
-    #[tokio::test]
-    async fn 终端会话可交互() {
-        let name = format!("iris-pty-{}", std::process::id());
-        let tool = ShellTool::new();
-
-        let mut start = args(Action::Run);
-        start.command = Some("cat".to_string());
-        start.mode = Mode::Terminal;
-        start.session = Some(name.clone());
-        tool.execute(start).await.unwrap();
-
-        let mut send = args(Action::Send);
-        send.session = Some(name.clone());
-        send.input = Some("喂".to_string());
-        tool.execute(send).await.unwrap();
-
-        let text = wait_for(&tool, &name, "喂").await;
-        assert!(text.contains("喂"), "实际: {text}");
-
-        let mut stop = args(Action::Kill);
-        stop.session = Some(name);
-        tool.execute(stop).await.unwrap();
     }
 
     #[test]

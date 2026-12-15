@@ -1,0 +1,28 @@
+# /usr/lib/bootc/kargs.d/10-iris.toml
+#
+# bootc 会把本文件的 kargs 数组写入 bootloader 条目（/boot/loader/entries），
+# 内核启动后在 /proc/cmdline 中可见。iris-core 原生解析其中 irisos.* 前缀的
+# token，映射到 IRIS_* 配置键：
+#   irisos.provider.model=deepseek-chat -> IRIS_PROVIDER__MODEL
+#   irisos.provider.base_url=...        -> IRIS_PROVIDER__BASE_URL
+#   irisos.provider.api_key_env=...     -> IRIS_PROVIDER__API_KEY_ENV
+#   命名 provider：irisos.providers.fast.model -> IRIS_PROVIDERS__FAST__MODEL
+#
+# 安全要求（硬约束）：
+# - /proc/cmdline 所有本地用户可读（0444），还会持久化到 /boot 与启动日志。
+# - 这里只放非敏感值：模型名、接口地址、密钥环境变量名。
+# - 绝不放 API key/token/password，也不要放带凭据的 URL。
+# - 密钥只通过 systemd credentials 注入给 iris-infer.service，见 README。
+#
+# 下面是镜像级默认值示例；请按实际模型/网关修改后再构建镜像。
+# 机器级覆盖方式与重复键注意事项见 README「覆盖 kargs」。
+
+kargs = [
+  "irisos.provider.model=deepseek-chat",
+  "irisos.provider.base_url=https://api.deepseek.com/v1",
+  "irisos.provider.api_key_env=DEEPSEEK_API_KEY",
+  # 命名 provider 示例（按需取消注释；与默认 [provider] 同时存在）：
+  # "irisos.providers.fast.model=deepseek-chat",
+  # "irisos.providers.fast.base_url=https://api.deepseek.com/v1",
+  # "irisos.providers.fast.api_key_env=DEEPSEEK_API_KEY",
+]

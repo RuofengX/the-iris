@@ -1,0 +1,56 @@
+# 下一里程碑调研总览
+
+日期：2026-12-15。基线：`master 8efb8c3`。调研原文：
+
+| 主题 | 文档 |
+| --- | --- |
+| 技能库与 MCP 技能服务 | [`skill.md`](skill.md) |
+| irisOS：bootc、启动参数与默认 shell | [`irisos.md`](irisos.md) |
+| rootless Podman 沙盒 toolbox（已改名 agentbox） | [`toolbox.md`](toolbox.md) |
+| khala 图谱服务与 A2A 推理解耦 | [`khala.md`](khala.md) |
+| A2A 协议、infer 与 AgentCard 工具 | [`infer-a2a.md`](infer-a2a.md) |
+| irish 交互壳与接入 | [`irish.md`](irish.md) |
+| rig 上下文存储（rig-memory / rig-sqlite） | [`rig-context-storage.md`](rig-context-storage.md) |
+
+## 决策记录（2026-12-15，覆盖下文冲突内容）
+
+1. **rig 升级 0.47**；上下文与会话持久化统一走 `rig-memory` + `rig-sqlite`。`rig-memory` 是存储抽象（`Store` / `AsyncStore`，自带 `MemoryStore` / `DirStore`）；`rig-sqlite` 的 `memory` feature 提供 `SqliteSessionStore`（依赖方向 `rig-sqlite → rig-memory → rig-core`）。`rig-sqlite` 另带 SQLite 向量库（`sqlite-vec`），但不会自动索引会话历史。
+2. **各模块独立存储**：每个模块用自己的 SQLite 库（rusqlite / rig-sqlite），不要混库；khala 存储直接使用 rusqlite，不做 TOML 权威 + 派生索引。
+3. **不设 `max_steps` 之类的步数上限**；只做工具执行期间响应取消（`select!` / 取消传播 / `CancelTask`）。
+4. **AgentCard 自调用默认关闭**；给智能体简明提示引导，不设一刀切的深度/超时/预算限制；需要时按 Agent 配置开启。
+5. **khala 图编辑做成 MCP 工具**：创建图时生成带秘密性的唯一图 ID，凭图 ID 开放编辑，不做鉴权；节点/子代理都通过 MCP 工具操作图。**不分阶段做半成品**，按完整目标实现。
+6. **skill 做成独立服务器**：直接用 rmcp，自动导入常见 skills 文件夹，底层用 SQLite。
+7. **沙盒服务 toolbox 改名 agentbox**，避免与推理中的 `iris-core::Toolbox` 重名；infer 的会话环境交给 agentbox。
+8. **infer 单进程多智能体会话**：一个服务进程里跑多个智能体会话，避免内存浪费；环境交给 agentbox。
+9. **irish 直接 shell 化**（向 bash 改造），不接受 `分发器/回退 bash` 方案；登录 shell 兼容是 irish 自身需求。集成 infer、agentbox 等模块；默认输入当普通命令，用 `~`/`!` 等特殊前缀进入 AI 聊天（`?` 可切换）；默认聊天配置一个 infer 的智能体卡片。两种引导符：默认在 agentbox 沙盒里聊天，另一种类似 sudo 在本机直接提问（风险更高）。
+
+## 按决策更新后的结论
+
+- **协议与库**：A2A 用官方 Rust SDK `a2a-lf` 0.4.3 + `a2a-server-lf` 0.6.0 + `a2a-client-lf` 0.3.0（Apache-2.0，v1.0.1 线协议 `1.0`）；rig 升级到 0.47 以复用 `rig-a2a` 的 `RemoteAgent::into_tool()`，服务端仍用 `a2a-server-lf` + 自研 `AgentExecutor` 桥接 `iris-core::Inference`。
+- **infer**：单进程多会话；`contextId` = 会话（持久化到 rig-memory + rig-sqlite 或各自模块存储），`taskId` = 一次推理；上下文存储走 rig 的持久化层，不另造文件格式。
+- **AgentCard 即 DynamicTool**：放 `iris-core::tool`，一张卡一个工具，参数 `{message, context_id?, task_id?}`；取消要能在工具执行期间生效（`select!` + 取消传播 + 显式 `CancelTask`）。不设步数/深度硬限制，自调用默认关闭、按需配置并以提示引导模型。
+- **khala**：图编辑也是 MCP 工具（凭秘密图 ID 开放，不鉴权）；节点推理经 A2A 交给 infer；图谱/经验/方法概念分开；rusqlite 独立存储；不设阶段。
+- **skill**：独立 MCP 服务器，直接用 rmcp，自动导入常见 skills 配置目录，底层 SQLite；兼容 SEP-2640 与工具面，支持渐进披露（不列嵌套全部）。
+- **agentbox**：rootless Podman 沙盒 MCP 服务（原 toolbox），用户服务 + linger + 用户 `podman.socket`，每租户一容器；`bollard` 做 Podman 客户端；shell 走 `podman exec`，fs 限制在工作目录。
+- **irisOS**：Fedora bootc 起步；infer 系统服务独占 API key（systemd credentials，绝不放 kernel cmdline）；其余服务按用户/系统需要编排；cmdline 只放非敏感模型配置（`irisos.*`）；irish 由 getty/sshd 作为登录 shell 调起，且必须自身具备 shell 能力。
+- **irish**：bash 风格交互 shell，默认执行普通命令；特殊前缀进 AI；集成 infer/agentbox；登录 shell 兼容、历史/补全、TUI suspend/resume、`-c`/非 TTY 语义都作为 irish 自身需求实现。
+
+## 仍待确认
+
+1. **irisOS**：base 选 Fedora bootc 45 / CentOS Stream / AlmaLinux？单用户 appliance 还是多用户？密钥注入与轮换方式（TPM2 / credential secret / 外部）？
+2. **agentbox 策略**：租户 = 用户/会话/agent？根只读还是可写？默认断网还是受控出网？镜像基础与软件清单？
+3. **skill 范围**：自动导入哪些常见目录（是否含 `~/.pi/agent/skills`、`~/.codex/skills/.system`）；可写根是否只 `~/.agents/skills`；大技能与嵌套策略。
+4. **A2A 范围**：是否需要兼容 v0.3 客户端？MVP 是否要 REST/gRPC/push notifications？TaskStore 是否跨重启持久化？
+5. **鉴权与传输**：本地 loopback HTTP + Bearer 是否可接受；是否需要多用户隔离/TLS/mTLS/OAuth。
+
+## 下一步
+
+不再按阶段切半成品，按完整服务实现：
+
+1. `iris-core`：工具执行期取消、`ToolContext` scope、AgentCard→`DynamicTool`（自调用可选、默认关闭）、上下文存储改走 rig-memory/rig-sqlite；升级 rig 0.47。
+2. `infer`：A2A server + 单进程多智能体会话 + 流式/取消 + 鉴权；环境交给 agentbox。
+3. `skill`：rmcp 服务器，自动导入常见 skills 文件夹，SQLite 存储。
+4. `khala`：rusqlite 存储、方法/运行/经验模型、图编辑 MCP 工具（秘密图 ID）、节点经 A2A 交给 infer。
+5. `agentbox`：rootless Podman MCP 服务（原 toolbox）。
+6. `irish`：bash 风格 shell 化、AI 前缀与双引导符、集成 infer/agentbox。
+7. `irisOS`：bootc 镜像、systemd 单元、kargs 配置、默认 shell。

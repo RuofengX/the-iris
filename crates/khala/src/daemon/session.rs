@@ -17,7 +17,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::graph::{
     Actor, Applied, Executor, ExecutorConfig, Graph, GraphError, NodeOutcome, Report, SaveFn,
-    ToolsFactory, TryModelFactory, WriteOp, no_tools,
+    ToolsFactory, TryModelFactory, WriteOp, add_usage, no_tools,
 };
 
 use super::error::OpError;
@@ -328,7 +328,7 @@ async fn session_loop(
                             step.report.done.extend(report.done);
                             step.report.failed.extend(report.failed);
                             step.report.cancelled.extend(report.cancelled);
-                            step.report.usage += report.usage;
+                            add_usage(&mut step.report.usage, report.usage);
                         }
                     }
                     Err(error) => {

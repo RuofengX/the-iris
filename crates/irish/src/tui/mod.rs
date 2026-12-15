@@ -36,7 +36,7 @@ use tokio::task::JoinHandle;
 
 use iris_core::Context;
 use iris_core::infer::{Cancel, End, Inference, Run};
-use iris_core::store::FileStore;
+use iris_core::store::SessionStore;
 
 /// 视口最小高度：尾部 + 提示符。
 const MIN_HEIGHT: u16 = 6;
@@ -45,7 +45,7 @@ const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 /// 每帧的时长。渲染帧率比这个高，动画自己按节奏走。
 const SPINNER_FRAME: Duration = Duration::from_millis(100);
 /// 一轮推理跑完带回来的东西。
-type Finished = (Context<FileStore>, Result<Run, String>);
+type Finished = (Context, Result<Run, String>);
 
 /// 重试策略：最多几次，首次等多久。之后每次翻倍，封顶一分钟。
 #[derive(Clone, Copy, Debug)]
@@ -77,7 +77,7 @@ enum Update {
 ///
 /// 任务与界面共用同一个取消标记。界面不再硬杀任务，而是置位标记，
 /// 任务自己在检查点收手，正常返回上下文。
-fn run_task(inference: Inference<FileStore>) -> Pending {
+fn run_task(inference: Inference) -> Pending {
     let cancel = Cancel::new();
     let inference = inference.with_cancel(cancel.clone());
     let (sender, updates) = mpsc::unbounded_channel();
@@ -194,7 +194,7 @@ impl App {
             busy: false,
             tick: 0,
             tokens: 0,
-            window: window.max(1),
+            window,
             armed: false,
             stopping: false,
             dirty: true,
@@ -375,15 +375,17 @@ impl App {
         let style = Style::default()
             .fg(Color::Magenta)
             .add_modifier(Modifier::BOLD);
-        let mut spans = vec![Span::styled(
+        let label = if self.window == 0 {
+            format!("{}[{:.1}k]> ", self.model, self.tokens as f64 / 1000.0)
+        } else {
             format!(
                 "{}[{:.1}k/{:.0}k]> ",
                 self.model,
                 self.tokens as f64 / 1000.0,
                 self.window as f64 / 1000.0
-            ),
-            style,
-        )];
+            )
+        };
+        let mut spans = vec![Span::styled(label, style)];
         if let Some(frame) = spinner {
             spans.push(Span::styled(format!("{frame} "), style));
         }
@@ -495,15 +497,17 @@ fn setup() -> io::Result<Terminal<CrosstermBackend<Stdout>>> {
 
 /// 跑交互界面。
 pub async fn run<F>(
-    context: Context<FileStore>,
+    context: Context,
     model: &str,
     window: u64,
     retry: Retry,
     initial: Option<String>,
+    store: SessionStore,
+    session_name: String,
     make: F,
 ) -> Result<(), Box<dyn std::error::Error>>
 where
-    F: Fn(Context<FileStore>) -> Inference<FileStore>,
+    F: Fn(Context) -> Inference,
 {
     let _screen = Screen;
     let mut app = App::new(model, window);
@@ -638,6 +642,10 @@ where
                         ],
                     )?;
                 }
+            }
+            // 每轮结束把上下文存进 SQLite 会话存储。
+            if let Some(current) = &context {
+                let _ = store.save(&session_name, current).await;
             }
         }
 
@@ -1198,11 +1206,11 @@ mod tests {
     async fn 中断靠取消标记不靠杀任务() {
         use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
 
-        // FileStore 需要一个路径。临时目录下含 pid 的唯一文件名，避免并行冲突。
+        // 取消只需要上下文，不碰文件。
         let path =
-            std::env::temp_dir().join(format!("the-iris-tui-cancel-{}.jsonl", std::process::id()));
+            std::env::temp_dir().join(format!("the-iris-tui-cancel-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
-        let mut context = Context::open(&path).await.expect("建对话文件");
+        let mut context = Context::new();
         context.push(Message::user("问")).await;
 
         let model = MockCompletionModel::from_stream_turns([vec![

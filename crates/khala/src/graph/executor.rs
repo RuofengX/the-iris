@@ -27,8 +27,8 @@
 //! 每次改图后把图快照交给 [`SaveFn`] 回调；daemon 的保存回调写 `graph.toml`
 //! 与派生的 `log.jsonl`。单图上限与滚动日志在 [`Graph::apply`] 里统一检查，
 //! 执行器的外部写与节点写同样受限。保存失败会回滚内存图，不让内存领先磁盘。
-//! 节点自己的对话写在 [`ExecutorConfig::context_dir`] 下的 `<节点 id>.jsonl`；
-//! 节点 id 在写图与拼路径前都会做安全校验，防止路径穿越。
+//! 节点自己的对话写在 [`ExecutorConfig::context_dir`] 下的 `<节点 id>.db`（SQLite
+//! 会话存储）；节点 id 在写图与拼路径前都会做安全校验，防止路径穿越。
 //!
 //! 节点任务 panic 或结果通道关闭时节点会被标成 `failed`，不会留在 `running`。
 //! 节点已被外部取消或取代时，写回遇到 `InvalidTransition` 按幂等跳过并记日志。
@@ -50,10 +50,10 @@ use rig_core::tool::DynamicTool;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
 
-use iris_core::context::Context;
 use iris_core::infer::{Cancel, End, Inference};
-use iris_core::store::FileStore;
+use iris_core::store::SessionStore;
 
+use super::add_usage;
 use super::input::{self, NodeInput};
 use super::model::{
     Actor, Agent, Applied, Graph, GraphError, GraphStatus, Node, NodeStatus, Role, WriteOp,
@@ -62,6 +62,9 @@ use super::model::{
 
 /// 关闭图时等节点结果的最长时间；超时后 abort 剩余节点任务。
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// 每个节点数据库里的会话名。
+const CONTEXT_SESSION: &str = "context";
 
 /// 按图内智能体构造模型句柄。
 ///
@@ -163,7 +166,7 @@ pub struct ExecutorConfig {
     pub model_slots: Arc<Semaphore>,
     /// 节点失败后的重试次数 k；总尝试次数是 k + 1。
     pub retries: usize,
-    /// 节点上下文文件目录。每节点一个 `<节点 id>.jsonl`。
+    /// 节点上下文库目录。每节点一个 `<节点 id>.db`。
     pub context_dir: PathBuf,
     /// 节点上下文 token 上限。
     pub max_context_tokens: usize,
@@ -456,8 +459,8 @@ impl Executor {
     /// 步骤：
     /// 1. 置位取消，让推理在下一个检查点收手；
     /// 2. 最多等 [`SHUTDOWN_TIMEOUT`] 收节点结果并写回；
-    /// 3. 仍未结束的任务 `abort()` 并 await，确保任务与 `Context<FileStore>`
-    ///    真正 drop（`Drop` 会同步补写节点上下文文件，不能留着后台写）；
+    /// 3. 仍未结束的任务 `abort()` 并 await，确保任务与节点上下文存储
+    ///    真正退出；
     /// 4. 写出收尾期间已到通道里的结果，再把仍为 `running` 的节点写回
     ///    `cancelled`（说明「图已关闭，在飞节点取消」）并落盘。
     ///
@@ -472,6 +475,7 @@ impl Executor {
             }
             match tokio::time::timeout(remaining, outcomes.recv()).await {
                 Ok(Some(outcome)) => {
+                    let outcome = outcome_for_shutdown(outcome);
                     if let Some(handle) = self.tasks.remove(&outcome.node) {
                         let _ = handle.await;
                     }
@@ -483,7 +487,7 @@ impl Executor {
                 Ok(None) | Err(_) => break,
             }
         }
-        // 超时或提前结束：abort 剩余任务并等它们退出（含 FileStore 的 Drop）。
+        // 超时或提前结束：abort 剩余任务并等它们退出。
         let handles: Vec<(String, JoinHandle<()>)> = self.tasks.drain().collect();
         for (_, handle) in &handles {
             handle.abort();
@@ -494,6 +498,7 @@ impl Executor {
         // 收尾期间可能还有已发到通道里的结果，先写回。
         let mut report = Report::default();
         while let Ok(outcome) = outcomes.try_recv() {
+            let outcome = outcome_for_shutdown(outcome);
             if let Err(error) = self.apply_outcome(outcome, &mut report).await {
                 eprintln!("khala：关闭图时写回节点结果失败：{error}");
             }
@@ -703,7 +708,7 @@ impl Executor {
         };
         match self.write_current(&actor, op).await {
             Ok(()) => {
-                report.usage += usage;
+                add_usage(&mut report.usage, usage);
                 match kind {
                     OutcomeKind::Done => report.done.push(node_id),
                     OutcomeKind::Failed => report.failed.push(node_id),
@@ -712,7 +717,7 @@ impl Executor {
                 Ok(())
             }
             Err(GraphError::InvalidTransition { status, .. }) => {
-                report.usage += usage;
+                add_usage(&mut report.usage, usage);
                 let detail = format!(
                     "跳过节点 {node_id} 的 {} 写回：节点已是 {status}",
                     kind.as_str()
@@ -746,7 +751,7 @@ impl NodeWorker {
                 Usage::default(),
             );
         }
-        let path = self.context_dir.join(format!("{}.jsonl", node.id));
+        let path = self.context_dir.join(format!("{}.db", node.id));
         let mut usage = Usage::default();
         let mut note = String::new();
         for _ in 0..self.retries + 1 {
@@ -755,18 +760,18 @@ impl NodeWorker {
             }
             match self.attempt(&agent, &input, &path).await {
                 Attempt::Done { text, usage: used } => {
-                    usage += used;
+                    add_usage(&mut usage, used);
                     return NodeOutcome::done(node.id.clone(), text, usage);
                 }
                 Attempt::Cancelled { usage: used } => {
-                    usage += used;
+                    add_usage(&mut usage, used);
                     return NodeOutcome::cancelled(node.id.clone(), usage, "已取消".to_string());
                 }
                 Attempt::Failed {
                     note: reason,
                     usage: used,
                 } => {
-                    usage += used;
+                    add_usage(&mut usage, used);
                     note = reason;
                 }
             }
@@ -774,7 +779,7 @@ impl NodeWorker {
         NodeOutcome::failed(node.id.clone(), note, usage)
     }
 
-    /// 一次尝试：重建节点上下文文件，写系统提示与指令，调一次推理。
+    /// 一次尝试：重建节点上下文库，写系统提示与指令，调一次推理。
     async fn attempt(&self, agent: &Agent, input: &NodeInput, path: &Path) -> Attempt {
         if let Some(parent) = path.parent()
             && let Err(error) = tokio::fs::create_dir_all(parent).await
@@ -784,8 +789,17 @@ impl NodeWorker {
                 usage: Usage::default(),
             };
         }
-        // 每轮重试重建文件，避免把上一轮失败的消息带进新上下文。
+        // 每轮重试重建数据库，避免把上一轮失败的消息带进新上下文。
         let _ = tokio::fs::remove_file(path).await;
+        let store = match SessionStore::open(path).await {
+            Ok(store) => store,
+            Err(error) => {
+                return Attempt::Failed {
+                    note: format!("打开节点上下文失败：{error}"),
+                    usage: Usage::default(),
+                };
+            }
+        };
 
         let tools = (self.tools)(agent);
         let system = node_prompt(agent, &tools);
@@ -798,7 +812,7 @@ impl NodeWorker {
                 };
             }
         };
-        let mut context = match Context::<FileStore>::open(path).await {
+        let mut context = match store.load(CONTEXT_SESSION).await {
             Ok(context) => context,
             Err(error) => {
                 return Attempt::Failed {
@@ -809,6 +823,12 @@ impl NodeWorker {
         };
         context.push(Message::system(system)).await;
         context.push(Message::user(input.text.clone())).await;
+        if let Err(error) = store.save(CONTEXT_SESSION, &context).await {
+            return Attempt::Failed {
+                note: format!("保存节点上下文失败：{error}"),
+                usage: Usage::default(),
+            };
+        }
 
         let mut inference = Inference::new(model, context)
             .with_tools(tools)
@@ -827,8 +847,12 @@ impl NodeWorker {
         let result = inference.run().await;
         drop(permit);
 
-        // 把节点上下文落盘：FileStore 被丢弃时同步补齐没写的尾部。
-        drop(inference.into_context());
+        // 把节点上下文落盘。保存失败只警告，不推翻这轮推理结果。
+        let context = inference.into_context();
+        if let Err(error) = store.save(CONTEXT_SESSION, &context).await {
+            eprintln!("khala：保存节点上下文失败：{error}");
+        }
+        drop(context);
 
         match result {
             Ok(run) => {
@@ -896,7 +920,7 @@ fn node_prompt(agent: &Agent, tools: &[DynamicTool]) -> String {
     }
     if tools.iter().any(|tool| tool.name().as_str() == "shell") {
         text.push_str(
-            "- shell 工具必须带 action：先用 action = \"run\" 执行命令，mode = \"foreground\" 等它结束（长期运行的程序用 mode = \"background\" 或 \"terminal\"）；之后用 action = \"output\" 读输出、action = \"send\" 写输入、action = \"kill\" 结束会话，action = \"list\" 列出会话。\n",
+            "- shell 工具必须带 action：action = \"run\" 默认在后台启动并立刻返回，需要等它结束时显式给 mode = \"foreground\"；之后用 action = \"output\" 读输出、action = \"send\" 写输入、action = \"kill\" 结束会话，action = \"list\" 列出会话。\n",
         );
     }
     text
@@ -950,6 +974,15 @@ enum OutcomeKind {
     Done,
     Failed,
     Cancelled,
+}
+
+/// 关闭图时收到的取消结果也统一用关闭说明：工具执行期间取消现在会很快返回，
+/// 不能让它绕过“图已关闭”的备注。
+fn outcome_for_shutdown(mut outcome: NodeOutcome) -> NodeOutcome {
+    if outcome.kind == OutcomeKind::Cancelled {
+        outcome.note = "图已关闭，在飞节点取消".to_string();
+    }
+    outcome
 }
 
 impl OutcomeKind {
@@ -1288,10 +1321,11 @@ mod tests {
             Some("节点回答")
         );
 
-        let path = dir.join("b.jsonl");
-        let context = Context::load(&path).await.unwrap();
+        let path = dir.join("b.db");
+        let store = SessionStore::open(&path).await.unwrap();
+        let context = store.load(CONTEXT_SESSION).await.unwrap();
         assert_eq!(context.len(), 3, "系统提示、用户指令、助手回答");
-        let text = context.text();
+        let text = serde_json::to_string(context.messages()).unwrap();
         assert!(text.contains("上游结果甲"), "直接上游继承");
         assert!(text.contains("自身条目内容"), "自身条目");
         assert!(text.contains("节点回答"));
@@ -1511,7 +1545,7 @@ mod tests {
     #[tokio::test]
     async fn 非法节点_id_不会拼出目录外路径() {
         let dir = temp_dir("bad-id");
-        let outside = dir.parent().unwrap().join("evil.jsonl");
+        let outside = dir.parent().unwrap().join("evil.db");
         let _ = std::fs::remove_file(&outside);
         let model = MockCompletionModel::from_stream_turns([text_turn("不该跑")]);
         let mut graph = base_graph();

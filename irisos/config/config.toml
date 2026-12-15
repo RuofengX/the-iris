@@ -1,0 +1,101 @@
+# irisOS 镜像默认配置：安装到 /usr/share/iris/config.toml。
+#
+# 配置优先级（iris-core 读链，最终以实现为准）：
+#   默认值 < /usr/share/iris/config.toml（本文件）< /etc/iris/config.toml
+#   < 内核 cmdline 的 irisos.* < IRIS_* 环境变量
+#
+# 机器本地修改请放 /etc/iris/config.toml，不要改本文件（/usr 随镜像只读更新）。
+#
+# 安全约束：本文件、内核 cmdline 与镜像里都不放密钥。infer 通过 systemd
+# credentials 读取 /var/lib/iris/credstore/iris-infer-api-key（服务内
+# $CREDENTIALS_DIRECTORY/iris-infer-api-key 或 IRIS_API_KEY_FILE）。
+# 下面的 api_key_env 只是环境变量名，不是密钥值。
+
+[provider]
+# 模型名留空：由 cmdline（irisos.provider.model=...）或 /etc/iris/config.toml 提供。
+# 镜像自带 kargs 示例会通过 cmdline 提供 deepseek-chat。
+model = ""
+# 留空使用提供方默认地址；OpenAI 兼容网关填到 /v1。
+# base_url = "https://api.deepseek.com/v1"
+# 只是环境变量名，不是密钥值；cmdline 的 irisos.provider.api_key_env 可覆盖。
+api_key_env = "OPENAI_API_KEY"
+timeout_secs = 120
+
+# 命名 provider 示例：模型引用写 "fast/模型名" 时使用。
+# 可用 cmdline 覆盖：irisos.providers.fast.model=... 等。
+# [providers.fast]
+# model = ""
+# base_url = "https://example.invalid/v1"
+# api_key_env = "FAST_API_KEY"
+# timeout_secs = 60
+
+[agent]
+# 留空时按实际工具自动生成系统提示词。
+system_prompt = ""
+# temperature = 0.2
+retries = 3
+backoff_secs = 5
+
+[storage]
+# 用户会话的对话目录（展开 ~）。系统服务 infer 的 HOME 是 /var/lib/iris-infer，
+# 它的会话存储应由 infer 的 state_dir 配置管理，不要依赖这里的用户路径。
+chats_dir = "~/.agents/chats"
+
+[daemon]
+# khala 用户服务的默认 socket 与图目录（~ 展开到 iris 用户家目录）。
+# 图数量、并发数、回合数等不设硬上限；具体配置项以 khala 新实现为准。
+socket_path = "~/.agents/khala.sock"
+graphs_dir = "~/.agents/graphs"
+
+# ---------------------------------------------------------------------------
+# MCP 服务连接示例（默认全部注释，避免 skill/agentbox 尚未实现时启动报错）。
+#
+# 以下示例假设客户端以 iris 用户运行（irish 与用户级 khala），能访问用户目录和
+# 用户 socket。系统级 infer 服务以 iris-infer 用户运行，目前无法直接访问 iris
+# 用户的 socket（见 README 已知风险与待对齐项）。
+#
+# 注意：skill 与 agentbox 的 `mcp` stdio 代理是待对齐假设（参考 khala 的
+# `serve` + `mcp` 模式）；若最终 CLI 不同，以对应 worker 实现为准修改 args。
+# ---------------------------------------------------------------------------
+
+# khala：当前 crates/khala 已实现 `khala mcp`（stdio 代理到用户 socket）。
+# [[mcp.servers]]
+# name = "khala"
+# command = "/usr/bin/khala"
+# args = ["mcp"]
+# prefix_tools = false
+
+# skill：假设实现 `skill serve` 常驻 + `skill mcp` stdio 代理。
+# [[mcp.servers]]
+# name = "skill"
+# command = "/usr/bin/skill"
+# args = ["mcp"]
+# prefix_tools = true
+
+# agentbox：假设实现 `agentbox serve` 常驻 + `agentbox mcp` stdio 代理。
+# [[mcp.servers]]
+# name = "agentbox"
+# command = "/usr/bin/agentbox"
+# args = ["mcp"]
+# prefix_tools = true
+
+# ---------------------------------------------------------------------------
+# infer 配置说明（字段未最终确定）。
+#
+# 下面不写实际键，避免部署文件与 infer 最终 schema 不一致。已知草案方向
+# （docs/research/infer-a2a.md、docs/research/irisos.md）：监听地址（本机建议
+# 127.0.0.1:<port>）、agent 列表与模型引用、state_dir、bearer token 的
+# 环境变量名或 credential 名等。
+# 用户决策：不设上下文窗口、回合数、步数、深度、超时或预算等硬限制，
+# 只通过显式取消中断推理。
+#
+# 部署假设：infer 系统服务以 iris-infer 用户运行，StateDirectory=
+# /var/lib/iris-infer，RuntimeDirectory=/run/iris-infer；默认配置路径跟随
+# iris-core 配置链。
+#
+# [infer]
+# listen_addr = "127.0.0.1:8787"
+# state_dir = "/var/lib/iris-infer"
+# [[infer.agents]]
+# name = "default"
+# model = "provider/model"

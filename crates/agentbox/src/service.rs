@@ -1,0 +1,795 @@
+//! 多租户服务状态：懒创建容器、启动对账、空闲回收。
+//!
+//! 一个租户对应一个容器和一个宿主工作目录；容器是易失资源，工作目录是
+//! 持久数据。租户容器通过标签 `iris.agentbox.*` 标识，daemon 重启后按标签
+//! 对账：合法且规格一致的容器被接管，其余带管理标签的孤儿容器被删除。
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
+
+use sha2::{Digest, Sha256};
+use tokio::sync::Mutex as AsyncMutex;
+
+use crate::backend::{
+    BackendError, ContainerBackend, ContainerInfo, ContainerSpec, WORKSPACE_MOUNT,
+};
+use crate::config::{Config, ConfigError, Limits, current_uid_gid};
+use crate::shell::ShellSessions;
+use crate::tenant::{
+    LABEL_MANAGED, LABEL_SPEC, LABEL_TENANT, MANAGED_VALUE, container_name, validate_tenant,
+};
+
+/// 容器保活命令。
+const KEEPALIVE_CMD: [&str; 2] = ["sleep", "infinity"];
+
+/// 启动对账结果。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ReconcileReport {
+    /// 接管（保留）的容器数。
+    pub adopted: usize,
+    /// 删除的孤儿容器数。
+    pub removed: usize,
+}
+
+/// 一个租户的运行时状态。
+///
+/// 后台 shell 会话表放在这里，因此同一租户的多个 MCP 连接共享会话；不同
+/// 租户完全隔离。
+pub struct TenantState {
+    tenant: String,
+    workspace: PathBuf,
+    container: RwLock<Option<ContainerInfo>>,
+    lifecycle: AsyncMutex<()>,
+    last_active: Mutex<Instant>,
+    active_execs: AtomicUsize,
+    pub(crate) sessions: ShellSessions,
+}
+
+impl TenantState {
+    fn new(
+        tenant: String,
+        workspace: PathBuf,
+        container: Option<ContainerInfo>,
+        now: Instant,
+    ) -> Self {
+        Self {
+            tenant,
+            workspace,
+            container: RwLock::new(container),
+            lifecycle: AsyncMutex::new(()),
+            last_active: Mutex::new(now),
+            active_execs: AtomicUsize::new(0),
+            sessions: ShellSessions::new(),
+        }
+    }
+
+    /// 租户 id。
+    pub fn tenant(&self) -> &str {
+        &self.tenant
+    }
+
+    /// 宿主工作目录（挂载到容器 `/workspace`）。
+    pub fn workspace(&self) -> &Path {
+        &self.workspace
+    }
+
+    /// 容器名。
+    pub fn container_name(&self) -> String {
+        container_name(&self.tenant)
+    }
+
+    /// 刷新活跃时间。
+    pub fn touch(&self) {
+        self.touch_at(Instant::now());
+    }
+
+    /// 把活跃时间设为指定时间（测试用）。
+    pub fn touch_at(&self, now: Instant) {
+        if let Ok(mut guard) = self.last_active.lock() {
+            *guard = now;
+        }
+    }
+
+    /// 最近活跃时间。
+    pub fn last_active(&self) -> Instant {
+        *self
+            .last_active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// 正在执行的 exec 数（前台命令与运行中的后台会话）。
+    pub fn active_execs(&self) -> usize {
+        self.active_execs.load(Ordering::SeqCst)
+    }
+
+    /// 缓存的容器信息。
+    pub fn container_info(&self) -> Option<ContainerInfo> {
+        self.container
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    fn set_container(&self, info: Option<ContainerInfo>) {
+        if let Ok(mut guard) = self.container.write() {
+            *guard = info;
+        }
+    }
+
+    /// 增加活跃 exec 计数，返回的守卫析构时自动减少。
+    pub fn begin_exec(self: &Arc<Self>) -> ActiveExecGuard {
+        self.active_execs.fetch_add(1, Ordering::SeqCst);
+        ActiveExecGuard {
+            state: Arc::clone(self),
+        }
+    }
+
+    /// 清空会话表（容器回收时调用；进程由容器停止一并清理）。
+    pub fn clear_sessions(&self) {
+        self.sessions.clear();
+    }
+}
+
+impl std::fmt::Debug for TenantState {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TenantState")
+            .field("tenant", &self.tenant)
+            .field("workspace", &self.workspace)
+            .field("active_execs", &self.active_execs())
+            .finish_non_exhaustive()
+    }
+}
+
+/// 活跃 exec 守卫。
+///
+/// 守卫存在期间 reaper 不会回收该租户容器；析构时递减计数并刷新活跃时间。
+pub struct ActiveExecGuard {
+    state: Arc<TenantState>,
+}
+
+impl Drop for ActiveExecGuard {
+    fn drop(&mut self) {
+        self.state.active_execs.fetch_sub(1, Ordering::SeqCst);
+        self.state.touch();
+    }
+}
+
+/// agentbox 守护进程共享状态。
+#[derive(Clone)]
+pub struct Service {
+    config: Arc<Config>,
+    backend: Arc<dyn ContainerBackend>,
+    tenants: Arc<Mutex<HashMap<String, Arc<TenantState>>>>,
+}
+
+impl Service {
+    /// 用配置与后端构造服务；会先校验配置。
+    pub fn new(config: Config, backend: Arc<dyn ContainerBackend>) -> Result<Self, ConfigError> {
+        config.validate()?;
+        Ok(Self {
+            config: Arc::new(config),
+            backend,
+            tenants: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+
+    /// 配置。
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// 后端句柄。
+    pub fn backend(&self) -> Arc<dyn ContainerBackend> {
+        Arc::clone(&self.backend)
+    }
+
+    /// 租户工作目录。
+    pub fn workspace_for(&self, tenant: &str) -> PathBuf {
+        self.config.workspace_root().join(tenant)
+    }
+
+    /// 按配置构造租户容器规格（含标签与规格指纹）。
+    pub fn container_spec(&self, tenant: &str) -> Result<ContainerSpec, String> {
+        validate_tenant(tenant)?;
+        let workspace = self.workspace_for(tenant);
+        let (uid, gid) = current_uid_gid();
+        let user = format!("{uid}:{gid}");
+        let fingerprint = self.spec_fingerprint(tenant, &workspace, &user);
+        let name = container_name(tenant);
+        let mut labels = HashMap::new();
+        labels.insert(LABEL_MANAGED.to_string(), MANAGED_VALUE.to_string());
+        labels.insert(LABEL_TENANT.to_string(), tenant.to_string());
+        labels.insert(LABEL_SPEC.to_string(), fingerprint.clone());
+        Ok(ContainerSpec {
+            tenant: tenant.to_string(),
+            name,
+            image: self.config.image.clone(),
+            workspace_host: workspace,
+            allow_pull: self.config.allow_image_pull,
+            read_only_root: self.config.read_only_root,
+            network_mode: self.config.network_mode.clone(),
+            selinux_relabel: self.config.selinux_relabel,
+            tmpfs_size_mb: self.config.tmpfs_size_mb,
+            limits: self.config.limits.clone(),
+            user,
+            keepalive_cmd: KEEPALIVE_CMD.iter().map(|part| part.to_string()).collect(),
+            fingerprint,
+            labels,
+        })
+    }
+
+    fn spec_fingerprint(&self, tenant: &str, workspace: &Path, user: &str) -> String {
+        let limits: &Limits = &self.config.limits;
+        let mut hasher = Sha256::new();
+        hasher.update(b"agentbox-spec-v1");
+        for part in [
+            tenant.to_string(),
+            workspace.display().to_string(),
+            self.config.image.clone(),
+            self.config.read_only_root.to_string(),
+            self.config.network_mode.clone(),
+            self.config.selinux_relabel.to_string(),
+            self.config.tmpfs_size_mb.to_string(),
+            limits.memory_mb.to_string(),
+            format!("{:.6}", limits.cpus),
+            limits.pids_limit.to_string(),
+            limits.nofile.to_string(),
+            user.to_string(),
+            KEEPALIVE_CMD.join(" "),
+        ] {
+            hasher.update(part.as_bytes());
+            hasher.update([0u8]);
+        }
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(32);
+        for byte in digest.iter().take(16) {
+            use std::fmt::Write;
+            let _ = write!(hex, "{byte:02x}");
+        }
+        hex
+    }
+
+    /// 获取或创建租户状态（不创建容器）。
+    pub fn tenant_state(&self, tenant: &str) -> Result<Arc<TenantState>, String> {
+        validate_tenant(tenant)?;
+        let mut map = self
+            .tenants
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(state) = map.get(tenant) {
+            return Ok(Arc::clone(state));
+        }
+        let workspace = self.workspace_for(tenant);
+        let state = Arc::new(TenantState::new(
+            tenant.to_string(),
+            workspace,
+            None,
+            Instant::now(),
+        ));
+        map.insert(tenant.to_string(), Arc::clone(&state));
+        Ok(state)
+    }
+
+    /// 确保租户容器已创建并运行；懒创建、复用已有容器。
+    ///
+    /// 每次工具调用都会刷新租户活跃时间。
+    pub async fn ensure_ready(&self, tenant: &str) -> Result<Arc<TenantState>, String> {
+        let state = self.tenant_state(tenant)?;
+        state.touch();
+        if state.container_info().is_some_and(|info| info.running) {
+            return Ok(state);
+        }
+
+        let guard = state.lifecycle.lock().await;
+        if state.container_info().is_some_and(|info| info.running) {
+            state.touch();
+            drop(guard);
+            return Ok(state);
+        }
+
+        self.prepare_workspace(&state).await?;
+        let spec = self.container_spec(tenant)?;
+        let info = self
+            .backend
+            .ensure_container(&spec)
+            .await
+            .map_err(|error| error.to_string())?;
+        state.set_container(Some(info));
+        state.touch();
+        self.register_state(&state);
+        drop(guard);
+        Ok(state)
+    }
+
+    /// 确保租户状态仍在映射里（防止与空闲回收竞争后状态脱表）。
+    fn register_state(&self, state: &Arc<TenantState>) {
+        let mut map = self
+            .tenants
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(existing) = map.get(state.tenant()) {
+            if !Arc::ptr_eq(existing, state) && existing.container_info().is_none() {
+                existing.set_container(state.container_info());
+            }
+            return;
+        }
+        map.insert(state.tenant().to_string(), Arc::clone(state));
+    }
+
+    async fn prepare_workspace(&self, state: &TenantState) -> Result<(), String> {
+        tokio::fs::create_dir_all(&state.workspace)
+            .await
+            .map_err(|error| format!("创建工作目录 {} 失败: {error}", state.workspace.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let permissions = std::fs::Permissions::from_mode(0o700);
+            tokio::fs::set_permissions(&state.workspace, permissions)
+                .await
+                .map_err(|error| {
+                    format!(
+                        "设置工作目录权限 {} 失败: {error}",
+                        state.workspace.display()
+                    )
+                })?;
+        }
+        Ok(())
+    }
+
+    /// 启动对账：接管合法容器，删除孤儿容器。
+    ///
+    /// 孤儿包括：租户标签非法、容器名与租户不匹配、规格指纹与当前配置不一致。
+    /// 只处理带管理标签的容器，不碰宿主上其他容器。
+    pub async fn reconcile(&self) -> Result<ReconcileReport, String> {
+        let managed = self
+            .backend
+            .list_managed_containers()
+            .await
+            .map_err(|error| error.to_string())?;
+        let now = Instant::now();
+        let mut report = ReconcileReport::default();
+        for info in managed {
+            let mut adopt: Option<String> = None;
+            if info.labels.get(LABEL_MANAGED).map(String::as_str) == Some(MANAGED_VALUE)
+                && let Some(tenant) = info.labels.get(LABEL_TENANT)
+                && validate_tenant(tenant).is_ok()
+                && let Ok(spec) = self.container_spec(tenant)
+            {
+                let same_name = info.name == spec.name;
+                let same_spec = info.labels.get(LABEL_SPEC).map(String::as_str)
+                    == Some(spec.fingerprint.as_str());
+                if same_name && same_spec {
+                    adopt = Some(tenant.clone());
+                }
+            }
+            match adopt {
+                Some(tenant) => {
+                    let state = self.tenant_state(&tenant)?;
+                    state.set_container(Some(info));
+                    state.touch_at(now);
+                    report.adopted += 1;
+                }
+                None => {
+                    self.backend
+                        .remove_container(&info.name)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    report.removed += 1;
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    /// 回收空闲超过 TTL 的租户容器；保留宿主工作目录。
+    ///
+    /// 有活跃 exec（前台命令或运行中的后台会话）的租户跳过。
+    /// `now` 可注入，方便单测；返回被回收的租户 id。
+    pub async fn reap_idle(&self, now: Instant) -> Vec<String> {
+        let ttl = self.config.idle_ttl();
+        let snapshot: Vec<(String, Arc<TenantState>)> = {
+            let map = self
+                .tenants
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            map.iter()
+                .map(|(tenant, state)| (tenant.clone(), Arc::clone(state)))
+                .collect()
+        };
+        let mut removed = Vec::new();
+        for (tenant, state) in snapshot {
+            if state.active_execs() > 0 {
+                continue;
+            }
+            if now.saturating_duration_since(state.last_active()) < ttl {
+                continue;
+            }
+            let _guard = state.lifecycle.lock().await;
+            if state.active_execs() > 0 {
+                continue;
+            }
+            if now.saturating_duration_since(state.last_active()) < ttl {
+                continue;
+            }
+            if state.container_info().is_some() {
+                let name = container_name(&tenant);
+                if let Err(error) = self.backend.stop_container(&name).await {
+                    eprintln!("agentbox：停止空闲容器 {name} 失败：{error}");
+                }
+                if let Err(error) = self.backend.remove_container(&name).await {
+                    eprintln!("agentbox：删除空闲容器 {name} 失败：{error}");
+                }
+            }
+            state.clear_sessions();
+            state.set_container(None);
+            {
+                let mut map = self
+                    .tenants
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if let Some(existing) = map.get(&tenant)
+                    && Arc::ptr_eq(existing, &state)
+                {
+                    map.remove(&tenant);
+                }
+            }
+            removed.push(tenant);
+        }
+        removed
+    }
+
+    /// 守护进程退出时停止已知租户容器（保留容器与工作目录，下次启动可接管）。
+    pub async fn shutdown(&self) {
+        let snapshot: Vec<(String, Arc<TenantState>)> = {
+            let map = self
+                .tenants
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            map.iter()
+                .map(|(tenant, state)| (tenant.clone(), Arc::clone(state)))
+                .collect()
+        };
+        for (tenant, state) in snapshot {
+            if state.container_info().is_some() {
+                let name = container_name(&tenant);
+                if let Err(error) = self.backend.stop_container(&name).await {
+                    eprintln!("agentbox：退出时停止容器 {name} 失败：{error}");
+                }
+            }
+            state.clear_sessions();
+            state.set_container(None);
+        }
+    }
+
+    /// 把宿主工作目录路径转换成容器内路径（仅用于展示/日志）。
+    pub fn container_path(relative: &Path) -> String {
+        if relative.as_os_str().is_empty() {
+            WORKSPACE_MOUNT.to_string()
+        } else {
+            format!("{WORKSPACE_MOUNT}/{}", relative.display())
+        }
+    }
+}
+
+impl std::fmt::Debug for Service {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Service")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+/// 从后端错误判断是否只是文件不存在。
+pub(crate) fn is_not_found_error(error: &BackendError) -> bool {
+    matches!(error, BackendError::Io(io) if io.kind() == std::io::ErrorKind::NotFound)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::backend::mock::MockBackend;
+    use crate::tenant::{LABEL_MANAGED, LABEL_SPEC, LABEL_TENANT, MANAGED_VALUE};
+    use crate::test_util::{TempDir, test_config};
+
+    fn make_service(_dir: &TempDir, backend: &Arc<MockBackend>, config: Config) -> Service {
+        Service::new(config, backend.clone()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn 懒创建容器并按租户复用() {
+        let dir = TempDir::new("svc-lazy");
+        let backend = Arc::new(MockBackend::new());
+        let service = make_service(&dir, &backend, test_config(&dir));
+
+        // 构造状态与规格不应创建容器。
+        assert!(
+            service
+                .tenant_state("alice")
+                .unwrap()
+                .container_info()
+                .is_none()
+        );
+        assert_eq!(backend.creates(), 0);
+
+        let state = service.ensure_ready("alice").await.unwrap();
+        assert_eq!(backend.creates(), 1);
+        assert!(state.workspace().is_dir());
+        assert_eq!(state.container_name(), "agentbox-alice");
+        assert_eq!(backend.container_names(), vec!["agentbox-alice"]);
+
+        // 再次调用复用已有容器。
+        let again = service.ensure_ready("alice").await.unwrap();
+        assert_eq!(again.tenant(), "alice");
+        assert_eq!(backend.creates(), 1);
+
+        // 另一个租户有独立容器与工作目录。
+        let bob = service.ensure_ready("bob").await.unwrap();
+        assert_eq!(backend.creates(), 2);
+        assert_eq!(bob.workspace(), service.workspace_for("bob").as_path());
+        assert_ne!(state.workspace(), bob.workspace());
+        assert_eq!(
+            backend.container_names(),
+            vec!["agentbox-alice", "agentbox-bob"]
+        );
+    }
+
+    #[tokio::test]
+    async fn 非法租户_id_在服务层被拒绝() {
+        let dir = TempDir::new("svc-tenant");
+        let backend = Arc::new(MockBackend::new());
+        let service = make_service(&dir, &backend, test_config(&dir));
+        for bad in ["", "../alice", "alice/bob", "a b", "-bad", "alice.bob"] {
+            let error = service.ensure_ready(bad).await.unwrap_err();
+            assert!(!error.is_empty(), "租户 {bad:?} 应报错");
+        }
+        assert_eq!(backend.creates(), 0);
+        assert!(service.tenant_state("../alice").is_err());
+    }
+
+    #[tokio::test]
+    async fn 镜像缺失默认不拉取_配置允许才拉取() {
+        let dir = TempDir::new("svc-image");
+        let backend = Arc::new(MockBackend::new());
+        let mut config = test_config(&dir);
+        config.image = "docker.io/library/missing:1".to_string();
+        backend.set_image_missing(&config.image);
+
+        let service = make_service(&dir, &backend, config.clone());
+        let error = service.ensure_ready("alice").await.unwrap_err();
+        assert!(error.contains("allow_image_pull"), "实际: {error}");
+        assert_eq!(backend.pulls(), 0);
+        assert_eq!(backend.creates(), 0);
+
+        config.allow_image_pull = true;
+        let service = make_service(&dir, &backend, config);
+        service.ensure_ready("alice").await.unwrap();
+        assert_eq!(backend.pulls(), 1);
+        assert_eq!(backend.creates(), 1);
+    }
+
+    #[tokio::test]
+    async fn 规格变化会重建容器并保留工作目录() {
+        let dir = TempDir::new("svc-spec");
+        let backend = Arc::new(MockBackend::new());
+        let mut config = test_config(&dir);
+        config.image = "docker.io/library/a:1".to_string();
+        let service = make_service(&dir, &backend, config.clone());
+        let state = service.ensure_ready("alice").await.unwrap();
+        let workspace = state.workspace().to_path_buf();
+        std::fs::write(workspace.join("keep.txt"), "data").unwrap();
+        assert_eq!(backend.creates(), 1);
+
+        config.image = "docker.io/library/a:2".to_string();
+        let service2 = make_service(&dir, &backend, config);
+        service2.ensure_ready("alice").await.unwrap();
+        assert_eq!(backend.creates(), 2);
+        assert_eq!(backend.removes(), vec!["agentbox-alice"]);
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("keep.txt")).unwrap(),
+            "data"
+        );
+    }
+
+    #[tokio::test]
+    async fn 空闲_ttl_清理容器但保留工作目录() {
+        let dir = TempDir::new("svc-ttl");
+        let backend = Arc::new(MockBackend::new());
+        let mut config = test_config(&dir);
+        config.idle_ttl_secs = 10;
+        let service = make_service(&dir, &backend, config);
+        let state = service.ensure_ready("alice").await.unwrap();
+        let workspace = state.workspace().to_path_buf();
+        std::fs::write(workspace.join("data.txt"), "keep").unwrap();
+
+        let now = Instant::now();
+        let removed = service.reap_idle(now + Duration::from_secs(5)).await;
+        assert!(removed.is_empty());
+        assert!(backend.stops().is_empty());
+        assert_eq!(backend.container_names(), vec!["agentbox-alice"]);
+
+        let removed = service.reap_idle(now + Duration::from_secs(11)).await;
+        assert_eq!(removed, vec!["alice"]);
+        assert_eq!(backend.stops(), vec!["agentbox-alice"]);
+        assert_eq!(backend.removes(), vec!["agentbox-alice"]);
+        assert!(backend.container_names().is_empty());
+        assert!(workspace.join("data.txt").exists());
+        assert!(
+            service
+                .tenant_state("alice")
+                .unwrap()
+                .container_info()
+                .is_none()
+        );
+
+        // 下次请求重新创建容器，数据还在。
+        service.ensure_ready("alice").await.unwrap();
+        assert_eq!(backend.creates(), 2);
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("data.txt")).unwrap(),
+            "keep"
+        );
+    }
+
+    #[tokio::test]
+    async fn 有活跃_exec_时不被空闲回收() {
+        let dir = TempDir::new("svc-active");
+        let backend = Arc::new(MockBackend::new());
+        let mut config = test_config(&dir);
+        config.idle_ttl_secs = 1;
+        let service = make_service(&dir, &backend, config);
+        let state = service.ensure_ready("alice").await.unwrap();
+        let guard = state.begin_exec();
+
+        let removed = service
+            .reap_idle(Instant::now() + Duration::from_secs(100))
+            .await;
+        assert!(removed.is_empty());
+        assert!(backend.removes().is_empty());
+
+        drop(guard);
+        let removed = service
+            .reap_idle(Instant::now() + Duration::from_secs(100))
+            .await;
+        assert_eq!(removed, vec!["alice"]);
+        assert_eq!(backend.removes(), vec!["agentbox-alice"]);
+    }
+
+    #[tokio::test]
+    async fn 启动对账接管合法容器并清理孤儿() {
+        let dir = TempDir::new("svc-reconcile");
+        let backend = Arc::new(MockBackend::new());
+        let config = test_config(&dir);
+
+        let probe = make_service(&dir, &backend, config.clone());
+        let spec = probe.container_spec("alice").unwrap();
+        backend.insert_container("agentbox-alice", spec.labels.clone(), true);
+        backend.insert_container(
+            "agentbox-bob",
+            MockBackend::labels_for("bob", "old-fingerprint"),
+            true,
+        );
+        let mut bad_labels = HashMap::new();
+        bad_labels.insert(LABEL_MANAGED.to_string(), MANAGED_VALUE.to_string());
+        bad_labels.insert(LABEL_TENANT.to_string(), "../evil".to_string());
+        bad_labels.insert(LABEL_SPEC.to_string(), "fp".to_string());
+        backend.insert_container("agentbox-evil", bad_labels, true);
+        backend.insert_container("wrong-name", MockBackend::labels_for("carol", "fp"), true);
+
+        let service = make_service(&dir, &backend, config);
+        let report = service.reconcile().await.unwrap();
+        assert_eq!(report.adopted, 1, "实际: {report:?}");
+        assert_eq!(report.removed, 3, "实际: {report:?}");
+        assert_eq!(backend.container_names(), vec!["agentbox-alice"]);
+        assert_eq!(backend.creates(), 0);
+
+        let state = service.tenant_state("alice").unwrap();
+        assert_eq!(state.container_info().unwrap().name, "agentbox-alice");
+        service.ensure_ready("alice").await.unwrap();
+        assert_eq!(backend.creates(), 0);
+    }
+
+    #[tokio::test]
+    async fn 对账不碰非管理容器_同名冲突拒绝接管() {
+        let dir = TempDir::new("svc-foreign");
+        let backend = Arc::new(MockBackend::new());
+        backend.insert_container("agentbox-alice", HashMap::new(), true);
+        let service = make_service(&dir, &backend, test_config(&dir));
+
+        let report = service.reconcile().await.unwrap();
+        assert_eq!(report, ReconcileReport::default());
+        assert_eq!(backend.container_names(), vec!["agentbox-alice"]);
+
+        let error = service.ensure_ready("alice").await.unwrap_err();
+        assert!(error.contains("非 agentbox"), "实际: {error}");
+        assert_eq!(backend.creates(), 0);
+        assert!(backend.removes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn 退出时停止运行中的租户容器() {
+        let dir = TempDir::new("svc-shutdown");
+        let backend = Arc::new(MockBackend::new());
+        let service = make_service(&dir, &backend, test_config(&dir));
+        service.ensure_ready("alice").await.unwrap();
+        service.ensure_ready("bob").await.unwrap();
+
+        service.shutdown().await;
+        let mut stops = backend.stops();
+        stops.sort();
+        assert_eq!(stops, vec!["agentbox-alice", "agentbox-bob"]);
+        assert!(
+            service
+                .tenant_state("alice")
+                .unwrap()
+                .container_info()
+                .is_none()
+        );
+        // 不删容器，下次启动可对账接管。
+        assert_eq!(backend.removes().len(), 0);
+        assert_eq!(backend.container_names().len(), 2);
+    }
+
+    #[test]
+    fn 规格指纹随配置与租户变化() {
+        let dir = TempDir::new("svc-fp");
+        let backend = Arc::new(MockBackend::new());
+        let config = test_config(&dir);
+        let service = make_service(&dir, &backend, config.clone());
+        let alice = service.container_spec("alice").unwrap();
+        let bob = service.container_spec("bob").unwrap();
+        assert_ne!(alice.fingerprint, bob.fingerprint);
+        assert_ne!(alice.name, bob.name);
+        assert_eq!(
+            alice.labels.get(LABEL_TENANT).map(String::as_str),
+            Some("alice")
+        );
+        assert_eq!(
+            alice.labels.get(LABEL_MANAGED).map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            alice.labels.get(LABEL_SPEC).map(String::as_str),
+            Some(alice.fingerprint.as_str())
+        );
+
+        let mut changed = config;
+        changed.network_mode = "agentbox-net".to_string();
+        let service2 = make_service(&dir, &backend, changed);
+        let alice2 = service2.container_spec("alice").unwrap();
+        assert_ne!(alice.fingerprint, alice2.fingerprint);
+    }
+
+    #[tokio::test]
+    async fn 容器内工作目录权限是_0700() {
+        let dir = TempDir::new("svc-perm");
+        let backend = Arc::new(MockBackend::new());
+        let service = make_service(&dir, &backend, test_config(&dir));
+        let state = service.ensure_ready("alice").await.unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(state.workspace())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+        assert_eq!(state.workspace().file_name().unwrap(), "alice");
+        let expected = service.config.workspace_root().join("alice");
+        assert_eq!(state.workspace(), expected.as_path());
+        assert_eq!(Service::container_path(Path::new("a/b")), "/workspace/a/b");
+        assert_eq!(Service::container_path(Path::new("")), "/workspace");
+        assert_eq!(WORKSPACE_MOUNT, "/workspace");
+    }
+}
