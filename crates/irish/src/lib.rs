@@ -1,9 +1,18 @@
-//! irish：聚焦人机对话的编码助手。
+//! irish：交互 shell 加 AI 聊天入口。
 //!
-//! 复用 `iris-core` 的上下文、推理、存储、工具与配置，提供终端界面与基础 agent
-//! loop；后续兼容 skill、AGENTS.md 等生态。irish 不启动 khala，也不依赖 khala
-//! crate；需要图推理能力时，用户在配置文件里用 `[[mcp.servers]]` 以 stdio 形式
-//! 接入 khala MCP 服务。
+//! 默认执行普通命令，外壳内核直接复用 brush（`brush-core` / `brush-builtins` /
+//! `brush-interactive`），不自己写最小 shell，也不 `exec` 回退到 bash。
+//! AI 聊天通过 A2A 调 `infer`：irish 自己不跑模型、不持密钥、不装配工具；
+//! 模型、沙盒与工具的装配都在 `infer` 那一侧。
+//!
+//! 输入层把普通行交给 shell，把行首 `! ` / `^ ` 交给 A2A 聊天，`$ ` 显式按 shell
+//! 命令执行，`?` 切换默认模式。
 
-pub mod prompt;
+pub mod chat;
+pub mod cli;
+pub mod config;
+pub mod interactive;
+pub mod route;
+pub mod shell;
 pub mod tui;
+

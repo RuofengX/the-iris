@@ -1,0 +1,1122 @@
+//! AI 聊天：通过 A2A 调 infer，irish 自己不跑模型。
+//!
+//! irish 不持模型密钥、不建模型客户端、不装配工具：这些都是 infer 那边的事。
+//! 这里只做三件事：按引导符找到对应的一侧（`!` 沙盒、`^` 本机），把问题发过去
+//! 并把流里的增量交给界面，以及 Ctrl-C 时向远端发 `CancelTask`。
+//!
+//! 协议客户端、传输协商、SSE 与鉴权全部复用官方 SDK：`AgentCardResolver` 取卡片，
+//! `A2AClientFactory::create_from_card` 协商接口，`AuthInterceptor::bearer` 加鉴权，
+//! `send_streaming_message` / `send_message` / `get_task` / `cancel_task` 是官方方法。
+//!
+//! 为什么不复用 `iris-core::tool::a2a`：那边是给模型用的「卡片即工具」，一次
+//! 调用结束后才把结果拼成一个 `ToolOutput`，中间过程不对外暴露，也没有
+//! 「继续同一对话」外的流式界面语义；irish 要的是把增量文本实时画到终端、按
+//! Ctrl-C 后立刻回到提示符。两边共用同一个官方客户端，只是用途不同。
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ::a2a::{
+    A2AError, AgentCard, Artifact, CancelTaskRequest, GetTaskRequest, Message, Part, PartContent,
+    Role, SendMessageConfiguration, SendMessageRequest, SendMessageResponse, StreamResponse, Task,
+    TaskState,
+};
+use a2a_client::agent_card::AgentCardResolver;
+use a2a_client::auth::AuthInterceptor;
+use a2a_client::{A2AClient, A2AClientFactory, Transport};
+use futures::StreamExt;
+use iris_core::Cancel;
+use thiserror::Error;
+
+use crate::config::{A2a, Endpoint};
+use crate::route::Guide;
+
+/// 非流式卡片轮询间隔。
+const POLL_INTERVAL: Duration = Duration::from_millis(300);
+/// 取消时等 `CancelTask` 这个管理 RPC 的上限；不是任务执行超时。
+const CANCEL_TASK_GRACE: Duration = Duration::from_secs(2);
+
+/// 聊天出错。
+#[derive(Debug, Error)]
+pub enum ChatError {
+    /// 这一侧还没配地址。
+    #[error("还没有配置{}智能体的地址：请在配置里设置 a2a.{}.url", .guide.label(), .guide.key())]
+    MissingUrl {
+        /// 缺配置的那一侧。
+        guide: Guide,
+    },
+    /// 远端或传输层出错。
+    #[error("A2A 请求失败：{0}")]
+    Remote(String),
+    /// 用户取消了这一轮。
+    #[error("已中断")]
+    Cancelled,
+}
+
+/// 流式更新。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Update {
+    /// 回答文本增量。
+    Text(String),
+    /// 用整段文本替掉当前显示的内容（服务端重发 artifact 或收尾时定稿）。
+    Replace(String),
+    /// 服务端正在干活的状态说明。
+    Progress(String),
+}
+
+/// 一轮聊天的结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Turn {
+    /// 最终回答文本。
+    pub text: String,
+    /// 终止状态；服务端直接回 `Message` 时为 `None`。
+    pub state: Option<TaskState>,
+    /// 本次任务所属的 A2A 上下文。
+    pub context_id: Option<String>,
+    /// 本次任务的 id。
+    pub task_id: Option<String>,
+}
+
+impl Turn {
+    /// 是不是正常结束：完成状态，或者服务端直接回了 `Message`。
+    pub fn completed(&self) -> bool {
+        matches!(self.state, None | Some(TaskState::Completed))
+    }
+
+    /// 下一句要续接的任务 id：只有服务端在等更多输入时才给。
+    fn continuation(&self) -> Option<String> {
+        match &self.state {
+            Some(TaskState::InputRequired | TaskState::AuthRequired) => self.task_id.clone(),
+            _ => None,
+        }
+    }
+}
+
+/// AI 聊天客户端。每侧一个会话（连接与上下文），用到时才连。
+pub struct Chat {
+    cfg: A2a,
+    sessions: BTreeMap<Guide, Session>,
+}
+
+struct Session {
+    client: Arc<A2AClient<Box<dyn Transport>>>,
+    /// 卡片是否支持流式；不支持就退回 `SendMessage` 加 `GetTask` 轮询。
+    streaming: bool,
+    /// 当前对话的 A2A 上下文；服务端给了才存。
+    context_id: Option<String>,
+    /// 非终态任务，下一句带 `task_id` 续接。
+    task_id: Option<String>,
+}
+
+impl Chat {
+    /// 用配置建一个聊天客户端；此时不联网。
+    pub fn new(cfg: A2a) -> Self {
+        Self {
+            cfg,
+            sessions: BTreeMap::new(),
+        }
+    }
+
+    /// 这一侧配了地址没有。给界面提前报错用，不联网。
+    pub fn check(&self, guide: Guide) -> Result<(), ChatError> {
+        if self.cfg.endpoint(guide).url().is_some() {
+            Ok(())
+        } else {
+            Err(ChatError::MissingUrl { guide })
+        }
+    }
+
+    /// 问一句，把增量交给 `on`，返回这一轮的结果。
+    ///
+    /// 取消只置位 `cancel`；流在 `select!` 里收手后向远端发 `CancelTask`。
+    /// 上下文在成功后记入会话，下一句接着聊。
+    pub async fn ask<F>(
+        &mut self,
+        guide: Guide,
+        text: &str,
+        cancel: &Cancel,
+        mut on: F,
+    ) -> Result<Turn, ChatError>
+    where
+        F: FnMut(Update) + Send,
+    {
+        if !self.sessions.contains_key(&guide) {
+            let session = connect(guide, self.cfg.endpoint(guide), cancel).await?;
+            self.sessions.insert(guide, session);
+        }
+        let session = self.sessions.get_mut(&guide).expect("刚确认过会话存在");
+        let client = Arc::clone(&session.client);
+        let mut guard = CancelGuard::new(Arc::clone(&client));
+        let result = if session.streaming {
+            stream_turn(&client, session, text, cancel, &mut guard, &mut on).await
+        } else {
+            poll_turn(&client, session, text, cancel, &mut guard, &mut on).await
+        };
+        match result {
+            Ok(turn) => {
+                guard.disarm();
+                session.context_id = turn.context_id.clone();
+                session.task_id = turn.continuation();
+                Ok(turn)
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// 取卡片、协商接口、加鉴权。卡片地址或接口不对时返回明确错误。
+async fn connect(guide: Guide, endpoint: &Endpoint, cancel: &Cancel) -> Result<Session, ChatError> {
+    let url = endpoint
+        .url()
+        .ok_or(ChatError::MissingUrl { guide })?;
+    let resolver = AgentCardResolver::new(None);
+    let card: AgentCard = match wait_or_cancel(resolver.resolve(url), cancel).await {
+        Waited::Value(result) => result.map_err(remote)?,
+        Waited::Cancelled => return Err(ChatError::Cancelled),
+    };
+    let streaming = card.capabilities.streaming == Some(true);
+    let mut factory = A2AClientFactory::builder();
+    if let Some(token) = endpoint.token() {
+        factory = factory.with_interceptor(Arc::new(AuthInterceptor::bearer(token)));
+    }
+    let client = match wait_or_cancel(factory.build().create_from_card(&card), cancel).await {
+        Waited::Value(result) => result.map_err(remote)?,
+        Waited::Cancelled => return Err(ChatError::Cancelled),
+    };
+    Ok(Session {
+        client: Arc::new(client),
+        streaming,
+        context_id: None,
+        task_id: None,
+    })
+}
+
+/// 流式路径：消费 SSE 事件，拿到 task_id 后登记取消守护。
+async fn stream_turn<F>(
+    client: &Arc<A2AClient<Box<dyn Transport>>>,
+    session: &Session,
+    text: &str,
+    cancel: &Cancel,
+    guard: &mut CancelGuard,
+    on: &mut F,
+) -> Result<Turn, ChatError>
+where
+    F: FnMut(Update) + Send,
+{
+    let request = SendMessageRequest {
+        message: build_message(session, text),
+        configuration: None,
+        metadata: None,
+        tenant: None,
+    };
+    let mut stream = match wait_or_cancel(client.send_streaming_message(&request), cancel).await {
+        Waited::Value(result) => result.map_err(remote)?,
+        Waited::Cancelled => {
+            cancel_remote(client, guard).await;
+            return Err(ChatError::Cancelled);
+        }
+    };
+
+    // 先把等待结果落到枚举里，离开 select 之后再处理取消，避开 stream
+    // 借用与 guard 可变借用重叠。
+    enum Step {
+        Cancelled,
+        Next(Option<Result<StreamResponse, A2AError>>),
+    }
+
+    let mut assembly = Assembly::default();
+    loop {
+        let step = tokio::select! {
+            biased;
+            () = cancel.cancelled() => Step::Cancelled,
+            next = stream.next() => Step::Next(next),
+        };
+        let next = match step {
+            Step::Cancelled => {
+                cancel_remote(client, guard).await;
+                return Err(ChatError::Cancelled);
+            }
+            Step::Next(next) => next,
+        };
+        let Some(event) = next else {
+            if !assembly.settled() {
+                return Err(ChatError::Remote(
+                    "A2A 流在任务结束前中止（连接断开或被拒绝）".into(),
+                ));
+            }
+            break;
+        };
+        let event = event.map_err(remote)?;
+        let task_id = event_task_id(&event);
+        assembly.apply(event, on);
+        if let Some(task_id) = task_id.or_else(|| assembly.task_id.clone()) {
+            guard.arm(task_id);
+        }
+        if assembly.settled() {
+            break;
+        }
+    }
+    Ok(assembly.finish(on))
+}
+
+/// 非流式路径：`returnImmediately=true` 先拿 task_id，再轮询 `GetTask`。
+async fn poll_turn<F>(
+    client: &Arc<A2AClient<Box<dyn Transport>>>,
+    session: &Session,
+    text: &str,
+    cancel: &Cancel,
+    guard: &mut CancelGuard,
+    on: &mut F,
+) -> Result<Turn, ChatError>
+where
+    F: FnMut(Update) + Send,
+{
+    let request = SendMessageRequest {
+        message: build_message(session, text),
+        configuration: Some(SendMessageConfiguration {
+            accepted_output_modes: None,
+            task_push_notification_config: None,
+            history_length: None,
+            return_immediately: Some(true),
+        }),
+        metadata: None,
+        tenant: None,
+    };
+    let response = match wait_or_cancel(client.send_message(&request), cancel).await {
+        Waited::Value(result) => result.map_err(remote)?,
+        Waited::Cancelled => {
+            cancel_remote(client, guard).await;
+            return Err(ChatError::Cancelled);
+        }
+    };
+    let mut task = match response {
+        SendMessageResponse::Message(message) => {
+            let mut assembly = Assembly::default();
+            assembly.apply(StreamResponse::Message(message), on);
+            return Ok(assembly.finish(on));
+        }
+        SendMessageResponse::Task(task) => task,
+    };
+    let mut assembly = Assembly::default();
+    loop {
+        let id = task.id.clone();
+        guard.arm(id.clone());
+        assembly.apply_task(task, on);
+        if assembly.settled() {
+            break;
+        }
+        if sleep_or_cancel(POLL_INTERVAL, cancel).await {
+            cancel_remote(client, guard).await;
+            return Err(ChatError::Cancelled);
+        }
+        let get = GetTaskRequest {
+            id,
+            history_length: None,
+            tenant: None,
+        };
+        task = match wait_or_cancel(client.get_task(&get), cancel).await {
+            Waited::Value(result) => result.map_err(remote)?,
+            Waited::Cancelled => {
+                cancel_remote(client, guard).await;
+                return Err(ChatError::Cancelled);
+            }
+        };
+    }
+    Ok(assembly.finish(on))
+}
+
+fn build_message(session: &Session, text: &str) -> Message {
+    let mut message = Message::new(Role::User, vec![Part::text(text.to_string())]);
+    message.context_id = session.context_id.clone();
+    message.task_id = session.task_id.clone();
+    message
+}
+
+fn remote(error: A2AError) -> ChatError {
+    ChatError::Remote(format!("{}（code {}）", error.message, error.code))
+}
+
+enum Waited<T> {
+    Value(T),
+    Cancelled,
+}
+
+async fn wait_or_cancel<F: Future>(future: F, cancel: &Cancel) -> Waited<F::Output> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Waited::Cancelled,
+        value = future => Waited::Value(value),
+    }
+}
+
+/// 睡一会；被取消时返回 `true`。
+async fn sleep_or_cancel(duration: Duration, cancel: &Cancel) -> bool {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => true,
+        () = tokio::time::sleep(duration) => false,
+    }
+}
+
+/// 取消守护：聊天 future 被 drop 时尽力发 `CancelTask`。
+struct CancelGuard {
+    client: Arc<A2AClient<Box<dyn Transport>>>,
+    task_id: Option<String>,
+    armed: bool,
+}
+
+impl CancelGuard {
+    fn new(client: Arc<A2AClient<Box<dyn Transport>>>) -> Self {
+        Self {
+            client,
+            task_id: None,
+            armed: true,
+        }
+    }
+
+    fn arm(&mut self, task_id: String) {
+        self.task_id = Some(task_id);
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Some(task_id) = self.task_id.take() else {
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let client = Arc::clone(&self.client);
+        handle.spawn(async move {
+            let request = CancelTaskRequest {
+                id: task_id,
+                metadata: None,
+                tenant: None,
+            };
+            let _ = client.cancel_task(&request).await;
+        });
+    }
+}
+
+/// 显式向远端发 `CancelTask`（幂等），有界等完就返回；Drop guard 不再重发。
+async fn cancel_remote(client: &Arc<A2AClient<Box<dyn Transport>>>, guard: &mut CancelGuard) {
+    let Some(task_id) = guard.task_id.take() else {
+        guard.disarm();
+        return;
+    };
+    guard.disarm();
+    let client = Arc::clone(client);
+    let request = CancelTaskRequest {
+        id: task_id,
+        metadata: None,
+        tenant: None,
+    };
+    let task = tokio::spawn(async move {
+        let _ = client.cancel_task(&request).await;
+    });
+    let _ = tokio::time::timeout(CANCEL_TASK_GRACE, task).await;
+}
+
+/// 从流事件里取 task_id（直接回复的 Message 可能没有）。
+fn event_task_id(event: &StreamResponse) -> Option<String> {
+    match event {
+        StreamResponse::Task(task) => Some(task.id.clone()),
+        StreamResponse::StatusUpdate(update) => Some(update.task_id.clone()),
+        StreamResponse::ArtifactUpdate(update) => Some(update.task_id.clone()),
+        StreamResponse::Message(message) => message.task_id.clone(),
+    }
+}
+
+/// 是否已经到了可以收尾的状态：终态，或者服务端在等调用方输入/鉴权。
+fn settled_state(state: &TaskState) -> bool {
+    state.is_terminal() || matches!(state, TaskState::InputRequired | TaskState::AuthRequired)
+}
+
+/// 把流式事件累积成最终回答。
+///
+/// 文本取舍与 `iris-core::tool::a2a` 的工具回复一致：直接 `Message` 优先；
+/// 否则完成状态或没有状态消息时用 artifact 文本；再否则用状态消息；
+/// 都没有就用工作过程里的进度文本。
+#[derive(Default)]
+struct Assembly {
+    task_id: Option<String>,
+    context_id: Option<String>,
+    state: Option<TaskState>,
+    progress: String,
+    status_message: Option<String>,
+    artifacts: Vec<(String, String)>,
+    message_text: Option<String>,
+    /// 已经通过 [`Update::Text`] 发出去的那段文本。
+    emitted: String,
+}
+
+impl Assembly {
+    /// 吃进一个流事件，把能显示的增量发出去。
+    fn apply<F: FnMut(Update)>(&mut self, event: StreamResponse, on: &mut F) {
+        match event {
+            StreamResponse::Task(task) => self.apply_task(task, on),
+            StreamResponse::Message(message) => {
+                if let Some(task_id) = message.task_id.clone() {
+                    self.task_id = Some(task_id);
+                }
+                if let Some(context_id) = message.context_id.clone() {
+                    self.context_id = Some(context_id);
+                }
+                self.message_text = Some(text_of(&message.parts));
+                self.emit_stream(on);
+            }
+            StreamResponse::StatusUpdate(update) => {
+                self.task_id = Some(update.task_id);
+                self.context_id = Some(update.context_id);
+                let message = update.status.message.as_ref().map(|m| text_of(&m.parts));
+                self.note(update.status.state, message, on);
+            }
+            StreamResponse::ArtifactUpdate(update) => {
+                self.task_id = Some(update.task_id);
+                self.context_id = Some(update.context_id);
+                merge_artifact(
+                    &mut self.artifacts,
+                    update.artifact,
+                    update.append.unwrap_or(false),
+                );
+                self.emit_stream(on);
+            }
+        }
+    }
+
+    /// 吃进一个任务快照（流式首帧或轮询结果）。
+    fn apply_task<F: FnMut(Update)>(&mut self, task: Task, on: &mut F) {
+        self.task_id = Some(task.id);
+        self.context_id = Some(task.context_id);
+        self.artifacts = task
+            .artifacts
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(|artifact| (artifact.artifact_id.clone(), text_of(&artifact.parts)))
+            .collect();
+        let message = task.status.message.as_ref().map(|m| text_of(&m.parts));
+        self.note(task.status.state, message, on);
+        self.emit_stream(on);
+    }
+
+    /// 记下状态；工作态的消息当进度，其它状态的消息当最终说明。
+    fn note<F: FnMut(Update)>(&mut self, state: TaskState, message: Option<String>, on: &mut F) {
+        self.state = Some(state.clone());
+        let Some(text) = message.filter(|text| !text.trim().is_empty()) else {
+            return;
+        };
+        if matches!(state, TaskState::Working | TaskState::Submitted) {
+            self.progress.push_str(&text);
+            on(Update::Progress(text));
+        } else {
+            self.status_message = Some(text);
+        }
+    }
+
+    /// 流里正在生成的那段文本。
+    fn stream_text(&self) -> String {
+        if let Some(message) = &self.message_text {
+            return message.clone();
+        }
+        self.artifacts_text()
+    }
+
+    fn artifacts_text(&self) -> String {
+        self.artifacts
+            .iter()
+            .map(|(_, text)| text.as_str())
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// 把当前文本与已发出的对比，发增量或整段替换。
+    fn emit_stream<F: FnMut(Update)>(&mut self, on: &mut F) {
+        let current = self.stream_text();
+        if current == self.emitted {
+            return;
+        }
+        match current.strip_prefix(&self.emitted) {
+            Some(delta) => {
+                if !delta.is_empty() {
+                    on(Update::Text(delta.to_string()));
+                }
+            }
+            None => on(Update::Replace(current.clone())),
+        }
+        self.emitted = current;
+    }
+
+    /// 收尾时的最终文本。
+    fn final_text(&self) -> String {
+        if let Some(message) = &self.message_text {
+            return message.clone();
+        }
+        let artifacts = self.artifacts_text();
+        let completed = self.state == Some(TaskState::Completed);
+        if (completed || self.status_message.is_none()) && !artifacts.is_empty() {
+            return artifacts;
+        }
+        if let Some(message) = &self.status_message {
+            return message.clone();
+        }
+        self.progress.clone()
+    }
+
+    fn settled(&self) -> bool {
+        self.message_text.is_some() || self.state.as_ref().is_some_and(settled_state)
+    }
+
+    /// 收尾：必要的话把最终文本作为整段替换补发一次。
+    fn finish<F: FnMut(Update)>(self, on: &mut F) -> Turn {
+        let text = self.final_text();
+        if text != self.emitted {
+            on(Update::Replace(text.clone()));
+        }
+        Turn {
+            text,
+            state: self.state,
+            context_id: self.context_id,
+            task_id: self.task_id,
+        }
+    }
+}
+
+/// 按 `append` 合并 artifact 的文本。
+fn merge_artifact(artifacts: &mut Vec<(String, String)>, artifact: Artifact, append: bool) {
+    let text = text_of(&artifact.parts);
+    match artifacts
+        .iter_mut()
+        .find(|(id, _)| *id == artifact.artifact_id)
+    {
+        Some((_, existing)) if append => existing.push_str(&text),
+        Some((_, existing)) => *existing = text,
+        None => artifacts.push((artifact.artifact_id, text)),
+    }
+}
+
+/// 只取文本 part，多条之间换行。
+fn text_of(parts: &[Part]) -> String {
+    parts
+        .iter()
+        .filter_map(|part| match &part.content {
+            PartContent::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use ::a2a::{
+        AgentCapabilities, AgentInterface, Artifact, TaskArtifactUpdateEvent, TaskStatus,
+        TaskStatusUpdateEvent, TRANSPORT_PROTOCOL_JSONRPC,
+    };
+    use a2a_server::agent_card::agent_card_router;
+    use a2a_server::jsonrpc::jsonrpc_router;
+    use a2a_server::{
+        AgentExecutor, DefaultRequestHandler, ExecutorContext, InMemoryTaskStore, StaticAgentCard,
+    };
+    use futures::stream::BoxStream;
+    use tokio::sync::{Notify, mpsc, watch};
+    use tokio::task::JoinHandle;
+
+    use super::*;
+    use crate::route::Mode;
+
+    /// 服务端记下的东西：收到的 CancelTask、收到的消息、上下文与任务 id。
+    struct MockState {
+        cancel_calls: AtomicUsize,
+        started: Notify,
+        cancelled: watch::Sender<bool>,
+        received: StdMutex<Vec<(Option<String>, Option<String>, String)>>,
+    }
+
+    #[derive(Clone)]
+    struct MockExecutor {
+        state: Arc<MockState>,
+    }
+
+    impl MockExecutor {
+        fn new() -> Self {
+            let (cancelled, _receiver) = watch::channel(false);
+            Self {
+                state: Arc::new(MockState {
+                    cancel_calls: AtomicUsize::new(0),
+                    started: Notify::new(),
+                    cancelled,
+                    received: StdMutex::new(Vec::new()),
+                }),
+            }
+        }
+    }
+
+    fn channel_stream() -> (
+        mpsc::UnboundedSender<Result<StreamResponse, A2AError>>,
+        BoxStream<'static, Result<StreamResponse, A2AError>>,
+    ) {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let stream = futures::stream::unfold(receiver, |mut receiver| async move {
+            receiver.recv().await.map(|item| (item, receiver))
+        });
+        (sender, Box::pin(stream))
+    }
+
+    fn status_event(
+        task_id: &str,
+        context_id: &str,
+        state: TaskState,
+        text: Option<&str>,
+    ) -> StreamResponse {
+        StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
+            task_id: task_id.to_string(),
+            context_id: context_id.to_string(),
+            status: TaskStatus {
+                state,
+                message: text.map(|text| Message::new(Role::Agent, vec![Part::text(text)])),
+                timestamp: None,
+            },
+            metadata: None,
+        })
+    }
+
+    fn artifact_event(
+        task_id: &str,
+        context_id: &str,
+        text: &str,
+        append: bool,
+    ) -> StreamResponse {
+        StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
+            task_id: task_id.to_string(),
+            context_id: context_id.to_string(),
+            artifact: Artifact {
+                artifact_id: "response".into(),
+                name: None,
+                description: None,
+                parts: vec![Part::text(text)],
+                metadata: None,
+                extensions: None,
+            },
+            append: Some(append),
+            last_chunk: Some(false),
+            metadata: None,
+        })
+    }
+
+    impl AgentExecutor for MockExecutor {
+        fn execute(
+            &self,
+            ctx: ExecutorContext,
+        ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+            let state = Arc::clone(&self.state);
+            let text = ctx
+                .message
+                .as_ref()
+                .and_then(Message::text)
+                .unwrap_or_default()
+                .to_string();
+            let continued = ctx
+                .message
+                .as_ref()
+                .and_then(|message| message.task_id.clone())
+                .is_some();
+            let task_id = ctx.task_id;
+            let context_id = ctx.context_id;
+            state.received.lock().unwrap().push((
+                Some(context_id.clone()),
+                ctx.message.as_ref().and_then(|message| message.task_id.clone()),
+                text.clone(),
+            ));
+            let (sender, stream) = channel_stream();
+
+            tokio::spawn(async move {
+                let initial = StreamResponse::Task(Task {
+                    id: task_id.clone(),
+                    context_id: context_id.clone(),
+                    status: TaskStatus {
+                        state: TaskState::Working,
+                        message: None,
+                        timestamp: None,
+                    },
+                    artifacts: None,
+                    history: None,
+                    metadata: None,
+                });
+                let _ = sender.send(Ok(initial));
+
+                if text.contains("慢") {
+                    let _ = sender.send(Ok(status_event(
+                        &task_id,
+                        &context_id,
+                        TaskState::Working,
+                        Some("正在跑"),
+                    )));
+                    state.started.notify_one();
+                    let mut cancelled = state.cancelled.subscribe();
+                    tokio::select! {
+                        _ = async {
+                            while !*cancelled.borrow() {
+                                if cancelled.changed().await.is_err() {
+                                    break;
+                                }
+                            }
+                        } => {
+                            let _ = sender.send(Ok(status_event(
+                                &task_id,
+                                &context_id,
+                                TaskState::Canceled,
+                                None,
+                            )));
+                        }
+                        _ = tokio::time::sleep(Duration::from_secs(20)) => {
+                            let _ = sender.send(Ok(status_event(
+                                &task_id,
+                                &context_id,
+                                TaskState::Completed,
+                                None,
+                            )));
+                        }
+                    }
+                    return;
+                }
+
+                if text.contains("失败") {
+                    let _ = sender.send(Ok(status_event(
+                        &task_id,
+                        &context_id,
+                        TaskState::Failed,
+                        Some("远端失败原因"),
+                    )));
+                    return;
+                }
+
+                if text.contains("要输入") {
+                    let _ = sender.send(Ok(status_event(
+                        &task_id,
+                        &context_id,
+                        TaskState::InputRequired,
+                        Some("还需要补充"),
+                    )));
+                    return;
+                }
+
+                if text.contains("进度") {
+                    let _ = sender.send(Ok(status_event(
+                        &task_id,
+                        &context_id,
+                        TaskState::Working,
+                        Some("正在跑命令"),
+                    )));
+                }
+
+                if continued {
+                    let _ = sender.send(Ok(artifact_event(
+                        &task_id,
+                        &context_id,
+                        "续接完成",
+                        false,
+                    )));
+                } else {
+                    // 两个分片：先发头，再追加正文，界面能看到增量。
+                    let _ = sender.send(Ok(artifact_event(
+                        &task_id,
+                        &context_id,
+                        "回声：",
+                        false,
+                    )));
+                    let _ = sender.send(Ok(artifact_event(
+                        &task_id,
+                        &context_id,
+                        &text,
+                        true,
+                    )));
+                }
+                let _ = sender.send(Ok(status_event(
+                    &task_id,
+                    &context_id,
+                    TaskState::Completed,
+                    None,
+                )));
+            });
+
+            stream
+        }
+
+        fn cancel(
+            &self,
+            _ctx: ExecutorContext,
+        ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+            self.state.cancel_calls.fetch_add(1, Ordering::SeqCst);
+            self.state.cancelled.send_replace(true);
+            let (_sender, stream) = channel_stream();
+            stream
+        }
+    }
+
+    fn test_card(base: &str, streaming: bool) -> AgentCard {
+        AgentCard {
+            name: "mock".into(),
+            description: "本地测试智能体".into(),
+            version: "1.0".into(),
+            supported_interfaces: vec![AgentInterface::new(
+                format!("{base}/jsonrpc"),
+                TRANSPORT_PROTOCOL_JSONRPC,
+            )],
+            capabilities: AgentCapabilities {
+                streaming: Some(streaming),
+                ..Default::default()
+            },
+            default_input_modes: vec!["text/plain".into()],
+            default_output_modes: vec!["text/plain".into()],
+            skills: Vec::new(),
+            provider: None,
+            documentation_url: None,
+            icon_url: None,
+            security_schemes: None,
+            security_requirements: None,
+            signatures: None,
+        }
+    }
+
+    /// 启动一个真实的 a2a-server-lf 服务，返回基地址与可观测状态。
+    async fn spawn_server(executor: MockExecutor, streaming: bool) -> (String, Arc<MockState>, JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        let card = test_card(&base, streaming);
+        let handler = DefaultRequestHandler::new(executor.clone(), InMemoryTaskStore::new())
+            .with_capabilities(card.capabilities.clone());
+        let handler = Arc::new(handler);
+        let app = axum::Router::new()
+            .nest("/jsonrpc", jsonrpc_router(Arc::clone(&handler)))
+            .merge(agent_card_router(Arc::new(StaticAgentCard::new(card))));
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (base, Arc::clone(&executor.state), handle)
+    }
+
+    /// 沙盒一侧指向给定的测试服务。
+    fn chat_for(url: &str) -> Chat {
+        Chat::new(A2a {
+            default_mode: Mode::Command,
+            sandbox: Endpoint {
+                url: url.to_string(),
+                token_env: String::new(),
+            },
+            local: Endpoint::default(),
+        })
+    }
+
+    fn texts(updates: &[Update]) -> Vec<String> {
+        updates
+            .iter()
+            .filter_map(|update| match update {
+                Update::Text(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn 流式聊天把增量交给界面并给出最终回答() {
+        let (base, state, handle) = spawn_server(MockExecutor::new(), true).await;
+        let mut chat = chat_for(&base);
+        let cancel = Cancel::new();
+        let mut updates = Vec::new();
+
+        let turn = chat
+            .ask(Guide::Sandbox, "你好", &cancel, |update| updates.push(update))
+            .await
+            .unwrap();
+
+        assert_eq!(turn.text, "回声：你好");
+        assert_eq!(turn.state, Some(TaskState::Completed));
+        assert!(turn.completed());
+        // 两个 artifact 分片变成两条增量，界面能看到东西在长。
+        assert_eq!(texts(&updates), ["回声：", "你好"]);
+        let received = state.received.lock().unwrap().clone();
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0].2, "你好");
+        assert!(!received[0].0.as_deref().unwrap_or_default().is_empty(), "服务端应给出上下文 id");
+        handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn 服务端进度会发成进度更新() {
+        let (base, _state, handle) = spawn_server(MockExecutor::new(), true).await;
+        let mut chat = chat_for(&base);
+        let mut updates = Vec::new();
+        chat.ask(Guide::Sandbox, "看进度", &Cancel::new(), |update| {
+            updates.push(update)
+        })
+        .await
+        .unwrap();
+        assert!(
+            updates
+                .iter()
+                .any(|update| matches!(update, Update::Progress(text) if text == "正在跑命令")),
+            "实际: {updates:?}"
+        );
+        handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn 第二问带上上下文继续同一对话() {
+        let (base, state, handle) = spawn_server(MockExecutor::new(), true).await;
+        let mut chat = chat_for(&base);
+
+        let first = chat
+            .ask(Guide::Sandbox, "第一问", &Cancel::new(), |_| {})
+            .await
+            .unwrap();
+        let second = chat
+            .ask(Guide::Sandbox, "第二问", &Cancel::new(), |_| {})
+            .await
+            .unwrap();
+
+        assert_eq!(first.context_id, second.context_id, "同一对话该复用 context_id");
+        let received = state.received.lock().unwrap().clone();
+        assert_eq!(received.len(), 2);
+        assert_eq!(received[0].0, received[1].0, "服务端两次看到同一个 context_id");
+        handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn 取消时向远端发_cancel_task_并尽快返回() {
+        let (base, state, handle) = spawn_server(MockExecutor::new(), true).await;
+        let mut chat = chat_for(&base);
+        let cancel = Cancel::new();
+        let trigger = cancel.clone();
+        let wait_state = Arc::clone(&state);
+        let canceller = tokio::spawn(async move {
+            tokio::time::timeout(Duration::from_secs(5), wait_state.started.notified())
+                .await
+                .expect("远端应启动任务");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            trigger.cancel();
+        });
+
+        let started = Instant::now();
+        let error = chat
+            .ask(Guide::Sandbox, "慢", &cancel, |_| {})
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ChatError::Cancelled), "实际: {error:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "取消应尽快返回，耗时 {:?}",
+            started.elapsed()
+        );
+        canceller.await.unwrap();
+
+        let mut seen = 0;
+        for _ in 0..100 {
+            seen = state.cancel_calls.load(Ordering::SeqCst);
+            if seen > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(seen > 0, "远端应收到 CancelTask");
+        handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn 失败状态把远端说明当回答() {
+        let (base, _state, handle) = spawn_server(MockExecutor::new(), true).await;
+        let mut chat = chat_for(&base);
+        let turn = chat
+            .ask(Guide::Sandbox, "失败", &Cancel::new(), |_| {})
+            .await
+            .unwrap();
+        assert_eq!(turn.state, Some(TaskState::Failed));
+        assert!(!turn.completed());
+        assert_eq!(turn.text, "远端失败原因");
+        handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn 要输入时下一句带_task_id_续接() {
+        let (base, state, handle) = spawn_server(MockExecutor::new(), true).await;
+        let mut chat = chat_for(&base);
+
+        let first = chat
+            .ask(Guide::Sandbox, "要输入", &Cancel::new(), |_| {})
+            .await
+            .unwrap();
+        assert_eq!(first.state, Some(TaskState::InputRequired));
+        let task_id = first.task_id.clone().expect("应带回 task_id");
+
+        let second = chat
+            .ask(Guide::Sandbox, "继续", &Cancel::new(), |_| {})
+            .await
+            .unwrap();
+        assert_eq!(second.state, Some(TaskState::Completed));
+        assert_eq!(second.text, "续接完成");
+        let received = state.received.lock().unwrap().clone();
+        assert_eq!(received.len(), 2);
+        assert_eq!(received[1].1.as_deref(), Some(task_id.as_str()), "续接要带 task_id");
+        handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn 非流式卡片用_return_immediately_与轮询() {
+        let (base, _state, handle) = spawn_server(MockExecutor::new(), false).await;
+        let mut chat = chat_for(&base);
+        let turn = chat
+            .ask(Guide::Sandbox, "你好", &Cancel::new(), |_| {})
+            .await
+            .unwrap();
+        // 非流式路径拿到的是任务快照：服务端把两个分片存成两个文本 part，
+        // 文本之间按统一约定用换行拼起来。
+        assert_eq!(turn.text.replace('\n', ""), "回声：你好");
+        assert_eq!(turn.state, Some(TaskState::Completed));
+        handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn 没配地址时给出明确错误() {
+        let mut chat = Chat::new(A2a::default());
+        let error = chat.check(Guide::Local).unwrap_err();
+        assert!(matches!(error, ChatError::MissingUrl { guide: Guide::Local }));
+        assert!(error.to_string().contains("a2a.local.url"), "实际: {error}");
+
+        let error = chat
+            .ask(Guide::Sandbox, "问", &Cancel::new(), |_| {})
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ChatError::MissingUrl { guide: Guide::Sandbox }));
+        assert!(error.to_string().contains("a2a.sandbox.url"), "实际: {error}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn 连不上的服务给出远端错误() {
+        // 拿一个刚释放的端口，连接会被拒绝。
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let mut chat = chat_for(&format!("http://{addr}"));
+        let error = chat
+            .ask(Guide::Sandbox, "你好", &Cancel::new(), |_| {})
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ChatError::Remote(_)), "实际: {error:?}");
+    }
+}

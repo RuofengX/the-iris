@@ -7,7 +7,7 @@
 当前状态（重要）：
 
 - 这些部署文件本身已准备并做了静态校验（见「校验与未验证项」），但**没有实际构建过 bootc 镜像，也没有在 bootc 主机上运行验证过**。
-- 工作区基线（`8efb8c3`）只有 `iris-core`、`irish`、`khala` 的实现；`infer`、`skill`、`agentbox` 是空桩，`irish` 还不是 shell，`iris-core` 的 cmdline 配置源与凭证文件读取由其他 worker 实现。本目录包含对这些实现的明确假设，见「对其他 worker 的假设与待对齐项」。
+- 工作区已实现 `iris-core`、`infer`、`skill`、`agentbox`、`khala` 与 shell 化的 `irish`（brush）；`irisos/config/config.toml` 中的 `[infer]` 仍需按需填写（默认全注释：至少一个 client 与一个 agent 才能启动）。本目录仍包含对实现的假设，见「对其他 worker 的假设与待对齐项」。
 - 镜像、仓库、内核 cmdline 中都不包含任何密钥。密钥只通过 systemd credentials 交给 `iris-infer.service`。
 
 ## 1. 目录与安装位置
@@ -53,7 +53,7 @@ install -Dm0755 target/release/skill    irisos/dist/skill
 install -Dm0755 target/release/agentbox irisos/dist/agentbox
 ```
 
-`irisos/dist/` 已被 `irisos/.gitignore` 忽略，不入库。`infer`/`skill`/`agentbox` 由其他 crate/worker 实现；目前工作区中它们是空桩，构建出的二进制不会提供服务。
+`irisos/dist/` 已被 `irisos/.gitignore` 忽略，不入库。
 
 **glibc/架构风险**：nix devShell 产出的动态链接二进制使用 nix 的 glibc/动态库，可能无法在 Fedora bootc 45 上运行。上机前需用 `ldd` 检查，或在与本镜像 base 匹配的 Fedora 构建环境产出二进制（或采用受控静态链接方案）。当前 `Containerfile` 按要求从 `dist/` COPY，尚未解决/验证这一点。
 
@@ -280,10 +280,10 @@ sudo systemctl restart iris-infer.service
 
 | 项 | 影响 | 现状/后续 |
 | --- | --- | --- |
-| `infer`、`skill`、`agentbox` 尚未实现 | 对应 systemd 服务会启动失败或无实际服务；`irish` 集成不可用 | 基线中 `crates/{infer,skill,agentbox}/src/main.rs` 为空桩；部署文件按约定 CLI 写好，等待 worker 实现与对齐 |
-| `irish` 不是 shell | 设为登录 shell 后 `ssh host cmd`、`scp`/`sftp`/`rsync`、脚本、非 TTY、无模型配置都会失败 | 决策要求 irish 自身 shell 化；当前实现仍是 TUI 助手。验收前必须先完成，不能用本部署文件解决 |
-| `iris-core` 无 cmdline 解析与凭证文件读取 | `irisos.*` 启动参数不生效；infer 拿不到 credential 文件中的 key | 另一 worker 实现；当前 `Provider::api_key()` 只读环境变量 |
-| `khala` 仍自己调用模型 | 目标要求 khala 不持有 provider key、经 A2A 交给 infer；当前实现与部署密钥隔离冲突 | 部署不向 khala 提供 key；需等 khala/infer 迁移完成 |
+| `infer`、`skill`、`agentbox` 已实现但未上机联调 | 未构建 bootc 镜像前，服务间联调（系统级 infer ↔ 用户级 agentbox/skill/khala）未验证 | 代码已落地并有单测；`irisos/config/config.toml` 的 `[infer]` 默认为模板，需在 `/etc/iris/config.toml` 填写 clients/agents 后才能启动 |
+| `irish` 已 shell 化（brush）但未上机验证 | 登录 shell 场景（getty/sshd、scp/sftp、脚本、非 TTY）未在真实主机跑 | 实现已落地：brush 执行命令，`!`/`^`/`?` 走 A2A 聊天；上机前需实测 |
+| `iris-core` cmdline 与凭证读取已实现 | `irisos.*` 只接受允许列表里的键（含 model/base_url/timeout_secs，不含 api_key_env 等）；URL 类拒绝 userinfo/query/fragment | 已实现并有单测；infer 从 `IRIS_API_KEY_FILE` / `$CREDENTIALS_DIRECTORY/iris-infer-api-key` 读密钥 |
+| `khala` 已改为 A2A 交给 infer | 图存储改 SQLite 三库、节点作用域凭据进 A2A 请求 metadata；`[khala]` 段需配置 `infer` 卡片地址与 token | 已实现并有单测；真实 infer 联调未跑 |
 | `infer` 系统服务与 `agentbox` 用户 socket 互通 | 系统用户 `iris-infer` 无法访问 `iris` 的 `$XDG_RUNTIME_DIR` 下 0600 socket；`ProtectHome=yes` 还会隐藏 `/run/user` | 研究文档待确认问题 1；需要决定共享组 socket、系统级 agentbox 或 loopback TCP 等方案，并相应调整单元 |
 | `/etc/passwd` 与 rollback | 人类用户在 provisioning 创建于 `/etc/passwd`；rollback 可能回退 `/etc` 改动（shell、用户、`/etc/shells`、`/etc/iris/config.toml`） | `/var` 中的密钥和 linger 不受影响；升级/回滚后重跑 `provision.sh` 并核对。不要在镜像里创建人类用户 |
 | kargs 内置参数与机器覆盖 | 移除镜像内置 kargs 是 bootc undefined behavior；同名 key 可能重复，解析优先级未定 | 改默认值请在构建前改 `10-iris.toml`；需要机器覆盖时避免内置同名键；待 iris-core 明确重复键规则 |

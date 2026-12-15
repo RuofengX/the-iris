@@ -158,3 +158,23 @@ bearer_token_env = "IRIS_KHALA_A2A_TOKEN"
 # command = "/usr/bin/skill"
 # args = ["mcp"]
 # prefix_tools = true
+
+# ---------------------------------------------------------------------------
+# irish 的 AI 聊天接线：引导符 `!` 用沙盒智能体，`^` 用本机智能体。
+#
+# 地址是 A2A 服务的 base URL，卡片从 {url}/.well-known/agent-card.json 取。
+# infer 的根卡片指向标为 default 的智能体，所以沙盒用根地址即可；本机智能体用
+# /agents/host。token_env 只写环境变量名，不落密钥；留空不带鉴权。
+# 注意：对应的 infer 智能体要先在 [infer] 里配好，否则用该引导符会连不上卡片。
+
+[a2a]
+default_mode = "command"   # command（默认）| chat
+
+[a2a.sandbox]
+url = "http://127.0.0.1:8787"
+token_env = "IRIS_A2A_SANDBOX_TOKEN"
+
+[a2a.local]
+url = "http://127.0.0.1:8787/agents/host"
+token_env = "IRIS_A2A_LOCAL_TOKEN"
+
