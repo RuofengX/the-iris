@@ -494,15 +494,38 @@ impl Inference {
 
             // 流只用于显示。定稿、用量、来源都从结束帧取，与一次性路径同源。
             let mut stream = self.model.stream(self.request())?;
-            while let Some(item) = stream.next().await {
+            // 模型没有输出时也要能被取消：读下一项与收尾都跟取消竞争。
+            loop {
+                let item = match &self.cancel {
+                    Some(cancel) => tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            run.end = End::Cancelled;
+                            return Ok(run);
+                        }
+                        item = stream.next() => item,
+                    },
+                    None => stream.next().await,
+                };
+                let Some(item) = item else { break };
                 on_event(item?);
-                // 每收到一项才查一次，取消最多晚一个分片生效。半截回复不入栈。
+                // 每收到一项再查一次；半截回复不入栈。
                 if self.cancelled() {
                     run.end = End::Cancelled;
                     return Ok(run);
                 }
             }
-            let response = stream.finish().await?;
+            let response = match &self.cancel {
+                Some(cancel) => tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        run.end = End::Cancelled;
+                        return Ok(run);
+                    }
+                    response = stream.finish() => response?,
+                },
+                None => stream.finish().await?,
+            };
             // rig 0.47 的 Usage 加法会把未报告用量的一轮标成 incomplete；保持
             // 原有累计行为，只累加真正报告了用量的一轮。
             if response.usage.is_reported() {

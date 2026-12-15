@@ -82,6 +82,8 @@ pub struct Config {
     pub mcp: Mcp,
     /// 守护进程 khala。
     pub daemon: Daemon,
+    /// A2A 推理服务 infer。
+    pub infer: Infer,
 }
 
 /// 模型提供方。按 OpenAI 兼容协议连接。
@@ -264,6 +266,108 @@ impl Default for Daemon {
             model_concurrency: 8,
         }
     }
+}
+
+/// A2A 推理服务 infer 的配置。
+///
+/// infer 独占模型密钥（走 [`Provider::api_key_file`]），其余进程只持有访问
+/// infer 的 bearer token。
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Infer {
+    /// 监听地址。
+    pub listen: String,
+    /// 对外可见的 base URL。留空时按 `listen` 推导。
+    pub public_url: Option<String>,
+    /// 会话存储的 SQLite 库。`~` 展开成家目录。
+    pub db: String,
+    /// 能访问 infer 的客户端凭据。
+    pub clients: Vec<InferClient>,
+    /// 智能体列表。
+    pub agents: Vec<InferAgent>,
+}
+
+impl Default for Infer {
+    fn default() -> Self {
+        Self {
+            listen: "127.0.0.1:8787".to_string(),
+            public_url: None,
+            db: "~/.local/share/iris/infer.db".to_string(),
+            clients: Vec::new(),
+            agents: Vec::new(),
+        }
+    }
+}
+
+impl Infer {
+    /// 会话数据库路径，展开 `~`。
+    pub fn db_path(&self) -> std::path::PathBuf {
+        expand_home(&self.db)
+    }
+
+    /// 服务对外可见的 base URL，不带结尾斜杠。
+    pub fn base_url(&self) -> String {
+        let url = match self.public_url.as_deref().map(str::trim) {
+            Some(url) if !url.is_empty() => url.to_string(),
+            _ => format!("http://{}", self.listen.trim()),
+        };
+        url.trim_end_matches('/').to_string()
+    }
+}
+
+/// 一个能访问 infer 的客户端凭据。
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct InferClient {
+    /// 客户端名，作为会话隔离的主体标识。
+    pub name: String,
+    /// token 的文件规格：带路径分隔符当路径（支持 `~`），裸名字在
+    /// `$CREDENTIALS_DIRECTORY` 下查找。规则同 [`Provider::api_key_file`]。
+    pub token_file: Option<String>,
+    /// 从哪个环境变量读 token。
+    pub token_env: Option<String>,
+}
+
+impl InferClient {
+    /// 这个客户端生效的 token。文件规格优先，其次环境变量。
+    pub fn token(&self) -> Option<String> {
+        self.token_file
+            .as_deref()
+            .and_then(read_key_spec)
+            .or_else(|| {
+                let name = self.token_env.as_deref()?.trim();
+                if name.is_empty() {
+                    return None;
+                }
+                std::env::var(name).ok().and_then(non_empty)
+            })
+    }
+}
+
+/// infer 里的一个智能体。
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct InferAgent {
+    /// 路由 id：小写字母、数字与连字符。卡片地址是 `<base>/agents/<id>`。
+    pub id: String,
+    /// 卡片名。
+    pub name: String,
+    /// 卡片描述。
+    pub description: String,
+    /// 卡片版本。
+    pub version: String,
+    /// 模型引用，规则同 [`Config::resolve_model`]。空则用默认 provider 的模型。
+    pub model: String,
+    /// 系统提示词；空则按工具自动生成。
+    pub system_prompt: String,
+    /// 采样温度。
+    pub temperature: Option<f64>,
+    /// 允许这个智能体通过 A2A 调自己。默认关闭。
+    pub allow_self: bool,
+    /// 这个智能体的工具：要连的 MCP 服务器。
+    pub mcp: Vec<crate::tool::McpConfig>,
+    /// 根路径 `/.well-known/agent-card.json` 指向这张卡片。
+    pub default: bool,
 }
 
 /// 解析后的模型引用：选中的 provider 配置加模型名。

@@ -1,0 +1,555 @@
+//! 把 iris-core 的推理接到 a2a-server-lf 的 `AgentExecutor` 上。
+//!
+//! # 语义
+//!
+//! - `contextId` 是会话（持久化到 infer 自己的 SQLite 库，键为
+//!   `主体:智能体:上下文`）；`taskId` 是一次推理。
+//! - 同一个会话同时只跑一个任务，第二个请求直接拒绝。
+//! - 子任务用新的 `contextId`；调用深度由服务端从请求 metadata 里的父
+//!   任务 id 算，不信任调用方给的值，也不因为深度拒绝请求。
+//! - 请求 metadata 里的 `iris.mcp` 是本次任务专有的 MCP 服务器列表
+//!   （例如 khala 的节点 grant）。它们只在这个任务里当工具用，token 不进
+//!   消息、不进 `Task.history`、不进日志。
+//! - 取消：`CancelTask` 置位 `Cancel`，推理在下一个检查点收手，上下文
+//!   照常写回。
+//! - 流式事件：文本与思考的分片各走一个 artifact，结束时用完整答案替换
+//!   文本 artifact（`append=false`），再发终态。队列满时丢弃分片，最终
+//!   答案总是完整发送。
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+
+use a2a::{
+    A2AError, AgentCard, Artifact, Message, Part, StreamResponse, Task,
+    TaskArtifactUpdateEvent, TaskState, TaskStatus, TaskStatusUpdateEvent,
+};
+use a2a_server::{AgentExecutor, ExecutorContext, ServiceParams};
+use futures::stream::BoxStream;
+use rig_core::DynModel;
+use rig_core::completion::Message as RigMessage;
+use rig_core::completion::message::{StopReason, ToolResult};
+use rig_core::operation::Completion;
+use rig_core::streaming::{Item, StreamEvent};
+use rig_core::tool::DynamicTool;
+use tokio::sync::mpsc;
+
+use iris_core::{Cancel, End, Inference, McpConfig, McpServer, SessionStore, TaskScope};
+
+/// 请求 metadata 里的按任务 MCP 服务器列表（`McpConfig` 的 JSON 数组）。
+pub const METADATA_MCP: &str = "iris.mcp";
+
+/// 请求 metadata 里的父任务 id。
+pub const METADATA_PARENT: &str = "iris.parent_task_id";
+
+/// 文本答案的 artifact id。
+const TEXT_ARTIFACT: &str = "response";
+
+/// 思考过程的 artifact id。
+const REASONING_ARTIFACT: &str = "reasoning";
+
+/// 事件队列容量。显示用的增量事件在队列满时丢弃，最终答案不受影响。
+const EVENT_QUEUE: usize = 256;
+
+/// 一个智能体运行期的全部固定部件。
+pub struct AgentRuntime {
+    /// 路由 id。
+    pub id: String,
+    /// 对外的 AgentCard。
+    pub card: AgentCard,
+    /// 模型句柄。
+    pub model: DynModel<Completion>,
+    /// 固定工具，每个任务都带上。
+    pub tools: Vec<DynamicTool>,
+    /// 系统提示词。
+    pub system_prompt: String,
+    /// 采样温度。
+    pub temperature: Option<f64>,
+}
+
+/// 各智能体共享的状态。
+pub struct Shared {
+    /// 会话存储。数据库是 infer 自己的。
+    pub store: SessionStore,
+    /// bearer token 到客户端名（主体）的映射。
+    pub tokens: HashMap<String, String>,
+    /// 任务 id 到服务端计算的调用深度。
+    pub lineage: Mutex<HashMap<String, u32>>,
+}
+
+/// 一个智能体的 A2A 执行器。
+pub struct InferExecutor {
+    agent: Arc<AgentRuntime>,
+    shared: Arc<Shared>,
+    /// 正在跑的会话键。
+    sessions: Arc<Mutex<HashSet<String>>>,
+    /// 正在跑的任务的取消句柄。
+    cancels: Arc<Mutex<HashMap<String, Cancel>>>,
+}
+
+impl InferExecutor {
+    /// 给一个智能体建执行器。
+    pub fn new(agent: Arc<AgentRuntime>, shared: Arc<Shared>) -> Self {
+        Self {
+            agent,
+            shared,
+            sessions: Arc::new(Mutex::new(HashSet::new())),
+            cancels: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+}
+
+impl AgentExecutor for InferExecutor {
+    fn execute(
+        &self,
+        ctx: ExecutorContext,
+    ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+        let (sender, receiver) = mpsc::channel(EVENT_QUEUE);
+        let agent = Arc::clone(&self.agent);
+        let shared = Arc::clone(&self.shared);
+        let sessions = Arc::clone(&self.sessions);
+        let cancels = Arc::clone(&self.cancels);
+        let error_sender = sender.clone();
+        tokio::spawn(async move {
+            if let Err(error) =
+                run_task(agent, shared, sessions, cancels, ctx, sender).await
+            {
+                let _ = error_sender.send(Err(error)).await;
+            }
+        });
+        let mut receiver = receiver;
+        Box::pin(futures::stream::poll_fn(move |cx| receiver.poll_recv(cx)))
+    }
+
+    fn cancel(
+        &self,
+        ctx: ExecutorContext,
+    ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+        let cancel = self
+            .cancels
+            .lock()
+            .expect("取消表锁被毒化")
+            .get(&ctx.task_id)
+            .cloned();
+        if let Some(cancel) = cancel {
+            cancel.cancel();
+        }
+        // 任务在 TaskStore 里已经由 handler 标成 CANCELED；执行流自己会
+        // 发终态事件，这里不需要再补。
+        Box::pin(futures::stream::empty())
+    }
+}
+
+/// 会话占用守卫：离开作用域时释放会话键。
+struct SessionGuard {
+    sessions: Arc<Mutex<HashSet<String>>>,
+    key: String,
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        if let Ok(mut sessions) = self.sessions.lock() {
+            sessions.remove(&self.key);
+        }
+    }
+}
+
+/// 取消表守卫：任务结束时拿掉入口。
+struct CancelGuard {
+    cancels: Arc<Mutex<HashMap<String, Cancel>>>,
+    task_id: String,
+}
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        if let Ok(mut cancels) = self.cancels.lock() {
+            cancels.remove(&self.task_id);
+        }
+    }
+}
+
+async fn run_task(
+    agent: Arc<AgentRuntime>,
+    shared: Arc<Shared>,
+    sessions: Arc<Mutex<HashSet<String>>>,
+    cancels: Arc<Mutex<HashMap<String, Cancel>>>,
+    ctx: ExecutorContext,
+    sender: mpsc::Sender<Result<StreamResponse, A2AError>>,
+) -> Result<(), A2AError> {
+    let principal = principal_of(&ctx.service_params, &shared)
+        .ok_or_else(|| A2AError::invalid_request("缺少有效的 bearer token"))?;
+    let task_id = ctx.task_id.clone();
+    let context_id = ctx.context_id.clone();
+
+    // 会话键包含主体与智能体：不同客户端、不同智能体互不串会话。
+    // 分隔符用 `:`：rig-memory 的日志名不允许含 `/`。
+    let key = format!("{principal}:{}:{context_id}", agent.id);
+    let acquired = sessions
+        .lock()
+        .expect("会话表锁被毒化")
+        .insert(key.clone());
+    if !acquired {
+        return Err(A2AError::invalid_request(format!(
+            "会话 {context_id} 已有任务在运行"
+        )));
+    }
+    let _session_guard = SessionGuard {
+        sessions: Arc::clone(&sessions),
+        key: key.clone(),
+    };
+
+    let prompt = ctx
+        .message
+        .as_ref()
+        .and_then(prompt_text)
+        .ok_or_else(|| A2AError::invalid_params("消息里没有文本片段"))?;
+
+    // 谱系：深度由服务端从父任务算；父任务未知时从 0 起算。
+    let parent_task_id = ctx
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get(METADATA_PARENT))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|parent| !parent.is_empty())
+        .map(str::to_string);
+    let depth = match &parent_task_id {
+        Some(parent) => shared
+            .lineage
+            .lock()
+            .expect("谱系表锁被毒化")
+            .get(parent)
+            .map(|depth| depth + 1)
+            .unwrap_or(0),
+        None => 0,
+    };
+    shared
+        .lineage
+        .lock()
+        .expect("谱系表锁被毒化")
+        .insert(task_id.clone(), depth);
+
+    let mut context = shared.store.load(&key).await.map_err(store_error)?;
+    if context.is_empty() {
+        context
+            .push(RigMessage::system(agent.system_prompt.clone()))
+            .await;
+    }
+    context.push(RigMessage::user(prompt)).await;
+
+    // 本次任务可用的工具：智能体固定工具加请求 metadata 里的按任务 MCP。
+    let mut tools = agent.tools.clone();
+    for config in task_mcp(&ctx)? {
+        let prefix = config.prefix_tools;
+        let server = McpServer::connect(config)
+            .await
+            .map_err(|error| A2AError::internal(format!("连接任务 MCP 失败: {error}")))?;
+        let extra = server
+            .tools(prefix)
+            .await
+            .map_err(|error| A2AError::internal(format!("读取任务 MCP 工具失败: {error}")))?;
+        tools.extend(extra);
+    }
+
+    let mut scope = TaskScope::new()
+        .task_id(task_id.clone())
+        .context_id(context_id.clone())
+        .depth(depth);
+    if let Some(parent) = &parent_task_id {
+        scope = scope.parent_task_id(parent.clone());
+    }
+
+    let cancel = Cancel::new();
+    cancels
+        .lock()
+        .expect("取消表锁被毒化")
+        .insert(task_id.clone(), cancel.clone());
+    let _cancel_guard = CancelGuard {
+        cancels: Arc::clone(&cancels),
+        task_id: task_id.clone(),
+    };
+
+    send(&sender, task_snapshot(&task_id, &context_id)).await;
+
+    let mut inference = Inference::new(agent.model.clone(), context)
+        .with_tools(tools)
+        .with_task_scope(scope)
+        .with_cancel(cancel.clone());
+    if let Some(temperature) = agent.temperature {
+        inference = inference.with_temperature(temperature);
+    }
+
+    let mut text_started = false;
+    let mut reasoning_started = false;
+    let event_sender = sender.clone();
+    let event_task = task_id.clone();
+    let event_context = context_id.clone();
+    let on_event = move |item: Item<StreamEvent>| {
+        let Item::Event(event) = item else {
+            return;
+        };
+        let update = match event {
+            StreamEvent::Text { text, .. } if !text.is_empty() => {
+                let append = text_started;
+                text_started = true;
+                Some(artifact_update(
+                    &event_task,
+                    &event_context,
+                    TEXT_ARTIFACT,
+                    append,
+                    text,
+                ))
+            }
+            StreamEvent::Reasoning { text, .. } if !text.is_empty() => {
+                let append = reasoning_started;
+                reasoning_started = true;
+                Some(artifact_update(
+                    &event_task,
+                    &event_context,
+                    REASONING_ARTIFACT,
+                    append,
+                    text,
+                ))
+            }
+            _ => None,
+        };
+        if let Some(update) = update {
+            // 队列满就丢掉这条分片；最终答案结束时整段重发。
+            let _ = event_sender.try_send(Ok(update));
+        }
+    };
+
+    let tool_sender = sender.clone();
+    let tool_task = task_id.clone();
+    let tool_context = context_id.clone();
+    let on_tool = move |result: &ToolResult| {
+        let state = if result.is_error { "失败" } else { "完成" };
+        let update = status_update(
+            &tool_task,
+            &tool_context,
+            TaskState::Working,
+            Some(format!("工具 {} {state}", result.name)),
+        );
+        let _ = tool_sender.try_send(Ok(update));
+    };
+
+    let outcome = inference.run_streaming_with_tools(on_event, on_tool).await;
+    let context = inference.into_context();
+    shared.store.save(&key, &context).await.map_err(store_error)?;
+
+    let run = match outcome {
+        Ok(run) => run,
+        Err(error) => {
+            send(
+                &sender,
+                status_update(
+                    &task_id,
+                    &context_id,
+                    TaskState::Failed,
+                    Some(format!("推理失败: {error}")),
+                ),
+            )
+            .await;
+            return Ok(());
+        }
+    };
+
+    let final_text = match run.answer() {
+        Some(text) if !text.trim().is_empty() => text,
+        _ => run.text(),
+    };
+
+    match &run.end {
+        End::Answer | End::AlreadyAnswered => {
+            if !final_text.trim().is_empty() {
+                send(
+                    &sender,
+                    final_artifact(&task_id, &context_id, final_text),
+                )
+                .await;
+            }
+            send(
+                &sender,
+                status_update(&task_id, &context_id, TaskState::Completed, None),
+            )
+            .await;
+        }
+        End::Cancelled => {
+            if !final_text.trim().is_empty() {
+                send(
+                    &sender,
+                    final_artifact(&task_id, &context_id, final_text),
+                )
+                .await;
+            }
+            send(
+                &sender,
+                status_update(&task_id, &context_id, TaskState::Canceled, None),
+            )
+            .await;
+        }
+        End::Failed(stop) => {
+            send(
+                &sender,
+                status_update(
+                    &task_id,
+                    &context_id,
+                    TaskState::Failed,
+                    Some(stop_reason_text(stop)),
+                ),
+            )
+            .await;
+        }
+        End::UnresolvedToolCalls => {
+            send(
+                &sender,
+                status_update(
+                    &task_id,
+                    &context_id,
+                    TaskState::Failed,
+                    Some("模型要求调用工具，但这次推理没有可用的工具".to_string()),
+                ),
+            )
+            .await;
+        }
+    }
+    Ok(())
+}
+
+/// 从 `Authorization: Bearer <token>` 找到客户端名。
+fn principal_of(params: &ServiceParams, shared: &Shared) -> Option<String> {
+    let header = params.get("authorization")?.first()?;
+    let (scheme, token) = header.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    shared.tokens.get(token.trim()).cloned()
+}
+
+/// 把一条 A2A 消息里的全部文本片段拼成提示词。
+fn prompt_text(message: &Message) -> Option<String> {
+    let texts: Vec<&str> = message
+        .parts
+        .iter()
+        .filter_map(Part::as_text)
+        .collect();
+    if texts.is_empty() {
+        return None;
+    }
+    Some(texts.join("\n"))
+}
+
+/// 请求 metadata 里的按任务 MCP 服务器。
+fn task_mcp(ctx: &ExecutorContext) -> Result<Vec<McpConfig>, A2AError> {
+    let Some(value) = ctx
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get(METADATA_MCP))
+    else {
+        return Ok(Vec::new());
+    };
+    serde_json::from_value(value.clone()).map_err(|error| {
+        A2AError::invalid_params(format!("{METADATA_MCP} 不是合法的 MCP 服务器列表: {error}"))
+    })
+}
+
+fn store_error(error: iris_core::StoreError) -> A2AError {
+    A2AError::internal(format!("会话存储失败: {error}"))
+}
+
+async fn send(
+    sender: &mpsc::Sender<Result<StreamResponse, A2AError>>,
+    event: StreamResponse,
+) {
+    let _ = sender.send(Ok(event)).await;
+}
+
+fn task_snapshot(task_id: &str, context_id: &str) -> StreamResponse {
+    StreamResponse::Task(Task {
+        id: task_id.to_string(),
+        context_id: context_id.to_string(),
+        status: TaskStatus {
+            state: TaskState::Working,
+            message: None,
+            timestamp: None,
+        },
+        artifacts: None,
+        history: None,
+        metadata: None,
+    })
+}
+
+fn status_update(
+    task_id: &str,
+    context_id: &str,
+    state: TaskState,
+    text: Option<String>,
+) -> StreamResponse {
+    StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
+        task_id: task_id.to_string(),
+        context_id: context_id.to_string(),
+        status: TaskStatus {
+            state,
+            message: text.map(|text| Message::new(a2a::Role::Agent, vec![Part::text(text)])),
+            timestamp: None,
+        },
+        metadata: None,
+    })
+}
+
+fn artifact_update(
+    task_id: &str,
+    context_id: &str,
+    artifact_id: &str,
+    append: bool,
+    text: String,
+) -> StreamResponse {
+    artifact_event(task_id, context_id, artifact_id, append, Some(false), text)
+}
+
+fn final_artifact(task_id: &str, context_id: &str, text: String) -> StreamResponse {
+    // 完整答案替换流式分片拼出来的内容。
+    artifact_event(
+        task_id,
+        context_id,
+        TEXT_ARTIFACT,
+        false,
+        Some(true),
+        text,
+    )
+}
+
+fn artifact_event(
+    task_id: &str,
+    context_id: &str,
+    artifact_id: &str,
+    append: bool,
+    last_chunk: Option<bool>,
+    text: String,
+) -> StreamResponse {
+    StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
+        task_id: task_id.to_string(),
+        context_id: context_id.to_string(),
+        artifact: Artifact {
+            artifact_id: artifact_id.to_string(),
+            name: None,
+            description: None,
+            parts: vec![Part::text(text)],
+            metadata: None,
+            extensions: None,
+        },
+        append: Some(append),
+        last_chunk,
+        metadata: None,
+    })
+}
+
+fn stop_reason_text(stop: &StopReason) -> String {
+    match stop {
+        StopReason::Stop => "模型正常结束".to_string(),
+        StopReason::Length => "模型输出被长度截断".to_string(),
+        StopReason::ToolUse => "模型要求调用工具".to_string(),
+        StopReason::Error(reason) => format!("模型调用失败: {reason}"),
+        StopReason::Aborted(reason) => format!("模型调用被中断: {reason}"),
+        other => format!("模型结束: {other:?}"),
+    }
+}

@@ -80,22 +80,62 @@ graphs_dir = "~/.agents/graphs"
 # prefix_tools = true
 
 # ---------------------------------------------------------------------------
-# infer 配置说明（字段未最终确定）。
+# infer：A2A 推理服务（单进程多智能体）。
 #
-# 下面不写实际键，避免部署文件与 infer 最终 schema 不一致。已知草案方向
-# （docs/research/infer-a2a.md、docs/research/irisos.md）：监听地址（本机建议
-# 127.0.0.1:<port>）、agent 列表与模型引用、state_dir、bearer token 的
-# 环境变量名或 credential 名等。
-# 用户决策：不设上下文窗口、回合数、步数、深度、超时或预算等硬限制，
-# 只通过显式取消中断推理。
+# infer 独占模型密钥（provider 的 api_key_file / systemd credentials）；
+# 其他进程只持有访问 infer 的 bearer token。每个客户端一个 token，客户端名就是
+# 会话隔离的主体标识；token 用 token_file（systemd credentials 里的名字或
+# 文件路径）或 token_env（环境变量名）。这里只写名字，不写密钥值。
 #
-# 部署假设：infer 系统服务以 iris-infer 用户运行，StateDirectory=
-# /var/lib/iris-infer，RuntimeDirectory=/run/iris-infer；默认配置路径跟随
-# iris-core 配置链。
+# 不设上下文窗口、回合数、步数、深度、超时或预算等硬限制，只通过
+# CancelTask 显式取消。智能体要用的环境（如 agentbox 沙盒、skill、khala）
+# 通过各自的 MCP 服务器提供。
 #
-# [infer]
-# listen_addr = "127.0.0.1:8787"
-# state_dir = "/var/lib/iris-infer"
+# 卡片地址：<public_url>/agents/<id>/.well-known/agent-card.json
+# JSON-RPC：<public_url>/agents/<id>/jsonrpc
+# 根卡片：<public_url>/.well-known/agent-card.json（标为 default 的智能体）
+
+[infer]
+listen = "127.0.0.1:8787"
+# 对外可见的 base URL；留空按 listen 推导。
+# public_url = "http://127.0.0.1:8787"
+db = "~/.local/share/iris/infer.db"  # 系统服务改为 /var/lib/iris-infer/infer.db
+
+# 客户端凭据：一个名字对应一个 bearer token。
+# token_file 的裸名字在 $CREDENTIALS_DIRECTORY 下找，带 / 时当文件路径。
+# [[infer.clients]]
+# name = "irish"
+# token_file = "iris-infer-client-irish"
+# # token_env = "IRIS_INFER_TOKEN_IRISH"
+
+# 默认沙盒智能体：工具走 agentbox（MCP），聊天在沙盒里跑。
 # [[infer.agents]]
-# name = "default"
-# model = "provider/model"
+# id = "sandbox"
+# name = "iris 沙盒助手"
+# description = "在 agentbox 沙盒里执行命令与文件操作"
+# version = "1.0"
+# model = ""                      # 空用默认 provider 的 model；可写 "provider/模型"
+# allow_self = false              # 自调用默认关闭
+# default = true                  # 根卡片指向它
+#
+# [[infer.agents.mcp]]
+# name = "agentbox"
+# command = "/usr/bin/agentbox"
+# args = ["mcp", "--tenant", "default"]
+# prefix_tools = true
+
+# 本机直问智能体：同样是个 A2A 智能体，由 irish 的 ^ 前缀调用。
+# 它能看到哪些工具完全由这里的 MCP 配置决定；高风险能力只给它。
+# [[infer.agents]]
+# id = "host"
+# name = "iris 本机助手"
+# description = "直接在本机工作的智能体（高风险）"
+# version = "1.0"
+# model = ""
+# allow_self = false
+#
+# [[infer.agents.mcp]]
+# name = "skill"
+# command = "/usr/bin/skill"
+# args = ["mcp"]
+# prefix_tools = true

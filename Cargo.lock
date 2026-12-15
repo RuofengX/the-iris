@@ -1639,6 +1639,20 @@ dependencies = [
 [[package]]
 name = "infer"
 version = "0.1.0"
+dependencies = [
+ "a2a-client-lf",
+ "a2a-lf",
+ "a2a-server-lf",
+ "axum",
+ "clap",
+ "futures",
+ "iris-core",
+ "rig-core",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+]
 
 [[package]]
 name = "inlinable_string"
