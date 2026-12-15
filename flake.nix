@@ -1,5 +1,5 @@
 {
-  description = "the-iris：上下文驱动的推理骨架";
+  description = "the-iris：iris-core、irish 与 khala 的 Rust 工作区";
 
   inputs = {
     # 与 ~/Coding/nix-env 的主工具链同一频道，避免两套 glibc 混用。

@@ -368,7 +368,10 @@ mod tests {
 
     #[tokio::test]
     async fn 存盘与读盘() {
-        let path = std::env::temp_dir().join("the-iris-context-test.jsonl");
+        let path = std::env::temp_dir().join(format!(
+            "the-iris-context-test-{}.jsonl",
+            std::process::id()
+        ));
         let context =
             Context::from_messages([Message::user("存盘"), Message::assistant("读回")]).await;
         context.save(&path).await.unwrap();
@@ -381,7 +384,10 @@ mod tests {
 
     #[tokio::test]
     async fn 文件底层按间隔落盘() {
-        let path = std::env::temp_dir().join("the-iris-context-file-store.jsonl");
+        let path = std::env::temp_dir().join(format!(
+            "the-iris-context-file-store-{}.jsonl",
+            std::process::id()
+        ));
         let _ = tokio::fs::remove_file(&path).await;
 
         let mut context = Context::<FileStore>::open(&path).await.unwrap();

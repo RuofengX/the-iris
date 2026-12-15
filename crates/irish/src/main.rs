@@ -12,17 +12,17 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use iris_core::config::{Config, expand_home};
+use iris_core::store::FileStore;
+use iris_core::tool::{McpServer, Toolbox};
+use iris_core::{Context, Inference};
+use irish::prompt::build_prompt;
 use rig_core::DynModel;
 use rig_core::completion::Message;
 use rig_core::operation::Completion;
 use rig_core::providers::openai::OpenAIConfig;
 use rig_core::streaming::{Item, StreamEvent};
 use rig_core::tool::DynamicTool;
-use the_iris::config::{Config, expand_home};
-use the_iris::prompt::build_prompt;
-use the_iris::store::FileStore;
-use the_iris::tool::{McpServer, Toolbox};
-use the_iris::{Context, Inference};
 
 /// 命令行参数。
 #[derive(clap::Parser)]
@@ -89,11 +89,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         let window = session.window.max(1);
         let initial = Some(args.prompt()).filter(|text| !text.trim().is_empty());
-        let retry = the_iris::tui::Retry {
+        let retry = irish::tui::Retry {
             attempts: config.agent.retries,
             backoff: Duration::from_secs(config.agent.backoff_secs),
         };
-        the_iris::tui::run(
+        irish::tui::run(
             context,
             &config.provider.model,
             window,

@@ -34,9 +34,9 @@ use rig_core::streaming::{Item, PartKind, StreamEvent};
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 use tokio::task::JoinHandle;
 
-use crate::Context;
-use crate::infer::{Cancel, End, Inference, Run};
-use crate::store::FileStore;
+use iris_core::Context;
+use iris_core::infer::{Cancel, End, Inference, Run};
+use iris_core::store::FileStore;
 
 /// 视口最小高度：尾部 + 提示符。
 const MIN_HEIGHT: u16 = 6;
@@ -1198,8 +1198,9 @@ mod tests {
     async fn 中断靠取消标记不靠杀任务() {
         use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
 
-        // FileStore 需要一个路径。固定文件名在临时目录，与其它测试同惯例。
-        let path = std::env::temp_dir().join("the-iris-tui-cancel.jsonl");
+        // FileStore 需要一个路径。临时目录下含 pid 的唯一文件名，避免并行冲突。
+        let path =
+            std::env::temp_dir().join(format!("the-iris-tui-cancel-{}.jsonl", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let mut context = Context::open(&path).await.expect("建对话文件");
         context.push(Message::user("问")).await;

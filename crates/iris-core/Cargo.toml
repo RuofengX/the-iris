@@ -1,0 +1,24 @@
+[package]
+name = "iris-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+tokio.workspace = true
+rig-core.workspace = true
+rmcp.workspace = true
+http.workspace = true
+serde.workspace = true
+toml.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+futures.workspace = true
+rig-rmcp.workspace = true
+figment.workspace = true
+pty-process.workspace = true
+vt100.workspace = true
+
+[dev-dependencies]
+rig-core = { workspace = true, features = ["test-utils"] }
+rmcp = { workspace = true, features = ["server", "transport-async-rw"] }

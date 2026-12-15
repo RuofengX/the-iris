@@ -1,5 +1,5 @@
+use iris_core::Context;
 use rig_core::completion::Message;
-use the_iris::Context;
 
 #[tokio::main]
 async fn main() {

@@ -62,7 +62,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::tool::ShellTool;
+    use iris_core::tool::ShellTool;
 
     fn adder() -> DynamicTool {
         DynamicTool::new(

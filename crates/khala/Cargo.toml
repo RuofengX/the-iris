@@ -1,0 +1,21 @@
+[package]
+name = "khala"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+iris-core = { path = "../iris-core" }
+rig-core.workspace = true
+tokio.workspace = true
+rmcp = { workspace = true, features = ["macros", "server", "transport-async-rw", "transport-io"] }
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+futures.workspace = true
+clap.workspace = true
+
+[dev-dependencies]
+rig-core = { workspace = true, features = ["test-utils"] }

@@ -1250,6 +1250,39 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 
 [[package]]
+name = "iris-core"
+version = "0.1.0"
+dependencies = [
+ "figment",
+ "futures",
+ "http",
+ "pty-process",
+ "rig-core",
+ "rig-rmcp",
+ "rmcp",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml 0.9.12+spec-1.1.0",
+ "vt100",
+]
+
+[[package]]
+name = "irish"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "crossterm",
+ "iris-core",
+ "ratatui",
+ "rig-core",
+ "serde_json",
+ "tokio",
+ "tui-markdown",
+]
+
+[[package]]
 name = "is_terminal_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1393,6 +1426,23 @@ dependencies = [
  "hashbrown",
  "portable-atomic",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "khala"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "futures",
+ "iris-core",
+ "rig-core",
+ "rmcp",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml 0.9.12+spec-1.1.0",
 ]
 
 [[package]]
@@ -3153,29 +3203,6 @@ dependencies = [
  "wezterm-dynamic",
  "wezterm-input-types",
  "winapi",
-]
-
-[[package]]
-name = "the-iris"
-version = "0.1.0"
-dependencies = [
- "clap",
- "crossterm",
- "figment",
- "futures",
- "http",
- "pty-process",
- "ratatui",
- "rig-core",
- "rig-rmcp",
- "rmcp",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "toml 0.9.12+spec-1.1.0",
- "tui-markdown",
- "vt100",
 ]
 
 [[package]]

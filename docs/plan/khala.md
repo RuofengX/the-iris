@@ -1,6 +1,8 @@
-# irisd 多图计划（草案）
+# khala 多图计划（草案）
 
 日期 2026-12-15。范围：把老的单图设计改成常驻守护进程。对内跑多张图，对外只开一个 MCP 接口。
+
+实现说明：原 `irisd` 已更名为 `khala`，代码拆为三个 crate：`crates/iris-core`（公用抽象）、`crates/irish`（人机对话）、`crates/khala`（图推理框架，`khala serve` / `khala mcp`）。irish 不启动 khala，由用户在 irish 配置里用 `[[mcp.servers]]` 以 stdio 接入；最终集成留给 the-iris OS 项目。共享经验库概念见 `docs/design/khala-concepts.md`。
 
 ## 老设计
 
@@ -35,9 +37,9 @@
 ```
 MCP 客户端（irish / pi / 其他）
         │ stdio
-   irisd mcp（薄代理）
+   khala mcp（薄代理）
         │ Unix 域套接字，同一套 MCP 协议
-   irisd serve（守护进程）
+   khala serve（守护进程）
      ├ 注册表：graph id → 图文档 + 调度任务
      ├ 每图一个调度任务，节点并行跑
      └ 节点：Context<FileStore> + Inference + 工具白名单
@@ -116,9 +118,9 @@ Context { id, sha, text, owner, kind }
 
 1. 图核心：类型、校验、环检测、改图、结束门槛、TOML 往返。纯逻辑，无模型。
 2. 执行器：单图、每节点上下文、前沿调度、重试、用量。用 rig 的假模型测。
-3. irisd：注册表、两个 MCP 工具、run/pause/step、stdio 与套接字。
+3. khala：注册表、两个 MCP 工具、run/pause/step、stdio 与套接字。
 4. 多图与恢复：并发上限、崩溃恢复、日志与规模限制。
-5. 接入：irish 配置里加 irisd，跑一张真实的计划图。补文档与示例。
+5. 接入：irish 配置里加 khala，跑一张真实的计划图。补文档与示例。
 
 ## 待定
 

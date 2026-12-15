@@ -1,0 +1,52 @@
+# khala 示例配置。
+# 复制到 ~/.config/iris/config.toml，或用 `khala --config <path> serve` 指定。
+# 所有字段都有默认值；这里写出常用项，方便对照。
+
+[provider]
+# 默认模型提供方。智能体的 model 留空、只写模型名，或写成 /模型名 时都用这里。
+model = "deepseek-chat"
+# 留空使用官方地址；OpenAI 兼容网关填到 /v1。
+base_url = "https://api.deepseek.com/v1"
+# 从这个环境变量读密钥。
+api_key_env = "DEEPSEEK_API_KEY"
+timeout_secs = 120
+context_window = 128000
+
+[providers.fast]
+# 命名提供方：智能体的 model 写 "fast/deepseek-chat" 时使用。
+model = "deepseek-chat"
+base_url = "https://api.deepseek.com/v1"
+api_key_env = "DEEPSEEK_API_KEY"
+timeout_secs = 60
+context_window = 128000
+
+[agent]
+# 节点失败后的重试次数；0 表示不重试。总尝试次数为 retries + 1。
+retries = 3
+# 当前只影响 irish 的重试等待；khala 节点重试不等待。
+backoff_secs = 5
+
+[daemon]
+socket_path = "~/.agents/khala.sock"
+graphs_dir = "~/.agents/graphs"
+max_graphs = 16
+max_parallel_nodes = 4
+model_concurrency = 8
+
+# khala serve 启动时会连接这里的外部 MCP 服务器，连接失败只警告。
+# 这些工具按节点智能体的 Agent.tools 白名单提供；prefix_tools = true 时
+# 工具名前加 "fs__" 前缀。
+[[mcp.servers]]
+name = "fs"
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
+prefix_tools = true
+
+# 给 irish 接入 khala 的条目示例（可以放在 irish 的配置里；khala serve 读取同一份
+# 配置时会自动跳过指向自身的条目并打印警告，所以共用 ~/.config/iris/config.toml 也可以）：
+#
+# [[mcp.servers]]
+# name = "khala"
+# command = "khala"
+# args = ["mcp"]
+# prefix_tools = false
