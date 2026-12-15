@@ -35,7 +35,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver};
 use tokio::task::JoinHandle;
 
 use crate::Context;
-use crate::infer::{End, Inference, Run};
+use crate::infer::{Cancel, End, Inference, Run};
 use crate::store::FileStore;
 
 /// 视口最小高度：尾部 + 提示符。
@@ -74,7 +74,12 @@ enum Update {
 }
 
 /// 起一次推理任务。
+///
+/// 任务与界面共用同一个取消标记。界面不再硬杀任务，而是置位标记，
+/// 任务自己在检查点收手，正常返回上下文。
 fn run_task(inference: Inference<FileStore>) -> Pending {
+    let cancel = Cancel::new();
+    let inference = inference.with_cancel(cancel.clone());
     let (sender, updates) = mpsc::unbounded_channel();
     let task = tokio::spawn(async move {
         let mut inference = inference;
@@ -93,7 +98,11 @@ fn run_task(inference: Inference<FileStore>) -> Pending {
             .map_err(|error| error.to_string());
         (inference.into_context(), result)
     });
-    Pending { task, updates }
+    Pending {
+        task,
+        updates,
+        cancel,
+    }
 }
 
 /// 失败写进历史的一行红字。
@@ -108,6 +117,8 @@ fn error_line(text: &str) -> Line<'static> {
 struct Pending {
     task: JoinHandle<Finished>,
     updates: UnboundedReceiver<Update>,
+    /// 协作式取消的标记。Ctrl-C 与 Esc 只用它，不杀任务。
+    cancel: Cancel,
 }
 
 /// 界面同一时刻只有一个活跃块。块被换下时整块落进终端历史。
@@ -130,14 +141,17 @@ enum Live {
 /// 一次工具调用：名字、定稿参数、执行结果。
 #[derive(Debug, Clone, PartialEq)]
 struct Call {
+    /// 流里的位置，用来把分片参数与定稿对回同一个调用。
+    part: usize,
     name: String,
     arguments: String,
     result: Option<String>,
 }
 
 impl Call {
-    fn new(name: impl Into<String>) -> Self {
+    fn new(part: usize, name: impl Into<String>) -> Self {
         Self {
+            part,
             name: name.into(),
             arguments: String::new(),
             result: None,
@@ -164,6 +178,8 @@ struct App {
     window: u64,
     /// 是否已经按过一次 Ctrl-C。再按一次就退出。
     armed: bool,
+    /// 已发出取消请求，正在等任务收手。
+    stopping: bool,
     dirty: bool,
 }
 
@@ -180,6 +196,7 @@ impl App {
             tokens: 0,
             window: window.max(1),
             armed: false,
+            stopping: false,
             dirty: true,
         }
     }
@@ -202,44 +219,46 @@ impl App {
                 }
             }
             StreamEvent::Start {
+                part,
                 kind: PartKind::ToolCall,
                 name: Some(name),
-                ..
             } => {
                 // 工具开始，说明文本段结束。
                 if matches!(self.live, Live::Text(_)) {
                     self.flush();
                 }
+                let call = Call::new(part.index(), name.as_str());
                 match &mut self.live {
                     Live::Tool { calls, running } => {
-                        calls.push(Call::new(name.as_str()));
+                        calls.push(call);
                         *running = true;
                     }
                     _ => {
                         self.live = Live::Tool {
-                            calls: vec![Call::new(name.as_str())],
+                            calls: vec![call],
                             running: true,
                         }
                     }
                 }
             }
-            StreamEvent::Arguments { json, .. } => {
+            StreamEvent::Arguments { part, json } => {
                 if let Live::Tool { calls, .. } = &mut self.live
-                    && let Some(call) = calls.last_mut()
+                    && let Some(call) = calls.iter_mut().find(|call| call.part == part.index())
                 {
                     call.arguments.push_str(&json);
                 }
             }
             StreamEvent::End {
+                part,
                 content: rig_core::completion::AssistantContent::ToolCall(call),
-                ..
             } => {
                 if let Live::Tool { calls, .. } = &mut self.live
-                    && let Some(last) = calls.last_mut()
+                    && let Some(found) = calls.iter_mut().find(|call| call.part == part.index())
                 {
-                    // 分片只是预览，定稿取流里已解析的参数。
-                    last.name = call.function.name.to_string();
-                    last.arguments = call.function.arguments_value().to_string();
+                    // 分片只是预览，定稿取流里已解析的调用。
+                    // 参数非法时 raw_arguments 保留原文，不显示成空对象。
+                    found.name = call.function.name.to_string();
+                    found.arguments = call.function.raw_arguments();
                 }
             }
             _ => {}
@@ -395,7 +414,7 @@ impl App {
 
     /// 画布只画活跃块。
     fn canvas(&self) -> Vec<Line<'static>> {
-        match &self.live {
+        let mut lines = match &self.live {
             Live::Idle => {
                 if self.busy {
                     vec![self.waiting_line()]
@@ -422,13 +441,29 @@ impl App {
                 }
                 lines
             }
+        };
+        // 取消已请求、任务还没收手时，给出一行可见状态。
+        if self.stopping && self.busy && !matches!(self.live, Live::Idle) {
+            lines.push(self.stopping_line());
         }
+        lines
     }
 
-    /// 等模型的那一行。
+    /// 等模型的那一行。取消已请求时改成中断提示。
     fn waiting_line(&self) -> Line<'static> {
+        if self.stopping {
+            return self.stopping_line();
+        }
         Line::from(Span::styled(
             format!("{} 等待模型", self.spinner()),
+            Style::default().fg(Color::DarkGray),
+        ))
+    }
+
+    /// 已发出中断、还没收手的一行。
+    fn stopping_line(&self) -> Line<'static> {
+        Line::from(Span::styled(
+            format!("{} 正在中断", self.spinner()),
             Style::default().fg(Color::DarkGray),
         ))
     }
@@ -484,8 +519,6 @@ where
     // 退避计时与本轮已重试的次数。
     let mut retry_at: Option<Instant> = None;
     let mut attempt = 0usize;
-    // 任务是被我们自己中止的，不再报错。
-    let mut aborted = false;
     // 下一帧的时间点。
     let mut spin_at = Instant::now();
     // 待提交的一行。启动参数与回车都从这里进。
@@ -537,7 +570,9 @@ where
             && current.task.is_finished()
         {
             let finished = pending.take().expect("刚判断过");
-            let Pending { task, mut updates } = finished;
+            let Pending {
+                task, mut updates, ..
+            } = finished;
             let outcome = task.await;
             // 收尾窗口里的更新也要收，否则最后几个字会丢。
             while let Ok(update) = updates.try_recv() {
@@ -553,6 +588,7 @@ where
                     }
                     context = Some(returned);
                     attempt = 0;
+                    app.stopping = false;
                     app.finish_turn();
                     if !matches!(run.end, End::Answer) {
                         insert(&mut terminal, vec![end_line(&run.end)])?;
@@ -560,6 +596,7 @@ where
                 }
                 Ok((returned, Err(error))) => {
                     context = Some(returned);
+                    app.stopping = false;
                     if attempt < retry.attempts {
                         attempt += 1;
                         let wait = retry.wait(attempt);
@@ -586,12 +623,20 @@ where
                 }
                 Err(error) => {
                     attempt = 0;
-                    // 中断时已收到的部分照样落历史，不丢。
+                    app.stopping = false;
+                    // 兜底：只有任务 panic 或运行时拒绝才会到这里，上下文拿不回来。
+                    // 已收到的部分照样落历史，不丢。
                     app.finish_turn();
-                    if !aborted {
-                        insert(&mut terminal, vec![error_line(&error.to_string())])?;
-                    }
-                    aborted = false;
+                    insert(
+                        &mut terminal,
+                        vec![
+                            error_line(&format!("推理任务异常结束：{error}")),
+                            Line::styled(
+                                "本轮上下文已丢失，请重新启动会话",
+                                Style::default().fg(Color::DarkGray),
+                            ),
+                        ],
+                    )?;
                 }
             }
         }
@@ -630,14 +675,13 @@ where
                         return Ok(());
                     }
                     if let Some(current) = &pending {
-                        current.task.abort();
-                        aborted = true;
+                        // 不杀任务：置位取消标记，任务自己收手并把上下文带回来。
+                        current.cancel.cancel();
+                        app.stopping = true;
                     }
                     if retry_at.take().is_some() {
                         app.busy = false;
                     }
-                    // 中断也要把已收到的部分落历史。
-                    app.finish_turn();
                     app.input.clear();
                     app.cursor = 0;
                     app.armed = true;
@@ -645,9 +689,9 @@ where
                 }
                 KeyCode::Esc => {
                     if let Some(current) = &pending {
-                        current.task.abort();
-                        aborted = true;
-                        app.finish_turn();
+                        current.cancel.cancel();
+                        app.stopping = true;
+                        app.dirty = true;
                     } else if retry_at.take().is_some() {
                         app.busy = false;
                         app.dirty = true;
@@ -902,6 +946,7 @@ fn end_line(end: &End) -> Line<'static> {
         End::Answer => "回答完整".to_string(),
         End::Failed(stop) => format!("这一轮没有正常结束：{stop:?}"),
         End::UnresolvedToolCalls => "模型要调工具，但这次没有注册任何工具".to_string(),
+        End::Cancelled => "已中断，本轮内容已保留".to_string(),
         End::AlreadyAnswered => "上下文末尾已是回答，没有重新请求".to_string(),
     };
     Line::styled(text, Style::default().fg(Color::DarkGray))
@@ -966,10 +1011,10 @@ mod tests {
         })
     }
 
-    /// 造一个工具调用开始事件。
-    fn call_start(name: &str) -> Item<StreamEvent> {
+    /// 造一个工具调用开始事件。`part` 是流里的位置，同一批调用各不相同。
+    fn call_start(part: u32, name: &str) -> Item<StreamEvent> {
         Item::Event(StreamEvent::Start {
-            part: Part::new(1),
+            part: Part::new(part),
             kind: PartKind::ToolCall,
             name: Some(ToolName::new(name).unwrap()),
         })
@@ -984,9 +1029,9 @@ mod tests {
     }
 
     /// 造一个工具调用定稿事件。参数已解析成对象。
-    fn call_end(name: &str, arguments: serde_json::Value) -> Item<StreamEvent> {
+    fn call_end(part: u32, name: &str, arguments: serde_json::Value) -> Item<StreamEvent> {
         Item::Event(StreamEvent::End {
-            part: Part::new(1),
+            part: Part::new(part),
             content: rig_core::completion::AssistantContent::ToolCall(call(name, arguments)),
         })
     }
@@ -1028,7 +1073,7 @@ mod tests {
         // 文本还在画布上，历史里没有。
         assert!(history(&app).is_empty(), "实际: {:?}", app.flushed);
 
-        app.apply(call_start("shell"));
+        app.apply(call_start(1, "shell"));
         app.apply(arguments_event("{\"action\":\"run\"}"));
 
         let blocks = history(&app);
@@ -1045,12 +1090,13 @@ mod tests {
     fn 工具跑完后头行不带动画() {
         let mut app = App::new("deepseek-chat", 128_000);
         app.busy = true;
-        app.apply(call_start("shell"));
-        app.apply(call_end("shell", json!({"action": "run"})));
+        app.apply(call_start(1, "shell"));
+        app.apply(call_end(1, "shell", json!({"action": "run"})));
 
         // 还在跑：头行带帧。
         app.live = Live::Tool {
             calls: vec![Call {
+                part: 0,
                 name: "shell".to_string(),
                 arguments: "{\"action\":\"run\"}".to_string(),
                 result: None,
@@ -1072,10 +1118,10 @@ mod tests {
     fn 结果未到齐时仍带动画() {
         let mut app = App::new("deepseek-chat", 128_000);
         app.busy = true;
-        app.apply(call_start("shell"));
-        app.apply(call_end("shell", json!({"a": 1})));
-        app.apply(call_start("read"));
-        app.apply(call_end("read", json!({"path": "a"})));
+        app.apply(call_start(1, "shell"));
+        app.apply(call_end(1, "shell", json!({"a": 1})));
+        app.apply(call_start(2, "read"));
+        app.apply(call_end(2, "read", json!({"path": "a"})));
 
         // 只回了一条结果，整块还在画布上。
         app.tool_result(&result("shell", "退出码: 0"));
@@ -1097,10 +1143,10 @@ mod tests {
         let mut app = App::new("deepseek-chat", 128_000);
         app.busy = true;
         app.apply(text_event("先看磁盘。"));
-        app.apply(call_start("shell"));
+        app.apply(call_start(1, "shell"));
         app.apply(arguments_event("{\"action\":"));
         app.apply(arguments_event("\"run\"}"));
-        app.apply(call_end("shell", json!({"action": "run"})));
+        app.apply(call_end(1, "shell", json!({"action": "run"})));
         app.tool_result(&result("shell", "退出码: 0"));
         app.apply(text_event("磁盘够用。"));
         app.finish_turn();
@@ -1121,7 +1167,13 @@ mod tests {
         app.busy = true;
         app.apply(text_event("说到一半"));
 
-        // Ctrl-C 走的就是这条路。
+        // Ctrl-C 走的就是这条路：请求取消，任务收手后落历史。
+        app.stopping = true;
+        assert!(
+            draw_text(&app).contains("正在中断"),
+            "等待收手时要有可见状态：{}",
+            draw_text(&app)
+        );
         app.finish_turn();
 
         let blocks = history(&app);
@@ -1129,6 +1181,49 @@ mod tests {
         assert!(blocks[0][0].contains("说到一半"), "实际: {:?}", blocks[0]);
         assert_eq!(app.live, Live::Idle);
         assert!(!app.busy);
+    }
+
+    #[test]
+    fn 中断的说明行是灰字() {
+        let line = end_line(&End::Cancelled);
+        assert_eq!(
+            plain(std::slice::from_ref(&line))[0],
+            "已中断，本轮内容已保留"
+        );
+        assert_eq!(line.style.fg, Some(Color::DarkGray), "说明行要灰字");
+    }
+
+    /// Ctrl-C 走协作取消：任务不 panic，正常返回上下文与中断结果。
+    #[tokio::test]
+    async fn 中断靠取消标记不靠杀任务() {
+        use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+
+        // FileStore 需要一个路径。固定文件名在临时目录，与其它测试同惯例。
+        let path = std::env::temp_dir().join("the-iris-tui-cancel.jsonl");
+        let _ = std::fs::remove_file(&path);
+        let mut context = Context::open(&path).await.expect("建对话文件");
+        context.push(Message::user("问")).await;
+
+        let model = MockCompletionModel::from_stream_turns([vec![
+            MockStreamEvent::text("不该出现"),
+            MockStreamEvent::final_response(Default::default()),
+        ]]);
+        let pending = run_task(Inference::new(model, context));
+
+        // Ctrl-C 走的就是这一步。当前线程运行时，任务还没被调度，取消必定先到。
+        pending.cancel.cancel();
+        let (returned, result) = pending.task.await.expect("任务不该 panic");
+        let run = result.expect("取消不是错误");
+
+        assert_eq!(run.end, End::Cancelled);
+        assert!(run.steps.is_empty());
+        assert_eq!(returned.len(), 1, "上下文必须带回来");
+
+        // 上下文还能继续用。
+        let mut returned = returned;
+        returned.push(Message::user("再问")).await;
+        assert_eq!(returned.len(), 2);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -1147,6 +1242,7 @@ mod tests {
     #[test]
     fn 工具块成树() {
         let calls = vec![Call {
+            part: 0,
             name: "shell".to_string(),
             arguments: "{\"action\":\"run\"}".to_string(),
             result: Some("退出码: 0\n标准输出:\n磁盘\n".to_string()),
@@ -1163,6 +1259,7 @@ mod tests {
 
         // 没有结果就只剩调用头。
         let bare = vec![Call {
+            part: 0,
             name: "shell".to_string(),
             arguments: "{\"action\":\"list\"}".to_string(),
             result: None,
@@ -1277,14 +1374,14 @@ mod tests {
     #[test]
     fn 参数分片在定稿时换成解析后的参数() {
         let mut app = App::new("deepseek-chat", 128_000);
-        app.apply(call_start("shell"));
+        app.apply(call_start(1, "shell"));
         app.apply(arguments_event("{\"action\":"));
         assert_eq!(
             app.canvas(),
             [call_head("shell", "{\"action\":", Some(app.spinner()))]
         );
 
-        app.apply(call_end("shell", json!({"action": "run"})));
+        app.apply(call_end(1, "shell", json!({"action": "run"})));
         let canvas = plain(&app.canvas());
         assert_eq!(
             canvas[0],

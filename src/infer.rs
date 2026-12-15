@@ -37,6 +37,18 @@
 //! - 流没有步的开始与结束标记。步界与工具执行时点不在事件里。
 //! - 工具结果另开一条回调交出去。它在这一步的工具全部执行完、结果写回上下文后调用，
 //!   所以界面能在下一段文本到达前把工具块落进历史。
+//!
+//! # 取消
+//!
+//! 取消是协作式的。[`Cancel`] 只置一个标记，推理在下一个检查点自己收手，
+//! 上下文随返回值一起交回调用方。检查点有三处：每步开始、流里每收到一项之后、
+//! 每次工具执行前后。
+//!
+//! 收手时上下文保持自洽：已完成的回复整块入栈，半截回复不入栈，
+//! 工具调用与工具结果数量相等。结束原因是 [`End::Cancelled`]。
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::StreamExt;
 use rig_core::completion::message::{StopReason, ToolCall, ToolResult};
@@ -91,6 +103,8 @@ pub enum End {
     UnresolvedToolCalls,
     /// 模型这一轮失败：被拒、被截断、被取消。这一轮不会重放。
     Failed(StopReason),
+    /// 收到取消请求，这一轮提前收手。已经写回上下文的内容保留。
+    Cancelled,
 
     /// 上下文里已经有回答，这次推理什么都不做。
     AlreadyAnswered,
@@ -177,6 +191,30 @@ impl From<ProviderError> for InferError {
     }
 }
 
+/// 取消标记。置位后下一次检查点会结束推理。
+///
+/// 句柄可以克隆，克隆共享同一个标记。所以界面与推理任务各持一份，
+/// 谁置位另一方都能看到。
+#[derive(Debug, Clone, Default)]
+pub struct Cancel(Arc<AtomicBool>);
+
+impl Cancel {
+    /// 新建一个未置位的标记。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 请求取消。
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    /// 是否已被取消。
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
 /// 一次推理的配置与执行者。
 ///
 /// 模型来自 rig 的模型句柄，工具来自 rig 的 `DynamicTool`。
@@ -187,6 +225,8 @@ pub struct Inference<S: TextStore = MemoryStore> {
     context: Context<S>,
     temperature: Option<f64>,
     max_tokens: Option<u64>,
+    /// 取消标记。没设置就一直跑到底。
+    cancel: Option<Cancel>,
 }
 
 impl Inference {
@@ -211,6 +251,7 @@ impl<S: TextStore> Inference<S> {
             context,
             temperature: None,
             max_tokens: None,
+            cancel: None,
         }
     }
 
@@ -245,6 +286,20 @@ impl<S: TextStore> Inference<S> {
     pub fn with_max_tokens(mut self, max_tokens: u64) -> Self {
         self.max_tokens = Some(max_tokens);
         self
+    }
+
+    /// 接上一个取消标记。
+    ///
+    /// 置位后推理在下一个检查点收手，正常返回 `Ok`，`run.end` 是
+    /// [`End::Cancelled`]。上下文不受影响，随返回值一起交回。
+    pub fn with_cancel(mut self, cancel: Cancel) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+
+    /// 是否已被要求取消。没有设置标记时永远为假。
+    fn cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(Cancel::is_cancelled)
     }
 
     /// 跑一次推理，把每一步都写回自己的上下文。
@@ -297,6 +352,15 @@ impl<S: TextStore> Inference<S> {
         F: FnMut(Item<StreamEvent>) + Send,
         G: FnMut(&ToolResult) + Send,
     {
+        // 开始前就已被取消：不请求模型，上下文原样交回。
+        if self.cancelled() {
+            return Ok(Run {
+                steps: Vec::new(),
+                usage: Usage::default(),
+                end: End::Cancelled,
+            });
+        }
+
         // 幂等：上下文末尾已经是回答，就不再请求模型。
         if already_answered(&self.context)? {
             return Ok(Run {
@@ -313,10 +377,21 @@ impl<S: TextStore> Inference<S> {
         };
 
         loop {
+            // 步界检查点。上一轮的回复与工具结果已经写回，此处收手不留半截。
+            if self.cancelled() {
+                run.end = End::Cancelled;
+                return Ok(run);
+            }
+
             // 流只用于显示。定稿、用量、来源都从结束帧取，与一次性路径同源。
             let mut stream = self.model.stream(self.request())?;
             while let Some(item) = stream.next().await {
                 on_event(item?);
+                // 每收到一项才查一次，取消最多晚一个分片生效。半截回复不入栈。
+                if self.cancelled() {
+                    run.end = End::Cancelled;
+                    return Ok(run);
+                }
             }
             let response = stream.finish().await?;
             run.usage += response.usage;
@@ -361,9 +436,19 @@ impl<S: TextStore> Inference<S> {
                 return Ok(run);
             }
 
+            // 工具执行前后各查一次。已执行的调用照常把结果写回；
+            // 没执行的调用补一条中断结果，调用与结果数量才相等。
             let mut results = Vec::with_capacity(calls.len());
+            let mut stopped = false;
             for call in &calls {
-                let outcome = self.run_tool(call).await;
+                let outcome = if stopped || self.cancelled() {
+                    stopped = true;
+                    interrupted()
+                } else {
+                    let outcome = self.run_tool(call).await;
+                    stopped = self.cancelled();
+                    outcome
+                };
                 results.push(call.answer(&outcome));
             }
             self.context
@@ -378,6 +463,10 @@ impl<S: TextStore> Inference<S> {
                 stop,
                 tools: results,
             });
+            if stopped {
+                run.end = End::Cancelled;
+                return Ok(run);
+            }
         }
 
         // 循环只在模型给出回答、失败、或没有工具可用时退出。
@@ -415,6 +504,13 @@ impl<S: TextStore> Inference<S> {
             Err(error) => DispatchResult::failed(error),
         }
     }
+}
+
+/// 取消后还没执行的工具调用，结果用这一条顶替。
+///
+/// 上下文里调用与结果数量必须相等，否则下一次请求会被厂商拒绝。
+fn interrupted() -> DispatchResult {
+    DispatchResult::failed(ToolExecutionError::other("已中断，未执行"))
 }
 
 /// 上下文能不能立刻推理。返回 true 表示已经有回答，这次不用跑。
@@ -989,5 +1085,114 @@ mod tests {
         );
         // 报错前已经到达的增量照样回调过，只是没有定稿。
         assert_eq!(texts(&events), "半截");
+    }
+
+    /// 取消在开始前就置位：不请求模型，返回中断，上下文不新增助手消息。
+    #[tokio::test]
+    async fn 开始前取消就不请求模型() {
+        let model =
+            MockCompletionModel::from_stream_turns([turn([MockStreamEvent::text("不该出现")])]);
+        let cancel = Cancel::new();
+        cancel.cancel();
+
+        let (run, ctx) = go(Inference::new(
+            model.clone(),
+            Context::from_messages([Message::user("问")]).await,
+        )
+        .with_cancel(cancel))
+        .await;
+
+        assert_eq!(run.end, End::Cancelled);
+        assert!(run.steps.is_empty());
+        assert_eq!(model.requests().len(), 0, "取消后不该请求模型");
+        assert_eq!(ctx.len(), 1, "上下文不该新增助手消息");
+        assert!(
+            !ctx.messages()
+                .iter()
+                .any(|message| matches!(message, Message::Assistant(_)))
+        );
+    }
+
+    /// 流式回调里置位取消：当前这轮收手，半截回复不入栈，上下文还能继续用。
+    #[tokio::test]
+    async fn 流式回调里取消就收手() {
+        let model = MockCompletionModel::from_stream_turns([
+            turn([MockStreamEvent::text("说到一半")]),
+            turn([MockStreamEvent::text("第二轮不该开始")]),
+        ]);
+        let cancel = Cancel::new();
+        let mut inference = Inference::new(
+            model.clone(),
+            Context::from_messages([Message::user("问")]).await,
+        )
+        .with_cancel(cancel.clone());
+        let mut events = Vec::new();
+
+        let run = inference
+            .run_streaming(|item| {
+                // 文本已经交出去过，此处取消才能验「半截不入栈」。
+                if matches!(item, Item::Event(StreamEvent::Text { .. })) {
+                    cancel.cancel();
+                }
+                events.push(item);
+            })
+            .await
+            .expect("取消不是错误");
+
+        assert_eq!(run.end, End::Cancelled);
+        assert!(run.steps.is_empty(), "半截回复不入栈");
+        assert_eq!(model.requests().len(), 1, "取消后不该进入第二轮");
+        assert_eq!(texts(&events), "说到一半");
+        assert_eq!(inference.context().len(), 1, "上下文停在提问上");
+
+        // 上下文可以继续用。
+        inference
+            .context_mut()
+            .push(Message::user("换个问法"))
+            .await;
+        assert_eq!(inference.context().len(), 2);
+    }
+
+    /// 工具结果写回之后取消：在步界收手，已执行的调用不失。
+    #[tokio::test]
+    async fn 工具结果之后取消就在步界收手() {
+        let model = MockCompletionModel::from_stream_turns([
+            turn([MockStreamEvent::tool_call(
+                "call_1",
+                "add",
+                json!({"a": 1, "b": 2}),
+            )]),
+            turn([MockStreamEvent::text("第二轮不该开始")]),
+        ]);
+        let cancel = Cancel::new();
+        let mut inference = Inference::new(
+            model.clone(),
+            Context::from_messages([Message::user("加")]).await,
+        )
+        .with_cancel(cancel.clone())
+        .with_tools([adder()]);
+
+        let run = inference
+            .run_streaming_with_tools(|_| {}, |_| cancel.cancel())
+            .await
+            .expect("取消不是错误");
+
+        assert_eq!(run.end, End::Cancelled);
+        assert_eq!(model.requests().len(), 1, "不该进入第二轮");
+        assert_eq!(run.steps.len(), 1);
+        assert!(!run.steps[0].tools[0].is_error, "已执行的工具结果照常写回");
+        // 提问、回复、工具结果都在。
+        assert_eq!(inference.context().len(), 3);
+
+        inference.context_mut().push(Message::user("再问")).await;
+        assert_eq!(inference.context().len(), 4);
+    }
+
+    /// 没执行的调用补一条中断结果，调用与结果数量才相等。
+    #[test]
+    fn 中断结果是一条错误() {
+        let result = interrupted();
+        assert!(result.is_error(), "中断要算失败结果");
+        assert_eq!(result.output().as_text(), Some("已中断，未执行"));
     }
 }
