@@ -25,8 +25,8 @@ use crate::Context;
 use crate::infer::{Inference, Run};
 use crate::store::FileStore;
 
-/// 视口高度：状态行 + 尾部 + 提示符。
-const VIEW_HEIGHT: u16 = 4;
+/// 视口最小高度：尾部 + 提示符。
+const MIN_HEIGHT: u16 = 6;
 /// 等待动画的帧。
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 /// 每帧的时长。渲染帧率比这个高，动画自己按节奏走。
@@ -292,8 +292,12 @@ impl Drop for Screen {
 fn setup() -> io::Result<Terminal<CrosstermBackend<Stdout>>> {
     enable_raw_mode()?;
     let backend = CrosstermBackend::new(io::stdout());
+    // 视口占满终端，留一行给退出后的 shell 提示符。
+    let rows = crossterm::terminal::size()
+        .map(|(_, rows)| rows)
+        .unwrap_or(24);
     let options = TerminalOptions {
-        viewport: Viewport::Inline(VIEW_HEIGHT),
+        viewport: Viewport::Inline(rows.saturating_sub(1).max(MIN_HEIGHT)),
     };
     Terminal::with_options(backend, options)
 }
@@ -608,6 +612,12 @@ fn draw(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &App) -> io::Res
         let visible = tail_area.height as usize;
         if tail.len() > visible {
             tail.drain(..tail.len() - visible);
+        } else {
+            // 内容不够高时从上往下垫空行，让内容贴着提示符。
+            let pad = visible - tail.len();
+            let mut padded = vec![Line::default(); pad];
+            padded.extend(tail);
+            tail = padded;
         }
         frame.render_widget(
             Paragraph::new(Text::from(tail)).wrap(Wrap { trim: false }),
