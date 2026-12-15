@@ -266,7 +266,7 @@ impl ShellTool {
             .command
             .as_deref()
             .ok_or_else(|| "action=run 需要 command".to_string())?;
-        let session = session_name(args);
+        let session = session_name(args)?;
 
         match args.mode {
             Mode::Foreground => {
@@ -288,7 +288,7 @@ impl ShellTool {
     }
 
     async fn output(&self, args: &Args) -> Result<String, String> {
-        let session = session_name(args);
+        let session = session_name(args)?;
         let lines = args.lines.unwrap_or(200);
 
         let mut sessions = self.sessions.lock().await;
@@ -307,7 +307,7 @@ impl ShellTool {
     }
 
     async fn send(&self, args: &Args) -> Result<String, String> {
-        let session = session_name(args);
+        let session = session_name(args)?;
         let input = args
             .input
             .as_deref()
@@ -336,7 +336,7 @@ impl ShellTool {
     }
 
     async fn kill(&self, args: &Args) -> Result<String, String> {
-        let session = session_name(args);
+        let session = session_name(args)?;
         let Some(background) = self.sessions.lock().await.remove(&session) else {
             return Err(format!("没有名为 {session} 的会话"));
         };
@@ -469,13 +469,24 @@ fn schema() -> Value {
     })
 }
 
-fn session_name(args: &Args) -> String {
-    args.session
+fn session_name(args: &Args) -> Result<String, String> {
+    let name = args
+        .session
         .as_deref()
         .map(str::trim)
         .filter(|name| !name.is_empty())
-        .unwrap_or("default")
-        .to_string()
+        .unwrap_or("default");
+    let valid = name.len() <= 64
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_');
+    if valid {
+        Ok(name.to_string())
+    } else {
+        Err(format!(
+            "会话名不合法：{name}（只允许 ASCII 字母、数字、- 与 _，最多 64 字符）"
+        ))
+    }
 }
 
 /// 取最后若干行，并按字节上限截断。

@@ -35,6 +35,8 @@ RuntimeDirectoryMode=0750
 
 # 系统凭证：由 PID 1 以 root 读取密文并解密，明文只挂给本服务。
 LoadCredentialEncrypted=iris-infer-api-key:/var/lib/iris/credstore/iris-infer-api-key
+# A2A 客户端 token（[infer.clients] 的 token_file = "iris-infer-client-iris"）。
+LoadCredentialEncrypted=iris-infer-client-iris:/var/lib/iris/credstore/iris-infer-client-iris
 Environment=IRIS_API_KEY_FILE=%d/iris-infer-api-key
 # 会话数据库放在 StateDirectory 下。
 Environment=IRIS_INFER__DB=/var/lib/iris-infer/infer.db

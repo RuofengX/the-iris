@@ -86,6 +86,7 @@ async fn start(model: DynModel<Completion>, tools: Vec<DynamicTool>) -> Running 
         store,
         tokens: HashMap::from([(TOKEN.to_string(), "tester".to_string())]),
         lineage: Mutex::new(HashMap::new()),
+        task_mcp_commands: Vec::new(),
     });
     let card = build_card(&spec(), &base, AGENT);
     let runtime = AgentRuntime {

@@ -40,6 +40,7 @@ RUN dnf -y install \
         openssh-server \
         sudo \
         shadow-utils \
+        patchelf \
     && dnf clean all
 
 # 服务二进制统一放 /usr/bin，避免自定义路径的 SELinux 上下文问题。
@@ -54,6 +55,13 @@ COPY dist/infer /usr/bin/infer
 COPY dist/skill /usr/bin/skill
 COPY dist/boxes /usr/bin/boxes
 RUN chmod 0755 /usr/bin/irish /usr/bin/khala /usr/bin/infer /usr/bin/skill /usr/bin/boxes
+
+# nix devShell 产出的二进制解释器与 RPATH 指向 /nix/store，在 Fedora 上跑不了。
+# 这里改回 Fedora 的系统动态链接器与库目录（镜像内 glibc 版本 ≥ 构建时的 2.42）。
+RUN for b in irish khala infer skill boxes; do \
+        patchelf --set-interpreter /lib64/ld-linux-x86-64.so.2 \
+                 --set-rpath /lib64:/usr/lib64 /usr/bin/$b; \
+    done
 
 # 镜像默认配置放 /usr/share；机器本地覆盖放 /etc/iris/config.toml。
 # 配置优先级与字段说明见 config/config.toml 顶部注释与 README。

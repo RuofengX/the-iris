@@ -9,12 +9,15 @@
 #   2. 创建/修正主用户 iris（登录 shell /usr/bin/irish）与 break-glass 管理员
 #      iris-admin（shell /bin/bash，wheel 组）；root 保持 /bin/bash 不改；
 #   3. 确认 /etc/shells 含 /usr/bin/irish；
-#   4. 开启 iris 的 linger，并启用用户级 podman.socket、iris-skill、
+#   4. 生成 A2A 客户端 token（首次）：写 /etc/iris/a2a-token、infer 的加密
+#      凭证 iris-infer-client-iris、/etc/iris/a2a.env 与 /etc/profile.d 钩子，
+#      并在 /etc/iris/config.toml 里追写 [infer] 段（已有则不动）；
+#   5. 开启 iris 的 linger，并启用用户级 podman.socket、iris-skill、
 #      iris-khala、iris-boxes；
-#   5. 把 provider API key 用 systemd-creds 加密写入
+#   6. 把 provider API key 用 systemd-creds 加密写入
 #      /var/lib/iris/credstore/iris-infer-api-key（root:root 0600）并重启
 #      iris-infer.service；
-#   6. 可选安装 SSH 公钥（--ssh-key-file），最后打印验收命令。
+#   7. 可选安装 SSH 公钥（--ssh-key-file），最后打印验收命令。
 #
 # 不把密钥写入日志、镜像或命令行参数；密钥经文件或终端读入后直接管道给
 # systemd-creds。不要用 `bash -x` 运行本脚本。
@@ -28,6 +31,12 @@ IRIS_INFER_USER="iris-infer"
 CRED_NAME="iris-infer-api-key"
 CRED_DIR="/var/lib/iris/credstore"
 CRED_PATH="${CRED_DIR}/${CRED_NAME}"
+A2A_TOKEN_FILE="/etc/iris/a2a-token"
+A2A_ENV_FILE="/etc/iris/a2a.env"
+A2A_PROFILE="/etc/profile.d/iris-a2a.sh"
+A2A_CONFIG_FILE="/etc/iris/config.toml"
+CLIENT_CRED_NAME="iris-infer-client-iris"
+CLIENT_CRED_PATH="${CRED_DIR}/${CLIENT_CRED_NAME}"
 INFER_UNIT="iris-infer.service"
 PODMAN_SOCKET="podman.socket"
 USER_UNITS=(iris-skill.service iris-khala.service iris-boxes.service)
@@ -305,6 +314,108 @@ enable_linger_and_user_services() {
     done
 }
 
+# 生成一个 64 位十六进制的随机 token。
+make_token() {
+    od -An -tx1 -N32 /dev/urandom | tr -d ' \n'
+}
+
+# A2A 接线：客户端 token（irish / khala ↔ infer）、infer 的 [infer] 配置。
+#
+# - /etc/iris/a2a-token（root:<主用户> 0640）：服务端与客户端的共同真源；
+# - 加密副本 /var/lib/iris/credstore/iris-infer-client-iris：infer 的
+#   [[infer.clients]] 用 token_file 从 $CREDENTIALS_DIRECTORY 读；
+# - /etc/iris/a2a.env（root:<主用户> 0640）：用户服务的 EnvironmentFile 与
+#   /etc/profile.d 钩子读它，供 irish（IRIS_A2A_*）与 khala（IRIS_KHALA_A2A_TOKEN）；
+# - /etc/iris/config.toml 的 [infer] 段（只在还没有时追加）。
+setup_a2a() {
+    install -d -m 0755 -o root -g root /etc/iris
+    install -d -m 0755 -o root -g root /etc/profile.d
+
+    local token=""
+    if [ -f "$A2A_TOKEN_FILE" ]; then
+        token=$(tr -d '\r\n' < "$A2A_TOKEN_FILE")
+    fi
+    if [ -z "$token" ]; then
+        token=$(make_token)
+        [ -n "$token" ] || die "生成 A2A 客户端 token 失败"
+        ( umask 027; printf '%s\n' "$token" > "$A2A_TOKEN_FILE" )
+        log "已生成 A2A 客户端 token：$A2A_TOKEN_FILE"
+    else
+        log "复用已有 A2A 客户端 token：$A2A_TOKEN_FILE"
+    fi
+    chown root:"$PRIMARY_USER" "$A2A_TOKEN_FILE"
+    chmod 0640 "$A2A_TOKEN_FILE"
+
+    local tmp="${CLIENT_CRED_PATH}.tmp.$$"
+    rm -f "$tmp"
+    if ! ( umask 077; printf '%s' "$token" | systemd-creds encrypt --name="$CLIENT_CRED_NAME" - "$tmp" ); then
+        rm -f "$tmp"
+        die "加密 A2A 客户端 token 失败；systemd-creds 需要持久 /var/lib/systemd 或 TPM2"
+    fi
+    chown root:root "$tmp"
+    chmod 0600 "$tmp"
+    mv -f "$tmp" "$CLIENT_CRED_PATH"
+    chown root:root "$CLIENT_CRED_PATH"
+    chmod 0600 "$CLIENT_CRED_PATH"
+    log "已写入 infer 的客户端 token 凭证：$CLIENT_CRED_PATH"
+
+    ( umask 027
+      cat > "$A2A_ENV_FILE" <<EOF
+# 由 irisos provision.sh 生成：irish / khala 调 infer 的 bearer token。
+IRIS_A2A_SANDBOX_TOKEN=$token
+IRIS_A2A_LOCAL_TOKEN=$token
+IRIS_KHALA_A2A_TOKEN=$token
+EOF
+    )
+    chown root:"$PRIMARY_USER" "$A2A_ENV_FILE"
+    chmod 0640 "$A2A_ENV_FILE"
+
+    cat > "$A2A_PROFILE" <<'EOF'
+# irish 从环境变量读 infer 客户端的 bearer token（见 docs/research/irish.md）。
+if [ -r /etc/iris/a2a.env ]; then
+    set -a
+    . /etc/iris/a2a.env
+    set +a
+fi
+EOF
+    chmod 0644 "$A2A_PROFILE"
+
+    if [ -f "$A2A_CONFIG_FILE" ] && grep -q '^\[infer\]' "$A2A_CONFIG_FILE"; then
+        log "$A2A_CONFIG_FILE 已有 [infer] 段，不覆盖"
+    else
+        cat >> "$A2A_CONFIG_FILE" <<'EOF'
+
+# 由 irisos provision.sh 追加：A2A 推理服务。
+# 模型密钥只经 systemd credentials 给 iris-infer.service；这里只写客户端
+# token 的凭证名。智能体的工具（boxes / skill / khala）需要能跨 UID 访问
+# 用户级 socket，目前尚未打通，所以先不给它们挂 MCP 工具。
+[infer]
+listen = "127.0.0.1:8787"
+db = "/var/lib/iris-infer/infer.db"
+
+[[infer.clients]]
+name = "iris"
+token_file = "iris-infer-client-iris"
+
+[[infer.agents]]
+id = "sandbox"
+name = "iris 沙盒助手"
+description = "在 boxes 沙盒里执行命令与文件操作"
+version = "1.0"
+default = true
+
+[[infer.agents]]
+id = "host"
+name = "iris 本机助手"
+description = "直接在本机工作的智能体（高风险）"
+version = "1.0"
+EOF
+        chmod 0644 "$A2A_CONFIG_FILE"
+        log "已写入 $A2A_CONFIG_FILE 的 [infer] 段（sandbox 与 host）"
+    fi
+    unset token
+}
+
 write_credential() {
     local key="$1"
     local tmp="${CRED_PATH}.tmp.$$"
@@ -384,6 +495,13 @@ print_verification() {
   systemctl status $INFER_UNIT --no-pager
   journalctl -u $INFER_UNIT -b --no-pager
   ls -lZ /var/lib/iris/credstore/iris-infer-api-key
+  ls -l /var/lib/iris/credstore/iris-infer-client-iris /etc/iris/a2a-token /etc/iris/a2a.env
+  curl -s http://127.0.0.1:8787/healthz
+  curl -s http://127.0.0.1:8787/.well-known/agent-card.json
+  curl -s -H "Authorization: Bearer \$(cat /etc/iris/a2a-token)" \\
+       -H 'Content-Type: application/json' -H 'A2A-Version: 1.0' \\
+       -d '{"jsonrpc":"2.0","id":1,"method":"GetAgentCard","params":{}}' \\
+       http://127.0.0.1:8787/agents/sandbox/jsonrpc
   runuser -u $PRIMARY_USER -- env XDG_RUNTIME_DIR=/run/user/$PRIMARY_UID systemctl --user status $PODMAN_SOCKET ${USER_UNITS[*]} --no-pager
   runuser -u $PRIMARY_USER -- env XDG_RUNTIME_DIR=/run/user/$PRIMARY_UID journalctl --user -u iris-khala.service -b --no-pager
   ssh $PRIMARY_USER@<主机> true
@@ -410,6 +528,7 @@ main() {
     fi
 
     enable_linger_and_user_services
+    setup_a2a
     inject_api_key
     print_verification
 

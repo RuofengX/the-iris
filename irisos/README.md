@@ -111,6 +111,30 @@ sudo /usr/libexec/irisos/provision.sh
 
 脚本不设置任何用户密码；登录前请用 `passwd iris` / `passwd iris-admin` 设置密码，或用 `--ssh-key-file` 安装公钥。不要用 `bash -x` 运行脚本，避免泄露密钥。
 
+### 4.1 A2A 接线（provision.sh 的 `setup_a2a`）
+
+`infer` 与客户端（`irish`、`khala`）之间的 bearer token 和 `[infer]` 配置由
+provisioning 自动生成：
+
+| 位置 | 内容 | 谁读 |
+| --- | --- | --- |
+| `/etc/iris/a2a-token`（root:iris 0640） | 随机客户端 token，首次生成、以后复用 | 人看/手工 curl |
+| `/var/lib/iris/credstore/iris-infer-client-iris` | 同一 token 的 systemd-creds 密文 | `iris-infer.service`（`LoadCredentialEncrypted`），对应 `[[infer.clients]] token_file = "iris-infer-client-iris"` |
+| `/etc/iris/a2a.env`（root:iris 0640） | `IRIS_A2A_SANDBOX_TOKEN`、`IRIS_A2A_LOCAL_TOKEN`、`IRIS_KHALA_A2A_TOKEN` | `iris-khala.service`（`EnvironmentFile=`） |
+| `/etc/profile.d/iris-a2a.sh`（0644） | 登录时 `set -a; . /etc/iris/a2a.env` | `irish` 登录壳（`[a2a]` 的 `token_env`） |
+| `/etc/iris/config.toml` 的 `[infer]` 段 | `listen`、`db`、`[[infer.clients]] iris`、`[[infer.agents]] sandbox/host` | `infer serve` |
+
+说明：
+
+- `infer` 不再用 `load_or_create`：作为系统服务运行时 HOME 是自己的状态目录，
+  在那里生成默认配置会盖掉 `/etc/iris/config.toml` 里的 `[infer]`。
+- 生成的 `sandbox` / `host` 智能体目前**没有挂 MCP 工具**：`boxes`/`skill`/`khala`
+  的套接字都在 `iris` 用户的 `~/.agents`（0600），而 infer 以 `iris-infer` 系统用户
+  运行且 `ProtectHome=yes`，跨 UID 还接不上（评审已标为待解决）。需要时可把
+  `[[infer.agents.mcp]]` 写进 `/etc/iris/config.toml` 的 `[infer]` 段。
+- 镜像构建时用 `patchelf` 把 nix 产物的解释器/RPATH 改回系统路径；否则在 Fedora 上
+  因 `/nix/store` 不存在而跑不起来。
+
 ## 5. 覆盖 kargs 与配置
 
 ### 5.1 修改内核启动参数（kargs）

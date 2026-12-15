@@ -285,6 +285,9 @@ pub struct Infer {
     pub clients: Vec<InferClient>,
     /// 智能体列表。
     pub agents: Vec<InferAgent>,
+    /// 允许从请求 metadata 的 `iris.mcp` 启动的 stdio 命令（程序名或绝对
+    /// 路径）。空列表表示不允许按任务 MCP。
+    pub task_mcp_commands: Vec<String>,
 }
 
 impl Default for Infer {
@@ -295,6 +298,7 @@ impl Default for Infer {
             db: "~/.local/share/iris/infer.db".to_string(),
             clients: Vec::new(),
             agents: Vec::new(),
+            task_mcp_commands: vec!["khala".to_string(), "/usr/bin/khala".to_string()],
         }
     }
 }

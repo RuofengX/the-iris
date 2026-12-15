@@ -74,6 +74,8 @@ pub struct Shared {
     pub tokens: HashMap<String, String>,
     /// 任务 id 到服务端计算的调用深度。
     pub lineage: Mutex<HashMap<String, u32>>,
+    /// 允许从请求 metadata 的 `iris.mcp` 起的 stdio 命令（空则一律不许）。
+    pub task_mcp_commands: Vec<String>,
 }
 
 /// 一个智能体的 A2A 执行器。
@@ -104,6 +106,12 @@ impl AgentExecutor for InferExecutor {
         ctx: ExecutorContext,
     ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
         let (sender, receiver) = mpsc::channel(EVENT_QUEUE);
+        // 取消句柄在任何 await 之前就登记：早到的 CancelTask 不会丢。
+        let cancel = Cancel::new();
+        self.cancels
+            .lock()
+            .expect("取消表锁被毒化")
+            .insert(ctx.task_id.clone(), cancel.clone());
         let agent = Arc::clone(&self.agent);
         let shared = Arc::clone(&self.shared);
         let sessions = Arc::clone(&self.sessions);
@@ -238,7 +246,7 @@ async fn run_task(
 
     // 本次任务可用的工具：智能体固定工具加请求 metadata 里的按任务 MCP。
     let mut tools = agent.tools.clone();
-    for config in task_mcp(&ctx)? {
+    for config in task_mcp(&ctx, &shared)? {
         let prefix = config.prefix_tools;
         let server = McpServer::connect(config)
             .await
@@ -258,11 +266,13 @@ async fn run_task(
         scope = scope.parent_task_id(parent.clone());
     }
 
-    let cancel = Cancel::new();
-    cancels
+    // 取消句柄已在 execute 里登记（早到的 CancelTask 也在）；这里只接管清理。
+    let cancel = cancels
         .lock()
         .expect("取消表锁被毒化")
-        .insert(task_id.clone(), cancel.clone());
+        .get(&task_id)
+        .cloned()
+        .unwrap_or_default();
     let _cancel_guard = CancelGuard {
         cancels: Arc::clone(&cancels),
         task_id: task_id.clone(),
@@ -439,7 +449,11 @@ fn prompt_text(message: &Message) -> Option<String> {
 }
 
 /// 请求 metadata 里的按任务 MCP 服务器。
-fn task_mcp(ctx: &ExecutorContext) -> Result<Vec<McpConfig>, A2AError> {
+///
+/// 只接受 `infer.task_mcp_commands` 允许的 stdio 命令；HTTP 与其余命令
+/// 一律拒绍（否则拿到 bearer token 的客户端可以在这里以 iris-infer 身份
+/// 起任意进程）。
+fn task_mcp(ctx: &ExecutorContext, shared: &Shared) -> Result<Vec<McpConfig>, A2AError> {
     let Some(value) = ctx
         .metadata
         .as_ref()
@@ -447,9 +461,23 @@ fn task_mcp(ctx: &ExecutorContext) -> Result<Vec<McpConfig>, A2AError> {
     else {
         return Ok(Vec::new());
     };
-    serde_json::from_value(value.clone()).map_err(|error| {
+    let configs: Vec<McpConfig> = serde_json::from_value(value.clone()).map_err(|error| {
         A2AError::invalid_params(format!("{METADATA_MCP} 不是合法的 MCP 服务器列表: {error}"))
-    })
+    })?;
+    for config in &configs {
+        let allowed = !config.is_http()
+            && shared
+                .task_mcp_commands
+                .iter()
+                .any(|command| command.trim() == config.command.trim());
+        if !allowed {
+            return Err(A2AError::invalid_params(format!(
+                "{METADATA_MCP} 里的 MCP 命令不允许（检查 infer.task_mcp_commands）: {}",
+                config.command
+            )));
+        }
+    }
+    Ok(configs)
 }
 
 fn store_error(error: core::StoreError) -> A2AError {

@@ -14,6 +14,8 @@ Description=irisOS khala 图推理 MCP 服务（用户级）
 [Service]
 Type=simple
 ExecStart=/usr/bin/khala serve
+# infer 客户端的 bearer token（provision.sh 生成）。
+EnvironmentFile=-/etc/iris/a2a.env
 Restart=on-failure
 RestartSec=2
 TimeoutStopSec=15

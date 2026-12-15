@@ -141,6 +141,7 @@ pub async fn build(config: &Config) -> Result<InferServer, InferError> {
         store,
         tokens,
         lineage: Mutex::new(HashMap::new()),
+        task_mcp_commands: infer.task_mcp_commands.clone(),
     });
     let base = infer.base_url();
 
@@ -204,6 +205,9 @@ pub fn assemble(
     if let Some(card) = default_card {
         app = app.merge(agent_card_router(Arc::new(StaticAgentCard::new(card))));
     }
+
+    // 健康检查：不带鉴权，只回 ok。
+    app = app.route("/healthz", axum::routing::get(|| async { "ok" }));
 
     InferServer {
         router: app,

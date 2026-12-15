@@ -65,6 +65,31 @@
 6. **boxes / skill / irisOS** 的其余评审项（fs 改用 cap-std/openat2、
    host-executor 与跨 UID 通道、技能写工具分端点等）未做，留作后续。
 
+## Kimi k3.1-pro 评审与后续
+
+2026-12-15 又做了一轮只读评审（模型 k3.1-pro），给了 7 项 P0、若干 P1。本轮修了：
+
+- `iris.mcp` 只能引用 `[infer] task_mcp_commands` 白名单里的 stdio 命令
+  （HTTP 与其余命令直接拒）；
+- 任务执行前先登记取消句柄，早到的 `CancelTask` 不再丢；
+- `core::tool::shell` 的会话名限制为 ASCII 字母数字与 `-`/`_`，防日志路径穿越；
+- `infer` 加了 `/healthz`；kargs 删掉会被允许列表丢弃的 `api_key_env`；
+- `infer` 不再用 `load_or_create` 生成默认配置，免得盖掉 `/etc` 的 `[infer]`。
+
+**未修，待后续**（按严重度）：
+
+1. 任务（不是上下文）的 principal 隔离：每个智能体只有一个共享 TaskStore，
+   `ListTasks`/`GetTask`/`CancelTask` 没有主体校验。
+2. boxes/skill 的文件操作是检查后再按路径打开，存在 symlink 竞态（应换
+   `cap-std`/`openat2`）。
+3. irisOS 的身份模型：infer 以 `iris-infer` 系统用户跑且 `ProtectHome=yes`，
+   接不上 `iris` 用户的 0600 套接字（本轮 VM 验证里智能体没挂 MCP 工具）。
+4. 节点 attempt 撤销后旧调用的在飞写入；attempt 序号重启后重计。
+5. 图 ID 同时当写 capability 却在读接口/A2A 元数据里传播；会话键用 `:` 拼接
+   有歧义；自调用未传 `iris.parent_task_id`；reasoning 与 response artifact 被
+   客户端拼成同一答案。
+6. `cargo fmt --check` / `clippy -D warnings` 未过。
+
 ## 当前实现状态（本轮）
 
 - `crates/core`：重构完成；模型流取消、`[infer]` 配置节、cmdline 允许列表。
