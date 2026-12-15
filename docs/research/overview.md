@@ -43,6 +43,38 @@
 4. **A2A 范围**：是否需要兼容 v0.3 客户端？MVP 是否要 REST/gRPC/push notifications？TaskStore 是否跨重启持久化？
 5. **鉴权与传输**：本地 loopback HTTP + Bearer 是否可接受；是否需要多用户隔离/TLS/mTLS/OAuth。
 
+## 架构评审后的修订
+
+2026-12-15 对上面的决定做了一轮评审（只读），已采纳：
+
+1. **infer**：`(主体, 智能体, contextId)` 才算会话，键 `主体:智能体:上下文`
+   （rig-memory 日志名不允许 `/`）；每个智能体一套 `DefaultRequestHandler`
+   + 自己的 TaskStore；同一会话同时只跑一个任务，第二个直接拒；请求
+   `metadata` 的 `iris.mcp` 是本次任务专有的 MCP 工具（凭据不进消息与
+   Task.history），`iris.parent_task_id` 只用于服务端算深度，不因深度拒。
+2. **取消**：`Inference` 等模型流时 `next()` 与 `finish()` 都跟取消竞争，
+   模型没输出时也能及时停。
+3. **khala**：节点作用域凭据由每次 attempt 生成随机 token + 只给本次尝试的
+   socket；请求 metadata 带 `khala.*` 与 `iris.mcp`（节点 MCP 以 `khala
+   node-mcp --socket` 接进 infer 节点任务），消息 metadata 只放非敏感谱系。
+   图 ID 仍是持有即可写的秘密凭据（用户决定），文档如实写明这是能力凭据。
+4. **irish**：shell 语义用 `brush-core` + `brush-builtins`，不再转交 bash；
+   主聊天走 A2A 调 infer，不跑本地 Inference、不持 provider key。
+5. **cmdline**：`parse_kernel_cmdline` 改为允许列表，URL 类配置拒绝 userinfo、
+   query 与 fragment。
+6. **agentbox / skill / irisOS** 的其余评审项（fs 改用 cap-std/openat2、
+   host-executor 与跨 UID 通道、技能写工具分端点等）未做，留作后续。
+
+## 当前实现状态（本轮）
+
+- `crates/iris-core`：重构完成；模型流取消、`[infer]` 配置节、cmdline 允许列表。
+- `crates/infer`：A2A 推理服务完成（多智能体路由、bearer 鉴权、会话落库、
+  流式/取消、任务 metadata 的按任务 MCP 与谱系）。
+- `crates/khala`：SQLite 三库、秘密图 ID、读/写/节点三套 MCP 端点、A2A 节点推理。
+- `crates/skill`、`crates/agentbox`：上一批已完成；`crates/irish`：改造中。
+- `irisos/`：bootc 镜像与 systemd 单元（infer/khala/skill/agentbox）；
+  `irisos/config/config.toml` 已写入 `[infer]`、`[khala]` 与 MCP 例子。
+
 ## 下一步
 
 不再按阶段切半成品，按完整服务实现：

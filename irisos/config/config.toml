@@ -17,7 +17,8 @@
 model = ""
 # 留空使用提供方默认地址；OpenAI 兼容网关填到 /v1。
 # base_url = "https://api.deepseek.com/v1"
-# 只是环境变量名，不是密钥值；cmdline 的 irisos.provider.api_key_env 可覆盖。
+# 只是环境变量名，不是密钥值。cmdline 只接受允许列表里的键（如 provider.model、
+# provider.base_url、provider.timeout_secs），api_key_env 这类名字不会从 cmdline 读。
 api_key_env = "OPENAI_API_KEY"
 timeout_secs = 120
 
@@ -42,41 +43,56 @@ backoff_secs = 5
 chats_dir = "~/.agents/chats"
 
 [daemon]
-# khala 用户服务的默认 socket 与图目录（~ 展开到 iris 用户家目录）。
-# 图数量、并发数、回合数等不设硬上限；具体配置项以 khala 新实现为准。
+# khala 用户服务的默认读端点 socket（~ 展开到 iris 用户家目录）；写端点自动为
+# <socket>.write。资源并发只受机器约束，不设推理硬上限。
 socket_path = "~/.agents/khala.sock"
+# graphs_dir 已被 khala 的 SQLite 存储取代，留空即可。
 graphs_dir = "~/.agents/graphs"
 
+[khala]
+# khala 自己的存储与 A2A 连接配置（与上面 [daemon] 同在一条配置链）。
+# 三个模块各自一个 SQLite 库：graphs.db / experiences.db / methods.db。
+db_dir = "~/.agents/khala"
+# 节点作用域 MCP 套接字目录；留空用 <db_dir>/node-sockets。
+# Unix 套接字路径总长要小于约 108 字节。
+node_socket_dir = ""
+
+[khala.a2a]
+# infer 的 AgentCard 地址：base URL 或完整 .../.well-known/agent-card.json。
+card_url = "http://127.0.0.1:8787/agents/sandbox"
+# 凭据只写环境变量名或文件，不写明文；优先级：文件 > 环境变量 > 明文。
+bearer_token_env = "IRIS_KHALA_A2A_TOKEN"
+
 # ---------------------------------------------------------------------------
-# MCP 服务连接示例（默认全部注释，避免 skill/agentbox 尚未实现时启动报错）。
+# MCP 服务连接示例（默认全部注释）。
+#
+# 这些是 irish 的普通聊天、或 infer 智能体可连接的 MCP 服务器；实际用哪几个
+# 由 [irish] 与 [infer] 的配置决定。
 #
 # 以下示例假设客户端以 iris 用户运行（irish 与用户级 khala），能访问用户目录和
-# 用户 socket。系统级 infer 服务以 iris-infer 用户运行，目前无法直接访问 iris
-# 用户的 socket（见 README 已知风险与待对齐项）。
-#
-# 注意：skill 与 agentbox 的 `mcp` stdio 代理是待对齐假设（参考 khala 的
-# `serve` + `mcp` 模式）；若最终 CLI 不同，以对应 worker 实现为准修改 args。
+# 用户 socket。系统级 infer 服务以 iris-infer 用户运行，无法直接访问 iris 用户的
+# socket（见 README 已知风险与待对齐项）。
 # ---------------------------------------------------------------------------
 
-# khala：当前 crates/khala 已实现 `khala mcp`（stdio 代理到用户 socket）。
+# khala 读端点（查询）；编辑图用 `khala mcp --endpoint write`。
 # [[mcp.servers]]
 # name = "khala"
 # command = "/usr/bin/khala"
 # args = ["mcp"]
-# prefix_tools = false
+# prefix_tools = true
 
-# skill：假设实现 `skill serve` 常驻 + `skill mcp` stdio 代理。
+# skill：技能库（skill serve 常驻 + skill mcp stdio 代理）。
 # [[mcp.servers]]
 # name = "skill"
 # command = "/usr/bin/skill"
 # args = ["mcp"]
 # prefix_tools = true
 
-# agentbox：假设实现 `agentbox serve` 常驻 + `agentbox mcp` stdio 代理。
+# agentbox：沙盒（agentbox serve 常驻 + agentbox mcp --tenant <id> stdio 代理）。
 # [[mcp.servers]]
 # name = "agentbox"
 # command = "/usr/bin/agentbox"
-# args = ["mcp"]
+# args = ["mcp", "--tenant", "iris"]
 # prefix_tools = true
 
 # ---------------------------------------------------------------------------
@@ -95,11 +111,14 @@ graphs_dir = "~/.agents/graphs"
 # JSON-RPC：<public_url>/agents/<id>/jsonrpc
 # 根卡片：<public_url>/.well-known/agent-card.json（标为 default 的智能体）
 
-[infer]
-listen = "127.0.0.1:8787"
-# 对外可见的 base URL；留空按 listen 推导。
-# public_url = "http://127.0.0.1:8787"
-db = "~/.local/share/iris/infer.db"  # 系统服务改为 /var/lib/iris-infer/infer.db
+# 默认全部注释：需要至少一个 clients 与一个 agents 才能启动，实际值请写进
+# /etc/iris/config.toml。
+#
+# [infer]
+# listen = "127.0.0.1:8787"
+# # 对外可见的 base URL；留空按 listen 推导。
+# # public_url = "http://127.0.0.1:8787"
+# db = "/var/lib/iris-infer/infer.db"
 
 # 客户端凭据：一个名字对应一个 bearer token。
 # token_file 的裸名字在 $CREDENTIALS_DIRECTORY 下找，带 / 时当文件路径。
