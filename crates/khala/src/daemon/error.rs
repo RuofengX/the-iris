@@ -7,13 +7,17 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 use crate::graph::GraphError;
+use crate::store::StoreError;
 
 /// 启动与扫描阶段的错误。
 #[derive(Debug, Error)]
 pub enum AppError {
-    /// 读写图目录失败。
-    #[error("读写图目录失败：{0}")]
-    Io(#[from] std::io::Error),
+    /// 打开或扫描存储失败。
+    #[error("打开存储失败：{0}")]
+    Store(#[from] StoreError),
+    /// 图数据不合法。
+    #[error("图数据不合法：{0}")]
+    InvalidGraph(String),
 }
 
 /// MCP 工具层错误。
@@ -22,6 +26,9 @@ pub enum OpError {
     /// 图操作本身的错误。
     #[error("{0}")]
     Graph(#[from] GraphError),
+    /// 存储层错误。
+    #[error("存储失败：{0}")]
+    Store(String),
     /// 单图规模超限。
     #[error("{0}")]
     LimitExceeded(String),
@@ -31,6 +38,9 @@ pub enum OpError {
     /// 图 id 已存在。
     #[error("图已存在：{0}")]
     GraphExists(String),
+    /// 对象不存在。
+    #[error("不存在：{0}")]
+    NotFound(String),
     /// 图 id 不合法。
     #[error("图 id 不合法：{0}")]
     BadGraphId(String),
@@ -43,6 +53,9 @@ pub enum OpError {
     /// 参数不合法。
     #[error("参数不合法：{0}")]
     BadArgs(String),
+    /// 节点作用域凭据失效或越权。
+    #[error("节点作用域凭据无效：{0}")]
+    AttemptInvalid(String),
     /// 图正在忙，例如正在 run 时调 step。
     #[error("{0}")]
     Busy(String),
@@ -52,6 +65,16 @@ pub enum OpError {
     /// 图会话已关闭或通道断开。
     #[error("图会话不可用：{0}")]
     Closed(String),
+}
+
+impl From<StoreError> for OpError {
+    fn from(error: StoreError) -> Self {
+        match error {
+            StoreError::NotFound(message) => Self::NotFound(message),
+            StoreError::Data(message) => Self::BadArgs(message),
+            other => Self::Store(other.to_string()),
+        }
+    }
 }
 
 impl OpError {
@@ -79,16 +102,18 @@ impl OpError {
                 GraphError::AlreadyAccepted => "already_accepted",
                 GraphError::BadHash(_) => "bad_hash",
                 GraphError::Invalid(_) => "invalid",
-                GraphError::Io(_) => "io",
-                GraphError::TomlRead(_) | GraphError::TomlWrite(_) => "toml",
+                GraphError::Store(_) => "store",
             },
+            Self::Store(_) => "store",
             Self::LimitExceeded(_) => "limit_exceeded",
             Self::GraphNotFound(_) => "graph_not_found",
             Self::GraphExists(_) => "graph_exists",
+            Self::NotFound(_) => "not_found",
             Self::BadGraphId(_) => "bad_graph_id",
             Self::UnknownOp(_) => "unknown_op",
             Self::UnknownTool(_) => "unknown_tool",
             Self::BadArgs(_) => "bad_args",
+            Self::AttemptInvalid(_) => "attempt_invalid",
             Self::Busy(_) => "busy",
             Self::Paused(_) => "paused",
             Self::Closed(_) => "graph_closed",

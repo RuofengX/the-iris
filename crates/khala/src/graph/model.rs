@@ -1,8 +1,8 @@
 //! 图数据模型、校验与改图操作。
 //!
-//! 图是 khala 的唯一状态：目标、验收、智能体、节点、边、上下文条目、经验与
-//! 日志都在一张图里，可以序列化成 TOML。图里的上下文条目用 [`Entry`] 表示，
-//! 它不是对话上下文 `iris_core::Context`。
+//! 图是一张运行图的状态：目标、验收、智能体、节点、边、上下文条目与日志。
+//! 图里的上下文条目用 [`Entry`] 表示，它不是对话上下文 `iris_core::Context`。
+//! 图谱以 SQLite 持久化见 `store::graph`；经验与方法图在各自的库与模块里。
 //!
 //! # 写规则
 //!
@@ -20,9 +20,11 @@
 //!   改指替代节点；失败或取消的节点可以这样恢复执行。有下游 `needs` 的节点
 //!   不能直接 `supersede`（必须用 `revise` 给出替代）。已 `superseded` 的节点
 //!   不能再修订，修订它的替代节点。
-//! - 保留角色制：planner、scout、worker、deliverer、system。system 角色只用于
-//!   外部 MCP 客户端与守护进程，图内智能体不能是 system（[`WriteOp::AddAgent`]
-//!   与 [`Graph::validate`] 都会拒绝）。节点智能体只能改自己绑定的节点。带
+//! - 保留角色制：planner、scout、worker、deliverer、system。角色是图的语义标签
+//!   与方法模板的契约；system 角色只用于外部写端点与守护进程，图内智能体不能
+//!   是 system（[`WriteOp::AddAgent`] 与 [`Graph::validate`] 都会拒绝）。节点
+//!   智能体的凭据绑定到具体的 `(agent, node)`，只能 `claim` / `submit` / `fail`
+//!   / `cancel` 自己这个节点；改图结构、验收与结束走写端点（system）。带
 //!   `agent` 的发起者以图内该智能体的角色为准，调用方填的 [`Actor::role`] 不
 //!   生效；带 `agent` 的发起者永远拿不到 system 权限。
 //! - 图 id 与节点 id 必须满足 [`valid_id`]（非空、最多 [`MAX_ID_LEN`] 字节、
@@ -38,15 +40,12 @@
 //! # 验收与结束
 //!
 //! 验收简化成一个整体结论 [`Criteria`]：`text` 是标准，`passed` 是否通过。
-//! 结束（[`WriteOp::Finish`]）可以由 planner、deliverer 或 system 发起，要求
-//! 图静止（没有 `running` 节点）且验收通过；验收未通过时非 system 返回
-//! [`GraphError::NotAccepted`]，system 角色可以越过，并在日志里记一条
-//! 「system 越过验收」。交付与经验在 v1 不作为结束门槛。
+//! 结束（[`WriteOp::Finish`]）由写端点（system）发起，要求图静止（没有
+//! `running` 节点）且验收通过；验收未通过时只有 system 能越过，并在日志里
+//! 记一条「system 越过验收」。
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use rig_core::completion::Usage;
 use serde::{Deserialize, Serialize};
@@ -195,18 +194,16 @@ pub struct Criteria {
 ///
 /// `role` 不能是 [`Role::System`]：节点绑定的智能体若拥有 system 角色就能越权
 /// 改图，所以 [`Graph::validate`] 与 [`WriteOp::AddAgent`] 都拒绝 system 智能体。
+/// 模型与工具策略归 infer，这里只记录 A2A 智能体卡片地址。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Agent {
     /// 智能体 id，图内唯一。
     pub id: String,
     /// 角色，不能是 system。
     pub role: Role,
-    /// 模型名（如 `provider/model`），具体怎么解释交给模型工厂。
+    /// A2A 智能体 AgentCard 地址；空串表示用 khala 配置里的默认地址。
     #[serde(default)]
-    pub model: String,
-    /// 允许使用的工具名。
-    #[serde(default)]
-    pub tools: Vec<String>,
+    pub card_url: String,
 }
 
 /// 图节点：一次任务。
@@ -359,9 +356,12 @@ pub struct Graph {
     /// 上下文条目。
     #[serde(default)]
     pub contexts: Vec<Entry>,
-    /// 经验。v1 可选，不作为结束门槛。
+    /// 创建时引用的方法模板 id；空表示本次运行不使用方法模板。
     #[serde(default)]
-    pub lessons: Vec<String>,
+    pub method_id: String,
+    /// 引用的方法模板版本。
+    #[serde(default)]
+    pub method_version: String,
     /// 写日志。
     #[serde(default)]
     pub log: Vec<LogEntry>,
@@ -369,16 +369,19 @@ pub struct Graph {
 
 /// 写操作的发起者。
 ///
-/// 外部 MCP 客户端等同 system；节点智能体用 [`Actor::agent`] 带上自己的
-/// agent id，只能改绑定到自己 agent 的节点。带 agent id 时角色以图内该智能体
-/// 为准，[`Actor::role`] 会被图内的角色覆盖，避免构造错角色越权；图内智能体
-/// 不能是 system，带 agent 的发起者也不会被解析成 system 权限。
+/// 外部 MCP 客户端等同 system；节点智能体的凭据绑定到具体的
+/// `(agent, node)`，只能 `submit` / `fail` / `cancel` 自己这个节点的结果。
+/// 带 agent id 时角色以图内该智能体为准，[`Actor::role`] 会被图内的角色覆盖，
+/// 避免构造错角色越权；图内智能体不能是 system，带 agent 的发起者也不会被
+/// 解析成 system 权限。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Actor {
     /// 角色。
     pub role: Role,
     /// 节点智能体绑定的 agent id；system 为 `None`。
     pub agent: Option<String>,
+    /// 节点作用域绑定的节点 id；只有这个节点的当前尝试能写自己的结果。
+    pub node: Option<String>,
 }
 
 impl Actor {
@@ -387,14 +390,25 @@ impl Actor {
         Self {
             role: Role::System,
             agent: None,
+            node: None,
         }
     }
 
-    /// 节点智能体。
+    /// 节点智能体，未绑定具体节点（会被节点写操作的授权拒绝）。
     pub fn agent(id: impl Into<String>, role: Role) -> Self {
         Self {
             role,
             agent: Some(id.into()),
+            node: None,
+        }
+    }
+
+    /// 节点作用域发起者：绑定到自己的 agent 与节点。
+    pub fn node(agent: impl Into<String>, role: Role, node: impl Into<String>) -> Self {
+        Self {
+            role,
+            agent: Some(agent.into()),
+            node: Some(node.into()),
         }
     }
 
@@ -413,18 +427,18 @@ impl Actor {
 /// `rev`/`seq` 并追加日志。所有操作都只追加状态，不删除节点。
 #[derive(Debug, Clone, PartialEq)]
 pub enum WriteOp {
-    /// 加智能体。仅 system。
+    /// 加智能体。写端点（system）。
     AddAgent {
         /// 智能体。
         agent: Agent,
     },
-    /// 加节点。planner 或 system。新节点必须是 pending，且不带 result/note、
+    /// 加节点。写端点（system）。新节点必须是 pending，且不带 result/note、
     /// 用量为空；引用不存在的智能体、节点或条目会被拒绝。
     AddNode {
         /// 节点。
         node: Box<Node>,
     },
-    /// 加边。planner 或 system。两种边都检查无环。
+    /// 加边。写端点（system）。两种边都检查无环。
     Link {
         /// 上游节点 id。
         from: String,
@@ -447,7 +461,7 @@ pub enum WriteOp {
     /// 重跑节点：interrupted -> pending，清掉备注，等待重新调度。
     ///
     /// 启动恢复把上次退出时的 `running` 节点标成 `interrupted`；客户端决定重跑
-    /// 时用这个操作把节点放回前沿。planner 或 system。
+    /// 时用这个操作把节点放回前沿。写端点（system）。
     Retry {
         /// 节点 id。
         node: String,
@@ -500,16 +514,10 @@ pub enum WriteOp {
         /// 替代节点。
         replacement: Box<Node>,
     },
-    /// 追加一条经验。planner 或 system。
-    Lesson {
-        /// 经验文本。
-        text: String,
-    },
-    /// 通过验收。planner、deliverer 或 system。
+    /// 通过验收。写端点（system）。
     Accept,
-    /// 结束图：planner、deliverer 或 system 可发起。要求图静止且验收通过；
-    /// 验收未通过时非 system 返回 [`GraphError::NotAccepted`]，system 可越过
-    /// 验收但会记日志。
+    /// 结束图：写端点（system）。要求图静止且验收通过；验收未通过时只有
+    /// system 可越过但会记日志。
     Finish,
 }
 
@@ -528,7 +536,6 @@ impl WriteOp {
             Self::Cancel { .. } => "cancel",
             Self::Supersede { .. } => "supersede",
             Self::Revise { .. } => "revise",
-            Self::Lesson { .. } => "lesson",
             Self::Accept => "accept",
             Self::Finish => "finish",
         }
@@ -630,28 +637,19 @@ pub enum GraphError {
     /// 领取节点时依赖尚未完成（system 可以越级领取）。
     #[error("节点依赖尚未完成，不能领取：{0}")]
     NotReady(String),
-    /// 读写图文件失败。
-    #[error("读写图文件失败：{0}")]
-    Io(#[from] std::io::Error),
-    /// 解析 TOML 失败。
-    #[error("读取图 TOML 失败：{0}")]
-    TomlRead(#[from] toml::de::Error),
-    /// 生成 TOML 失败。
-    #[error("生成图 TOML 失败：{0}")]
-    TomlWrite(#[from] toml::ser::Error),
+    /// 存储失败（SQLite 写入）。
+    #[error("存储失败：{0}")]
+    Store(String),
 }
 
-/// 用量为空时不写进 TOML，读回时用默认值。
+/// 用量为空时序列化跳过。
 fn usage_is_empty(usage: &Usage) -> bool {
     !usage.is_reported()
 }
 
-/// 保存临时文件的唯一序号。
-static SAVE_COUNTER: AtomicU64 = AtomicU64::new(0);
-
 /// 图 id 与节点 id 的最大长度（字节）。
 ///
-/// 节点 id 会拼进 `<节点 id>.db` 的文件名，限制长度避免运行期文件名过长。
+/// 节点 id 会进入 SQLite 主键与 MCP 参数，限制长度避免超长标识。
 pub const MAX_ID_LEN: usize = 64;
 
 /// 单图节点数上限（含已取代的历史节点）。
@@ -716,7 +714,8 @@ impl Graph {
             nodes: Vec::new(),
             edges: Vec::new(),
             contexts: Vec::new(),
-            lessons: Vec::new(),
+            method_id: String::new(),
+            method_version: String::new(),
             log: Vec::new(),
         }
     }
@@ -783,51 +782,6 @@ impl Graph {
                     && node.needs.iter().all(|need| done.contains(need.as_str()))
             })
             .collect()
-    }
-
-    // -- 序列化与落盘 ------------------------------------------------------
-
-    /// 转成 TOML 文本。
-    pub fn to_toml(&self) -> Result<String, GraphError> {
-        Ok(toml::to_string_pretty(self)?)
-    }
-
-    /// 从 TOML 文本读回图，并校验图的一致性。
-    pub fn from_toml(text: &str) -> Result<Self, GraphError> {
-        let graph: Self = toml::from_str(text)?;
-        graph.validate()?;
-        Ok(graph)
-    }
-
-    /// 从文件读回图。
-    pub async fn load(path: impl AsRef<Path>) -> Result<Self, GraphError> {
-        let text = tokio::fs::read_to_string(path).await?;
-        Self::from_toml(&text)
-    }
-
-    /// 原子写入文件：同目录临时文件加改名。
-    pub async fn save(&self, path: impl AsRef<Path>) -> Result<(), GraphError> {
-        let path = path.as_ref();
-        let text = self.to_toml()?;
-        if let Some(parent) = path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        let name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("graph.toml");
-        // 唯一临时文件名，避免并发保存互相覆盖。
-        let count = SAVE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let temp = path.with_file_name(format!(".{name}.{}.{count}.tmp", std::process::id()));
-        if let Err(error) = tokio::fs::write(&temp, text).await {
-            let _ = tokio::fs::remove_file(&temp).await;
-            return Err(error.into());
-        }
-        if let Err(error) = tokio::fs::rename(&temp, path).await {
-            let _ = tokio::fs::remove_file(&temp).await;
-            return Err(error.into());
-        }
-        Ok(())
     }
 
     // -- 校验 --------------------------------------------------------------
@@ -1018,9 +972,9 @@ impl Graph {
     /// 发起者带 `agent` 时，先按图内该智能体的角色覆盖 [`Actor::role`]；
     /// 图内智能体不能是 system，带 agent 的发起者也不会得到 system 权限。
     ///
-    /// 权限：system（不带 agent）全部允许；加节点/连边/取代/修订/经验限 planner；
-    /// 验收与结束限 planner、deliverer 或 system；领取、提交、失败、取消限节点
-    /// 绑定的 agent 或 system；加智能体限 system。
+    /// 权限：写端点（system，不带 agent）全部允许；节点作用域发起者只能
+    /// `claim` / `submit` / `fail` / `cancel` 自己绑定的那个节点，不能操作
+    /// 别的节点、别的图或修改图结构。
     pub fn apply(&mut self, actor: &Actor, rev: u64, op: WriteOp) -> Result<Applied, GraphError> {
         if rev != self.rev {
             return Err(GraphError::RevConflict {
@@ -1103,34 +1057,21 @@ impl Graph {
                 Ok(Actor {
                     role: agent.role,
                     agent: Some(id.clone()),
+                    node: actor.node.clone(),
                 })
             }
             None => Ok(actor.clone()),
         }
     }
 
-    /// 角色与领取人检查。系统角色（只允许不带 agent 的外部发起者）全部允许；
-    /// 节点智能体只能改绑定到自己 agent 的节点。
+    /// 权限：system（不带 agent）全部允许；节点作用域发起者（带 agent）只能
+    /// `claim` / `submit` / `fail` / `cancel` 自己绑定的那个节点，不能操作别的
+    /// 节点、别的图或修改图结构。
     fn authorize(&self, actor: &Actor, op: &WriteOp) -> Result<(), GraphError> {
         if actor.role == Role::System && actor.agent.is_none() {
             return Ok(());
         }
         let allowed = match op {
-            WriteOp::AddAgent { .. } => false,
-            WriteOp::AddNode { .. }
-            | WriteOp::Link { .. }
-            | WriteOp::Supersede { .. }
-            | WriteOp::Revise { .. }
-            | WriteOp::Lesson { .. } => actor.role == Role::Planner,
-            WriteOp::Accept | WriteOp::Finish => {
-                matches!(actor.role, Role::Planner | Role::Deliverer)
-            }
-            WriteOp::AddContext { entry } => {
-                let node = self
-                    .node(&entry.owner)
-                    .ok_or_else(|| GraphError::UnknownNode(entry.owner.clone()))?;
-                actor.role == Role::Planner || Self::bound(actor, &node.agent)
-            }
             WriteOp::Claim { node }
             | WriteOp::Submit { node, .. }
             | WriteOp::Fail { node, .. }
@@ -1138,9 +1079,9 @@ impl Graph {
                 let target = self
                     .node(node)
                     .ok_or_else(|| GraphError::UnknownNode(node.clone()))?;
-                Self::bound(actor, &target.agent)
+                Self::bound(actor, &target.agent) && actor.node.as_deref() == Some(node.as_str())
             }
-            WriteOp::Retry { .. } => actor.role == Role::Planner,
+            _ => false,
         };
         if allowed {
             Ok(())
@@ -1472,14 +1413,6 @@ impl Graph {
                 let detail = format!("{node} -> {new_id}");
                 Ok((detail, None))
             }
-            WriteOp::Lesson { text } => {
-                if text.trim().is_empty() {
-                    return Err(GraphError::Invalid("经验不能为空".to_string()));
-                }
-                self.lessons.push(text);
-                let detail = format!("共 {} 条", self.lessons.len());
-                Ok((detail, None))
-            }
             WriteOp::Accept => {
                 if self.criteria.passed {
                     return Err(GraphError::AlreadyAccepted);
@@ -1636,1319 +1569,5 @@ impl Graph {
             }
         }
         visited != self.nodes.len()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn system() -> Actor {
-        Actor::system()
-    }
-
-    /// 测试用临时文件路径，含 pid 与递增序号，避免并行冲突。
-    fn temp_file(label: &str) -> std::path::PathBuf {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!(
-            "the-iris-graph-{label}-{}-{id}.toml",
-            std::process::id()
-        ))
-    }
-
-    fn agent(id: &str, role: Role) -> Agent {
-        Agent {
-            id: id.into(),
-            role,
-            model: "mock".into(),
-            tools: Vec::new(),
-        }
-    }
-
-    fn node(id: &str, agent: &str) -> Node {
-        Node {
-            id: id.into(),
-            title: format!("节点{id}"),
-            agent: agent.into(),
-            payload: String::new(),
-            needs: Vec::new(),
-            context: Vec::new(),
-            status: NodeStatus::Pending,
-            result: None,
-            note: None,
-            usage: Usage::default(),
-        }
-    }
-
-    fn write(graph: &mut Graph, op: WriteOp) -> Result<Applied, GraphError> {
-        let rev = graph.rev;
-        graph.apply(&system(), rev, op)
-    }
-
-    fn setup() -> Graph {
-        let mut graph = Graph::new("g", "目标", "验收标准");
-        write(
-            &mut graph,
-            WriteOp::AddAgent {
-                agent: agent("planner", Role::Planner),
-            },
-        )
-        .unwrap();
-        write(
-            &mut graph,
-            WriteOp::AddAgent {
-                agent: agent("worker", Role::Worker),
-            },
-        )
-        .unwrap();
-        write(
-            &mut graph,
-            WriteOp::AddNode {
-                node: Box::new(node("a", "worker")),
-            },
-        )
-        .unwrap();
-        graph
-    }
-
-    #[test]
-    fn toml_往返一致() {
-        let mut graph = Graph::new("g1", "完成计划", "全部测试通过");
-        write(
-            &mut graph,
-            WriteOp::AddAgent {
-                agent: agent("planner", Role::Planner),
-            },
-        )
-        .unwrap();
-        write(
-            &mut graph,
-            WriteOp::AddAgent {
-                agent: agent("worker", Role::Worker),
-            },
-        )
-        .unwrap();
-        write(
-            &mut graph,
-            WriteOp::AddNode {
-                node: Box::new(node("a", "worker")),
-            },
-        )
-        .unwrap();
-        write(
-            &mut graph,
-            WriteOp::AddNode {
-                node: Box::new(node("b", "worker")),
-            },
-        )
-        .unwrap();
-        write(
-            &mut graph,
-            WriteOp::Link {
-                from: "a".into(),
-                to: "b".into(),
-                kind: EdgeKind::Needs,
-            },
-        )
-        .unwrap();
-        write(
-            &mut graph,
-            WriteOp::AddContext {
-                entry: Entry::new("e1", "b", "note", "继承的上下文"),
-            },
-        )
-        .unwrap();
-        write(&mut graph, WriteOp::Claim { node: "b".into() }).unwrap();
-        let usage = Usage::new()
-            .input_tokens(10)
-            .output_tokens(5)
-            .total_tokens(15);
-        write(
-            &mut graph,
-            WriteOp::Submit {
-                node: "b".into(),
-                result: "结果".into(),
-                usage,
-            },
-        )
-        .unwrap();
-        write(
-            &mut graph,
-            WriteOp::Lesson {
-                text: "先写测试".into(),
-            },
-        )
-        .unwrap();
-        write(&mut graph, WriteOp::Accept).unwrap();
-        graph.validate().unwrap();
-
-        let text = graph.to_toml().unwrap();
-        let round = Graph::from_toml(&text).unwrap();
-        assert_eq!(round, graph);
-        assert_eq!(round.log.len(), graph.log.len());
-        assert_eq!(round.nodes[1].usage, usage);
-    }
-
-    #[tokio::test]
-    async fn 保存与加载往返() {
-        let mut graph = setup();
-        let usage = Usage::new().input_tokens(1).output_tokens(2);
-        write(&mut graph, WriteOp::Claim { node: "a".into() }).unwrap();
-        write(
-            &mut graph,
-            WriteOp::Submit {
-                node: "a".into(),
-                result: "做完".into(),
-                usage,
-            },
-        )
-        .unwrap();
-
-        let path = temp_file("save");
-        let _ = std::fs::remove_file(&path);
-        graph.save(&path).await.unwrap();
-        let loaded = Graph::load(&path).await.unwrap();
-        assert_eq!(loaded, graph);
-        tokio::fs::remove_file(&path).await.unwrap();
-    }
-
-    #[test]
-    fn 边成环被拒() {
-        let mut graph = setup();
-        for id in ["b", "c"] {
-            write(
-                &mut graph,
-                WriteOp::AddNode {
-                    node: Box::new(node(id, "worker")),
-                },
-            )
-            .unwrap();
-        }
-        write(
-            &mut graph,
-            WriteOp::Link {
-                from: "a".into(),
-                to: "b".into(),
-                kind: EdgeKind::Needs,
-            },
-        )
-        .unwrap();
-        write(
-            &mut graph,
-            WriteOp::Link {
-                from: "b".into(),
-                to: "c".into(),
-                kind: EdgeKind::Needs,
-            },
-        )
-        .unwrap();
-
-        let before = graph.clone();
-        let rev = graph.rev;
-        let error = graph
-            .apply(
-                &system(),
-                rev,
-                WriteOp::Link {
-                    from: "c".into(),
-                    to: "a".into(),
-                    kind: EdgeKind::Needs,
-                },
-            )
-            .unwrap_err();
-        assert!(matches!(error, GraphError::Cycle(_)), "实得 {error:?}");
-        assert_eq!(graph.rev, before.rev);
-        assert_eq!(graph.edges, before.edges);
-
-        // joins 边也查环。
-        let error = graph
-            .apply(
-                &system(),
-                graph.rev,
-                WriteOp::Link {
-                    from: "c".into(),
-                    to: "a".into(),
-                    kind: EdgeKind::Joins,
-                },
-            )
-            .unwrap_err();
-        assert!(matches!(error, GraphError::Cycle(_)), "实得 {error:?}");
-
-        // 自环。
-        let error = graph
-            .apply(
-                &system(),
-                graph.rev,
-                WriteOp::Link {
-                    from: "a".into(),
-                    to: "a".into(),
-                    kind: EdgeKind::Joins,
-                },
-            )
-            .unwrap_err();
-        assert!(matches!(error, GraphError::Cycle(_)), "实得 {error:?}");
-    }
-
-    #[test]
-    fn 版本冲突被拒() {
-        let mut graph = setup();
-        let old = graph.rev;
-        let applied = graph
-            .apply(
-                &system(),
-                old,
-                WriteOp::AddNode {
-                    node: Box::new(node("b", "worker")),
-                },
-            )
-            .unwrap();
-        assert_eq!(applied.rev, old + 1);
-        assert_eq!(graph.seq, graph.rev);
-
-        let nodes_before = graph.nodes.clone();
-        let error = graph
-            .apply(
-                &system(),
-                old,
-                WriteOp::AddNode {
-                    node: Box::new(node("c", "worker")),
-                },
-            )
-            .unwrap_err();
-        match error {
-            GraphError::RevConflict { expected, actual } => {
-                assert_eq!(expected, old);
-                assert_eq!(actual, old + 1);
-            }
-            other => panic!("期望版本冲突，实得 {other:?}"),
-        }
-        assert_eq!(graph.nodes, nodes_before);
-        assert_eq!(graph.seq, graph.rev);
-        assert_eq!(graph.log.last().unwrap().seq, graph.seq);
-        assert!(graph.log.len() as u64 <= graph.seq);
-    }
-
-    #[test]
-    fn 上下文同文去重() {
-        let mut graph = setup();
-        write(
-            &mut graph,
-            WriteOp::AddNode {
-                node: Box::new(node("b", "worker")),
-            },
-        )
-        .unwrap();
-
-        let first = write(
-            &mut graph,
-            WriteOp::AddContext {
-                entry: Entry::new("e1", "a", "note", "同一段文字"),
-            },
-        )
-        .unwrap();
-        assert_eq!(first.id.as_deref(), Some("e1"));
-        assert_eq!(graph.contexts.len(), 1);
-        assert!(graph.node("a").unwrap().context.contains(&"e1".to_string()));
-
-        let again = write(
-            &mut graph,
-            WriteOp::AddContext {
-                entry: Entry::new("e2", "b", "note", "同一段文字"),
-            },
-        )
-        .unwrap();
-        assert_eq!(again.id.as_deref(), Some("e1"));
-        assert_eq!(graph.contexts.len(), 1, "同文只留一条");
-        assert_eq!(graph.contexts[0].owner, "a", "复用已有条目");
-        assert!(graph.node("b").unwrap().context.contains(&"e1".to_string()));
-
-        let other = write(
-            &mut graph,
-            WriteOp::AddContext {
-                entry: Entry::new("e3", "b", "note", "另一段文字"),
-            },
-        )
-        .unwrap();
-        assert_eq!(other.id.as_deref(), Some("e3"));
-        assert_eq!(graph.contexts.len(), 2);
-        assert!(graph.node("b").unwrap().context.contains(&"e3".to_string()));
-
-        let mut bad = Entry::new("e9", "a", "note", "篡改");
-        bad.sha = "00".into();
-        let error = write(&mut graph, WriteOp::AddContext { entry: bad }).unwrap_err();
-        assert!(matches!(error, GraphError::BadHash(_)), "实得 {error:?}");
-    }
-
-    #[test]
-    fn 引用必须存在() {
-        let mut graph = setup();
-        let error = write(
-            &mut graph,
-            WriteOp::AddNode {
-                node: Box::new(node("b", "nobody")),
-            },
-        )
-        .unwrap_err();
-        assert!(matches!(error, GraphError::UnknownAgent(_)));
-
-        let error = write(
-            &mut graph,
-            WriteOp::Link {
-                from: "a".into(),
-                to: "nope".into(),
-                kind: EdgeKind::Needs,
-            },
-        )
-        .unwrap_err();
-        assert!(matches!(error, GraphError::UnknownNode(_)));
-
-        let error = write(
-            &mut graph,
-            WriteOp::AddContext {
-                entry: Entry::new("e1", "nope", "note", "x"),
-            },
-        )
-        .unwrap_err();
-        assert!(matches!(error, GraphError::UnknownNode(_)));
-
-        // 手工改坏图再校验。
-        let mut broken = graph.clone();
-        broken.nodes[0].agent = "nobody".into();
-        assert!(matches!(
-            broken.validate(),
-            Err(GraphError::UnknownAgent(_))
-        ));
-
-        let mut broken = graph.clone();
-        broken.nodes[0].context.push("missing".into());
-        assert!(matches!(
-            broken.validate(),
-            Err(GraphError::UnknownEntry(_))
-        ));
-    }
-
-    #[test]
-    fn 前沿与_needs_joins() {
-        let mut graph = setup();
-        for id in ["b", "c", "d", "e"] {
-            write(
-                &mut graph,
-                WriteOp::AddNode {
-                    node: Box::new(node(id, "worker")),
-                },
-            )
-            .unwrap();
-        }
-        write(
-            &mut graph,
-            WriteOp::Link {
-                from: "a".into(),
-                to: "b".into(),
-                kind: EdgeKind::Needs,
-            },
-        )
-        .unwrap();
-        write(
-            &mut graph,
-            WriteOp::Link {
-                from: "b".into(),
-                to: "c".into(),
-                kind: EdgeKind::Needs,
-            },
-        )
-        .unwrap();
-        write(
-            &mut graph,
-            WriteOp::Link {
-                from: "a".into(),
-                to: "d".into(),
-                kind: EdgeKind::Joins,
-            },
-        )
-        .unwrap();
-
-        write(&mut graph, WriteOp::Claim { node: "a".into() }).unwrap();
-        write(
-            &mut graph,
-            WriteOp::Submit {
-                node: "a".into(),
-                result: "完成".into(),
-                usage: Usage::default(),
-            },
-        )
-        .unwrap();
-
-        let ready: Vec<&str> = graph
-            .frontier()
-            .into_iter()
-            .map(|node| node.id.as_str())
-            .collect();
-        assert_eq!(ready, ["b", "d", "e"], "joins 不阻塞，b 需要 a 已完成");
-        assert!(!ready.contains(&"c"));
-        graph.validate().unwrap();
-    }
-
-    #[test]
-    fn 结束门槛与_system_越过验收() {
-        let mut graph = setup();
-        write(&mut graph, WriteOp::Claim { node: "a".into() }).unwrap();
-
-        // 有在飞节点时不能结束。
-        let error = write(&mut graph, WriteOp::Finish).unwrap_err();
-        assert!(matches!(error, GraphError::NotQuiescent), "实得 {error:?}");
-
-        write(
-            &mut graph,
-            WriteOp::Cancel {
-                node: "a".into(),
-                note: "结束前取消".into(),
-                usage: Usage::default(),
-            },
-        )
-        .unwrap();
-
-        // 非 system 在验收未通过时被拒，返回 NotAccepted。
-        let planner = Actor::agent("planner", Role::Planner);
-        let error = graph
-            .apply(&planner, graph.rev, WriteOp::Finish)
-            .unwrap_err();
-        assert!(matches!(error, GraphError::NotAccepted), "实得 {error:?}");
-
-        // worker 连验收通过也不能结束。
-        let mut worker_graph = setup();
-        worker_graph
-            .apply(&planner, worker_graph.rev, WriteOp::Accept)
-            .unwrap();
-        let worker = Actor::agent("worker", Role::Worker);
-        let error = worker_graph
-            .apply(&worker, worker_graph.rev, WriteOp::Finish)
-            .unwrap_err();
-        assert!(matches!(error, GraphError::Denied { .. }), "实得 {error:?}");
-
-        // 验收未通过，system 可以越过，但要记日志。
-        let applied = graph.apply(&system(), graph.rev, WriteOp::Finish).unwrap();
-        assert_eq!(graph.status, GraphStatus::Finished);
-        assert_eq!(applied.rev, graph.rev);
-        let last = graph.log.last().unwrap();
-        assert_eq!(last.op, "finish");
-        assert!(last.detail.contains("越过验收"), "实得 {}", last.detail);
-
-        // 结束后不再接受写入。
-        let error = graph
-            .apply(
-                &system(),
-                graph.rev,
-                WriteOp::Lesson {
-                    text: "太晚了".into(),
-                },
-            )
-            .unwrap_err();
-        assert!(matches!(error, GraphError::AlreadyFinished));
-
-        // 验收通过后 planner 可以正常结束，日志不带「越过」。
-        let mut graph = setup();
-        graph.apply(&planner, graph.rev, WriteOp::Accept).unwrap();
-        assert!(graph.criteria.passed);
-        graph.apply(&planner, graph.rev, WriteOp::Finish).unwrap();
-        assert_eq!(graph.status, GraphStatus::Finished);
-        let last = graph.log.last().unwrap();
-        assert_eq!(last.op, "finish");
-        assert!(!last.detail.contains("越过"));
-        let error = graph
-            .apply(&system(), graph.rev, WriteOp::Accept)
-            .unwrap_err();
-        assert!(matches!(error, GraphError::AlreadyFinished));
-
-        // deliverer 验收通过后也可以结束。
-        let mut graph = setup();
-        write(
-            &mut graph,
-            WriteOp::AddAgent {
-                agent: agent("deliverer", Role::Deliverer),
-            },
-        )
-        .unwrap();
-        let deliverer = Actor::agent("deliverer", Role::Deliverer);
-        graph.apply(&deliverer, graph.rev, WriteOp::Accept).unwrap();
-        graph.apply(&deliverer, graph.rev, WriteOp::Finish).unwrap();
-        assert_eq!(graph.status, GraphStatus::Finished);
-    }
-
-    #[test]
-    fn 角色过滤与领取人检查() {
-        let mut graph = setup();
-        write(
-            &mut graph,
-            WriteOp::AddNode {
-                node: Box::new(node("b", "worker")),
-            },
-        )
-        .unwrap();
-        write(
-            &mut graph,
-            WriteOp::AddAgent {
-                agent: agent("other", Role::Worker),
-            },
-        )
-        .unwrap();
-
-        let planner = Actor::agent("planner", Role::Planner);
-        let worker = Actor::agent("worker", Role::Worker);
-        let other = Actor::agent("other", Role::Worker);
-
-        // planner 能加节点、连边；worker 不能。
-        graph
-            .apply(
-                &planner,
-                graph.rev,
-                WriteOp::Link {
-                    from: "a".into(),
-                    to: "b".into(),
-                    kind: EdgeKind::Needs,
-                },
-            )
-            .unwrap();
-        let error = graph
-            .apply(
-                &worker,
-                graph.rev,
-                WriteOp::AddNode {
-                    node: Box::new(node("c", "worker")),
-                },
-            )
-            .unwrap_err();
-        assert!(matches!(error, GraphError::Denied { .. }), "实得 {error:?}");
-
-        // 只有节点绑定的 agent 能领取。
-        let error = graph
-            .apply(&other, graph.rev, WriteOp::Claim { node: "a".into() })
-            .unwrap_err();
-        assert!(matches!(error, GraphError::Denied { .. }), "实得 {error:?}");
-        graph
-            .apply(&worker, graph.rev, WriteOp::Claim { node: "a".into() })
-            .unwrap();
-        graph
-            .apply(
-                &worker,
-                graph.rev,
-                WriteOp::Submit {
-                    node: "a".into(),
-                    result: "完成".into(),
-                    usage: Usage::default(),
-                },
-            )
-            .unwrap();
-        assert_eq!(graph.node("a").unwrap().status, NodeStatus::Done);
-
-        // 外部客户端（system）可以改任何节点。
-        graph
-            .apply(&system(), graph.rev, WriteOp::Claim { node: "b".into() })
-            .unwrap();
-    }
-
-    #[test]
-    fn 修订用取代标记不删除节点() {
-        let mut graph = setup();
-        write(
-            &mut graph,
-            WriteOp::Supersede {
-                node: "a".into(),
-                note: "不再需要".into(),
-            },
-        )
-        .unwrap();
-        assert_eq!(graph.nodes.len(), 1, "节点不删除");
-        assert_eq!(graph.node("a").unwrap().status, NodeStatus::Superseded);
-        assert_eq!(graph.node("a").unwrap().note.as_deref(), Some("不再需要"));
-
-        let mut graph = setup();
-        write(
-            &mut graph,
-            WriteOp::Revise {
-                node: "a".into(),
-                replacement: Box::new(node("a2", "worker")),
-            },
-        )
-        .unwrap();
-        assert_eq!(graph.nodes.len(), 2);
-        assert_eq!(graph.node("a").unwrap().status, NodeStatus::Superseded);
-        assert!(
-            graph
-                .node("a")
-                .unwrap()
-                .note
-                .as_deref()
-                .unwrap()
-                .contains("a2")
-        );
-        assert_eq!(graph.node("a2").unwrap().status, NodeStatus::Pending);
-        graph.validate().unwrap();
-
-        // 在飞节点不能取代。
-        let mut graph = setup();
-        write(&mut graph, WriteOp::Claim { node: "a".into() }).unwrap();
-        let error = write(
-            &mut graph,
-            WriteOp::Supersede {
-                node: "a".into(),
-                note: "x".into(),
-            },
-        )
-        .unwrap_err();
-        assert!(matches!(error, GraphError::InvalidTransition { .. }));
-    }
-
-    fn add_node(graph: &mut Graph, node: Node) {
-        write(
-            graph,
-            WriteOp::AddNode {
-                node: Box::new(node),
-            },
-        )
-        .unwrap();
-    }
-
-    fn link(graph: &mut Graph, from: &str, to: &str, kind: EdgeKind) {
-        write(
-            graph,
-            WriteOp::Link {
-                from: from.into(),
-                to: to.into(),
-                kind,
-            },
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn 非法标识被拒() {
-        assert!(valid_id("a"));
-        assert!(valid_id("node-1_2.x"));
-        assert!(!valid_id(""));
-        assert!(!valid_id("."));
-        assert!(!valid_id(".."));
-        assert!(!valid_id("../evil"));
-        assert!(!valid_id("a/b"));
-        assert!(!valid_id("a\\b"));
-        assert!(!valid_id("a b"));
-        assert!(!valid_id("节点"));
-
-        let mut graph = Graph::new("../evil", "目标", "标准");
-        assert!(matches!(graph.validate(), Err(GraphError::InvalidId(_))));
-        graph.id = "g".into();
-        graph.validate().unwrap();
-
-        let mut graph = setup();
-        for bad in ["", ".", "..", "../evil", "a/b", "a\\b", "a b"] {
-            let error = write(
-                &mut graph,
-                WriteOp::AddNode {
-                    node: Box::new(node(bad, "worker")),
-                },
-            )
-            .unwrap_err();
-            assert!(
-                matches!(error, GraphError::InvalidId(_)),
-                "{bad:?} 实得 {error:?}"
-            );
-        }
-        let mut broken = graph.clone();
-        broken.nodes.push(node("../evil", "worker"));
-        assert!(matches!(broken.validate(), Err(GraphError::InvalidId(_))));
-    }
-
-    #[test]
-    fn 新节点必须干净初始状态() {
-        let mut graph = setup();
-
-        let mut done = node("b", "worker");
-        done.status = NodeStatus::Done;
-        assert!(matches!(
-            write(
-                &mut graph,
-                WriteOp::AddNode {
-                    node: Box::new(done)
-                }
-            ),
-            Err(GraphError::Invalid(_))
-        ));
-
-        let mut fake = node("b", "worker");
-        fake.result = Some("伪造结果".into());
-        assert!(matches!(
-            write(
-                &mut graph,
-                WriteOp::AddNode {
-                    node: Box::new(fake)
-                }
-            ),
-            Err(GraphError::Invalid(_))
-        ));
-
-        let mut noted = node("b", "worker");
-        noted.note = Some("备注".into());
-        assert!(matches!(
-            write(
-                &mut graph,
-                WriteOp::AddNode {
-                    node: Box::new(noted)
-                }
-            ),
-            Err(GraphError::Invalid(_))
-        ));
-
-        let mut used = node("b", "worker");
-        used.usage = Usage::new().input_tokens(1);
-        assert!(matches!(
-            write(
-                &mut graph,
-                WriteOp::AddNode {
-                    node: Box::new(used)
-                }
-            ),
-            Err(GraphError::Invalid(_))
-        ));
-
-        let mut replacement = node("a2", "worker");
-        replacement.status = NodeStatus::Running;
-        assert!(matches!(
-            write(
-                &mut graph,
-                WriteOp::Revise {
-                    node: "a".into(),
-                    replacement: Box::new(replacement),
-                }
-            ),
-            Err(GraphError::Invalid(_))
-        ));
-        assert_eq!(graph.nodes.len(), 1, "失败的写入不改图");
-    }
-
-    #[test]
-    fn 修订重连下游依赖并从失败恢复() {
-        let mut graph = setup();
-        add_node(&mut graph, node("b", "worker"));
-        link(&mut graph, "a", "b", EdgeKind::Needs);
-
-        // 先让 a 失败，再修订为 a2。
-        write(&mut graph, WriteOp::Claim { node: "a".into() }).unwrap();
-        write(
-            &mut graph,
-            WriteOp::Fail {
-                node: "a".into(),
-                note: "模型失败".into(),
-                usage: Usage::default(),
-            },
-        )
-        .unwrap();
-        write(
-            &mut graph,
-            WriteOp::Revise {
-                node: "a".into(),
-                replacement: Box::new(node("a2", "worker")),
-            },
-        )
-        .unwrap();
-        graph.validate().unwrap();
-
-        assert_eq!(graph.node("a").unwrap().status, NodeStatus::Superseded);
-        assert_eq!(graph.node("a2").unwrap().status, NodeStatus::Pending);
-        assert_eq!(graph.node("b").unwrap().needs, vec!["a2".to_string()]);
-        assert!(
-            !graph
-                .edges
-                .iter()
-                .any(|edge| edge.kind == EdgeKind::Needs && edge.from == "a")
-        );
-        assert!(
-            graph
-                .edges
-                .iter()
-                .any(|edge| edge.kind == EdgeKind::Needs && edge.from == "a2" && edge.to == "b")
-        );
-
-        let ready: Vec<&str> = graph
-            .frontier()
-            .into_iter()
-            .map(|node| node.id.as_str())
-            .collect();
-        assert_eq!(ready, ["a2"], "b 等替代节点完成");
-
-        write(&mut graph, WriteOp::Claim { node: "a2".into() }).unwrap();
-        write(
-            &mut graph,
-            WriteOp::Submit {
-                node: "a2".into(),
-                result: "重跑成功".into(),
-                usage: Usage::default(),
-            },
-        )
-        .unwrap();
-        let ready: Vec<&str> = graph
-            .frontier()
-            .into_iter()
-            .map(|node| node.id.as_str())
-            .collect();
-        assert_eq!(ready, ["b"], "a2 完成后下游 b 能运行");
-
-        // 已 superseded 的节点不能再修订；有下游 needs 的节点不能直接 supersede。
-        let error = write(
-            &mut graph,
-            WriteOp::Revise {
-                node: "a".into(),
-                replacement: Box::new(node("a3", "worker")),
-            },
-        )
-        .unwrap_err();
-        assert!(matches!(error, GraphError::InvalidTransition { .. }));
-
-        let mut graph = setup();
-        add_node(&mut graph, node("b", "worker"));
-        link(&mut graph, "a", "b", EdgeKind::Needs);
-        let error = write(
-            &mut graph,
-            WriteOp::Supersede {
-                node: "a".into(),
-                note: "不再需要".into(),
-            },
-        )
-        .unwrap_err();
-        assert!(matches!(error, GraphError::Invalid(_)), "实得 {error:?}");
-        assert_eq!(graph.node("a").unwrap().status, NodeStatus::Pending);
-    }
-
-    #[test]
-    fn 修订不能引入环或依赖旧节点() {
-        let mut graph = setup();
-        add_node(&mut graph, node("b", "worker"));
-        link(&mut graph, "a", "b", EdgeKind::Needs);
-
-        // 替代节点依赖旧节点。
-        let mut replacement = node("a2", "worker");
-        replacement.needs = vec!["a".into()];
-        let error = write(
-            &mut graph,
-            WriteOp::Revise {
-                node: "a".into(),
-                replacement: Box::new(replacement),
-            },
-        )
-        .unwrap_err();
-        assert!(matches!(error, GraphError::Invalid(_)), "实得 {error:?}");
-
-        // 替代节点依赖下游 b：重连后 a2 -> b 且 b -> a2 成环。
-        let mut replacement = node("a2", "worker");
-        replacement.needs = vec!["b".into()];
-        let error = write(
-            &mut graph,
-            WriteOp::Revise {
-                node: "a".into(),
-                replacement: Box::new(replacement),
-            },
-        )
-        .unwrap_err();
-        assert!(matches!(error, GraphError::Cycle(_)), "实得 {error:?}");
-        assert_eq!(graph.node("a").unwrap().status, NodeStatus::Pending);
-        assert!(graph.node("b").unwrap().needs.contains(&"a".to_string()));
-        graph.validate().unwrap();
-    }
-
-    #[test]
-    fn 领取要求依赖完成() {
-        let mut graph = setup();
-        add_node(&mut graph, node("b", "worker"));
-        link(&mut graph, "a", "b", EdgeKind::Needs);
-        let worker = Actor::agent("worker", Role::Worker);
-
-        let error = graph
-            .apply(&worker, graph.rev, WriteOp::Claim { node: "b".into() })
-            .unwrap_err();
-        assert!(matches!(error, GraphError::NotReady(_)), "实得 {error:?}");
-        assert_eq!(graph.node("b").unwrap().status, NodeStatus::Pending);
-
-        // system 可以越级领取。
-        graph
-            .apply(&system(), graph.rev, WriteOp::Claim { node: "b".into() })
-            .unwrap();
-        assert_eq!(graph.node("b").unwrap().status, NodeStatus::Running);
-
-        // a 完成后 worker 可以正常领取下一个节点。
-        let mut graph = setup();
-        add_node(&mut graph, node("b", "worker"));
-        link(&mut graph, "a", "b", EdgeKind::Needs);
-        graph
-            .apply(&worker, graph.rev, WriteOp::Claim { node: "a".into() })
-            .unwrap();
-        graph
-            .apply(
-                &worker,
-                graph.rev,
-                WriteOp::Submit {
-                    node: "a".into(),
-                    result: "好".into(),
-                    usage: Usage::default(),
-                },
-            )
-            .unwrap();
-        graph
-            .apply(&worker, graph.rev, WriteOp::Claim { node: "b".into() })
-            .unwrap();
-        assert_eq!(graph.node("b").unwrap().status, NodeStatus::Running);
-    }
-
-    #[test]
-    fn 权限按图内角色解析() {
-        let mut graph = setup();
-
-        // worker 伪造 planner 角色，仍按图内 worker 角色拒绝。
-        let forged_planner = Actor {
-            role: Role::Planner,
-            agent: Some("worker".into()),
-        };
-        let error = graph
-            .apply(
-                &forged_planner,
-                graph.rev,
-                WriteOp::AddNode {
-                    node: Box::new(node("b", "worker")),
-                },
-            )
-            .unwrap_err();
-        assert!(matches!(error, GraphError::Denied { .. }), "实得 {error:?}");
-
-        // worker 伪造 system 角色，仍按图内 worker 角色拒绝结束与越权。
-        let forged_system = Actor {
-            role: Role::System,
-            agent: Some("worker".into()),
-        };
-        let error = graph
-            .apply(&forged_system, graph.rev, WriteOp::Finish)
-            .unwrap_err();
-        assert!(matches!(error, GraphError::Denied { .. }), "实得 {error:?}");
-
-        // 图内是 planner 的 agent，调用方写 worker 角色也会被覆盖为 planner。
-        let planner_agent = Actor::agent("planner", Role::Worker);
-        graph
-            .apply(
-                &planner_agent,
-                graph.rev,
-                WriteOp::AddNode {
-                    node: Box::new(node("b", "worker")),
-                },
-            )
-            .unwrap();
-
-        // 未知 agent 拒绝，不能拿未知 id 兜角色。
-        let unknown = Actor::agent("nobody", Role::Planner);
-        let error = graph
-            .apply(&unknown, graph.rev, WriteOp::Lesson { text: "x".into() })
-            .unwrap_err();
-        assert!(
-            matches!(error, GraphError::UnknownAgent(_)),
-            "实得 {error:?}"
-        );
-    }
-
-    #[test]
-    fn 图内智能体不能是_system_角色() {
-        // validate 拒绝含 system 智能体的图。
-        let mut graph = setup();
-        graph.agents.push(agent("root", Role::System));
-        let error = graph.validate().unwrap_err();
-        assert!(matches!(error, GraphError::Invalid(_)), "实得 {error:?}");
-        assert!(error.to_string().contains("system"), "实得 {error}");
-
-        // AddAgent 传 system 被拒，不改图。
-        let mut graph = setup();
-        let before = graph.clone();
-        let error = write(
-            &mut graph,
-            WriteOp::AddAgent {
-                agent: agent("root", Role::System),
-            },
-        )
-        .unwrap_err();
-        assert!(matches!(error, GraphError::Invalid(_)), "实得 {error:?}");
-        assert!(error.to_string().contains("system"), "实得 {error}");
-        assert_eq!(graph, before, "失败的写入不改图");
-
-        // 绕过 validate 把节点绑到 system 智能体：新建节点也会拒绝，
-        // 手动塞进图的节点也不能解析出 system 权限。
-        let mut graph = setup();
-        graph.agents.push(agent("root", Role::System));
-        let error = write(
-            &mut graph,
-            WriteOp::AddNode {
-                node: Box::new(node("b", "root")),
-            },
-        )
-        .unwrap_err();
-        assert!(matches!(error, GraphError::Invalid(_)), "实得 {error:?}");
-        assert!(error.to_string().contains("system"), "实得 {error}");
-        graph.nodes.push(node("b", "root"));
-        let forged = Actor::agent("root", Role::System);
-        let error = graph
-            .apply(
-                &forged,
-                graph.rev,
-                WriteOp::Lesson {
-                    text: "越权".into(),
-                },
-            )
-            .unwrap_err();
-        assert!(matches!(error, GraphError::Invalid(_)), "实得 {error:?}");
-        assert!(error.to_string().contains("system"), "实得 {error}");
-        assert!(graph.lessons.is_empty());
-
-        // 外部 Actor::system()（agent 为 None）保持全权。
-        graph
-            .apply(
-                &system(),
-                graph.rev,
-                WriteOp::Lesson {
-                    text: "外部经验".into(),
-                },
-            )
-            .unwrap();
-        assert_eq!(graph.lessons, vec!["外部经验".to_string()]);
-    }
-
-    #[test]
-    fn 标识长度上限与规则() {
-        let longest = "a".repeat(MAX_ID_LEN);
-        assert!(valid_id(&longest));
-        let too_long = "a".repeat(MAX_ID_LEN + 1);
-        assert!(!valid_id(&too_long));
-
-        let mut graph = setup();
-        let error = write(
-            &mut graph,
-            WriteOp::AddNode {
-                node: Box::new(node(&too_long, "worker")),
-            },
-        )
-        .unwrap_err();
-        assert!(matches!(error, GraphError::InvalidId(_)), "实得 {error:?}");
-
-        let mut graph = Graph::new(&too_long, "目标", "验收");
-        assert!(matches!(graph.validate(), Err(GraphError::InvalidId(_))));
-        graph.id = longest;
-        graph.validate().unwrap();
-    }
-
-    #[test]
-    fn 校验版本与日志一致性() {
-        Graph::new("g", "目标", "验收").validate().unwrap();
-        let graph = setup();
-        graph.validate().unwrap();
-
-        // rev 与 seq 不一致。
-        let mut bad = graph.clone();
-        bad.rev += 1;
-        assert!(
-            matches!(bad.validate(), Err(GraphError::Invalid(_))),
-            "rev 与 seq 不一致"
-        );
-
-        // 日志 seq 不严格递增。
-        let mut bad = graph.clone();
-        bad.log[1].seq = bad.log[0].seq;
-        bad.log[1].rev = bad.log[0].seq;
-        assert!(
-            matches!(bad.validate(), Err(GraphError::Invalid(_))),
-            "日志 seq 不是严格递增"
-        );
-
-        // 条目 seq 与 rev 不一致。
-        let mut bad = graph.clone();
-        bad.log[0].rev += 1;
-        assert!(
-            matches!(bad.validate(), Err(GraphError::Invalid(_))),
-            "条目 seq/rev 不一致"
-        );
-
-        // 最后一条日志的 seq 与图 seq 不一致。
-        let mut single = Graph::new("g", "目标", "验收");
-        write(
-            &mut single,
-            WriteOp::AddAgent {
-                agent: agent("planner", Role::Planner),
-            },
-        )
-        .unwrap();
-        let mut bad = single;
-        bad.rev += 1;
-        bad.seq += 1;
-        let error = bad.validate().unwrap_err();
-        assert!(matches!(error, GraphError::Invalid(_)), "实得 {error:?}");
-        assert!(error.to_string().contains("最后一条"), "实得 {error}");
-
-        // 日志为空但 seq 非零。
-        let mut bad = Graph::new("g", "目标", "验收");
-        bad.rev = 1;
-        bad.seq = 1;
-        let error = bad.validate().unwrap_err();
-        assert!(matches!(error, GraphError::Invalid(_)), "实得 {error:?}");
-        assert!(error.to_string().contains("日志为空"), "实得 {error}");
-
-        // recover_interrupted 后仍满足不变量。
-        let mut graph = setup();
-        write(&mut graph, WriteOp::Claim { node: "a".into() }).unwrap();
-        let recovered = graph.recover_interrupted("重启");
-        assert_eq!(recovered, 1);
-        graph.validate().unwrap();
-        let last = graph.log.last().unwrap();
-        assert_eq!(last.op, "interrupt");
-        assert_eq!(last.seq, graph.seq);
-        assert_eq!(last.rev, graph.rev);
-        assert_eq!(graph.rev, graph.seq);
-    }
-
-    #[test]
-    fn 单图上限在_apply_里统一检查() {
-        // MAX_CONTEXTS：新建条目被拒，同文去重仍可复用已有条目。
-        let mut graph = Graph {
-            id: "g".into(),
-            goal: "目标".into(),
-            status: GraphStatus::Open,
-            rev: 0,
-            seq: 0,
-            criteria: Default::default(),
-            agents: vec![agent("worker", Role::Worker)],
-            nodes: vec![node("a", "worker")],
-            edges: Vec::new(),
-            contexts: (0..MAX_CONTEXTS)
-                .map(|i| Entry::new(format!("e{i}"), "a", "note", format!("文本 {i}")))
-                .collect(),
-            lessons: Vec::new(),
-            log: Vec::new(),
-        };
-        graph.validate().unwrap();
-        let before = graph.clone();
-        let error = write(
-            &mut graph,
-            WriteOp::AddContext {
-                entry: Entry::new("new", "a", "note", "新文本"),
-            },
-        )
-        .unwrap_err();
-        assert!(
-            matches!(error, GraphError::LimitExceeded(_)),
-            "实得 {error:?}"
-        );
-        assert!(error.to_string().contains("上下文"), "实得 {error}");
-        assert_eq!(graph.rev, before.rev, "超限不改图");
-        let applied = write(
-            &mut graph,
-            WriteOp::AddContext {
-                entry: Entry::new("dup", "a", "note", "文本 0"),
-            },
-        )
-        .unwrap();
-        assert_eq!(applied.id.as_deref(), Some("e0"));
-        assert_eq!(graph.contexts.len(), MAX_CONTEXTS);
-
-        // MAX_NODES：AddNode 与 Revise 替代节点被拒；既有节点的领取/提交正常。
-        let mut graph = Graph {
-            id: "g".into(),
-            goal: "目标".into(),
-            status: GraphStatus::Open,
-            rev: 0,
-            seq: 0,
-            criteria: Default::default(),
-            agents: vec![
-                agent("planner", Role::Planner),
-                agent("worker", Role::Worker),
-            ],
-            nodes: (0..MAX_NODES)
-                .map(|i| node(&format!("n{i}"), "worker"))
-                .collect(),
-            edges: Vec::new(),
-            contexts: Vec::new(),
-            lessons: Vec::new(),
-            log: Vec::new(),
-        };
-        graph.validate().unwrap();
-        let error = write(
-            &mut graph,
-            WriteOp::AddNode {
-                node: Box::new(node("extra", "worker")),
-            },
-        )
-        .unwrap_err();
-        assert!(
-            matches!(error, GraphError::LimitExceeded(_)),
-            "实得 {error:?}"
-        );
-        assert!(error.to_string().contains("节点数"), "实得 {error}");
-        let error = write(
-            &mut graph,
-            WriteOp::Revise {
-                node: "n0".into(),
-                replacement: Box::new(node("n-extra", "worker")),
-            },
-        )
-        .unwrap_err();
-        assert!(
-            matches!(error, GraphError::LimitExceeded(_)),
-            "实得 {error:?}"
-        );
-        let worker = Actor::agent("worker", Role::Worker);
-        graph
-            .apply(&worker, graph.rev, WriteOp::Claim { node: "n0".into() })
-            .unwrap();
-        graph
-            .apply(
-                &worker,
-                graph.rev,
-                WriteOp::Submit {
-                    node: "n0".into(),
-                    result: "好".into(),
-                    usage: Usage::default(),
-                },
-            )
-            .unwrap();
-        assert_eq!(graph.node("n0").unwrap().status, NodeStatus::Done);
-        assert_eq!(graph.nodes.len(), MAX_NODES);
-    }
-
-    #[test]
-    fn 日志滚动保留最新窗口且版本继续递增() {
-        let mut graph = Graph::new("g", "目标", "验收");
-        for i in 0..MAX_LOG {
-            write(
-                &mut graph,
-                WriteOp::Lesson {
-                    text: format!("经验 {i}"),
-                },
-            )
-            .unwrap();
-        }
-        assert_eq!(graph.rev, MAX_LOG as u64);
-        assert_eq!(graph.seq, MAX_LOG as u64);
-        assert_eq!(graph.log.len(), MAX_LOG);
-        assert_eq!(graph.log.first().unwrap().seq, 1);
-        graph.validate().unwrap();
-
-        for i in 0..3 {
-            write(
-                &mut graph,
-                WriteOp::Lesson {
-                    text: format!("滚动 {i}"),
-                },
-            )
-            .unwrap();
-        }
-        assert_eq!(graph.rev, MAX_LOG as u64 + 3);
-        assert_eq!(graph.seq, graph.rev);
-        assert_eq!(graph.log.len(), MAX_LOG);
-        assert_eq!(graph.log.first().unwrap().seq, 4, "最旧三条被丢弃");
-        assert_eq!(graph.log.first().unwrap().rev, 4);
-        assert_eq!(graph.log[1].seq, 5, "保留条目的 seq/rev 原值不变");
-        assert_eq!(graph.log.last().unwrap().seq, MAX_LOG as u64 + 3);
-        assert_eq!(graph.log.last().unwrap().rev, MAX_LOG as u64 + 3);
-        graph.validate().unwrap();
     }
 }

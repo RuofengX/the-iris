@@ -1,9 +1,13 @@
-//! khala：多图守护进程的入口，同时提供 stdio 代理。
+//! khala：可查询推理图库的守护进程入口，同时提供 stdio 代理。
 //!
 //! 用法：
-//! - `khala serve` 监听 Unix 域套接字，对外提供 MCP 接口；收到 Ctrl-C 或
-//!   SIGTERM 时停止接受新连接、关闭所有图会话、删除套接字文件后正常退出。
-//! - `khala mcp` 把标准输入输出桥接到正在运行的守护进程，客户端只需会说 stdio。
+//! - `khala serve` 监听 Unix 域套接字：读端点（查询工具）与写端点（图编辑等）；
+//!   收到 Ctrl-C 或 SIGTERM 时停止接受新连接、取消在飞节点、关闭所有图会话、
+//!   删除套接字文件后正常退出。
+//! - `khala mcp [--endpoint read|write]` 把标准输入输出桥接到读/写端点，
+//!   客户端只需会说 stdio。
+//! - `khala node-mcp --socket <path>` 把 stdio 桥接到节点作用域端点；路径就是
+//!   本次节点尝试的凭据（由 khala 放进 A2A metadata，交给 infer 侧环境）。
 //!
 //! 配置路径与 irish 一致：`--config` 优先，其次
 //! `XDG_CONFIG_HOME/iris/config.toml`，缺省 `~/.config/iris/config.toml`；
@@ -12,13 +16,14 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use iris_core::config::Config;
-use khala::daemon::{self, App, DaemonHandler};
+use khala::config::KhalaConfig;
+use khala::daemon::{self, App, ReadHandler, WriteHandler};
 
 /// 命令行参数。
 #[derive(Parser)]
-#[command(name = "khala", version, about = "the-iris 多图守护进程")]
+#[command(name = "khala", version, about = "the-iris 可查询推理图库")]
 struct Args {
     /// 配置文件路径。缺省遵循 XDG 规则。
     #[arg(long, global = true)]
@@ -28,13 +33,35 @@ struct Args {
     command: Command,
 }
 
+/// MCP 端点。
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum Endpoint {
+    /// 读端点：只查询。
+    Read,
+    /// 写端点：图编辑、运行控制、经验与方法写入。
+    Write,
+}
+
 /// 子命令。
 #[derive(Subcommand)]
 enum Command {
-    /// 监听 Unix 域套接字，提供 MCP 服务。
+    /// 监听 Unix 域套接字，提供读/写 MCP 服务。
     Serve,
-    /// 把标准输入输出接到正在运行的守护进程。
-    Mcp,
+    /// 把标准输入输出接到守护进程的读或写端点。
+    Mcp {
+        /// 连接哪个端点，默认读端点。
+        #[arg(long, value_enum, default_value_t = Endpoint::Read)]
+        endpoint: Endpoint,
+        /// 直接指定套接字路径（覆盖按配置推导的路径）。
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+    /// 把标准输入输出接到节点作用域 MCP 端点。
+    NodeMcp {
+        /// 节点作用域套接字路径（凭据）。
+        #[arg(long)]
+        socket: PathBuf,
+    },
 }
 
 #[tokio::main]
@@ -52,16 +79,30 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if created {
         eprintln!("已生成配置：{}", config_path.display());
     }
+    let khala_config = KhalaConfig::load(&config_path)?;
 
     match args.command {
         Command::Serve => {
-            let socket = config.daemon_socket();
-            let listener = daemon::bind_unix(&socket).await?;
-            let app = Arc::new(App::from_config(config).await?);
-            eprintln!("khala 正在监听 {}", socket.display());
+            let read_socket = config.daemon_socket();
+            let write_socket = daemon::write_socket_path(&read_socket);
+            let read_listener = daemon::bind_unix(&read_socket).await?;
+            let write_listener = daemon::bind_unix(&write_socket).await?;
+            let app = Arc::new(App::from_config(config, khala_config).await?);
+            eprintln!(
+                "khala 正在监听 {}（读）与 {}（写）",
+                read_socket.display(),
+                write_socket.display()
+            );
+            let read_serve = daemon::serve_unix(read_listener, ReadHandler::new(app.clone()));
+            let write_serve = daemon::serve_unix(write_listener, WriteHandler::new(app.clone()));
+            tokio::pin!(read_serve);
+            tokio::pin!(write_serve);
             let mut result: Result<(), Box<dyn std::error::Error>> = Ok(());
             tokio::select! {
-                served = daemon::serve_unix(listener, DaemonHandler::new(app.clone())) => {
+                served = &mut read_serve => {
+                    result = served.map_err(Into::into);
+                }
+                served = &mut write_serve => {
                     result = served.map_err(Into::into);
                 }
                 _ = shutdown_signal() => {
@@ -69,16 +110,26 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     app.shutdown_all().await;
                 }
             }
-            // 套接字文件是自己绑定的，退出时清理；NotFound 忽略。
-            match tokio::fs::remove_file(&socket).await {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => eprintln!("khala：删除套接字 {} 失败：{error}", socket.display()),
+            for socket in [&read_socket, &write_socket] {
+                match tokio::fs::remove_file(socket).await {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        eprintln!("khala：删除套接字 {} 失败：{error}", socket.display())
+                    }
+                }
             }
             result?;
         }
-        Command::Mcp => {
-            daemon::proxy_stdio(config.daemon_socket()).await?;
+        Command::Mcp { endpoint, socket } => {
+            let socket = socket.unwrap_or_else(|| match endpoint {
+                Endpoint::Read => config.daemon_socket(),
+                Endpoint::Write => daemon::write_socket_path(&config.daemon_socket()),
+            });
+            daemon::proxy_stdio(socket).await?;
+        }
+        Command::NodeMcp { socket } => {
+            daemon::proxy_stdio(socket).await?;
         }
     }
     Ok(())
