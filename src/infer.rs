@@ -35,6 +35,8 @@
 //! - 事件只用于显示。上下文仍然在每一步结束时整块写入，与一次性路径一致。
 //! - 工具调用只在流结束后统一执行。参数分片只用于显示，执行取流里已解析的定稿。
 //! - 流没有步的开始与结束标记。步界与工具执行时点不在事件里。
+//! - 工具结果另开一条回调交出去。它在这一步的工具全部执行完、结果写回上下文后调用，
+//!   所以界面能在下一段文本到达前把工具块落进历史。
 
 use futures::StreamExt;
 use rig_core::completion::message::{StopReason, ToolCall, ToolResult};
@@ -252,7 +254,7 @@ impl<S: TextStore> Inference<S> {
     /// 不关心中间状态时用它。它等价于空回调的
     /// [`run_streaming`](Self::run_streaming)。
     pub async fn run(&mut self) -> Result<Run, InferError> {
-        self.run_streaming(|_| {}).await
+        self.run_streaming_with_tools(|_| {}, |_| {}).await
     }
 
     /// 跑一次推理，流里的每一项原样交给 `on_event`。
@@ -268,11 +270,32 @@ impl<S: TextStore> Inference<S> {
     ///
     /// 流里没有「步开始」「步结束」「工具开始执行」这三类标记。可用的判断：
     /// 每一步的流读完，下一批 `Start` 事件才是下一步的第一个事件；
-    /// 工具执行在流结束之后，事件里没有任何痕迹。需要精确步界与工具结果时，
-    /// 用返回值 `Run` 的 `steps` 与 `tool_results()`，不要猜事件。
-    pub async fn run_streaming<F>(&mut self, mut on_event: F) -> Result<Run, InferError>
+    /// 工具执行在流结束之后，事件里没有任何痕迹。需要工具结果的时点，
+    /// 用 [`run_streaming_with_tools`](Self::run_streaming_with_tools)，
+    /// 不要猜事件。
+    pub async fn run_streaming<F>(&mut self, on_event: F) -> Result<Run, InferError>
     where
         F: FnMut(Item<StreamEvent>) + Send,
+    {
+        self.run_streaming_with_tools(on_event, |_| {}).await
+    }
+
+    /// 跑一次推理，流项交给 `on_event`，工具结果交给 `on_tool`。
+    ///
+    /// 语义与 [`run`](Self::run) 完全相同。两个回调的区别只在时机：
+    /// `on_event` 在读到流项时立刻调用，`on_tool` 在这一步的工具全部执行完、
+    /// 结果写回上下文之后调用。所以 `on_tool` 收到结果时，下一步的流还没开始。
+    ///
+    /// 传给 `on_tool` 的是 rig 的 [`ToolResult`]，顺序与调用一致。
+    /// 界面据此在下一段文本到达前把工具块落进历史，不必等整个推理返回。
+    pub async fn run_streaming_with_tools<F, G>(
+        &mut self,
+        mut on_event: F,
+        mut on_tool: G,
+    ) -> Result<Run, InferError>
+    where
+        F: FnMut(Item<StreamEvent>) + Send,
+        G: FnMut(&ToolResult) + Send,
     {
         // 幂等：上下文末尾已经是回答，就不再请求模型。
         if already_answered(&self.context)? {
@@ -346,6 +369,10 @@ impl<S: TextStore> Inference<S> {
             self.context
                 .push(Message::tool_results(results.clone()))
                 .await;
+            // 结果已写回上下文，下一步的流还没开始，此刻交出去最准。
+            for result in &results {
+                on_tool(result);
+            }
             run.steps.push(Step {
                 reply,
                 stop,
@@ -896,6 +923,46 @@ mod tests {
         assert!(run.steps[1].tools.is_empty());
         assert_eq!(run.tool_results().count(), 1);
         assert_eq!(run.end, End::Answer);
+    }
+
+    /// 工具结果在下一步的流开始前交给 `on_tool`，顺序与调用一致。
+    #[tokio::test]
+    async fn 工具结果在下一步流之前回调() {
+        let model = MockCompletionModel::from_stream_turns([
+            turn([
+                MockStreamEvent::tool_call("call_1", "add", json!({"a": 1, "b": 2})),
+                MockStreamEvent::tool_call("call_2", "add", json!({"a": 3, "b": 4})),
+            ]),
+            turn([MockStreamEvent::text("7")]),
+        ]);
+        let context = Context::from_messages([Message::user("加")]).await;
+        let mut inference = Inference::new(model, context).with_tools([adder()]);
+        // 两个回调同时拿着同一份记录，所以用能跨线程的互斥量。
+        let order = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let events = order.clone();
+        let tools = order.clone();
+
+        let run = inference
+            .run_streaming_with_tools(
+                move |item| {
+                    if let Item::Event(StreamEvent::Text { text, .. }) = item {
+                        events.lock().unwrap().push(format!("text:{text}"));
+                    }
+                },
+                move |result| {
+                    let text = result.content[0].as_text().unwrap_or_default().to_string();
+                    tools.lock().unwrap().push(format!("tool:{text}"));
+                },
+            )
+            .await
+            .unwrap();
+
+        // 两条结果先到，且按调用顺序；下一步的文本最后到。
+        assert_eq!(
+            order.lock().unwrap().as_slice(),
+            ["tool:3", "tool:7", "text:7"]
+        );
+        assert_eq!(run.tool_results().count(), 2);
     }
 
     /// 流没有收尾帧：报模型错误，上下文不新增助手消息。
