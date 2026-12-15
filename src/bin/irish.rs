@@ -25,9 +25,28 @@ use the_iris::tool::{McpServer, Toolbox};
 use the_iris::{Context, Inference};
 
 /// 命令行参数。
+#[derive(clap::Parser)]
+#[command(
+    name = "irish",
+    version,
+    about = "终端里的编码助手，行为贴近 shell",
+    after_help = "不带提示词就进交互界面。"
+)]
 struct Args {
+    /// 给模型系统外壳工具。默认不给。
+    #[arg(long)]
     allow_shell: bool,
-    prompt: String,
+
+    /// 提示词。可以带空格与连字符。
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    prompt: Vec<String>,
+}
+
+impl Args {
+    /// 提示词的整句形式。
+    fn prompt(&self) -> String {
+        self.prompt.join(" ")
+    }
 }
 
 /// 会话：模型、工具、提示词。交互与一次性执行共用。
@@ -42,7 +61,7 @@ struct Session {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args = parse_args();
+    let args = <Args as clap::Parser>::parse();
 
     let config_path = config_path();
     let (config, created) = Config::load_or_create(&config_path)?;
@@ -57,7 +76,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(&chats)?;
     let context = open_chat(&chats, &session.system_prompt).await?;
 
-    if args.prompt.trim().is_empty() {
+    if args.prompt().trim().is_empty() {
         let window = session.window.max(1);
         let retry = the_iris::tui::Retry {
             attempts: config.agent.retries,
@@ -68,50 +87,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .await
     } else {
-        one_shot(args.prompt, context, session).await
+        one_shot(args.prompt(), context, session).await
     }
 }
 
 /// 读命令行。`--` 之后的全部当作提示词。
-fn parse_args() -> Args {
-    let mut allow_shell = false;
-    let mut words: Vec<String> = Vec::new();
-    let mut literal = false;
-
-    for argument in std::env::args().skip(1) {
-        if literal {
-            words.push(argument);
-            continue;
-        }
-        match argument.as_str() {
-            "--" => literal = true,
-            "--allow-shell" => allow_shell = true,
-            "-h" | "--help" => {
-                println!(
-                    "irish - 终端里的编码助手\n\n\
-                     用法：\n  irish [--allow-shell] [提示词...]\n\n\
-                     选项：\n  \
-                     --allow-shell  给模型系统外壳工具。默认不给。\n  \
-                     -h, --help     显示这段帮助。\n  \
-                     -V, --version  显示版本。\n\n\
-                     不带提示词就进交互界面。"
-                );
-                std::process::exit(0);
-            }
-            "-V" | "--version" => {
-                println!("irish {}", env!("CARGO_PKG_VERSION"));
-                std::process::exit(0);
-            }
-            other => words.push(other.to_string()),
-        }
-    }
-
-    Args {
-        allow_shell,
-        prompt: words.join(" "),
-    }
-}
-
 /// 按配置组装工具。MCP 连不上只警告，不影响启动。
 async fn build_tools(config: &Config, allow_shell: bool) -> Vec<DynamicTool> {
     let mut toolbox = Toolbox::new();

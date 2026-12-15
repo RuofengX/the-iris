@@ -12,6 +12,8 @@
 
 use std::path::Path;
 
+use figment::Figment;
+use figment::providers::{Env, Format, Toml};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -22,22 +24,15 @@ pub enum ConfigError {
     #[error("读配置失败: {0}")]
     Read(#[from] std::io::Error),
 
-    /// TOML 写得不对。
-    #[error("配置文件不是合法 TOML: {0}")]
-    Parse(#[from] toml::de::Error),
+    /// 配置读不出来：文件格式错、类型不符等。
+    ///
+    /// 装成字符串，避免把 figment 的大结构体塞进每个返回值。
+    #[error("配置不合法: {0}")]
+    Figment(String),
 
     /// 序列化失败。
     #[error("生成配置失败: {0}")]
     Write(#[from] toml::ser::Error),
-
-    /// 环境变量不合法。
-    #[error("环境变量 {name} 不合法: {message}")]
-    Env {
-        /// 变量名。
-        name: String,
-        /// 原因。
-        message: String,
-    },
 }
 
 /// 全部配置。
@@ -134,13 +129,17 @@ impl Default for Storage {
 }
 
 impl Config {
-    /// 读一个配置文件。
+    /// 读一个配置文件。文件值在前，环境变量覆盖在后。
+    ///
+    /// 环境变量用 `IRIS_` 前缀，层级用双下划线，例如
+    /// `IRIS_PROVIDER__MODEL=deepseek-chat`。
     pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
-        let text = std::fs::read_to_string(path)?;
-        let mut value: toml::Value = toml::from_str(&text)?;
-        apply_env(&mut value)?;
-        let config: Config = value.try_into()?;
-        Ok(config)
+        let figment = Figment::new()
+            .merge(Toml::file(path))
+            .merge(Env::prefixed("IRIS_").split("__"));
+        figment
+            .extract()
+            .map_err(|error| ConfigError::Figment(error.to_string()))
     }
 
     /// 读配置文件；文件不存在就按默认值生成一份。
@@ -186,81 +185,6 @@ impl Config {
     pub fn chats_dir(&self) -> std::path::PathBuf {
         expand_home(&self.storage.chats_dir)
     }
-}
-
-/// 把 `IRIS_A__B=值` 写进 TOML 值的对应位置。
-fn apply_env(value: &mut toml::Value) -> Result<(), ConfigError> {
-    const PREFIX: &str = "IRIS_";
-    let mut overrides: Vec<(String, String)> = std::env::vars()
-        .filter(|(name, _)| name.starts_with(PREFIX))
-        .collect();
-    overrides.sort();
-
-    for (name, raw) in overrides {
-        let path: Vec<String> = name[PREFIX.len()..]
-            .split("__")
-            .map(|part| part.to_ascii_lowercase())
-            .collect();
-        if path.is_empty() {
-            continue;
-        }
-        let replaced = set_path(value, &path, &raw).map_err(|message| ConfigError::Env {
-            name: name.clone(),
-            message,
-        })?;
-        if !replaced {
-            return Err(ConfigError::Env {
-                name,
-                message: "配置里没有这个键".to_string(),
-            });
-        }
-    }
-    Ok(())
-}
-
-/// 按路径写值。目标必须已经存在，避免拼错变量名悄悄生效。
-fn set_path(value: &mut toml::Value, path: &[String], raw: &str) -> Result<bool, String> {
-    let Some((last, parents)) = path.split_last() else {
-        return Ok(false);
-    };
-    let mut current = value;
-    for part in parents {
-        let Some(table) = current.as_table_mut() else {
-            return Ok(false);
-        };
-        let Some(next) = table.get_mut(part) else {
-            return Ok(false);
-        };
-        current = next;
-    }
-
-    let Some(table) = current.as_table_mut() else {
-        return Ok(false);
-    };
-    let Some(slot) = table.get_mut(last) else {
-        return Ok(false);
-    };
-
-    // 类型跟着原值走，避免把数字写成字符串。
-    *slot = match slot {
-        toml::Value::String(_) => toml::Value::String(raw.to_string()),
-        toml::Value::Integer(_) => raw
-            .parse::<i64>()
-            .map(toml::Value::Integer)
-            .map_err(|error| error.to_string())?,
-        toml::Value::Float(_) => raw
-            .parse::<f64>()
-            .map(toml::Value::Float)
-            .map_err(|error| error.to_string())?,
-        toml::Value::Boolean(_) => raw
-            .parse::<bool>()
-            .map(toml::Value::Boolean)
-            .map_err(|error| error.to_string())?,
-        toml::Value::Datetime(_) | toml::Value::Array(_) | toml::Value::Table(_) => {
-            return Err("这个键不支持用环境变量覆盖".to_string());
-        }
-    };
-    Ok(true)
 }
 
 /// 把开头的 `~` 换成家目录。
@@ -365,19 +289,23 @@ url = "https://example.com/mcp"
         // SAFETY: 测试单线程改环境变量，只影响本进程。
         unsafe {
             std::env::set_var("IRIS_PROVIDER__MODEL", "b");
+            std::env::set_var("IRIS_PROVIDER__TIMEOUT_SECS", "60");
         }
         let config = Config::load(&path).unwrap();
         unsafe {
             std::env::remove_var("IRIS_PROVIDER__MODEL");
+            std::env::remove_var("IRIS_PROVIDER__TIMEOUT_SECS");
         }
 
         assert!(config.agent.system_prompt.is_empty());
         assert_eq!(config.provider.model, "b");
+        // 环境变量是字符串，figment 按目标类型解析成数字。
+        assert_eq!(config.provider.timeout_secs, 60);
         std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
-    fn 未知变量会报错() {
+    fn 未知变量被忽略() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let path = std::env::temp_dir().join("the-iris-config-bad-env.toml");
         std::fs::write(&path, "provider = { model = \"a\" }\n").unwrap();
@@ -385,12 +313,12 @@ url = "https://example.com/mcp"
         unsafe {
             std::env::set_var("IRIS_AGENT__NOPE", "1");
         }
-        let error = Config::load(&path).unwrap_err();
+        let config = Config::load(&path).unwrap();
         unsafe {
             std::env::remove_var("IRIS_AGENT__NOPE");
         }
 
-        assert!(matches!(error, ConfigError::Env { .. }));
+        assert_eq!(config.provider.model, "a");
         std::fs::remove_file(&path).unwrap();
     }
 }
