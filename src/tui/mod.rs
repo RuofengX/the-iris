@@ -35,7 +35,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver};
 use tokio::task::JoinHandle;
 
 use crate::Context;
-use crate::infer::{Inference, Run};
+use crate::infer::{End, Inference, Run};
 use crate::store::FileStore;
 
 /// 视口最小高度：尾部 + 提示符。
@@ -502,9 +502,9 @@ where
         }
 
         // 有新的一行就开跑。
-        if let Some(prompt) = queued.take()
-            && pending.is_none()
+        if pending.is_none()
             && retry_at.is_none()
+            && let Some(prompt) = queued.take()
         {
             if matches!(prompt.as_str(), "exit" | "quit") {
                 return Ok(());
@@ -537,7 +537,16 @@ where
             && current.task.is_finished()
         {
             let finished = pending.take().expect("刚判断过");
-            match finished.task.await {
+            let Pending { task, mut updates } = finished;
+            let outcome = task.await;
+            // 收尾窗口里的更新也要收，否则最后几个字会丢。
+            while let Ok(update) = updates.try_recv() {
+                match update {
+                    Update::Event(item) => app.apply(item),
+                    Update::Tool(result) => app.tool_result(&result),
+                }
+            }
+            match outcome {
                 Ok((returned, Ok(run))) => {
                     if let Some(tokens) = run.usage.input_tokens {
                         app.tokens = tokens;
@@ -545,6 +554,9 @@ where
                     context = Some(returned);
                     attempt = 0;
                     app.finish_turn();
+                    if !matches!(run.end, End::Answer) {
+                        insert(&mut terminal, vec![end_line(&run.end)])?;
+                    }
                 }
                 Ok((returned, Err(error))) => {
                     context = Some(returned);
@@ -882,6 +894,17 @@ fn result_text(result: &ToolResult) -> String {
 fn clip(text: &str, limit: usize) -> String {
     let single: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     cut(&single, limit)
+}
+
+/// 非正常结束时的说明行。
+fn end_line(end: &End) -> Line<'static> {
+    let text = match end {
+        End::Answer => "回答完整".to_string(),
+        End::Failed(stop) => format!("这一轮没有正常结束：{stop:?}"),
+        End::UnresolvedToolCalls => "模型要调工具，但这次没有注册任何工具".to_string(),
+        End::AlreadyAnswered => "上下文末尾已是回答，没有重新请求".to_string(),
+    };
+    Line::styled(text, Style::default().fg(Color::DarkGray))
 }
 
 /// 截到指定字符数，超出补省略号。保留行内空白，表格的列不会挪位。
