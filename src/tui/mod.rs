@@ -304,6 +304,7 @@ pub async fn run<F>(
     model: &str,
     window: u64,
     retry: Retry,
+    initial: Option<String>,
     make: F,
 ) -> Result<(), Box<dyn std::error::Error>>
 where
@@ -329,11 +330,35 @@ where
     let mut aborted = false;
     // 下一帧的时间点。
     let mut spin_at = Instant::now();
+    // 待提交的一行。启动参数与回车都从这里进。
+    let mut queued: Option<String> = initial.filter(|text| !text.trim().is_empty());
 
     loop {
         if let Some(current) = &mut pending {
             while let Ok(item) = current.events.try_recv() {
                 app.apply(item);
+            }
+        }
+
+        // 有新的一行就开跑。
+        if let Some(prompt) = queued.take()
+            && pending.is_none()
+            && retry_at.is_none()
+        {
+            if matches!(prompt.as_str(), "exit" | "quit") {
+                return Ok(());
+            }
+            if let Some(mut current) = context.take() {
+                app.chunks.clear();
+                app.arguments.clear();
+                app.busy = true;
+                attempt = 0;
+                app.dirty = true;
+
+                insert(&mut terminal, vec![user_line(&prompt)])?;
+
+                current.push(Message::user(prompt)).await;
+                pending = Some(run_task(make(current)));
             }
         }
 
@@ -479,26 +504,9 @@ where
                 KeyCode::Char('w') if control => app.kill_word(),
                 KeyCode::Enter => {
                     let prompt = app.take_input();
-                    if prompt.is_empty() || pending.is_some() || retry_at.is_some() {
-                        continue;
+                    if !prompt.is_empty() {
+                        queued = Some(prompt);
                     }
-                    if matches!(prompt.as_str(), "exit" | "quit") {
-                        return Ok(());
-                    }
-                    let Some(mut current) = context.take() else {
-                        continue;
-                    };
-
-                    app.chunks.clear();
-                    app.arguments.clear();
-                    app.busy = true;
-                    attempt = 0;
-                    app.dirty = true;
-
-                    insert(&mut terminal, vec![user_line(&prompt)])?;
-
-                    current.push(Message::user(prompt)).await;
-                    pending = Some(run_task(make(current)));
                 }
                 KeyCode::Backspace => app.backspace(),
                 KeyCode::Delete => app.delete(),

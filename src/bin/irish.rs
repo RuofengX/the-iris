@@ -37,7 +37,11 @@ struct Args {
     #[arg(long)]
     allow_shell: bool,
 
-    /// 提示词。可以带空格与连字符。
+    /// 跑一次就打印，不进交互界面。必须同时给提示词。
+    #[arg(long, short = 'p')]
+    print: bool,
+
+    /// 提示词。进交互界面时作为第一句提问。
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     prompt: Vec<String>,
 }
@@ -76,18 +80,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(&chats)?;
     let context = open_chat(&chats, &session.system_prompt).await?;
 
-    if args.prompt().trim().is_empty() {
+    if args.print {
+        let prompt = args.prompt();
+        if prompt.trim().is_empty() {
+            return Err("--print 需要提示词。例如 irish --print 看下磁盘".into());
+        }
+        one_shot(prompt, context, session).await
+    } else {
         let window = session.window.max(1);
+        let initial = Some(args.prompt()).filter(|text| !text.trim().is_empty());
         let retry = the_iris::tui::Retry {
             attempts: config.agent.retries,
             backoff: Duration::from_secs(config.agent.backoff_secs),
         };
-        the_iris::tui::run(context, &config.provider.model, window, retry, |context| {
-            session.inference(context)
-        })
+        the_iris::tui::run(
+            context,
+            &config.provider.model,
+            window,
+            retry,
+            initial,
+            |context| session.inference(context),
+        )
         .await
-    } else {
-        one_shot(args.prompt(), context, session).await
     }
 }
 
