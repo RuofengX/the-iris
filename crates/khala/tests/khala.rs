@@ -1,14 +1,23 @@
-//! `khala` 二进制的端到端测试。
+//! khala 库级集成测试：用假的 A2A 派发器，不碰真实网络。
 //!
-//! 用 rmcp 自己的客户端与服务端，不手写 JSON-RPC。
+//! 覆盖：建图→加节点→调度→节点结果回写→查询；节点作用域凭据越权被拒；
+//! A2A 节点执行与取消（假 executor 监听 Cancel）；SQLite 独立库落盘与重启读回。
 
-use std::os::unix::fs::PermissionsExt;
+use std::collections::HashMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use iris_core::config::Config;
+use khala::config::{A2aConfig, KhalaConfig};
+use khala::daemon::{self, App};
+use khala::graph::{
+    Actor, Agent, DispatchOutcome, Graph, NodeDispatcher, NodeStatus, NodeTask, Role, WriteOp,
+};
+use khala::store::{ExperienceQuery, Scope};
+use rig_core::completion::Usage;
 use rmcp::RoleClient;
 use rmcp::ServiceExt;
 use rmcp::model::{
@@ -16,21 +25,21 @@ use rmcp::model::{
     Implementation,
 };
 use rmcp::service::RunningService;
-use rmcp::transport::TokioChildProcess;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use rmcp::transport::async_rw::AsyncRwTransport;
+use serde_json::{Map, Value, json};
+use tokio::net::UnixStream;
+use tokio::sync::Mutex;
 
 static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
 
-/// 每个测试独立的临时目录，结束时清掉。
 struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(label: &str) -> Self {
         let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "the-iris-khala-{}-{label}-{id}",
-            std::process::id()
-        ));
+        // 节点 MCP 走文件系统 Unix 套接字，路径受 SUN_LEN（约 108 字节）限制；
+        // 测试目录放在短路径 /tmp 下，并带上标签避免并行冲突。
+        let dir = PathBuf::from(format!("/tmp/khala2-{}-{label}-{id}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         Self(dir)
@@ -43,33 +52,135 @@ impl Drop for TempDir {
     }
 }
 
-/// 写一份配置，把守护进程套接字与图目录指向测试目录。
-fn write_config(dir: &Path, socket: &Path) -> PathBuf {
-    let path = dir.join("config.toml");
+fn base_config(dir: &Path) -> Config {
     let mut config = Config::default();
-    config.daemon.socket_path = socket.display().to_string();
+    config.daemon.socket_path = dir.join("khala.sock").display().to_string();
     config.daemon.graphs_dir = dir.join("graphs").display().to_string();
-    std::fs::write(&path, config.to_toml().unwrap()).unwrap();
-    path
+    config.daemon.max_graphs = 16;
+    config.daemon.max_parallel_nodes = 4;
+    config.daemon.model_concurrency = 4;
+    config.agent.retries = 0;
+    config
 }
 
-/// 调一次工具；工具错误应当是工具结果里的文本，不是协议错误。
-async fn call_tool(
+fn base_khala(dir: &Path) -> KhalaConfig {
+    KhalaConfig {
+        db_dir: dir.join("db").display().to_string(),
+        node_socket_dir: dir.join("node-sockets").display().to_string(),
+        a2a: A2aConfig::default(),
+    }
+}
+
+fn args(value: Value) -> Map<String, Value> {
+    value.as_object().cloned().unwrap_or_default()
+}
+
+async fn wr(app: &App, tool: &str, value: Value) -> Value {
+    daemon::call_write(app, tool, &args(value))
+        .await
+        .unwrap_or_else(|error| panic!("写工具 {tool} 失败：{error}（{}）", error.code()))
+}
+
+async fn wr_err(app: &App, tool: &str, value: Value) -> daemon::OpError {
+    daemon::call_write(app, tool, &args(value))
+        .await
+        .expect_err("应当失败")
+}
+
+async fn rd(app: &App, tool: &str, value: Value) -> Value {
+    daemon::call_read(app, tool, &args(value))
+        .await
+        .unwrap_or_else(|error| panic!("读工具 {tool} 失败：{error}（{}）", error.code()))
+}
+
+async fn rd_err(app: &App, tool: &str, value: Value) -> daemon::OpError {
+    daemon::call_read(app, tool, &args(value))
+        .await
+        .expect_err("应当失败")
+}
+
+async fn wait_for<T, F, Fut>(label: &str, mut attempt: F) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Option<T>>,
+{
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(value) = attempt().await {
+                return value;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("等待超时：{label}"))
+}
+
+#[derive(Clone, Debug)]
+struct Recorded {
+    graph: String,
+    node: String,
+    attempt: u64,
+    token: String,
+    endpoint: Value,
+    input: String,
+}
+
+fn record_task(task: &NodeTask) -> Recorded {
+    Recorded {
+        graph: task.graph_id.clone(),
+        node: task.node.id.clone(),
+        attempt: task.attempt,
+        token: task.token.clone(),
+        endpoint: task.endpoint.clone(),
+        input: task.input.clone(),
+    }
+}
+
+fn immediate_dispatcher(recorded: Arc<Mutex<Vec<Recorded>>>) -> NodeDispatcher {
+    Arc::new(move |task| {
+        let recorded = recorded.clone();
+        Box::pin(async move {
+            recorded.lock().await.push(record_task(&task));
+            DispatchOutcome::Done {
+                result: format!("结果 {}", task.node.id),
+                usage: Usage::new()
+                    .input_tokens(1)
+                    .output_tokens(1)
+                    .total_tokens(2),
+            }
+        })
+    })
+}
+
+async fn connect_unix(socket: &Path) -> RunningService<RoleClient, ClientConfig> {
+    let stream = UnixStream::connect(socket)
+        .await
+        .unwrap_or_else(|error| panic!("连接节点套接字 {} 失败：{error}", socket.display()));
+    let (read, write) = stream.into_split();
+    let transport = AsyncRwTransport::<RoleClient, _, _>::new(read, write);
+    let client = ClientConfig::new(
+        ClientCapabilities::default(),
+        Implementation::new("the-iris-test", "0.1.0"),
+    );
+    client.serve(transport).await.expect("握手失败")
+}
+
+async fn mcp_call(
     client: &RunningService<RoleClient, ClientConfig>,
     tool: &str,
-    arguments: serde_json::Value,
+    arguments: Value,
 ) -> CallToolResult {
     client
         .peer()
         .call_tool(
             CallToolRequestParams::new(tool.to_string())
-                .with_arguments(arguments.as_object().unwrap().clone()),
+                .with_arguments(arguments.as_object().cloned().unwrap_or_default()),
         )
         .await
         .expect("工具调用不应抛协议错误")
 }
 
-/// 工具结果里的文本。
 fn result_text(result: &CallToolResult) -> &str {
     result
         .content
@@ -79,195 +190,873 @@ fn result_text(result: &CallToolResult) -> &str {
         .unwrap_or_default()
 }
 
+fn is_hex_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 #[tokio::test]
-async fn khala_mcp_通过套接字连到_khala_serve() {
-    let dir = TempDir::new("e2e");
-    let socket = dir.0.join("khala.sock");
-    let config = write_config(&dir.0, &socket);
+async fn 建图加节点调度回写查询() {
+    let dir = TempDir::new("flow");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let app = App::new(
+        base_config(&dir.0),
+        base_khala(&dir.0),
+        immediate_dispatcher(recorded.clone()),
+    )
+    .await
+    .expect("构造 App 失败");
 
-    let mut serve = tokio::process::Command::new(env!("CARGO_BIN_EXE_khala"))
-        .arg("--config")
-        .arg(&config)
-        .arg("serve")
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("启动 khala serve 失败");
-    let mut lines = BufReader::new(serve.stderr.take().unwrap()).lines();
-    let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
-        .await
-        .expect("等 khala serve 启动超时")
-        .expect("读 stderr 失败")
-        .expect("khala serve 提前退出");
-    assert!(line.contains("正在监听"), "实际: {line}");
+    let created = wr(
+        &app,
+        "create_graph",
+        json!({"goal": "做测试", "criteria": "全部完成"}),
+    )
+    .await;
+    let graph = created["graph"].as_str().unwrap().to_string();
+    let mut rev = created["rev"].as_u64().unwrap();
+    assert!(is_hex_id(&graph), "图 id 应当是秘密随机 id：{graph}");
+    let second = wr(&app, "create_graph", json!({"goal": "另一个图"})).await;
+    assert_ne!(second["graph"].as_str().unwrap(), graph);
 
-    let mode = std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600);
+    let added = wr(
+        &app,
+        "add_node",
+        json!({"graph": graph, "rev": rev, "id": "t1", "title": "子任务", "agent": "planner", "payload": "做 t1", "needs": ["goal"]}),
+    )
+    .await;
+    rev = added["rev"].as_u64().unwrap();
+    let added = wr(
+        &app,
+        "add_node",
+        json!({"graph": graph, "rev": rev, "id": "t2", "agent": "planner", "payload": "做 t2"}),
+    )
+    .await;
+    rev = added["rev"].as_u64().unwrap();
+    let linked = wr(
+        &app,
+        "link_nodes",
+        json!({"graph": graph, "rev": rev, "from": "goal", "to": "t2", "kind": "joins"}),
+    )
+    .await;
+    rev = linked["rev"].as_u64().unwrap();
 
-    // 客户端只连 khala mcp 的 stdio，代理把消息转到套接字上的 khala serve。
-    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_khala"));
-    command.arg("--config").arg(&config).arg("mcp");
-    let transport = TokioChildProcess::new(command).expect("启动 khala mcp 失败");
-    let client = ClientConfig::new(
-        ClientCapabilities::default(),
-        Implementation::new("the-iris-test", "0.1.0"),
+    // 写条目（同文去重）。
+    let entry = wr(
+        &app,
+        "write_entry",
+        json!({"graph": graph, "rev": rev, "id": "e1", "owner": "t1", "text": "材料一", "kind": "note"}),
+    )
+    .await;
+    rev = entry["rev"].as_u64().unwrap();
+    let again = wr(
+        &app,
+        "write_entry",
+        json!({"graph": graph, "rev": rev, "id": "e2", "owner": "t1", "text": "材料一"}),
+    )
+    .await;
+    assert_eq!(again["id"], "e1", "同文复用已有条目");
+    assert!(again["rev"].as_u64().unwrap() > rev);
+
+    // 跑图：假派发器立即完成；等到全部节点 done 且自动推进停下。
+    wr(&app, "run_graph", json!({"graph": graph})).await;
+    let id = graph.clone();
+    let view = wait_for("所有节点完成", || {
+        let app = &app;
+        let id = id.clone();
+        async move {
+            let view = app.snapshot(&id).await.ok()?;
+            let all_done = !view.graph.nodes.is_empty()
+                && view
+                    .graph
+                    .nodes
+                    .iter()
+                    .all(|node| node.status == NodeStatus::Done);
+            (all_done && view.in_flight == 0 && !view.running).then_some(view)
+        }
+    })
+    .await;
+    assert_eq!(
+        view.graph.node("goal").unwrap().result.as_deref(),
+        Some("结果 goal")
     );
-    let client = tokio::time::timeout(Duration::from_secs(5), client.serve(transport))
-        .await
-        .expect("握手超时")
-        .expect("握手失败");
+    assert_eq!(
+        view.graph.node("t1").unwrap().result.as_deref(),
+        Some("结果 t1")
+    );
+    assert_eq!(
+        view.graph.node("t2").unwrap().result.as_deref(),
+        Some("结果 t2")
+    );
+    let usage = view.graph.node("goal").unwrap().usage;
+    assert!(usage.is_reported(), "用量写回节点");
 
-    let tools = tokio::time::timeout(Duration::from_secs(5), client.peer().list_tools(None))
+    // 节点输入材料：不截断，含目标、条目与直接上游结果。
+    let records = recorded.lock().await.clone();
+    assert!(records.len() >= 3, "三个节点都应派发过：{}", records.len());
+    assert!(
+        records.iter().all(|record| record.graph == graph),
+        "记录属于这张图"
+    );
+    let t1 = records.iter().find(|record| record.node == "t1").unwrap();
+    assert!(t1.input.contains("目标："));
+    assert!(t1.input.contains("材料一"));
+    assert!(t1.input.contains("结果 goal"), "直接上游继承");
+
+    // 查询工具。
+    let got = rd(&app, "get_graph", json!({"graph": graph})).await;
+    assert_eq!(got["id"], graph);
+    assert_eq!(got["nodes"].as_array().unwrap().len(), 3);
+    let tree = rd(&app, "graph_tree", json!({"graph": graph})).await;
+    assert_eq!(tree["order"].as_array().unwrap().len(), 3);
+    let node = rd(&app, "get_node", json!({"graph": graph, "node": "t1"})).await;
+    assert_eq!(node["status"], "done");
+    let context = rd(&app, "graph_context", json!({"graph": graph, "node": "t1"})).await;
+    assert_eq!(context["entries"].as_array().unwrap().len(), 1);
+    let stats = rd(&app, "graph_stats", json!({"graph": graph})).await;
+    assert_eq!(stats["nodes"]["done"], 3);
+    let ready = rd(&app, "graph_ready", json!({"graph": graph})).await;
+    assert_eq!(ready["ready"].as_array().unwrap().len(), 0);
+    let log = rd(&app, "graph_log", json!({"graph": graph, "since": 0})).await;
+    assert!(!log["log"].as_array().unwrap().is_empty());
+    let listed = rd(&app, "list_graphs", json!({})).await;
+    let ids: Vec<&str> = listed["graphs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|graph| graph["id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&graph.as_str()));
+
+    // 版本冲突与图不存在错误码。
+    let conflict = wr_err(
+        &app,
+        "add_node",
+        json!({"graph": graph, "rev": 0, "id": "bad", "agent": "planner"}),
+    )
+    .await;
+    assert_eq!(conflict.code(), "rev_conflict");
+    assert!(conflict.current_rev().is_some());
+    let missing = rd_err(&app, "get_graph", json!({"graph": "nope"})).await;
+    assert_eq!(missing.code(), "graph_not_found");
+
+    app.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn 节点作用域凭据只能写本次尝试() {
+    let dir = TempDir::new("scope");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let calls = Arc::new(Mutex::new(HashMap::<String, usize>::new()));
+    let cancelled_count = Arc::new(AtomicUsize::new(0));
+    let dispatch: NodeDispatcher = {
+        let recorded = recorded.clone();
+        let calls = calls.clone();
+        let cancelled_count = cancelled_count.clone();
+        Arc::new(move |task| {
+            let recorded = recorded.clone();
+            let calls = calls.clone();
+            let cancelled_count = cancelled_count.clone();
+            Box::pin(async move {
+                recorded.lock().await.push(record_task(&task));
+                let count = {
+                    let mut map = calls.lock().await;
+                    let entry = map.entry(task.node.id.clone()).or_insert(0);
+                    *entry += 1;
+                    *entry
+                };
+                if task.node.id == "a" && count == 1 {
+                    return DispatchOutcome::Failed {
+                        note: "第一次失败".to_string(),
+                        usage: Usage::default(),
+                    };
+                }
+                if task.node.id == "a" || task.node.id == "b" || task.node.id == "c" {
+                    tokio::select! {
+                        _ = task.cancel.cancelled() => {
+                            cancelled_count.fetch_add(1, Ordering::SeqCst);
+                            DispatchOutcome::Cancelled { usage: Usage::default() }
+                        }
+                        _ = std::future::pending::<()>() => unreachable!(),
+                    }
+                } else {
+                    DispatchOutcome::Done {
+                        result: format!("结果 {}", task.node.id),
+                        usage: Usage::default(),
+                    }
+                }
+            })
+        })
+    };
+    let mut config = base_config(&dir.0);
+    config.daemon.max_parallel_nodes = 2;
+    config.agent.retries = 1;
+    let app = App::new(config, base_khala(&dir.0), dispatch)
         .await
-        .expect("列工具超时")
-        .expect("列工具失败");
+        .expect("构造 App 失败");
+
+    let created = wr(&app, "create_graph", json!({"goal": "作用域测试"})).await;
+    let graph = created["graph"].as_str().unwrap().to_string();
+    let rev = created["rev"].as_u64().unwrap();
+    // 把 goal 取代掉，只调度 a、b 两个独立节点。
+    let mut rev = wr(
+        &app,
+        "supersede_node",
+        json!({"graph": graph, "rev": rev, "node": "goal", "note": "不跑 goal"}),
+    )
+    .await["rev"]
+        .as_u64()
+        .unwrap();
+    for node in ["a", "b"] {
+        rev = wr(
+            &app,
+            "add_node",
+            json!({"graph": graph, "rev": rev, "id": node, "agent": "planner", "payload": format!("做 {node}")}),
+        )
+        .await["rev"]
+            .as_u64()
+            .unwrap();
+    }
+    wr(&app, "run_graph", json!({"graph": graph})).await;
+
+    let (a_attempts, b_record) = {
+        let recorded = recorded.clone();
+        wait_for("a 两次尝试与 b 一次尝试", move || {
+            let recorded = recorded.clone();
+            async move {
+                let list = recorded.lock().await.clone();
+                let mut a: Vec<Recorded> = list.iter().filter(|r| r.node == "a").cloned().collect();
+                a.sort_by_key(|r| r.attempt);
+                let b = list.iter().find(|r| r.node == "b").cloned();
+                (a.len() >= 2 && b.is_some()).then(|| (a, b.unwrap()))
+            }
+        })
+        .await
+    };
+    let a_first = &a_attempts[0];
+    let a_second = &a_attempts[1];
+    assert!(a_second.attempt > a_first.attempt);
+    assert_ne!(a_first.token, a_second.token, "每次尝试凭据不同");
+
+    // 旧尝试（第一次失败后已结束）的端点已撤销，旧 token 也被服务端拒绝。
+    let old_socket = a_first.endpoint["socket"].as_str().unwrap().to_string();
+    assert!(
+        !Path::new(&old_socket).exists(),
+        "旧尝试的节点端点应已撤销：{old_socket}"
+    );
+    let denied = khala::daemon::attempts::call_node_tool(
+        app.attempts(),
+        &a_first.token,
+        "submit",
+        &args(json!({"result": "旧尝试"})),
+    )
+    .await
+    .expect_err("旧尝试凭据应被拒");
+    assert_eq!(denied.code(), "attempt_invalid");
+
+    // 当前尝试可以提交自己的节点结果。
+    let current_socket = a_second.endpoint["socket"].as_str().unwrap().to_string();
+    let a_client = connect_unix(Path::new(&current_socket)).await;
+    let tools = a_client.peer().list_tools(None).await.unwrap();
     let names: Vec<&str> = tools.tools.iter().map(|tool| tool.name.as_ref()).collect();
-    assert_eq!(names, ["graphs", "graph"]);
+    assert_eq!(names, ["submit", "fail", "cancel"]);
+    let submitted = mcp_call(&a_client, "submit", json!({"result": "a 的结果"})).await;
+    assert_ne!(
+        submitted.is_error,
+        Some(true),
+        "提交应成功：{}",
+        result_text(&submitted)
+    );
+    let submitted: Value = serde_json::from_str(result_text(&submitted)).unwrap();
+    assert_eq!(submitted["node"], "a");
+    assert_eq!(submitted["status"], "done");
+    let view = app.snapshot(&graph).await.unwrap();
+    assert_eq!(view.graph.node("a").unwrap().status, NodeStatus::Done);
+    assert_eq!(
+        view.graph.node("a").unwrap().result.as_deref(),
+        Some("a 的结果")
+    );
 
-    // 经 stdio 代理到守护进程调用工具：成功返回 JSON 文本。
-    let created = call_tool(
-        &client,
-        "graphs",
-        serde_json::json!({
-            "op": "create",
-            "args": { "id": "g1", "goal": "完成计划", "criteria": "测试通过" }
-        }),
+    // 另一张图：不能被 b 的凭据或额外参数影响。
+    let other = wr(&app, "create_graph", json!({"goal": "另一个图"})).await;
+    let other_graph = other["graph"].as_str().unwrap().to_string();
+
+    // b 的凭据只能写 b：即使参数里塞了别的图/节点也会被忽略。
+    let b_socket = b_record.endpoint["socket"].as_str().unwrap().to_string();
+    let b_client = connect_unix(Path::new(&b_socket)).await;
+    let submitted = mcp_call(
+        &b_client,
+        "submit",
+        json!({"result": "b 的结果", "graph": other_graph, "node": "goal"}),
     )
     .await;
     assert_ne!(
-        created.is_error,
+        submitted.is_error,
         Some(true),
-        "实际：{}",
-        result_text(&created)
+        "{} ",
+        result_text(&submitted)
     );
-    let created: serde_json::Value =
-        serde_json::from_str(result_text(&created)).expect("create 返回 JSON");
-    assert_eq!(created["id"], "g1");
-    assert_eq!(created["rev"], 2);
+    let submitted: Value = serde_json::from_str(result_text(&submitted)).unwrap();
+    assert_eq!(submitted["node"], "b");
+    let view = app.snapshot(&graph).await.unwrap();
+    assert_eq!(
+        view.graph.node("b").unwrap().result.as_deref(),
+        Some("b 的结果")
+    );
+    assert_eq!(
+        view.graph.node("a").unwrap().result.as_deref(),
+        Some("a 的结果"),
+        "a 不被改动"
+    );
+    let other_view = app.snapshot(&other_graph).await.unwrap();
+    assert_eq!(
+        other_view.graph.node("goal").unwrap().status,
+        NodeStatus::Pending,
+        "另一张图不被改动"
+    );
 
-    let got = call_tool(
-        &client,
-        "graph",
-        serde_json::json!({ "op": "get", "args": { "graph": "g1" } }),
+    // 节点端点只注册三个工具；试图调图工具被拒。
+    let tool = mcp_call(&b_client, "get_graph", json!({"graph": other_graph})).await;
+    assert_eq!(tool.is_error, Some(true));
+    let error: Value = serde_json::from_str(result_text(&tool)).unwrap();
+    assert_eq!(error["error"], "unknown_tool");
+    // 已 done 的节点不能再提交。
+    let again = mcp_call(&b_client, "submit", json!({"result": "第二次"})).await;
+    assert_eq!(again.is_error, Some(true));
+    let error: Value = serde_json::from_str(result_text(&again)).unwrap();
+    assert_eq!(error["error"], "invalid_transition");
+    b_client.cancel().await.unwrap();
+    a_client.cancel().await.unwrap();
+
+    // 作用域凭据的取消会通知远端 A2A 任务。
+    let created2 = wr(&app, "create_graph", json!({"goal": "节点自己取消"})).await;
+    let graph2 = created2["graph"].as_str().unwrap().to_string();
+    let rev2 = created2["rev"].as_u64().unwrap();
+    let rev2 = wr(
+        &app,
+        "supersede_node",
+        json!({"graph": graph2, "rev": rev2, "node": "goal"}),
+    )
+    .await["rev"]
+        .as_u64()
+        .unwrap();
+    let rev2 = wr(
+        &app,
+        "add_node",
+        json!({"graph": graph2, "rev": rev2, "id": "c", "agent": "planner"}),
+    )
+    .await["rev"]
+        .as_u64()
+        .unwrap();
+    let _ = rev2;
+    wr(&app, "run_graph", json!({"graph": graph2})).await;
+    let c_record = {
+        let recorded = recorded.clone();
+        wait_for("c 尝试记录", move || {
+            let recorded = recorded.clone();
+            async move {
+                recorded
+                    .lock()
+                    .await
+                    .iter()
+                    .find(|r| r.node == "c")
+                    .cloned()
+            }
+        })
+        .await
+    };
+    let c_socket = c_record.endpoint["socket"].as_str().unwrap().to_string();
+    let c_client = connect_unix(Path::new(&c_socket)).await;
+    let cancelled = mcp_call(&c_client, "cancel", json!({"note": "节点自己取消"})).await;
+    assert_ne!(
+        cancelled.is_error,
+        Some(true),
+        "取消应成功：{}",
+        result_text(&cancelled)
+    );
+    let view2 = wait_for("c 被取消", || {
+        let app = &app;
+        let id = graph2.clone();
+        async move {
+            let view = app.snapshot(&id).await.ok()?;
+            (view.graph.node("c").map(|n| n.status) == Some(NodeStatus::Cancelled)).then_some(view)
+        }
+    })
+    .await;
+    assert_eq!(
+        view2.graph.node("c").unwrap().note.as_deref(),
+        Some("节点自己取消")
+    );
+    let notified = wait_for("取消通知到假 A2A 任务", || {
+        let cancelled_count = cancelled_count.clone();
+        async move { (cancelled_count.load(Ordering::SeqCst) >= 1).then_some(()) }
+    })
+    .await;
+    let _ = notified;
+    c_client.cancel().await.unwrap();
+
+    app.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn 节点作用域_actor_越权被拒() {
+    let mut graph = Graph::new("g", "目标", "验收");
+    let system = Actor::system();
+    let rev = graph.rev;
+    graph
+        .apply(
+            &system,
+            rev,
+            WriteOp::AddAgent {
+                agent: Agent {
+                    id: "w".into(),
+                    role: Role::Worker,
+                    card_url: String::new(),
+                },
+            },
+        )
+        .unwrap();
+    for id in ["a", "b"] {
+        let rev = graph.rev;
+        graph
+            .apply(
+                &system,
+                rev,
+                WriteOp::AddNode {
+                    node: Box::new(khala::graph::Node {
+                        id: id.into(),
+                        title: id.into(),
+                        agent: "w".into(),
+                        payload: String::new(),
+                        needs: Vec::new(),
+                        context: Vec::new(),
+                        status: NodeStatus::Pending,
+                        result: None,
+                        note: None,
+                        usage: Usage::default(),
+                    }),
+                },
+            )
+            .unwrap();
+    }
+    // 绑定到 b 的节点作用域不能操作 a 或改图结构。
+    let actor_b = Actor::node("w", Role::Worker, "b");
+    let rev = graph.rev;
+    graph
+        .apply(&actor_b, rev, WriteOp::Claim { node: "a".into() })
+        .expect_err("不能领取别的节点");
+    let rev = graph.rev;
+    graph
+        .apply(
+            &actor_b,
+            rev,
+            WriteOp::Submit {
+                node: "a".into(),
+                result: "越权".into(),
+                usage: Usage::default(),
+            },
+        )
+        .expect_err("不能提交别的节点");
+    let rev = graph.rev;
+    graph
+        .apply(
+            &actor_b,
+            rev,
+            WriteOp::AddNode {
+                node: Box::new(khala::graph::Node {
+                    id: "x".into(),
+                    title: String::new(),
+                    agent: "w".into(),
+                    payload: String::new(),
+                    needs: Vec::new(),
+                    context: Vec::new(),
+                    status: NodeStatus::Pending,
+                    result: None,
+                    note: None,
+                    usage: Usage::default(),
+                }),
+            },
+        )
+        .expect_err("节点作用域不能改图结构");
+    // 只带 agent 不绑定节点的发起者也被拒。
+    let actor_agent = Actor::agent("w", Role::Worker);
+    let rev = graph.rev;
+    graph
+        .apply(&actor_agent, rev, WriteOp::Claim { node: "b".into() })
+        .expect_err("未绑定节点不能写");
+}
+
+#[tokio::test]
+async fn 外部取消在飞节点会通知_a2a_任务() {
+    let dir = TempDir::new("cancel");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let cancelled_count = Arc::new(AtomicUsize::new(0));
+    let dispatch: NodeDispatcher = {
+        let recorded = recorded.clone();
+        let cancelled_count = cancelled_count.clone();
+        Arc::new(move |task| {
+            let recorded = recorded.clone();
+            let cancelled_count = cancelled_count.clone();
+            Box::pin(async move {
+                recorded.lock().await.push(record_task(&task));
+                tokio::select! {
+                    _ = task.cancel.cancelled() => {
+                        cancelled_count.fetch_add(1, Ordering::SeqCst);
+                        DispatchOutcome::Cancelled { usage: Usage::default() }
+                    }
+                    _ = std::future::pending::<()>() => unreachable!(),
+                }
+            })
+        })
+    };
+    let app = App::new(base_config(&dir.0), base_khala(&dir.0), dispatch)
+        .await
+        .expect("构造 App 失败");
+    let created = wr(&app, "create_graph", json!({"goal": "取消测试"})).await;
+    let graph = created["graph"].as_str().unwrap().to_string();
+    wr(&app, "run_graph", json!({"graph": graph})).await;
+    let recorded_clone = recorded.clone();
+    wait_for("节点开始执行", move || {
+        let recorded = recorded_clone.clone();
+        async move { (!recorded.lock().await.is_empty()).then_some(()) }
+    })
+    .await;
+    let view = app.snapshot(&graph).await.unwrap();
+    assert_eq!(view.graph.node("goal").unwrap().status, NodeStatus::Running);
+    let rev = view.graph.rev;
+    wr(
+        &app,
+        "cancel_node",
+        json!({"graph": graph, "rev": rev, "node": "goal", "note": "手动取消"}),
     )
     .await;
-    assert_ne!(got.is_error, Some(true), "实际：{}", result_text(&got));
-    let graph: serde_json::Value = serde_json::from_str(result_text(&got)).expect("get 返回 JSON");
-    assert_eq!(graph["id"], "g1");
-    assert_eq!(graph["rev"], 2);
-    assert_eq!(graph["nodes"][0]["id"], "goal");
+    let view = wait_for("节点被取消", || {
+        let app = &app;
+        let graph = graph.clone();
+        async move {
+            let view = app.snapshot(&graph).await.ok()?;
+            (view.graph.node("goal").map(|n| n.status) == Some(NodeStatus::Cancelled))
+                .then_some(view)
+        }
+    })
+    .await;
+    assert_eq!(
+        view.graph.node("goal").unwrap().note.as_deref(),
+        Some("手动取消")
+    );
+    let cancelled_count_clone = cancelled_count.clone();
+    wait_for("取消通知到假 A2A 任务", move || {
+        let cancelled_count = cancelled_count_clone.clone();
+        async move { (cancelled_count.load(Ordering::SeqCst) >= 1).then_some(()) }
+    })
+    .await;
+    app.shutdown_all().await;
+}
 
-    let listed = call_tool(
-        &client,
-        "graphs",
-        serde_json::json!({ "op": "list", "args": {} }),
+#[tokio::test]
+async fn sqlite_独立库落盘与重启读回() {
+    let dir = TempDir::new("persist");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let config = base_config(&dir.0);
+    let khala_config = base_khala(&dir.0);
+    let app = App::new(
+        config.clone(),
+        khala_config.clone(),
+        immediate_dispatcher(recorded.clone()),
+    )
+    .await
+    .expect("构造 App 失败");
+
+    let created = wr(
+        &app,
+        "create_graph",
+        json!({"goal": "持久化", "criteria": "重启后还在"}),
     )
     .await;
-    let listed: serde_json::Value =
-        serde_json::from_str(result_text(&listed)).expect("list 返回 JSON");
-    assert_eq!(listed["graphs"][0]["id"], "g1");
+    let graph = created["graph"].as_str().unwrap().to_string();
+    let rev = created["rev"].as_u64().unwrap();
+    let rev = wr(
+        &app,
+        "add_node",
+        json!({"graph": graph, "rev": rev, "id": "t1", "agent": "planner", "needs": ["goal"]}),
+    )
+    .await["rev"]
+        .as_u64()
+        .unwrap();
+    let _ = rev;
+    wr(&app, "run_graph", json!({"graph": graph})).await;
+    let graph_id = graph.clone();
+    wait_for("节点全部完成", || {
+        let app = &app;
+        let graph_id = graph_id.clone();
+        async move {
+            let view = app.snapshot(&graph_id).await.ok()?;
+            let all_done = view
+                .graph
+                .nodes
+                .iter()
+                .all(|node| node.status == NodeStatus::Done);
+            (all_done && view.in_flight == 0 && !view.running).then_some(())
+        }
+    })
+    .await;
 
-    // 版本冲突：错误是工具结果文本里的错误码，且带当前 rev。
-    let conflict = call_tool(
-        &client,
-        "graph",
-        serde_json::json!({
-            "op": "add_node",
-            "args": { "graph": "g1", "rev": 0, "id": "t1", "agent": "planner" }
+    // 经验：CJK 检索、证据降级、追加式验证与关联。
+    let without_evidence = wr(
+        &app,
+        "write_experience",
+        json!({"question": "rumor 问题", "answer": "没证据"}),
+    )
+    .await;
+    assert_eq!(without_evidence["kind"], "rumor");
+    let experience = wr(
+        &app,
+        "write_experience",
+        json!({
+            "question": "如何配置 khala 的数据库",
+            "answer": "每个模块一个独立 SQLite 库",
+            "evidence": ["docs/research/khala.md"],
+            "scope": {"tool": "khala"},
+            "tags": ["khala", "sqlite"],
+            "confidence": 0.9
         }),
     )
     .await;
-    assert_eq!(conflict.is_error, Some(true));
-    let error: serde_json::Value =
-        serde_json::from_str(result_text(&conflict)).expect("错误返回 JSON");
-    assert_eq!(error["error"], "rev_conflict");
-    assert_eq!(error["rev"], 2);
-
-    // 图不存在也是工具结果错误。
-    let missing = call_tool(
-        &client,
-        "graph",
-        serde_json::json!({ "op": "get", "args": { "graph": "nope" } }),
+    let exp_id = experience["id"].as_str().unwrap().to_string();
+    assert_eq!(experience["kind"], "experience");
+    let found = rd(
+        &app,
+        "search_experiences",
+        json!({"question": "配置数据库", "tags": ["khala"], "scope": {"tool": "khala"}}),
     )
     .await;
-    assert_eq!(missing.is_error, Some(true));
-    let error: serde_json::Value = serde_json::from_str(result_text(&missing)).unwrap();
-    assert_eq!(error["error"], "graph_not_found");
-
-    client.cancel().await.unwrap();
-    serve.kill().await.ok();
-    let _ = serve.wait().await;
-    drop(lines);
-}
-
-#[tokio::test]
-async fn khala_mcp_在守护进程没启动时非零退出并给出提示() {
-    let dir = TempDir::new("down");
-    let socket = dir.0.join("not-running.sock");
-    let config = write_config(&dir.0, &socket);
-
-    let output = tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::process::Command::new(env!("CARGO_BIN_EXE_khala"))
-            .arg("--config")
-            .arg(&config)
-            .arg("mcp")
-            .stdin(Stdio::null())
-            .output(),
+    let hits = found["experiences"].as_array().unwrap();
+    assert!(
+        hits.iter().any(|exp| exp["id"] == exp_id),
+        "CJK 检索应命中：{found}"
+    );
+    let filtered = rd(
+        &app,
+        "search_experiences",
+        json!({"scope": {"tool": "other"}}),
     )
-    .await
-    .expect("khala mcp 超时")
-    .expect("启动 khala mcp 失败");
+    .await;
+    assert_eq!(filtered["experiences"].as_array().unwrap().len(), 0);
+    let verified = wr(
+        &app,
+        "verify_experience",
+        json!({"id": exp_id, "verdict": "corroborate", "note": "复现过"}),
+    )
+    .await;
+    assert_eq!(verified["corroboration_count"], 1);
+    let refuted = wr(
+        &app,
+        "verify_experience",
+        json!({"id": exp_id, "verdict": "refute", "note": "旧版本不适用"}),
+    )
+    .await;
+    assert_eq!(refuted["refutation_count"], 1);
+    assert_eq!(refuted["status"], "disputed");
+    // 带关联的第二条经验，能通过 related_experiences 查到。
+    let linked = wr(
+        &app,
+        "write_experience",
+        json!({
+            "question": "khala 怎么重启",
+            "answer": "重新打开 App 会从 graphs.db 恢复",
+            "evidence": ["tests"],
+            "links": [{"to": exp_id, "relation": "derived_from"}]
+        }),
+    )
+    .await;
+    let linked_id = linked["id"].as_str().unwrap().to_string();
+    let related = rd(&app, "related_experiences", json!({"id": exp_id})).await;
+    assert!(
+        related["related"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["experience"]["id"] == linked_id)
+    );
 
-    assert!(!output.status.success(), "应当非零退出");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("连不上 khala"), "实际: {stderr}");
-    assert!(stderr.contains("khala serve"), "实际: {stderr}");
+    // 方法图。
+    let method = wr(
+        &app,
+        "create_method",
+        json!({"name": "调查方法", "intent": "定位原因", "tags": ["debug"]}),
+    )
+    .await;
+    let method_id = method["id"].as_str().unwrap().to_string();
+    let with_node = wr(
+        &app,
+        "add_method_node",
+        json!({"method": method_id, "id": "step1", "does": "看日志", "check": "日志读完了", "op": "generate"}),
+    )
+    .await;
+    assert_eq!(with_node["nodes"].as_array().unwrap().len(), 1);
+    wr(
+        &app,
+        "update_method_status",
+        json!({"method": method_id, "status": "active"}),
+    )
+    .await;
+    let searched = rd(
+        &app,
+        "search_methods",
+        json!({"op": "generate", "status": "active"}),
+    )
+    .await;
+    assert!(
+        searched["methods"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["id"] == method_id)
+    );
+
+    // 运行图可以引用方法模板；版本缺省取方法当前版本。
+    let by_method = wr(
+        &app,
+        "create_graph",
+        json!({"goal": "按方法跑", "method_id": method_id}),
+    )
+    .await;
+    let by_method_graph = by_method["graph"].as_str().unwrap().to_string();
+    assert_eq!(by_method["method_id"], method_id);
+    assert_eq!(by_method["method_version"], "1");
+    let got_by_method = rd(&app, "get_graph", json!({"graph": by_method_graph})).await;
+    assert_eq!(got_by_method["method_id"], method_id);
+    assert_eq!(got_by_method["method_version"], "1");
+    let missing_method = wr_err(
+        &app,
+        "create_graph",
+        json!({"goal": "不存在的模板", "method_id": "nope"}),
+    )
+    .await;
+    assert_eq!(missing_method.code(), "not_found");
+
+    // 三个独立数据库文件应已落盘。
+    let db_dir = khala_config.db_dir();
+    for name in ["graphs.db", "experiences.db", "methods.db"] {
+        assert!(db_dir.join(name).exists(), "缺少数据库文件 {name}");
+    }
+    app.shutdown_all().await;
+    drop(app);
+
+    // 重开 App：图、经验、方法都从各自的 SQLite 库读回。
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let app = App::new(config, khala_config, immediate_dispatcher(recorded))
+        .await
+        .expect("重启构造 App 失败");
+    let got = rd(&app, "get_graph", json!({"graph": graph})).await;
+    assert_eq!(got["id"], graph);
+    let nodes = got["nodes"].as_array().unwrap();
+    assert!(nodes.iter().all(|node| node["status"] == "done"));
+    assert_eq!(
+        nodes.iter().find(|node| node["id"] == "t1").unwrap()["result"],
+        "结果 t1"
+    );
+    let loaded = app
+        .stores()
+        .experiences
+        .get(&exp_id)
+        .await
+        .unwrap()
+        .expect("经验应读回");
+    assert_eq!(loaded.corroboration_count, 1);
+    assert_eq!(loaded.refutation_count, 1);
+    let search = app
+        .stores()
+        .experiences
+        .search(ExperienceQuery {
+            question: "配置数据库".to_string(),
+            tags: vec!["khala".to_string()],
+            scope: Scope {
+                tool: "khala".to_string(),
+                ..Scope::default()
+            },
+            limit: None,
+        })
+        .await
+        .unwrap();
+    assert!(search.iter().any(|exp| exp.id == exp_id));
+    let loaded_method = app
+        .stores()
+        .methods
+        .get(&method_id)
+        .await
+        .unwrap()
+        .expect("方法应读回");
+    assert_eq!(loaded_method.nodes.len(), 1);
+    assert_eq!(loaded_method.status, khala::store::MethodStatus::Active);
+    app.shutdown_all().await;
 }
 
 #[tokio::test]
-async fn khala_serve_mcp_连不上只警告不崩() {
-    let dir = TempDir::new("mcp-fail");
-    let socket = dir.0.join("khala.sock");
-    let mut config = Config::default();
-    config.daemon.socket_path = socket.display().to_string();
-    config.daemon.graphs_dir = dir.0.join("graphs").display().to_string();
-    config.mcp.servers.push(iris_core::tool::McpConfig {
-        name: "bad".to_string(),
-        command: "/nonexistent/khala-test-mcp".to_string(),
-        ..Default::default()
-    });
-    let config_path = dir.0.join("config.toml");
-    std::fs::write(&config_path, config.to_toml().unwrap()).unwrap();
+async fn 启动恢复把_running_节点标为_interrupted() {
+    let dir = TempDir::new("recover");
+    let config = base_config(&dir.0);
+    let khala = base_khala(&dir.0);
+    let mut graph = Graph::new("g1", "目标", "验收");
+    let system = Actor::system();
+    let rev = graph.rev;
+    graph
+        .apply(
+            &system,
+            rev,
+            WriteOp::AddAgent {
+                agent: Agent {
+                    id: "w".into(),
+                    role: Role::Worker,
+                    card_url: String::new(),
+                },
+            },
+        )
+        .unwrap();
+    let rev = graph.rev;
+    graph
+        .apply(
+            &system,
+            rev,
+            WriteOp::AddNode {
+                node: Box::new(khala::graph::Node {
+                    id: "a".into(),
+                    title: "a".into(),
+                    agent: "w".into(),
+                    payload: String::new(),
+                    needs: Vec::new(),
+                    context: Vec::new(),
+                    status: NodeStatus::Pending,
+                    result: None,
+                    note: None,
+                    usage: Usage::default(),
+                }),
+            },
+        )
+        .unwrap();
+    let rev = graph.rev;
+    graph
+        .apply(&system, rev, WriteOp::Claim { node: "a".into() })
+        .unwrap();
+    let stores = khala::store::Stores::open(&khala.db_dir()).await.unwrap();
+    stores.graphs.save(&graph).await.unwrap();
+    drop(stores);
 
-    let mut serve = tokio::process::Command::new(env!("CARGO_BIN_EXE_khala"))
-        .arg("--config")
-        .arg(&config_path)
-        .arg("serve")
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("启动 khala serve 失败");
-    let mut lines = BufReader::new(serve.stderr.take().unwrap()).lines();
-    let mut saw_warning = false;
-    let mut saw_listening = false;
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while let Some(line) = lines.next_line().await.expect("读 stderr 失败") {
-            if line.contains("警告") && line.contains("bad") {
-                saw_warning = true;
-            }
-            if line.contains("正在监听") {
-                saw_listening = true;
-                break;
-            }
-        }
-    })
-    .await
-    .expect("等 khala serve 启动超时");
-    assert!(saw_warning, "应输出 MCP 连接失败的警告");
-    assert!(saw_listening, "MCP 连不上不应阻止启动");
-    assert!(socket.exists());
-
-    serve.kill().await.ok();
-    let _ = serve.wait().await;
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let app = App::new(config, khala, immediate_dispatcher(recorded))
+        .await
+        .expect("构造 App 失败");
+    let view = app.snapshot("g1").await.unwrap();
+    let node = view.graph.node("a").unwrap();
+    assert_eq!(node.status, NodeStatus::Interrupted);
+    assert_eq!(node.note.as_deref(), Some("上次退出时运行被打断"));
+    let rev = view.graph.rev;
+    wr(
+        &app,
+        "retry_node",
+        json!({"graph": "g1", "rev": rev, "node": "a"}),
+    )
+    .await;
+    let view = app.snapshot("g1").await.unwrap();
+    assert_eq!(view.graph.node("a").unwrap().status, NodeStatus::Pending);
+    app.shutdown_all().await;
 }

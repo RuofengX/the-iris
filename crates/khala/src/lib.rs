@@ -1,10 +1,14 @@
 //! khala：the-iris 的图推理框架。
 //!
-//! 图是一组带角色的节点与依赖边；节点智能体在独立上下文里推理，结果写回图。
-//! 对外通过 MCP 提供 `graphs` 与 `graph` 两个工具：`khala serve` 是守护进程，
-//! `khala mcp` 是 stdio 到 Unix 套接字的薄代理。
+//! 图是一组带角色的节点与依赖边；节点推理经 A2A 交给 infer，结果写回图。
+//! 对外通过 MCP 提供可查询推理图库：读端点（查询）、写端点（图编辑/运行控制/
+//! 经验与方法写入）与每尝试的节点作用域端点。存储为三个独立 SQLite 库
+//! （图谱/经验/方法），图 id 不可枚举且凭图 id 即能编辑。
 //!
-//! 公共抽象（上下文、推理、存储、工具、配置与模型构造）来自 `iris-core`。
+//! 公共基础（取消语义、配置加载）来自 `iris-core`。
 
+pub mod config;
 pub mod daemon;
 pub mod graph;
+pub mod store;
+mod util;

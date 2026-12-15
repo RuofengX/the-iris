@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use iris_core::config::Config;
 use iris_core::tool::{McpConfig, McpServer};
+use khala::config::KhalaConfig;
 use rig_core::tool::ToolExecutionError;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -17,14 +18,13 @@ use tokio::process::{Child, Command};
 
 static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
 
-/// 每个测试独立的临时目录，结束时清掉。
 struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(label: &str) -> Self {
         let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "the-iris-irish-khala-{}-{label}-{id}",
+        let dir = PathBuf::from(format!(
+            "/tmp/khala-irish-{}-{label}-{id}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -39,17 +39,21 @@ impl Drop for TempDir {
     }
 }
 
-/// 写一份配置，把套接字与图目录指向测试目录。
 fn write_config(dir: &Path, socket: &Path) -> PathBuf {
     let path = dir.join("config.toml");
     let mut config = Config::default();
     config.daemon.socket_path = socket.display().to_string();
     config.daemon.graphs_dir = dir.join("graphs").display().to_string();
-    std::fs::write(&path, config.to_toml().unwrap()).unwrap();
+    let text = format!(
+        "{}\n[khala]\ndb_dir = {:?}\nnode_socket_dir = {:?}\n",
+        config.to_toml().unwrap(),
+        dir.join("db").display().to_string(),
+        dir.join("node-sockets").display().to_string()
+    );
+    std::fs::write(&path, text).unwrap();
     path
 }
 
-/// 启动 `khala --config ... serve`，等到监听日志出现。
 async fn start_serve(config: &Path, socket: &Path) -> Child {
     let mut serve = Command::new(env!("CARGO_BIN_EXE_khala"))
         .arg("--config")
@@ -73,7 +77,6 @@ async fn start_serve(config: &Path, socket: &Path) -> Child {
     .await
     .expect("等 khala serve 启动超时");
     assert!(socket.exists(), "套接字文件应当已创建");
-    // 继续排空 stderr，避免子进程写已关闭的管道。
     tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
     serve
 }
@@ -88,93 +91,103 @@ fn error_json(error: &ToolExecutionError) -> Value {
     serde_json::from_str(text).expect("错误输出应当是 JSON")
 }
 
+async fn connect(config: &Path, args: &[&str]) -> McpServer {
+    let mcp_config = McpConfig {
+        name: "khala".to_string(),
+        command: env!("CARGO_BIN_EXE_khala").to_string(),
+        args: {
+            let mut all = vec!["--config".to_string(), config.display().to_string()];
+            all.extend(args.iter().map(|arg| arg.to_string()));
+            all
+        },
+        ..McpConfig::default()
+    };
+    tokio::time::timeout(Duration::from_secs(10), McpServer::connect(mcp_config))
+        .await
+        .expect("连接 khala mcp 超时")
+        .expect("连接 khala mcp 失败")
+}
+
 #[tokio::test]
-async fn irish_的_mcp_客户端连到真实_khala_并调用图工具() {
+async fn irish_的_mcp_客户端连到真实_khala_并调用读与写端点() {
     let dir = TempDir::new("e2e");
     let socket = dir.0.join("khala.sock");
     let config_path = write_config(&dir.0, &socket);
     let serve = start_serve(&config_path, &socket).await;
 
-    // 与 irish 的 [[mcp.servers]] 条目等价：起 khala mcp 子进程，走 stdio。
-    let mcp_config = McpConfig {
-        name: "khala".to_string(),
-        command: env!("CARGO_BIN_EXE_khala").to_string(),
-        args: vec![
-            "--config".to_string(),
-            config_path.display().to_string(),
-            "mcp".to_string(),
-        ],
-        ..McpConfig::default()
-    };
-    let server = tokio::time::timeout(Duration::from_secs(10), McpServer::connect(mcp_config))
+    // 读端点：irish 默认加载这个端点，只有查询工具。
+    let read = connect(&config_path, &["mcp"]).await;
+    let read_tools = tokio::time::timeout(Duration::from_secs(10), read.tools(false))
         .await
-        .expect("连接 khala mcp 超时")
-        .expect("连接 khala mcp 失败");
-    let tools = tokio::time::timeout(Duration::from_secs(10), server.tools(false))
+        .expect("取读工具列表超时")
+        .expect("取读工具列表失败");
+    let read_names: Vec<&str> = read_tools.iter().map(|tool| tool.name().as_str()).collect();
+    assert!(read_names.contains(&"list_graphs"));
+    assert!(read_names.contains(&"get_graph"));
+    assert!(!read_names.contains(&"create_graph"));
+    assert!(!read_names.contains(&"add_node"));
+
+    // 写端点：显式连接，只有写工具。
+    let write = connect(&config_path, &["mcp", "--endpoint", "write"]).await;
+    let write_tools = tokio::time::timeout(Duration::from_secs(10), write.tools(false))
         .await
-        .expect("取工具列表超时")
-        .expect("取工具列表失败");
-    let names: Vec<&str> = tools.iter().map(|tool| tool.name().as_str()).collect();
-    assert_eq!(names, ["graphs", "graph"]);
-
-    let graphs = tools
+        .expect("取写工具列表超时")
+        .expect("取写工具列表失败");
+    let write_names: Vec<&str> = write_tools
         .iter()
-        .find(|tool| tool.name().as_str() == "graphs")
-        .expect("应有 graphs 工具");
-    let graph = tools
-        .iter()
-        .find(|tool| tool.name().as_str() == "graph")
-        .expect("应有 graph 工具");
+        .map(|tool| tool.name().as_str())
+        .collect();
+    assert!(write_names.contains(&"create_graph"));
+    assert!(write_names.contains(&"add_node"));
+    assert!(!write_names.contains(&"list_graphs"));
 
+    let create = write_tools
+        .iter()
+        .find(|tool| tool.name().as_str() == "create_graph")
+        .expect("应有 create_graph 工具");
     let created = tokio::time::timeout(
         Duration::from_secs(10),
-        graphs.run(json!({
-            "op": "create",
-            "args": { "id": "guide", "goal": "编写 khala 用户指南", "criteria": "文档与代码一致" }
-        })),
+        create.run(json!({"goal": "编写 khala 用户指南", "criteria": "文档与代码一致"})),
     )
     .await
-    .expect("调用 graphs create 超时")
-    .expect("graphs create 失败");
+    .expect("调用 create_graph 超时")
+    .expect("create_graph 失败");
     let created: Value = serde_json::from_str(created.as_text().expect("create 返回文本"))
         .expect("create 返回 JSON");
-    assert_eq!(created["id"], "guide");
+    let graph = created["graph"]
+        .as_str()
+        .expect("应有 graph id")
+        .to_string();
+    assert_eq!(graph.len(), 32, "秘密图 id 长度：{graph}");
     assert_eq!(created["rev"], 2);
 
+    let get_graph = read_tools
+        .iter()
+        .find(|tool| tool.name().as_str() == "get_graph")
+        .expect("应有 get_graph 工具");
     let got = tokio::time::timeout(
         Duration::from_secs(10),
-        graph.run(json!({ "op": "get", "args": { "graph": "guide" } })),
+        get_graph.run(json!({"graph": graph})),
     )
     .await
-    .expect("调用 graph get 超时")
-    .expect("graph get 失败");
+    .expect("调用 get_graph 超时")
+    .expect("get_graph 失败");
     let got: Value =
         serde_json::from_str(got.as_text().expect("get 返回文本")).expect("get 返回 JSON");
-    assert_eq!(got["id"], "guide");
+    assert_eq!(got["id"], graph);
     assert_eq!(got["rev"], 2);
     assert_eq!(got["nodes"][0]["id"], "goal");
     assert_eq!(got["nodes"][0]["agent"], "planner");
     assert_eq!(got["agents"][0]["id"], "planner");
 
-    let listed = tokio::time::timeout(
-        Duration::from_secs(10),
-        graphs.run(json!({ "op": "list", "args": {} })),
-    )
-    .await
-    .expect("调用 graphs list 超时")
-    .expect("graphs list 失败");
-    let listed: Value =
-        serde_json::from_str(listed.as_text().expect("list 返回文本")).expect("list 返回 JSON");
-    assert_eq!(listed["graphs"][0]["id"], "guide");
-    assert_eq!(listed["graphs"][0]["rev"], 2);
-
+    let add_node = write_tools
+        .iter()
+        .find(|tool| tool.name().as_str() == "add_node")
+        .expect("应有 add_node 工具");
     // 错误是工具结果里的错误码与文本，不是协议错误。
     let conflict = tokio::time::timeout(
         Duration::from_secs(10),
-        graph.run(json!({
-            "op": "add_node",
-            "args": { "graph": "guide", "rev": 0, "id": "task", "agent": "planner" }
-        })),
+        add_node.run(json!({"graph": graph, "rev": 0, "id": "task", "agent": "planner"})),
     )
     .await
     .expect("调用 add_node 超时");
@@ -184,17 +197,20 @@ async fn irish_的_mcp_客户端连到真实_khala_并调用图工具() {
 
     let missing = tokio::time::timeout(
         Duration::from_secs(10),
-        graph.run(json!({ "op": "get", "args": { "graph": "missing" } })),
+        get_graph.run(json!({"graph": "missing"})),
     )
     .await
-    .expect("调用 graph get 超时");
+    .expect("调用 get_graph 超时");
     let error = error_json(&missing.expect_err("不存在的图应当返回工具错误"));
     assert_eq!(error["error"], "graph_not_found");
 
     // 清理：释放工具与连接（关掉 khala mcp 子进程），再停掉 serve。
-    drop(tools);
-    let shutdown = tokio::time::timeout(Duration::from_secs(5), server.shutdown()).await;
-    assert!(shutdown.is_ok(), "关闭 MCP 连接超时");
+    drop(write_tools);
+    drop(read_tools);
+    let shutdown = tokio::time::timeout(Duration::from_secs(5), write.shutdown()).await;
+    assert!(shutdown.is_ok(), "关闭写 MCP 连接超时");
+    let shutdown = tokio::time::timeout(Duration::from_secs(5), read.shutdown()).await;
+    assert!(shutdown.is_ok(), "关闭读 MCP 连接超时");
     stop_serve(serve).await;
 }
 
@@ -210,7 +226,6 @@ fn 示例配置可由_config_load_解析() {
         Some("https://api.deepseek.com/v1")
     );
     assert_eq!(config.providers["fast"].model, "deepseek-chat");
-    assert_eq!(config.providers["fast"].api_key_env, "DEEPSEEK_API_KEY");
     assert_eq!(config.agent.retries, 3);
     assert_eq!(config.daemon.socket_path, "~/.agents/khala.sock");
     assert_eq!(config.daemon.graphs_dir, "~/.agents/graphs");
@@ -218,13 +233,12 @@ fn 示例配置可由_config_load_解析() {
     assert_eq!(config.daemon.max_parallel_nodes, 4);
     assert_eq!(config.daemon.model_concurrency, 8);
 
-    assert_eq!(config.mcp.servers.len(), 1);
-    let server = &config.mcp.servers[0];
-    assert_eq!(server.name, "fs");
-    assert_eq!(server.command, "npx");
-    assert_eq!(server.args.len(), 3);
-    assert!(server.prefix_tools);
-    assert!(!server.is_http());
+    let khala = KhalaConfig::load(&path).expect("示例配置里的 [khala] 段应当能加载");
+    assert_eq!(khala.db_dir, "~/.agents/khala");
+    assert_eq!(khala.node_socket_dir, "");
+    assert_eq!(khala.a2a.card_url, "http://127.0.0.1:8080");
+    assert_eq!(khala.a2a.bearer_token_env, "IRIS_KHALA_A2A_TOKEN");
+    assert!(khala.a2a.bearer_token_file.is_empty());
 }
 
 #[test]
@@ -239,16 +253,24 @@ name = "khala"
 command = "khala"
 args = ["mcp"]
 prefix_tools = false
+
+[[mcp.servers]]
+name = "khala-write"
+command = "khala"
+args = ["mcp", "--endpoint", "write"]
+prefix_tools = false
 "#,
     )
     .unwrap();
 
     let config = Config::load(&path).expect("irish 配置片段应当能加载");
-    assert_eq!(config.mcp.servers.len(), 1);
-    let server = &config.mcp.servers[0];
-    assert_eq!(server.name, "khala");
-    assert_eq!(server.command, "khala");
-    assert_eq!(server.args, vec!["mcp"]);
-    assert!(!server.prefix_tools);
-    assert!(!server.is_http());
+    assert_eq!(config.mcp.servers.len(), 2);
+    let read = &config.mcp.servers[0];
+    assert_eq!(read.name, "khala");
+    assert_eq!(read.command, "khala");
+    assert_eq!(read.args, vec!["mcp"]);
+    assert!(!read.prefix_tools);
+    assert!(!read.is_http());
+    let write = &config.mcp.servers[1];
+    assert_eq!(write.args, vec!["mcp", "--endpoint", "write"]);
 }

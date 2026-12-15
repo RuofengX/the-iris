@@ -1,27 +1,23 @@
 //! 每图会话任务与会话句柄。
 //!
-//! 每张图一个 tokio 任务，独占 `Graph` / `Executor`；外部请求、节点工具写图
-//! 与节点结果都通过消息通道交给它串行处理。节点在飞时图任务仍能在 `select!`
-//! 里响应外部读写，不会被 `run`/`step` 的长等待阻塞。
+//! 每张图一个 tokio 任务，独占 `Graph` / `Executor`；外部请求、节点工具写图与节点
+//! 结果都通过消息通道交给它串行处理。节点在飞时图任务仍能在 `select!` 里响应
+//! 外部读写，不会被 `run`/`step` 的长等待阻塞。
 //!
-//! 外部 MCP 客户端等同 `Actor::system()`；节点工具拿 [`GraphHandle`] 发命令，
-//! 走同一套版本检查、权限检查与落盘。
+//! 外部 MCP 写端点等同 `Actor::system()`；节点作用域工具拿 [`GraphHandle`] 发命令，
+//! 走同一套版本检查、权限检查与 SQLite 保存。
 
-use std::future::Future;
-use std::path::PathBuf;
-use std::pin::Pin;
 use std::sync::Arc;
 
 use rig_core::completion::Usage;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::graph::{
-    Actor, Applied, Executor, ExecutorConfig, Graph, GraphError, NodeOutcome, Report, SaveFn,
-    ToolsFactory, TryModelFactory, WriteOp, no_tools,
+    Actor, Applied, AttemptBinder, Executor, ExecutorConfig, Graph, NodeDispatcher, NodeOutcome,
+    Report, SaveFn, WriteOp, add_usage,
 };
 
 use super::error::OpError;
-use super::storage;
 
 /// 会话快照：图本身加上调度状态。
 #[derive(Debug, Clone)]
@@ -55,30 +51,6 @@ pub struct StepReport {
     pub rev: u64,
 }
 
-/// 按图构造节点工具工厂时拿到的上下文。
-///
-/// [`super::graph_tools`] 在这里按 `graph_id` 与 `graph`（写回通道）构造
-/// `ToolsFactory`；返回的工厂按 `Agent` 的角色与 `Agent.tools` 白名单过滤。
-/// 工具内部需要写图时用 `context.graph.write(...)`，不要直接碰图锁。
-#[derive(Clone)]
-pub struct NodeToolsContext {
-    /// 图 id。
-    pub graph_id: String,
-    /// 图会话句柄：发写命令 / 读快照都走消息通道。
-    pub graph: GraphHandle,
-}
-
-/// 按图构造节点工具集的工厂。
-///
-/// 空实现是 [`no_graph_tools`]：不给节点任何工具；真实入口用
-/// [`super::graph_tools`] 给角色 `graph` 工具并按白名单挂外部工具与外壳。
-pub type GraphToolsFactory = Arc<dyn Fn(&NodeToolsContext) -> ToolsFactory + Send + Sync>;
-
-/// 空的按图工具工厂：每张图都不给节点工具。测试与占位用。
-pub fn no_graph_tools() -> GraphToolsFactory {
-    Arc::new(|_context: &NodeToolsContext| no_tools())
-}
-
 /// 发给图会话任务的请求。
 enum GraphRequest {
     Write {
@@ -105,8 +77,6 @@ enum GraphRequest {
 }
 
 /// 图会话句柄：可克隆，发给外部请求处理、注册表与节点工具。
-///
-/// 所有方法都是发一条消息给图任务并等回复；不会直接持图锁。
 #[derive(Clone)]
 pub struct GraphHandle {
     id: String,
@@ -188,32 +158,23 @@ impl GraphHandle {
 }
 
 /// 启动一张图的会话任务。
+///
+/// `make_binder` 在句柄建好后被调用，用来创建绑定到该图的节点作用域绑定器。
 pub(crate) fn spawn_session(
     graph: Graph,
-    dir: PathBuf,
-    config: ExecutorConfig,
-    model: TryModelFactory,
-    tools_factory: GraphToolsFactory,
+    mut config: ExecutorConfig,
+    dispatch: NodeDispatcher,
+    save: SaveFn,
+    make_binder: Box<dyn FnOnce(GraphHandle) -> Arc<dyn AttemptBinder> + Send>,
 ) -> GraphHandle {
-    let save_dir = dir.clone();
-    let save: SaveFn = Arc::new(
-        move |graph: Graph| -> Pin<Box<dyn Future<Output = Result<(), GraphError>> + Send>> {
-            let dir = save_dir.clone();
-            Box::pin(async move { storage::save_graph(&dir, &graph).await })
-        },
-    );
-
     let (req_tx, req_rx) = mpsc::unbounded_channel::<GraphRequest>();
     let (outcome_tx, outcome_rx) = mpsc::unbounded_channel();
     let handle = GraphHandle {
         id: graph.id.clone(),
         tx: req_tx,
     };
-    let tools = tools_factory(&NodeToolsContext {
-        graph_id: graph.id.clone(),
-        graph: handle.clone(),
-    });
-    let executor = Executor::new_fallible(graph, config, model, tools, save);
+    config.attempts = make_binder(handle.clone());
+    let executor = Executor::new(graph, config, dispatch, save);
     tokio::spawn(session_loop(executor, req_rx, outcome_tx, outcome_rx));
     handle
 }
@@ -225,9 +186,6 @@ struct StepState {
 }
 
 /// 会话循环收到的事件。
-///
-/// 先在 `select!` 里只产出事件，再在循环体里借用 `executor` 与 `outcomes`，
-/// 避免 select 分支的借用冲突（关闭时要读结果通道）。
 enum SessionEvent {
     Request(Option<GraphRequest>),
     Outcome(Option<Box<NodeOutcome>>),
@@ -264,17 +222,14 @@ async fn session_loop(
     let mut state = SessionState::new();
     let mut closed = false;
     loop {
-        // 自动推进：尽量填满每图并行槽位。
         if state.auto && !state.paused {
             let slots = executor.max_parallel().saturating_sub(state.in_flight);
             if slots > 0 {
                 let (started, error) = executor.start_frontier(slots, &outcome_tx).await;
-                // 先把已启动节点计入在飞，再处理错误，保证 in_flight 不丢。
                 state.in_flight += started.len();
                 if let Some(error) = error {
                     eprintln!("khala：启动节点失败：{error}");
                     state.last_error = Some(error.to_string());
-                    // 自动推进遇错停止，不再继续起新节点。
                     state.auto = false;
                 }
             }
@@ -283,7 +238,6 @@ async fn session_loop(
             }
         }
 
-        // step 等到图静止再返回。
         if state.in_flight == 0
             && let Some(step) = state.step.take()
         {
@@ -328,7 +282,7 @@ async fn session_loop(
                             step.report.done.extend(report.done);
                             step.report.failed.extend(report.failed);
                             step.report.cancelled.extend(report.cancelled);
-                            step.report.usage += report.usage;
+                            add_usage(&mut step.report.usage, report.usage);
                         }
                     }
                     Err(error) => {
@@ -342,8 +296,6 @@ async fn session_loop(
             }
         }
     }
-    // 请求通道关闭等未显式 shutdown 的退出路径：取消在飞节点并等任务退出，
-    // 避免磁盘上留下 running。显式 Shutdown 已收尾，不再重复。
     if !closed {
         executor.shutdown(&mut outcomes).await;
     }
@@ -365,9 +317,18 @@ async fn handle_request(
             reply,
         } => {
             let is_finish = matches!(op.as_ref(), WriteOp::Finish);
+            let cancel_node = match op.as_ref() {
+                WriteOp::Cancel { node, .. } => Some(node.clone()),
+                _ => None,
+            };
             let result = check_and_write(executor, &actor, rev, *op).await;
-            if result.is_ok() && is_finish {
-                state.auto = false;
+            if result.is_ok() {
+                if is_finish {
+                    state.auto = false;
+                }
+                if let Some(node) = cancel_node {
+                    executor.cancel_node(&node);
+                }
             }
             let _ = reply.send(result);
             false
@@ -421,7 +382,6 @@ async fn handle_request(
             let slots = executor.max_parallel().saturating_sub(state.in_flight);
             state.last_error = None;
             let (started, error) = executor.start_frontier(slots, outcome_tx).await;
-            // 先把已启动节点计入在飞，再处理错误。
             state.in_flight += started.len();
             if let Some(error) = error {
                 state.last_error = Some(error.to_string());
@@ -449,8 +409,6 @@ async fn handle_request(
         }
         GraphRequest::Shutdown { reply } => {
             state.auto = false;
-            // 先在飞节点取消/等结果或 abort 并落盘，完成后再回复，
-            // 保证 close/delete 返回时不会再有后台任务写文件。
             executor.shutdown(outcomes).await;
             state.in_flight = 0;
             if let Some(reply) = reply {
@@ -461,7 +419,6 @@ async fn handle_request(
     }
 }
 
-/// 把写操作交给执行器：版本、结束状态、单图上限与落盘都在图核心/执行器统一处理。
 async fn check_and_write(
     executor: &mut Executor,
     actor: &Actor,

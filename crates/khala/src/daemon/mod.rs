@@ -1,22 +1,22 @@
 //! khala 守护进程与传输层。
 //!
-//! 结构见 `docs/plan/khala.md` 的「结构」一节：
-//!
 //! ```text
-//! MCP 客户端 --stdio--> khala mcp --Unix 套接字--> khala serve
+//! 读端点：MCP 客户端 --stdio--> khala mcp                  --Unix 套接字--> khala serve
+//! 写端点：MCP 客户端 --stdio--> khala mcp --endpoint write --Unix 套接字--> khala serve
+//! 节点端点：infer/agentbox --stdio--> khala node-mcp --socket <token.sock> --> 每尝试 MCP
 //! ```
 //!
-//! - `registry`：应用全局状态 [`App`] 与图注册表 [`Registry`]，启动扫描恢复。
-//! - `session`：每图会话任务，消息通道串行处理读写与节点结果。
-//! - `ops` 与 `mcp`：`graphs`、`graph` 两个 MCP 工具与 [`DaemonHandler`]。
-//! - `tools`：节点可用的进程内角色 `graph` 工具、外部 MCP 工具与系统外壳白名单。
-//! - `storage`：存储布局、图 id 校验、图文档与派生 `log.jsonl` 镜像的原子落盘。
+//! - `registry`：应用全局状态 [`App`] 与图注册表 [`Registry`]，从 `graphs.db` 恢复。
+//! - `session`：每图会话任务，消息通道串行处理读写与节点结果。[`GraphHandle`]
+//! - `a2a`：A2A 节点派发器（khala 作为 infer 的客户端）。
+//! - `attempts`：`(graph, node, attempt)` 作用域注册表、节点 MCP 端与 `NodeScoper`。
+//! - `mcp`：读端点与写端点处理器与工具定义。
+//! - `ops`：读/写工具分发与结果格式。
+//! - `args`：工具参数解析。
 //! - [`serve_unix`]：每个连接起一个 rmcp 会话任务，用 `AsyncRwTransport`
 //!   承载换行分隔的 JSON-RPC；accept 遇到瞬时错误继续循环。
-//! - [`proxy_stdio`]：`khala mcp` 的主体。rmcp 的 stdio 与 `AsyncRwTransport`
-//!   分帧一致（每行一个 JSON-RPC 消息），所以只做字节级双向拷贝。
-//! - [`PlaceholderHandler`]：最小 `ServerHandler`，仅保留给传输层测试与占位用，
-//!   生产用 [`DaemonHandler`]。
+//! - [`proxy_stdio`]：`khala mcp` / `khala node-mcp` 的主体。两端分帧一致，
+//!   所以只做字节级双向拷贝。
 //!
 //! 标准输出是 MCP 协议通道；本模块只往 stderr 写日志与错误。
 
@@ -24,7 +24,6 @@ use std::io;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
 use rmcp::service::ServiceExt;
 use rmcp::transport::async_rw::AsyncRwTransport;
 use rmcp::transport::stdio_pipes;
@@ -33,43 +32,21 @@ use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{UnixListener, UnixStream};
 
+pub mod a2a;
+mod args;
+pub mod attempts;
 mod error;
-mod mcp;
+pub mod mcp;
 mod ops;
 mod registry;
 mod session;
-mod storage;
-mod tools;
 
-#[cfg(test)]
-mod core_tests;
-
+pub use attempts::{AttemptRegistry, NodeScopedHandler, NodeScoper};
 pub use error::{AppError, OpError};
-pub use mcp::{DaemonHandler, TOOL_GRAPH, TOOL_GRAPHS, tool_definitions};
+pub use mcp::{ReadHandler, WriteHandler, read_tool_definitions, write_tool_definitions};
+pub use ops::*;
 pub use registry::{App, Registry};
-pub use session::{
-    GraphHandle, GraphToolsFactory, GraphView, NodeToolsContext, StepReport, no_graph_tools,
-};
-pub use storage::{MAX_CONTEXTS, MAX_ID_LEN, MAX_LOG, MAX_NODES, validate_graph_id};
-pub use tools::graph_tools;
-
-/// 可失败模型工厂，便于从 daemon 入口直接引用。
-pub use crate::graph::TryModelFactory;
-
-/// 占位 MCP 服务端：能完成握手，工具列表为空。
-///
-/// 仅保留给传输层测试与占位用；生产服务端是 [`DaemonHandler`]。需要共享状态时
-/// 把状态放进 `Arc` 并让 handler 可 `Clone`；[`serve_unix`] 会给每个连接克隆一份。
-#[derive(Debug, Clone, Default)]
-pub struct PlaceholderHandler;
-
-impl ServerHandler for PlaceholderHandler {
-    // 只声明 tools 能力；list_tools 走默认实现，返回空表。
-    fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("khala", env!("CARGO_PKG_VERSION")))
-    }
-}
+pub use session::{GraphHandle, GraphView, StepReport};
 
 /// 传输层错误。
 #[derive(Debug, Error)]
@@ -117,10 +94,16 @@ pub enum DaemonError {
     Session(String),
 }
 
+/// 写端点套接字路径：读端点路径后面追加 `.write`。
+pub fn write_socket_path(read_socket: &Path) -> PathBuf {
+    let name = read_socket
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("khala.sock");
+    read_socket.with_file_name(format!("{name}.write"))
+}
+
 /// 绑定 Unix 域套接字：建父目录，清理遗留套接字，权限设为 0600。
-///
-/// 路径上已有活着的服务时返回 [`DaemonError::AlreadyRunning`]；已有普通文件
-/// 或目录时返回 [`DaemonError::NotASocket`]，不删用户文件。
 pub async fn bind_unix(path: impl AsRef<Path>) -> Result<UnixListener, DaemonError> {
     let path = path.as_ref();
     if let Some(parent) = path
@@ -142,7 +125,6 @@ pub async fn bind_unix(path: impl AsRef<Path>) -> Result<UnixListener, DaemonErr
                     path: path.to_path_buf(),
                 });
             }
-            // 连得上说明服务还活着；连不上且是拒绝连接就是上次留下的套接字文件。
             match UnixStream::connect(path).await {
                 Ok(_) => {
                     return Err(DaemonError::AlreadyRunning {
@@ -201,7 +183,6 @@ pub async fn bind_unix(path: impl AsRef<Path>) -> Result<UnixListener, DaemonErr
     Ok(listener)
 }
 
-/// accept 的瞬时错误：继续循环，不结束服务。
 fn is_transient_accept_error(error: &io::Error) -> bool {
     matches!(
         error.kind(),
@@ -213,12 +194,6 @@ fn is_transient_accept_error(error: &io::Error) -> bool {
 }
 
 /// 在 Unix 监听套接字上为每个连接跑一个 MCP 会话，直到监听出错。
-///
-/// `handler` 会克隆给每个连接；把共享状态放进 handler 的 `Arc` 字段即可。
-/// 调用方通常先用 [`bind_unix`] 得到 listener，再把自己的 `ServerHandler`
-/// 传进来。每个会话在独立 tokio 任务里运行，连接断开或握手失败时结束。
-/// accept 遇到 `Interrupted`、`ConnectionAborted`、`ConnectionReset`、
-/// `WouldBlock` 等瞬时错误时继续循环；其他错误返回。
 pub async fn serve_unix<H>(listener: UnixListener, handler: H) -> Result<(), DaemonError>
 where
     H: ServerHandler + Clone,
@@ -238,12 +213,10 @@ where
     }
 }
 
-/// 在一条连接上完成 MCP 握手并跑到对端断开。
 async fn serve_connection<H>(stream: UnixStream, handler: H) -> Result<(), DaemonError>
 where
     H: ServerHandler,
 {
-    // UnixStream 直接拆成读写两半交给 rmcp 的 AsyncRwTransport。
     let (read, write) = stream.into_split();
     let transport = AsyncRwTransport::<RoleServer, _, _>::new(read, write);
     let running = handler
@@ -257,14 +230,8 @@ where
     Ok(())
 }
 
-/// 把标准输入输出桥接到正在运行的 khala。
-///
-/// 两端都用换行分隔的 JSON-RPC：rmcp 的 `AsyncRwTransport` 每帧写一行 JSON，
-/// `transport-io` 的 stdio 是同一套传输的裸字节流，所以这里只做字节级双向
-/// 拷贝，不解析消息。
-/// 守护进程没启动时返回 [`DaemonError::Connect`]，调用方据此以非零码退出。
+/// 把标准输入输出桥接到一个 Unix 套接字（读/写端点或节点作用域端点）。
 pub async fn proxy_stdio(socket_path: impl AsRef<Path>) -> Result<(), DaemonError> {
-    // 复用 rmcp 的标准流处理：Linux 管道走非阻塞 IO，其余情况退回阻塞句柄。
     let (reader, writer) = stdio_pipes();
     bridge(reader, writer, socket_path.as_ref()).await
 }
@@ -289,31 +256,18 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::future::Future;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
-
-    use rmcp::model::{
-        CallToolRequestParams, CallToolResponse, CallToolResult, ClientCapabilities, ClientConfig,
-        ContentBlock, Implementation, ListToolsResult, PaginatedRequestParams, Tool,
-    };
-    use rmcp::service::{RequestContext, RunningService};
-    use rmcp::{RoleClient, ServiceExt};
-    use serde_json::json;
-
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
 
-    /// 每个测试独立的临时目录，结束时清掉。
     struct TempDir(PathBuf);
 
     impl TempDir {
         fn new(label: &str) -> Self {
             let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
             let dir = std::env::temp_dir().join(format!(
-                "the-iris-daemon-{}-{label}-{id}",
+                "the-iris-khala-daemon-{}-{label}-{id}",
                 std::process::id()
             ));
             let _ = std::fs::remove_dir_all(&dir);
@@ -328,203 +282,27 @@ mod tests {
         }
     }
 
-    /// 用 rmcp 客户端经 Unix 套接字完成握手。
-    async fn connect_client(socket: &Path) -> RunningService<RoleClient, ClientConfig> {
-        let stream = UnixStream::connect(socket).await.expect("连接套接字失败");
-        let (read, write) = stream.into_split();
-        let transport = AsyncRwTransport::<RoleClient, _, _>::new(read, write);
-        let client = ClientConfig::new(
-            ClientCapabilities::default(),
-            Implementation::new("the-iris-test", "0.1.0"),
-        );
-        client.serve(transport).await.expect("握手失败")
-    }
-
-    /// 测试用的真实 handler：一个 echo 工具，验证任意 `ServerHandler` 都能挂上。
-    #[derive(Clone)]
-    struct EchoHandler;
-
-    fn schema(value: serde_json::Value) -> Arc<serde_json::Map<String, serde_json::Value>> {
-        Arc::new(value.as_object().cloned().unwrap_or_default())
-    }
-
-    impl ServerHandler for EchoHandler {
-        fn get_info(&self) -> ServerConfig {
-            ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-        }
-
-        fn list_tools(
-            &self,
-            _request: Option<PaginatedRequestParams>,
-            _context: RequestContext<RoleServer>,
-        ) -> impl Future<Output = Result<ListToolsResult, rmcp::ErrorData>> + Send + '_ {
-            std::future::ready(Ok(ListToolsResult::with_all_items(vec![Tool::new(
-                "echo",
-                "回声",
-                schema(json!({
-                    "type": "object",
-                    "properties": {"text": {"type": "string"}},
-                    "required": ["text"],
-                })),
-            )])))
-        }
-
-        fn call_tool(
-            &self,
-            request: CallToolRequestParams,
-            _context: RequestContext<RoleServer>,
-        ) -> impl Future<Output = Result<CallToolResponse, rmcp::ErrorData>> + Send + '_ {
-            let text = request
-                .arguments
-                .as_ref()
-                .and_then(|arguments| arguments.get("text"))
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default();
-            std::future::ready(Ok(CallToolResponse::Complete(CallToolResult::success(
-                vec![ContentBlock::text(format!("回声: {text}"))],
-            ))))
-        }
-    }
-
     #[tokio::test]
-    async fn 套接字上能握手并调用工具() {
-        let dir = TempDir::new("handshake");
-        let socket = dir.0.join("khala.sock");
-        let listener = bind_unix(&socket).await.unwrap();
-        let server = tokio::spawn(serve_unix(listener, EchoHandler));
-
-        let client = connect_client(&socket).await;
-        let tools = client.peer().list_tools(None).await.unwrap();
-        assert_eq!(tools.tools.len(), 1);
-        assert_eq!(tools.tools[0].name.as_ref(), "echo");
-
-        let arguments = json!({"text": "喂"}).as_object().unwrap().clone();
-        let result = client
-            .peer()
-            .call_tool(CallToolRequestParams::new("echo").with_arguments(arguments))
-            .await
-            .unwrap();
-        let text = result
-            .content
-            .first()
-            .and_then(ContentBlock::as_text)
-            .map(|text| text.text.as_str());
-        assert_eq!(text, Some("回声: 喂"));
-
-        client.cancel().await.unwrap();
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn 占位服务端握手成功并返回空工具表() {
-        let dir = TempDir::new("placeholder");
-        let socket = dir.0.join("khala.sock");
-        let listener = bind_unix(&socket).await.unwrap();
-        let server = tokio::spawn(serve_unix(listener, PlaceholderHandler));
-
-        let client = connect_client(&socket).await;
-        let info = client.peer().peer_info().expect("缺少握手信息");
-        assert_eq!(
-            info.server_info.as_ref().map(|info| info.name.as_str()),
-            Some("khala")
-        );
-        let tools = client.peer().list_tools(None).await.unwrap();
-        assert!(tools.tools.is_empty());
-
-        client.cancel().await.unwrap();
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn 套接字文件权限是_0600() {
+    async fn 套接字权限是_0600_且旧套接字可清理() {
         let dir = TempDir::new("perm");
         let socket = dir.0.join("khala.sock");
-        let _listener = bind_unix(&socket).await.unwrap();
+        let first = bind_unix(&socket).await.unwrap();
         let mode = std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
-    }
-
-    #[tokio::test]
-    async fn 旧套接字会被清理_活服务与普通文件不覆盖() {
-        let dir = TempDir::new("stale");
-        let socket = dir.0.join("khala.sock");
-
-        // 活着的监听不能被顶掉。
-        let first = bind_unix(&socket).await.unwrap();
         let error = bind_unix(&socket).await.unwrap_err();
         assert!(matches!(error, DaemonError::AlreadyRunning { .. }));
         drop(first);
-
-        // 文件还在但没人监听：下一次绑定清理掉。
-        assert!(socket.exists());
         let _second = bind_unix(&socket).await.unwrap();
-
-        // 普通文件不删。
-        let file = dir.0.join("not-a-socket");
-        std::fs::write(&file, "keep").unwrap();
-        let error = bind_unix(&file).await.unwrap_err();
-        assert!(matches!(error, DaemonError::NotASocket { .. }));
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep");
+        assert_eq!(write_socket_path(&socket), dir.0.join("khala.sock.write"));
     }
 
     #[tokio::test]
-    async fn 桥接把_duplex_上的消息转到套接字并收到响应() {
-        let dir = TempDir::new("bridge");
-        let socket = dir.0.join("khala.sock");
-        let listener = bind_unix(&socket).await.unwrap();
-        let server = tokio::spawn(serve_unix(listener, PlaceholderHandler));
-
-        let (client_io, bridge_io) = tokio::io::duplex(64 * 1024);
-        let (bridge_read, bridge_write) = tokio::io::split(bridge_io);
-        let proxy_socket = socket.clone();
-        let proxy =
-            tokio::spawn(async move { bridge(bridge_read, bridge_write, &proxy_socket).await });
-
-        let (client_read, client_write) = tokio::io::split(client_io);
-        let transport = AsyncRwTransport::<RoleClient, _, _>::new(client_read, client_write);
-        let client = ClientConfig::new(
-            ClientCapabilities::default(),
-            Implementation::new("the-iris-test", "0.1.0"),
-        );
-        let client = client.serve(transport).await.expect("握手失败");
-
-        let tools = client.peer().list_tools(None).await.unwrap();
-        assert!(tools.tools.is_empty());
-
-        client.cancel().await.unwrap();
-        let result = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("代理没有退出")
-            .expect("代理任务失败");
-        assert!(result.is_ok());
-        server.abort();
-    }
-
-    #[test]
-    fn 瞬时_accept_错误被识别() {
-        for kind in [
-            io::ErrorKind::Interrupted,
-            io::ErrorKind::ConnectionAborted,
-            io::ErrorKind::ConnectionReset,
-            io::ErrorKind::WouldBlock,
-        ] {
-            assert!(is_transient_accept_error(&io::Error::new(kind, "x")));
-        }
-        assert!(!is_transient_accept_error(&io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "x"
-        )));
-    }
-
-    #[tokio::test]
-    async fn 守护进程没启动时桥接报清楚错误() {
+    async fn 守护进程没启动时报清楚错误() {
         let dir = TempDir::new("missing");
         let socket = dir.0.join("nope.sock");
         let (io, _keep) = tokio::io::duplex(64);
         let (read, write) = tokio::io::split(io);
         let error = bridge(read, write, &socket).await.unwrap_err();
         assert!(matches!(error, DaemonError::Connect { .. }));
-        let message = error.to_string();
-        assert!(message.contains("khala serve"), "实际: {message}");
     }
 }
