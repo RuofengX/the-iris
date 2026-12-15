@@ -1,256 +1,177 @@
-//! irish：终端里的编码助手，行为贴近 shell。
+//! irish：交互 shell，也是 AI 聊天入口。
 //!
-//! 用法：
-//! - `irish` 进交互界面。
-//! - `irish 查看下磁盘用量` 直接跑一遍，回答边生成边打印。
-//! - 默认不给模型系统外壳。要执行命令就加 `--allow-shell`。
+//! 默认执行普通命令（外壳内核直接复用 brush）；要聊 AI 就写引导符：
+//! `! 问题` 问沙盒里的智能体，`^ 问题` 在本机直接问，`$ 命令` 显式按 shell 命令
+//! 执行，`?` 在默认命令与默认聊天之间切换。AI 聊天通过 A2A 调 `infer`，irish
+//! 自己不跑模型、不持密钥。
 //!
-//! 配置在 `~/.config/iris/config.toml`，缺了会按默认值生成。
-//! 对话文件写在 `~/.agents/chats/` 下，一条消息一行 JSON。
+//! `-c`、脚本、非 TTY 与登录壳全部只走 shell，不解析 AI 前缀。
 
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::io::{IsTerminal, Write};
 
-use iris_core::config::{Config, expand_home};
-use iris_core::store::SessionStore;
-use iris_core::tool::{McpServer, Toolbox};
-use iris_core::{Context, Inference};
-use irish::prompt::build_prompt;
-use rig_core::DynModel;
-use rig_core::completion::Message;
-use rig_core::operation::Completion;
-use rig_core::providers::openai::OpenAIConfig;
-use rig_core::streaming::{Item, StreamEvent};
-use rig_core::tool::DynamicTool;
-
-/// 命令行参数。
-#[derive(clap::Parser)]
-#[command(
-    name = "irish",
-    version,
-    about = "终端里的编码助手，行为贴近 shell",
-    after_help = "不带提示词就进交互界面。"
-)]
-struct Args {
-    /// 给模型系统外壳工具。默认不给。
-    #[arg(long)]
-    allow_shell: bool,
-
-    /// 跑一次就打印，不进交互界面。必须同时给提示词。
-    #[arg(long, short = 'p')]
-    print: bool,
-
-    /// 提示词。进交互界面时作为第一句提问。
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-    prompt: Vec<String>,
-}
-
-impl Args {
-    /// 提示词的整句形式。
-    fn prompt(&self) -> String {
-        self.prompt.join(" ")
-    }
-}
-
-/// 会话：模型、工具、提示词。交互与一次性执行共用。
-struct Session {
-    model: DynModel<Completion>,
-    tools: Vec<DynamicTool>,
-    system_prompt: String,
-    temperature: Option<f64>,
-    /// 模型的上下文窗口，单位 token。
-    window: u64,
-}
+use iris_core::Cancel;
+use irish::chat::{Chat, ChatError, Turn, Update};
+use irish::cli::{self, Invocation};
+use irish::config::Config;
+use irish::route::Guide;
+use irish::shell::{self, Settings};
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args = <Args as clap::Parser>::parse();
+async fn main() {
+    std::process::exit(run().await);
+}
 
-    let config_path = config_path();
-    let (config, created) = Config::load_or_create(&config_path)?;
-    if created {
-        eprintln!("已生成配置：{}", config_path.display());
-    }
+/// 解析命令行并分发；返回值就是进程退出码。
+async fn run() -> i32 {
+    let argv: Vec<String> = std::env::args_os()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let argv0 = argv.first().cloned().unwrap_or_else(|| "irish".to_string());
 
-    let tools = build_tools(&config, args.allow_shell).await;
-    let session = Session::build(&config, tools)?;
-
-    let chats = config.chats_dir();
-    std::fs::create_dir_all(&chats)?;
-    let (store, session_name, context) = open_chat(&chats, &session.system_prompt).await?;
-
-    if args.print {
-        let prompt = args.prompt();
-        if prompt.trim().is_empty() {
-            return Err("--print 需要提示词。例如 irish --print 看下磁盘".into());
+    let invocation = match cli::parse(&argv) {
+        Ok(invocation) => invocation,
+        Err(error) => {
+            eprintln!("irish: {error}");
+            eprint!("{}", cli::USAGE);
+            return 2;
         }
-        one_shot(prompt, context, session, store, session_name).await
-    } else {
-        let window = session.window;
-        let initial = Some(args.prompt()).filter(|text| !text.trim().is_empty());
-        let retry = irish::tui::Retry {
-            attempts: config.agent.retries,
-            backoff: Duration::from_secs(config.agent.backoff_secs),
-        };
-        irish::tui::run(
-            context,
-            &config.provider.model,
-            window,
-            retry,
-            initial,
-            store,
-            session_name,
-            |context| session.inference(context),
-        )
-        .await
+    };
+
+    match invocation {
+        Invocation::Help => {
+            print!("{}", cli::USAGE);
+            0
+        }
+        Invocation::Version => {
+            println!("irish {}", env!("CARGO_PKG_VERSION"));
+            0
+        }
+        Invocation::Command {
+            command,
+            name,
+            args,
+            login,
+        } => {
+            // `-c` 后面第一个非选项是 `$0`；没给就用启动时的名字。
+            let settings = Settings::new(login, name.unwrap_or(argv0), args);
+            outcome(shell::run_command(settings, &command).await)
+        }
+        Invocation::Script { path, args, login } => {
+            let settings = Settings::new(login, argv0, Vec::new());
+            outcome(shell::run_script(settings, &path, args).await)
+        }
+        Invocation::Stdin { args, login } => read_stdin(login, argv0, args).await,
+        Invocation::Interactive { login } => {
+            if std::io::stdin().is_terminal() {
+                irish::interactive::run(login, argv0).await
+            } else {
+                // 非 TTY 不启用 AI 前缀，按读标准输入处理。
+                read_stdin(login, argv0, Vec::new()).await
+            }
+        }
+        Invocation::Ask { prompt, guide } => ask_once(prompt, guide).await,
     }
 }
 
-/// 读命令行。`--` 之后的全部当作提示词。
-/// 按配置组装工具。MCP 连不上只警告，不影响启动。
-async fn build_tools(config: &Config, allow_shell: bool) -> Vec<DynamicTool> {
-    let mut toolbox = Toolbox::new();
-    if allow_shell {
-        toolbox = toolbox.shell();
-    }
-
-    for server in &config.mcp.servers {
-        let name = server.name.clone();
-        let prefix = server.prefix_tools;
-        match McpServer::connect(server.clone()).await {
-            Ok(connection) => match connection.tools(prefix).await {
-                Ok(tools) => {
-                    let count = tools.len();
-                    toolbox = toolbox.extend(tools);
-                    eprintln!("MCP {name}：接入 {count} 个工具");
-                }
-                Err(error) => eprintln!("警告：MCP {name} 取工具失败：{error}"),
-            },
-            Err(error) => eprintln!("警告：MCP {name} 连不上：{error}"),
+/// 把 shell 运行结果（或错误）换成退出码。
+fn outcome(result: Result<i32, Box<dyn std::error::Error>>) -> i32 {
+    match result {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("irish: {error}");
+            1
         }
-    }
-
-    let tools = toolbox.into_tools();
-    if tools.is_empty() {
-        eprintln!("提示：这次没有可用工具。加 --allow-shell 可启用系统外壳。");
-    }
-    tools
-}
-
-impl Session {
-    fn build(config: &Config, tools: Vec<DynamicTool>) -> Result<Self, Box<dyn std::error::Error>> {
-        if config.provider.model.trim().is_empty() {
-            return Err(format!(
-                "配置里没有模型名。请编辑 {} 的 provider.model。",
-                config_path().display()
-            )
-            .into());
-        }
-
-        let key = config
-            .api_key()
-            .ok_or_else(|| format!("缺少密钥。请设置环境变量 {}。", config.provider.api_key_env))?;
-
-        let mut openai = OpenAIConfig::new(key);
-        if let Some(base_url) = config.provider.base_url.as_deref() {
-            openai = openai.with_base_url(base_url.to_string());
-        }
-        let provider = openai.client();
-        let model: DynModel<Completion> =
-            provider.completion(config.provider.model.clone()).erase();
-
-        // 窗口只用于界面显示 token 进度；模型目录里没有记录时不显示窗口。
-        let window = model
-            .spec()
-            .and_then(|spec| spec.context_window)
-            .map(u64::from)
-            .unwrap_or(0);
-
-        // 手写的提示词优先，留空就按这次真正的工具生成。
-        let system_prompt = config
-            .system_prompt()
-            .map(str::to_string)
-            .unwrap_or_else(|| build_prompt(&tools));
-
-        Ok(Self {
-            model,
-            tools,
-            system_prompt,
-            temperature: config.agent.temperature,
-            window,
-        })
-    }
-
-    fn inference(&self, context: Context) -> Inference {
-        let mut inference =
-            Inference::new(self.model.clone(), context).with_tools(self.tools.clone());
-        if let Some(temperature) = self.temperature {
-            inference = inference.with_temperature(temperature);
-        }
-        inference
     }
 }
 
-/// 配置路径。遵循 XDG，缺省 `~/.config/iris/config.toml`。
-fn config_path() -> PathBuf {
-    if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME") {
-        return PathBuf::from(dir).join("iris").join("config.toml");
+/// 从标准输入读命令跑一遍（非交互，不解析 AI 前缀）。
+async fn read_stdin(login: bool, name: String, args: Vec<String>) -> i32 {
+    let mut input = String::new();
+    if let Err(error) = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input) {
+        eprintln!("irish: 读标准输入失败：{error}");
+        return 1;
     }
-    expand_home("~/.config/iris/config.toml")
+    let settings = Settings::new(login, name, args);
+    outcome(shell::run_stdin(settings, &input).await)
 }
 
-/// 新开一个对话会话，并写入系统提示词。
-///
-/// 对话存在 chats_dir 下的 `irish.db`（SQLite 会话存储），每次启动新会话名，
-/// 与以前每次新建一个聊天文件的行为一致。
-async fn open_chat(
-    chats: &Path,
-    system_prompt: &str,
-) -> Result<(SessionStore, String, Context), Box<dyn std::error::Error>> {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|since| since.as_secs())
-        .unwrap_or_default();
-    let name = format!("chat-{stamp}");
-    let store = SessionStore::open(chats.join("irish.db")).await?;
-    let mut context = store.load(&name).await?;
-    if context.is_empty() {
-        context
-            .push(Message::system(system_prompt.to_string()))
-            .await;
-        store.save(&name, &context).await?;
+/// `-p/--print`：调一次 AI，答案流式写到标准输出。
+async fn ask_once(prompt: String, guide: Guide) -> i32 {
+    let config = match Config::load() {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("✗ {error}");
+            return 1;
+        }
+    };
+    let mut chat = Chat::new(config.a2a);
+    if let Err(error) = chat.check(guide) {
+        eprintln!("✗ {error}");
+        return 1;
     }
-    Ok((store, name, context))
-}
 
-/// 一次性执行：边收边打印，结束后保存会话。
-async fn one_shot(
-    prompt: String,
-    context: Context,
-    session: Session,
-    store: SessionStore,
-    session_name: String,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let mut inference = session.inference(context);
-    inference.context_mut().push(Message::user(prompt)).await;
-
-    let mut wrote = false;
-    let run = inference
-        .run_streaming(|item| {
-            if let Item::Event(StreamEvent::Text { text, .. }) = item {
-                print!("{text}");
-                let _ = std::io::stdout().flush();
-                wrote = true;
+    // Ctrl-C 取消远端任务。
+    let cancel = Cancel::new();
+    let watcher = {
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                cancel.cancel();
             }
         })
-        .await?;
-    store.save(&session_name, inference.context()).await?;
+    };
 
-    if wrote {
-        println!();
-    } else {
-        eprintln!("这次推理没有给出回答：{:?}", run.end);
+    let mut printed = false;
+    let result = chat
+        .ask(guide, &prompt, &cancel, |update| match update {
+            Update::Text(delta) => {
+                print!("{delta}");
+                let _ = std::io::stdout().flush();
+                printed = true;
+            }
+            // 已经流出去的文本改不了；只有还没输出过时才能直接打印整段。
+            Update::Replace(text) => {
+                if !printed && !text.is_empty() {
+                    print!("{text}");
+                    let _ = std::io::stdout().flush();
+                    printed = true;
+                }
+            }
+            Update::Progress(_) => {}
+        })
+        .await;
+    watcher.abort();
+
+    match result {
+        Ok(turn) => {
+            if printed {
+                println!();
+            } else if !turn.text.is_empty() {
+                println!("{}", turn.text);
+            }
+            if turn.completed() {
+                0
+            } else {
+                eprintln!("这一轮没有正常完成：{}", state_name(&turn));
+                1
+            }
+        }
+        Err(ChatError::Cancelled) => {
+            eprintln!("已中断");
+            130
+        }
+        Err(error) => {
+            eprintln!("✗ {error}");
+            1
+        }
     }
-    Ok(())
 }
+
+/// 非正常结束时的状态名。
+fn state_name(turn: &Turn) -> String {
+    match &turn.state {
+        Some(state) => format!("{state:?}"),
+        None => "未给出状态".to_string(),
+    }
+}
+
