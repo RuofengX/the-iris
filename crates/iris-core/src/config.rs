@@ -634,9 +634,10 @@ pub fn read_kernel_cmdline() -> String {
 ///
 /// - 只接受 `irisos.<路径>=<值>`；路径用 `.` 分段，每段限 ASCII 字母、数字、
 ///   `_`、`-`，统一转小写；
+/// - 只允许 [`cmdline_allowed`] 列出的非敏感键；其余一律丢弃；
+/// - `base_url`/`public_url` 额外拒绝 userinfo、query 与 fragment（`@`、`?`、`#`），
+///   避免把密钥藏在 URL 里带进全员可读的 cmdline；
 /// - 值只允许 `[A-Za-z0-9._:/@?&=+%-~,]`，拒绝空白、引号、反斜杠、换行等；
-/// - 任何含 `key`/`secret`/`token`/`password`/`credential` 的段都拒绝，
-///   包括 `api_key_env`（密钥环境变量名请写进配置文件）；
 /// - 参数之间用空格分隔；非法参数静默跳过；同名参数后者覆盖前者。
 ///
 /// 这个函数只吃字符串，不读真实 `/proc/cmdline`，方便单测。
@@ -656,7 +657,7 @@ pub fn parse_kernel_cmdline(raw: &str) -> BTreeMap<String, String> {
         let mut segments = Vec::new();
         let mut valid = true;
         for segment in path.split('.') {
-            if !valid_config_segment(segment) || sensitive_segment(segment) {
+            if !valid_config_segment(segment) {
                 valid = false;
                 break;
             }
@@ -665,7 +666,11 @@ pub fn parse_kernel_cmdline(raw: &str) -> BTreeMap<String, String> {
         if !valid {
             continue;
         }
-        values.insert(segments.join("."), value.to_string());
+        let path = segments.join(".");
+        if !cmdline_allowed(&path) || !cmdline_url_shape_ok(&path, value) {
+            continue;
+        }
+        values.insert(path, value.to_string());
     }
     values
 }
@@ -687,12 +692,38 @@ fn valid_config_segment(segment: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
 }
 
-/// 拒绝看起来像密钥的配置段；宁可少接一个字段，也不让密钥进全员可读的 cmdline。
-fn sensitive_segment(segment: &str) -> bool {
-    let lower = segment.to_ascii_lowercase();
-    ["key", "secret", "token", "password", "credential"]
-        .iter()
-        .any(|needle| lower.contains(needle))
+/// 内核命令行允许设置的配置路径。
+///
+/// 用允许列表而不是字段名黑名单：密钥、密钥位置、环境变量名与任意数组
+/// 都不在内，宁可少接一个字段，也不让密钥或可疑配置进全员可读的 cmdline。
+fn cmdline_allowed(path: &str) -> bool {
+    let parts: Vec<&str> = path.split('.').collect();
+    match parts.as_slice() {
+        ["provider", key] => matches!(*key, "model" | "base_url" | "timeout_secs"),
+        ["providers", _, key] => matches!(*key, "model" | "base_url" | "timeout_secs"),
+        ["agent", key] => matches!(*key, "temperature"),
+        ["daemon", key] => matches!(
+            *key,
+            "socket_path"
+                | "graphs_dir"
+                | "max_graphs"
+                | "max_parallel_nodes"
+                | "model_concurrency"
+        ),
+        ["infer", key] => matches!(*key, "listen" | "public_url" | "db"),
+        ["storage", key] => matches!(*key, "chats_dir"),
+        ["irish", key] => matches!(*key, "default_mode" | "allow_shell" | "host_chat"),
+        _ => false,
+    }
+}
+
+/// URL 类配置不允许带 userinfo、query 或 fragment：密钥藏不住。
+fn cmdline_url_shape_ok(path: &str, value: &str) -> bool {
+    let is_url = path.ends_with("base_url") || path.ends_with("public_url");
+    if !is_url {
+        return true;
+    }
+    !value.contains('@') && !value.contains('?') && !value.contains('#')
 }
 
 fn valid_cmdline_value(value: &str) -> bool {
@@ -1210,6 +1241,41 @@ model_concurrency = 3
             "irisos.provider.model=",
             "irisos..model=x",
             "irisos.provider/model=x",
+        ] {
+            let parsed = parse_kernel_cmdline(raw);
+            assert!(parsed.is_empty(), "{raw:?} 应被拒绝，实得 {parsed:?}");
+        }
+    }
+
+    #[test]
+    fn cmdline_只收允许列表里的键与安全的_url() {
+        // 允许列表里的键能进。
+        let allowed = parse_kernel_cmdline(
+            "irisos.provider.model=m \
+             irisos.providers.fast.base_url=https://example.com/v1 \
+             irisos.infer.listen=127.0.0.1:8787 \
+             irisos.infer.public_url=http://127.0.0.1:8787",
+        );
+        assert_eq!(allowed.get("provider.model").map(String::as_str), Some("m"));
+        assert_eq!(
+            allowed.get("providers.fast.base_url").map(String::as_str),
+            Some("https://example.com/v1")
+        );
+        assert_eq!(
+            allowed.get("infer.listen").map(String::as_str),
+            Some("127.0.0.1:8787")
+        );
+
+        // 不在允许列表里的（包括数组项与任意键）全部丢弃。
+        for raw in [
+            "irisos.infer.agents.model=x",
+            "irisos.infer.clients.0.name=irish",
+            "irisos.mcp.servers.url=https://x",
+            "irisos.anything.here=x",
+            "irisos.provider.base_url=https://user:pass@x/v1",
+            "irisos.provider.base_url=https://x/v1?key=abc",
+            "irisos.provider.base_url=https://x/v1#frag",
+            "irisos.infer.public_url=http://x/?token=t",
         ] {
             let parsed = parse_kernel_cmdline(raw);
             assert!(parsed.is_empty(), "{raw:?} 应被拒绝，实得 {parsed:?}");
