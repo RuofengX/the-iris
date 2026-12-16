@@ -66,6 +66,15 @@ install -Dm0755 target/release/boxes irisos/dist/boxes
 
 `irisos/dist/` 已被 `irisos/.gitignore` 忽略，不入库。
 
+本地测试/打包用的 `irisos.toml`（仓库根，已加入 `.gitignore`）只给 VM 与测试脚本读，**不是运行时配置**（运行时配置仍是 systemd 单元）：
+
+```toml
+[provider]
+api_key = "sk-..."
+```
+
+`irisos/dist/vm/boot.sh` 会从中取 key 写成测试 VM 通过 HTTP 拉取的 `vm-api-key.txt`，VM 里的 `provision.sh --api-key-file` 再用 `systemd-creds encrypt` 注入 `iris-infer.service`。没有这个文件就不注入，`iris-infer` 因缺凭证启动失败报错。密钥不进 git、镜像、staging 包或二进制。
+
 **glibc/架构风险**：nix devShell 产出的动态链接二进制使用 nix 的 glibc/动态库，可能无法在 Fedora bootc 45 上运行。`Containerfile` 现在安装 `patchelf` 并把五个二进制的解释器与 RPATH 改回 `/lib64:/usr/lib64`（2026-12-16 在 Fedora 45 容器里验证可运行）。
 
 ### 3.2 固定 base digest 并构建
@@ -88,7 +97,7 @@ podman build -f irisos/Containerfile \
 
 用 `bootc install`（`to-filesystem` / `to-disk` 等子命令，具体参数以目标机上 `bootc install --help` 为准）或 `bootc-image-builder` 安装镜像。不要在 `Containerfile` 构建期嵌套 Podman 拉取/构建镜像。
 
-首次启动后，通过控制台或安装器注入的 root SSH 公钥登录 root（root shell 保持 bash；镜像没有内置密码或 SSH 密钥），运行首次启动 provisioning：
+首次启动后，通过控制台或安装器注入的 root SSH 公钥登录（root 登录 shell 是 `/usr/bin/irish`；镜像没有内置密码或 SSH 密钥），运行首次启动 provisioning：
 
 ```sh
 sudo /usr/libexec/irisos/provision.sh
@@ -103,7 +112,7 @@ sudo /usr/libexec/irisos/provision.sh
 1. 确保 `/etc/shells` 包含 `/usr/bin/irish`。
 2. 应用 `systemd-sysusers`，确认系统用户 `iris-infer` 与共享组 `iris-services`（把 `iris-infer` 与主用户 `iris` 加入该组），创建共享套接字目录 `/run/iris/sockets`（root:iris-services，见 §4.2），并创建/修正 `/var/lib/iris`（0755 root:root）与 `/var/lib/iris/credstore`（0700 root:root）。
 3. 创建/修正主用户 `iris`（`useradd -m -s /usr/bin/irish iris`；已存在则确保 shell 为 `/usr/bin/irish`），并确保 `/etc/subuid`、`/etc/subgid` 有 rootless Podman 需要的范围（Fedora 的 `useradd` 默认自动分配；脚本会检查并在缺失时用 `usermod --add-subuids/--add-subgids` 兜底）。
-4. 创建/修正 break-glass 管理员 `iris-admin`（shell `/bin/bash`，加入 `wheel` 组）；root 的 shell 不修改，只检查并提示。
+4. 创建/修正 break-glass 管理员 `iris-admin`（shell `/bin/bash`，加入 `wheel` 组，作为退路）；root 的登录 shell 也设为 `/usr/bin/irish`。
 5. 可选安装 SSH 公钥（`--ssh-key-file`）。
 6. 删掉旧版（bearer token 接线）留下的文件：`/etc/iris/a2a-token`、`/etc/iris/a2a.env`、`/etc/iris/boxes.env`、`/etc/profile.d/iris-a2a.sh`、`/var/lib/iris/credstore/iris-infer-client-iris`（存在才删，幂等）。
 7. 写 systemd drop-in（uid 每次从系统解析）：`/etc/systemd/system/iris-infer.service.d/10-user-manager.conf`（依赖 `user@<uid>.service`）与 `20-local-client.conf`（`IRIS_INFER__CLIENTS` 的 `uids` 白名单），然后 `systemctl daemon-reload`。

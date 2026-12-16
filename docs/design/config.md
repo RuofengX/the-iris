@@ -153,7 +153,9 @@ LoadCredential=iris-infer-api-key:/var/lib/iris/credstore/iris-infer-api-key
   `/etc/systemd/user/iris-boxes.service.d/10-tenants.conf`）；其余配置直接在单元里。
 - 改配置：改单元或加 drop-in（`systemctl edit iris-khala.service` /
   `systemctl --user edit iris-khala.service`），再重启那个服务。
-- 没有 `irisos.toml`，也没有 `/etc/iris/*.env` 或 `/etc/profile.d` 钩子；`/etc/iris/`
+- 运行时没有 `irisos.toml`（仓库根的 `irisos.toml` 只在本地构建/测试
+  脚本里读，见 `irisos/README.md` §3.1，不参与运行时），也没有
+  `/etc/iris/*.env` 或 `/etc/profile.d` 钩子；`/etc/iris/`
   下不再有任何文件（旧版的 `a2a-token`、`a2a.env`、`boxes.env`、
   `/etc/profile.d/iris-a2a.sh` 会被 provision 删掉）。
 - `irish` 是登录 shell、没有 systemd 单元：零配置时靠 `IRIS_IRISH__A2A__SOCKET`
