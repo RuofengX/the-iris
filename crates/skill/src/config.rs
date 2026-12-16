@@ -241,10 +241,7 @@ impl Config {
             return Err(ConfigError::Invalid("socket_dir 不能包含 NUL 字符".into()));
         }
         let group = self.socket_group.trim();
-        if group
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace())
-        {
+        if group.chars().any(|c| c.is_control() || c.is_whitespace()) {
             return Err(ConfigError::Invalid(
                 "socket_group 不能包含空白或控制字符".into(),
             ));
@@ -407,10 +404,12 @@ where
         Text(String),
         Number(u64),
     }
-    Ok(Option::<Value>::deserialize(deserializer)?.map(|value| match value {
-        Value::Text(text) => text,
-        Value::Number(number) => format!("{number:o}"),
-    }))
+    Ok(
+        Option::<Value>::deserialize(deserializer)?.map(|value| match value {
+            Value::Text(text) => text,
+            Value::Number(number) => format!("{number:o}"),
+        }),
+    )
 }
 
 /// 解析八进制权限字符串（`"0660"`、`"0o660"`、`"660"`）；非法返回 `None`。
@@ -619,7 +618,10 @@ socket_group = "1234"
 "#;
         let config = Config::from_toml(text, Path::new("/tmp/skill.toml")).unwrap();
         assert_eq!(config.socket_mode_bits(), 0o660);
-        assert_eq!(config.socket_path(), PathBuf::from("/run/iris/skill/skill.sock"));
+        assert_eq!(
+            config.socket_path(),
+            PathBuf::from("/run/iris/skill/skill.sock")
+        );
         assert_eq!(resolve_group("1234").unwrap(), 1234);
         let bad = Config::from_toml("socket_mode = \"999\"", Path::new("/tmp/skill.toml"));
         assert!(bad.is_err());

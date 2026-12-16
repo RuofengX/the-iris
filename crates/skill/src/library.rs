@@ -108,7 +108,12 @@ pub struct FileWriteResult {
 pub fn decode_base64_content(text: &str) -> Result<Vec<u8>, ToolError> {
     base64::engine::general_purpose::STANDARD
         .decode(text.trim())
-        .map_err(|error| ToolError::new("invalid_arguments", format!("content 不是合法 base64：{error}")))
+        .map_err(|error| {
+            ToolError::new(
+                "invalid_arguments",
+                format!("content 不是合法 base64：{error}"),
+            )
+        })
 }
 
 impl Library {
@@ -161,13 +166,9 @@ impl Library {
 
     /// 技能所属根的配置与路径。
     fn skill_root(&self, skill: &SkillRecord) -> Result<(Root, PathBuf), ToolError> {
-        let (_, root) = self
-            .inner
-            .config
-            .root(&skill.root_alias)
-            .ok_or_else(|| {
-                ToolError::new("unknown_root", format!("未知根 {:?}", skill.root_alias))
-            })?;
+        let (_, root) = self.inner.config.root(&skill.root_alias).ok_or_else(|| {
+            ToolError::new("unknown_root", format!("未知根 {:?}", skill.root_alias))
+        })?;
         Ok((root.clone(), root.path.clone()))
     }
 
@@ -180,9 +181,12 @@ impl Library {
     async fn scan_all_locked(&self) -> Result<ScanSummary, ToolError> {
         let roots = self.inner.config.roots.clone();
         let max_depth = self.inner.config.max_scan_depth;
-        let output = tokio::task::spawn_blocking(move || scanner::scan_all_roots(&roots, max_depth))
-            .await
-            .map_err(|error| ToolError::new("internal_error", format!("扫描任务失败：{error}")))?;
+        let output =
+            tokio::task::spawn_blocking(move || scanner::scan_all_roots(&roots, max_depth))
+                .await
+                .map_err(|error| {
+                    ToolError::new("internal_error", format!("扫描任务失败：{error}"))
+                })?;
         let summary = ScanSummary {
             skill_count: output.skills.len(),
             diagnostics: output.diagnostics.clone(),
@@ -290,7 +294,8 @@ impl Library {
             else {
                 continue;
             };
-            let rank = scanner::root_priority_rank(&root, root_index, self.inner.config.roots.len());
+            let rank =
+                scanner::root_priority_rank(&root, root_index, self.inner.config.roots.len());
             let dir_rel = info.dir_rel.clone();
             let dir_path = info.dir_path.clone();
             let nested = info.nested;
@@ -319,7 +324,11 @@ impl Library {
                         .inner
                         .conn
                         .call(move |conn| {
-                            Ok(index::delete_skill_by_location(conn, &root_alias, &dir_rel)?)
+                            Ok(index::delete_skill_by_location(
+                                conn,
+                                &root_alias,
+                                &dir_rel,
+                            )?)
                         })
                         .await;
                 }
@@ -374,9 +383,7 @@ impl Library {
         Ok(self
             .inner
             .conn
-            .call(move |conn| {
-                Ok(index::load_visible_skills_with_files(conn, include_nested)?)
-            })
+            .call(move |conn| Ok(index::load_visible_skills_with_files(conn, include_nested)?))
             .await?)
     }
 
@@ -463,9 +470,8 @@ impl Library {
                     Ok(None)
                 })
                 .await?;
-            return found.ok_or_else(|| {
-                ToolError::new("not_found", format!("未找到技能 {uri_str}"))
-            });
+            return found
+                .ok_or_else(|| ToolError::new("not_found", format!("未找到技能 {uri_str}")));
         }
         if let Some(name) = name_opt.map(str::trim).filter(|name| !name.is_empty()) {
             let name_owned = name.to_string();
@@ -513,19 +519,13 @@ impl Library {
         let limit = self.inner.config.max_read_bytes;
         let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ToolError> {
             let root = safe_fs::open_root(&root_path).map_err(|error| {
-                ToolError::new(
-                    "not_found",
-                    format!("读取 {path_display} 失败：{error}"),
-                )
+                ToolError::new("not_found", format!("读取 {path_display} 失败：{error}"))
             })?;
             let dir = safe_fs::open_dir_under(&root, &dir_rel).map_err(|error| {
-                ToolError::new(
-                    "not_found",
-                    format!("读取 {path_display} 失败：{error}"),
-                )
+                ToolError::new("not_found", format!("读取 {path_display} 失败：{error}"))
             })?;
-            let mut file = safe_fs::open_file_follow(&dir, "SKILL.md").map_err(|error| {
-                match error {
+            let mut file =
+                safe_fs::open_file_follow(&dir, "SKILL.md").map_err(|error| match error {
                     SafeError::IsDir | SafeError::NotRegular => {
                         ToolError::new("not_regular_file", "SKILL.md 不是普通文件")
                     }
@@ -533,12 +533,10 @@ impl Library {
                         "path_escape",
                         format!("读取 {path_display} 失败：SKILL.md 指向技能目录外"),
                     ),
-                    other => ToolError::new(
-                        "not_found",
-                        format!("读取 {path_display} 失败：{other}"),
-                    ),
-                }
-            })?;
+                    other => {
+                        ToolError::new("not_found", format!("读取 {path_display} 失败：{other}"))
+                    }
+                })?;
             let meta = file.metadata().map_err(|error| {
                 ToolError::new("not_found", format!("读取 {path_display} 失败：{error}"))
             })?;
@@ -582,7 +580,6 @@ impl Library {
         .map_err(|error| ToolError::new("internal_error", format!("读取任务失败：{error}")))?
     }
 
-
     /// 列出技能目录（或子目录）的直接子项。
     pub async fn list_directory(
         &self,
@@ -607,18 +604,16 @@ impl Library {
                     format!("无法解析技能目录 {skill_dir_display}：{error}"),
                 )
             })?;
-            let skill_dir_fd = safe_fs::open_dir_under(&root, &dir_rel).map_err(|error| {
-                match error {
-                    SafeError::Escape => ToolError::new(
-                        "path_escape",
-                        format!("技能目录 {dir_rel} 超出根目录范围"),
-                    ),
+            let skill_dir_fd =
+                safe_fs::open_dir_under(&root, &dir_rel).map_err(|error| match error {
+                    SafeError::Escape => {
+                        ToolError::new("path_escape", format!("技能目录 {dir_rel} 超出根目录范围"))
+                    }
                     other => ToolError::new(
                         "not_found",
                         format!("无法解析技能目录 {skill_dir_display}：{other}"),
                     ),
-                }
-            })?;
+                })?;
             let dir_fd = if rel_dir.is_empty() {
                 skill_dir_fd
             } else {
@@ -626,10 +621,9 @@ impl Library {
                     SafeError::NotFound => {
                         ToolError::new("not_found", format!("无法解析目录 {rel_dir}：不存在"))
                     }
-                    SafeError::Escape | SafeError::Symlink => ToolError::new(
-                        "path_escape",
-                        format!("目录 {rel_dir} 超出技能目录范围"),
-                    ),
+                    SafeError::Escape | SafeError::Symlink => {
+                        ToolError::new("path_escape", format!("目录 {rel_dir} 超出技能目录范围"))
+                    }
                     SafeError::NotDir | SafeError::IsDir => {
                         ToolError::new("not_directory", format!("{rel_dir} 不是目录"))
                     }
@@ -794,7 +788,9 @@ impl Library {
         })
         .await
         .map_err(|error| ToolError::new("internal_error", format!("重扫任务失败：{error}")))?
-        .map_err(|message| ToolError::new("invalid_skill_md", format!("写入后校验失败：{message}")))?;
+        .map_err(|message| {
+            ToolError::new("invalid_skill_md", format!("写入后校验失败：{message}"))
+        })?;
         Ok(self
             .inner
             .conn
@@ -824,7 +820,9 @@ impl Library {
             ));
         }
         let content = frontmatter::render_skill_md(&name, &description, &args.extras, &args.body)
-            .map_err(|error| ToolError::new("invalid_skill_md", format!("生成 SKILL.md 失败：{error}")))?;
+            .map_err(|error| {
+            ToolError::new("invalid_skill_md", format!("生成 SKILL.md 失败：{error}"))
+        })?;
         if content.len() as u64 > self.inner.config.max_read_bytes {
             return Err(ToolError::new(
                 "too_large",
@@ -881,59 +879,69 @@ impl Library {
         let root_path = root.path.clone();
         let content_for_write = content.clone();
         let name_for_dir = name.clone();
-        let canonical_skill_dir = tokio::task::spawn_blocking(move || -> Result<PathBuf, ToolError> {
-            fs::create_dir_all(&root_path).map_err(|error| {
-                ToolError::new(
-                    "io_error",
-                    format!("创建可写根 {} 失败：{error}", root_path.display()),
-                )
-            })?;
-            let root_fd = safe_fs::open_root(&root_path).map_err(|error| {
-                ToolError::new(
-                    "io_error",
-                    format!("无法解析可写根 {}：{error}", root_path.display()),
-                )
-            })?;
-            match safe_fs::stat_named_nofollow(&root_fd, &name_for_dir) {
-                Ok(_) => {
+        let canonical_skill_dir =
+            tokio::task::spawn_blocking(move || -> Result<PathBuf, ToolError> {
+                fs::create_dir_all(&root_path).map_err(|error| {
+                    ToolError::new(
+                        "io_error",
+                        format!("创建可写根 {} 失败：{error}", root_path.display()),
+                    )
+                })?;
+                let root_fd = safe_fs::open_root(&root_path).map_err(|error| {
+                    ToolError::new(
+                        "io_error",
+                        format!("无法解析可写根 {}：{error}", root_path.display()),
+                    )
+                })?;
+                match safe_fs::stat_named_nofollow(&root_fd, &name_for_dir) {
+                    Ok(_) => {
+                        return Err(ToolError::new(
+                            "already_exists",
+                            format!(
+                                "技能目录 {} 已存在",
+                                root_path.join(&name_for_dir).display()
+                            ),
+                        ));
+                    }
+                    Err(SafeError::NotFound) => {}
+                    Err(error) => return Err(ToolError::new("io_error", error.to_string())),
+                }
+                let dir_fd =
+                    safe_fs::create_dir_new(&root_fd, &name_for_dir).map_err(
+                        |error| match error {
+                            SafeError::Exists => ToolError::new(
+                                "already_exists",
+                                format!(
+                                    "技能目录 {} 已存在",
+                                    root_path.join(&name_for_dir).display()
+                                ),
+                            ),
+                            other => {
+                                ToolError::new("io_error", format!("创建技能目录失败：{other}"))
+                            }
+                        },
+                    )?;
+                if let Err(error) =
+                    safe_fs::write_atomic_at(&dir_fd, "SKILL.md", content_for_write.as_bytes())
+                {
+                    let _ = safe_fs::remove_dir_tree_under(&root_fd, &name_for_dir);
                     return Err(ToolError::new(
-                        "already_exists",
-                        format!("技能目录 {} 已存在", root_path.join(&name_for_dir).display()),
+                        "io_error",
+                        format!("写入 SKILL.md 失败：{error}"),
                     ));
                 }
-                Err(SafeError::NotFound) => {}
-                Err(error) => return Err(ToolError::new("io_error", error.to_string())),
-            }
-            let dir_fd = safe_fs::create_dir_new(&root_fd, &name_for_dir).map_err(|error| {
-                match error {
-                    SafeError::Exists => ToolError::new(
-                        "already_exists",
-                        format!("技能目录 {} 已存在", root_path.join(&name_for_dir).display()),
-                    ),
-                    other => {
-                        ToolError::new("io_error", format!("创建技能目录失败：{other}"))
-                    }
-                }
-            })?;
-            if let Err(error) =
-                safe_fs::write_atomic_at(&dir_fd, "SKILL.md", content_for_write.as_bytes())
-            {
-                let _ = safe_fs::remove_dir_tree_under(&root_fd, &name_for_dir);
-                return Err(ToolError::new(
-                    "io_error",
-                    format!("写入 SKILL.md 失败：{error}"),
-                ));
-            }
-            let canonical_root = fs::canonicalize(&root_path).map_err(|error| {
-                ToolError::new(
-                    "io_error",
-                    format!("无法解析可写根 {}：{error}", root_path.display()),
-                )
-            })?;
-            Ok(canonical_root.join(&name_for_dir))
-        })
-        .await
-        .map_err(|error| ToolError::new("internal_error", format!("创建任务失败：{error}")))??;
+                let canonical_root = fs::canonicalize(&root_path).map_err(|error| {
+                    ToolError::new(
+                        "io_error",
+                        format!("无法解析可写根 {}：{error}", root_path.display()),
+                    )
+                })?;
+                Ok(canonical_root.join(&name_for_dir))
+            })
+            .await
+            .map_err(|error| {
+                ToolError::new("internal_error", format!("创建任务失败：{error}"))
+            })??;
 
         let root_for_scan = root.clone();
         let name_for_scan = name.clone();
@@ -950,7 +958,9 @@ impl Library {
         })
         .await
         .map_err(|error| ToolError::new("internal_error", format!("扫描任务失败：{error}")))?
-        .map_err(|message| ToolError::new("invalid_skill_md", format!("写入后校验失败：{message}")))?;
+        .map_err(|message| {
+            ToolError::new("invalid_skill_md", format!("写入后校验失败：{message}"))
+        })?;
 
         let record = self
             .inner
@@ -1011,40 +1021,35 @@ impl Library {
                     format!("无法解析可写根 {}：{error}", root_path.display()),
                 )
             })?;
-            let dir_fd = safe_fs::open_dir_under(&root_fd, &dir_rel).map_err(|error| match error {
-                SafeError::Escape => ToolError::new(
-                    "symlink_escape",
-                    format!("技能目录 {dir_rel} 超出可写根范围，拒绝写入"),
-                ),
-                other => ToolError::new("not_found", format!("无法解析技能目录：{other}")),
-            })?;
-            let mut file = safe_fs::open_named_nofollow(&dir_fd, "SKILL.md").map_err(|error| {
-                match error {
-                    SafeError::Symlink => ToolError::new(
-                        "symlink_not_allowed",
-                        "SKILL.md 是 symlink，拒绝写入",
+            let dir_fd =
+                safe_fs::open_dir_under(&root_fd, &dir_rel).map_err(|error| match error {
+                    SafeError::Escape => ToolError::new(
+                        "symlink_escape",
+                        format!("技能目录 {dir_rel} 超出可写根范围，拒绝写入"),
                     ),
+                    other => ToolError::new("not_found", format!("无法解析技能目录：{other}")),
+                })?;
+            let mut file =
+                safe_fs::open_named_nofollow(&dir_fd, "SKILL.md").map_err(|error| match error {
+                    SafeError::Symlink => {
+                        ToolError::new("symlink_not_allowed", "SKILL.md 是 symlink，拒绝写入")
+                    }
                     SafeError::NotFound => {
                         ToolError::new("not_found", "无法访问 SKILL.md：文件不存在")
                     }
                     SafeError::IsDir | SafeError::NotRegular => {
                         ToolError::new("not_regular_file", "SKILL.md 不是普通文件")
                     }
-                    SafeError::Escape => ToolError::new(
-                        "symlink_not_allowed",
-                        "SKILL.md 指向技能目录外，拒绝写入",
-                    ),
+                    SafeError::Escape => {
+                        ToolError::new("symlink_not_allowed", "SKILL.md 指向技能目录外，拒绝写入")
+                    }
                     other => ToolError::new("io_error", other.to_string()),
-                }
-            })?;
+                })?;
             let meta = file
                 .metadata()
                 .map_err(|error| ToolError::new("io_error", error.to_string()))?;
             if !meta.is_file() {
-                return Err(ToolError::new(
-                    "not_regular_file",
-                    "SKILL.md 不是普通文件",
-                ));
+                return Err(ToolError::new("not_regular_file", "SKILL.md 不是普通文件"));
             }
             let mut current_bytes = Vec::new();
             file.read_to_end(&mut current_bytes)
@@ -1169,34 +1174,35 @@ impl Library {
                     format!("无法解析可写根 {}：{error}", root_path.display()),
                 )
             })?;
-            let dir_fd = safe_fs::open_dir_under(&root_fd, &dir_rel).map_err(|error| match error {
-                SafeError::Escape => ToolError::new(
-                    "symlink_escape",
-                    format!("技能目录 {dir_rel} 超出可写根范围，拒绝写入"),
-                ),
-                other => ToolError::new("not_found", format!("无法解析技能目录：{other}")),
-            })?;
+            let dir_fd =
+                safe_fs::open_dir_under(&root_fd, &dir_rel).map_err(|error| match error {
+                    SafeError::Escape => ToolError::new(
+                        "symlink_escape",
+                        format!("技能目录 {dir_rel} 超出可写根范围，拒绝写入"),
+                    ),
+                    other => ToolError::new("not_found", format!("无法解析技能目录：{other}")),
+                })?;
             let parts: Vec<&str> = rel_for_task.split('/').collect();
             let mut current = dir_fd;
             for (index, part) in parts.iter().enumerate() {
                 let is_last = index + 1 == parts.len();
                 if !is_last {
-                    current = safe_fs::open_child_dir_create(&current, part).map_err(|error| {
-                        match error {
-                            SafeError::Symlink | SafeError::Escape => ToolError::new(
-                                "symlink_not_allowed",
-                                format!("路径 {rel_for_task} 包含 symlink，拒绝写入"),
-                            ),
-                            SafeError::NotDir => ToolError::new(
-                                "invalid_path",
-                                format!("路径 {rel_for_task} 的父级不是目录"),
-                            ),
-                            other => ToolError::new(
-                                "io_error",
-                                format!("创建目录失败：{other}"),
-                            ),
-                        }
-                    })?;
+                    current =
+                        safe_fs::open_child_dir_create(&current, part).map_err(
+                            |error| match error {
+                                SafeError::Symlink | SafeError::Escape => ToolError::new(
+                                    "symlink_not_allowed",
+                                    format!("路径 {rel_for_task} 包含 symlink，拒绝写入"),
+                                ),
+                                SafeError::NotDir => ToolError::new(
+                                    "invalid_path",
+                                    format!("路径 {rel_for_task} 的父级不是目录"),
+                                ),
+                                other => {
+                                    ToolError::new("io_error", format!("创建目录失败：{other}"))
+                                }
+                            },
+                        )?;
                 } else {
                     match safe_fs::stat_named_nofollow(&current, part) {
                         Ok((EntryKind::Symlink, _)) => {
@@ -1224,10 +1230,9 @@ impl Library {
                                         ToolError::new("io_error", error.to_string())
                                     })?;
                                 let mut bytes = Vec::new();
-                                file.read_to_end(&mut bytes)
-                                    .map_err(|error| {
-                                        ToolError::new("io_error", error.to_string())
-                                    })?;
+                                file.read_to_end(&mut bytes).map_err(|error| {
+                                    ToolError::new("io_error", error.to_string())
+                                })?;
                                 let actual = sha256_digest(&bytes);
                                 if &actual != expected_digest {
                                     return Err(ToolError::new(
@@ -1260,9 +1265,8 @@ impl Library {
                 }
             }
             let name = *parts.last().expect("non-empty path");
-            safe_fs::write_atomic_at(&current, name, &content).map_err(|error| {
-                ToolError::new("io_error", format!("写入文件失败：{error}"))
-            })?;
+            safe_fs::write_atomic_at(&current, name, &content)
+                .map_err(|error| ToolError::new("io_error", format!("写入文件失败：{error}")))?;
             Ok(sha256_digest(&content))
         })
         .await
@@ -1311,27 +1315,26 @@ impl Library {
                     format!("无法解析可写根 {}：{error}", root_path.display()),
                 )
             })?;
-            let dir_fd = safe_fs::open_dir_under(&root_fd, &dir_rel_for_task).map_err(|error| {
-                match error {
-                    SafeError::Escape => ToolError::new(
-                        "symlink_escape",
-                        format!("技能目录 {dir_rel_for_task} 超出可写根范围，拒绝删除"),
-                    ),
-                    other => ToolError::new("not_found", format!("无法解析技能目录：{other}")),
-                }
-            })?;
-            let mut file = safe_fs::open_file_follow(&dir_fd, "SKILL.md").map_err(|error| {
-                match error {
+            let dir_fd =
+                safe_fs::open_dir_under(&root_fd, &dir_rel_for_task).map_err(
+                    |error| match error {
+                        SafeError::Escape => ToolError::new(
+                            "symlink_escape",
+                            format!("技能目录 {dir_rel_for_task} 超出可写根范围，拒绝删除"),
+                        ),
+                        other => ToolError::new("not_found", format!("无法解析技能目录：{other}")),
+                    },
+                )?;
+            let mut file =
+                safe_fs::open_file_follow(&dir_fd, "SKILL.md").map_err(|error| match error {
                     SafeError::NotFound => {
                         ToolError::new("not_found", format!("读取 SKILL.md 失败：{error}"))
                     }
-                    SafeError::Escape => ToolError::new(
-                        "path_escape",
-                        format!("读取 SKILL.md 失败：{error}"),
-                    ),
+                    SafeError::Escape => {
+                        ToolError::new("path_escape", format!("读取 SKILL.md 失败：{error}"))
+                    }
                     other => ToolError::new("io_error", other.to_string()),
-                }
-            })?;
+                })?;
             let mut bytes = Vec::new();
             file.read_to_end(&mut bytes)
                 .map_err(|error| ToolError::new("io_error", error.to_string()))?;
@@ -1345,25 +1348,19 @@ impl Library {
                 .with_details(json!({"expected": expected, "actual": actual})));
             }
             drop(dir_fd);
-            safe_fs::remove_dir_tree_under(&root_fd, &dir_rel_for_task).map_err(|error| {
-                match error {
-                    SafeError::Symlink => ToolError::new(
-                        "symlink_not_allowed",
-                        "技能目录是 symlink，拒绝删除",
-                    ),
-                    SafeError::NotDir => {
-                        ToolError::new("not_directory", "技能路径不是目录")
+            safe_fs::remove_dir_tree_under(&root_fd, &dir_rel_for_task).map_err(
+                |error| match error {
+                    SafeError::Symlink => {
+                        ToolError::new("symlink_not_allowed", "技能目录是 symlink，拒绝删除")
                     }
+                    SafeError::NotDir => ToolError::new("not_directory", "技能路径不是目录"),
                     SafeError::Escape => ToolError::new(
                         "path_escape",
                         format!("技能目录 {dir_rel_for_task} 超出可写根范围，拒绝删除"),
                     ),
-                    other => ToolError::new(
-                        "io_error",
-                        format!("删除技能目录失败：{other}"),
-                    ),
-                }
-            })?;
+                    other => ToolError::new("io_error", format!("删除技能目录失败：{other}")),
+                },
+            )?;
             Ok(())
         })
         .await
@@ -1373,9 +1370,7 @@ impl Library {
         let dir_rel = skill.dir_rel.clone();
         self.inner
             .conn
-            .call(move |conn| {
-                Ok(index::delete_skill_tree(conn, &root_alias, &dir_rel)?)
-            })
+            .call(move |conn| Ok(index::delete_skill_tree(conn, &root_alias, &dir_rel)?))
             .await?;
         Ok(skill)
     }
@@ -1402,10 +1397,9 @@ fn read_file_blocking(
         )
     })?;
     let dir = safe_fs::open_dir_under(&root, dir_rel).map_err(|error| match error {
-        SafeError::Escape => ToolError::new(
-            "path_escape",
-            format!("技能目录 {dir_rel} 超出根目录范围"),
-        ),
+        SafeError::Escape => {
+            ToolError::new("path_escape", format!("技能目录 {dir_rel} 超出根目录范围"))
+        }
         other => ToolError::new(
             "not_found",
             format!("无法解析技能目录 {}：{other}", root_path.display()),
@@ -1414,10 +1408,7 @@ fn read_file_blocking(
     let mut file = safe_fs::open_file_follow(&dir, rel).map_err(|error| match error {
         SafeError::NotFound => ToolError::new("not_found", format!("文件 {rel} 不存在")),
         SafeError::IsDir => ToolError::new("not_regular_file", format!("{rel} 是目录")),
-        SafeError::NotRegular => ToolError::new(
-            "not_regular_file",
-            format!("{rel} 不是普通文件"),
-        ),
+        SafeError::NotRegular => ToolError::new("not_regular_file", format!("{rel} 不是普通文件")),
         SafeError::Escape | SafeError::Symlink => ToolError::new(
             "path_escape",
             format!("文件 {rel} 指向技能目录外，拒绝读取"),
@@ -1428,10 +1419,7 @@ fn read_file_blocking(
         .metadata()
         .map_err(|error| ToolError::new("io_error", error.to_string()))?;
     if meta.is_dir() {
-        return Err(ToolError::new(
-            "not_regular_file",
-            format!("{rel} 是目录"),
-        ));
+        return Err(ToolError::new("not_regular_file", format!("{rel} 是目录")));
     }
     if !meta.is_file() {
         return Err(ToolError::new(
@@ -1476,10 +1464,7 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
-    let tmp = parent.join(format!(
-        ".{file_name}.tmp-{}-{unique}",
-        std::process::id()
-    ));
+    let tmp = parent.join(format!(".{file_name}.tmp-{}-{unique}", std::process::id()));
     let result = (|| -> std::io::Result<()> {
         let mut file = fs::OpenOptions::new()
             .write(true)

@@ -88,7 +88,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     group: if config_for_socket.socket_group.trim().is_empty() {
                         None
                     } else {
-                        Some(skill::config::resolve_group(&config_for_socket.socket_group)?)
+                        Some(skill::config::resolve_group(
+                            &config_for_socket.socket_group,
+                        )?)
                     },
                 },
             )

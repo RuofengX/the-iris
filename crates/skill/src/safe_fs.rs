@@ -128,8 +128,7 @@ fn open_beneath(
 }
 
 fn dup(fd: &OwnedFd) -> Result<OwnedFd, SafeError> {
-    fd.try_clone()
-        .map_err(|error| SafeError::Io(io::Error::from(error)))
+    fd.try_clone().map_err(SafeError::Io)
 }
 
 fn open_dir_component(dir: &OwnedFd, part: &OsStr) -> Result<OwnedFd, SafeError> {
@@ -313,7 +312,10 @@ pub fn write_atomic_at(dir: &OwnedFd, file_name: &str, bytes: &[u8]) -> Result<(
         .unwrap_or(0);
     let tmp = format!(".{file_name}.tmp-{}-{unique}", std::process::id());
     let tmp_c = CString::new(tmp.clone()).map_err(|error| {
-        SafeError::Io(io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))
+        SafeError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            error.to_string(),
+        ))
     })?;
     let result = (|| -> Result<(), SafeError> {
         let fd = open_beneath(
@@ -379,9 +381,7 @@ fn remove_tree_at(parent: &OwnedFd, name: &OsStr) -> Result<(), SafeError> {
     for child in names {
         let stat = statat(&dir_fd, &child, AtFlags::SYMLINK_NOFOLLOW).map_err(classify)?;
         match FileType::from_raw_mode(stat.st_mode) {
-            FileType::Directory => {
-                remove_tree_at(&dir_fd, OsStr::from_bytes(child.as_bytes()))?
-            }
+            FileType::Directory => remove_tree_at(&dir_fd, OsStr::from_bytes(child.as_bytes()))?,
             _ => unlinkat(&dir_fd, &child, AtFlags::empty()).map_err(classify)?,
         }
     }

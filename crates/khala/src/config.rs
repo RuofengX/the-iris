@@ -184,9 +184,7 @@ impl KhalaConfig {
                 .chars()
                 .any(|c| c.is_control() || c.is_whitespace())
             {
-                return Err(ConfigError(format!(
-                    "{name} 不能包含空白或控制字符"
-                )));
+                return Err(ConfigError(format!("{name} 不能包含空白或控制字符")));
             }
         }
         Ok(())

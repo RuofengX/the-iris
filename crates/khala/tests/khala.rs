@@ -1170,10 +1170,7 @@ fn 节点写操作必须匹配当前尝试() {
             },
         )
         .unwrap();
-    assert_eq!(
-        graph.node("n").unwrap().result.as_deref(),
-        Some("新尝试")
-    );
+    assert_eq!(graph.node("n").unwrap().result.as_deref(), Some("新尝试"));
 }
 
 #[tokio::test]

@@ -179,14 +179,14 @@ pub async fn bind_unix_with(
         source,
     })?;
 
-    if let Some(gid) = options.group {
-        if let Err(source) = std::os::unix::fs::chown(path, None, Some(gid)) {
-            let _ = tokio::fs::remove_file(path).await;
-            return Err(DaemonError::Bind {
-                path: path.to_path_buf(),
-                source,
-            });
-        }
+    if let Some(gid) = options.group
+        && let Err(source) = std::os::unix::fs::chown(path, None, Some(gid))
+    {
+        let _ = tokio::fs::remove_file(path).await;
+        return Err(DaemonError::Bind {
+            path: path.to_path_buf(),
+            source,
+        });
     }
     if let Err(source) =
         tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(options.mode)).await

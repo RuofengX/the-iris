@@ -37,8 +37,8 @@ use rig_core::completion::Usage;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
 
-use core::infer::Cancel;
 use crate::util::random_hex;
+use core::infer::Cancel;
 
 use super::add_usage;
 use super::input::{self, NodeInput};
@@ -694,12 +694,7 @@ impl Executor {
                 Ok(outcome) => outcome,
                 Err(_) => {
                     attempts.finish_node(&graph_id, &id);
-                    NodeOutcome::failed(
-                        id,
-                        "节点任务 panic".to_string(),
-                        Usage::default(),
-                        None,
-                    )
+                    NodeOutcome::failed(id, "节点任务 panic".to_string(), Usage::default(), None)
                 }
             };
             let _ = tx.send(outcome);

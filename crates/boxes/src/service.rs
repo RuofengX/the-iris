@@ -13,9 +13,7 @@ use std::time::Instant;
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex as AsyncMutex;
 
-use crate::backend::{
-    ContainerBackend, ContainerInfo, ContainerSpec, WORKSPACE_MOUNT,
-};
+use crate::backend::{ContainerBackend, ContainerInfo, ContainerSpec, WORKSPACE_MOUNT};
 use crate::config::{Config, ConfigError, Limits, current_uid_gid};
 use crate::shell::ShellSessions;
 use crate::tenant::{

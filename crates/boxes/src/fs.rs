@@ -181,9 +181,7 @@ fn not_found(original: &str) -> String {
 }
 
 fn escape_message(original: &str) -> String {
-    format!(
-        "路径 {original} 超出工作目录 {WORKSPACE_MOUNT}（符号链接或路径逃逸被拒绝）"
-    )
+    format!("路径 {original} 超出工作目录 {WORKSPACE_MOUNT}（符号链接或路径逃逸被拒绝）")
 }
 
 fn symlink_write_message(original: &str) -> String {
@@ -452,8 +450,8 @@ pub async fn write(
     let bytes_written = data.len();
     tokio::task::spawn_blocking(move || -> Result<(), String> {
         let root = open_root(&workspace)?;
-        let mut file = fs_safe::open_file_write(&root, &rel)
-            .map_err(|error| write_error(error, &original))?;
+        let mut file =
+            fs_safe::open_file_write(&root, &rel).map_err(|error| write_error(error, &original))?;
         file.write_all(&data)
             .map_err(|error| format!("写入文件失败: {error}"))?;
         file.sync_all()
@@ -611,8 +609,13 @@ fn list_blocking(
         if truncated {
             break;
         }
-        let children = fs_safe::list_dir(&dir.dir)
-            .map_err(|error| format!("列举目录 {} 失败: {}", dir.rel.display(), resolve_error(error, path_input)))?;
+        let children = fs_safe::list_dir(&dir.dir).map_err(|error| {
+            format!(
+                "列举目录 {} 失败: {}",
+                dir.rel.display(),
+                resolve_error(error, path_input)
+            )
+        })?;
         for child in children {
             if entries.len() >= max_entries {
                 truncated = true;
@@ -674,8 +677,7 @@ pub async fn stat(
     let original = args.path.clone();
     tokio::task::spawn_blocking(move || -> Result<String, String> {
         let root = open_root(&workspace)?;
-        let info = fs_safe::stat(&root, &rel)
-            .map_err(|error| resolve_error(error, &original))?;
+        let info = fs_safe::stat(&root, &rel).map_err(|error| resolve_error(error, &original))?;
         pretty(json!({
             "path": original,
             "kind": info.kind.as_str(),
@@ -1535,9 +1537,7 @@ mod tests {
             .await
             .unwrap(),
         );
-        let decoded = STANDARD
-            .decode(slice["content"].as_str().unwrap())
-            .unwrap();
+        let decoded = STANDARD.decode(slice["content"].as_str().unwrap()).unwrap();
         assert_eq!(decoded, raw[70..80]);
         assert_eq!(slice["offset"], 70);
         assert_eq!(slice["truncated"], true);

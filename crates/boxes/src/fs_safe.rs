@@ -108,8 +108,7 @@ fn open_beneath(
 }
 
 fn dup(fd: &OwnedFd) -> Result<OwnedFd, FsError> {
-    fd.try_clone()
-        .map_err(|error| FsError::Io(io::Error::from(error)))
+    fd.try_clone().map_err(FsError::Io)
 }
 
 fn open_dir_component(dir: &OwnedFd, part: &OsStr) -> Result<OwnedFd, FsError> {
@@ -134,11 +133,7 @@ fn open_dir_component(dir: &OwnedFd, part: &OsStr) -> Result<OwnedFd, FsError> {
 }
 
 /// 从根 FD 出发沿 `parts` 打开目录；`create` 为真时逐段创建缺失目录。
-fn open_dir_parts(
-    root: &OwnedFd,
-    parts: &[&OsStr],
-    create: bool,
-) -> Result<OwnedFd, FsError> {
+fn open_dir_parts(root: &OwnedFd, parts: &[&OsStr], create: bool) -> Result<OwnedFd, FsError> {
     let mut current = dup(root)?;
     for part in parts {
         match open_dir_component(&current, part) {
@@ -357,7 +352,7 @@ pub fn remove(root: &OwnedFd, rel: &Path, recursive: bool) -> Result<(), FsError
     match FileType::from_raw_mode(stat.st_mode) {
         FileType::Directory => {
             if recursive {
-                remove_tree_at(&parent, *name)?;
+                remove_tree_at(&parent, name)?;
             } else {
                 match unlinkat(&parent, *name, AtFlags::REMOVEDIR) {
                     Ok(()) => {}

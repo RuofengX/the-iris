@@ -373,7 +373,7 @@ fn ensure_column(
     definition: &str,
 ) -> rusqlite::Result<()> {
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-    let columns= stmt
+    let columns = stmt
         .query_map([], |row| row.get::<_, String>(1))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if !columns.iter().any(|existing| existing == column) {

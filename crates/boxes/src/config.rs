@@ -273,10 +273,7 @@ impl Config {
             return invalid("socket_dir 不能包含 NUL 字符".to_string());
         }
         let group = self.socket_group.trim();
-        if group
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace())
-        {
+        if group.chars().any(|c| c.is_control() || c.is_whitespace()) {
             return invalid("socket_group 不能包含空白或控制字符".to_string());
         }
         if self.workspace_root.trim().is_empty() {

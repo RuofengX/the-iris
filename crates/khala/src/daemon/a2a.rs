@@ -770,7 +770,10 @@ mod tests {
         assert_eq!(attempt_context_id(&task), "random-context-123");
         let metadata = khala_metadata(&task);
         let text = serde_json::to_string(&metadata).unwrap();
-        assert!(!text.contains("SECRET_GRAPH_ID"), "metadata 不得含图 id：{text}");
+        assert!(
+            !text.contains("SECRET_GRAPH_ID"),
+            "metadata 不得含图 id：{text}"
+        );
         assert_eq!(metadata["khala.node_id"], "n1");
         assert_eq!(metadata["khala.attempt"], 2);
         let lineage = khala_lineage_metadata(&task);

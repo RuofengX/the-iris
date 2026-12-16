@@ -231,8 +231,11 @@ impl AttemptBinder for NodeScoper {
             std::os::unix::fs::chown(&self.socket_dir, None, Some(gid))
                 .map_err(|error| format!("设置节点套接字目录组失败：{error}"))?;
         }
-        std::fs::set_permissions(&self.socket_dir, std::fs::Permissions::from_mode(self.dir_mode))
-            .map_err(|error| format!("设置节点套接字目录权限失败：{error}"))?;
+        std::fs::set_permissions(
+            &self.socket_dir,
+            std::fs::Permissions::from_mode(self.dir_mode),
+        )
+        .map_err(|error| format!("设置节点套接字目录权限失败：{error}"))?;
         let token = attempt_token();
         let socket = self.socket_dir.join(format!("{token}.sock"));
         let listener = std::os::unix::net::UnixListener::bind(&socket)
