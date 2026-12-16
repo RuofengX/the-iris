@@ -18,10 +18,22 @@ pub use shell::{Action, Mode, Shell, ShellTool};
 use std::collections::HashSet;
 
 use rig_core::tool::DynamicTool;
+use thiserror::Error;
+
+/// 工具装配失败。
+#[derive(Debug, Error)]
+pub enum ToolboxError {
+    /// 工具箱里已经有同名工具。
+    ///
+    /// 工具名是模型调用时的唯一标识：重名不静默保留其中一份，装配时就拒绝。
+    #[error("工具重名: {0}")]
+    Duplicate(String),
+}
 
 /// 一组待交给推理的工具。
 ///
-/// 顺序就是注册顺序，`definitions()` 与执行查表都用它。
+/// 顺序就是注册顺序，`definitions()` 与执行查表都用它。工具名在装配时保证唯一：
+/// 重名一律报 [`ToolboxError::Duplicate`]，不静默覆盖。
 #[derive(Default)]
 pub struct Toolbox {
     tools: Vec<DynamicTool>,
@@ -33,32 +45,45 @@ impl Toolbox {
         Self::default()
     }
 
-    /// 加一个工具。
-    pub fn push(mut self, tool: DynamicTool) -> Self {
+    /// 加一个工具。工具名必须唯一；重名直接拒绝。
+    pub fn push(mut self, tool: DynamicTool) -> Result<Self, ToolboxError> {
+        let name = tool.name().as_str();
+        if self.tools.iter().any(|known| known.name().as_str() == name) {
+            return Err(ToolboxError::Duplicate(name.to_string()));
+        }
         self.tools.push(tool);
-        self
+        Ok(self)
     }
 
     /// 加系统外壳工具。
-    pub fn shell(self) -> Self {
+    pub fn shell(self) -> Result<Self, ToolboxError> {
         let tool = ShellTool::new();
         self.push(tool.tool())
     }
 
-    /// 加一批现成的工具。
-    pub fn extend(mut self, tools: impl IntoIterator<Item = DynamicTool>) -> Self {
-        self.tools.extend(tools);
-        self
+    /// 加一批现成的工具。其中任何一个重名就整批拒绝，已经加进来的不动。
+    pub fn extend(
+        mut self,
+        tools: impl IntoIterator<Item = DynamicTool>,
+    ) -> Result<Self, ToolboxError> {
+        for tool in tools {
+            self = self.push(tool)?;
+        }
+        Ok(self)
     }
 
     /// 连一个 MCP 服务器，把它上面的工具全部加进来。
     ///
     /// 工具各自持有连接，所以这里连完就把服务器句柄放下也没关系。
+    /// 名字与已有工具撞上时返回 [`mcp::McpError::Duplicate`]。
     pub async fn mcp(self, config: mcp::McpConfig) -> Result<Self, mcp::McpError> {
         let prefix = config.prefix_tools;
         let server = mcp::McpServer::connect(config).await?;
         let tools = server.tools(prefix).await?;
-        Ok(self.extend(tools))
+        match self.extend(tools) {
+            Ok(toolbox) => Ok(toolbox),
+            Err(ToolboxError::Duplicate(name)) => Err(mcp::McpError::Duplicate(name)),
+        }
     }
 
     /// 加一张 A2A AgentCard 对应的工具（默认前缀 `a2a_`，自调用关闭）。
@@ -79,7 +104,7 @@ impl Toolbox {
     }
 
     /// 用自定义选项（前缀、显式名、鉴权、自调用开关等）加一张 A2A 卡片工具。
-    pub async fn a2a_tool(mut self, builder: A2aCardBuilder) -> Result<Self, A2aToolError> {
+    pub async fn a2a_tool(self, builder: A2aCardBuilder) -> Result<Self, A2aToolError> {
         let taken: HashSet<String> = self
             .tools
             .iter()
@@ -87,8 +112,8 @@ impl Toolbox {
             .collect();
         let name = builder.unique_name(&taken);
         let tool = builder.with_name_override(name).build().await?;
-        self.tools.push(tool);
-        Ok(self)
+        // unique_name 在所有已注册名之外挑名字，所以 push 不会撞名。
+        Ok(self.push(tool).expect("unique_name 已避开所有已注册名"))
     }
 
     /// 取出全部工具。
@@ -109,5 +134,48 @@ impl Toolbox {
     /// 是否没有工具。
     pub fn is_empty(&self) -> bool {
         self.tools.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rig_core::completion::message::ToolName;
+    use rig_core::tool::{ToolExecutionError, ToolOutput};
+    use rig_core::wasm_compat::WasmBoxedFuture;
+    use serde_json::json;
+
+    use super::*;
+
+    /// 一个只认名字的测试工具。
+    fn named(name: &str) -> DynamicTool {
+        DynamicTool::new(
+            ToolName::new(name).unwrap(),
+            "测试工具",
+            json!({"type": "object", "properties": {}}),
+            |_arguments: serde_json::Value| -> WasmBoxedFuture<
+                'static,
+                Result<ToolOutput, ToolExecutionError>,
+            > { Box::pin(async { Ok(ToolOutput::text("ok")) }) },
+        )
+    }
+
+    #[test]
+    fn 重名工具在装配时就拒绝() {
+        let toolbox = Toolbox::new().push(named("dup")).expect("第一次加不撞名");
+        let error = toolbox.push(named("dup")).err().expect("重名应被拒绝");
+        assert!(
+            matches!(&error, ToolboxError::Duplicate(name) if name == "dup"),
+            "实际: {error:?}"
+        );
+
+        let toolbox = Toolbox::new().push(named("add")).expect("第一次加不撞名");
+        let error = toolbox
+            .extend([named("sum"), named("add")])
+            .err()
+            .expect("批内有重名应被拒绝");
+        assert!(
+            matches!(&error, ToolboxError::Duplicate(name) if name == "add"),
+            "实际: {error:?}"
+        );
     }
 }

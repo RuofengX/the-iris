@@ -23,6 +23,7 @@
 //! - 工具失败不中断推理。失败作为错误结果回填，模型据此改主意。
 //! - 回复里的每条工具调用都有一条工具结果。这一轮失败或没有可用的工具时，
 //!   调用不执行，但照样补一条错误结果，不留没有回应的调用。
+//! - 工具名唯一。重名不静默取舍，`run*` 开始前检查并报 [`InferError::DuplicateTool`]。
 //! - 不设步数、深度或超时硬上限。只通过 [`Cancel`] 在检查点与工具执行期间响应
 //!   取消。
 //! - 推理不写隐藏状态。`Inference` 持有 `Context`，`run()` 前后是同一个对象，
@@ -60,8 +61,8 @@
 //!   （如 A2A 卡片工具）用 `context.scope::<Cancel>()` 读取。运行时 scope 不参与
 //!   序列化，也不进入 `TaskScope` 数据。
 
+use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::StreamExt;
 use rig_core::completion::message::{StopReason, ToolCall, ToolResult};
@@ -77,7 +78,6 @@ use rig_core::tool::{
 use rig_core::{DynModel, ProviderError};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::watch;
 
 use crate::context::{Context, ContextError};
 
@@ -202,6 +202,10 @@ pub enum InferError {
     /// 读写上下文失败。
     #[error("读写上下文失败: {0}")]
     Context(#[from] ContextError),
+
+    /// 工具集合里有重名工具。工具名是模型调用时的唯一标识，重名不静默取舍。
+    #[error("工具重名: {0}")]
+    DuplicateTool(String),
 }
 
 impl From<ProviderError> for InferError {
@@ -210,59 +214,12 @@ impl From<ProviderError> for InferError {
     }
 }
 
-/// 取消标记。置位后下一次检查点会结束推理，也可以 await 等待取消发生。
+/// 取消句柄。置位后下一次检查点会结束推理，也可以 `cancelled().await` 等取消发生。
 ///
-/// 句柄可以克隆，克隆共享同一个标记与通知。所以界面、推理任务与工具各持一份，
-/// 谁置位另一方都能看到；工具执行期间用 [`Cancel::cancelled`] 在 `select!` 里监听。
-#[derive(Debug, Clone)]
-pub struct Cancel {
-    flag: Arc<AtomicBool>,
-    /// 值从 `false` 变成 `true` 时唤醒所有等待者；已经取消后再 subscribe 也会看到 `true`。
-    notify: watch::Sender<bool>,
-}
-
-impl Default for Cancel {
-    fn default() -> Self {
-        let (notify, _receiver) = watch::channel(false);
-        Self {
-            flag: Arc::new(AtomicBool::new(false)),
-            notify,
-        }
-    }
-}
-
-impl Cancel {
-    /// 新建一个未置位的标记。
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// 请求取消。可重复调用，幂等。
-    pub fn cancel(&self) {
-        self.flag.store(true, Ordering::Relaxed);
-        self.notify.send_replace(true);
-    }
-
-    /// 是否已被取消。
-    pub fn is_cancelled(&self) -> bool {
-        self.flag.load(Ordering::Relaxed)
-    }
-
-    /// 等待取消发生；已经取消时立刻返回。
-    ///
-    /// 用 watch 通道而不是单纯的 `Notify`，避免“先查标记再 await”之间丢唤醒。
-    pub async fn cancelled(&self) {
-        let mut receiver = self.notify.subscribe();
-        if *receiver.borrow() {
-            return;
-        }
-        while receiver.changed().await.is_ok() {
-            if *receiver.borrow() {
-                return;
-            }
-        }
-    }
-}
+/// 直接转出 `tokio_util::sync::CancellationToken`，不自己拿原子加通知拼：
+/// 句柄可以克隆，克隆共享同一个标记；已取消后再 `cancelled()` 也立刻返回。
+/// 所以界面、推理任务与工具各持一份，谁置位另一方都能看到。
+pub use tokio_util::sync::CancellationToken as Cancel;
 
 /// 一次推理任务的作用域：只放可序列化的数据，不放开销、通道或原子。
 ///
@@ -376,7 +333,10 @@ impl Inference {
         self.context
     }
 
-    /// 换上工具集合。同名工具以后注册的为准。
+    /// 换上工具集合。
+    ///
+    /// 工具名必须唯一：重名不会静默保留第一份，`run` / `run_streaming` 开始前
+    /// 检查并返回 [`InferError::DuplicateTool`]。
     pub fn with_tools(mut self, tools: impl IntoIterator<Item = DynamicTool>) -> Self {
         self.tools = tools.into_iter().collect();
         self
@@ -465,6 +425,11 @@ impl Inference {
         F: FnMut(Item<StreamEvent>) + Send,
         G: FnMut(&ToolResult) + Send,
     {
+        // 工具重名是配置错误：在请求模型之前就报出来，不静默保留其中一份。
+        if let Some(name) = duplicate_tool(&self.tools) {
+            return Err(InferError::DuplicateTool(name));
+        }
+
         // 开始前就已被取消：不请求模型，上下文原样交回。
         if self.cancelled() {
             return Ok(Run {
@@ -628,6 +593,7 @@ impl Inference {
             )));
         };
 
+        // 工具名在 `run*` 开头已验过唯一，所以这里找到的就是唯一一份。
         let mut context = ToolContext::new();
         if let Some(scope) = &self.task_scope
             && let Err(error) = context.insert(scope.clone())
@@ -662,6 +628,17 @@ impl Inference {
             ToolOutcome::Finished(Err(error)) => DispatchResult::failed(error),
         }
     }
+}
+
+/// 找出第一个重名的工具名。
+///
+/// 工具名是模型调用时的唯一标识，重名会让定义重复、执行只能命中一份。
+fn duplicate_tool(tools: &[DynamicTool]) -> Option<String> {
+    let mut seen = HashSet::new();
+    tools
+        .iter()
+        .map(|tool| tool.name().as_str().to_string())
+        .find(|name| !seen.insert(name.clone()))
 }
 
 /// 写好一步的工具结果：写回上下文、交给回调，并记成一步。
@@ -1039,6 +1016,22 @@ mod tests {
         let mut system_only = Inference::new(model, system_only);
         let error = system_only.run().await.unwrap_err();
         assert!(matches!(error, InferError::MissingPrompt));
+    }
+
+    #[tokio::test]
+    async fn 工具重名直接报配置错误() {
+        let model = MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+        let mut inference =
+            Inference::new(model, Context::from_messages([Message::user("你好")]).await)
+                .with_tools([adder(), adder()]);
+
+        let error = inference.run().await.unwrap_err();
+        assert!(
+            matches!(&error, InferError::DuplicateTool(name) if name == "add"),
+            "实际: {error:?}"
+        );
+        // 没请求模型，上下文原样。
+        assert_eq!(inference.context().len(), 1);
     }
 
     #[tokio::test]

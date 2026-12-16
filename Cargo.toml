@@ -10,6 +10,10 @@ rust-version = "1.97.1"
 
 [workspace.dependencies]
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+# 取消用官方的 CancellationToken，不要自己拿原子加通道拼。
+tokio-util = { version = "0.7", default-features = false }
+# 展开配置里的 `~`，语义与 shell 一致。
+shellexpand = "3"
 rig-core = { version = "0.47.2", default-features = false, features = ["reqwest", "rustls"] }
 # rig 自带的 reqwest 传输层。自己建 reqwest 客户端时用它包装成 rig 的 HTTP 客户端。
 rig-reqwest = "0.47.2"
