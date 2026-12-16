@@ -10,22 +10,31 @@
 //! ```
 //!
 //! 每个智能体有自己的 handler 与 TaskStore，互相看不到对方的任务。
+//!
+//! 任务再按主体（bearer token 对应的客户端名）分区：每个主体一套官方
+//! `DefaultRequestHandler` 与 `InMemoryTaskStore`，JSON-RPC 请求按 token 分发
+//! 到对应主体的 handler。所以主体之间读不到、列不出、取消不了对方的任务。
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use a2a::{
     A2AError, AgentCapabilities, AgentCard, AgentInterface, AgentSkill, HttpAuthSecurityScheme,
-    SecurityScheme, TRANSPORT_PROTOCOL_JSONRPC,
+    SecurityRequirement, SecurityScheme, TRANSPORT_PROTOCOL_JSONRPC,
 };
 use a2a_server::agent_card::agent_card_router;
 use a2a_server::jsonrpc::jsonrpc_router;
 use a2a_server::{
     DefaultRequestHandler, InMemoryTaskStore, RequestAuthorizer, ServiceParams, StaticAgentCard,
 };
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
 use axum::Router;
 use rig_core::tool::DynamicTool;
 use thiserror::Error;
+use tower::ServiceExt;
 
 use core::config::{Config, InferAgent};
 use core::{A2aCardBuilder, A2aToolError, McpError, SessionStore, Toolbox};
@@ -110,6 +119,7 @@ pub async fn build(config: &Config) -> Result<InferServer, InferError> {
     if infer.agents.is_empty() {
         return Err(InferError::Config("infer.agents 为空".to_string()));
     }
+    check_defaults(&infer.agents)?;
 
     let mut tokens = HashMap::new();
     for client in &infer.clients {
@@ -141,6 +151,7 @@ pub async fn build(config: &Config) -> Result<InferServer, InferError> {
         store,
         tokens,
         lineage: Mutex::new(HashMap::new()),
+        task_owners: Mutex::new(HashMap::new()),
         task_mcp_commands: infer.task_mcp_commands.clone(),
     });
     let base = infer.base_url();
@@ -184,18 +195,29 @@ pub fn assemble(
 ) -> InferServer {
     let mut app = Router::new();
     for runtime in agents {
+        let runtime = Arc::new(runtime);
         let id = runtime.id.clone();
         let card = runtime.card.clone();
-        let executor = InferExecutor::new(Arc::new(runtime), Arc::clone(&shared));
-        let handler = Arc::new(
-            DefaultRequestHandler::new(executor, InMemoryTaskStore::new())
-                .with_capabilities(card.capabilities.clone())
-                .with_authorizer(BearerAuthorizer {
-                    shared: Arc::clone(&shared),
-                }),
-        );
+        // 每个主体一套官方 handler 与任务存储：任务按 (主体, 智能体) 分区，
+        // 同一个 token 集里的多个 token 若指向同一主体也共用一套。
+        let mut per_principal: HashMap<String, Router> = HashMap::new();
+        let mut by_token: HashMap<String, Router> = HashMap::new();
+        for (token, principal) in &shared.tokens {
+            let router = per_principal.entry(principal.clone()).or_insert_with(|| {
+                let executor = InferExecutor::new(Arc::clone(&runtime), Arc::clone(&shared));
+                let handler = Arc::new(
+                    DefaultRequestHandler::new(executor, InMemoryTaskStore::new())
+                        .with_capabilities(card.capabilities.clone())
+                        .with_authorizer(BearerAuthorizer {
+                            shared: Arc::clone(&shared),
+                        }),
+                );
+                jsonrpc_router(handler)
+            });
+            by_token.insert(token.clone(), router.clone());
+        }
         let agent_router = Router::new()
-            .nest("/jsonrpc", jsonrpc_router(Arc::clone(&handler)))
+            .nest("/jsonrpc", jsonrpc_dispatch(by_token))
             .merge(agent_card_router(Arc::new(StaticAgentCard::new(
                 card,
             ))));
@@ -213,6 +235,26 @@ pub fn assemble(
         router: app,
         listen: listen.into(),
     }
+}
+
+/// 校验 `infer.agents` 里的 `default` 标记：最多一个智能体为 true。
+///
+/// 根路径 `/.well-known/agent-card.json` 只能指向一张卡片。两个都标
+/// `default = true` 时如果静默选后者，写错配置的人只会看到不符合预期的根卡片。
+fn check_defaults(agents: &[InferAgent]) -> Result<(), InferError> {
+    let defaults: Vec<&str> = agents
+        .iter()
+        .filter(|spec| spec.default)
+        .map(|spec| spec.id.trim())
+        .collect();
+    if defaults.len() > 1 {
+        return Err(InferError::Config(format!(
+            "有 {} 个智能体标了 default = true: {}（只能有一个）",
+            defaults.len(),
+            defaults.join(", ")
+        )));
+    }
+    Ok(())
 }
 
 /// 校验智能体 id：小写字母、数字与连字符，不能为空或超长。
@@ -329,7 +371,11 @@ pub fn build_card(spec: &InferAgent, base: &str, id: &str) -> AgentCard {
         documentation_url: None,
         icon_url: None,
         security_schemes: Some(schemes),
-        security_requirements: None,
+        // 卡片声明了 bearer scheme，就要在顶层也要求它，客户端才知道怎么带凭据。
+        security_requirements: Some(vec![SecurityRequirement::from([(
+            "bearer".to_string(),
+            Vec::new(),
+        )])]),
         signatures: None,
     }
 }
@@ -361,27 +407,102 @@ fn default_prompt(spec: &InferAgent, id: &str, tools: &[DynamicTool]) -> String 
     text
 }
 
-/// 校验 `Authorization: Bearer <token>`。
+/// 把 JSON-RPC 请求按 bearer token 分发给对应主体的官方路由。
+///
+/// 分发只是路由：隔离靠的是每个主体自己那套 handler 与 TaskStore，
+/// 以及 handler 里的 [`BearerAuthorizer`]。token 无效时直接拒绝，不进任何 handler。
+fn jsonrpc_dispatch(by_token: HashMap<String, Router>) -> Router {
+    Router::new()
+        .route("/", post(dispatch_jsonrpc))
+        .with_state(Arc::new(by_token))
+}
+
+async fn dispatch_jsonrpc(
+    State(by_token): State<Arc<HashMap<String, Router>>>,
+    request: Request,
+) -> Response {
+    let Some(token) = bearer_token(request.headers()) else {
+        return unauthorized();
+    };
+    let Some(router) = by_token.get(token) else {
+        return unauthorized();
+    };
+    // 上层 nest 已经把 `/jsonrpc` 前缀从 URI 上剥掉，主体路由里的 `/` 能直接匹配。
+    match router.clone().oneshot(request).await {
+        Ok(response) => response,
+        Err(never) => match never {},
+    }
+}
+
+/// 无效或缺失 token 的统一回复。
+fn unauthorized() -> Response {
+    (StatusCode::UNAUTHORIZED, "bearer token 无效").into_response()
+}
+
+/// 从请求头里取出 `Authorization: Bearer <token>` 的 token。
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let header = headers.get("authorization")?.to_str().ok()?;
+    parse_bearer(header)
+}
+
+/// 解析 `Bearer <token>`，scheme 不区分大小写。
+fn parse_bearer(header: &str) -> Option<&str> {
+    let (scheme, token) = header.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = token.trim();
+    (!token.is_empty()).then_some(token)
+}
+
+/// 校验 `Authorization: Bearer <token>`，并按任务归属拒绝跨主体访问。
 struct BearerAuthorizer {
     shared: Arc<Shared>,
 }
 
+impl BearerAuthorizer {
+    /// token 对应的主体名。
+    fn principal<'a>(&'a self, token: &str) -> Result<&'a str, A2AError> {
+        self.shared
+            .tokens
+            .get(token)
+            .map(String::as_str)
+            .ok_or_else(|| A2AError::invalid_request("bearer token 无效"))
+    }
+
+    /// 任务归属校验：`task_id` 已知时调用者必须是它的主体。
+    ///
+    /// 任务按主体已经分到各自的 TaskStore，这里再按 `task_id` 查一次归属，
+    /// 是防止以后有人把分区改成共享存储时又漏出去。别的主体的任务一律
+    /// 报 `TASK_NOT_FOUND`，不复述「存在但不属于你」。
+    fn check_owner(&self, principal: &str, task_id: Option<&str>) -> Result<(), A2AError> {
+        let Some(task_id) = task_id else {
+            return Ok(());
+        };
+        let owner = self
+            .shared
+            .task_owners
+            .lock()
+            .expect("任务归属表锁被毒化")
+            .get(task_id)
+            .cloned();
+        match owner {
+            Some(owner) if owner != principal => Err(A2AError::task_not_found(task_id)),
+            _ => Ok(()),
+        }
+    }
+}
+
 impl RequestAuthorizer for BearerAuthorizer {
-    fn authorize(&self, params: &ServiceParams, _task_id: Option<&str>) -> Result<(), A2AError> {
+    fn authorize(&self, params: &ServiceParams, task_id: Option<&str>) -> Result<(), A2AError> {
         let header = params
             .get("authorization")
             .and_then(|values| values.first())
             .ok_or_else(|| A2AError::invalid_request("缺少 Authorization 头"))?;
-        let (scheme, token) = header
-            .split_once(' ')
-            .ok_or_else(|| A2AError::invalid_request("Authorization 头格式不对"))?;
-        if !scheme.eq_ignore_ascii_case("bearer") {
-            return Err(A2AError::invalid_request("只支持 bearer 鉴权"));
-        }
-        if !self.shared.tokens.contains_key(token.trim()) {
-            return Err(A2AError::invalid_request("bearer token 无效"));
-        }
-        Ok(())
+        let token = parse_bearer(header)
+            .ok_or_else(|| A2AError::invalid_request("Authorization 头不是 bearer 凭据"))?;
+        let principal = self.principal(token)?;
+        self.check_owner(principal, task_id)
     }
 }
 
@@ -402,5 +523,29 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {}
         _ = terminate => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_defaults;
+    use core::config::InferAgent;
+
+    fn agent(id: &str, default: bool) -> InferAgent {
+        InferAgent {
+            id: id.to_string(),
+            default,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn 多个_default_智能体在启动时报错() {
+        let error = check_defaults(&[agent("a", false), agent("b", true), agent("c", true)])
+            .expect_err("两个 default 该报错");
+        let message = error.to_string();
+        assert!(message.contains("b, c"), "错误要指出是哪几个: {message}");
+        assert!(check_defaults(&[agent("a", false), agent("b", true)]).is_ok());
+        assert!(check_defaults(&[agent("a", false), agent("b", false)]).is_ok());
     }
 }

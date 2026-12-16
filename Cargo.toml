@@ -46,4 +46,6 @@ brush-interactive = "0.5"
 clap = { version = "4.6.10", features = ["derive"] }
 figment = { version = "0.10.19", features = ["toml", "env"] }
 axum = "0.8"
+# 按主体分发 A2A 请求时，把官方 jsonrpc 路由当 tower Service 调用。
+tower = { version = "0.5", default-features = false, features = ["util"] }
 base64 = "0.23"

@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use a2a::{
-    AgentCard, CancelTaskRequest, Message, Part, Role, SendMessageRequest, StreamResponse,
-    TaskState,
+    AgentCard, CancelTaskRequest, GetTaskRequest, ListTasksRequest, Message, Part, Role,
+    SendMessageRequest, StreamResponse, SubscribeToTaskRequest, TaskState,
 };
 use a2a_client::agent_card::AgentCardResolver;
 use a2a_client::auth::AuthInterceptor;
@@ -27,6 +27,7 @@ use core::{SessionStore, TaskScope};
 
 const AGENT: &str = "test";
 const TOKEN: &str = "t0k";
+const OTHER_TOKEN: &str = "t0k-other";
 
 /// 测试服务的句柄。
 struct Running {
@@ -84,8 +85,12 @@ async fn start(model: DynModel<Completion>, tools: Vec<DynamicTool>) -> Running 
     let store = SessionStore::open(temp_db()).await.expect("打开会话库");
     let shared = Arc::new(Shared {
         store,
-        tokens: HashMap::from([(TOKEN.to_string(), "tester".to_string())]),
+        tokens: HashMap::from([
+            (TOKEN.to_string(), "tester".to_string()),
+            (OTHER_TOKEN.to_string(), "other".to_string()),
+        ]),
         lineage: Mutex::new(HashMap::new()),
+        task_owners: Mutex::new(HashMap::new()),
         task_mcp_commands: Vec::new(),
     });
     let card = build_card(&spec(), &base, AGENT);
@@ -129,6 +134,66 @@ fn request(text: &str) -> SendMessageRequest {
         metadata: None,
         tenant: None,
     }
+}
+
+fn list_request() -> ListTasksRequest {
+    ListTasksRequest {
+        context_id: None,
+        status: None,
+        page_size: Some(100),
+        page_token: None,
+        history_length: None,
+        status_timestamp_after: None,
+        include_artifacts: None,
+        tenant: None,
+    }
+}
+
+/// 一个卡在工具里的工具：开工时通知一次，然后一直睡。
+fn blocking_tool(started: Arc<Notify>) -> DynamicTool {
+    DynamicTool::new_with_context(
+        rig_core::completion::message::ToolName::new("block").unwrap(),
+        "阻塞直到被取消",
+        json!({"type": "object", "properties": {}}),
+        move |_context: &mut ToolContext, _arguments: Value| {
+            let notify = Arc::clone(&started);
+            Box::pin(async move {
+                notify.notify_one();
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                Ok(ToolOutput::text("做完了"))
+            })
+        },
+    )
+}
+
+/// 从事件里取出任务 id 与上下文 id。
+fn ids_from(event: &StreamResponse) -> (String, String) {
+    match event {
+        StreamResponse::Task(task) => (task.id.clone(), task.context_id.clone()),
+        StreamResponse::StatusUpdate(update) => {
+            (update.task_id.clone(), update.context_id.clone())
+        }
+        StreamResponse::ArtifactUpdate(update) => {
+            (update.task_id.clone(), update.context_id.clone())
+        }
+        StreamResponse::Message(_) => panic!("首事件不该是消息"),
+    }
+}
+
+/// 把一条消息的流读完，返回全部事件。
+async fn collect(
+    client: &A2AClient<Box<dyn Transport>>,
+    ask: &SendMessageRequest,
+) -> Vec<StreamResponse> {
+    let mut stream = client
+        .send_streaming_message(ask)
+        .await
+        .expect("开始流式推理");
+    let mut events = Vec::new();
+    while let Some(event) = stream.next().await {
+        events.push(event.expect("流事件"));
+    }
+    events
 }
 
 /// 从事件里取出任务 id 与最终状态，并拼出答案文本。
@@ -175,6 +240,17 @@ async fn 一次流式推理并把上下文落库() {
         .expect("能读到卡片");
     assert_eq!(card.name, "测试智能体");
     assert!(card.capabilities.streaming == Some(true));
+    // 卡片声明了 bearer scheme，顶层就要引用它。
+    let requirements = card
+        .security_requirements
+        .as_ref()
+        .expect("卡片要声明鉴权要求");
+    assert!(
+        requirements
+            .iter()
+            .any(|requirement| requirement.contains_key("bearer")),
+        "顶层鉴权要求要引用 bearer scheme: {requirements:?}"
+    );
 
     let client = client(&card, TOKEN).await;
     let mut stream = client
@@ -191,7 +267,8 @@ async fn 一次流式推理并把上下文落库() {
     assert_eq!(state, Some(TaskState::Completed));
     assert_eq!(text, "你好。");
 
-    // 上下文落到 SQLite：system、user、assistant 三条，键是主体/智能体/上下文。
+    // 上下文落到 SQLite：system、user、assistant 三条，键是
+    // <主体><智能体><上下文> 的长度前缀编码。
     let context_id = events
         .iter()
         .find_map(|event| match event {
@@ -201,7 +278,12 @@ async fn 一次流式推理并把上下文落库() {
             StreamResponse::Message(_) => None,
         })
         .expect("要有 context_id");
-    let key = format!("tester:{AGENT}:{context_id}");
+    let key = format!(
+        "{}:tester{}:{AGENT}{}:{context_id}",
+        "tester".len(),
+        AGENT.len(),
+        context_id.len()
+    );
     let context = running.shared.store.load(&key).await.expect("读回上下文");
     assert_eq!(context.len(), 3);
     assert_eq!(context[1], rig_core::completion::Message::user("在吗"));
@@ -290,26 +372,12 @@ async fn 请求_metadata_的父任务影响作用域深度() {
 #[tokio::test]
 async fn 取消运行中的任务并在同一上下文拒绝并发() {
     let started = Arc::new(Notify::new());
-    let notify = Arc::clone(&started);
-    let blocking = DynamicTool::new_with_context(
-        rig_core::completion::message::ToolName::new("block").unwrap(),
-        "阻塞直到被取消",
-        json!({"type": "object", "properties": {}}),
-        move |_context: &mut ToolContext, _arguments: Value| {
-            let notify = Arc::clone(&notify);
-            Box::pin(async move {
-                notify.notify_one();
-                tokio::time::sleep(Duration::from_secs(60)).await;
-                Ok(ToolOutput::text("做完了"))
-            })
-        },
-    );
     let running = start(
         model([
             turn([MockStreamEvent::tool_call("call_1", "block", json!({}))]),
             turn([MockStreamEvent::text("完成")]),
         ]),
-        vec![blocking],
+        vec![blocking_tool(Arc::clone(&started))],
     )
     .await;
     let client = client(&running.card, TOKEN).await;
@@ -319,18 +387,7 @@ async fn 取消运行中的任务并在同一上下文拒绝并发() {
         .await
         .expect("开始任务");
     let first = stream.next().await.expect("首个事件").expect("事件");
-    let task_id = match &first {
-        StreamResponse::Task(task) => task.id.clone(),
-        StreamResponse::StatusUpdate(update) => update.task_id.clone(),
-        StreamResponse::ArtifactUpdate(update) => update.task_id.clone(),
-        StreamResponse::Message(_) => panic!("首事件不该是消息"),
-    };
-    let context_id = match &first {
-        StreamResponse::Task(task) => task.context_id.clone(),
-        StreamResponse::StatusUpdate(update) => update.context_id.clone(),
-        StreamResponse::ArtifactUpdate(update) => update.context_id.clone(),
-        StreamResponse::Message(_) => unreachable!(),
-    };
+    let (task_id, context_id) = ids_from(&first);
 
     // 等工具真的开始跑。
     tokio::time::timeout(Duration::from_secs(10), started.notified())
@@ -374,4 +431,162 @@ async fn 取消运行中的任务并在同一上下文拒绝并发() {
     }
     let (_, state, _) = summarize(&events);
     assert_eq!(state, Some(TaskState::Canceled));
+}
+
+#[tokio::test]
+async fn 任务按主体隔离_另一个主体读不到也取消不了() {
+    let started = Arc::new(Notify::new());
+    let running = start(
+        model([
+            turn([MockStreamEvent::tool_call("call_1", "block", json!({}))]),
+            turn([MockStreamEvent::text("完成")]),
+        ]),
+        vec![blocking_tool(Arc::clone(&started))],
+    )
+    .await;
+    let a = client(&running.card, TOKEN).await;
+    let b = client(&running.card, OTHER_TOKEN).await;
+
+    // A 起一个跑着的任务。
+    let mut stream = a
+        .send_streaming_message(&request("A 的活"))
+        .await
+        .expect("A 开始任务");
+    let first = stream.next().await.expect("首个事件").expect("事件");
+    let (task_id, _) = ids_from(&first);
+    tokio::time::timeout(Duration::from_secs(10), started.notified())
+        .await
+        .expect("工具该开始执行");
+
+    // B 拿着 A 的 task_id：读、订阅、取消都被拒。
+    let get = GetTaskRequest {
+        id: task_id.clone(),
+        history_length: None,
+        tenant: None,
+    };
+    let error = b.get_task(&get).await.expect_err("B 不该读到 A 的任务");
+    assert_eq!(
+        error.code,
+        a2a::error_code::TASK_NOT_FOUND,
+        "实际错误: {error:?}"
+    );
+    let error = match b
+        .subscribe_to_task(&SubscribeToTaskRequest {
+            id: task_id.clone(),
+            tenant: None,
+        })
+        .await
+    {
+        Ok(_) => panic!("B 不该订阅 A 的任务"),
+        Err(error) => error,
+    };
+    assert_eq!(
+        error.code,
+        a2a::error_code::TASK_NOT_FOUND,
+        "实际错误: {error:?}"
+    );
+    let error = b
+        .cancel_task(&CancelTaskRequest {
+            id: task_id.clone(),
+            metadata: None,
+            tenant: None,
+        })
+        .await
+        .expect_err("B 不该取消 A 的任务");
+    assert_eq!(
+        error.code,
+        a2a::error_code::TASK_NOT_FOUND,
+        "实际错误: {error:?}"
+    );
+    // 列任务也看不到 A 的任务。
+    let listed = b.list_tasks(&list_request()).await.expect("B 列任务");
+    assert!(
+        listed.tasks.is_empty(),
+        "B 不该看到 A 的任务: {:?}",
+        listed.tasks
+    );
+
+    // A 自己取消，任务到 Canceled。
+    let task = a
+        .cancel_task(&CancelTaskRequest {
+            id: task_id.clone(),
+            metadata: None,
+            tenant: None,
+        })
+        .await
+        .expect("A 取消自己的任务");
+    assert_eq!(task.status.state, TaskState::Canceled);
+    let mut events = vec![first];
+    while let Some(event) = stream.next().await {
+        events.push(event.expect("取消后事件"));
+    }
+    let (_, state, _) = summarize(&events);
+    assert_eq!(state, Some(TaskState::Canceled));
+
+    // A 的列表里有自己的任务，B 的没有；A 自己读得回来。
+    let listed = a.list_tasks(&list_request()).await.expect("A 列任务");
+    assert_eq!(
+        listed.tasks.len(),
+        1,
+        "A 该看到自己的任务: {:?}",
+        listed.tasks
+    );
+    assert_eq!(listed.tasks[0].id, task_id);
+    let task = a.get_task(&get).await.expect("A 读得回自己的任务");
+    assert_eq!(task.id, task_id);
+    let listed = b.list_tasks(&list_request()).await.expect("B 列任务");
+    assert!(
+        listed.tasks.is_empty(),
+        "B 仍然不该看到 A 的任务: {:?}",
+        listed.tasks
+    );
+
+    // 会话也按主体分开存：库里只该有 A 的会话键。
+    let names = running.shared.store.list().await.expect("列会话名");
+    assert!(
+        names.iter().all(|name| name.starts_with("6:tester")),
+        "会话键只该有 A 这个主体: {names:?}"
+    );
+}
+
+#[tokio::test]
+async fn 取回的任务保留用户消息且不带按任务_mcp_配置() {
+    let running = start(model([turn([MockStreamEvent::text("你好。")])]), vec![]).await;
+    let a = client(&running.card, TOKEN).await;
+
+    let mut ask = request("在吗");
+    // 按任务 MCP 列表为空时不需要任何允许的命令，正好用来测 metadata 不进 Task。
+    ask.metadata = Some(HashMap::from([(
+        "iris.mcp".to_string(),
+        Value::Array(Vec::new()),
+    )]));
+    let events = collect(&a, &ask).await;
+    let (task_id, state, text) = summarize(&events);
+    assert_eq!(state, Some(TaskState::Completed));
+    assert_eq!(text, "你好。");
+
+    let task = a
+        .get_task(&GetTaskRequest {
+            id: task_id.expect("任务 id"),
+            history_length: None,
+            tenant: None,
+        })
+        .await
+        .expect("取回任务");
+    // 官方 handler 写进 Task.history 的用户消息不能被执行器的快照抹掉。
+    let history = task.history.as_ref().expect("任务要保留 history");
+    let texts: Vec<&str> = history
+        .iter()
+        .flat_map(|message| message.parts.iter().filter_map(Part::as_text))
+        .collect();
+    assert!(
+        texts.iter().any(|text| *text == "在吗"),
+        "用户消息该在 history 里: {texts:?}"
+    );
+    // 按任务 MCP 配置带 token，不进 Task 的序列化结果。
+    let json = serde_json::to_string(&task).expect("序列化任务");
+    assert!(
+        !json.contains("iris.mcp"),
+        "按任务 MCP 配置不该进任务: {json}"
+    );
 }
