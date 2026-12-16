@@ -380,12 +380,11 @@ cleanup_legacy_a2a_files() {
 #
 # - 10-user-manager.conf：把 iris-infer 挂到 iris 用户的 systemd 用户管理器上。
 #   systemd 的 system 与 user 是两套单元图，系统单元不能 After= 用户单元；所以
-#   写 drop-in 让它依赖系统单元 user@<uid>.service。infer 启动时不连任何 MCP，
-#   不再需要等用户服务的 MCP 套接字。
-# - 20-local-client.conf：IRIS_INFER__CLIENTS 的 uids 白名单。infer 的 UDS 入口
-#   /run/iris/sockets/infer.sock 按连接方 SO_PEERCRED uid 认证本机客户端；这里
-#   允许 root、主用户、break-glass 用户与 iris-infer 自身以客户端 iris 身份连接，
-#   不需要 token。
+#   写 drop-in 让它依赖系统单元 user@<uid>.service。
+# - 有 irisos.toml 时：调用 render-config.py 写 10-config.conf（infer/boxes/
+#   skill/khala 与 irish profile），并删除旧的 20-local-client.conf。
+# - 没有 irisos.toml 时：退回旧行为，写 20-local-client.conf 提供
+#   IRIS_INFER__CLIENTS 的 uids 白名单。
 #
 # uid 从系统解析，不写死数字（root 恒为 0）。要在 inject_api_key 重启 infer
 # 之前落盘并 reload。

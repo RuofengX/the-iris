@@ -330,8 +330,8 @@ sudo systemctl restart iris-infer.service
 
 ### 配置契约
 
-- 每个 crate 一个进程，只从自己的环境变量读配置：`IRIS_<CRATE>__<键>`，层级用双下划线，列表/映射用 JSON 文本。没有配置文件，没有 cmdline，没有 `--config`。完整变量表见 [`docs/design/config.md`](../docs/design/config.md)。
-- irisOS 里配置就是单元里的 `Environment=`；`provision.sh` 只写 provider API key 密文与两处带数字 uid 的 drop-in（`IRIS_INFER__CLIENTS` 的 `uids`、`IRIS_BOXES__TENANTS`）。
+- 每个 crate 一个进程，只从自己的环境变量读配置：`IRIS_<CRATE>__<键>`，层级用双下划线，列表/映射用 JSON 文本。部署配置的唯一来源是仓库根 `irisos.toml`（镜像内是剥离 `api_key` 的副本 `/usr/libexec/irisos/irisos.toml`）；`provision.sh` 用 `render-config.py` 把它渲染成各服务的 `/etc/systemd/.../10-config.conf` 与 irish 的 `/etc/profile.d/60-iris-irish.sh`。没有 cmdline，crate 没有 `--config`。完整变量表见 [`docs/design/config.md`](../docs/design/config.md)。
+- 单元里的 `Environment=` 只是模块默认值，`irisos.toml` 渲染的 `10-config.conf` 覆盖它；没有 `irisos.toml` 时 `provision.sh` 退回旧的内置 drop-in（`20-local-client.conf`、`10-tenants.conf`）。
 - `Provider::api_key` 顺序：`IRIS_INFER__PROVIDER__API_KEY_FILE` → `IRIS_API_KEY_FILE` → `$CREDENTIALS_DIRECTORY/iris-infer-api-key` → `IRIS_INFER__PROVIDER__API_KEY_ENV` 指名的环境变量。`infer` 单元用 `Environment=IRIS_API_KEY_FILE=%d/iris-infer-api-key`。
 - `core::tool::McpServer` 支持 stdio 与 streamable HTTP，没有 Unix socket 传输；`boxes`、`skill`、`khala` 都提供 stdio 代理（`boxes mcp --tenant <id>`、`skill mcp`、`khala mcp`/`khala node-mcp`）。MCP 不写在 `IRIS_INFER__AGENTS` 里：调用者按请求在 A2A metadata 的 `iris.mcp` 里给；能启动的命令由 `IRIS_INFER__MCP_COMMANDS` 白名单限定，khala 节点代理单独由 `IRIS_INFER__TASK_MCP_COMMANDS` 限制形状。
 
