@@ -1,0 +1,75 @@
+# infer 示例配置：`infer.toml`，只含 infer 自己读的段。
+# 复制到 `~/.config/iris/infer.toml`，或用 `infer --config <path> serve` 指定。
+# 所有字段都有默认值；这里写出常用项，方便对照。
+#
+# infer 读 [provider]/[providers.<name>]（模型与密钥位置）与 [infer]（监听、
+# 客户端、智能体）。khala 的段在 `khala.toml`，irish 的 [a2a] 在 `irish.toml`。
+# 密钥只写位置（api_key_env/api_key_file），不写明文。
+#
+# 在 irisOS 上不要直接改这里的分发结果：集成配置是 `irisos/config/irisos.toml`，
+# 由 provision.sh 分发到 `/etc/iris/infer.toml`。
+
+[provider]
+# 默认模型提供方（infer 用它构造模型）。
+model = "deepseek-chat"
+# 留空使用官方地址；OpenAI 兼容网关填到 /v1。
+base_url = "https://api.deepseek.com/v1"
+# 从这个环境变量读密钥；也可以用 api_key_file（路径或 systemd 凭证名）。
+api_key_env = "DEEPSEEK_API_KEY"
+# 单次请求的连接与无响应等待上限，秒；0 表示不限。
+timeout_secs = 120
+
+[providers.fast]
+# 命名提供方：智能体的 model 写 "fast/deepseek-chat" 时使用。
+model = "deepseek-chat"
+base_url = "https://api.deepseek.com/v1"
+api_key_env = "DEEPSEEK_API_KEY"
+timeout_secs = 60
+
+[infer]
+# 监听地址。卡片地址：<public_url>/agents/<id>/.well-known/agent-card.json
+listen = "127.0.0.1:8787"
+# 对外可见的 base URL；留空按 listen 推导。
+# public_url = "http://127.0.0.1:8787"
+# 会话库（上下文是唯一状态来源）。
+db = "/var/lib/iris-infer/infer.db"
+
+# 客户端凭据：一个名字对应一个 bearer token。
+# token_file 的裸名字在 $CREDENTIALS_DIRECTORY 下找，带 / 时当文件路径。
+[[infer.clients]]
+name = "iris"
+token_file = "iris-infer-client-iris"
+# token_env = "IRIS_INFER_TOKEN_IRIS"
+
+# 默认沙盒智能体：工具走 boxes（MCP），聊天在沙盒里跑。
+[[infer.agents]]
+id = "sandbox"
+name = "iris 沙盒助手"
+description = "在 boxes 沙盒里执行命令与文件操作"
+version = "1.0"
+model = ""                      # 空用默认 provider 的 model；可写 "provider/模型"
+allow_self = false              # 自调用默认关闭
+default = true                  # 根卡片指向它
+
+# [[infer.agents.mcp]]
+# name = "boxes"
+# command = "/usr/bin/boxes"
+# args = ["mcp", "--tenant", "iris"]
+# prefix_tools = true
+
+# 把 khala 的读端点（默认）与写端点挂给智能体的示例：
+# [[infer.agents.mcp]]
+# name = "khala"
+# command = "khala"
+# args = ["mcp"]
+# prefix_tools = false
+#
+# [[infer.agents.mcp]]
+# name = "khala-write"
+# command = "khala"
+# args = ["mcp", "--endpoint", "write"]
+# prefix_tools = false
+#
+# 说明：顶层 [[mcp.servers]] 目前没有服务读取（core 保留该字段），智能体的 MCP
+# 服务器都写在 [[infer.agents.mcp]]；节点作用域的 MCP 端点由 khala 按每次节点
+# 尝试生成，通过 A2A metadata 交给 infer，不需要写进配置。

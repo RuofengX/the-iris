@@ -13,7 +13,8 @@
 #
 # 假设（boxes 由其他 worker 实现，详见 irisos/README.md）：
 # - 支持 `serve` 子命令常驻运行；
-# - 读取 XDG 配置与 core 配置链，使用用户级 socket（路径以实现为准）；
+# - 配置读自己的 boxes.toml（--config 指向 irisOS 从 /etc/iris/irisos.toml
+#   分发的 /etc/iris/boxes.toml），使用用户级 socket（路径以实现为准）；
 # - 若后续要提供 stdio 代理，约定 `boxes mcp`（供 iris 配置使用）。
 
 [Unit]
@@ -23,7 +24,7 @@ After=podman.socket
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/boxes serve
+ExecStart=/usr/bin/boxes serve --config /etc/iris/boxes.toml
 # socket 的组由 boxes.toml 的 socket_group 设置；用户单元不能
 # SupplementaryGroups（用户 systemd 不改组）。
 Restart=on-failure

@@ -1,31 +1,19 @@
-# khala 示例配置（同一份 config.toml 也供 infer 与 irish 读）。
-# 复制到 ~/.config/iris/config.toml，或用 `khala --config <path> serve` 指定。
+# khala 示例配置：`khala.toml`，只含 khala 自己读的段。
+# 复制到 `~/.config/iris/khala.toml`，或用 `khala --config <path> serve` 指定。
 # 所有字段都有默认值；这里写出常用项，方便对照。
-# 只有 infer 调用模型（用 [provider] 与 api_key）；khala 的节点推理经 A2A 交给
-# infer，irish 的 AI 聊天也走 A2A，两者都不持有模型密钥。
-
-[provider]
-# 默认模型提供方（infer 用它构造模型）。
-model = "deepseek-chat"
-# 留空使用官方地址；OpenAI 兼容网关填到 /v1。
-base_url = "https://api.deepseek.com/v1"
-# 从这个环境变量读密钥；也可以用 api_key_file（路径或 systemd 凭证名）。
-api_key_env = "DEEPSEEK_API_KEY"
-# 单次请求的连接与无响应等待上限，秒；0 表示不限。
-timeout_secs = 120
-
-[providers.fast]
-# 命名提供方：模型引用写 "fast/deepseek-chat" 时使用。
-model = "deepseek-chat"
-base_url = "https://api.deepseek.com/v1"
-api_key_env = "DEEPSEEK_API_KEY"
-timeout_secs = 60
+#
+# 其他模块读各自的文件：[provider] 与 [infer] 在 `infer.toml`，[a2a] 在
+# `irish.toml`（见同目录的 `infer.toml`、`irish.toml`）。khala 不调用模型、不持
+# 有模型密钥：节点推理经 A2A 交给 infer。
+#
+# 在 irisOS 上不要直接改这里的分发结果：集成配置是 `irisos/config/irisos.toml`，
+# 由 provision.sh 分发到 `/etc/iris/khala.toml`。
 
 [agent]
 # 节点失败后的重试次数（khala 图节点读这个字段）；0 表示不重试。
 # 每次尝试是一个新的 A2A 任务。
 retries = 3
-# 当前没有消费者：khala 节点重试不等待，irish 与 infer 不重试；字段保留。
+# 当前没有消费者：khala 节点重试不等待；字段保留。
 backoff_secs = 5
 
 [daemon]
@@ -68,20 +56,3 @@ bearer_token_env = "IRIS_KHALA_A2A_TOKEN"
 # 从哪个文件读 Bearer 凭据（支持 ~ 展开）；留空不读。
 bearer_token_file = ""
 
-# 把 khala 的读端点（默认）与写端点挂给 infer 智能体的示例，写在 [infer] 段里：
-#
-# [[infer.agents.mcp]]
-# name = "khala"
-# command = "khala"
-# args = ["mcp"]
-# prefix_tools = false
-#
-# [[infer.agents.mcp]]
-# name = "khala-write"
-# command = "khala"
-# args = ["mcp", "--endpoint", "write"]
-# prefix_tools = false
-#
-# 说明：顶层 [[mcp.servers]] 目前没有服务读取（core 保留该字段），智能体的 MCP
-# 服务器都写在 [[infer.agents.mcp]]；节点作用域的 MCP 端点由 khala 按每次节点
-# 尝试生成，通过 A2A metadata 交给 infer，不需要写进配置。

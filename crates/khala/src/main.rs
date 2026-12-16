@@ -9,16 +9,17 @@
 //! - `khala node-mcp --socket <path>` 把 stdio 桥接到节点作用域端点；路径就是
 //!   本次节点尝试的凭据（由 khala 放进 A2A metadata，交给 infer 侧环境）。
 //!
-//! 配置路径与 irish 一致：`--config` 优先，其次
-//! `XDG_CONFIG_HOME/iris/config.toml`，缺省 `~/.config/iris/config.toml`；
-//! 文件不存在时按默认值生成。
+//! 配置路径：`--config` 优先，缺省 `XDG_CONFIG_HOME/iris/khala.toml`，再其次
+//! `~/.config/iris/khala.toml`；低优先级还会读 irisOS 分发的
+//! `/etc/iris/khala.toml`、内核 cmdline 的 `irisos.*` 与 `IRIS_*` 环境变量。
+//! khala 不读 infer 与 irish 的配置文件。
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use core::config::Config;
-use khala::config::KhalaConfig;
+use core::config::{Config, user_config_path};
+use khala::config::{KhalaConfig, MODULE};
 use khala::daemon::{self, App, ReadHandler, WriteHandler};
 
 /// 命令行参数。
@@ -74,10 +75,10 @@ async fn main() {
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
-    let config_path = args.config.unwrap_or_else(Config::default_path);
+    let config_path = args.config.unwrap_or_else(|| user_config_path(MODULE));
     // 不用 load_or_create：在 iris 用户家目录生成默认配置会盖掉
-    // /etc/iris/config.toml 里的 [daemon] socket_path（跨 UID 通道）。
-    let config = Config::load(&config_path)?;
+    // /etc/iris/khala.toml 里的 [daemon] socket_path（跨 UID 通道）。
+    let config = Config::load(MODULE, &config_path)?;
     let khala_config = KhalaConfig::load(&config_path)?;
 
     match args.command {

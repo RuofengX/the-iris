@@ -10,8 +10,9 @@
 #      iris-admin（shell /bin/bash，wheel 组）；root 保持 /bin/bash 不改；
 #   3. 确认 /etc/shells 含 /usr/bin/irish；
 #   4. 生成 A2A 客户端 token（首次）：写 /etc/iris/a2a-token、infer 的加密
-#      凭证 iris-infer-client-iris、/etc/iris/a2a.env 与 /etc/profile.d 钩子，
-#      并在 /etc/iris/config.toml 里追写 [infer] 段（已有则不动）；
+#      凭证 iris-infer-client-iris、/etc/iris/a2a.env 与 /etc/profile.d 钩子；
+#      并把 irisOS 集成配置 /etc/iris/irisos.toml（缺失时从镜像默认副本生成）
+#      分发到各模块自己的配置文件 /etc/iris/{infer,khala,irish,skill,boxes}.toml；
 #   5. 开启 iris 的 linger，并启用用户级 podman.socket、iris-skill、
 #      iris-khala、iris-boxes；
 #   6. 把 provider API key 用 systemd-creds 加密写入
@@ -34,7 +35,10 @@ CRED_PATH="${CRED_DIR}/${CRED_NAME}"
 A2A_TOKEN_FILE="/etc/iris/a2a-token"
 A2A_ENV_FILE="/etc/iris/a2a.env"
 A2A_PROFILE="/etc/profile.d/iris-a2a.sh"
-A2A_CONFIG_FILE="/etc/iris/config.toml"
+# irisOS 自己的集成配置；由它分发各模块的配置文件。
+IRISOS_TOML="/etc/iris/irisos.toml"
+# 镜像自带的初始副本（/usr 随镜像只读更新）。
+IRISOS_TOML_TEMPLATE="/usr/share/iris/irisos.toml"
 CLIENT_CRED_NAME="iris-infer-client-iris"
 CLIENT_CRED_PATH="${CRED_DIR}/${CLIENT_CRED_NAME}"
 INFER_UNIT="iris-infer.service"
@@ -97,7 +101,7 @@ done
 [ "$(id -u)" -eq 0 ] || die "请以 root 运行（例如：sudo $0）"
 [ -d /run/systemd/system ] || die "未检测到运行中的 systemd；请在已启动的 irisOS 上运行，不要在镜像构建容器里执行"
 
-for cmd in useradd usermod loginctl runuser systemctl systemd-creds getent install id grep env; do
+for cmd in useradd usermod loginctl runuser systemctl systemd-creds getent install id grep env awk; do
     command -v "$cmd" >/dev/null 2>&1 || die "缺少命令：$cmd"
 done
 
@@ -330,17 +334,145 @@ make_token() {
     od -An -tx1 -N32 /dev/urandom | tr -d ' \n'
 }
 
-# A2A 接线：客户端 token（irish / khala ↔ infer）、infer 的 [infer] 配置。
+# 确保 /etc/iris/irisos.toml 存在：缺失时从镜像默认副本生成一份（不含密钥）。
+ensure_irisos_toml() {
+    if [ -f "$IRISOS_TOML" ]; then
+        log "复用已有 $IRISOS_TOML"
+        return
+    fi
+    [ -f "$IRISOS_TOML_TEMPLATE" ] || die "$IRISOS_TOML 不存在，且镜像默认副本 $IRISOS_TOML_TEMPLATE 也缺；请从镜像重新安装"
+    install -m 0644 -o root -g root "$IRISOS_TOML_TEMPLATE" "$IRISOS_TOML"
+    log "已用镜像默认值生成 $IRISOS_TOML（改集成配置请编辑它，再重跑本脚本）"
+}
+
+# 把 /etc/iris/irisos.toml 按顶层表名分发到各模块的配置文件。
+#
+# 映射：[provider]/[providers.*]/[infer]/[storage]/[mcp] -> infer.toml；
+# [agent]/[daemon]/[khala] -> khala.toml；[a2a] -> irish.toml；
+# [skill] -> skill.toml；[boxes] -> boxes.toml。skill.toml 与 boxes.toml 是
+# 平铺格式，所以那里要写 [skill]/[boxes] 段，并在输出时去掉表头里的模块名
+# （[boxes.limits] -> [limits]）。每次重跑都重新生成，改集成配置请改 irisos.toml。
+distribute_config() {
+    install -d -m 0755 -o root -g root /etc/iris
+    awk -v dir=/etc/iris -v src="$IRISOS_TOML" '
+        BEGIN {
+            n = split("infer khala irish skill boxes", mods)
+            for (i = 1; i <= n; i++) {
+                out[mods[i]] = dir "/" mods[i] ".toml"
+                print "# 由 irisos provision.sh 从 " src " 生成，勿直接编辑；改集成配置请改 " src > out[mods[i]]
+            }
+            cur = ""
+            nbuf = 0
+        }
+        function route(name) {
+            if (name == "provider" || name == "providers" || name == "infer" || name == "storage" || name == "mcp") return "infer"
+            if (name == "agent" || name == "daemon" || name == "khala") return "khala"
+            if (name == "a2a") return "irish"
+            if (name == "skill" || name == "boxes") return name
+            return ""
+        }
+        function flush(target,   i) {
+            for (i = 1; i <= nbuf; i++) print buf[i] > out[target]
+            nbuf = 0
+        }
+        END {
+            if (cur != "") flush(cur)
+        }
+        {
+            line = $0
+            # 注释先挂起：紧贴下一个 [段] 表头的归新段，其余留在当前段。
+            if (line ~ /^[ \t]*#/) {
+                buf[++nbuf] = line
+                next
+            }
+            if (line ~ /^[ \t]*$/) {
+                if (cur != "") flush(cur)
+                else nbuf = 0
+                if (cur != "") print line > out[cur]
+                next
+            }
+            if (line ~ /^[ \t]*\[/) {
+                header = line
+                sub(/^[ \t]*\[+[ \t]*/, "", header)
+                sub(/[ \t]*\].*$/, "", header)
+                name = header
+                sub(/\..*$/, "", name)
+                target = route(name)
+                if (target == "") {
+                    print "[irisos-provision] 警告：irisos.toml 里的 [" name "] 不属于任何模块，已忽略" > "/dev/stderr"
+                    cur = ""
+                    nbuf = 0
+                    next
+                }
+                if (cur == "") nbuf = 0      # 文件头部的注释不归任何模块
+                else flush(target)          # 紧贴表头的注释跟着新段走
+                if (target == "skill" || target == "boxes") {
+                    # 平铺格式：去掉表头里的模块名（[skill] 本身不输出）。
+                    rest = substr(header, length(name) + 1)
+                    if (rest != "") {
+                        rest = substr(rest, 2)
+                        if (line ~ /^[ \t]*\[\[/) print "[[" rest "]]" > out[target]
+                        else print "[" rest "]" > out[target]
+                    }
+                } else {
+                    print line > out[target]
+                }
+                cur = target
+                next
+            }
+            if (cur == "") {
+                print "[irisos-provision] 警告：irisos.toml 顶层的键不在任何 [段] 里，已忽略：" line > "/dev/stderr"
+                nbuf = 0
+                next
+            }
+            flush(cur)
+            print line > out[cur]
+        }
+    ' "$IRISOS_TOML" || die "分发 $IRISOS_TOML 失败；请检查它的 TOML 语法"
+    chown root:root /etc/iris/infer.toml /etc/iris/khala.toml /etc/iris/irish.toml /etc/iris/skill.toml /etc/iris/boxes.toml
+    chmod 0644 /etc/iris/infer.toml /etc/iris/khala.toml /etc/iris/irish.toml /etc/iris/skill.toml /etc/iris/boxes.toml
+    log "已从 $IRISOS_TOML 分发 /etc/iris/{infer,khala,irish,skill,boxes}.toml"
+    authorize_boxes_tenant
+}
+
+# boxes 的租户授权：租户 id 用主用户名，允许主用户与系统服务 iris-infer 访问。
+#
+# boxes 按连接方的 uid（SO_PEERCRED）判定能不能用某个租户：没在配置里列出的
+# 租户只允许守护进程自身的 uid。iris-infer 是系统服务、与主用户不同 UID，所以
+# 要把两个 uid 都写进 boxes.toml；uid 每次从系统解析，不写死数字。
+authorize_boxes_tenant() {
+    local tenant="$PRIMARY_USER"
+    local primary_uid infer_uid
+    primary_uid=$(id -u "$PRIMARY_USER") || die "取 $PRIMARY_USER 的 uid 失败"
+    infer_uid=$(id -u "$IRIS_INFER_USER") || die "取 $IRIS_INFER_USER 的 uid 失败"
+    cat >> /etc/iris/boxes.toml <<EOF
+
+[tenants.$tenant]
+uids = [$primary_uid, $infer_uid]
+EOF
+    chown root:root /etc/iris/boxes.toml
+    chmod 0644 /etc/iris/boxes.toml
+    log "boxes 租户 $tenant 授权给 $PRIMARY_USER（$primary_uid）与 $IRIS_INFER_USER（$infer_uid）"
+}
+
+# A2A 接线与配置分发：客户端 token（irish / khala ↔ infer）、各模块配置。
 #
 # - /etc/iris/a2a-token（root:<主用户> 0640）：服务端与客户端的共同真源；
 # - 加密副本 /var/lib/iris/credstore/iris-infer-client-iris：infer 的
 #   [[infer.clients]] 用 token_file 从 $CREDENTIALS_DIRECTORY 读；
 # - /etc/iris/a2a.env（root:<主用户> 0640）：用户服务的 EnvironmentFile 与
 #   /etc/profile.d 钩子读它，供 irish（IRIS_A2A_*）与 khala（IRIS_KHALA_A2A_TOKEN）；
-# - /etc/iris/config.toml 的 [infer] 段（只在还没有时追加）。
+# - /etc/iris/{infer,khala,irish,skill,boxes}.toml：由 ensure_irisos_toml 与
+#   distribute_config 从 /etc/iris/irisos.toml 生成（各模块读自己的文件）。
+#
+# 要在启动用户服务之前跑：skill 与 boxes 的单元带 --config 指向 /etc/iris/ 下的
+# 文件，文件不存在时它们会尝试生成默认配置并因写不了 /etc 而启动失败。
 setup_a2a() {
     install -d -m 0755 -o root -g root /etc/iris
     install -d -m 0755 -o root -g root /etc/profile.d
+
+    ensure_irisos_toml
+    distribute_config
 
     local token=""
     if [ -f "$A2A_TOKEN_FILE" ]; then
@@ -390,40 +522,6 @@ if [ -r /etc/iris/a2a.env ]; then
 fi
 EOF
     chmod 0644 "$A2A_PROFILE"
-
-    if [ -f "$A2A_CONFIG_FILE" ] && grep -q '^\[infer\]' "$A2A_CONFIG_FILE"; then
-        log "$A2A_CONFIG_FILE 已有 [infer] 段，不覆盖"
-    else
-        cat >> "$A2A_CONFIG_FILE" <<'EOF'
-
-# 由 irisos provision.sh 追加：A2A 推理服务。
-# 模型密钥只经 systemd credentials 给 iris-infer.service；这里只写客户端
-# token 的凭证名。智能体的工具（boxes / skill / khala）需要能跨 UID 访问
-# 用户级 socket，目前尚未打通，所以先不给它们挂 MCP 工具。
-[infer]
-listen = "127.0.0.1:8787"
-db = "/var/lib/iris-infer/infer.db"
-
-[[infer.clients]]
-name = "iris"
-token_file = "iris-infer-client-iris"
-
-[[infer.agents]]
-id = "sandbox"
-name = "iris 沙盒助手"
-description = "在 boxes 沙盒里执行命令与文件操作"
-version = "1.0"
-default = true
-
-[[infer.agents]]
-id = "host"
-name = "iris 本机助手"
-description = "直接在本机工作的智能体（高风险）"
-version = "1.0"
-EOF
-        chmod 0644 "$A2A_CONFIG_FILE"
-        log "已写入 $A2A_CONFIG_FILE 的 [infer] 段（sandbox 与 host）"
-    fi
     unset token
 }
 
@@ -507,6 +605,7 @@ print_verification() {
   journalctl -u $INFER_UNIT -b --no-pager
   ls -lZ /var/lib/iris/credstore/iris-infer-api-key
   ls -l /var/lib/iris/credstore/iris-infer-client-iris /etc/iris/a2a-token /etc/iris/a2a.env
+  ls -l /etc/iris/*.toml
   curl -s http://127.0.0.1:8787/healthz
   curl -s http://127.0.0.1:8787/.well-known/agent-card.json
   curl -s -H "Authorization: Bearer \$(cat /etc/iris/a2a-token)" \\
@@ -538,8 +637,9 @@ main() {
         log "未指定 --ssh-key-file；登录前请用 passwd 设置密码，或再次运行 --ssh-key-file <公钥文件>"
     fi
 
-    enable_linger_and_user_services
+    # 先写配置与 a2a.env，再启动用户服务；否则它们读不到 /etc/iris/*.toml。
     setup_a2a
+    enable_linger_and_user_services
     inject_api_key
     print_verification
 

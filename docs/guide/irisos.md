@@ -1,13 +1,13 @@
 # irisOS 部署指南
 
-irisOS 基于 Fedora bootc 45：服务二进制放 `/usr/bin`，由 systemd 部署；模型非敏感配置走内核 cmdline 的 `irisos.*`，API key 只通过 systemd credentials 交给系统服务 `iris-infer.service`；主用户 `iris` 的登录 shell 是 `/usr/bin/irish`，root 与 break-glass 管理员保留 bash。
+irisOS 基于 Fedora bootc 45：服务二进制放 `/usr/bin`，由 systemd 部署；各模块读自己的配置文件（`infer.toml`、`khala.toml`、`irish.toml`、`skill.toml`、`boxes.toml`），由 irisOS 从 `/etc/iris/irisos.toml` 分发；模型非敏感配置也走内核 cmdline 的 `irisos.*`，API key 只通过 systemd credentials 交给系统服务 `iris-infer.service`；主用户 `iris` 的登录 shell 是 `/usr/bin/irish`，root 与 break-glass 管理员保留 bash。
 
 部署文件都在 [`irisos/`](../../irisos/README.md)：
 
 - 镜像定义：`irisos/Containerfile`
 - systemd 单元：`irisos/systemd/system/iris-infer.service`、`irisos/systemd/user/iris-{skill,khala,boxes}.service`
 - 启动参数：`irisos/kargs/10-iris.toml`
-- 默认配置：`irisos/config/config.toml`
+- 集成配置：`irisos/config/irisos.toml`（安装到 `/usr/share/iris/irisos.toml`；provision 复制为 `/etc/iris/irisos.toml` 后分发到各模块的 `/etc/iris/{infer,khala,irish,skill,boxes}.toml`）
 - 系统用户/目录：`irisos/sysusers/iris.conf`、`irisos/tmpfiles/iris.conf`
 - 首次启动 provisioning：`irisos/provision.sh`
 

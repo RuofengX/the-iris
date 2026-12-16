@@ -5,16 +5,16 @@
 # 明文只出现在服务的 $CREDENTIALS_DIRECTORY 内。
 # /proc/cmdline 的 irisos.* 只放非敏感模型配置，绝不放密钥。
 #
-# infer 已实现：`infer serve` 默认按 core 配置链加载
-#   /usr/share/iris/config.toml、/etc/iris/config.toml、cmdline 的 irisos.*
-#   与 IRIS_* 环境变量（IRIS_INFER__* 可覆盖 [infer] 段）。
+# infer 已实现：`infer serve --config /etc/iris/infer.toml`。infer 读自己的配置
+# 文件（irisOS 从 /etc/iris/irisos.toml 分发），叠加 cmdline 的 irisos.* 与
+# IRIS_* 环境变量（IRIS_INFER__* 覆盖 [infer] 段）。
 # - 模型密钥：infer 从 IRIS_API_KEY_FILE（即 %d/iris-infer-api-key）或
 #   $CREDENTIALS_DIRECTORY/iris-infer-api-key 读取。
 # - 客户端 token：config 里 [[infer.clients]] 的 token_file 写凭证名，
 #   infer 在 $CREDENTIALS_DIRECTORY 下找；需要时为每个客户端加下面这种行：
 #   LoadCredentialEncrypted=iris-infer-client-irish:/var/lib/iris/credstore/iris-infer-client-irish
-# - [infer] 段（clients/agents）默认为空，请写在 /etc/iris/config.toml；
-#   至少要有一个 client 与一个 agent 才能启动。
+# - [infer] 段（clients/agents）由 provision.sh 从 /etc/iris/irisos.toml 生成到
+#   /etc/iris/infer.toml；至少要有一个 client 与一个 agent 才能启动。
 
 [Unit]
 Description=irisOS infer 推理服务
@@ -41,7 +41,7 @@ Environment=IRIS_API_KEY_FILE=%d/iris-infer-api-key
 # 会话数据库放在 StateDirectory 下。
 Environment=IRIS_INFER__DB=/var/lib/iris-infer/infer.db
 
-ExecStart=/usr/bin/infer serve
+ExecStart=/usr/bin/infer serve --config /etc/iris/infer.toml
 Restart=on-failure
 RestartSec=2
 TimeoutStopSec=15

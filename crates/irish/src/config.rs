@@ -1,19 +1,23 @@
-//! irish 自己读的配置：只有 `[a2a]` 一段。
+//! irish 自己读的配置：`irish.toml` 里的 `[a2a]` 一段。
 //!
-//! `core` 的 [`core::config::Config`] 还没有 A2A 接线的字段，
-//! 所以 irish 用同一套来源顺序（镜像配置、机器配置、用户配置加 `IRIS_*`
-//! 环境变量）只读自己需要的那一段；其余字段忽略。
+//! `core` 的 [`core::config::Config`] 没有 A2A 接线的字段，所以 irish 读自己的
+//! 文件、只取自己需要的那一段；来源顺序与 `core` 一致（`/etc/iris/irish.toml`
+//! 加用户配置加 `IRIS_*` 环境变量，如 `IRIS_A2A__SANDBOX__URL`）。irish 不读
+//! infer 与 khala 的配置文件。
 //!
 //! 启动普通 shell 时不读这里；只有交互壳需要默认模式、或者真要走 AI 时才
 //! 读配置，读不到就按默认值走，不影响登录与命令执行。
 
-use core::config::ConfigSources;
+use core::config::{ConfigSources, user_config_path};
 use figment::Figment;
 use figment::providers::{Env, Format, Toml};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::route::Mode;
+
+/// 配置文件名里的模块名（`irish.toml`）。
+const MODULE: &str = "irish";
 
 /// 读配置失败。
 #[derive(Debug, Error)]
@@ -83,22 +87,19 @@ impl Endpoint {
 }
 
 impl Config {
-    /// 按标准来源链读配置。
+    /// 按标准来源链读 `irish.toml`：缺省 `~/.config/iris/irish.toml`，
+    /// 低优先级叠加 `/etc/iris/irish.toml`。
     pub fn load() -> Result<Self, ConfigError> {
-        let user = core::config::Config::default_path();
-        Self::load_sources(&ConfigSources::standard(user))
+        Self::load_sources(&ConfigSources::standard(MODULE, user_config_path(MODULE)))
     }
 
-    /// 按给定来源读配置：镜像、机器、用户配置文件，再加 `IRIS_*` 环境变量。
+    /// 按给定来源读配置：系统与用户配置文件，再加 `IRIS_*` 环境变量。
     ///
     /// 内核命令行里的 `irisos.*` 不读：那一条路径要复用 `core` 的私有
     /// provider，目前先只走文件与环境变量。
     pub fn load_sources(sources: &ConfigSources) -> Result<Self, ConfigError> {
         let mut figment = Figment::new();
-        for path in [&sources.share, &sources.system]
-            .into_iter()
-            .chain(sources.user.iter())
-        {
+        for path in std::iter::once(&sources.system).chain(sources.user.iter()) {
             figment = figment.merge(Toml::file(path));
         }
         if sources.env {
@@ -121,7 +122,6 @@ mod tests {
             std::env::temp_dir().join(format!("irish-config-{name}-{}.toml", std::process::id()));
         std::fs::write(&path, toml).unwrap();
         ConfigSources {
-            share: std::env::temp_dir().join("irish-nonexistent-share.toml"),
             system: std::env::temp_dir().join("irish-nonexistent-system.toml"),
             user: Some(path),
             cmdline: String::new(),
@@ -167,6 +167,25 @@ mod tests {
         assert_eq!(config.a2a.default_mode, Mode::Command);
         assert_eq!(config.a2a.sandbox.url(), None);
         assert_eq!(config.a2a.local.url(), None);
+    }
+
+    #[test]
+    fn 示例配置能加载() {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/examples/irish.toml");
+        let sources = ConfigSources {
+            system: std::env::temp_dir().join("irish-nonexistent-system.toml"),
+            user: Some(path),
+            cmdline: String::new(),
+            env: false,
+        };
+        let config = Config::load_sources(&sources).expect("示例配置应当能加载");
+        assert_eq!(config.a2a.default_mode, Mode::Command);
+        assert_eq!(config.a2a.sandbox.url(), Some("http://127.0.0.1:8787"));
+        assert_eq!(
+            config.a2a.local.url(),
+            Some("http://127.0.0.1:8787/agents/host")
+        );
     }
 
     #[test]

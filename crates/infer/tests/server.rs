@@ -252,6 +252,18 @@ fn summarize(events: &[StreamResponse]) -> (Option<String>, Option<TaskState>, S
     (task_id, state, text)
 }
 
+#[test]
+fn 示例配置能加载且含至少一个客户端与智能体() {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/examples/infer.toml");
+    let config = core::config::Config::load("infer", &path).expect("示例配置应当能加载");
+    assert_eq!(config.provider.model, "deepseek-chat");
+    assert_eq!(config.providers["fast"].model, "deepseek-chat");
+    assert_eq!(config.infer.listen, "127.0.0.1:8787");
+    assert!(!config.infer.clients.is_empty(), "至少要有一个客户端");
+    assert!(!config.infer.agents.is_empty(), "至少要有一个智能体");
+}
+
 #[tokio::test]
 async fn 一次流式推理并把上下文落库() {
     let running = start(model([turn([MockStreamEvent::text("你好。")])]), vec![]).await;

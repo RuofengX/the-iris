@@ -1,81 +1,96 @@
-# irisOS 集成配置：由 provision.sh 分发给各模块。
+# irisOS 集成配置：本文件安装到 /usr/share/iris/irisos.toml，首次 provision 时
+# 复制为 /etc/iris/irisos.toml（机器本地可改的那份）。
 #
-# 这份文件只属于 irisOS（操作系统层），描述「这台机器上各服务怎么接起来」。
-# 各模块（infer / khala / irish / skill / boxes）有自己的配置文件，
-# 由 provision.sh 从这里生成到 /etc/iris/<模块>.toml。
+# irisOS 把 /etc/iris/irisos.toml 的各段分发成各模块自己的配置文件；各模块只读
+# 自己那一份（加上自己的 `/etc/iris/<模块>.toml`、用户配置与 `IRIS_*` 环境变量）：
 #
-# 不写任何密钥：模型密钥只经 systemd credentials 给 iris-infer.service；
-# 客户端 token 由 provision.sh 生成并写入 /etc/iris/a2a-token 与密文。
+#   [provider] [providers.*] [infer] [storage] [mcp] -> /etc/iris/infer.toml
+#   [agent] [daemon] [khala]                         -> /etc/iris/khala.toml
+#   [a2a]                                            -> /etc/iris/irish.toml
+#   [skill]                                          -> /etc/iris/skill.toml
+#   [boxes]                                          -> /etc/iris/boxes.toml
+#
+# 改集成配置请改 /etc/iris/irisos.toml 再重跑 provision.sh（每次重跑都重新生成
+# /etc/iris/*.toml，直接改那些生成的文件会被覆盖）。
+#
+# 安全约束：本文件与镜像里都不放密钥。infer 通过 systemd credentials 读取
+# /var/lib/iris/credstore/iris-infer-api-key（服务内
+# $CREDENTIALS_DIRECTORY/iris-infer-api-key 或 IRIS_API_KEY_FILE）。
+# 下面的 api_key_env 只是环境变量名，不是密钥值。
 
 [provider]
-# 模型名由内核 cmdline（irisos.provider.model）或这里提供。
+# 模型名留空：由 cmdline（irisos.provider.model=...）或这里提供。
+# 镜像自带 kargs 示例会通过 cmdline 提供 deepseek-chat。
 model = ""
+# 留空使用提供方默认地址；OpenAI 兼容网关填到 /v1。
 # base_url = "https://api.deepseek.com/v1"
-# api_key_env 只是环境变量名，不是密钥值。
+# 只是环境变量名，不是密钥值。cmdline 只接受允许列表里的键（如 provider.model、
+# provider.base_url、provider.timeout_secs），api_key_env 这类名字不会从 cmdline 读。
 api_key_env = "OPENAI_API_KEY"
 timeout_secs = 120
 
-# infer 系统服务：A2A 推理服务，独占模型密钥。
-[infer]
-listen = "127.0.0.1:8787"
-db = "/var/lib/iris-infer/infer.db"
+# 命名 provider 示例：模型引用写 "fast/模型名" 时使用。
+# [providers.fast]
+# model = ""
+# base_url = "https://example.invalid/v1"
+# api_key_env = "FAST_API_KEY"
+# timeout_secs = 60
 
-# 默认客户端：irish 与 khala 都用它（名字就是会话隔离的主体标识）。
-[[infer.clients]]
-name = "iris"
-token_file = "iris-infer-client-iris"
+[agent]
+# 节点失败后的重试次数（khala 图节点读这个字段）；0 表示不重试。
+retries = 3
+backoff_secs = 5
 
-# 沙盒智能体：工具走 boxes（MCP），聊天在沙盒里跑。
-[[infer.agents]]
-id = "sandbox"
-name = "iris 沙盒助手"
-description = "在 boxes 沙盒里执行命令与文件操作"
-version = "1.0"
-default = true
-
-[[infer.agents.mcp]]
-name = "boxes"
-command = "/usr/bin/boxes"
-args = ["mcp", "--config", "/etc/iris/boxes.toml", "--tenant", "default"]
-prefix_tools = true
-
-[[infer.agents.mcp]]
-name = "skill"
-command = "/usr/bin/skill"
-args = ["mcp", "--config", "/etc/iris/skill.toml"]
-prefix_tools = true
-
-[[infer.agents.mcp]]
-name = "khala"
-command = "/usr/bin/khala"
-args = ["mcp", "--config", "/etc/iris/khala.toml"]
-prefix_tools = true
-
-# 本机直问智能体：由 irish 的 ^ 前缀调用，高风险。
-[[infer.agents]]
-id = "host"
-name = "iris 本机助手"
-description = "直接在本机工作的智能体（高风险）"
-version = "1.0"
-
-# khala 用户服务：图推理 MCP。
 [daemon]
-socket_path = "/run/iris/sockets/khala.sock"
+# khala 用户服务的默认读端点 socket（~ 展开到 iris 用户家目录）；写端点自动为
+# <socket>.write。资源并发只受机器约束，不设推理硬上限。
+socket_path = "~/.agents/khala.sock"
+# graphs_dir 已被 khala 的 SQLite 存储取代，留空即可。
+graphs_dir = "~/.agents/graphs"
 
 [khala]
+# khala 自己的存储与套接字（三库：graphs.db / experiences.db / methods.db）。
 db_dir = "~/.agents/khala"
-socket_mode = "0660"
+# 节点作用域 MCP 套接字目录；留空用 <db_dir>/node-sockets。
+# Unix 套接字路径总长要小于约 108 字节。
+# 跨 UID 通道：iris-infer 是系统服务、khala 是用户服务，两者互连要走共享目录。
+# 共享目录与共享组由 provision.sh 建好（/run/iris/sockets、iris-services）。
+socket_dir = "/run/iris/sockets"
 socket_group = "iris-services"
-node_socket_mode = "0660"
+node_socket_dir = "/run/iris/sockets/khala-nodes"
 node_socket_group = "iris-services"
+node_socket_dir_mode = "0750"
 
 [khala.a2a]
+# infer 的 AgentCard 地址：base URL 或完整 .../.well-known/agent-card.json。
 card_url = "http://127.0.0.1:8787/agents/sandbox"
+# 凭据只写环境变量名或文件，不写明文；优先级：文件 > 环境变量 > 明文。
+# provision.sh 写 /etc/iris/a2a.env 提供这个变量。
 bearer_token_env = "IRIS_KHALA_A2A_TOKEN"
 
-# irish 登录 shell 的 AI 接线。
+# skill 与 boxes 的配置是平铺格式：这里写成 [skill]/[boxes] 段，分发时去掉段名
+# （[boxes.limits] 这类子表会分发成 [limits]）。
+[skill]
+socket = "~/.agents/skill.sock"
+socket_mode = "0660"
+# 跨 UID：系统服务 iris-infer 要连得到，套接字放到共享目录、共享组里。
+socket_dir = "/run/iris/sockets"
+socket_group = "iris-services"
+
+[boxes]
+socket_path = "~/.agents/boxes.sock"
+socket_mode = "0660"
+# 跨 UID：系统服务 iris-infer 要连得到，套接字放到共享目录、共享组里。
+socket_dir = "/run/iris/sockets"
+socket_group = "iris-services"
+
+# irish 的 AI 聊天接线：引导符 `!` 用沙盒智能体，`^` 用本机智能体。
+# 地址是 A2A 服务的 base URL，卡片从 {url}/.well-known/agent-card.json 取。
+# infer 的根卡片指向标为 default 的智能体，所以沙盒用根地址即可；本机智能体用
+# /agents/host。token_env 只写环境变量名，不落密钥（由 /etc/iris/a2a.env 提供）。
+# 注意：对应的 infer 智能体要先在 [infer] 里配好，否则用该引导符会连不上卡片。
 [a2a]
-default_mode = "command"
+default_mode = "command"   # command（默认）| chat
 
 [a2a.sandbox]
 url = "http://127.0.0.1:8787"
@@ -84,3 +99,49 @@ token_env = "IRIS_A2A_SANDBOX_TOKEN"
 [a2a.local]
 url = "http://127.0.0.1:8787/agents/host"
 token_env = "IRIS_A2A_LOCAL_TOKEN"
+
+# infer：A2A 推理服务（单进程多智能体）。
+#
+# infer 独占模型密钥（provider 的 api_key_file / systemd credentials）；
+# 其他进程只持有访问 infer 的 bearer token。每个客户端一个 token，客户端名就是
+# 会话隔离的主体标识；token 用 token_file（systemd credentials 里的名字或
+# 文件路径）或 token_env（环境变量名）。这里只写名字，不写密钥值。
+#
+# 卡片地址：<public_url>/agents/<id>/.well-known/agent-card.json
+# JSON-RPC：<public_url>/agents/<id>/jsonrpc
+# 根卡片：<public_url>/.well-known/agent-card.json（标为 default 的智能体）
+#
+# 至少一个 clients 与一个 agents 才能启动。
+#
+# 智能体的工具（boxes / skill / khala）写在 [[infer.agents.mcp]]，例如：
+#
+#   [[infer.agents.mcp]]
+#   name = "boxes"
+#   command = "/usr/bin/boxes"
+#   args = ["mcp", "--tenant", "iris"]
+#   prefix_tools = true
+#
+# 这些 stdio 代理需要能访问常驻服务的 socket。系统级 infer（iris-infer 用户，
+# ProtectHome=yes）读不到 iris 用户家目录与 $XDG_RUNTIME_DIR，跨 UID 时必须把
+# 各服务的 socket 配到 /run/iris/sockets + iris-services 组（见 README 与上面的
+# socket_dir 注释）；在配好之前不要给智能体挂 MCP 工具。
+[infer]
+listen = "127.0.0.1:8787"
+db = "/var/lib/iris-infer/infer.db"
+
+[[infer.clients]]
+name = "iris"
+token_file = "iris-infer-client-iris"
+
+[[infer.agents]]
+id = "sandbox"
+name = "iris 沙盒助手"
+description = "在 boxes 沙盒里执行命令与文件操作"
+version = "1.0"
+default = true
+
+[[infer.agents]]
+id = "host"
+name = "iris 本机助手"
+description = "直接在本机工作的智能体（高风险）"
+version = "1.0"
