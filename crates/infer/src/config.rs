@@ -36,6 +36,14 @@ pub struct Config {
     pub providers: BTreeMap<String, Provider>,
     /// 监听地址。
     pub listen: String,
+    /// 监听的 Unix 域套接字路径。留空表示不监听套接字。
+    pub socket: String,
+    /// Unix 套接字文件权限（八进制，默认 `0660`）。
+    #[serde(deserialize_with = "deserialize_mode")]
+    pub socket_mode: String,
+    /// Unix 套接字属组（组名或数字 gid）；留空不改组。
+    #[serde(deserialize_with = "deserialize_text")]
+    pub socket_group: String,
     /// 对外可见的 base URL。留空时按 `listen` 推导。
     pub public_url: Option<String>,
     /// 会话存储的 SQLite 库。`~` 展开成家目录。
@@ -60,6 +68,9 @@ impl Default for Config {
             provider: Provider::default(),
             providers: BTreeMap::new(),
             listen: "127.0.0.1:8787".to_string(),
+            socket: String::new(),
+            socket_mode: "0660".to_string(),
+            socket_group: String::new(),
             public_url: None,
             db: "~/.local/share/iris/infer.db".to_string(),
             clients: Vec::new(),
@@ -81,6 +92,9 @@ pub struct InferClient {
     pub token_file: Option<String>,
     /// 从哪个环境变量读 token。
     pub token_env: Option<String>,
+    /// 允许用 UDS 连接的 peer uid 列表（`SO_PEERCRED` 的 uid）。命中其中一个
+    /// 就等于以这个客户端的主体访问。可以只有 `uids`，不配 token。
+    pub uids: Vec<u32>,
 }
 
 impl InferClient {
@@ -149,6 +163,17 @@ impl Config {
         core::config::expand_home(&self.db)
     }
 
+    /// Unix 套接字路径（展开 `~`）；留空表示不监听。
+    pub fn socket_path(&self) -> Option<PathBuf> {
+        let raw = self.socket.trim();
+        (!raw.is_empty()).then(|| core::config::expand_home(raw))
+    }
+
+    /// Unix 套接字权限位。
+    pub fn socket_mode_bits(&self) -> u32 {
+        parse_octal_mode(&self.socket_mode).unwrap_or(0o660)
+    }
+
     /// 服务对外可见的 base URL，不带结尾斜杠。
     pub fn base_url(&self) -> String {
         let url = match self.public_url.as_deref().map(str::trim) {
@@ -169,6 +194,70 @@ impl Config {
     }
 }
 
+fn deserialize_mode<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Value {
+        Text(String),
+        Number(u64),
+    }
+    match Value::deserialize(deserializer)? {
+        Value::Text(text) => Ok(text),
+        // figment 会把环境变量里的 `0660` 解析成整数 660；还原成文本再当八进制解析。
+        Value::Number(number) => Ok(number.to_string()),
+    }
+}
+
+/// 纯数字（例如数字 gid）与 `true`/`false` 会被 figment 解析成对应类型；
+/// 这里按原文本还原成字符串。
+fn deserialize_text<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Value {
+        Text(String),
+        Number(u64),
+        Bool(bool),
+    }
+    Ok(match Value::deserialize(deserializer)? {
+        Value::Text(text) => text,
+        Value::Number(number) => number.to_string(),
+        Value::Bool(flag) => flag.to_string(),
+    })
+}
+
+/// 解析八进制权限字符串（`"0660"`、`"0o660"`、`"660"`）；非法返回 `None`。
+pub fn parse_octal_mode(raw: &str) -> Option<u32> {
+    let text = raw.trim();
+    let digits = text
+        .strip_prefix("0o")
+        .or_else(|| text.strip_prefix("0O"))
+        .unwrap_or(text);
+    if digits.is_empty() || !digits.bytes().all(|byte| (b'0'..=b'7').contains(&byte)) {
+        return None;
+    }
+    u32::from_str_radix(digits, 8)
+        .ok()
+        .filter(|mode| *mode <= 0o7777)
+}
+
+/// 解析组名或数字 gid；空名字或找不到组时返回 `None`。
+pub fn resolve_group(name: &str) -> Option<u32> {
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    if let Ok(gid) = name.parse::<u32>() {
+        return Some(gid);
+    }
+    uzers::get_group_by_name(name).map(|group| group.gid())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -183,6 +272,9 @@ mod tests {
         "IRIS_INFER__PROVIDER__TIMEOUT_SECS",
         "IRIS_INFER__PROVIDERS__FAST__MODEL",
         "IRIS_INFER__LISTEN",
+        "IRIS_INFER__SOCKET",
+        "IRIS_INFER__SOCKET_MODE",
+        "IRIS_INFER__SOCKET_GROUP",
         "IRIS_INFER__PUBLIC_URL",
         "IRIS_INFER__DB",
         "IRIS_INFER__CLIENTS",
@@ -206,6 +298,10 @@ mod tests {
         clear();
         let config = Config::load().unwrap();
         assert_eq!(config.listen, "127.0.0.1:8787");
+        assert_eq!(config.socket, "");
+        assert_eq!(config.socket_mode, "0660");
+        assert_eq!(config.socket_group, "");
+        assert_eq!(config.socket_path(), None);
         assert_eq!(config.public_url, None);
         assert_eq!(config.db, "~/.local/share/iris/infer.db");
         assert_eq!(config.base_url(), "http://127.0.0.1:8787");
@@ -287,6 +383,47 @@ mod tests {
             error.to_string().contains("IRIS_INFER__AGENTS"),
             "实际: {error}"
         );
+    }
+
+    #[test]
+    fn 套接字配置与只有_uids_的客户端() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        clear();
+        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+        unsafe {
+            std::env::set_var("IRIS_INFER__SOCKET", "/run/iris/sockets/infer.sock");
+            std::env::set_var("IRIS_INFER__SOCKET_MODE", "0640");
+            std::env::set_var("IRIS_INFER__SOCKET_GROUP", "1234");
+            std::env::set_var(
+                "IRIS_INFER__CLIENTS",
+                r#"[{"name":"local","uids":[1000,1001]}]"#,
+            );
+        }
+        let config = Config::load().unwrap();
+        clear();
+        assert_eq!(
+            config.socket_path(),
+            Some(PathBuf::from("/run/iris/sockets/infer.sock"))
+        );
+        assert_eq!(config.socket_mode_bits(), 0o640);
+        assert_eq!(config.socket_group, "1234");
+        assert_eq!(config.clients.len(), 1);
+        assert_eq!(config.clients[0].name, "local");
+        assert_eq!(config.clients[0].uids, vec![1000, 1001]);
+        assert!(
+            config.clients[0].token().is_none(),
+            "uids 客户端不需要 token"
+        );
+    }
+
+    #[test]
+    fn 权限与组解析() {
+        assert_eq!(parse_octal_mode("0750"), Some(0o750));
+        assert_eq!(parse_octal_mode("0o660"), Some(0o660));
+        assert_eq!(parse_octal_mode("999"), None);
+        assert_eq!(resolve_group("1234"), Some(1234));
+        assert_eq!(resolve_group("  "), None);
+        assert_eq!(resolve_group("不存在的组"), None);
     }
 
     #[test]

@@ -52,6 +52,11 @@ fn irish(home: &Home, args: &[&str], stdin: Option<&str>) -> Output {
     command.env("PATH", std::env::var("PATH").unwrap_or_default());
     command.env("USER", "irish-test");
     command.env("TERM", "dumb");
+    // 别让宿主机器上真存在的默认套接字影响用例：指到一个不存在的路径。
+    command.env(
+        "IRIS_IRISH__A2A__SOCKET",
+        "/nonexistent/irish-test-infer.sock",
+    );
     if stdin.is_some() {
         command.stdin(Stdio::piped());
     } else {

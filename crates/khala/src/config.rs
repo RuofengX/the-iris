@@ -79,6 +79,8 @@ pub struct A2aConfig {
     /// infer 的 AgentCard 地址。可以写 base URL（如 `http://127.0.0.1:8080`），
     /// 也可以写完整的 `.../.well-known/agent-card.json`。
     pub card_url: String,
+    /// infer 的 Unix 域套接字路径；非空时 A2A 调用走 UDS，不需要 bearer token。
+    pub socket: String,
     /// Bearer 凭据所在的环境变量名；留空或变量名为空表示不读环境变量。
     pub bearer_token_env: String,
     /// Bearer 凭据文件路径或 systemd 凭证名（带分隔符的按路径读并展开 `~`，
@@ -87,6 +89,12 @@ pub struct A2aConfig {
 }
 
 impl A2aConfig {
+    /// 生效的 Unix 套接字路径（展开 `~`）；留空表示走 TCP。
+    pub fn socket_path(&self) -> Option<PathBuf> {
+        let raw = self.socket.trim();
+        (!raw.is_empty()).then(|| expand_home(raw))
+    }
+
     /// 生效的 Bearer 凭据。优先级：文件/凭证 > 环境变量。
     /// 空内容自动跳过；都为空时返回 `None`（不发 Authorization 头）。
     pub fn bearer(&self) -> Option<String> {
@@ -257,6 +265,7 @@ mod tests {
         "IRIS_KHALA__NODE_SOCKET_MODE",
         "IRIS_KHALA__NODE_SOCKET_DIR_MODE",
         "IRIS_KHALA__A2A__CARD_URL",
+        "IRIS_KHALA__A2A__SOCKET",
         "IRIS_KHALA__A2A__BEARER_TOKEN_ENV",
         "IRIS_KHALA__A2A__BEARER_TOKEN_FILE",
         "IRIS_KHALA__RETRIES",
@@ -285,6 +294,8 @@ mod tests {
         assert_eq!(config.socket_mode_bits(), 0o660);
         assert_eq!(config.node_socket_mode_bits(), 0o660);
         assert_eq!(config.retries, 0);
+        assert!(config.a2a.socket.is_empty(), "默认走 TCP");
+        assert_eq!(config.a2a.socket_path(), None);
         assert_eq!(
             config.control_socket_path(),
             expand_home("~/.agents/khala.sock")
@@ -311,6 +322,7 @@ mod tests {
             std::env::set_var("IRIS_KHALA__SOCKET_MODE", "0640");
             std::env::set_var("IRIS_KHALA__NODE_SOCKET_DIR_MODE", "0750");
             std::env::set_var("IRIS_KHALA__A2A__CARD_URL", "http://127.0.0.1:9000");
+            std::env::set_var("IRIS_KHALA__A2A__SOCKET", "/run/iris/sockets/infer.sock");
             std::env::set_var("IRIS_KHALA__A2A__BEARER_TOKEN_ENV", "IRIS_TEST_KHALA_TOKEN");
             std::env::set_var("IRIS_KHALA__RETRIES", "1");
             std::env::set_var("IRIS_KHALA__NOPE", "1");
@@ -323,6 +335,10 @@ mod tests {
         assert_eq!(config.socket_mode_bits(), 0o640);
         assert_eq!(config.node_socket_dir_mode_bits(), 0o750);
         assert_eq!(config.a2a.card_url, "http://127.0.0.1:9000");
+        assert_eq!(
+            config.a2a.socket_path(),
+            Some(PathBuf::from("/run/iris/sockets/infer.sock"))
+        );
         assert_eq!(config.a2a.bearer_token_env, "IRIS_TEST_KHALA_TOKEN");
         assert_eq!(config.retries, 1);
         assert_eq!(

@@ -15,7 +15,9 @@
 //! `DefaultRequestHandler` 与 `InMemoryTaskStore`，JSON-RPC 请求按 token 分发
 //! 到对应主体的 handler。所以主体之间读不到、列不出、取消不了对方的任务。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use a2a::{
@@ -28,10 +30,12 @@ use a2a_server::{
     DefaultRequestHandler, InMemoryTaskStore, RequestAuthorizer, ServiceParams, StaticAgentCard,
 };
 use axum::Router;
-use axum::extract::{Request, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::connect_info::Connected;
+use axum::extract::{ConnectInfo, Extension, Request, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
+use axum::serve::IncomingStream;
 use rig_core::tool::DynamicTool;
 use thiserror::Error;
 use tower::ServiceExt;
@@ -64,10 +68,10 @@ pub enum InferError {
     #[error("构造自调用卡片工具失败: {0}")]
     A2a(#[from] A2aToolError),
 
-    /// 监听地址打不开。
+    /// 监听地址或 Unix 套接字打不开。
     #[error("监听 {addr} 失败: {source}")]
     Bind {
-        /// 监听的地址。
+        /// 监听的地址或套接字路径。
         addr: String,
         /// 失败原因。
         source: std::io::Error,
@@ -78,16 +82,32 @@ pub enum InferError {
     Serve(std::io::Error),
 }
 
+/// Unix 套接字的监听参数。
+pub struct SocketConfig {
+    /// 套接字路径。
+    pub path: PathBuf,
+    /// 文件权限位。
+    pub mode: u32,
+    /// 属组 gid；`None` 表示不改组。
+    pub group: Option<u32>,
+}
+
 /// 构建好的 infer 服务。
 pub struct InferServer {
     router: Router,
     listen: String,
+    socket: Option<SocketConfig>,
 }
 
 impl InferServer {
-    /// 服务对外监听的地址。
+    /// 服务对外监听的 TCP 地址。
     pub fn listen(&self) -> &str {
         &self.listen
+    }
+
+    /// 服务监听的 Unix 套接字路径；没配置时为 `None`。
+    pub fn socket_path(&self) -> Option<&Path> {
+        self.socket.as_ref().map(|socket| socket.path.as_path())
     }
 
     /// 服务路由，测试可以直接拿它起服务。
@@ -96,6 +116,8 @@ impl InferServer {
     }
 
     /// 启动服务，收到 Ctrl-C 或 SIGTERM 时优雅退出。
+    ///
+    /// TCP 与 Unix 套接字（配了路径时）同时监听同一套路由。
     pub async fn run(self) -> Result<(), InferError> {
         let listener = tokio::net::TcpListener::bind(&self.listen)
             .await
@@ -103,10 +125,60 @@ impl InferServer {
                 addr: self.listen.clone(),
                 source,
             })?;
-        axum::serve(listener, self.router)
-            .with_graceful_shutdown(shutdown_signal())
-            .await
+        let tcp = axum::serve(
+            listener,
+            self.router
+                .clone()
+                .into_make_service_with_connect_info::<PeerUid>(),
+        );
+        let Some(socket) = self.socket else {
+            return tcp
+                .with_graceful_shutdown(shutdown_signal())
+                .await
+                .map_err(InferError::Serve);
+        };
+        let unix = bind_socket(&socket.path, socket.mode, socket.group).await?;
+        let uds = axum::serve(
+            unix,
+            self.router.into_make_service_with_connect_info::<PeerUid>(),
+        );
+        let (stop, wait) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            shutdown_signal().await;
+            let _ = stop.send(true);
+        });
+        let tcp = tcp.with_graceful_shutdown(wait_shutdown(wait.clone()));
+        let uds = uds.with_graceful_shutdown(wait_shutdown(wait));
+        tokio::try_join!(tcp, uds)
+            .map(|_| ())
             .map_err(InferError::Serve)
+    }
+}
+
+async fn wait_shutdown(mut wait: tokio::sync::watch::Receiver<bool>) {
+    let _ = wait.wait_for(|stopped| *stopped).await;
+}
+
+/// 连接的 peer uid（Unix 套接字上由 `SO_PEERCRED` 取到；TCP 时为 `None`）。
+#[derive(Clone, Copy, Debug)]
+pub struct PeerUid(pub Option<u32>);
+
+impl PeerUid {
+    /// peer uid；不是 Unix 套接字连接时为 `None`。
+    pub fn uid(self) -> Option<u32> {
+        self.0
+    }
+}
+
+impl Connected<IncomingStream<'_, tokio::net::TcpListener>> for PeerUid {
+    fn connect_info(_stream: IncomingStream<'_, tokio::net::TcpListener>) -> Self {
+        Self(None)
+    }
+}
+
+impl Connected<IncomingStream<'_, tokio::net::UnixListener>> for PeerUid {
+    fn connect_info(stream: IncomingStream<'_, tokio::net::UnixListener>) -> Self {
+        Self(stream.io().peer_cred().ok().map(|cred| cred.uid()))
     }
 }
 
@@ -122,6 +194,7 @@ pub async fn build(config: &Config) -> Result<InferServer, InferError> {
     check_defaults(&infer.agents)?;
 
     let mut tokens = HashMap::new();
+    let mut uids = HashMap::new();
     for client in &infer.clients {
         let name = client.name.trim();
         if name.is_empty() {
@@ -129,27 +202,37 @@ pub async fn build(config: &Config) -> Result<InferServer, InferError> {
                 "infer.clients 里的 name 不能为空".to_string(),
             ));
         }
-        let token = client.token().ok_or_else(|| {
-            InferError::Config(format!(
-                "客户端 {name} 没有读到 token（检查 token_file 或 token_env）"
-            ))
-        })?;
-        if tokens.insert(token, name.to_string()).is_some() {
+        if let Some(token) = client.token() {
+            if tokens.insert(token, name.to_string()).is_some() {
+                return Err(InferError::Config(format!(
+                    "客户端 {name} 的 token 与另一个客户端重复"
+                )));
+            }
+        } else if client.uids.is_empty() {
             return Err(InferError::Config(format!(
-                "客户端 {name} 的 token 与另一个客户端重复"
+                "客户端 {name} 没有读到 token（检查 token_file 或 token_env），也没有配置 uids"
             )));
         }
+        for &uid in &client.uids {
+            if uids.insert(uid, name.to_string()).is_some() {
+                return Err(InferError::Config(format!(
+                    "客户端 {name} 的 uid {uid} 与另一个客户端重复"
+                )));
+            }
+        }
     }
-    if tokens.is_empty() {
+    if infer.clients.is_empty() {
         return Err(InferError::Config(
-            "infer.clients 为空：至少配置一个 bearer token".to_string(),
+            "infer.clients 为空：至少配置一个客户端（bearer token 或 uids）".to_string(),
         ));
     }
+    let socket = socket_config(infer)?;
 
     let store = SessionStore::open(infer.db_path()).await?;
     let shared = Arc::new(Shared {
         store,
         tokens,
+        uids,
         lineage: Mutex::new(HashMap::new()),
         task_owners: Mutex::new(HashMap::new()),
         task_tools: Mutex::new(HashMap::new()),
@@ -175,12 +258,29 @@ pub async fn build(config: &Config) -> Result<InferServer, InferError> {
         }
     }
 
-    Ok(assemble(
-        shared,
-        runtimes,
-        default_card,
-        infer.listen.clone(),
-    ))
+    let mut server = assemble(shared, runtimes, default_card, infer.listen.clone());
+    server.socket = socket;
+    Ok(server)
+}
+
+/// 按配置得出 Unix 套接字监听参数；没配路径时为 `None`。
+fn socket_config(config: &Config) -> Result<Option<SocketConfig>, InferError> {
+    let mode = crate::config::parse_octal_mode(&config.socket_mode).ok_or_else(|| {
+        InferError::Config(format!(
+            "infer.socket_mode 不是合法的八进制权限（如 0660）: {:?}",
+            config.socket_mode
+        ))
+    })?;
+    let group = match config.socket_group.trim() {
+        "" => None,
+        name => Some(crate::config::resolve_group(name).ok_or_else(|| {
+            InferError::Config(format!("infer.socket_group 不存在或无法解析: {name}"))
+        })?),
+    };
+    let Some(path) = config.socket_path() else {
+        return Ok(None);
+    };
+    Ok(Some(SocketConfig { path, mode, group }))
 }
 
 /// 按配置里的命令名单与节点套接字目录得出按任务 MCP 的允许范围。
@@ -210,29 +310,39 @@ pub fn assemble(
         let id = runtime.id.clone();
         let card = runtime.card.clone();
         // 每个主体一套官方 handler 与任务存储：任务按 (主体, 智能体) 分区，
-        // 同一个 token 集里的多个 token 若指向同一主体也共用一套。
+        // 同一个主体的多个 token、多个 uid 都共用一套。
+        let principals: BTreeSet<String> = shared
+            .tokens
+            .values()
+            .cloned()
+            .chain(shared.uids.values().cloned())
+            .collect();
         let mut per_principal: HashMap<String, Router> = HashMap::new();
-        let mut by_token: HashMap<String, Router> = HashMap::new();
-        for (token, principal) in &shared.tokens {
-            let router = per_principal.entry(principal.clone()).or_insert_with(|| {
-                let executor = InferExecutor::new(
-                    Arc::clone(&runtime),
-                    Arc::clone(&shared),
-                    principal.clone(),
-                );
-                let handler = Arc::new(
-                    DefaultRequestHandler::new(executor, InMemoryTaskStore::new())
-                        .with_capabilities(card.capabilities.clone())
-                        .with_authorizer(BearerAuthorizer {
-                            shared: Arc::clone(&shared),
-                        }),
-                );
-                jsonrpc_router(handler)
-            });
-            by_token.insert(token.clone(), router.clone());
+        for principal in &principals {
+            let executor =
+                InferExecutor::new(Arc::clone(&runtime), Arc::clone(&shared), principal.clone());
+            let handler = Arc::new(
+                DefaultRequestHandler::new(executor, InMemoryTaskStore::new())
+                    .with_capabilities(card.capabilities.clone())
+                    .with_authorizer(PrincipalAuthorizer {
+                        shared: Arc::clone(&shared),
+                        principal: principal.clone(),
+                    }),
+            );
+            per_principal.insert(principal.clone(), jsonrpc_router(handler));
         }
+        let by_token: HashMap<String, Router> = shared
+            .tokens
+            .iter()
+            .map(|(token, principal)| (token.clone(), per_principal[principal].clone()))
+            .collect();
+        let by_uid: HashMap<u32, Router> = shared
+            .uids
+            .iter()
+            .map(|(uid, principal)| (*uid, per_principal[principal].clone()))
+            .collect();
         let agent_router = Router::new()
-            .nest("/jsonrpc", jsonrpc_dispatch(by_token))
+            .nest("/jsonrpc", jsonrpc_dispatch(by_token, by_uid))
             .merge(agent_card_router(Arc::new(StaticAgentCard::new(card))));
         app = app.nest(&format!("/agents/{id}"), agent_router);
     }
@@ -247,6 +357,7 @@ pub fn assemble(
     InferServer {
         router: app,
         listen: listen.into(),
+        socket: None,
     }
 }
 
@@ -449,28 +560,60 @@ fn default_prompt(spec: &InferAgent, id: &str, tools: &[DynamicTool]) -> String 
     text
 }
 
-/// 把 JSON-RPC 请求按 bearer token 分发给对应主体的官方路由。
+/// 内部请求头：分发层在 UDS 上把 `SO_PEERCRED` 的 uid 填进来，handler 里的
+/// authorizer 据此复核身份。客户端自带的同名头在分发层无条件删掉，TCP 请求
+/// 永远到不了带了该头的 handler。
+const PEER_UID_HEADER: &str = "x-iris-peer-uid";
+
+struct DispatchState {
+    by_token: HashMap<String, Router>,
+    by_uid: HashMap<u32, Router>,
+}
+
+/// 把 JSON-RPC 请求按凭据分发给对应主体的官方路由。
 ///
-/// 分发只是路由：隔离靠的是每个主体自己那套 handler 与 TaskStore，
-/// 以及 handler 里的 [`BearerAuthorizer`]。token 无效时直接拒绝，不进任何 handler。
-fn jsonrpc_dispatch(by_token: HashMap<String, Router>) -> Router {
+/// UDS 连接按 `SO_PEERCRED` 的 peer uid 找主体，TCP 连接按 bearer token 找主体。
+/// 分发只是路由：隔离靠的是每个主体自己那套 handler 与 TaskStore，以及
+/// handler 里的 [`PrincipalAuthorizer`]。凭据无效时直接拒绝，不进任何 handler。
+fn jsonrpc_dispatch(by_token: HashMap<String, Router>, by_uid: HashMap<u32, Router>) -> Router {
     Router::new()
         .route("/", post(dispatch_jsonrpc))
-        .with_state(Arc::new(by_token))
+        .with_state(Arc::new(DispatchState { by_token, by_uid }))
 }
 
 async fn dispatch_jsonrpc(
-    State(by_token): State<Arc<HashMap<String, Router>>>,
-    request: Request,
+    State(state): State<Arc<DispatchState>>,
+    connect: Option<Extension<ConnectInfo<PeerUid>>>,
+    mut request: Request,
 ) -> Response {
-    let Some(token) = bearer_token(request.headers()) else {
-        return unauthorized();
-    };
-    let Some(router) = by_token.get(token) else {
-        return unauthorized();
+    // 客户端自带的内部头一律丢弃，只信分发层自己填的值。
+    request.headers_mut().remove(PEER_UID_HEADER);
+    let peer_uid = connect.and_then(|Extension(ConnectInfo(peer))| peer.uid());
+    let router = match peer_uid {
+        Some(uid) => {
+            let Some(router) = state.by_uid.get(&uid) else {
+                return forbidden();
+            };
+            // UDS 上主体只由 peer uid 决定，不认客户端带的 bearer。
+            request.headers_mut().remove("authorization");
+            request.headers_mut().insert(
+                HeaderName::from_static(PEER_UID_HEADER),
+                HeaderValue::from_str(&uid.to_string()).expect("uid 是十进制数字"),
+            );
+            router.clone()
+        }
+        None => {
+            let Some(token) = bearer_token(request.headers()) else {
+                return unauthorized();
+            };
+            let Some(router) = state.by_token.get(token) else {
+                return unauthorized();
+            };
+            router.clone()
+        }
     };
     // 上层 nest 已经把 `/jsonrpc` 前缀从 URI 上剥掉，主体路由里的 `/` 能直接匹配。
-    match router.clone().oneshot(request).await {
+    match router.oneshot(request).await {
         Ok(response) => response,
         Err(never) => match never {},
     }
@@ -479,6 +622,11 @@ async fn dispatch_jsonrpc(
 /// 无效或缺失 token 的统一回复。
 fn unauthorized() -> Response {
     (StatusCode::UNAUTHORIZED, "bearer token 无效").into_response()
+}
+
+/// UDS 上 peer uid 没有对应客户端的统一回复。
+fn forbidden() -> Response {
+    (StatusCode::FORBIDDEN, "peer uid 未授权").into_response()
 }
 
 /// 从请求头里取出 `Authorization: Bearer <token>` 的 token。
@@ -499,19 +647,39 @@ pub(crate) fn parse_bearer(header: &str) -> Option<&str> {
     (!token.is_empty()).then_some(token)
 }
 
-/// 校验 `Authorization: Bearer <token>`，并按任务归属拒绝跨主体访问。
-struct BearerAuthorizer {
+/// 按请求凭据识别主体，并按任务归属拒绝跨主体访问。
+///
+/// TCP 请求校验 `Authorization: Bearer <token>`；UDS 请求（分发层填了
+/// [`PEER_UID_HEADER`]）复核该 uid 确实映射到本 handler 的主体。识别出的主体还
+/// 必须等于本 handler 的主体。
+struct PrincipalAuthorizer {
     shared: Arc<Shared>,
+    principal: String,
 }
 
-impl BearerAuthorizer {
-    /// token 对应的主体名。
-    fn principal<'a>(&'a self, token: &str) -> Result<&'a str, A2AError> {
-        self.shared
-            .tokens
-            .get(token)
-            .map(String::as_str)
-            .ok_or_else(|| A2AError::invalid_request("bearer token 无效"))
+impl PrincipalAuthorizer {
+    /// 从请求参数识别主体名。
+    fn principal(&self, params: &ServiceParams) -> Result<String, A2AError> {
+        if let Some(uid) = params
+            .get(PEER_UID_HEADER)
+            .and_then(|values| values.first())
+            .and_then(|value| value.parse::<u32>().ok())
+        {
+            return match self.shared.uids.get(&uid) {
+                Some(principal) if principal == &self.principal => Ok(principal.clone()),
+                _ => Err(A2AError::invalid_request("peer uid 未授权")),
+            };
+        }
+        let header = params
+            .get("authorization")
+            .and_then(|values| values.first())
+            .ok_or_else(|| A2AError::invalid_request("缺少 Authorization 头"))?;
+        let token = parse_bearer(header)
+            .ok_or_else(|| A2AError::invalid_request("Authorization 头不是 bearer 凭据"))?;
+        match self.shared.tokens.get(token) {
+            Some(principal) if principal == &self.principal => Ok(principal.clone()),
+            _ => Err(A2AError::invalid_request("bearer token 无效")),
+        }
     }
 
     /// 任务归属校验：`task_id` 已知时调用者必须是它的主体。
@@ -537,16 +705,91 @@ impl BearerAuthorizer {
     }
 }
 
-impl RequestAuthorizer for BearerAuthorizer {
+impl RequestAuthorizer for PrincipalAuthorizer {
     fn authorize(&self, params: &ServiceParams, task_id: Option<&str>) -> Result<(), A2AError> {
-        let header = params
-            .get("authorization")
-            .and_then(|values| values.first())
-            .ok_or_else(|| A2AError::invalid_request("缺少 Authorization 头"))?;
-        let token = parse_bearer(header)
-            .ok_or_else(|| A2AError::invalid_request("Authorization 头不是 bearer 凭据"))?;
-        let principal = self.principal(token)?;
-        self.check_owner(principal, task_id)
+        let principal = self.principal(params)?;
+        self.check_owner(&principal, task_id)
+    }
+}
+
+/// 绑定 Unix 域套接字：建父目录、清理上次遗留的套接字，再按选项设置属组与权限。
+///
+/// 路径上已有活着的服务时不抢占；已有普通文件或目录时不删用户文件。
+pub async fn bind_socket(
+    path: &Path,
+    mode: u32,
+    group: Option<u32>,
+) -> Result<tokio::net::UnixListener, InferError> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|source| bind_error(path, source))?;
+    }
+
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(metadata) => {
+            if !metadata.file_type().is_socket() {
+                return Err(bind_error(
+                    path,
+                    std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "路径已存在且不是套接字",
+                    ),
+                ));
+            }
+            match tokio::net::UnixStream::connect(path).await {
+                Ok(_) => {
+                    return Err(bind_error(
+                        path,
+                        std::io::Error::new(
+                            std::io::ErrorKind::AddrInUse,
+                            "套接字已被另一个进程监听",
+                        ),
+                    ));
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                    ) =>
+                {
+                    match tokio::fs::remove_file(path).await {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(source) => return Err(bind_error(path, source)),
+                    }
+                }
+                Err(source) => return Err(bind_error(path, source)),
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(source) => return Err(bind_error(path, source)),
+    }
+
+    let listener =
+        tokio::net::UnixListener::bind(path).map_err(|source| bind_error(path, source))?;
+    if let Err(source) = apply_socket_permissions(path, mode, group) {
+        let _ = tokio::fs::remove_file(path).await;
+        return Err(bind_error(path, source));
+    }
+    Ok(listener)
+}
+
+/// 先 chown 再 chmod，避免 chown 清掉权限位。
+fn apply_socket_permissions(path: &Path, mode: u32, group: Option<u32>) -> std::io::Result<()> {
+    if let Some(gid) = group {
+        std::os::unix::fs::chown(path, None, Some(gid))?;
+    }
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+}
+
+fn bind_error(path: &Path, source: std::io::Error) -> InferError {
+    InferError::Bind {
+        addr: path.display().to_string(),
+        source,
     }
 }
 

@@ -950,6 +950,7 @@ dependencies = [
  "figment",
  "futures",
  "http",
+ "reqwest",
  "rig-core",
  "rig-memory",
  "rig-reqwest",
@@ -2146,6 +2147,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tower",
+ "uzers",
 ]
 
 [[package]]

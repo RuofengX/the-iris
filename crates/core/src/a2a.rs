@@ -7,6 +7,10 @@
 //! `A2AClient`。这里只用官方方法（`send_streaming_message` / `send_message` /
 //! `get_task` / `cancel_task`），不重造协议类型、传输或客户端。
 //!
+//! 本机入口走 Unix 域套接字：用 reqwest 的 `ClientBuilder::unix_socket` 建 HTTP
+//! 客户端，再交给 `a2a-client-lf` 既有的 JSON-RPC/REST 传输工厂；URL 的 host 在
+//! UDS 下被忽略，只用路径。
+//!
 //! # 补的是 SDK 不管的四件事
 //!
 //! - 流式与非流式归成一条路径：卡片支持流式就消费 SSE 事件；不支持就用
@@ -31,6 +35,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -38,7 +43,10 @@ use ::a2a::{
     A2AError, AgentCard, Artifact, CancelTaskRequest, GetTaskRequest, Message, Part, PartContent,
     SendMessageConfiguration, SendMessageRequest, SendMessageResponse, StreamResponse, TaskState,
 };
+use a2a_client::agent_card::AgentCardResolver;
 use a2a_client::auth::AuthInterceptor;
+use a2a_client::jsonrpc::JsonRpcTransportFactory;
+use a2a_client::rest::RestTransportFactory;
 use a2a_client::{A2AClient, A2AClientFactory, Transport};
 use futures::StreamExt;
 use serde_json::Value;
@@ -158,6 +166,41 @@ pub async fn client_from_card(
     if let Some(token) = bearer {
         factory = factory.with_interceptor(Arc::new(AuthInterceptor::bearer(token.to_string())));
     }
+    factory.build().create_from_card(card).await
+}
+
+/// 构造走 Unix 域套接字的 reqwest 客户端。
+///
+/// 请求 URL 的 host 与端口被忽略，只按路径在套接字上发 HTTP。
+pub fn unix_socket_client(socket: impl AsRef<Path>) -> Result<reqwest::Client, A2AError> {
+    reqwest::Client::builder()
+        .unix_socket(socket.as_ref())
+        .build()
+        .map_err(|error| A2AError::internal(format!("构造 UDS HTTP 客户端失败：{error}")))
+}
+
+/// 走 Unix 域套接字取 AgentCard。`base` 可以是 `http://localhost` 或带智能体路径的
+/// `http://localhost/agents/<id>`，host 被忽略。
+pub async fn resolve_card_over_socket(
+    base: &str,
+    socket: impl AsRef<Path>,
+) -> Result<AgentCard, A2AError> {
+    let client = unix_socket_client(socket)?;
+    AgentCardResolver::new(Some(client)).resolve(base).await
+}
+
+/// 按卡片建立走 Unix 域套接字的官方 A2A 客户端；UDS 上按 peer uid 认证，不带 bearer。
+///
+/// JSON-RPC 与 REST 传输工厂都换成走这个套接字的 reqwest 客户端；接口协商仍由
+/// `a2a-client-lf` 的工厂完成。
+pub async fn client_from_card_over_socket(
+    card: &AgentCard,
+    socket: impl AsRef<Path>,
+) -> Result<A2AClient<Box<dyn Transport>>, A2AError> {
+    let client = unix_socket_client(socket)?;
+    let factory = A2AClientFactory::builder()
+        .register(Arc::new(JsonRpcTransportFactory::new(Some(client.clone()))))
+        .register(Arc::new(RestTransportFactory::new(Some(client))));
     factory.build().create_from_card(card).await
 }
 

@@ -47,9 +47,12 @@
 | 变量 | 含义 | 默认 |
 | --- | --- | --- |
 | `IRIS_INFER__LISTEN` | 监听地址 | `127.0.0.1:8787` |
+| `IRIS_INFER__SOCKET` | 监听的 Unix 域套接字路径；留空不监听 | 空 |
+| `IRIS_INFER__SOCKET_MODE` | Unix 套接字文件权限（八进制） | `0660` |
+| `IRIS_INFER__SOCKET_GROUP` | Unix 套接字属组（组名或数字 gid）；留空不改组；非空时创建后 `chown`（`iris-infer` 进程须是该组成员，否则报错） | 空 |
 | `IRIS_INFER__PUBLIC_URL` | 对外可见的 base URL，留空按 `listen` 推导 | 空 |
 | `IRIS_INFER__DB` | 会话库（SQLite） | `~/.local/share/iris/infer.db` |
-| `IRIS_INFER__CLIENTS` | 客户端凭据，JSON 数组：`[{"name":"iris","token_file":"iris-infer-client-iris"}]` | `[]` |
+| `IRIS_INFER__CLIENTS` | 客户端凭据，JSON 数组：`[{"name":"iris","token_file":"iris-infer-client-iris","uids":[1000]}]`；`token_file`/`token_env` 与 `uids` 至少有一个，带 `uids` 的客户端可用 UDS 连接，peer uid（`SO_PEERCRED`）命中即视为该客户端主体 | `[]` |
 | `IRIS_INFER__AGENTS` | 智能体，JSON 数组（见下） | `[]` |
 | `IRIS_INFER__TASK_MCP_COMMANDS` | 允许按任务从 metadata 的 `iris.mcp` 启动的节点代理程序（程序名或绝对路径），JSON 数组；只允许 `node-mcp --socket <节点套接字目录>/<名字>.sock` 这一种形状，不收额外参数、`env`、`cwd` 与 HTTP | `["khala","/usr/bin/khala"]` |
 | `IRIS_INFER__NODE_SOCKET_DIR` | 按任务 MCP 允许连接的节点套接字目录（khala 的 `node_socket_dir`，`~` 展开）；留空则不接受任何按任务 MCP | 空 |
@@ -80,7 +83,8 @@
 | `IRIS_KHALA__NODE_SOCKET_MODE` | 节点套接字权限 | `0660` |
 | `IRIS_KHALA__NODE_SOCKET_GROUP` | 节点套接字属组 | 空 |
 | `IRIS_KHALA__NODE_SOCKET_DIR_MODE` | 节点套接字目录权限 | `0700` |
-| `IRIS_KHALA__A2A__CARD_URL` | infer 的 AgentCard 地址 | 空 |
+| `IRIS_KHALA__A2A__CARD_URL` | infer 的 AgentCard 地址（可写 `http://localhost/agents/<id>`） | 空 |
+| `IRIS_KHALA__A2A__SOCKET` | infer 的 Unix 套接字路径；非空时 A2A 调用走 UDS、不需要 bearer token，`card_url` 仍用于取卡片（host 被忽略） | 空 |
 | `IRIS_KHALA__A2A__BEARER_TOKEN_ENV` | 从哪个环境变量读凭据 | 空 |
 | `IRIS_KHALA__A2A__BEARER_TOKEN_FILE` | 凭据文件路径或凭证名 | 空 |
 | `IRIS_KHALA__RETRIES` | 节点失败重试次数（总尝试 `retries + 1`） | `0` |
@@ -90,6 +94,7 @@
 | 变量 | 含义 | 默认 |
 | --- | --- | --- |
 | `IRIS_IRISH__A2A__DEFAULT_MODE` | 默认模式：`command`（普通命令）或 `chat` | `command` |
+| `IRIS_IRISH__A2A__SOCKET` | infer 的 Unix 套接字路径；文件存在就直接走 UDS（不需要 URL 与 token），不存在时退回 `*_URL`/`*_TOKEN_ENV`；都没有时报错 | `/run/iris/sockets/infer.sock` |
 | `IRIS_IRISH__A2A__SANDBOX__URL` | 沙盒智能体的 A2A base URL | 空 |
 | `IRIS_IRISH__A2A__SANDBOX__TOKEN_ENV` | 从哪个环境变量读 token | 空 |
 | `IRIS_IRISH__A2A__LOCAL__URL` | 本机智能体的 A2A base URL | 空 |
@@ -144,12 +149,19 @@ LoadCredential=iris-infer-api-key:/var/lib/iris/credstore/iris-infer-api-key
 ```
 
 - 列表类配置（`AGENTS`、`CLIENTS`、`TENANTS`、`ROOTS`）写成一行的 JSON 文本。
-- 需要拼数字 uid 之类的东西（`IRIS_BOXES__TENANTS`）由 provision 写成
-  `EnvironmentFile=`（例如 `/etc/iris/boxes.env`）；其余配置直接在单元里。
+- 需要拼数字 uid 的两处（`IRIS_INFER__CLIENTS` 的 `uids` 与 `IRIS_BOXES__TENANTS`）
+  由 provision 写成 systemd drop-in（`/etc/systemd/system/iris-infer.service.d/20-local-client.conf`、
+  `/etc/systemd/user/iris-boxes.service.d/10-tenants.conf`）；其余配置直接在单元里。
 - 改配置：改单元或加 drop-in（`systemctl edit iris-khala.service` /
   `systemctl --user edit iris-khala.service`），再重启那个服务。
-- 没有 `irisos.toml`，也没有 provision 的配置分发：`/etc/iris/` 下只有 token 与凭证文件
-  （`a2a-token`、`a2a.env`、`boxes.env`）。
-- `irish` 是登录 shell、没有 systemd 单元：它的 `IRIS_IRISH__A2A__*` 由
-  `/etc/profile.d/iris-a2a.sh` 在登录时导出，token 由同一个脚本 `source` 的
-  `a2a.env` 提供。
+- 没有 `irisos.toml`，也没有 `/etc/iris/*.env` 或 `/etc/profile.d` 钩子；`/etc/iris/`
+  下不再有任何文件（旧版的 `a2a-token`、`a2a.env`、`boxes.env`、
+  `/etc/profile.d/iris-a2a.sh` 会被 provision 删掉）。
+- `irish` 是登录 shell、没有 systemd 单元：零配置时靠 `IRIS_IRISH__A2A__SOCKET`
+  的默认路径（`/run/iris/sockets/infer.sock`）走 UDS，不需要 `IRIS_IRISH__A2A__*`
+  环境变量，也不需要 token；要改用远端/TCP 时自己配 `*_URL` 与 `*_TOKEN_ENV`。
+- 本机客户端没有 token，也不落任何明文文件：只有 provider API key 走 systemd
+  加密凭证（`LoadCredentialEncrypted`）。
+- UDS 上监听与 TCP 同一套 A2A 路由（JSON-RPC、SSE、卡片与 `/healthz`）；
+  TCP 仍用 bearer token，UDS 按 `SO_PEERCRED` 的 peer uid 映射到客户端主体，
+  未命中的 uid 被拒（HTTP 403）。

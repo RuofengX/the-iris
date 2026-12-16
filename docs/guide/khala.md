@@ -94,7 +94,8 @@ JSON 文本）。没有配置文件，没有 `--config`，也不读内核命令�
 | `IRIS_KHALA__NODE_SOCKET_DIR_MODE` | 节点套接字目录权限，默认 `0700`；跨 UID 访问时可设 `0750`。 |
 | `IRIS_KHALA__RETRIES` | 节点失败后的重试次数，默认 `0`（不自动重试），总尝试次数为 `retries + 1`。每次尝试是新的 A2A 任务。 |
 | `IRIS_KHALA__A2A__CARD_URL` | infer 的 AgentCard 地址：base URL（会拼 `/.well-known/agent-card.json`）或完整卡片 URL；默认空。 |
-| `IRIS_KHALA__A2A__BEARER_TOKEN_ENV` | 从哪个环境变量读 Bearer 凭据；默认空表示不读。 |
+| `IRIS_KHALA__A2A__SOCKET` | infer 的 Unix 套接字路径；非空时取卡片与 A2A 调用都走 UDS、不需要 bearer token，`card_url` 仍用于卡片路径（host 被忽略）。 |
+| `IRIS_KHALA__A2A__BEARER_TOKEN_ENV` | 从哪个环境变量读 Bearer 凭据；默认空表示不读（只用于 TCP）。 |
 | `IRIS_KHALA__A2A__BEARER_TOKEN_FILE` | 凭据文件路径或 systemd 凭证名（带分隔符的按路径读并展开 `~`，裸名字在 `$CREDENTIALS_DIRECTORY` 下找）。 |
 
 `[provider]` 与 `[providers.<name>]` 属于 `infer`（`IRIS_INFER__PROVIDER__*` /
@@ -139,12 +140,13 @@ IRIS_KHALA__SOCKET_DIR=/run/iris/sockets
 IRIS_KHALA__SOCKET_MODE=0660
 IRIS_KHALA__SOCKET_GROUP=iris-services
 IRIS_KHALA__NODE_SOCKET_DIR=/run/iris/sockets/khala-nodes
-IRIS_KHALA__A2A__CARD_URL=http://127.0.0.1:8787/agents/sandbox
+IRIS_KHALA__A2A__SOCKET=/run/iris/sockets/infer.sock
+IRIS_KHALA__A2A__CARD_URL=http://localhost/agents/sandbox
 ```
 
 - 嵌套键用 `__` 连接：`IRIS_KHALA__A2A__CARD_URL` 就是 `a2a.card_url`。
 - 前缀固定是 `IRIS_<CRATE>__`：`IRIS_INFER__*` 属于 `infer`，`IRIS_KHALA__*` 属于 `khala`，`IRIS_IRISH__*` 属于 `irish`。
-- 不要用环境变量传凭据明文；用 `BEARER_TOKEN_ENV` 或 `BEARER_TOKEN_FILE`（裸名字在 `$CREDENTIALS_DIRECTORY` 下找）。
+- 本机 A2A 用 `IRIS_KHALA__A2A__SOCKET` 走 UDS（按 peer uid 认证，不需要 token）；只有连 TCP 远端才用 `BEARER_TOKEN_ENV` 或 `BEARER_TOKEN_FILE`（裸名字在 `$CREDENTIALS_DIRECTORY` 下找），不要用环境变量传凭据明文。
 - 数组/映射类配置（如 `IRIS_INFER__CLIENTS`）写成一个环境变量里的 JSON 文本。
 - `khala serve` 与 `khala mcp` 要看到一致的套接字来源：改了 `IRIS_KHALA__SOCKET` 或 `SOCKET_DIR`，启动 `mcp` 的进程也要有同一个环境变量。
 

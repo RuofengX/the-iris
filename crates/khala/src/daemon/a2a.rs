@@ -21,7 +21,10 @@ use std::sync::Arc;
 use ::a2a::{AgentCard, Message, Part, Role as A2aRole, StreamResponse, Task, TaskState};
 use a2a_client::agent_card::AgentCardResolver;
 use a2a_client::{A2AClient, Transport};
-use core::a2a::{Call, CallError, Reply, client_from_card};
+use core::a2a::{
+    Call, CallError, Reply, client_from_card, client_from_card_over_socket,
+    resolve_card_over_socket,
+};
 use rig_core::completion::Usage;
 use serde_json::Value;
 use tokio::sync::Mutex;
@@ -76,12 +79,16 @@ impl A2aDispatcher {
             );
         }
         let card = self.card_for(&card_url).await?;
-        let token = self.inner.config.bearer();
-        let client: Arc<A2AClient<Box<dyn Transport>>> = Arc::new(
-            client_from_card(&card, token.as_deref())
-                .await
-                .map_err(|error| format!("建立 A2A 客户端失败：{error}"))?,
-        );
+        let socket = self.inner.config.socket_path();
+        let connected = match socket {
+            Some(socket) => client_from_card_over_socket(&card, &socket).await,
+            None => {
+                let token = self.inner.config.bearer();
+                client_from_card(&card, token.as_deref()).await
+            }
+        };
+        let client: Arc<A2AClient<Box<dyn Transport>>> =
+            Arc::new(connected.map_err(|error| format!("建立 A2A 客户端失败：{error}"))?);
         let mut message = Message::new(A2aRole::User, vec![Part::text(task.input.clone())]);
         // A2A contextId 只使用本次尝试的随机会话 id（持久化在图节点里），
         // 不携带图 id，避免拿到会话 id 就能反推出可写图凭据。
@@ -118,11 +125,11 @@ impl A2aDispatcher {
         let base = base
             .strip_suffix("/.well-known/agent-card.json")
             .unwrap_or(base);
-        let resolver = AgentCardResolver::new(None);
-        let card = resolver
-            .resolve(base)
-            .await
-            .map_err(|error| format!("获取 AgentCard 失败（{url}）：{error}"))?;
+        let resolved = match self.inner.config.socket_path() {
+            Some(socket) => resolve_card_over_socket(base, &socket).await,
+            None => AgentCardResolver::new(None).resolve(base).await,
+        };
+        let card = resolved.map_err(|error| format!("获取 AgentCard 失败（{url}）：{error}"))?;
         self.inner
             .cards
             .lock()

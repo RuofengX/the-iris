@@ -17,6 +17,7 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 clap.workspace = true
+uzers = "0.12"
 
 [dev-dependencies]
 a2a-client-lf.workspace = true

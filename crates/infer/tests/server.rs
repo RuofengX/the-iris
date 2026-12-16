@@ -118,6 +118,7 @@ async fn start_with(
             (TOKEN.to_string(), "tester".to_string()),
             (OTHER_TOKEN.to_string(), "other".to_string()),
         ]),
+        uids: HashMap::new(),
         lineage: Mutex::new(HashMap::new()),
         task_owners: Mutex::new(HashMap::new()),
         task_tools: Mutex::new(HashMap::new()),
@@ -379,6 +380,198 @@ async fn 一次流式推理并把上下文落库() {
     let context = running.shared.store.load(&key).await.expect("读回上下文");
     assert_eq!(context.len(), 3);
     assert_eq!(context[1], rig_core::completion::Message::user("在吗"));
+}
+
+struct RunningUds {
+    tcp: String,
+    socket: std::path::PathBuf,
+    shared: Arc<Shared>,
+    card: AgentCard,
+    handles: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for RunningUds {
+    fn drop(&mut self) {
+        for handle in &self.handles {
+            handle.abort();
+        }
+    }
+}
+
+/// 同时起 TCP 与 Unix 套接字监听，`uids` 是 peer uid 到主体的映射。
+async fn start_uds(model: DynModel<Completion>, uids: HashMap<u32, String>) -> RunningUds {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("绑定端口");
+    let addr = listener.local_addr().expect("本机地址");
+    let tcp = format!("http://{addr}");
+    let socket = temp_db().with_file_name("infer.sock");
+    let unix = infer::server::bind_socket(&socket, 0o600, None)
+        .await
+        .expect("绑定套接字");
+    let store = SessionStore::open(temp_db()).await.expect("打开会话库");
+    let shared = Arc::new(Shared {
+        store,
+        tokens: HashMap::from([(TOKEN.to_string(), "tester".to_string())]),
+        uids,
+        lineage: Mutex::new(HashMap::new()),
+        task_owners: Mutex::new(HashMap::new()),
+        task_tools: Mutex::new(HashMap::new()),
+        task_mcp: TaskMcpPolicy::default(),
+    });
+    let card = build_card(&spec(), &tcp, AGENT);
+    let runtime = AgentRuntime {
+        id: AGENT.to_string(),
+        card: card.clone(),
+        model,
+        tools: Vec::new(),
+        self_tools: HashMap::new(),
+        system_prompt: "你是测试智能体。".to_string(),
+        temperature: None,
+    };
+    let server = assemble(Arc::clone(&shared), vec![runtime], Some(card.clone()), "");
+    let router = server.router();
+    let tcp_router = router.clone();
+    let tcp_handle = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            tcp_router.into_make_service_with_connect_info::<infer::server::PeerUid>(),
+        )
+        .await;
+    });
+    let uds_handle = tokio::spawn(async move {
+        let _ = axum::serve(
+            unix,
+            router.into_make_service_with_connect_info::<infer::server::PeerUid>(),
+        )
+        .await;
+    });
+    RunningUds {
+        tcp,
+        socket,
+        shared,
+        card,
+        handles: vec![tcp_handle, uds_handle],
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn uds_上按_peer_uid_认证并记到对应主体() {
+    let uid = uzers::get_effective_uid();
+    let running = start_uds(
+        model([
+            turn([MockStreamEvent::text("你好。")]),
+            turn([MockStreamEvent::text("再答。")]),
+        ]),
+        HashMap::from([(uid, "udsuser".to_string())]),
+    )
+    .await;
+
+    // 根卡片和 JSON-RPC 都在同一个套接字上通。
+    let card = core::a2a::resolve_card_over_socket("http://localhost", &running.socket)
+        .await
+        .expect("从 UDS 读根卡片");
+    assert_eq!(card.name, "测试智能体");
+    let uds_client = core::a2a::client_from_card_over_socket(&card, &running.socket)
+        .await
+        .expect("按卡片建 UDS 客户端");
+    let events = collect(&uds_client, &request("在吗")).await;
+    let (task_id, state, text) = summarize(&events);
+    let task_id = task_id.expect("task_id");
+    assert_eq!(state, Some(TaskState::Completed));
+    assert_eq!(text, "你好。");
+
+    // 非流式 SendMessage 也通。
+    let response = uds_client
+        .send_message(&request("再问"))
+        .await
+        .expect("UDS 上 SendMessage 应通");
+    match response {
+        a2a::SendMessageResponse::Task(task) => {
+            assert_eq!(task.status.state, TaskState::Completed);
+        }
+        a2a::SendMessageResponse::Message(message) => {
+            assert!(
+                message
+                    .parts
+                    .iter()
+                    .any(|part| part.as_text() == Some("再答。"))
+            );
+        }
+    }
+
+    // 命中 uid 的请求记在 udsuser 名下：自己能读回任务，会话落在它的键下。
+    let get = GetTaskRequest {
+        id: task_id.clone(),
+        history_length: None,
+        tenant: None,
+    };
+    let task = uds_client
+        .get_task(&get)
+        .await
+        .expect("UDS 主体读得回自己的任务");
+    assert_eq!(task.id, task_id);
+    let context_id = events
+        .iter()
+        .find_map(|event| match event {
+            StreamResponse::Task(task) => Some(task.context_id.clone()),
+            StreamResponse::StatusUpdate(update) => Some(update.context_id.clone()),
+            StreamResponse::ArtifactUpdate(update) => Some(update.context_id.clone()),
+            StreamResponse::Message(_) => None,
+        })
+        .expect("要有 context_id");
+    let context = running
+        .shared
+        .store
+        .load(&stored_key_as("udsuser", &context_id))
+        .await
+        .expect("读回会话");
+    assert!(
+        context.len() >= 2,
+        "UDS 主体应有自己的会话: {}",
+        context.len()
+    );
+
+    // 同一个任务对 TCP 的别的令牌主体不可见。
+    let other_card = AgentCardResolver::new(None)
+        .resolve(&format!("{}/agents/{AGENT}", running.tcp))
+        .await
+        .expect("从 TCP 读卡片");
+    let other = client(&other_card, TOKEN).await;
+    let error = other
+        .get_task(&get)
+        .await
+        .expect_err("别的令牌主体不该读到 UDS 的任务");
+    assert_eq!(
+        error.code,
+        a2a::error_code::TASK_NOT_FOUND,
+        "实际错误: {error:?}"
+    );
+    assert_eq!(running.card.name, "测试智能体");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn uds_上未命中的_peer_uid_被拒() {
+    let uid = uzers::get_effective_uid().wrapping_add(1);
+    let running = start_uds(
+        model([turn([MockStreamEvent::text("不该被调用")])]),
+        HashMap::from([(uid, "someone-else".to_string())]),
+    )
+    .await;
+    let card = core::a2a::resolve_card_over_socket("http://localhost", &running.socket)
+        .await
+        .expect("卡片不需要鉴权");
+    let uds_client = core::a2a::client_from_card_over_socket(&card, &running.socket)
+        .await
+        .expect("按卡片建 UDS 客户端");
+    let error = uds_client
+        .send_message(&request("在吗"))
+        .await
+        .expect_err("未命中的 peer uid 应被拒");
+    assert!(
+        error.message.contains("peer uid") || error.message.contains("403"),
+        "实际错误: {error:?}"
+    );
 }
 
 #[tokio::test]

@@ -23,6 +23,8 @@ rig-a2a = "0.47.14"
 a2a-lf = "0.4.3"
 a2a-server-lf = "0.6.0"
 a2a-client-lf = "0.3.0"
+# 走 Unix 域套接字的 HTTP 客户端（A2A 本机入口）。
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream"] }
 ratatui = { version = "0.30", features = ["scrolling-regions"] }
 crossterm = "0.29"
 tui-markdown = { version = "0.3", default-features = false }

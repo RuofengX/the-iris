@@ -131,6 +131,7 @@ async fn 节点任务的子代理不能_submit_fail_cancel_父节点() {
     let shared = Arc::new(Shared {
         store,
         tokens: HashMap::from([(TOKEN.to_string(), "tester".to_string())]),
+        uids: HashMap::new(),
         lineage: Mutex::new(HashMap::new()),
         task_owners: Mutex::new(HashMap::new()),
         task_tools: Mutex::new(HashMap::new()),

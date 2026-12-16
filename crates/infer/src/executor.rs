@@ -112,6 +112,8 @@ pub struct Shared {
     pub store: SessionStore,
     /// bearer token 到客户端名（主体）的映射。
     pub tokens: HashMap<String, String>,
+    /// UDS peer uid 到客户端名（主体）的映射。
+    pub uids: HashMap<u32, String>,
     /// 任务 id 到服务端计算的调用深度。
     pub lineage: Mutex<HashMap<String, u32>>,
     /// 任务 id 到它的主体（客户端名）。`RequestAuthorizer` 据此校验归属。
