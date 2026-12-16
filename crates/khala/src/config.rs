@@ -144,7 +144,7 @@ impl KhalaConfig {
     /// 生效的控制端点套接字路径：`socket_dir` 非空时替换目录，保留 `socket`
     /// 的文件名；否则沿用 `socket`；都展开 `~`。
     pub fn control_socket_path(&self) -> PathBuf {
-        core::config::socket_path(&self.socket, &self.socket_dir)
+        core::config::socket_path(&self.socket, &self.socket_dir, "khala.sock")
     }
 
     /// 控制端点套接字权限位。

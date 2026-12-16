@@ -154,7 +154,7 @@ impl Config {
     /// Unix 套接字路径（展开 `~`）；留空表示不监听。
     pub fn socket_path(&self) -> Option<PathBuf> {
         let raw = self.socket.trim();
-        (!raw.is_empty()).then(|| core::config::socket_path(raw, ""))
+        (!raw.is_empty()).then(|| core::config::socket_path(raw, "", "infer.sock"))
     }
 
     /// Unix 套接字权限位。

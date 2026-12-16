@@ -11,21 +11,20 @@
 //! 跨 UID 接入要把对端 uid 写进配置的 `[tenants.<id>] uids = [...]`。
 //! 套接字权限默认 0660（可用 `socket_mode`/`socket_dir`/`socket_group` 配置），
 //! 便于同组服务（如系统服务 infer）访问；但套接字可读写不等于能访问任意租户。
+//! 套接字绑定、accept 循环与 stdio 桥接直接用 [`core::daemon`] 的共享实现；
+//! 这里只保留租户前言、`SO_PEERCRED` 授权与按连接建 handler。
 //! 标准输出是 MCP 协议通道；本模块只往 stderr 写日志与错误。
 
 use std::io;
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
-use rmcp::RoleServer;
-use rmcp::service::ServiceExt;
-use rmcp::transport::async_rw::AsyncRwTransport;
-use rmcp::transport::stdio_pipes;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio::net::{UnixListener, UnixStream};
+
+pub use core::daemon::{SocketOptions, bind_unix_with};
 
 use crate::mcp::BoxesHandler;
 use crate::service::Service;
@@ -37,50 +36,12 @@ struct Hello {
     tenant: String,
 }
 
-/// 传输层错误。
+/// 传输层错误：core 的通用传输错误，加上租户前言与授权专属的错误。
 #[derive(Debug, Error)]
 pub enum DaemonError {
-    /// 套接字路径被一个正在运行的服务占用。
-    #[error("已有 boxes 正在监听 {path}，请先停掉它或换一个套接字路径")]
-    AlreadyRunning {
-        /// 套接字路径。
-        path: PathBuf,
-    },
-
-    /// 路径已存在但不是套接字文件，不覆盖。
-    #[error("{path} 已存在且不是套接字文件，拒绝覆盖")]
-    NotASocket {
-        /// 路径。
-        path: PathBuf,
-    },
-
-    /// 绑定套接字失败。
-    #[error("绑定套接字 {path} 失败: {source}")]
-    Bind {
-        /// 套接字路径。
-        path: PathBuf,
-        /// 原因。
-        #[source]
-        source: io::Error,
-    },
-
-    /// 连不上守护进程。
-    #[error("连不上 boxes（{path}）: {source}。请先运行 boxes serve。")]
-    Connect {
-        /// 套接字路径。
-        path: PathBuf,
-        /// 原因。
-        #[source]
-        source: io::Error,
-    },
-
-    /// 读写错误。
-    #[error("读写失败: {0}")]
-    Io(#[from] io::Error),
-
-    /// MCP 会话失败。
-    #[error("MCP 会话失败: {0}")]
-    Session(String),
+    /// core 的通用传输错误（绑定、连接、MCP 会话）。
+    #[error(transparent)]
+    Transport(#[from] core::DaemonError),
 
     /// 连接前言协议错误。
     #[error("连接前言不合法: {0}")]
@@ -99,128 +60,20 @@ pub enum DaemonError {
     Forbidden(String),
 }
 
-/// 套接字文件权限与所属组选项。
-#[derive(Debug, Clone, Copy)]
-pub struct SocketOptions {
-    /// 文件权限位（如 `0o660`）。
-    pub mode: u32,
-    /// 所属组 gid；`None` 表示不改组。
-    pub group: Option<u32>,
-}
-
-impl Default for SocketOptions {
-    fn default() -> Self {
-        // 默认 0660：配合共享组允许同组服务（如 iris-infer）连接。
-        Self {
-            mode: 0o660,
-            group: None,
-        }
+impl From<io::Error> for DaemonError {
+    fn from(error: io::Error) -> Self {
+        Self::Transport(error.into())
     }
 }
 
-/// 绑定 Unix 域套接字：建父目录，清理遗留套接字，按选项设置权限与组。
-///
-/// 路径上已有活着的服务时返回 [`DaemonError::AlreadyRunning`]；已有普通文件
-/// 或目录时返回 [`DaemonError::NotASocket`]，不删用户文件。
-pub async fn bind_unix_with(
-    path: impl AsRef<Path>,
-    options: SocketOptions,
-) -> Result<UnixListener, DaemonError> {
-    let path = path.as_ref();
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|source| DaemonError::Bind {
-                path: path.to_path_buf(),
-                source,
-            })?;
-    }
-
-    match tokio::fs::symlink_metadata(path).await {
-        Ok(metadata) => {
-            if !metadata.file_type().is_socket() {
-                return Err(DaemonError::NotASocket {
-                    path: path.to_path_buf(),
-                });
-            }
-            match UnixStream::connect(path).await {
-                Ok(_) => {
-                    return Err(DaemonError::AlreadyRunning {
-                        path: path.to_path_buf(),
-                    });
-                }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
-                    ) =>
-                {
-                    match tokio::fs::remove_file(path).await {
-                        Ok(()) => {}
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                        Err(source) => {
-                            return Err(DaemonError::Bind {
-                                path: path.to_path_buf(),
-                                source,
-                            });
-                        }
-                    }
-                }
-                Err(source) => {
-                    return Err(DaemonError::Bind {
-                        path: path.to_path_buf(),
-                        source,
-                    });
-                }
-            }
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(source) => {
-            return Err(DaemonError::Bind {
-                path: path.to_path_buf(),
-                source,
-            });
+impl DaemonError {
+    /// 交给 core 的 accept 循环记日志：core 错误原样透传，其余归入 `Session`。
+    fn into_core(self) -> core::DaemonError {
+        match self {
+            Self::Transport(error) => error,
+            other => core::DaemonError::Session(other.to_string()),
         }
     }
-
-    let listener = UnixListener::bind(path).map_err(|source| DaemonError::Bind {
-        path: path.to_path_buf(),
-        source,
-    })?;
-
-    if let Some(gid) = options.group
-        && let Err(source) = std::os::unix::fs::chown(path, None, Some(gid))
-    {
-        let _ = tokio::fs::remove_file(path).await;
-        return Err(DaemonError::Bind {
-            path: path.to_path_buf(),
-            source,
-        });
-    }
-    if let Err(source) =
-        tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(options.mode)).await
-    {
-        let _ = tokio::fs::remove_file(path).await;
-        return Err(DaemonError::Bind {
-            path: path.to_path_buf(),
-            source,
-        });
-    }
-
-    Ok(listener)
-}
-
-fn is_transient_accept_error(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::Interrupted
-            | io::ErrorKind::ConnectionAborted
-            | io::ErrorKind::ConnectionReset
-            | io::ErrorKind::WouldBlock
-    )
 }
 
 /// 在 Unix 监听套接字上为每个连接跑一个绑定租户的 MCP 会话，直到监听出错。
@@ -231,21 +84,17 @@ pub async fn serve_unix(
     listener: UnixListener,
     service: Arc<Service>,
     access: Arc<TenantAccess>,
-) -> Result<(), DaemonError> {
-    loop {
-        let stream = match listener.accept().await {
-            Ok((stream, _address)) => stream,
-            Err(error) if is_transient_accept_error(&error) => continue,
-            Err(error) => return Err(error.into()),
-        };
+) -> Result<(), core::DaemonError> {
+    core::daemon::serve_unix_with(listener, "boxes", move |stream| {
         let service = Arc::clone(&service);
         let access = Arc::clone(&access);
-        tokio::spawn(async move {
-            if let Err(error) = serve_connection(stream, service, access).await {
-                eprintln!("boxes：MCP 连接结束：{error}");
-            }
-        });
-    }
+        async move {
+            serve_connection(stream, service, access)
+                .await
+                .map_err(DaemonError::into_core)
+        }
+    })
+    .await
 }
 
 /// 读取一行 JSON 前言，返回租户 id 与已读超前的剩余字节。
@@ -287,16 +136,9 @@ async fn serve_connection(
     let handler = BoxesHandler::new(service, tenant).map_err(DaemonError::InvalidTenant)?;
     let (read_half, write_half) = stream.into_split();
     let reader = AsyncReadExt::chain(std::io::Cursor::new(rest), read_half);
-    let transport = AsyncRwTransport::<RoleServer, _, _>::new(reader, write_half);
-    let running = handler
-        .serve(transport)
+    core::daemon::serve_transport(reader, write_half, handler)
         .await
-        .map_err(|error| DaemonError::Session(error.to_string()))?;
-    running
-        .waiting()
-        .await
-        .map_err(|error| DaemonError::Session(error.to_string()))?;
-    Ok(())
+        .map_err(DaemonError::from)
 }
 
 /// 读连接方进程的 uid（Unix 域套接字的 `SO_PEERCRED`，由 tokio 封装）。
@@ -307,46 +149,29 @@ fn peer_uid(stream: &UnixStream) -> Result<u32, DaemonError> {
         .map_err(DaemonError::PeerCred)
 }
 
-/// 把标准输入输出桥接到正在运行的 boxes，并声明绑定租户。
-pub async fn proxy_stdio(socket_path: impl AsRef<Path>, tenant: &str) -> Result<(), DaemonError> {
-    validate_tenant(tenant).map_err(DaemonError::InvalidTenant)?;
-    let (reader, writer) = stdio_pipes();
-    bridge(reader, writer, socket_path.as_ref(), tenant).await
-}
-
-async fn bridge<R, W>(
-    reader: R,
-    writer: W,
-    socket_path: &Path,
-    tenant: &str,
-) -> Result<(), DaemonError>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    let mut remote =
-        UnixStream::connect(socket_path)
-            .await
-            .map_err(|source| DaemonError::Connect {
-                path: socket_path.to_path_buf(),
-                source,
-            })?;
+/// 连接前言的一行 JSON：`{"tenant":"<id>"}` 加换行。
+fn hello_line(tenant: &str) -> Result<Vec<u8>, DaemonError> {
     let hello = Hello {
         tenant: tenant.to_string(),
     };
-    let line = serde_json::to_vec(&hello)
+    let mut line = serde_json::to_vec(&hello)
         .map_err(|error| DaemonError::Protocol(format!("序列化连接前言失败: {error}")))?;
-    remote.write_all(&line).await?;
-    remote.write_all(b"\n").await?;
-    remote.flush().await?;
+    line.push(b'\n');
+    Ok(line)
+}
 
-    let mut local = tokio::io::join(reader, writer);
-    tokio::io::copy_bidirectional(&mut remote, &mut local).await?;
-    Ok(())
+/// 把标准输入输出桥接到正在运行的 boxes，并声明绑定租户。
+pub async fn proxy_stdio(socket_path: impl AsRef<Path>, tenant: &str) -> Result<(), DaemonError> {
+    validate_tenant(tenant).map_err(DaemonError::InvalidTenant)?;
+    let line = hello_line(tenant)?;
+    core::daemon::proxy_stdio_with(socket_path, &line)
+        .await
+        .map_err(DaemonError::from)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -358,6 +183,7 @@ mod tests {
     use rmcp::service::{RunningService, ServiceExt};
     use rmcp::transport::async_rw::AsyncRwTransport;
     use serde_json::{Value, json};
+    use tokio::io::AsyncWriteExt;
 
     use super::*;
     use crate::backend::mock::{MockBackend, MockPlan};
@@ -437,7 +263,7 @@ mod tests {
 
         // 活着的监听不能同时绑两次。
         let error = bind_unix_with(&socket, options).await.unwrap_err();
-        assert!(matches!(error, DaemonError::AlreadyRunning { .. }));
+        assert!(matches!(error, core::DaemonError::AlreadyRunning { .. }));
         drop(listener);
 
         // 遗留套接字文件会被清理后重新绑定。
@@ -449,7 +275,7 @@ mod tests {
         let file = dir.0.join("not-a-socket");
         std::fs::write(&file, "keep").unwrap();
         let error = bind_unix_with(&file, options).await.unwrap_err();
-        assert!(matches!(error, DaemonError::NotASocket { .. }));
+        assert!(matches!(error, core::DaemonError::NotASocket { .. }));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep");
     }
 
@@ -539,10 +365,10 @@ mod tests {
         let (client_io, proxy_io) = tokio::io::duplex(256 * 1024);
         let (proxy_read, proxy_write) = tokio::io::split(proxy_io);
         let proxy_socket = socket.clone();
-        let proxy =
-            tokio::spawn(
-                async move { bridge(proxy_read, proxy_write, &proxy_socket, "alice").await },
-            );
+        let proxy = tokio::spawn(async move {
+            let line = hello_line("alice").unwrap();
+            core::daemon::bridge(proxy_read, proxy_write, &proxy_socket, &line).await
+        });
 
         let (client_read, client_write) = tokio::io::split(client_io);
         let transport = AsyncRwTransport::<RoleClient, _, _>::new(client_read, client_write);
@@ -655,10 +481,13 @@ mod tests {
         let socket = dir.0.join("nope.sock");
         let (io, _keep) = tokio::io::duplex(64);
         let (read, write) = tokio::io::split(io);
-        let error = bridge(read, write, &socket, "alice").await.unwrap_err();
-        assert!(matches!(error, DaemonError::Connect { .. }));
+        let line = hello_line("alice").unwrap();
+        let error = core::daemon::bridge(read, write, &socket, &line)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, core::DaemonError::Connect { .. }));
         let message = error.to_string();
-        assert!(message.contains("boxes serve"), "实际: {message}");
+        assert!(message.contains("请先启动服务"), "实际: {message}");
     }
 
     #[tokio::test]
@@ -667,21 +496,5 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, DaemonError::InvalidTenant(_)));
-    }
-
-    #[test]
-    fn 瞬时_accept_错误被识别() {
-        for kind in [
-            io::ErrorKind::Interrupted,
-            io::ErrorKind::ConnectionAborted,
-            io::ErrorKind::ConnectionReset,
-            io::ErrorKind::WouldBlock,
-        ] {
-            assert!(is_transient_accept_error(&io::Error::new(kind, "x")));
-        }
-        assert!(!is_transient_accept_error(&io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "x"
-        )));
     }
 }

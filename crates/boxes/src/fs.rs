@@ -3,7 +3,7 @@
 //! 宿主上的租户工作目录以 bind 方式挂到容器 `/workspace`，两边看到同一份
 //! 文件；文件操作直接作用于该宿主目录，无需经过 Podman archive API。
 //!
-//! 安全边界靠目录 FD + `openat2`（见 [`crate::fs_safe`]）：语法层拒绝 `..`、
+//! 安全边界靠目录 FD + `openat2`（见 [`core::safe_fs`]）：语法层拒绝 `..`、
 //! 工作目录外的绝对路径与 NUL，再从可信工作目录 FD 出发逐段打开（`RESOLVE_BENEATH`
 //! 拒绝符号链接逃逸，写入/创建加 `NO_SYMLINKS`/`O_NOFOLLOW`），实际 I/O 都作用
 //! 在已打开的 FD 上。这不是任意容器系统文件访问工具。
@@ -26,9 +26,9 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
-use crate::backend::{FileKind, WORKSPACE_MOUNT};
-use crate::fs_safe::{self, FsError};
+use crate::backend::WORKSPACE_MOUNT;
 use crate::service::TenantState;
+use core::safe_fs::{self, EntryKind, SafeError};
 
 /// 读编码。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -195,33 +195,44 @@ fn symlink_write_message(original: &str) -> String {
     format!("不允许通过符号链接写入或修改: {original}")
 }
 
-fn resolve_error(error: FsError, original: &str) -> String {
-    match error {
-        FsError::NotFound => not_found(original),
-        FsError::Escape | FsError::Symlink => escape_message(original),
-        FsError::NotDir => format!("解析路径 {original} 失败: 不是目录"),
-        FsError::IsDir => format!("目标是目录，请用 fs_list: {original}"),
-        FsError::NotRegular => format!("不是普通文件: {original}"),
-        FsError::NotEmpty => format!("目录非空，需要 recursive=true 才能删除: {original}"),
-        FsError::Io(error) => format!("解析路径 {original} 失败: {error}"),
+fn kind_str(kind: EntryKind) -> &'static str {
+    match kind {
+        EntryKind::File => "file",
+        EntryKind::Dir => "dir",
+        EntryKind::Symlink => "symlink",
+        EntryKind::Other => "other",
     }
 }
 
-fn write_error(error: FsError, original: &str) -> String {
+fn resolve_error(error: SafeError, original: &str) -> String {
     match error {
-        FsError::NotFound => not_found(original),
-        FsError::Escape | FsError::Symlink => symlink_write_message(original),
-        FsError::IsDir => format!("目标是目录，不能写入: {original}"),
-        FsError::NotDir => format!("路径 {original} 的父级不是目录"),
-        FsError::NotRegular => format!("不是普通文件: {original}"),
-        FsError::NotEmpty => format!("目录非空，需要 recursive=true 才能删除: {original}"),
-        FsError::Io(error) => format!("操作路径 {original} 失败: {error}"),
+        SafeError::NotFound => not_found(original),
+        SafeError::Escape | SafeError::Symlink => escape_message(original),
+        SafeError::NotDir => format!("解析路径 {original} 失败: 不是目录"),
+        SafeError::IsDir => format!("目标是目录，请用 fs_list: {original}"),
+        SafeError::NotRegular => format!("不是普通文件: {original}"),
+        SafeError::Exists => format!("目标已存在: {original}"),
+        SafeError::NotEmpty => format!("目录非空，需要 recursive=true 才能删除: {original}"),
+        SafeError::Io(error) => format!("解析路径 {original} 失败: {error}"),
+    }
+}
+
+fn write_error(error: SafeError, original: &str) -> String {
+    match error {
+        SafeError::NotFound => not_found(original),
+        SafeError::Escape | SafeError::Symlink => symlink_write_message(original),
+        SafeError::IsDir => format!("目标是目录，不能写入: {original}"),
+        SafeError::NotDir => format!("路径 {original} 的父级不是目录"),
+        SafeError::NotRegular => format!("不是普通文件: {original}"),
+        SafeError::Exists => format!("目标已存在: {original}"),
+        SafeError::NotEmpty => format!("目录非空，需要 recursive=true 才能删除: {original}"),
+        SafeError::Io(error) => format!("操作路径 {original} 失败: {error}"),
     }
 }
 
 fn open_root(workspace: &Path) -> Result<OwnedFd, String> {
-    fs_safe::open_root(workspace).map_err(|error| match error {
-        FsError::Io(error) => format!("工作目录不可用（{}）: {error}", workspace.display()),
+    safe_fs::open_root(workspace).map_err(|error| match error {
+        SafeError::Io(error) => format!("工作目录不可用（{}）: {error}", workspace.display()),
         other => format!(
             "工作目录不可用（{}）: {}",
             workspace.display(),
@@ -252,7 +263,7 @@ pub async fn read(state: &TenantState, args: ReadArgs) -> Result<String, String>
     // openat2 是同步系统调用，放进阻塞线程池，不占 Tokio worker。
     let file = tokio::task::spawn_blocking(move || -> Result<std::fs::File, String> {
         let root = open_root(&workspace)?;
-        fs_safe::open_file_read(&root, &rel).map_err(|error| resolve_error(error, &original))
+        safe_fs::open_file_read(&root, &rel).map_err(|error| resolve_error(error, &original))
     })
     .await
     .map_err(blocking_error)??;
@@ -338,7 +349,7 @@ pub async fn write(state: &TenantState, args: WriteArgs) -> Result<String, Strin
     let original = args.path.clone();
     let file = tokio::task::spawn_blocking(move || -> Result<std::fs::File, String> {
         let root = open_root(&workspace)?;
-        fs_safe::open_file_write(&root, &rel).map_err(|error| write_error(error, &original))
+        safe_fs::open_file_write(&root, &rel).map_err(|error| write_error(error, &original))
     })
     .await
     .map_err(blocking_error)??;
@@ -368,7 +379,7 @@ pub async fn edit(state: &TenantState, args: EditArgs) -> Result<String, String>
     let original = args.path.clone();
     let file = tokio::task::spawn_blocking(move || -> Result<std::fs::File, String> {
         let root = open_root(&workspace)?;
-        fs_safe::open_file_edit(&root, &rel).map_err(|error| write_error(error, &original))
+        safe_fs::open_file_edit(&root, &rel).map_err(|error| write_error(error, &original))
     })
     .await
     .map_err(blocking_error)??;
@@ -438,8 +449,8 @@ fn list_blocking(
     depth: Option<usize>,
 ) -> Result<String, String> {
     let root = open_root(workspace)?;
-    let start = fs_safe::open_dir(&root, rel).map_err(|error| match error {
-        FsError::NotDir => format!("不是目录: {path_input}"),
+    let start = safe_fs::open_dir(&root, rel).map_err(|error| match error {
+        SafeError::NotDir => format!("不是目录: {path_input}"),
         other => resolve_error(other, path_input),
     })?;
 
@@ -457,7 +468,7 @@ fn list_blocking(
     let mut entries = Vec::new();
 
     while let Some(dir) = stack.pop() {
-        let children = fs_safe::list_dir(&dir.dir).map_err(|error| {
+        let children = safe_fs::list_dir(&dir.dir).map_err(|error| {
             format!(
                 "列举目录 {} 失败: {}",
                 dir.rel.display(),
@@ -474,21 +485,22 @@ fn list_blocking(
             entries.push(json!({
                 "path": child_rel_text,
                 "name": child.name,
-                "kind": child.kind.as_str(),
+                "kind": kind_str(child.kind),
                 "size": child.size,
             }));
             let descend = match dir.depth_left {
                 Some(left) => left > 1,
                 None => true,
             };
-            if child.kind == FileKind::Dir && descend {
-                match fs_safe::open_child_dir(&dir.dir, &child.name) {
+            if child.kind == EntryKind::Dir && descend {
+                match safe_fs::open_child_dir(&dir.dir, &child.name) {
                     Ok(fd) => stack.push(Pending {
                         dir: fd,
                         rel: child_rel,
                         depth_left: dir.depth_left.map(|left| left - 1),
                     }),
-                    Err(FsError::NotFound) | Err(FsError::Symlink) | Err(FsError::Escape) => {}
+                    Err(SafeError::NotFound) | Err(SafeError::Symlink) | Err(SafeError::Escape) => {
+                    }
                     Err(error) => {
                         return Err(format!(
                             "列举目录 {child_rel_text} 失败: {}",
@@ -519,10 +531,10 @@ pub async fn stat(state: &TenantState, args: StatArgs) -> Result<String, String>
     let original = args.path.clone();
     tokio::task::spawn_blocking(move || -> Result<String, String> {
         let root = open_root(&workspace)?;
-        let info = fs_safe::stat(&root, &rel).map_err(|error| resolve_error(error, &original))?;
+        let info = safe_fs::stat(&root, &rel).map_err(|error| resolve_error(error, &original))?;
         pretty(json!({
             "path": original,
-            "kind": info.kind.as_str(),
+            "kind": kind_str(info.kind),
             "size": info.size,
             "symlink": info.symlink,
         }))
@@ -541,9 +553,9 @@ pub async fn mkdir(state: &TenantState, args: MkdirArgs) -> Result<String, Strin
     let original = args.path.clone();
     let created = tokio::task::spawn_blocking(move || -> Result<bool, String> {
         let root = open_root(&workspace)?;
-        fs_safe::mkdir_all(&root, &rel).map_err(|error| match error {
-            FsError::NotDir => format!("路径已存在且不是目录: {original}"),
-            FsError::Symlink | FsError::Escape => symlink_write_message(&original),
+        safe_fs::mkdir_all(&root, &rel).map_err(|error| match error {
+            SafeError::NotDir => format!("路径已存在且不是目录: {original}"),
+            SafeError::Symlink | SafeError::Escape => symlink_write_message(&original),
             other => write_error(other, &original),
         })
     })
@@ -563,12 +575,12 @@ pub async fn remove(state: &TenantState, args: RemoveArgs) -> Result<String, Str
     let recursive = args.recursive;
     tokio::task::spawn_blocking(move || -> Result<(), String> {
         let root = open_root(&workspace)?;
-        fs_safe::remove(&root, &rel, recursive).map_err(|error| match error {
-            FsError::NotFound => not_found(&original),
-            FsError::NotEmpty => {
+        safe_fs::remove(&root, &rel, recursive).map_err(|error| match error {
+            SafeError::NotFound => not_found(&original),
+            SafeError::NotEmpty => {
                 format!("目录非空，需要 recursive=true 才能删除: {original}")
             }
-            FsError::Symlink | FsError::Escape => escape_message(&original),
+            SafeError::Symlink | SafeError::Escape => escape_message(&original),
             other => resolve_error(other, &original),
         })
     })

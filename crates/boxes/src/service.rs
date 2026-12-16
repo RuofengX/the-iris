@@ -236,12 +236,7 @@ impl Service {
             hasher.update([0u8]);
         }
         let digest = hasher.finalize();
-        let mut hex = String::with_capacity(32);
-        for byte in digest.iter().take(16) {
-            use std::fmt::Write;
-            let _ = write!(hex, "{byte:02x}");
-        }
-        hex
+        hex::encode(&digest[..16])
     }
 
     /// 获取或创建租户状态（不创建容器）。

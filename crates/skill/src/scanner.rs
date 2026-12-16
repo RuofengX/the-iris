@@ -4,7 +4,7 @@
 //! 这层是自研的：`rmcp::SkillCatalog` 是单根、跳过隐藏目录、拒绝 symlink、
 //! 有 512 文件 / 16 MiB 硬限且把全部内容加载进内存，与多根真实语料不兼容。
 //!
-//! 扫描全程从可信根目录 FD 出发（经 [`crate::safe_fs`]）：目录与文件都用
+//! 扫描全程从可信根目录 FD 出发（经 [`core::safe_fs`]）：目录与文件都用
 //! `openat2` 相对已打开的 FD 解析，实际读取都作用在 FD 上，不在检查后按路径
 //! 重开。根级别允许 symlink 指向别处（真实语料里 `~/.pi/agent/skills` 的
 //! symlink 指向其它根或仓库），但技能目录内部一律用 `RESOLVE_BENEATH` 限定在
@@ -24,8 +24,8 @@ use sha2::{Digest, Sha256};
 use crate::config::Root;
 use crate::frontmatter::parse_skill_md;
 use crate::model::{Diagnostic, RootRow, SkillFile};
-use crate::safe_fs::{self, EntryKind, SafeError};
 use crate::uri::{build_base_uri, skill_md_uri};
+use core::safe_fs::{self, EntryKind, SafeError};
 
 /// 同一扫描内按 `(设备号, inode)` 缓存文件摘要。
 type DigestCache = HashMap<(u64, u64), (u64, i64, String)>;
@@ -123,9 +123,9 @@ pub fn scan_single(
 /// 别处的 symlink（例如 `~/.pi/agent/skills/x -> ~/.agents/skills/x`）照旧跟随。
 fn open_skill_dir(root_fd: &OwnedFd, dir_rel: &str) -> Result<OwnedFd, String> {
     let mut current =
-        safe_fs::open_dir_under(root_fd, "").map_err(|error| format!("无法打开根目录：{error}"))?;
+        safe_fs::open_dir(root_fd, "").map_err(|error| format!("无法打开根目录：{error}"))?;
     for part in dir_rel.split('/').filter(|part| !part.is_empty()) {
-        current = match safe_fs::open_dir_path(&current, part) {
+        current = match safe_fs::open_dir(&current, part) {
             Ok(fd) => fd,
             Err(SafeError::Escape | SafeError::Symlink | SafeError::NotDir) => {
                 safe_fs::open_child_dir_follow(&current, part)
@@ -358,11 +358,11 @@ impl WalkCtx<'_> {
             };
             let opened = match (kind, next_containment) {
                 // 真实子目录：相对当前目录 FD 打开（不跟随 symlink）。
-                (EntryKind::Dir, _) => safe_fs::open_dir_path(dir, name_str),
+                (EntryKind::Dir, _) => safe_fs::open_dir(dir, name_str),
                 // 技能内的 symlink：相对技能目录 FD 解析，逃不出去。
                 (EntryKind::Symlink, Some((skill_dir, prefix))) => {
                     let child_rel = join_rel(prefix, name_str);
-                    safe_fs::open_dir_path(skill_dir, &child_rel)
+                    safe_fs::open_dir(skill_dir, &child_rel)
                 }
                 // 根级别的 symlink：允许指向别处（别的根或仓库）。
                 (EntryKind::Symlink, None) => safe_fs::open_child_dir_follow(dir, name_str),
@@ -445,7 +445,7 @@ impl WalkCtx<'_> {
 fn has_skill_md(dir: &OwnedFd) -> bool {
     match safe_fs::stat_named_nofollow(dir, "SKILL.md") {
         Ok((EntryKind::File, _)) => true,
-        Ok((EntryKind::Symlink, _)) => match safe_fs::open_file_follow(dir, "SKILL.md") {
+        Ok((EntryKind::Symlink, _)) => match safe_fs::open_file_read(dir, "SKILL.md") {
             Ok(_) => true,
             Err(SafeError::NotFound | SafeError::IsDir | SafeError::NotRegular) => false,
             Err(_) => true,
@@ -467,7 +467,7 @@ fn build_skill_at(
     cache: &mut DigestCache,
 ) -> Result<ScannedSkill, String> {
     let dir_meta = safe_fs::fd_meta(dir).map_err(|error| format!("无法访问技能目录：{error}"))?;
-    let mut file = safe_fs::open_file_follow(dir, "SKILL.md").map_err(|error| match error {
+    let mut file = safe_fs::open_file_read(dir, "SKILL.md").map_err(|error| match error {
         SafeError::Escape | SafeError::Symlink => "SKILL.md 指向技能目录外".to_string(),
         other => format!("无法读取 SKILL.md：{other}"),
     })?;
@@ -630,7 +630,7 @@ fn walk_files(
         };
         // 先当目录再当文件；symlink 一律相对技能目录 FD 解析（逃不出去）。
         let (child_dir, file) = match kind {
-            EntryKind::Dir => match safe_fs::open_dir_path(dir, name_str) {
+            EntryKind::Dir => match safe_fs::open_dir(dir, name_str) {
                 Ok(child) => (Some(child), None),
                 Err(error) => {
                     diagnostics.push(
@@ -643,7 +643,7 @@ fn walk_files(
                     continue;
                 }
             },
-            EntryKind::File => match safe_fs::open_named_nofollow(dir, name_str) {
+            EntryKind::File => match safe_fs::open_file_nofollow(dir, name_str) {
                 Ok(file) => (None, Some(file)),
                 Err(error) => {
                     diagnostics.push(
@@ -656,9 +656,9 @@ fn walk_files(
                     continue;
                 }
             },
-            EntryKind::Symlink => match safe_fs::open_dir_path(skill_dir, &rel) {
+            EntryKind::Symlink => match safe_fs::open_dir(skill_dir, &rel) {
                 Ok(child) => (Some(child), None),
-                Err(SafeError::NotDir) => match safe_fs::open_file_follow(skill_dir, &rel) {
+                Err(SafeError::NotDir) => match safe_fs::open_file_read(skill_dir, &rel) {
                     Ok(file) => (None, Some(file)),
                     Err(error) => {
                         let (code, message) = link_failure(&rel, error);
@@ -786,15 +786,7 @@ pub fn file_digest(
 
 /// 把字节格式化为 `sha256:<64 位小写十六进制>`。
 pub fn format_digest(bytes: impl AsRef<[u8]>) -> String {
-    use std::fmt::Write as _;
-
-    let bytes = bytes.as_ref();
-    let mut digest = String::with_capacity(7 + bytes.len() * 2);
-    digest.push_str("sha256:");
-    for byte in bytes {
-        let _ = write!(digest, "{byte:02x}");
-    }
-    digest
+    format!("sha256:{}", hex::encode(bytes))
 }
 
 fn mtime_ns(meta: &fs::Metadata) -> i64 {

@@ -5,7 +5,7 @@
 //!
 //! 文件操作不走后端：它直接作用于宿主上每租户的持久工作目录（该目录以 bind
 //! 方式挂到容器 `/workspace`），容器与宿主看到同一份文件；路径安全由
-//! `crate::fs_safe` 的目录 FD + `openat2` 保证（见 `crate::fs`）。这样避免了
+//! `core::safe_fs` 的目录 FD + `openat2` 保证（见 `crate::fs`）。这样避免了
 //! Podman archive API 的 tar 历史问题与整目录传输开销，也与
 //! `docs/research/toolbox.md` 推荐的 v1 主路径一致。
 
@@ -175,31 +175,6 @@ impl std::fmt::Debug for ExecHandle {
             .field("exec_id", &self.exec_id)
             .field("has_input", &self.input.is_some())
             .finish()
-    }
-}
-
-/// 文件类型。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FileKind {
-    /// 普通文件。
-    File,
-    /// 目录。
-    Dir,
-    /// 符号链接。
-    Symlink,
-    /// 其他类型（设备、FIFO 等）。
-    Other,
-}
-
-impl FileKind {
-    /// 给工具输出用的字符串。
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::File => "file",
-            Self::Dir => "dir",
-            Self::Symlink => "symlink",
-            Self::Other => "other",
-        }
     }
 }
 

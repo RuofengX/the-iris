@@ -162,14 +162,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let handler = SkillHandler::with_surface(Arc::clone(&library), surface);
                 let done_tx = done_tx.clone();
                 tasks.push(tokio::spawn(async move {
-                    let served = daemon::serve_unix(listener, handler).await;
+                    let served = daemon::serve_unix(listener, handler, "skill").await;
                     let _ = done_tx.send(served).await;
                 }));
             }
             drop(done_tx);
             let mut result: Result<(), Box<dyn std::error::Error>> = Ok(());
             tokio::select! {
-                _ = shutdown_signal() => {
+                _ = core::daemon::shutdown_signal("skill") => {
                     eprintln!("skill 收到退出信号，正在关闭");
                 }
                 served = done_rx.recv() => {
@@ -216,31 +216,4 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
-}
-
-/// 等退出信号：Ctrl-C 或 Unix SIGTERM。
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        if let Err(error) = tokio::signal::ctrl_c().await {
-            eprintln!("skill：监听 Ctrl-C 失败：{error}");
-        }
-    };
-    #[cfg(unix)]
-    let terminate = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut signal) => {
-                let _ = signal.recv().await;
-            }
-            Err(error) => {
-                eprintln!("skill：监听 SIGTERM 失败：{error}");
-                std::future::pending::<()>().await;
-            }
-        }
-    };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-    tokio::select! {
-        _ = ctrl_c => {}
-        _ = terminate => {}
-    }
 }

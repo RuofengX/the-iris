@@ -15,11 +15,10 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use figment::Figment;
-use figment::providers::Env;
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
 use thiserror::Error;
+
+pub use core::config::{expand_home, parse_octal_mode};
 
 /// 环境变量前缀。
 const PREFIX: &str = "IRIS_BOXES__";
@@ -36,6 +35,16 @@ pub enum ConfigError {
     /// 配置值不满足安全约束。
     #[error("配置无效: {0}")]
     Invalid(String),
+}
+
+impl From<core::ConfigError> for ConfigError {
+    fn from(error: core::ConfigError) -> Self {
+        match error {
+            // figment 的错误文案已经带「配置不合法: 」前缀，只取内层避免重复。
+            core::ConfigError::Figment(message) => Self::Env(message),
+            other => Self::Env(other.to_string()),
+        }
+    }
 }
 
 /// boxes 全部配置。
@@ -56,13 +65,13 @@ pub struct Config {
     ///
     /// 为了让系统服务 infer（不同 UID）能连接，推荐配到共享组可访问的
     /// 目录（如 `/run/iris/boxes/`）并设 `0660` + `socket_group`。
-    #[serde(deserialize_with = "deserialize_mode")]
+    #[serde(deserialize_with = "core::config::deserialize_mode")]
     pub socket_mode: String,
     /// 可选的套接字目录；非空时套接字文件放在该目录下，文件名仍取
     /// `socket_path` 的文件名。
     pub socket_dir: String,
     /// 可选的套接字所属组（组名或数字 gid）；留空表示不改组。
-    #[serde(deserialize_with = "deserialize_text")]
+    #[serde(deserialize_with = "core::config::deserialize_text")]
     pub socket_group: String,
     /// 每租户持久工作目录的根目录（挂到容器 `/workspace`）。
     pub workspace_root: String,
@@ -132,8 +141,10 @@ pub struct ShellConfig {
 impl Config {
     /// 从 `IRIS_BOXES__*` 环境变量读配置并校验；没设的键用默认值。
     pub fn load() -> Result<Self, ConfigError> {
-        let mut config: Self = from_env(JSON_KEYS)?;
-        if let Some(tenants) = env_json::<HashMap<String, TenantConfig>>("TENANTS")? {
+        let mut config: Self = core::config::from_env(PREFIX, JSON_KEYS)?;
+        if let Some(tenants) =
+            core::config::env_json::<HashMap<String, TenantConfig>>(&format!("{PREFIX}TENANTS"))?
+        {
             config.tenants = tenants;
         }
         config.validate()?;
@@ -235,16 +246,7 @@ impl Config {
 
     /// 生效的套接字路径：`socket_dir` 非空时替换目录，保留 `socket_path` 的文件名；展开 `~`。
     pub fn socket_path(&self) -> PathBuf {
-        let base = expand_home(self.socket_path.trim());
-        let dir = self.socket_dir.trim();
-        if dir.is_empty() {
-            return base;
-        }
-        let file_name = base
-            .file_name()
-            .map(|name| name.to_os_string())
-            .unwrap_or_else(|| std::ffi::OsString::from("boxes.sock"));
-        expand_home(dir).join(file_name)
+        core::config::socket_path(&self.socket_path, &self.socket_dir, "boxes.sock")
     }
 
     /// 解析后的套接字权限位。
@@ -268,96 +270,16 @@ impl Config {
     }
 }
 
-/// 按 `IRIS_BOXES__` 前缀读环境变量并解析成 `T`。
-///
-/// 标量与子表交给 figment 按 `__` 分层解析；`json_keys` 里的键不交给它，
-/// 由 [`env_json`] 自己读。
-fn from_env<T: DeserializeOwned>(json_keys: &[&str]) -> Result<T, ConfigError> {
-    Figment::new()
-        .merge(Env::prefixed(PREFIX).ignore(json_keys).split("__"))
-        .extract()
-        .map_err(|error| ConfigError::Env(error.to_string()))
-}
-
-/// 读一个装 JSON 文本的环境变量（`IRIS_BOXES__<key>`）；没设或空白返回 `None`。
-fn env_json<T: DeserializeOwned>(key: &str) -> Result<Option<T>, ConfigError> {
-    let name = format!("{PREFIX}{key}");
-    let raw = match std::env::var(&name) {
-        Ok(raw) if !raw.trim().is_empty() => raw,
-        _ => return Ok(None),
-    };
-    serde_json::from_str(raw.trim())
-        .map(Some)
-        .map_err(|error| ConfigError::Env(format!("环境变量 {name} 不是合法 JSON: {error}")))
-}
-
-fn deserialize_mode<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Value {
-        Text(String),
-        Number(u64),
-    }
-    match Value::deserialize(deserializer)? {
-        Value::Text(text) => Ok(text),
-        // 环境变量里的 `0660` 会被 figment 解析成整数 660；按十进制文本还原，
-        // 后面 `parse_octal_mode` 再把它当八进制数字解析。
-        Value::Number(number) => Ok(number.to_string()),
-    }
-}
-
-/// 纯数字（例如数字 gid）与 `true`/`false` 会被 figment 解析成对应类型；
-/// 这里按原文本还原成字符串，避免这些合法字符串值解析失败。
-fn deserialize_text<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Value {
-        Text(String),
-        Number(u64),
-        Bool(bool),
-    }
-    Ok(match Value::deserialize(deserializer)? {
-        Value::Text(text) => text,
-        Value::Number(number) => number.to_string(),
-        Value::Bool(flag) => flag.to_string(),
-    })
-}
-
-/// 解析八进制权限字符串（`"0660"`、`"0o660"`、`"660"`）；非法返回 `None`。
-pub fn parse_octal_mode(raw: &str) -> Option<u32> {
-    let text = raw.trim();
-    let digits = text
-        .strip_prefix("0o")
-        .or_else(|| text.strip_prefix("0O"))
-        .unwrap_or(text);
-    if digits.is_empty() || !digits.bytes().all(|byte| (b'0'..=b'7').contains(&byte)) {
-        return None;
-    }
-    u32::from_str_radix(digits, 8)
-        .ok()
-        .filter(|mode| *mode <= 0o7777)
-}
-
 /// 解析组名或数字 gid，返回 gid。
 pub fn resolve_group(name: &str) -> Result<u32, ConfigError> {
     let name = name.trim();
     if name.is_empty() {
         return Err(ConfigError::Invalid("socket_group 不能为空".to_string()));
     }
-    if let Ok(gid) = name.parse::<u32>() {
-        return Ok(gid);
-    }
     if name.contains('\0') {
         return Err(ConfigError::Invalid("socket_group 含 NUL 字符".to_string()));
     }
-    uzers::get_group_by_name(name)
-        .map(|group| group.gid())
+    core::config::resolve_group(name)
         .ok_or_else(|| ConfigError::Invalid(format!("socket_group 不存在: {name}")))
 }
 
@@ -380,11 +302,6 @@ pub fn current_uid_gid() -> (u32, u32) {
         rustix::process::getuid().as_raw(),
         rustix::process::getgid().as_raw(),
     )
-}
-
-/// 把开头的 `~` 换成家目录（交给 `shellexpand::tilde`，语义与 shell 一致）。
-pub fn expand_home(path: &str) -> PathBuf {
-    PathBuf::from(shellexpand::tilde(path).into_owned())
 }
 
 #[cfg(test)]

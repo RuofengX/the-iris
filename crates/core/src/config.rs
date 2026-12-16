@@ -494,7 +494,10 @@ pub fn resolve_group(name: &str) -> Option<u32> {
 
 /// 生效的 Unix 套接字路径：`directory` 非空时替换目录、保留 `base` 的文件名；
 /// 两边都展开 `~`。`base` 是配置里的套接字路径，调用方先判断它非空。
-pub fn socket_path(base: &str, directory: &str) -> PathBuf {
+///
+/// `base` 没带文件名时（例如配成 `/`）用 `fallback`（各服务自己的文件名，
+/// 如 `boxes.sock`），不拿一个通用名字猜。
+pub fn socket_path(base: &str, directory: &str, fallback: &str) -> PathBuf {
     let base = expand_home(base.trim());
     let directory = directory.trim();
     if directory.is_empty() {
@@ -503,7 +506,7 @@ pub fn socket_path(base: &str, directory: &str) -> PathBuf {
     let file_name = base
         .file_name()
         .map(|name| name.to_os_string())
-        .unwrap_or_else(|| std::ffi::OsString::from("iris.sock"));
+        .unwrap_or_else(|| std::ffi::OsString::from(fallback));
     expand_home(directory).join(file_name)
 }
 
@@ -938,18 +941,23 @@ mod tests {
     #[test]
     fn 套接字路径的目录覆盖() {
         assert_eq!(
-            socket_path("/run/iris/infer.sock", ""),
+            socket_path("/run/iris/infer.sock", "", "infer.sock"),
             PathBuf::from("/run/iris/infer.sock")
         );
         assert_eq!(
-            socket_path("/run/iris/infer.sock", "/tmp/iris"),
+            socket_path("/run/iris/infer.sock", "/tmp/iris", "infer.sock"),
             PathBuf::from("/tmp/iris/infer.sock")
+        );
+        // base 没有文件名时用调用方给的文件名。
+        assert_eq!(
+            socket_path("/", "/tmp/iris", "boxes.sock"),
+            PathBuf::from("/tmp/iris/boxes.sock")
         );
         // 两边都展开 ~。
         let home = std::env::var("HOME").unwrap_or_default();
         if !home.is_empty() {
             assert_eq!(
-                socket_path("~/infer.sock", "~/run"),
+                socket_path("~/infer.sock", "~/run", "infer.sock"),
                 PathBuf::from(&home).join("run/infer.sock")
             );
         }

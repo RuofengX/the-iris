@@ -105,7 +105,7 @@ IRIS_SKILL__ROOTS='[
 - 默认只列顶层技能：已位于某个技能目录内部（祖先目录有 `SKILL.md`）的技能记为 `nested = true`，不出现在默认列表里；仍会被索引，可通过 `skills_list(nested=true)`、`IRIS_SKILL__INCLUDE_NESTED=true` 或显式 uri 按需访问。父技能的文件清单仍包含其嵌套子树文件（与 SEP-2640 一致）。
 - 隐藏目录：`.git`、`node_modules` 始终跳过；其他 `.` 开头条目默认跳过，根的 `include_hidden: true` 时扫描（默认 `codex` 根打开，从而导入 `.codex/skills/.system` 下的技能）。
 - 跟随 symlink：根下的 symlink 目录会被解析到规范真实路径，并记录规范路径到 SQLite；断链记为 `dangling_symlink` 后跳过。根下指向其它根或仓库的 symlink 照旧跟随（真实语料需要），但技能目录内部的 symlink 用 `RESOLVE_BENEATH` 限定在该技能目录里，解析后必须仍位于该技能目录内，否则记 `symlink_escape` 后跳过、不跟随；目录环用已访问的 `(设备号, inode)` 防止死循环。
-- 扫描全程从根 FD 出发（`safe_fs`，`openat2`）：目录列举、`SKILL.md` 与支持文件读取、摘要计算都作用在已打开的 FD 上，不在检查后按路径重开，扫描期间的 symlink 替换不会把技能外内容带进清单。
+- 扫描全程从根 FD 出发（`core::safe_fs`，`openat2`）：目录列举、`SKILL.md` 与支持文件读取、摘要计算都作用在已打开的 FD 上，不在检查后按路径重开，扫描期间的 symlink 替换不会把技能外内容带进清单。
 - 非 UTF-8 名称、特殊文件（FIFO/设备等）跳过并记诊断；不设文件数、字节数或扫描深度上限，全量扫描。
 
 ### 去重与重名
@@ -194,7 +194,7 @@ IRIS_SKILL__ROOTS='[
 - `expected_digest`：`skill_write` 与 `skill_delete` 必填，同时校验数据库摘要与实际磁盘 `SKILL.md` 摘要（以磁盘为准）；`skill_write_file` 可选，提供时校验目标文件当前摘要（目标不存在也视为不匹配）。不匹配返回 `digest_mismatch` 与 expected/actual 细节。
 - `skill_write` 的 body-only / `frontmatter_patch` 保留未改动 frontmatter 块的原始文本与注释；被 patch 的顶层键重新序列化为 YAML，`null` 表示删除该键；未改动块原样拼接。
 - 写入后重新解析/扫描技能并更新 SQLite 索引，然后尝试发送 `resources/list_changed`。
-- `skill_delete` 递归删除规范技能目录（FD 相对的 `safe_fs::remove_dir_tree_under`，从可写根目录 FD 出发逐段打开，不跟随目录内 symlink）；要求技能目录本身不是 symlink 且位于可写根内；同时删除嵌套子技能的索引。它不在读/写端点的工具列表里，只在 dangerous 端点（`IRIS_SKILL__DANGEROUS=true`）注册。
+- `skill_delete` 递归删除规范技能目录（FD 相对的 `core::safe_fs::remove_dir_tree_under`，从可写根目录 FD 出发逐段打开，不跟随目录内 symlink）；要求技能目录本身不是 symlink 且位于可写根内；同时删除嵌套子技能的索引。它不在读/写端点的工具列表里，只在 dangerous 端点（`IRIS_SKILL__DANGEROUS=true`）注册。
 - 工具面与根可写性是两层开关：`IRIS_SKILL__READ_ONLY=true` 让守护进程只提供读端点（只注册读工具）；把可写根全部设为 `writable: false`（或删掉可写根）则即使接写端点也写不进去。
 
 ## 测试

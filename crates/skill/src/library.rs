@@ -16,9 +16,9 @@ use crate::config::{Config, Root};
 use crate::frontmatter;
 use crate::index;
 use crate::model::{Diagnostic, ScanSummary, SkillFile, SkillRecord, ToolError};
-use crate::safe_fs::{self, EntryKind, SafeError};
 use crate::scanner;
 use crate::uri;
+use core::safe_fs::{self, EntryKind, SafeError};
 
 /// 共享的技能库句柄。
 #[derive(Clone)]
@@ -515,11 +515,11 @@ impl Library {
             let root = safe_fs::open_root(&root_path).map_err(|error| {
                 ToolError::new("not_found", format!("读取 {path_display} 失败：{error}"))
             })?;
-            let dir = safe_fs::open_dir_under(&root, &dir_rel).map_err(|error| {
+            let dir = safe_fs::open_dir(&root, &dir_rel).map_err(|error| {
                 ToolError::new("not_found", format!("读取 {path_display} 失败：{error}"))
             })?;
             let mut file =
-                safe_fs::open_file_follow(&dir, "SKILL.md").map_err(|error| match error {
+                safe_fs::open_file_read(&dir, "SKILL.md").map_err(|error| match error {
                     SafeError::IsDir | SafeError::NotRegular => {
                         ToolError::new("not_regular_file", "SKILL.md 不是普通文件")
                     }
@@ -588,20 +588,19 @@ impl Library {
                     format!("无法解析技能目录 {skill_dir_display}：{error}"),
                 )
             })?;
-            let skill_dir_fd =
-                safe_fs::open_dir_under(&root, &dir_rel).map_err(|error| match error {
-                    SafeError::Escape => {
-                        ToolError::new("path_escape", format!("技能目录 {dir_rel} 超出根目录范围"))
-                    }
-                    other => ToolError::new(
-                        "not_found",
-                        format!("无法解析技能目录 {skill_dir_display}：{other}"),
-                    ),
-                })?;
+            let skill_dir_fd = safe_fs::open_dir(&root, &dir_rel).map_err(|error| match error {
+                SafeError::Escape => {
+                    ToolError::new("path_escape", format!("技能目录 {dir_rel} 超出根目录范围"))
+                }
+                other => ToolError::new(
+                    "not_found",
+                    format!("无法解析技能目录 {skill_dir_display}：{other}"),
+                ),
+            })?;
             let dir_fd = if rel_dir.is_empty() {
                 skill_dir_fd
             } else {
-                safe_fs::open_dir_path(&skill_dir_fd, &rel_dir).map_err(|error| match error {
+                safe_fs::open_dir(&skill_dir_fd, &rel_dir).map_err(|error| match error {
                     SafeError::NotFound => {
                         ToolError::new("not_found", format!("无法解析目录 {rel_dir}：不存在"))
                     }
@@ -730,7 +729,7 @@ impl Library {
                     format!("无法解析可写根 {root_for_display}：{error}"),
                 )
             })?;
-            safe_fs::open_dir_under(&root_fd, &dir_rel).map_err(|error| match error {
+            safe_fs::open_dir(&root_fd, &dir_rel).map_err(|error| match error {
                 SafeError::Escape | SafeError::Symlink => ToolError::new(
                     "symlink_escape",
                     format!(
@@ -994,16 +993,15 @@ impl Library {
                     format!("无法解析可写根 {}：{error}", root_path.display()),
                 )
             })?;
-            let dir_fd =
-                safe_fs::open_dir_under(&root_fd, &dir_rel).map_err(|error| match error {
-                    SafeError::Escape => ToolError::new(
-                        "symlink_escape",
-                        format!("技能目录 {dir_rel} 超出可写根范围，拒绝写入"),
-                    ),
-                    other => ToolError::new("not_found", format!("无法解析技能目录：{other}")),
-                })?;
+            let dir_fd = safe_fs::open_dir(&root_fd, &dir_rel).map_err(|error| match error {
+                SafeError::Escape => ToolError::new(
+                    "symlink_escape",
+                    format!("技能目录 {dir_rel} 超出可写根范围，拒绝写入"),
+                ),
+                other => ToolError::new("not_found", format!("无法解析技能目录：{other}")),
+            })?;
             let mut file =
-                safe_fs::open_named_nofollow(&dir_fd, "SKILL.md").map_err(|error| match error {
+                safe_fs::open_file_nofollow(&dir_fd, "SKILL.md").map_err(|error| match error {
                     SafeError::Symlink => {
                         ToolError::new("symlink_not_allowed", "SKILL.md 是 symlink，拒绝写入")
                     }
@@ -1131,14 +1129,13 @@ impl Library {
                     format!("无法解析可写根 {}：{error}", root_path.display()),
                 )
             })?;
-            let dir_fd =
-                safe_fs::open_dir_under(&root_fd, &dir_rel).map_err(|error| match error {
-                    SafeError::Escape => ToolError::new(
-                        "symlink_escape",
-                        format!("技能目录 {dir_rel} 超出可写根范围，拒绝写入"),
-                    ),
-                    other => ToolError::new("not_found", format!("无法解析技能目录：{other}")),
-                })?;
+            let dir_fd = safe_fs::open_dir(&root_fd, &dir_rel).map_err(|error| match error {
+                SafeError::Escape => ToolError::new(
+                    "symlink_escape",
+                    format!("技能目录 {dir_rel} 超出可写根范围，拒绝写入"),
+                ),
+                other => ToolError::new("not_found", format!("无法解析技能目录：{other}")),
+            })?;
             let parts: Vec<&str> = rel_for_task.split('/').collect();
             let mut current = dir_fd;
             for (index, part) in parts.iter().enumerate() {
@@ -1182,7 +1179,7 @@ impl Library {
                         }
                         Ok((EntryKind::File, _)) => {
                             if let Some(expected_digest) = &expected {
-                                let mut file = safe_fs::open_named_nofollow(&current, part)
+                                let mut file = safe_fs::open_file_nofollow(&current, part)
                                     .map_err(|error| {
                                         ToolError::new("io_error", error.to_string())
                                     })?;
@@ -1273,17 +1270,15 @@ impl Library {
                 )
             })?;
             let dir_fd =
-                safe_fs::open_dir_under(&root_fd, &dir_rel_for_task).map_err(
-                    |error| match error {
-                        SafeError::Escape => ToolError::new(
-                            "symlink_escape",
-                            format!("技能目录 {dir_rel_for_task} 超出可写根范围，拒绝删除"),
-                        ),
-                        other => ToolError::new("not_found", format!("无法解析技能目录：{other}")),
-                    },
-                )?;
+                safe_fs::open_dir(&root_fd, &dir_rel_for_task).map_err(|error| match error {
+                    SafeError::Escape => ToolError::new(
+                        "symlink_escape",
+                        format!("技能目录 {dir_rel_for_task} 超出可写根范围，拒绝删除"),
+                    ),
+                    other => ToolError::new("not_found", format!("无法解析技能目录：{other}")),
+                })?;
             let mut file =
-                safe_fs::open_file_follow(&dir_fd, "SKILL.md").map_err(|error| match error {
+                safe_fs::open_file_read(&dir_fd, "SKILL.md").map_err(|error| match error {
                     SafeError::NotFound => {
                         ToolError::new("not_found", format!("读取 SKILL.md 失败：{error}"))
                     }
@@ -1348,7 +1343,7 @@ fn read_file_blocking(root_path: &Path, dir_rel: &str, rel: &str) -> Result<File
             format!("无法解析技能目录 {}：{error}", root_path.display()),
         )
     })?;
-    let dir = safe_fs::open_dir_under(&root, dir_rel).map_err(|error| match error {
+    let dir = safe_fs::open_dir(&root, dir_rel).map_err(|error| match error {
         SafeError::Escape => {
             ToolError::new("path_escape", format!("技能目录 {dir_rel} 超出根目录范围"))
         }
@@ -1357,7 +1352,7 @@ fn read_file_blocking(root_path: &Path, dir_rel: &str, rel: &str) -> Result<File
             format!("无法解析技能目录 {}：{other}", root_path.display()),
         ),
     })?;
-    let mut file = safe_fs::open_file_follow(&dir, rel).map_err(|error| match error {
+    let mut file = safe_fs::open_file_read(&dir, rel).map_err(|error| match error {
         SafeError::NotFound => ToolError::new("not_found", format!("文件 {rel} 不存在")),
         SafeError::IsDir => ToolError::new("not_regular_file", format!("{rel} 是目录")),
         SafeError::NotRegular => ToolError::new("not_regular_file", format!("{rel} 不是普通文件")),

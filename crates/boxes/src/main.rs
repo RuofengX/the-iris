@@ -106,7 +106,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 served = daemon::serve_unix(listener, Arc::clone(&service), access) => {
                     result = served.map_err(Into::into);
                 }
-                _ = shutdown_signal() => {
+                _ = core::daemon::shutdown_signal("boxes") => {
                     eprintln!("boxes 收到退出信号，停止运行中的租户容器");
                 }
             }
@@ -124,31 +124,4 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
-}
-
-/// 等退出信号：Ctrl-C 或 Unix SIGTERM。
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        if let Err(error) = tokio::signal::ctrl_c().await {
-            eprintln!("boxes：监听 Ctrl-C 失败：{error}");
-        }
-    };
-    #[cfg(unix)]
-    let terminate = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut signal) => {
-                let _ = signal.recv().await;
-            }
-            Err(error) => {
-                eprintln!("boxes：监听 SIGTERM 失败：{error}");
-                std::future::pending::<()>().await;
-            }
-        }
-    };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-    tokio::select! {
-        _ = ctrl_c => {}
-        _ = terminate => {}
-    }
 }

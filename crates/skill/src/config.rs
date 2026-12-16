@@ -1,18 +1,17 @@
 //! `skill` 的配置：只从 `IRIS_SKILL__*` 环境变量读。
 //!
-//! 标量（`SOCKET`、`DB`、`PAGE_SIZE`、`READ_ONLY` 等）由 figment 按 `__`
-//! 分层解析；`ROOTS` 是一个装 JSON 文本的环境变量：
+//! 标量（`SOCKET`、`DB`、`PAGE_SIZE`、`READ_ONLY` 等）由 `core::config`
+//! 按 `__` 分层解析；`ROOTS` 是一个装 JSON 文本的环境变量：
 //! `[{"alias":"agents","path":"~/.agents/skills","writable":true}]`。
 //! 没设的键用本文件里的默认值，不认识的变量忽略。没有配置文件、没有
 //! `--config`，也不生成默认配置。变量表见 `docs/design/config.md`。
 
 use std::path::PathBuf;
 
-use figment::Figment;
-use figment::providers::Env;
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
 use thiserror::Error;
+
+pub use core::config::{expand_home, parse_octal_mode};
 
 /// 环境变量前缀。
 const PREFIX: &str = "IRIS_SKILL__";
@@ -27,6 +26,16 @@ pub enum ConfigError {
 
     #[error("配置无效: {0}")]
     Invalid(String),
+}
+
+impl From<core::ConfigError> for ConfigError {
+    fn from(error: core::ConfigError) -> Self {
+        match error {
+            // figment 的错误文案已经带「配置不合法: 」前缀，只取内层避免重复。
+            core::ConfigError::Figment(message) => Self::Env(message),
+            other => Self::Env(other.to_string()),
+        }
+    }
 }
 
 /// 一个扫描根。
@@ -125,10 +134,10 @@ fn default_roots() -> Vec<Root> {
 impl Config {
     /// 从 `IRIS_SKILL__*` 环境变量读配置；没设的键用默认值，读到的值要过校验。
     pub fn load() -> Result<Self, ConfigError> {
-        let raw: RawConfig = from_env(JSON_KEYS)?;
+        let raw: RawConfig = core::config::from_env(PREFIX, JSON_KEYS)?;
         let socket = expand_home(raw.socket.as_deref().unwrap_or(DEFAULT_SOCKET));
         let db = expand_home(raw.db.as_deref().unwrap_or(DEFAULT_DB));
-        let roots = match env_json::<Vec<RawRoot>>("ROOTS")? {
+        let roots = match core::config::env_json::<Vec<RawRoot>>(&format!("{PREFIX}ROOTS"))? {
             Some(roots) => roots
                 .into_iter()
                 .map(|root| Root {
@@ -223,16 +232,11 @@ impl Config {
 
     /// 生效的套接字路径：`socket_dir` 非空时替换目录，保留 `socket` 的文件名。
     pub fn socket_path(&self) -> PathBuf {
-        let dir = self.socket_dir.trim();
-        if dir.is_empty() {
-            return self.socket.clone();
-        }
-        let file_name = self
-            .socket
-            .file_name()
-            .map(|name| name.to_os_string())
-            .unwrap_or_else(|| std::ffi::OsString::from("skill.sock"));
-        expand_home(dir).join(file_name)
+        core::config::socket_path(
+            &self.socket.to_string_lossy(),
+            &self.socket_dir,
+            "skill.sock",
+        )
     }
 
     /// 解析后的套接字权限位。
@@ -249,37 +253,14 @@ impl Config {
     }
 }
 
-/// 按 `IRIS_SKILL__` 前缀读环境变量并解析成 `T`。
-///
-/// 标量与子表交给 figment 按 `__` 分层解析；`json_keys` 里的键不交给它，
-/// 由 [`env_json`] 自己读。
-fn from_env<T: DeserializeOwned>(json_keys: &[&str]) -> Result<T, ConfigError> {
-    Figment::new()
-        .merge(Env::prefixed(PREFIX).ignore(json_keys).split("__"))
-        .extract()
-        .map_err(|error| ConfigError::Env(error.to_string()))
-}
-
-/// 读一个装 JSON 文本的环境变量（`IRIS_SKILL__<key>`）；没设或空白返回 `None`。
-fn env_json<T: DeserializeOwned>(key: &str) -> Result<Option<T>, ConfigError> {
-    let name = format!("{PREFIX}{key}");
-    let raw = match std::env::var(&name) {
-        Ok(raw) if !raw.trim().is_empty() => raw,
-        _ => return Ok(None),
-    };
-    serde_json::from_str(raw.trim())
-        .map(Some)
-        .map_err(|error| ConfigError::Env(format!("环境变量 {name} 不是合法 JSON: {error}")))
-}
-
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct RawConfig {
     socket: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_opt_mode")]
+    #[serde(default, deserialize_with = "core::config::deserialize_opt_mode")]
     socket_mode: Option<String>,
     socket_dir: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_opt_text")]
+    #[serde(default, deserialize_with = "core::config::deserialize_opt_text")]
     socket_group: Option<String>,
     db: Option<String>,
     include_nested: Option<bool>,
@@ -299,83 +280,17 @@ struct RawRoot {
     include_hidden: bool,
 }
 
-fn deserialize_opt_mode<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Value {
-        Text(String),
-        Number(u64),
-    }
-    Ok(
-        Option::<Value>::deserialize(deserializer)?.map(|value| match value {
-            Value::Text(text) => text,
-            // 环境变量里的 `0660` 会被 figment 解析成整数 660；按十进制文本
-            // 还原，后面 `parse_octal_mode` 再把它当八进制数字解析。
-            Value::Number(number) => number.to_string(),
-        }),
-    )
-}
-
-/// 纯数字（例如数字 gid）与 `true`/`false` 会被 figment 解析成对应类型；
-/// 这里按原文本还原成字符串，避免这些合法字符串值解析失败。
-fn deserialize_opt_text<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Value {
-        Text(String),
-        Number(u64),
-        Bool(bool),
-    }
-    Ok(
-        Option::<Value>::deserialize(deserializer)?.map(|value| match value {
-            Value::Text(text) => text,
-            Value::Number(number) => number.to_string(),
-            Value::Bool(flag) => flag.to_string(),
-        }),
-    )
-}
-
-/// 解析八进制权限字符串（`"0660"`、`"0o660"`、`"660"`）；非法返回 `None`。
-pub fn parse_octal_mode(raw: &str) -> Option<u32> {
-    let text = raw.trim();
-    let digits = text
-        .strip_prefix("0o")
-        .or_else(|| text.strip_prefix("0O"))
-        .unwrap_or(text);
-    if digits.is_empty() || !digits.bytes().all(|byte| (b'0'..=b'7').contains(&byte)) {
-        return None;
-    }
-    u32::from_str_radix(digits, 8)
-        .ok()
-        .filter(|mode| *mode <= 0o7777)
-}
-
 /// 解析组名或数字 gid，返回 gid。
 pub fn resolve_group(name: &str) -> Result<u32, ConfigError> {
     let name = name.trim();
     if name.is_empty() {
         return Err(ConfigError::Invalid("socket_group 不能为空".into()));
     }
-    if let Ok(gid) = name.parse::<u32>() {
-        return Ok(gid);
-    }
     if name.contains('\0') {
         return Err(ConfigError::Invalid("socket_group 含 NUL 字符".into()));
     }
-    uzers::get_group_by_name(name)
-        .map(|group| group.gid())
+    core::config::resolve_group(name)
         .ok_or_else(|| ConfigError::Invalid(format!("socket_group 不存在: {name}")))
-}
-
-/// 展开开头的 `~`（交给 `shellexpand::tilde`，语义与 shell 一致）。
-pub fn expand_home(raw: &str) -> PathBuf {
-    PathBuf::from(shellexpand::tilde(raw).into_owned())
 }
 
 #[cfg(test)]
