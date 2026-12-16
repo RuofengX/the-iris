@@ -7,16 +7,19 @@ use std::future::Future;
 use std::sync::Arc;
 
 use base64::Engine as _;
+use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::tool::ToolCallContext;
+use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
     CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorData,
     GetSkillRequestParams, GetSkillResult, Implementation, ListResourcesResult, ListSkillsResult,
-    ListToolsResult, MetaObject, PaginatedRequestParams, ReadResourceDirectoryRequestParams,
+    MetaObject, PaginatedRequestParams, ReadResourceDirectoryRequestParams,
     ReadResourceDirectoryResult, ReadResourceRequestParams, ReadResourceResponse,
     ReadResourceResult, Resource, ResourceContents, ServerCapabilities, ServerConfig, Skill,
     SkillResource, SkillResources,
 };
 use rmcp::service::RequestContext;
-use rmcp::{RoleServer, ServerHandler};
+use rmcp::{RoleServer, ServerHandler, tool, tool_handler, tool_router};
 use serde_json::{Map, Value};
 
 use crate::library::{DirEntry, FileData, Library};
@@ -171,6 +174,48 @@ fn paginate<T: Clone>(
     Ok((items[start..end].to_vec(), next_cursor))
 }
 
+fn tool_error_response(error: &ToolError) -> CallToolResponse {
+    CallToolResponse::Complete(CallToolResult::error(vec![ContentBlock::text(
+        format_value(&error.to_json()),
+    )]))
+}
+
+/// 把 rmcp 的参数反序列化错误换回原来的 `invalid_arguments` 工具错误 JSON。
+fn normalize_deserialize_error(response: CallToolResponse) -> CallToolResponse {
+    let Some(detail) = deserialize_detail(&response) else {
+        return response;
+    };
+    tool_error_response(&ToolError::new("invalid_arguments", detail))
+}
+
+fn deserialize_detail(response: &CallToolResponse) -> Option<String> {
+    let CallToolResponse::Complete(result) = response else {
+        return None;
+    };
+    if result.is_error != Some(true) {
+        return None;
+    }
+    let text = result.content.first().and_then(ContentBlock::as_text)?;
+    text.text
+        .strip_prefix("failed to deserialize parameters: ")
+        .map(str::to_string)
+}
+
+fn value_response(result: Result<Value, ToolError>) -> CallToolResponse {
+    match result {
+        Ok(value) => CallToolResponse::Complete(CallToolResult::success(vec![ContentBlock::text(
+            format_value(&value),
+        )])),
+        Err(error) => tool_error_response(&error),
+    }
+}
+
+async fn notify_changed(context: &RequestContext<RoleServer>) {
+    if let Err(error) = context.peer.notify_resource_list_changed().await {
+        eprintln!("skill：发送 resources/list_changed 通知失败：{error}");
+    }
+}
+
 fn internal(error: ToolError) -> ErrorData {
     ErrorData::internal_error(error.message, error.details)
 }
@@ -188,6 +233,132 @@ fn read_error(error: ToolError) -> ErrorData {
     }
 }
 
+impl SkillHandler {
+    /// 当前端点工具面对应的路由：先拿全量路由，再按 `surface` 隐藏不允许的工具。
+    fn router(&self) -> ToolRouter<Self> {
+        let mut router = Self::all_router();
+        let surface = self.surface;
+        for tool in Self::all_router().list_all() {
+            if !surface.allows(tool.name.as_ref()) {
+                router.disable_route(tool.name);
+            }
+        }
+        router
+    }
+}
+
+#[tool_router(router = all_router, vis = "pub(crate)")]
+impl SkillHandler {
+    #[tool(
+        name = "skills_list",
+        description = "列出技能元数据（第 1 层渐进披露：只返回 name/description/uri/source/nested）。\n默认只列顶层技能；可选 query 做名称/描述子串过滤，source 按根别名过滤，nested=true 按需列出嵌套子技能。disable-model-invocation 的技能不返回。"
+    )]
+    async fn skills_list(
+        &self,
+        Parameters(params): Parameters<tools::SkillsListParams>,
+    ) -> CallToolResponse {
+        value_response(tools::skills_list(&self.lib, params).await)
+    }
+
+    #[tool(
+        name = "skill_load",
+        description = "按 uri 或 name 加载一个技能：返回 SKILL.md 正文（去掉 frontmatter）、元数据与支持文件清单，不预读支持文件内容。name 重名时会返回候选列表并要求改用 uri。"
+    )]
+    async fn skill_load(
+        &self,
+        Parameters(params): Parameters<tools::SkillLoadParams>,
+    ) -> CallToolResponse {
+        value_response(tools::skill_load(&self.lib, params).await)
+    }
+
+    #[tool(
+        name = "skill_read",
+        description = "读取技能目录内的一个支持文件（第 3 层按需读取）。\n路径必须相对技能目录，拒绝 ..、绝对路径与 symlink 逃逸；文本以 utf8 返回，二进制以 base64 返回。"
+    )]
+    async fn skill_read(
+        &self,
+        Parameters(params): Parameters<tools::SkillReadParams>,
+    ) -> CallToolResponse {
+        value_response(tools::skill_read(&self.lib, params).await)
+    }
+
+    #[tool(
+        name = "skill_validate",
+        description = "返回诊断：规范违规、YAML 解析问题、名称不一致、symlink/特殊文件问题等。\n规范违规只作为诊断，不阻断读取。指定 uri/name 校验单个技能；都不给时返回全局扫描诊断以及有诊断的技能汇总。"
+    )]
+    async fn skill_validate(
+        &self,
+        Parameters(params): Parameters<tools::SkillValidateParams>,
+    ) -> CallToolResponse {
+        value_response(tools::skill_validate(&self.lib, params).await)
+    }
+
+    #[tool(
+        name = "skill_create",
+        description = "在可写根（默认 ~/.agents/skills）创建新技能目录与 SKILL.md。\n需要 name 与 description；body 为 Markdown 正文；其余顶层参数或 frontmatter 对象作为额外 frontmatter 字段保留。name 必须符合规范（小写字母/数字/连字符，1-64 字符）。"
+    )]
+    async fn skill_create(
+        &self,
+        Parameters(params): Parameters<tools::SkillCreateParams>,
+        context: RequestContext<RoleServer>,
+    ) -> CallToolResponse {
+        let result = tools::skill_create(&self.lib, params).await;
+        if result.is_ok() {
+            notify_changed(&context).await;
+        }
+        value_response(result)
+    }
+
+    #[tool(
+        name = "skill_write",
+        description = "原子替换 SKILL.md，或修改正文与 frontmatter 补丁。\n必须提供 expected_digest（来自 skill_load/skill_validate 的当前摘要）做乐观并发校验，不一致时拒绝。content 为完整 SKILL.md 文本；只给 body/frontmatter_patch 时保留原有 frontmatter 未修改部分的原始文本与排版。frontmatter_patch 中值为 null 表示删除该键。\n只允许写可写根中的技能；不支持改名。"
+    )]
+    async fn skill_write(
+        &self,
+        Parameters(params): Parameters<tools::SkillWriteParams>,
+        context: RequestContext<RoleServer>,
+    ) -> CallToolResponse {
+        let result = tools::skill_write(&self.lib, params).await;
+        if result.is_ok() {
+            notify_changed(&context).await;
+        }
+        value_response(result)
+    }
+
+    #[tool(
+        name = "skill_write_file",
+        description = "向可写根中的技能写入支持文件（自动创建父目录，临时文件 + rename 原子替换）。\n路径必须相对技能目录，不能是 SKILL.md，拒绝 ..、绝对路径、symlink 与特殊文件；encoding 可选 utf8（默认）或 base64；提供 expected_digest 时校验目标文件当前摘要。"
+    )]
+    async fn skill_write_file(
+        &self,
+        Parameters(params): Parameters<tools::SkillWriteFileParams>,
+        context: RequestContext<RoleServer>,
+    ) -> CallToolResponse {
+        let result = tools::skill_write_file(&self.lib, params).await;
+        if result.is_ok() {
+            notify_changed(&context).await;
+        }
+        value_response(result)
+    }
+
+    #[tool(
+        name = "skill_delete",
+        description = "删除一个可写根中的技能目录（含嵌套子技能索引）。\n必须提供 expected_digest 匹配当前 SKILL.md 摘要；拒绝只读根与 symlink 技能目录。"
+    )]
+    async fn skill_delete(
+        &self,
+        Parameters(params): Parameters<tools::SkillDeleteParams>,
+        context: RequestContext<RoleServer>,
+    ) -> CallToolResponse {
+        let result = tools::skill_delete(&self.lib, params).await;
+        if result.is_ok() {
+            notify_changed(&context).await;
+        }
+        value_response(result)
+    }
+}
+
+#[tool_handler(router = self.router())]
 impl ServerHandler for SkillHandler {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(
@@ -201,42 +372,20 @@ impl ServerHandler for SkillHandler {
         .with_server_info(Implementation::new("skill", env!("CARGO_PKG_VERSION")))
     }
 
-    fn list_tools(
-        &self,
-        _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
-    ) -> impl Future<Output = Result<ListToolsResult, ErrorData>> + Send + '_ {
-        std::future::ready(Ok(ListToolsResult::with_all_items(
-            tools::tool_definitions_for(self.surface),
-        )))
-    }
-
-    fn call_tool(
+    async fn call_tool(
         &self,
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
-    ) -> impl Future<Output = Result<CallToolResponse, ErrorData>> + Send + '_ {
-        let lib = self.lib.clone();
-        let surface = self.surface;
-        async move {
-            let arguments = request.arguments.unwrap_or_default();
-            let result = match tools::call_for(surface, &lib, request.name.as_ref(), &arguments)
-                .await
-            {
-                Ok(output) => {
-                    if output.mutated
-                        && let Err(error) = context.peer.notify_resource_list_changed().await
-                    {
-                        eprintln!("skill：发送 resources/list_changed 通知失败：{error}");
-                    }
-                    CallToolResult::success(vec![ContentBlock::text(format_value(&output.value))])
-                }
-                Err(error) => {
-                    CallToolResult::error(vec![ContentBlock::text(format_value(&error.to_json()))])
-                }
-            };
-            Ok(CallToolResponse::Complete(result))
+    ) -> Result<CallToolResponse, ErrorData> {
+        let name = request.name.to_string();
+        let router = self.router();
+        if !router.has_route(name.as_str()) {
+            let error = ToolError::new("unknown_tool", format!("未知工具 {name}"));
+            return Ok(tool_error_response(&error));
         }
+        let tcc = ToolCallContext::new(self, request, context);
+        let response = router.call(tcc).await?;
+        Ok(normalize_deserialize_error(response))
     }
 
     fn list_skills(
@@ -400,5 +549,72 @@ impl ServerHandler for SkillHandler {
                 .with_ttl_ms(lib.config().cache_ttl_ms)
                 .with_cache_scope(CacheScope::Private))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rmcp::model::Tool;
+
+    use super::*;
+
+    fn tool<'a>(tools: &'a [Tool], name: &str) -> &'a Tool {
+        tools
+            .iter()
+            .find(|tool| tool.name == name)
+            .unwrap_or_else(|| panic!("缺少工具 {name}"))
+    }
+
+    fn required(tool: &Tool) -> Vec<&str> {
+        let mut names: Vec<&str> = tool
+            .input_schema
+            .get("required")
+            .and_then(|value| value.as_array())
+            .map(|items| items.iter().filter_map(|item| item.as_str()).collect())
+            .unwrap_or_default();
+        names.sort_unstable();
+        names
+    }
+
+    #[test]
+    fn 工具面与参数_schema_由宏生成() {
+        let tools = SkillHandler::all_router().list_all();
+        let mut names: Vec<&str> = tools.iter().map(|tool| tool.name.as_ref()).collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "skill_create",
+                "skill_delete",
+                "skill_load",
+                "skill_read",
+                "skill_validate",
+                "skill_write",
+                "skill_write_file",
+                "skills_list",
+            ]
+        );
+
+        assert_eq!(
+            required(tool(&tools, "skill_read")),
+            ["path", "uri"],
+            "skill_read 必填项"
+        );
+        let write = &tool(&tools, "skill_write").input_schema;
+        assert_eq!(required(tool(&tools, "skill_write")), ["expected_digest"]);
+        assert!(write["properties"].get("frontmatter_patch").is_some());
+        let create = &tool(&tools, "skill_create").input_schema;
+        assert_eq!(
+            required(tool(&tools, "skill_create")),
+            ["description", "name"]
+        );
+        // 其余顶层字段作为额外 frontmatter 字段保留，所以 schema 允许额外属性。
+        assert_eq!(create["additionalProperties"], true);
+        let write_file = &tool(&tools, "skill_write_file").input_schema;
+        assert_eq!(
+            required(tool(&tools, "skill_write_file")),
+            ["content", "path"]
+        );
+        assert!(write_file["properties"].get("encoding").is_some());
     }
 }

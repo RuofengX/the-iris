@@ -172,7 +172,8 @@ boxes serve
 
 工具失败统一返回 `CallToolResult::error` 文本（以「错误:」开头），参数非法会给出
 具体字段校验错误；工具参数结构使用 `deny_unknown_fields`，传入 `tenant` 等未知
-字段会直接报错。
+字段会直接报错。工具定义与参数 schema 由 rmcp 的 `#[tool]` 宏从参数结构体生成
+（`ToolRouter`），不再手写 JSON schema 与按工具名分派。
 
 ### `shell`
 
@@ -246,21 +247,26 @@ body）、容器生命周期（懒创建、复用、TTL 回收、活跃 exec 保
 Unix 套接字权限与连接前言校验、SO_PEERCRED 取对端 uid、租户授权（默认只允许
 守护进程自身 uid、允许列表校验、无权连接被关闭）、stdio 代理桥接。
 
-真实 Podman 集成测试标记为 `#[ignore]`，需要本机 rootless Podman 套接字和已预载
-的镜像（不拉取、不访问网络）。先确保 `podman.socket` 可用并预载镜像，再运行：
+真实 Podman 集成测试在 `crates/boxes/tests/podman.rs`，默认跳过（没有 Podman 环境时
+`cargo test` 不会失败），由 `IRIS_BOXES_TEST_PODMAN=1` 门控。需要本机 rootless
+Podman 套接字与本地镜像（默认不拉取）；先确保 `podman.socket` 可用并预载镜像，再
+运行：
 
 ```sh
 podman pull docker.io/library/debian:12-slim
-cargo test -p boxes -- --ignored
+IRIS_BOXES_TEST_PODMAN=1 cargo test -p boxes --test podman -- --nocapture
 
-# 指定套接字或镜像：
-BOXES_TEST_PODMAN_SOCKET=unix:///run/user/1000/podman/podman.sock \
-BOXES_TEST_IMAGE=docker.io/library/debian:12-slim \
-cargo test -p boxes -- --ignored --nocapture
+# 指定套接字/镜像，或允许按需拉取：
+IRIS_BOXES_TEST_PODMAN=1 \
+IRIS_BOXES__PODMAN_SOCKET=unix:///run/user/1000/podman/podman.sock \
+IRIS_BOXES_TEST_IMAGE=docker.io/library/alpine:3 \
+IRIS_BOXES_TEST_ALLOW_PULL=1 \
+cargo test -p boxes --test podman -- --nocapture
 ```
 
-该测试用真实容器验证前台 shell、后台会话输出与 kill、fs 读写，并在结束时删除
-容器；如果中途 panic，可能残留 `boxes-it-<pid>` 容器，需要手工 `podman rm -f`。
+该测试用真实容器验证 `podman exec` 的前台 shell（`cat`）与 `fs_write` / `fs_read`
+各一次，并在结束时停止并删除 `boxes-podman-test-<pid>` 容器、清理临时工作目录；
+如果中途 panic，可能残留容器，需要手工 `podman rm -f`。
 
 ## 复用与自研边界
 
@@ -270,9 +276,12 @@ cargo test -p boxes -- --ignored --nocapture
   `bollard` 的 exec/create/inspect/list/remove 类型；不自造模型或 Podman 客户端。
 - 配置：复用 `figment` 解析环境变量（与 core 一致的方式）；
   base64 用 `base64`，指纹用 `sha2`。
+- MCP 工具定义与参数 schema：复用 rmcp 的 `#[tool]` / `#[tool_router]` /
+  `Parameters<T>` 与 `schemars`，工具参数直接使用带 `JsonSchema`/`Deserialize` 的
+  结构体（`ShellArgs`、`fs::*Args`），不自造 schema 生成或分派。
 - 自研部分仅为项目独有编排：租户校验、容器规格与标签/指纹、生命周期与对账、
-  空闲回收、shell wrapper 与会话表、fs 路径校验、MCP 工具分发。未自造 JSON-RPC
-  服务器或终端屏幕模拟。
+  空闲回收、shell wrapper 与会话表、fs 路径校验。未自造 JSON-RPC 服务器或终端
+  屏幕模拟。
 
 ## 已知限制与待确认点
 

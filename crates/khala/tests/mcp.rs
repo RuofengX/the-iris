@@ -248,6 +248,19 @@ async fn 读端点与写端点分离且能建图编辑查询() {
     let error = result_json(&missing);
     assert_eq!(error["error"], "graph_not_found");
 
+    // 参数缺失仍是 bad_args 结构化错误（宏反序列化错误会被换回原来的错误码）。
+    let bad_args = call(&write, "create_graph", serde_json::json!({})).await;
+    assert_eq!(bad_args.is_error, Some(true));
+    let error = result_json(&bad_args);
+    assert_eq!(error["error"], "bad_args", "实际：{error}");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("goal"),
+        "实际：{error}"
+    );
+
     // 经验与方法工具也在同一套端点里。
     let exp = call(
         &write,
@@ -290,4 +303,74 @@ async fn khala_mcp_在守护进程没启动时非零退出并给出提示() {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("khala serve"), "实际：{stderr}");
+}
+
+#[test]
+fn 工具面与参数_schema_由宏生成且保持不变() {
+    fn tool<'a>(tools: &'a [rmcp::model::Tool], name: &str) -> &'a rmcp::model::Tool {
+        tools
+            .iter()
+            .find(|tool| tool.name == name)
+            .unwrap_or_else(|| panic!("缺少工具 {name}"))
+    }
+    fn required(tool: &rmcp::model::Tool) -> Vec<&str> {
+        let mut names: Vec<&str> = tool
+            .input_schema
+            .get("required")
+            .and_then(|value| value.as_array())
+            .map(|items| items.iter().filter_map(|item| item.as_str()).collect())
+            .unwrap_or_default();
+        names.sort_unstable();
+        names
+    }
+
+    let read = khala::daemon::read_tool_definitions();
+    let write = khala::daemon::write_tool_definitions();
+    assert_eq!(read.len(), 14, "读工具集合不变");
+    assert_eq!(write.len(), 24, "写工具集合不变");
+    assert!(read.iter().all(|tool| tool.name != "create_graph"));
+    assert!(write.iter().all(|tool| tool.name != "list_graphs"));
+
+    let get_graph = tool(&read, "get_graph").input_schema.clone();
+    assert_eq!(required(tool(&read, "get_graph")), ["graph"]);
+    assert_eq!(get_graph["additionalProperties"], false);
+    assert_eq!(get_graph["properties"]["graph"]["type"], "string");
+
+    assert_eq!(required(tool(&write, "create_graph")), ["goal"]);
+    let create_graph = &tool(&write, "create_graph").input_schema;
+    assert!(create_graph["properties"].get("method_id").is_some());
+    assert_eq!(create_graph["additionalProperties"], false);
+
+    let add_agent = tool(&write, "add_agent").input_schema.clone();
+    assert_eq!(
+        required(tool(&write, "add_agent")),
+        ["graph", "id", "rev", "role"]
+    );
+    assert_eq!(
+        add_agent["$defs"]["RoleArg"]["enum"],
+        serde_json::json!(["planner", "scout", "worker", "deliverer"])
+    );
+    assert_eq!(
+        required(tool(&write, "write_experience")),
+        ["answer", "question"]
+    );
+    let revise = tool(&write, "revise_node").input_schema.clone();
+    assert_eq!(
+        revise["$defs"]["ReplacementParam"]["required"],
+        serde_json::json!(["id", "agent"])
+    );
+
+    let node = khala::daemon::attempts::node_tool_definitions();
+    let mut names: Vec<&str> = node.iter().map(|tool| tool.name.as_ref()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["cancel", "fail", "submit"]);
+    assert_eq!(required(tool(&node, "submit")), ["result"]);
+    assert_eq!(required(tool(&node, "fail")), Vec::<&str>::new());
+    assert!(
+        tool(&node, "submit")
+            .input_schema
+            .get("additionalProperties")
+            .is_none(),
+        "节点端点忽略额外 graph/node 字段"
+    );
 }

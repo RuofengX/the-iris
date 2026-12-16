@@ -21,6 +21,7 @@ use std::path::{Component, Path, PathBuf};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -30,7 +31,7 @@ use crate::fs_safe::{self, FsError};
 use crate::service::TenantState;
 
 /// 读编码。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ReadEncoding {
     /// 自动：合法 UTF-8 且不含 NUL 按文本，否则 base64。
@@ -43,7 +44,7 @@ pub enum ReadEncoding {
 }
 
 /// 写编码。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum WriteEncoding {
     /// UTF-8 文本。
@@ -54,31 +55,31 @@ pub enum WriteEncoding {
 }
 
 /// `fs_read` 参数。
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReadArgs {
-    /// 相对工作目录的路径（也接受 `/workspace/...`）。
+    /// 工作目录内的相对路径
     pub path: String,
-    /// 文本为行偏移（默认 0），base64 为字节偏移。
+    /// 文本为行偏移，base64 为字节偏移，默认 0
     #[serde(default)]
     pub offset: Option<u64>,
-    /// 文本为行数，base64 为字节数；不给就读到文件末尾。
+    /// 文本为行数，base64 为字节数；不给就读到文件末尾
     #[serde(default)]
     pub limit: Option<usize>,
-    /// 编码。
+    /// 输出编码，默认 auto
     #[serde(default)]
     pub encoding: ReadEncoding,
 }
 
 /// `fs_write` 参数。
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WriteArgs {
-    /// 相对工作目录的路径。
+    /// 工作目录内的相对路径
     pub path: String,
-    /// 内容。
+    /// 要写入的内容
     pub content: String,
-    /// 内容编码。
+    /// content 编码，默认 utf8
     #[serde(default)]
     pub encoding: WriteEncoding,
 }
@@ -88,58 +89,58 @@ fn default_list_path() -> String {
 }
 
 /// `fs_list` 参数。
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ListArgs {
-    /// 相对工作目录的目录路径，默认当前根目录。
+    /// 目录相对路径，默认 .
     #[serde(default = "default_list_path")]
     pub path: String,
-    /// 是否递归列举。
+    /// 是否递归列举，默认 false
     #[serde(default)]
     pub recursive: bool,
-    /// 递归深度；不给就遍历所有层级，`recursive=false` 时固定只列一层。
+    /// 递归深度；不给就遍历全部层级
     #[serde(default)]
     pub max_depth: Option<usize>,
 }
 
 /// `fs_stat` 参数。
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StatArgs {
-    /// 相对工作目录的路径。
+    /// 工作目录内的相对路径
     pub path: String,
 }
 
 /// `fs_mkdir` 参数。
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MkdirArgs {
-    /// 相对工作目录的目录路径（自动建父目录）。
+    /// 目录相对路径
     pub path: String,
 }
 
 /// `fs_remove` 参数。
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RemoveArgs {
-    /// 相对工作目录的路径。
+    /// 要删除的相对路径
     pub path: String,
-    /// 删除非空目录时必须为 true。
+    /// 递归删除目录，默认 false
     #[serde(default)]
     pub recursive: bool,
 }
 
 /// `fs_edit` 参数。
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EditArgs {
-    /// 相对工作目录的文件路径。
+    /// 文件相对路径
     pub path: String,
-    /// 要被替换的文本。
+    /// 要替换的文本
     pub old_string: String,
-    /// 替换后的文本。
+    /// 替换后的文本
     pub new_string: String,
-    /// 替换全部出现，默认只允许唯一匹配。
+    /// 替换全部出现，默认 false
     #[serde(default)]
     pub replace_all: bool,
 }

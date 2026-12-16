@@ -38,6 +38,8 @@ http = "1"
 serde = { version = "1", features = ["derive"] }
 toml = "0.9"
 serde_json = "1"
+# rmcp 的 Parameters<T> 与 #[tool] 宏用 JsonSchema 生成工具参数 schema。
+schemars = "1"
 sha2 = "0.10"
 thiserror = "2"
 futures = "0.3"

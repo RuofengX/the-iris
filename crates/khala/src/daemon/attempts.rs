@@ -19,16 +19,21 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
+use rmcp::handler::server::tool::ToolCallContext;
+use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+    CallToolRequestParams, CallToolResponse, CallToolResult, Implementation, JsonObject,
+    ServerCapabilities, ServerConfig, Tool,
 };
 use rmcp::service::RequestContext;
-use rmcp::{ErrorData, RoleServer, ServerHandler};
-use serde_json::{Map, Value, json};
+use rmcp::{ErrorData, RoleServer, ServerHandler, tool, tool_handler, tool_router};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::{Value, json};
 
-use super::args::{arg_str, opt_str, parse_usage};
+use super::args::parse_usage;
 use super::error::OpError;
+use super::mcp::tool_result;
 use super::serve_unix;
 use super::session::GraphHandle;
 use crate::graph::{Actor, AttemptBinder, AttemptGrant, AttemptScope, Role, WriteOp};
@@ -294,6 +299,38 @@ impl AttemptBinder for NodeScoper {
     }
 }
 
+/// `submit` 参数。
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct NodeSubmitParams {
+    /// 节点结果文本
+    pub result: String,
+    /// 可选的模型用量
+    #[serde(default)]
+    pub usage: Option<JsonObject>,
+}
+
+/// `fail` 参数。
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct NodeFailParams {
+    /// 失败说明
+    #[serde(default)]
+    pub note: Option<String>,
+    /// 可选的模型用量
+    #[serde(default)]
+    pub usage: Option<JsonObject>,
+}
+
+/// `cancel` 参数。
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct NodeCancelParams {
+    /// 取消说明
+    #[serde(default)]
+    pub note: Option<String>,
+    /// 可选的模型用量
+    #[serde(default)]
+    pub usage: Option<JsonObject>,
+}
+
 /// 节点作用域的 MCP 服务端：工具面只包含 `submit` / `fail` / `cancel`。
 #[derive(Clone)]
 pub struct NodeScopedHandler {
@@ -306,148 +343,28 @@ impl NodeScopedHandler {
     pub fn new(registry: Arc<AttemptRegistry>, token: String) -> Self {
         Self { registry, token }
     }
-}
 
-fn schema(value: Value) -> Arc<Map<String, Value>> {
-    Arc::new(value.as_object().cloned().unwrap_or_default())
+    fn active(&self) -> Result<ActiveAttempt, OpError> {
+        self.registry
+            .scope(&self.token)
+            .ok_or_else(|| OpError::AttemptInvalid("凭据已失效或不是活动尝试".to_string()))
+    }
 }
 
 /// 节点作用域工具定义。
 pub fn node_tool_definitions() -> Vec<Tool> {
-    vec![
-        Tool::new(
-            NODE_TOOL_SUBMIT,
-            "提交本次节点尝试的结果。凭据已绑定到当前图、节点与尝试，不需要也不能指定节点或图；只允许提交属于本次尝试的结果。result 是要写回图的最终结果文本；usage 可选，格式同 rig 的用量对象。",
-            schema(json!({
-                "type": "object",
-                "properties": {
-                    "result": {"type": "string", "description": "节点结果文本"},
-                    "usage": {"type": "object", "description": "可选的模型用量"}
-                },
-                "required": ["result"]
-            })),
-        ),
-        Tool::new(
-            NODE_TOOL_FAIL,
-            "把本次节点尝试标记为失败。凭据已绑定到当前图、节点与尝试，只能影响本次尝试自己的节点。note 写失败原因；usage 可选。",
-            schema(json!({
-                "type": "object",
-                "properties": {
-                    "note": {"type": "string", "description": "失败说明"},
-                    "usage": {"type": "object", "description": "可选的模型用量"}
-                }
-            })),
-        ),
-        Tool::new(
-            NODE_TOOL_CANCEL,
-            "取消本次节点尝试。凭据已绑定到当前图、节点与尝试，只能取消本次尝试自己的节点；同时请求取消远端 A2A 任务。note 写取消原因；usage 可选。",
-            schema(json!({
-                "type": "object",
-                "properties": {
-                    "note": {"type": "string", "description": "取消说明"},
-                    "usage": {"type": "object", "description": "可选的模型用量"}
-                }
-            })),
-        ),
-    ]
+    NodeScopedHandler::tool_router().list_all()
 }
 
-impl ServerHandler for NodeScopedHandler {
-    fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("khala-node", env!("CARGO_PKG_VERSION")))
-    }
-
-    fn list_tools(
-        &self,
-        _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
-    ) -> impl Future<Output = Result<ListToolsResult, ErrorData>> + Send + '_ {
-        std::future::ready(Ok(ListToolsResult::with_all_items(node_tool_definitions())))
-    }
-
-    fn call_tool(
-        &self,
-        request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
-    ) -> impl Future<Output = Result<CallToolResponse, ErrorData>> + Send + '_ {
-        let registry = self.registry.clone();
-        let token = self.token.clone();
-        async move {
-            let arguments = request.arguments.unwrap_or_default();
-            let result =
-                match call_node_tool(&registry, &token, request.name.as_ref(), &arguments).await {
-                    Ok(value) => CallToolResult::success(vec![ContentBlock::text(
-                        serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string()),
-                    )]),
-                    Err(error) => CallToolResult::error(vec![ContentBlock::text(
-                        serde_json::to_string_pretty(&error.to_json())
-                            .unwrap_or_else(|_| error.to_string()),
-                    )]),
-                };
-            Ok(CallToolResponse::Complete(result))
-        }
-    }
-}
-
-/// 执行节点作用域工具调用。
-///
-/// 目标节点与图全部来自 token 解析出的活动尝试，参数里的任何图/节点字段都
-/// 不会生效。
-pub async fn call_node_tool(
-    registry: &AttemptRegistry,
-    token: &str,
-    tool: &str,
-    args: &Map<String, Value>,
+async fn apply(
+    active: ActiveAttempt,
+    op: WriteOp,
+    status: &'static str,
+    cancel: bool,
 ) -> Result<Value, OpError> {
-    let active = registry
-        .scope(token)
-        .ok_or_else(|| OpError::AttemptInvalid("凭据已失效或不是活动尝试".to_string()))?;
-    let (op, status) = match tool {
-        NODE_TOOL_SUBMIT => {
-            let result = arg_str(args, "result")?.to_string();
-            let usage = parse_usage(args.get("usage"))?;
-            (
-                WriteOp::Submit {
-                    node: active.node_id.clone(),
-                    result,
-                    usage,
-                    expected_attempt: Some(active.attempt),
-                },
-                "done",
-            )
-        }
-        NODE_TOOL_FAIL => {
-            let note = opt_str(args, "note")?.unwrap_or("").to_string();
-            let usage = parse_usage(args.get("usage"))?;
-            (
-                WriteOp::Fail {
-                    node: active.node_id.clone(),
-                    note,
-                    usage,
-                    expected_attempt: Some(active.attempt),
-                },
-                "failed",
-            )
-        }
-        NODE_TOOL_CANCEL => {
-            let note = opt_str(args, "note")?.unwrap_or("").to_string();
-            let usage = parse_usage(args.get("usage"))?;
-            (
-                WriteOp::Cancel {
-                    node: active.node_id.clone(),
-                    note,
-                    usage,
-                    expected_attempt: Some(active.attempt),
-                },
-                "cancelled",
-            )
-        }
-        other => return Err(OpError::UnknownTool(other.to_string())),
-    };
     let actor = Actor::node(active.agent_id.clone(), active.role, active.node_id.clone());
     let applied = active.handle.write_current(&actor, op).await?;
-    if tool == NODE_TOOL_CANCEL {
+    if cancel {
         active.cancel.cancel();
     }
     Ok(json!({
@@ -456,4 +373,91 @@ pub async fn call_node_tool(
         "status": status,
         "rev": applied.rev,
     }))
+}
+
+#[tool_router]
+impl NodeScopedHandler {
+    #[tool(
+        name = "submit",
+        description = "提交本次节点尝试的结果。凭据已绑定到当前图、节点与尝试，不需要也不能指定节点或图；只允许提交属于本次尝试的结果。result 是要写回图的最终结果文本；usage 可选，格式同 rig 的用量对象。"
+    )]
+    async fn submit(&self, Parameters(params): Parameters<NodeSubmitParams>) -> CallToolResult {
+        let result = async {
+            let active = self.active()?;
+            let usage = parse_usage(params.usage.as_ref())?;
+            let op = WriteOp::Submit {
+                node: active.node_id.clone(),
+                result: params.result,
+                usage,
+                expected_attempt: Some(active.attempt),
+            };
+            apply(active, op, "done", false).await
+        }
+        .await;
+        tool_result(result)
+    }
+
+    #[tool(
+        name = "fail",
+        description = "把本次节点尝试标记为失败。凭据已绑定到当前图、节点与尝试，只能影响本次尝试自己的节点。note 写失败原因；usage 可选。"
+    )]
+    async fn fail(&self, Parameters(params): Parameters<NodeFailParams>) -> CallToolResult {
+        let result = async {
+            let active = self.active()?;
+            let usage = parse_usage(params.usage.as_ref())?;
+            let op = WriteOp::Fail {
+                node: active.node_id.clone(),
+                note: params.note.unwrap_or_default(),
+                usage,
+                expected_attempt: Some(active.attempt),
+            };
+            apply(active, op, "failed", false).await
+        }
+        .await;
+        tool_result(result)
+    }
+
+    #[tool(
+        name = "cancel",
+        description = "取消本次节点尝试。凭据已绑定到当前图、节点与尝试，只能取消本次尝试自己的节点；同时请求取消远端 A2A 任务。note 写取消原因；usage 可选。"
+    )]
+    async fn cancel(&self, Parameters(params): Parameters<NodeCancelParams>) -> CallToolResult {
+        let result = async {
+            let active = self.active()?;
+            let usage = parse_usage(params.usage.as_ref())?;
+            let op = WriteOp::Cancel {
+                node: active.node_id.clone(),
+                note: params.note.unwrap_or_default(),
+                usage,
+                expected_attempt: Some(active.attempt),
+            };
+            apply(active, op, "cancelled", true).await
+        }
+        .await;
+        tool_result(result)
+    }
+}
+
+#[tool_handler(router = Self::tool_router())]
+impl ServerHandler for NodeScopedHandler {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("khala-node", env!("CARGO_PKG_VERSION")))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let name = request.name.to_string();
+        let router = Self::tool_router();
+        if !router.has_route(name.as_str()) {
+            let result = tool_result(Err(OpError::UnknownTool(name)));
+            return Ok(CallToolResponse::Complete(result));
+        }
+        let tcc = ToolCallContext::new(self, request, context);
+        let response = router.call(tcc).await?;
+        Ok(super::mcp::normalize_deserialize_error(response))
+    }
 }

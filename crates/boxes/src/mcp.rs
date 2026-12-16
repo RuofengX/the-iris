@@ -4,17 +4,16 @@
 //! 绑定租户的容器与工作目录。工具失败返回 `CallToolResult::error` 文本，不抛
 //! JSON-RPC 协议错误。
 
-use std::future::Future;
 use std::sync::Arc;
 
+use rmcp::handler::server::tool::ToolCallContext;
+use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+    ServerCapabilities, ServerConfig, Tool,
 };
 use rmcp::service::RequestContext;
-use rmcp::{ErrorData, RoleServer, ServerHandler};
-use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
+use rmcp::{ErrorData, RoleServer, ServerHandler, tool, tool_handler, tool_router};
 
 use crate::fs;
 use crate::service::Service;
@@ -64,261 +63,159 @@ impl BoxesHandler {
     }
 }
 
-fn schema(value: Value) -> Arc<serde_json::Map<String, Value>> {
-    Arc::new(value.as_object().cloned().unwrap_or_default())
+/// 工具错误统一前缀。
+pub(crate) fn tool_error(error: impl std::fmt::Display) -> String {
+    format!("错误: {error}")
 }
 
-/// 工具定义。
+/// 工具定义：直接取 rmcp 宏生成的工具路由。
 pub fn tool_definitions() -> Vec<Tool> {
-    vec![
-        Tool::new(
-            TOOL_SHELL,
-            "在租户沙盒容器内执行 shell 命令并管理会话，工作目录 /workspace。\
-action=run 启动命令，默认后台运行并立即返回会话名；mode=foreground 等待结束（timeout_secs，默认不限，0 也不限），返回退出码与 stdout/stderr。\
-action=output 读会话输出尾部（lines 不给则返回全部）；action=send 写标准输入（raw=true 不自动补换行）；action=kill 结束会话；action=list 列出会话。",
-            schema(json!({
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["run", "output", "send", "kill", "list"],
-                        "description": "动作"
-                    },
-                    "command": {
-                        "type": "string",
-                        "description": "action=run 时要执行的命令"
-                    },
-                    "mode": {
-                        "type": "string",
-                        "enum": ["background", "foreground"],
-                        "description": "运行模式，默认 background（立即返回）"
-                    },
-                    "session": {
-                        "type": "string",
-                        "description": "后台会话名，默认 default；只允许字母、数字、下划线、连字符和点"
-                    },
-                    "timeout_secs": {
-                        "type": "integer",
-                        "description": "foreground 等待上限，秒；0 或不给表示不限"
-                    },
-                    "input": {
-                        "type": "string",
-                        "description": "action=send 要写入标准输入的内容"
-                    },
-                    "raw": {
-                        "type": "boolean",
-                        "description": "action=send 时按原样写入，不自动补换行"
-                    },
-                    "lines": {
-                        "type": "integer",
-                        "description": "action=output 取最后多少行，不给则返回全部"
-                    }
-                },
-                "required": ["action"]
-            })),
-        ),
-        Tool::new(
-            TOOL_FS_READ,
-            "读取工作目录 /workspace 内的文件（path 为相对路径，也接受 /workspace/...）。\
-文本按行返回（offset 行偏移，默认 0；limit 行数，不给就读到文件末尾）；二进制内容自动用 base64 返回（offset/limit 为字节），也可显式指定 encoding。\
-不能读工作目录外的路径，符号链接逃逸会被拒绝。",
-            schema(json!({
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "工作目录内的相对路径"},
-                    "offset": {"type": "integer", "description": "文本为行偏移，base64 为字节偏移，默认 0"},
-                    "limit": {"type": "integer", "description": "文本为行数，base64 为字节数；不给就读到文件末尾"},
-                    "encoding": {
-                        "type": "string",
-                        "enum": ["auto", "text", "base64"],
-                        "description": "输出编码，默认 auto"
-                    }
-                },
-                "required": ["path"]
-            })),
-        ),
-        Tool::new(
-            TOOL_FS_WRITE,
-            "写入工作目录 /workspace 内的文件（path 为相对路径，自动创建父目录）。\
-content 默认按 UTF-8 文本写入；encoding=base64 时写入 base64 解码后的二进制。\
-不能写符号链接或工作目录外路径。",
-            schema(json!({
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "工作目录内的相对路径"},
-                    "content": {"type": "string", "description": "要写入的内容"},
-                    "encoding": {
-                        "type": "string",
-                        "enum": ["utf8", "base64"],
-                        "description": "content 编码，默认 utf8"
-                    }
-                },
-                "required": ["path", "content"]
-            })),
-        ),
-        Tool::new(
-            TOOL_FS_LIST,
-            "列出工作目录 /workspace 内的目录内容（path 默认根目录）。\
-recursive=false 只列一层；recursive=true 默认遍历全部层级，可用 max_depth 指定。\
-不跟随符号链接。",
-            schema(json!({
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "目录相对路径，默认 ."},
-                    "recursive": {"type": "boolean", "description": "是否递归列举，默认 false"},
-                    "max_depth": {"type": "integer", "description": "递归深度；不给就遍历全部层级"}
-                }
-            })),
-        ),
-        Tool::new(
-            TOOL_FS_STAT,
-            "查看工作目录 /workspace 内路径的元数据（类型、大小、是否符号链接）。\
-不能访问工作目录外的路径。",
-            schema(json!({
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "工作目录内的相对路径"}
-                },
-                "required": ["path"]
-            })),
-        ),
-        Tool::new(
-            TOOL_FS_MKDIR,
-            "在工作目录 /workspace 内创建目录（自动创建父目录，已存在时返回 created=false）。",
-            schema(json!({
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "目录相对路径"}
-                },
-                "required": ["path"]
-            })),
-        ),
-        Tool::new(
-            TOOL_FS_REMOVE,
-            "删除工作目录 /workspace 内的文件或目录。\
-删除非空目录需要 recursive=true；不能删除工作目录本身，符号链接只删链接本身。",
-            schema(json!({
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "要删除的相对路径"},
-                    "recursive": {"type": "boolean", "description": "递归删除目录，默认 false"}
-                },
-                "required": ["path"]
-            })),
-        ),
-        Tool::new(
-            TOOL_FS_EDIT,
-            "编辑工作目录 /workspace 内的 UTF-8 文本文件：把 old_string 替换为 new_string。\
-默认要求 old_string 恰好出现一次，否则报错；replace_all=true 时替换全部。",
-            schema(json!({
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "文件相对路径"},
-                    "old_string": {"type": "string", "description": "要替换的文本"},
-                    "new_string": {"type": "string", "description": "替换后的文本"},
-                    "replace_all": {"type": "boolean", "description": "替换全部出现，默认 false"}
-                },
-                "required": ["path", "old_string", "new_string"]
-            })),
-        ),
-    ]
+    BoxesHandler::tool_router().list_all()
 }
 
-fn parse_args<T: DeserializeOwned>(value: &Value) -> Result<T, String> {
-    serde_json::from_value(value.clone()).map_err(|error| error.to_string())
-}
+#[tool_router]
+impl BoxesHandler {
+    async fn tenant_state(&self) -> Result<Arc<crate::service::TenantState>, String> {
+        self.service
+            .ensure_ready(&self.tenant)
+            .await
+            .map_err(tool_error)
+    }
 
-async fn dispatch(
-    service: &Arc<Service>,
-    tenant: &str,
-    name: &str,
-    arguments: Value,
-) -> Result<String, String> {
-    match name {
-        TOOL_SHELL => {
-            let args: shell::ShellArgs =
-                parse_args(&arguments).map_err(|error| format!("shell 参数不合法: {error}"))?;
-            let state = service.ensure_ready(tenant).await?;
-            shell::execute(service, &state, args).await
-        }
-        TOOL_FS_READ => {
-            let args: fs::ReadArgs =
-                parse_args(&arguments).map_err(|error| format!("fs_read 参数不合法: {error}"))?;
-            let state = service.ensure_ready(tenant).await?;
-            fs::read(&state, args).await
-        }
-        TOOL_FS_WRITE => {
-            let args: fs::WriteArgs =
-                parse_args(&arguments).map_err(|error| format!("fs_write 参数不合法: {error}"))?;
-            let state = service.ensure_ready(tenant).await?;
-            fs::write(&state, args).await
-        }
-        TOOL_FS_LIST => {
-            let args: fs::ListArgs =
-                parse_args(&arguments).map_err(|error| format!("fs_list 参数不合法: {error}"))?;
-            let state = service.ensure_ready(tenant).await?;
-            fs::list(&state, args).await
-        }
-        TOOL_FS_STAT => {
-            let args: fs::StatArgs =
-                parse_args(&arguments).map_err(|error| format!("fs_stat 参数不合法: {error}"))?;
-            let state = service.ensure_ready(tenant).await?;
-            fs::stat(&state, args).await
-        }
-        TOOL_FS_MKDIR => {
-            let args: fs::MkdirArgs =
-                parse_args(&arguments).map_err(|error| format!("fs_mkdir 参数不合法: {error}"))?;
-            let state = service.ensure_ready(tenant).await?;
-            fs::mkdir(&state, args).await
-        }
-        TOOL_FS_REMOVE => {
-            let args: fs::RemoveArgs =
-                parse_args(&arguments).map_err(|error| format!("fs_remove 参数不合法: {error}"))?;
-            let state = service.ensure_ready(tenant).await?;
-            fs::remove(&state, args).await
-        }
-        TOOL_FS_EDIT => {
-            let args: fs::EditArgs =
-                parse_args(&arguments).map_err(|error| format!("fs_edit 参数不合法: {error}"))?;
-            let state = service.ensure_ready(tenant).await?;
-            fs::edit(&state, args).await
-        }
-        other => Err(format!("未知工具: {other}")),
+    #[tool(
+        name = "shell",
+        description = "在租户沙盒容器内执行 shell 命令并管理会话，工作目录 /workspace。action=run 启动命令，默认后台运行并立即返回会话名；mode=foreground 等待结束（timeout_secs，默认不限，0 也不限），返回退出码与 stdout/stderr。action=output 读会话输出尾部（lines 不给则返回全部）；action=send 写标准输入（raw=true 不自动补换行）；action=kill 结束会话；action=list 列出会话。"
+    )]
+    async fn shell(
+        &self,
+        Parameters(args): Parameters<shell::ShellArgs>,
+    ) -> Result<String, String> {
+        let state = self.tenant_state().await?;
+        crate::shell::execute(&self.service, &state, args)
+            .await
+            .map_err(tool_error)
+    }
+
+    #[tool(
+        name = "fs_read",
+        description = "读取工作目录 /workspace 内的文件（path 为相对路径，也接受 /workspace/...）。文本按行返回（offset 行偏移，默认 0；limit 行数，不给就读到文件末尾）；二进制内容自动用 base64 返回（offset/limit 为字节），也可显式指定 encoding。不能读工作目录外的路径，符号链接逃逸会被拒绝。"
+    )]
+    async fn fs_read(&self, Parameters(args): Parameters<fs::ReadArgs>) -> Result<String, String> {
+        let state = self.tenant_state().await?;
+        crate::fs::read(&state, args).await.map_err(tool_error)
+    }
+
+    #[tool(
+        name = "fs_write",
+        description = "写入工作目录 /workspace 内的文件（path 为相对路径，自动创建父目录）。content 默认按 UTF-8 文本写入；encoding=base64 时写入 base64 解码后的二进制。不能写符号链接或工作目录外路径。"
+    )]
+    async fn fs_write(
+        &self,
+        Parameters(args): Parameters<fs::WriteArgs>,
+    ) -> Result<String, String> {
+        let state = self.tenant_state().await?;
+        crate::fs::write(&state, args).await.map_err(tool_error)
+    }
+
+    #[tool(
+        name = "fs_list",
+        description = "列出工作目录 /workspace 内的目录内容（path 默认根目录）。recursive=false 只列一层；recursive=true 默认遍历全部层级，可用 max_depth 指定。不跟随符号链接。"
+    )]
+    async fn fs_list(&self, Parameters(args): Parameters<fs::ListArgs>) -> Result<String, String> {
+        let state = self.tenant_state().await?;
+        crate::fs::list(&state, args).await.map_err(tool_error)
+    }
+
+    #[tool(
+        name = "fs_stat",
+        description = "查看工作目录 /workspace 内路径的元数据（类型、大小、是否符号链接）。不能访问工作目录外的路径。"
+    )]
+    async fn fs_stat(&self, Parameters(args): Parameters<fs::StatArgs>) -> Result<String, String> {
+        let state = self.tenant_state().await?;
+        crate::fs::stat(&state, args).await.map_err(tool_error)
+    }
+
+    #[tool(
+        name = "fs_mkdir",
+        description = "在工作目录 /workspace 内创建目录（自动创建父目录，已存在时返回 created=false）。"
+    )]
+    async fn fs_mkdir(
+        &self,
+        Parameters(args): Parameters<fs::MkdirArgs>,
+    ) -> Result<String, String> {
+        let state = self.tenant_state().await?;
+        crate::fs::mkdir(&state, args).await.map_err(tool_error)
+    }
+
+    #[tool(
+        name = "fs_remove",
+        description = "删除工作目录 /workspace 内的文件或目录。删除非空目录需要 recursive=true；不能删除工作目录本身，符号链接只删链接本身。"
+    )]
+    async fn fs_remove(
+        &self,
+        Parameters(args): Parameters<fs::RemoveArgs>,
+    ) -> Result<String, String> {
+        let state = self.tenant_state().await?;
+        crate::fs::remove(&state, args).await.map_err(tool_error)
+    }
+
+    #[tool(
+        name = "fs_edit",
+        description = "编辑工作目录 /workspace 内的 UTF-8 文本文件：把 old_string 替换为 new_string。默认要求 old_string 恰好出现一次，否则报错；replace_all=true 时替换全部。"
+    )]
+    async fn fs_edit(&self, Parameters(args): Parameters<fs::EditArgs>) -> Result<String, String> {
+        let state = self.tenant_state().await?;
+        crate::fs::edit(&state, args).await.map_err(tool_error)
     }
 }
 
+#[tool_handler(router = Self::tool_router())]
 impl ServerHandler for BoxesHandler {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("boxes", env!("CARGO_PKG_VERSION")))
     }
 
-    fn list_tools(
-        &self,
-        _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
-    ) -> impl Future<Output = Result<ListToolsResult, ErrorData>> + Send + '_ {
-        std::future::ready(Ok(ListToolsResult::with_all_items(tool_definitions())))
-    }
-
-    fn call_tool(
+    async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
-    ) -> impl Future<Output = Result<CallToolResponse, ErrorData>> + Send + '_ {
-        let service = Arc::clone(&self.service);
-        let tenant = self.tenant.clone();
-        async move {
-            let arguments = Value::Object(request.arguments.unwrap_or_default());
-            let result = match dispatch(&service, &tenant, request.name.as_ref(), arguments).await {
-                Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
-                Err(error) => {
-                    CallToolResult::error(vec![ContentBlock::text(format!("错误: {error}"))])
-                }
-            };
-            Ok(CallToolResponse::Complete(result))
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let name = request.name.to_string();
+        let router = Self::tool_router();
+        if !router.has_route(name.as_str()) {
+            let result = CallToolResult::error(vec![ContentBlock::text(tool_error(format!(
+                "未知工具: {name}"
+            )))]);
+            return Ok(CallToolResponse::Complete(result));
         }
+        let tcc = ToolCallContext::new(self, request, context);
+        let response = router.call(tcc).await?;
+        Ok(normalize_deserialize_error(&name, response))
     }
+}
+
+/// 把 rmcp 的参数反序列化错误换回本服务原来的「错误: <工具名> 参数不合法: ...」文本。
+fn normalize_deserialize_error(tool: &str, response: CallToolResponse) -> CallToolResponse {
+    let Some(detail) = deserialize_detail(&response) else {
+        return response;
+    };
+    CallToolResponse::Complete(CallToolResult::error(vec![ContentBlock::text(format!(
+        "错误: {tool} 参数不合法: {detail}"
+    ))]))
+}
+
+fn deserialize_detail(response: &CallToolResponse) -> Option<String> {
+    let CallToolResponse::Complete(result) = response else {
+        return None;
+    };
+    if result.is_error != Some(true) {
+        return None;
+    }
+    let text = result.content.first().and_then(ContentBlock::as_text)?;
+    text.text
+        .strip_prefix("failed to deserialize parameters: ")
+        .map(str::to_string)
 }
 
 #[cfg(test)]
@@ -556,5 +453,140 @@ mod tests {
         let service =
             Arc::new(Service::new(test_config(&dir), Arc::new(MockBackend::new())).unwrap());
         assert!(BoxesHandler::new(service, "../bad").is_err());
+    }
+
+    /// 真实 rootless Podman 的 MCP 端到端测试：经工具路由器跑一次 `shell` 与
+    /// 一次 `fs_write` + `fs_read`。默认忽略；手工运行方式：
+    ///
+    /// ```sh
+    /// podman pull docker.io/library/debian:12-slim
+    /// cargo test -p boxes -- --ignored 真实_podman_mcp_端到端
+    ///
+    /// # 指定套接字或镜像：
+    /// BOXES_TEST_PODMAN_SOCKET=unix:///run/user/1000/podman/podman.sock \
+    /// BOXES_TEST_IMAGE=docker.io/library/debian:12-slim \
+    /// cargo test -p boxes -- --ignored 真实_podman_mcp_端到端 --nocapture
+    /// ```
+    #[tokio::test]
+    #[ignore = "需要本机 rootless Podman socket 与本地镜像；用法见 crates/boxes/README.md"]
+    async fn 真实_podman_mcp_端到端() {
+        use crate::backend::ContainerBackend;
+        use crate::backend::podman::PodmanBackend;
+        use crate::config::{Config, default_podman_socket};
+        use crate::tenant::container_name;
+
+        let dir = TempDir::new("podman-mcp-it");
+        let socket =
+            std::env::var("BOXES_TEST_PODMAN_SOCKET").unwrap_or_else(|_| default_podman_socket());
+        let image = std::env::var("BOXES_TEST_IMAGE")
+            .unwrap_or_else(|_| "docker.io/library/debian:12-slim".to_string());
+        let config = Config {
+            podman_socket: socket,
+            image,
+            allow_image_pull: false,
+            workspace_root: dir.0.join("workspaces").to_string_lossy().into_owned(),
+            socket_path: dir.0.join("boxes.sock").to_string_lossy().into_owned(),
+            idle_ttl_secs: 60,
+            ..Config::default()
+        };
+        config.validate().unwrap();
+        let backend = Arc::new(
+            PodmanBackend::connect(config.podman_socket(), config.podman_timeout_secs)
+                .await
+                .expect("连接 rootless Podman 失败：请先启用 podman.socket 并预载镜像"),
+        );
+        let service = Arc::new(Service::new(config, backend.clone()).unwrap());
+        let tenant = format!("it-{}", std::process::id());
+        let client = connect(service, &tenant).await;
+
+        let result = call(
+            &client,
+            TOOL_SHELL,
+            json!({
+                "action": "run",
+                "command": "echo boxes-mcp-it",
+                "mode": "foreground",
+                "timeout_secs": 30
+            }),
+        )
+        .await;
+        assert!(!is_error(&result), "实际: {}", text(&result));
+        let output = text(&result);
+        assert!(output.contains("boxes-mcp-it"), "实际: {output}");
+        assert!(output.contains("退出码: 0"), "实际: {output}");
+
+        let result = call(
+            &client,
+            TOOL_FS_WRITE,
+            json!({"path": "it/note.txt", "content": "hello podman mcp"}),
+        )
+        .await;
+        assert!(!is_error(&result), "实际: {}", text(&result));
+
+        let result = call(&client, TOOL_FS_READ, json!({"path": "it/note.txt"})).await;
+        assert!(!is_error(&result), "实际: {}", text(&result));
+        let value: Value = serde_json::from_str(&text(&result)).unwrap();
+        assert_eq!(value["content"], "hello podman mcp");
+
+        client.cancel().await.unwrap();
+        let _ = backend.remove_container(&container_name(&tenant)).await;
+    }
+}
+
+#[cfg(test)]
+mod schema_tests {
+    use super::*;
+
+    fn tool<'a>(tools: &'a [Tool], name: &str) -> &'a Tool {
+        tools
+            .iter()
+            .find(|tool| tool.name == name)
+            .unwrap_or_else(|| panic!("缺少工具 {name}"))
+    }
+
+    fn required(tool: &Tool) -> Vec<&str> {
+        let mut names: Vec<&str> = tool
+            .input_schema
+            .get("required")
+            .and_then(|value| value.as_array())
+            .map(|items| items.iter().filter_map(|item| item.as_str()).collect())
+            .unwrap_or_default();
+        names.sort_unstable();
+        names
+    }
+
+    #[test]
+    fn 参数_schema_由宏生成且必填项正确() {
+        let tools = tool_definitions();
+        let mut names: Vec<&str> = tools.iter().map(|tool| tool.name.as_ref()).collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "fs_edit",
+                "fs_list",
+                "fs_mkdir",
+                "fs_read",
+                "fs_remove",
+                "fs_stat",
+                "fs_write",
+                "shell",
+            ]
+        );
+
+        let shell = &tool(&tools, TOOL_SHELL).input_schema;
+        assert_eq!(required(tool(&tools, TOOL_SHELL)), ["action"]);
+        assert_eq!(shell["additionalProperties"], false);
+        assert!(shell["properties"].get("timeout_secs").is_some());
+        assert_eq!(required(tool(&tools, TOOL_FS_READ)), ["path"]);
+        assert_eq!(required(tool(&tools, TOOL_FS_WRITE)), ["content", "path"]);
+        assert_eq!(
+            required(tool(&tools, TOOL_FS_EDIT)),
+            ["new_string", "old_string", "path"]
+        );
+        assert_eq!(
+            tool(&tools, TOOL_FS_EDIT).input_schema["additionalProperties"],
+            false
+        );
     }
 }

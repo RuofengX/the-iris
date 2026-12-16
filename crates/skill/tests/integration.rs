@@ -8,9 +8,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use base64::Engine as _;
 use rmcp::ClientHandler;
 use rmcp::model::{
-    CallToolRequestParams, ClientCapabilities, ClientConfig, ContentBlock, GetSkillRequestParams,
-    Implementation, PaginatedRequestParams, ReadResourceDirectoryRequestParams,
-    ReadResourceRequestParams, ResourceContents, SkillResources,
+    CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig, ContentBlock,
+    GetSkillRequestParams, Implementation, PaginatedRequestParams,
+    ReadResourceDirectoryRequestParams, ReadResourceRequestParams, ResourceContents,
+    SkillResources,
 };
 use rmcp::service::{NotificationContext, RunningService, ServiceExt};
 use rmcp::transport::async_rw::AsyncRwTransport;
@@ -20,7 +21,7 @@ use skill::Library;
 use skill::config::{Config, Root};
 use skill::daemon::SkillHandler;
 use skill::model::ToolError;
-use skill::tools::{self, ToolSurface};
+use skill::tools::ToolSurface;
 
 static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
 
@@ -94,20 +95,43 @@ async fn make_library(config: Config) -> Library {
     lib
 }
 
+fn result_text(result: &CallToolResult) -> String {
+    result
+        .content
+        .first()
+        .and_then(ContentBlock::as_text)
+        .map(|text| text.text.clone())
+        .unwrap_or_default()
+}
+
+async fn call_tool_result(lib: &Library, tool: &str, args: Value) -> CallToolResult {
+    let (client, server) = connect_mcp(Arc::new(lib.clone())).await;
+    let arguments = args.as_object().cloned().unwrap_or_default();
+    let result = client
+        .peer()
+        .call_tool(CallToolRequestParams::new(tool.to_string()).with_arguments(arguments))
+        .await
+        .expect("工具调用不应抛协议错误");
+    client.cancel().await.unwrap();
+    server.abort();
+    result
+}
+
 async fn call_value(lib: &Library, tool: &str, args: Value) -> Value {
-    let map = args.as_object().cloned().unwrap_or_default();
-    match tools::call(lib, tool, &map).await {
-        Ok(output) => output.value,
-        Err(error) => panic!("工具 {tool} 失败：{error}；details={:?}", error.details),
+    let result = call_tool_result(lib, tool, args).await;
+    if result.is_error == Some(true) {
+        panic!("工具 {tool} 失败：{}", result_text(&result));
     }
+    serde_json::from_str(&result_text(&result)).unwrap()
 }
 
 async fn call_error(lib: &Library, tool: &str, args: Value) -> ToolError {
-    let map = args.as_object().cloned().unwrap_or_default();
-    match tools::call(lib, tool, &map).await {
-        Ok(output) => panic!("工具 {tool} 应失败却成功：{}", output.value),
-        Err(error) => error,
+    let result = call_tool_result(lib, tool, args).await;
+    if result.is_error != Some(true) {
+        panic!("工具 {tool} 应失败却成功：{}", result_text(&result));
     }
+    let value: Value = serde_json::from_str(&result_text(&result)).unwrap();
+    serde_json::from_value(value["error"].clone()).unwrap()
 }
 
 async fn connect_mcp(

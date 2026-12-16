@@ -19,7 +19,6 @@ use khala::graph::{
 };
 use khala::store::{ExperienceInput, ExperienceQuery, Scope};
 use rig_core::completion::Usage;
-use rmcp::RoleClient;
 use rmcp::ServiceExt;
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig, ContentBlock,
@@ -27,6 +26,7 @@ use rmcp::model::{
 };
 use rmcp::service::RunningService;
 use rmcp::transport::async_rw::AsyncRwTransport;
+use rmcp::{RoleClient, RoleServer};
 use serde_json::{Map, Value, json};
 use tokio::net::UnixStream;
 use tokio::sync::{Mutex, Notify};
@@ -68,32 +68,127 @@ fn base_khala(dir: &Path) -> KhalaConfig {
     base_config(dir)
 }
 
-fn args(value: Value) -> Map<String, Value> {
+/// 工具结果里的错误 JSON。
+#[derive(Debug)]
+struct ToolFailure {
+    value: Value,
+}
+
+impl ToolFailure {
+    fn code(&self) -> &str {
+        self.value["error"].as_str().unwrap_or_default()
+    }
+
+    fn current_rev(&self) -> Option<u64> {
+        self.value["rev"].as_u64()
+    }
+}
+
+impl std::fmt::Display for ToolFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.value)
+    }
+}
+
+fn result_json(result: &CallToolResult) -> Value {
+    serde_json::from_str(result_text(result))
+        .unwrap_or_else(|error| panic!("结果不是 JSON：{error}：{}", result_text(result)))
+}
+
+fn json_args(value: Value) -> Map<String, Value> {
     value.as_object().cloned().unwrap_or_default()
 }
 
-async fn wr(app: &App, tool: &str, value: Value) -> Value {
-    daemon::call_write(app, tool, &args(value))
-        .await
-        .unwrap_or_else(|error| panic!("写工具 {tool} 失败：{error}（{}）", error.code()))
+/// 在进程内用 rmcp 客户端/服务端 duplex 调一次工具：走的就是真实宏生成的路由。
+async fn call_surface(
+    app: &Arc<App>,
+    surface: daemon::Surface,
+    tool: &str,
+    arguments: Value,
+) -> CallToolResult {
+    let (server_io, client_io) = tokio::io::duplex(256 * 1024);
+    let handler = daemon::Handler::new(app.clone(), surface);
+    tokio::spawn(async move {
+        let (read, write) = tokio::io::split(server_io);
+        let transport = AsyncRwTransport::<RoleServer, _, _>::new(read, write);
+        if let Ok(running) = handler.serve(transport).await {
+            let _ = running.waiting().await;
+        }
+    });
+    let (read, write) = tokio::io::split(client_io);
+    let transport = AsyncRwTransport::<RoleClient, _, _>::new(read, write);
+    let client = ClientConfig::new(
+        ClientCapabilities::default(),
+        Implementation::new("the-iris-test", "0.1.0"),
+    );
+    let client = client.serve(transport).await.expect("握手失败");
+    let result = mcp_call(&client, tool, Value::Object(json_args(arguments))).await;
+    client.cancel().await.unwrap();
+    result
 }
 
-async fn wr_err(app: &App, tool: &str, value: Value) -> daemon::OpError {
-    daemon::call_write(app, tool, &args(value))
-        .await
-        .expect_err("应当失败")
+/// 在进程内调一次节点作用域端点（真实 `NodeScopedHandler` + 它的工具路由）。
+async fn call_node_scoped(
+    registry: Arc<daemon::AttemptRegistry>,
+    token: &str,
+    tool: &str,
+    arguments: Value,
+) -> CallToolResult {
+    let (server_io, client_io) = tokio::io::duplex(256 * 1024);
+    let handler = daemon::NodeScopedHandler::new(registry, token.to_string());
+    tokio::spawn(async move {
+        let (read, write) = tokio::io::split(server_io);
+        let transport = AsyncRwTransport::<RoleServer, _, _>::new(read, write);
+        if let Ok(running) = handler.serve(transport).await {
+            let _ = running.waiting().await;
+        }
+    });
+    let (read, write) = tokio::io::split(client_io);
+    let transport = AsyncRwTransport::<RoleClient, _, _>::new(read, write);
+    let client = ClientConfig::new(
+        ClientCapabilities::default(),
+        Implementation::new("the-iris-test", "0.1.0"),
+    );
+    let client = client.serve(transport).await.expect("握手失败");
+    let result = mcp_call(&client, tool, Value::Object(json_args(arguments))).await;
+    client.cancel().await.unwrap();
+    result
 }
 
-async fn rd(app: &App, tool: &str, value: Value) -> Value {
-    daemon::call_read(app, tool, &args(value))
-        .await
-        .unwrap_or_else(|error| panic!("读工具 {tool} 失败：{error}（{}）", error.code()))
+async fn wr(app: &Arc<App>, tool: &str, value: Value) -> Value {
+    let result = call_surface(app, daemon::Surface::Write, tool, value).await;
+    if result.is_error == Some(true) {
+        panic!("写工具 {tool} 失败：{}", result_text(&result));
+    }
+    result_json(&result)
 }
 
-async fn rd_err(app: &App, tool: &str, value: Value) -> daemon::OpError {
-    daemon::call_read(app, tool, &args(value))
-        .await
-        .expect_err("应当失败")
+async fn wr_err(app: &Arc<App>, tool: &str, value: Value) -> ToolFailure {
+    let result = call_surface(app, daemon::Surface::Write, tool, value).await;
+    if result.is_error != Some(true) {
+        panic!("写工具 {tool} 应失败却成功：{}", result_text(&result));
+    }
+    ToolFailure {
+        value: result_json(&result),
+    }
+}
+
+async fn rd(app: &Arc<App>, tool: &str, value: Value) -> Value {
+    let result = call_surface(app, daemon::Surface::Read, tool, value).await;
+    if result.is_error == Some(true) {
+        panic!("读工具 {tool} 失败：{}", result_text(&result));
+    }
+    result_json(&result)
+}
+
+async fn rd_err(app: &Arc<App>, tool: &str, value: Value) -> ToolFailure {
+    let result = call_surface(app, daemon::Surface::Read, tool, value).await;
+    if result.is_error != Some(true) {
+        panic!("读工具 {tool} 应失败却成功：{}", result_text(&result));
+    }
+    ToolFailure {
+        value: result_json(&result),
+    }
 }
 
 async fn wait_for<T, F, Fut>(label: &str, mut attempt: F) -> T
@@ -195,9 +290,11 @@ fn is_hex_id(id: &str) -> bool {
 async fn 建图加节点调度回写查询() {
     let dir = TempDir::new("flow");
     let recorded = Arc::new(Mutex::new(Vec::new()));
-    let app = App::new(base_khala(&dir.0), immediate_dispatcher(recorded.clone()))
-        .await
-        .expect("构造 App 失败");
+    let app = Arc::new(
+        App::new(base_khala(&dir.0), immediate_dispatcher(recorded.clone()))
+            .await
+            .expect("构造 App 失败"),
+    );
 
     let created = wr(
         &app,
@@ -382,7 +479,7 @@ async fn 节点作用域凭据只能写本次尝试() {
     };
     let mut config = base_khala(&dir.0);
     config.retries = 1;
-    let app = App::new(config, dispatch).await.expect("构造 App 失败");
+    let app = Arc::new(App::new(config, dispatch).await.expect("构造 App 失败"));
 
     let created = wr(&app, "create_graph", json!({"goal": "作用域测试"})).await;
     let graph = created["graph"].as_str().unwrap().to_string();
@@ -433,14 +530,17 @@ async fn 节点作用域凭据只能写本次尝试() {
         !Path::new(&old_socket).exists(),
         "旧尝试的节点端点应已撤销：{old_socket}"
     );
-    let denied = khala::daemon::attempts::call_node_tool(
-        app.attempts(),
+    let denied = call_node_scoped(
+        app.attempts().clone(),
         &a_first.token,
         "submit",
-        &args(json!({"result": "旧尝试"})),
+        json!({"result": "旧尝试"}),
     )
-    .await
-    .expect_err("旧尝试凭据应被拒");
+    .await;
+    assert_eq!(denied.is_error, Some(true), "旧尝试凭据应被拒");
+    let denied = ToolFailure {
+        value: result_json(&denied),
+    };
     assert_eq!(denied.code(), "attempt_invalid");
 
     // 当前尝试可以提交自己的节点结果。
@@ -453,8 +553,9 @@ async fn 节点作用域凭据只能写本次尝试() {
     assert_eq!(socket_mode, 0o660, "节点套接字默认权限应为 0660");
     let a_client = connect_unix(Path::new(&current_socket)).await;
     let tools = a_client.peer().list_tools(None).await.unwrap();
-    let names: Vec<&str> = tools.tools.iter().map(|tool| tool.name.as_ref()).collect();
-    assert_eq!(names, ["submit", "fail", "cancel"]);
+    let mut names: Vec<&str> = tools.tools.iter().map(|tool| tool.name.as_ref()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["cancel", "fail", "submit"]);
     let submitted = mcp_call(&a_client, "submit", json!({"result": "a 的结果"})).await;
     assert_ne!(
         submitted.is_error,
@@ -708,9 +809,11 @@ async fn 外部取消在飞节点会通知_a2a_任务() {
             })
         })
     };
-    let app = App::new(base_khala(&dir.0), dispatch)
-        .await
-        .expect("构造 App 失败");
+    let app = Arc::new(
+        App::new(base_khala(&dir.0), dispatch)
+            .await
+            .expect("构造 App 失败"),
+    );
     let created = wr(&app, "create_graph", json!({"goal": "取消测试"})).await;
     let graph = created["graph"].as_str().unwrap().to_string();
     wr(&app, "run_graph", json!({"graph": graph})).await;
@@ -757,9 +860,11 @@ async fn sqlite_独立库落盘与重启读回() {
     let dir = TempDir::new("persist");
     let recorded = Arc::new(Mutex::new(Vec::new()));
     let khala_config = base_khala(&dir.0);
-    let app = App::new(khala_config.clone(), immediate_dispatcher(recorded.clone()))
-        .await
-        .expect("构造 App 失败");
+    let app = Arc::new(
+        App::new(khala_config.clone(), immediate_dispatcher(recorded.clone()))
+            .await
+            .expect("构造 App 失败"),
+    );
 
     let created = wr(
         &app,
@@ -939,9 +1044,11 @@ async fn sqlite_独立库落盘与重启读回() {
 
     // 重开 App：图、经验、方法都从各自的 SQLite 库读回。
     let recorded = Arc::new(Mutex::new(Vec::new()));
-    let app = App::new(khala_config, immediate_dispatcher(recorded))
-        .await
-        .expect("重启构造 App 失败");
+    let app = Arc::new(
+        App::new(khala_config, immediate_dispatcher(recorded))
+            .await
+            .expect("重启构造 App 失败"),
+    );
     let got = rd(&app, "get_graph", json!({"graph": graph})).await;
     assert_eq!(got["id"], graph);
     let nodes = got["nodes"].as_array().unwrap();
@@ -1051,9 +1158,11 @@ async fn 启动恢复把_running_节点标为_interrupted() {
     drop(stores);
 
     let recorded = Arc::new(Mutex::new(Vec::new()));
-    let app = App::new(khala, immediate_dispatcher(recorded.clone()))
-        .await
-        .expect("构造 App 失败");
+    let app = Arc::new(
+        App::new(khala, immediate_dispatcher(recorded.clone()))
+            .await
+            .expect("构造 App 失败"),
+    );
     let view = app.snapshot("g1").await.unwrap();
     let node = view.graph.node("a").unwrap();
     assert_eq!(node.status, NodeStatus::Interrupted);
@@ -1237,7 +1346,7 @@ async fn 旧尝试的迟到写入在新尝试开始后被拒绝() {
     };
     let mut config = base_khala(&dir.0);
     config.retries = 1;
-    let app = App::new(config, dispatch).await.expect("构造 App 失败");
+    let app = Arc::new(App::new(config, dispatch).await.expect("构造 App 失败"));
     let created = wr(&app, "create_graph", json!({"goal": "屏障测试"})).await;
     let graph = created["graph"].as_str().unwrap().to_string();
     let rev = created["rev"].as_u64().unwrap();
@@ -1281,14 +1390,17 @@ async fn 旧尝试的迟到写入在新尝试开始后被拒绝() {
 
     // 旧调用恢复：把它当初拿到的旧作用域放回注册表再提交，图会话必须拒绝。
     app.attempts().insert(first.token.clone(), stale);
-    let denied = khala::daemon::attempts::call_node_tool(
-        app.attempts(),
+    let denied = call_node_scoped(
+        app.attempts().clone(),
         &first.token,
         "submit",
-        &args(json!({"result": "旧尝试结果"})),
+        json!({"result": "旧尝试结果"}),
     )
-    .await
-    .expect_err("旧尝试写入应被拒绝");
+    .await;
+    assert_eq!(denied.is_error, Some(true), "旧尝试写入应被拒绝");
+    let denied = ToolFailure {
+        value: result_json(&denied),
+    };
     assert_eq!(denied.code(), "attempt_invalid", "实际：{denied}");
     let view = app.snapshot(&graph).await.unwrap();
     let node = view.graph.node("a").unwrap();
@@ -1333,7 +1445,7 @@ async fn 尝试序号重启后继续递增且会话_id_不泄露图_id() {
     };
     let mut config = base_khala(&dir.0);
     config.retries = 1;
-    let app = App::new(config, dispatch).await.expect("构造 App 失败");
+    let app = Arc::new(App::new(config, dispatch).await.expect("构造 App 失败"));
     let created = wr(&app, "create_graph", json!({"goal": "尝试序号"})).await;
     let graph = created["graph"].as_str().unwrap().to_string();
     let rev = created["rev"].as_u64().unwrap();
@@ -1379,9 +1491,11 @@ async fn 尝试序号重启后继续递增且会话_id_不泄露图_id() {
     let recorded_again = Arc::new(Mutex::new(Vec::new()));
     let mut config = base_khala(&dir.0);
     config.retries = 0;
-    let app = App::new(config, immediate_dispatcher(recorded_again.clone()))
-        .await
-        .expect("重启构造 App 失败");
+    let app = Arc::new(
+        App::new(config, immediate_dispatcher(recorded_again.clone()))
+            .await
+            .expect("重启构造 App 失败"),
+    );
     let view = app.snapshot(&graph).await.unwrap();
     let node_a = view.graph.node("a").unwrap();
     assert_eq!(node_a.attempt, 2);
@@ -1420,9 +1534,11 @@ async fn 尝试序号重启后继续递增且会话_id_不泄露图_id() {
 async fn 经验检索不传_limit_不截断且_limit_0_返回空() {
     let dir = TempDir::new("explimit");
     let recorded = Arc::new(Mutex::new(Vec::new()));
-    let app = App::new(base_khala(&dir.0), immediate_dispatcher(recorded))
-        .await
-        .expect("构造 App 失败");
+    let app = Arc::new(
+        App::new(base_khala(&dir.0), immediate_dispatcher(recorded))
+            .await
+            .expect("构造 App 失败"),
+    );
     for index in 0..25 {
         app.stores()
             .experiences

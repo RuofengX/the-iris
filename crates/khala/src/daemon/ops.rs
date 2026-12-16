@@ -1,14 +1,18 @@
-//! MCP 工具的操作分发与结果格式：读端点与写端点分开。
+//! MCP 工具的参数结构体与类型化操作：读端点与写端点分开。
 //!
 //! - 读端点：只查询，不改图/不改库；
 //! - 写端点：建图、改图、运行控制、经验与方法写入；凭秘密图 id 开放，不做鉴权；
 //! - 节点端点（见 `attempts`）：只 `submit` / `fail` / `cancel`，由 token 定作用域。
 //!
-//! 所有错误都变成 [`OpError`]，由 MCP 层写进工具结果文本与错误码。
+//! 参数结构体由 rmcp 的 `#[tool]` 宏转成 inputSchema；工具逻辑仍走这里的
+//! 函数，所有错误都变成 [`OpError`]，由 MCP 层写进工具结果文本与错误码。
 
 use rig_core::completion::Usage;
+use rmcp::model::JsonObject;
+use schemars::JsonSchema;
+use serde::Deserialize;
 use serde::Serialize;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 use crate::graph::{
     Actor, Agent, EdgeKind, Entry, Graph, GraphError, GraphStatus, Node, NodeStatus, Role, WriteOp,
@@ -18,10 +22,7 @@ use crate::store::{
     ExperienceInput, ExperienceQuery, MethodInput, MethodNode, MethodQuery, MethodStatus, Scope,
 };
 
-use super::args::{
-    arg_str, arg_u64, opt_f64, opt_i64, opt_str, opt_string_list, opt_u64, opt_value_list,
-    parse_usage,
-};
+use super::args::parse_usage;
 use super::error::OpError;
 use super::registry::App;
 use super::session::{GraphHandle, GraphView};
@@ -104,543 +105,1205 @@ pub const TOOL_LINK_METHOD_NODES: &str = "link_method_nodes";
 /// 写端点工具名。
 pub const TOOL_UPDATE_METHOD_STATUS: &str = "update_method_status";
 
-/// 分发一次读端点工具调用。
-pub async fn call_read(app: &App, tool: &str, args: &Map<String, Value>) -> Result<Value, OpError> {
-    match tool {
-        TOOL_LIST_GRAPHS => {
-            let mut graphs = Vec::new();
-            for id in app.graph_ids() {
-                if let Ok(view) = app.snapshot(&id).await {
-                    graphs.push(summary(&view));
-                }
-            }
-            Ok(json!({ "graphs": graphs }))
+/// 无参数工具的空参数结构体。
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[schemars(extend("additionalProperties" = false))]
+pub(crate) struct EmptyParams {}
+
+/// 只带秘密图 id 的读/写参数。
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(extend("additionalProperties" = false))]
+pub(crate) struct GraphParams {
+    /// 秘密图 id（create_graph 返回的 graph 字段）
+    pub graph: String,
+}
+
+/// `get_node` 的图 + 节点参数。
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(extend("additionalProperties" = false))]
+pub(crate) struct GetNodeParams {
+    /// 秘密图 id（create_graph 返回的 graph 字段）
+    pub graph: String,
+    /// 节点 id（如 goal）
+    pub node: String,
+}
+
+/// `graph_context` 参数。
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(extend("additionalProperties" = false))]
+pub(crate) struct GraphContextParams {
+    /// 秘密图 id（create_graph 返回的 graph 字段）
+    pub graph: String,
+    /// 可选：节点 id，过滤该节点的 context 条目
+    #[serde(default)]
+    pub node: Option<String>,
+    /// 可选：条目 id
+    #[serde(default)]
+    pub entry: Option<String>,
+}
+
+/// `graph_log` 参数。
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(extend("additionalProperties" = false))]
+pub(crate) struct GraphLogParams {
+    /// 秘密图 id（create_graph 返回的 graph 字段）
+    pub graph: String,
+    /// 可选：只返回 seq 大于该值的日志
+    #[serde(default)]
+    pub since: Option<u64>,
+}
+
+/// 经验/方法作用范围。
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub(crate) struct ScopeParam {
+    /// 操作系统或发行版
+    #[serde(default)]
+    pub os: Option<String>,
+    /// 运行时（如 rust、node）
+    #[serde(default)]
+    pub runtime: Option<String>,
+    /// 工具名
+    #[serde(default)]
+    pub tool: Option<String>,
+    /// 版本
+    #[serde(default)]
+    pub version: Option<String>,
+    /// 其他限定说明
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+impl ScopeParam {
+    fn into_scope(self) -> Scope {
+        let clean = |value: Option<String>| value.unwrap_or_default().trim().to_string();
+        Scope {
+            os: clean(self.os),
+            runtime: clean(self.runtime),
+            tool: clean(self.tool),
+            version: clean(self.version),
+            note: clean(self.note),
         }
-        TOOL_GET_GRAPH => {
-            let graph = arg_str(args, "graph")?;
-            let view = app.snapshot(graph).await?;
-            to_value(&view.graph)
+    }
+}
+
+/// `search_experiences` 参数。
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(extend("additionalProperties" = false))]
+pub(crate) struct SearchExperiencesParams {
+    /// 可选：问题或关键词；留空则不过滤关键词
+    #[serde(default)]
+    pub question: Option<String>,
+    /// 可选：必须全部包含的标签
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    /// 可选：适用范围过滤（非空字段按精确匹配过滤）
+    #[serde(default)]
+    pub scope: Option<ScopeParam>,
+    /// 可选：最多返回条数；不传不截断，0 返回空
+    #[serde(default)]
+    pub limit: Option<u64>,
+}
+
+/// 只带经验 id 的参数。
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(extend("additionalProperties" = false))]
+pub(crate) struct ExperienceIdParams {
+    /// 经验 id
+    pub id: String,
+}
+
+/// 只带方法 id 的参数。
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(extend("additionalProperties" = false))]
+pub(crate) struct MethodIdParams {
+    /// 方法 id
+    pub id: String,
+}
+
+/// 方法状态参数。
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum MethodStatusArg {
+    Draft,
+    Active,
+    Retired,
+    Superseded,
+}
+
+impl MethodStatusArg {
+    fn into_status(self) -> MethodStatus {
+        match self {
+            Self::Draft => MethodStatus::Draft,
+            Self::Active => MethodStatus::Active,
+            Self::Retired => MethodStatus::Retired,
+            Self::Superseded => MethodStatus::Superseded,
         }
-        TOOL_GRAPH_TREE => {
-            let graph = arg_str(args, "graph")?;
-            let view = app.snapshot(graph).await?;
-            Ok(tree_json(&view.graph))
+    }
+}
+
+/// `list_methods` 参数。
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(extend("additionalProperties" = false))]
+pub(crate) struct ListMethodsParams {
+    /// 可选：方法状态
+    #[serde(default)]
+    pub status: Option<MethodStatusArg>,
+    /// 可选：必须包含的标签
+    #[serde(default)]
+    pub tag: Option<String>,
+}
+
+/// `search_methods` 参数。
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(extend("additionalProperties" = false))]
+pub(crate) struct SearchMethodsParams {
+    /// 可选：关键词
+    #[serde(default)]
+    pub query: Option<String>,
+    /// 可选：必须包含的标签
+    #[serde(default)]
+    pub tag: Option<String>,
+    /// 可选：节点 op（如 generate/merge/verify）
+    #[serde(default)]
+    pub op: Option<String>,
+    /// 可选：方法状态
+    #[serde(default)]
+    pub status: Option<MethodStatusArg>,
+}
+
+/// `create_graph` 参数。
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(extend("additionalProperties" = false))]
+pub(crate) struct CreateGraphParams {
+    /// 图的目标
+    pub goal: String,
+    /// 可选：验收标准
+    #[serde(default)]
+    pub criteria: Option<String>,
+    /// 可选：planner 智能体的 A2A 卡片地址
+    #[serde(default)]
+    pub card_url: Option<String>,
+    /// 可选：引用的方法模板 id（必须在 methods.db 里存在）
+    #[serde(default)]
+    pub method_id: Option<String>,
+    /// 可选：方法模板版本；留空用方法当前版本
+    #[serde(default)]
+    pub method_version: Option<String>,
+}
+
+/// 写图的角色参数（图内智能体不能是 system）。
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RoleArg {
+    Planner,
+    Scout,
+    Worker,
+    Deliverer,
+}
+
+impl RoleArg {
+    fn into_role(self) -> Role {
+        match self {
+            Self::Planner => Role::Planner,
+            Self::Scout => Role::Scout,
+            Self::Worker => Role::Worker,
+            Self::Deliverer => Role::Deliverer,
         }
-        TOOL_GET_NODE => {
-            let graph = arg_str(args, "graph")?;
-            let node_id = arg_str(args, "node")?;
-            let view = app.snapshot(graph).await?;
+    }
+}
+
+/// 边类型参数。
+#[derive(Debug, Clone, Copy, Default, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum EdgeKindArg {
+    /// 阻塞下游直到上游完成。
+    #[default]
+    Needs,
+    /// 只并入输入，不阻塞。
+    Joins,
+}
+
+impl EdgeKindArg {
+    fn into_kind(self) -> EdgeKind {
+        match self {
+            Self::Needs => EdgeKind::Needs,
+            Self::Joins => EdgeKind::Joins,
+        }
+    }
+}
+
+/// `add_agent` 参数。
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(extend("additionalProperties" = false))]
+pub(crate) struct AddAgentParams {
+    /// 秘密图 id（create_graph 返回的 graph 字段）
+    pub graph: String,
+    /// 图版本号；取上一次写操作返回的 rev 或用 get_graph 查询。版本不符返回 rev_conflict 与当前 rev
+    pub rev: u64,
+    /// 智能体 id，图内唯一
+    pub id: String,
+    /// 角色
+    pub role: RoleArg,
+    /// 可选：A2A 卡片地址
+    #[serde(default)]
+    pub card_url: Option<String>,
+}
+
+/// `add_node` 参数。
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(extend("additionalProperties" = false))]
+pub(crate) struct AddNodeParams {
+    /// 秘密图 id（create_graph 返回的 graph 字段）
+    pub graph: String,
+    /// 图版本号；取上一次写操作返回的 rev 或用 get_graph 查询。版本不符返回 rev_conflict 与当前 rev
+    pub rev: u64,
+    /// 节点 id，图内唯一
+    pub id: String,
+    /// 绑定的智能体 id
+    pub agent: String,
+    /// 可选：标题
+    #[serde(default)]
+    pub title: Option<String>,
+    /// 可选：给节点的指令
+    #[serde(default)]
+    pub payload: Option<String>,
+    /// 可选：阻塞依赖的上游节点 id
+    #[serde(default)]
+    pub needs: Option<Vec<String>>,
+    /// 可选：本节点使用的条目 id
+    #[serde(default)]
+    pub context: Option<Vec<String>>,
+}
+
+/// `link_nodes` 参数。
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(extend("additionalProperties" = false))]
+pub(crate) struct LinkNodesParams {
+    /// 秘密图 id（create_graph 返回的 graph 字段）
+    pub graph: String,
+    /// 图版本号；取上一次写操作返回的 rev 或用 get_graph 查询。版本不符返回 rev_conflict 与当前 rev
+    pub rev: u64,
+    /// 上游节点 id
+    pub from: String,
+    /// 下游节点 id
+    pub to: String,
+    /// 可选：边类型，默认 needs
+    #[serde(default)]
+    pub kind: Option<EdgeKindArg>,
+}
+
+/// `write_entry` 参数。
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(extend("additionalProperties" = false))]
+pub(crate) struct WriteEntryParams {
+    /// 秘密图 id（create_graph 返回的 graph 字段）
+    pub graph: String,
+    /// 图版本号；取上一次写操作返回的 rev 或用 get_graph 查询。版本不符返回 rev_conflict 与当前 rev
+    pub rev: u64,
+    /// 新条目的 id（若同文已存在则返回已有 id）
+    pub id: String,
+    /// 创建该条目的节点 id
+    pub owner: String,
+    /// 条目文本
+    pub text: String,
+    /// 可选：用途标记，如 note/spec
+    #[serde(default)]
+    pub kind: Option<String>,
+}
+
+/// 只改节点状态的图写参数（claim_node / retry_node）。
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(extend("additionalProperties" = false))]
+pub(crate) struct NodeWriteParams {
+    /// 秘密图 id（create_graph 返回的 graph 字段）
+    pub graph: String,
+    /// 图版本号；取上一次写操作返回的 rev 或用 get_graph 查询。版本不符返回 rev_conflict 与当前 rev
+    pub rev: u64,
+    /// 节点 id
+    pub node: String,
+}
+
+/// `submit_node` 参数。
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(extend("additionalProperties" = false))]
+pub(crate) struct SubmitNodeParams {
+    /// 秘密图 id（create_graph 返回的 graph 字段）
+    pub graph: String,
+    /// 图版本号；取上一次写操作返回的 rev 或用 get_graph 查询。版本不符返回 rev_conflict 与当前 rev
+    pub rev: u64,
+    /// 节点 id
+    pub node: String,
+    /// 节点结果文本
+    pub result: String,
+    /// 可选：模型用量对象（input_tokens/output_tokens/total_tokens 等）
+    #[serde(default)]
+    pub usage: Option<JsonObject>,
+}
+
+/// `fail_node` 参数。
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(extend("additionalProperties" = false))]
+pub(crate) struct FailNodeParams {
+    /// 秘密图 id（create_graph 返回的 graph 字段）
+    pub graph: String,
+    /// 图版本号；取上一次写操作返回的 rev 或用 get_graph 查询。版本不符返回 rev_conflict 与当前 rev
+    pub rev: u64,
+    /// 节点 id
+    pub node: String,
+    /// 可选：失败说明
+    #[serde(default)]
+    pub note: Option<String>,
+    /// 可选：模型用量对象（input_tokens/output_tokens/total_tokens 等）
+    #[serde(default)]
+    pub usage: Option<JsonObject>,
+}
+
+/// `cancel_node` 参数。
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(extend("additionalProperties" = false))]
+pub(crate) struct CancelNodeParams {
+    /// 秘密图 id（create_graph 返回的 graph 字段）
+    pub graph: String,
+    /// 图版本号；取上一次写操作返回的 rev 或用 get_graph 查询。版本不符返回 rev_conflict 与当前 rev
+    pub rev: u64,
+    /// 节点 id
+    pub node: String,
+    /// 可选：取消说明
+    #[serde(default)]
+    pub note: Option<String>,
+    /// 可选：模型用量对象（input_tokens/output_tokens/total_tokens 等）
+    #[serde(default)]
+    pub usage: Option<JsonObject>,
+}
+
+/// `supersede_node` 参数。
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(extend("additionalProperties" = false))]
+pub(crate) struct SupersedeNodeParams {
+    /// 秘密图 id（create_graph 返回的 graph 字段）
+    pub graph: String,
+    /// 图版本号；取上一次写操作返回的 rev 或用 get_graph 查询。版本不符返回 rev_conflict 与当前 rev
+    pub rev: u64,
+    /// 节点 id
+    pub node: String,
+    /// 可选：取代说明
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// `revise_node` 的替代节点对象。
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct ReplacementParam {
+    /// 新节点 id
+    #[serde(alias = "node")]
+    pub id: String,
+    /// 绑定的智能体 id
+    pub agent: String,
+    /// 可选：标题
+    #[serde(default)]
+    pub title: Option<String>,
+    /// 可选：给节点的指令
+    #[serde(default)]
+    pub payload: Option<String>,
+    /// 可选：阻塞依赖的上游节点 id
+    #[serde(default)]
+    pub needs: Option<Vec<String>>,
+    /// 可选：本节点使用的条目 id
+    #[serde(default)]
+    pub context: Option<Vec<String>>,
+}
+
+impl ReplacementParam {
+    fn into_node(self) -> Node {
+        Node {
+            id: self.id,
+            title: self.title.unwrap_or_default(),
+            agent: self.agent,
+            payload: self.payload.unwrap_or_default(),
+            needs: self.needs.unwrap_or_default(),
+            context: self.context.unwrap_or_default(),
+            status: NodeStatus::Pending,
+            result: None,
+            note: None,
+            attempt: 0,
+            attempt_session: String::new(),
+            usage: Usage::default(),
+        }
+    }
+}
+
+/// `revise_node` 参数。
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(extend("additionalProperties" = false))]
+pub(crate) struct ReviseNodeParams {
+    /// 秘密图 id（create_graph 返回的 graph 字段）
+    pub graph: String,
+    /// 图版本号；取上一次写操作返回的 rev 或用 get_graph 查询。版本不符返回 rev_conflict 与当前 rev
+    pub rev: u64,
+    /// 节点 id
+    pub node: String,
+    /// 替代节点：{id, agent, title?, payload?, needs?, context?}
+    pub replacement: ReplacementParam,
+}
+
+/// 只带图 id 与 rev 的写参数（accept_graph / finish_graph）。
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(extend("additionalProperties" = false))]
+pub(crate) struct GraphRevParams {
+    /// 秘密图 id（create_graph 返回的 graph 字段）
+    pub graph: String,
+    /// 图版本号；取上一次写操作返回的 rev 或用 get_graph 查询。版本不符返回 rev_conflict 与当前 rev
+    pub rev: u64,
+}
+
+/// 经验关联参数。
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct LinkParam {
+    /// 目标经验 id
+    pub to: String,
+    /// 关系名，默认 related
+    #[serde(default)]
+    pub relation: Option<String>,
+}
+
+/// `write_experience` 参数。
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(extend("additionalProperties" = false))]
+pub(crate) struct WriteExperienceParams {
+    /// 检索问题（必填，非空）
+    pub question: String,
+    /// 结论答案（必填，非空）
+    pub answer: String,
+    /// 可选：证据列表；留空则 kind=rumor
+    #[serde(default)]
+    pub evidence: Option<Vec<Value>>,
+    /// 可选：适用范围
+    #[serde(default)]
+    pub scope: Option<ScopeParam>,
+    /// 可选：标签
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    /// 可选：置信度 0..1，默认 0.5
+    #[serde(default)]
+    pub confidence: Option<f64>,
+    /// 可选：有效期天数，默认 180
+    #[serde(default)]
+    pub ttl_days: Option<i64>,
+    /// 可选：作者或来源
+    #[serde(default)]
+    pub author: Option<String>,
+    /// 可选：与其他经验的关联 [{to, relation?}]
+    #[serde(default)]
+    pub links: Option<Vec<LinkParam>>,
+}
+
+/// 经验验证结论。
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum VerdictArg {
+    Corroborate,
+    Refute,
+}
+
+impl VerdictArg {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Corroborate => "corroborate",
+            Self::Refute => "refute",
+        }
+    }
+}
+
+/// `verify_experience` 参数。
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(extend("additionalProperties" = false))]
+pub(crate) struct VerifyExperienceParams {
+    /// 经验 id
+    pub id: String,
+    /// 验证结论
+    pub verdict: VerdictArg,
+    /// 可选：说明
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// `create_method` 参数。
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(extend("additionalProperties" = false))]
+pub(crate) struct CreateMethodParams {
+    /// 可选：方法 id
+    #[serde(default)]
+    pub id: Option<String>,
+    /// 方法名称
+    pub name: String,
+    /// 可选：意图/目标
+    #[serde(default)]
+    pub intent: Option<String>,
+    /// 可选：版本，默认 1
+    #[serde(default)]
+    pub version: Option<String>,
+    /// 可选：验收标准
+    #[serde(default)]
+    pub criteria: Option<String>,
+    /// 可选：标签
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    /// 可选：适用范围
+    #[serde(default)]
+    pub scope: Option<ScopeParam>,
+    /// 可选：前置条件
+    #[serde(default)]
+    pub preconditions: Option<String>,
+    /// 可选：未决时的解决条件
+    #[serde(default)]
+    pub resolve_when: Option<String>,
+    /// 可选：工具要求
+    #[serde(default)]
+    pub tools: Option<Vec<String>>,
+    /// 可选：环境要求
+    #[serde(default)]
+    pub env: Option<Vec<String>>,
+    /// 可选：来源运行（图 id）
+    #[serde(default)]
+    pub source_runs: Option<Vec<String>>,
+}
+
+/// `add_method_node` 参数。
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(extend("additionalProperties" = false))]
+pub(crate) struct AddMethodNodeParams {
+    /// 方法 id
+    pub method: String,
+    /// 方法节点 id
+    pub id: String,
+    /// 可选：标题
+    #[serde(default)]
+    pub title: Option<String>,
+    /// 可选：角色，默认 worker
+    #[serde(default)]
+    pub role: Option<RoleArg>,
+    /// 可选：建议的智能体引用
+    #[serde(default)]
+    pub agent: Option<String>,
+    /// 可选：这个节点做什么
+    #[serde(default)]
+    pub does: Option<String>,
+    /// 可选：返回什么
+    #[serde(default)]
+    pub returns: Option<String>,
+    /// 可选：如何检查完成
+    #[serde(default)]
+    pub check: Option<String>,
+    /// 可选：操作类型，如 generate/merge/verify
+    #[serde(default)]
+    pub op: Option<String>,
+    /// 可选：未决时何时能解决
+    #[serde(default)]
+    pub resolve_when: Option<String>,
+    /// 可选：阻塞依赖的方法节点 id
+    #[serde(default)]
+    pub needs: Option<Vec<String>>,
+    /// 可选：上下文条目 id
+    #[serde(default)]
+    pub context: Option<Vec<String>>,
+}
+
+/// `link_method_nodes` 参数。
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(extend("additionalProperties" = false))]
+pub(crate) struct LinkMethodNodesParams {
+    /// 方法 id
+    pub method: String,
+    /// 上游方法节点 id
+    pub from: String,
+    /// 下游方法节点 id
+    pub to: String,
+    /// 可选：边类型，默认 needs
+    #[serde(default)]
+    pub kind: Option<EdgeKindArg>,
+}
+
+/// `update_method_status` 参数。
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(extend("additionalProperties" = false))]
+pub(crate) struct UpdateMethodStatusParams {
+    /// 方法 id
+    pub method: String,
+    /// 新状态
+    pub status: MethodStatusArg,
+}
+
+pub(crate) async fn list_graphs(app: &App, _params: EmptyParams) -> Result<Value, OpError> {
+    let mut graphs = Vec::new();
+    for id in app.graph_ids() {
+        if let Ok(view) = app.snapshot(&id).await {
+            graphs.push(summary(&view));
+        }
+    }
+    Ok(json!({ "graphs": graphs }))
+}
+
+pub(crate) async fn get_graph(app: &App, params: GraphParams) -> Result<Value, OpError> {
+    let view = app.snapshot(&params.graph).await?;
+    to_value(&view.graph)
+}
+
+pub(crate) async fn graph_tree(app: &App, params: GraphParams) -> Result<Value, OpError> {
+    let view = app.snapshot(&params.graph).await?;
+    Ok(tree_json(&view.graph))
+}
+
+pub(crate) async fn get_node(app: &App, params: GetNodeParams) -> Result<Value, OpError> {
+    let view = app.snapshot(&params.graph).await?;
+    let node = view
+        .graph
+        .node(&params.node)
+        .ok_or_else(|| GraphError::UnknownNode(params.node.clone()))?;
+    to_value(node)
+}
+
+pub(crate) async fn graph_context(app: &App, params: GraphContextParams) -> Result<Value, OpError> {
+    let view = app.snapshot(&params.graph).await?;
+    let node_id = params.node.as_deref();
+    let entry_id = params.entry.as_deref();
+    let entries: Vec<Entry> = match (node_id, entry_id) {
+        (_, Some(entry_id)) => view
+            .graph
+            .contexts
+            .iter()
+            .filter(|entry| entry.id == entry_id)
+            .cloned()
+            .collect(),
+        (Some(node_id), None) => {
             let node = view
                 .graph
                 .node(node_id)
                 .ok_or_else(|| GraphError::UnknownNode(node_id.to_string()))?;
-            to_value(node)
-        }
-        TOOL_GRAPH_CONTEXT => {
-            let graph = arg_str(args, "graph")?;
-            let node_id = opt_str(args, "node")?;
-            let entry_id = opt_str(args, "entry")?;
-            let view = app.snapshot(graph).await?;
-            let entries: Vec<Entry> = match (node_id, entry_id) {
-                (_, Some(entry_id)) => view
-                    .graph
-                    .contexts
-                    .iter()
-                    .filter(|entry| entry.id == entry_id)
-                    .cloned()
-                    .collect(),
-                (Some(node_id), None) => {
-                    let node = view
-                        .graph
-                        .node(node_id)
-                        .ok_or_else(|| GraphError::UnknownNode(node_id.to_string()))?;
-                    view.graph
-                        .contexts
-                        .iter()
-                        .filter(|entry| node.context.iter().any(|cid| cid == &entry.id))
-                        .cloned()
-                        .collect()
-                }
-                (None, None) => view.graph.contexts.clone(),
-            };
-            let entries = to_value(&entries)?;
-            Ok(json!({
-                "graph": graph,
-                "node": node_id,
-                "entry": entry_id,
-                "entries": entries,
-            }))
-        }
-        TOOL_GRAPH_READY => {
-            let graph = arg_str(args, "graph")?;
-            let view = app.snapshot(graph).await?;
-            let ready: Vec<&str> = view
-                .graph
-                .frontier()
-                .into_iter()
-                .map(|node| node.id.as_str())
-                .collect();
-            let running: Vec<&str> = view
-                .graph
-                .nodes
+            view.graph
+                .contexts
                 .iter()
-                .filter(|node| node.status == NodeStatus::Running)
-                .map(|node| node.id.as_str())
-                .collect();
-            Ok(json!({
-                "graph": graph,
-                "rev": view.graph.rev,
-                "ready": ready,
-                "running": running,
-                "in_flight": view.in_flight,
-                "paused": view.paused,
-                "auto": view.running,
-                "last_error": view.last_error,
-            }))
-        }
-        TOOL_GRAPH_LOG => {
-            let graph = arg_str(args, "graph")?;
-            let since = opt_u64(args, "since")?;
-            let view = app.snapshot(graph).await?;
-            let entries: Vec<_> = view
-                .graph
-                .log
-                .iter()
-                .filter(|entry| since.is_none_or(|since| entry.seq > since))
+                .filter(|entry| node.context.iter().any(|cid| cid == &entry.id))
                 .cloned()
-                .collect();
-            let log = to_value(&entries)?;
-            Ok(json!({
-                "graph": graph,
-                "seq": view.graph.seq,
-                "rev": view.graph.rev,
-                "log": log,
-            }))
+                .collect()
         }
-        TOOL_GRAPH_STATS => {
-            let graph = arg_str(args, "graph")?;
-            let view = app.snapshot(graph).await?;
-            let graph_data = &view.graph;
-            let mut usage = Usage::default();
-            for node in &graph_data.nodes {
-                add_usage(&mut usage, node.usage);
-            }
-            let usage = to_value(&usage)?;
-            let criteria = to_value(&graph_data.criteria)?;
-            Ok(json!({
-                "graph": graph,
-                "status": status_str(graph_data.status),
-                "rev": graph_data.rev,
-                "seq": graph_data.seq,
-                "nodes": node_counts(graph_data),
-                "agents": graph_data.agents.len(),
-                "contexts": graph_data.contexts.len(),
-                "criteria": criteria,
-                "usage": usage,
-                "in_flight": view.in_flight,
-                "paused": view.paused,
-                "auto": view.running,
-                "last_error": view.last_error,
-            }))
-        }
-        TOOL_SEARCH_EXPERIENCES => {
-            let query = ExperienceQuery {
-                question: opt_str(args, "question")?.unwrap_or("").to_string(),
-                tags: opt_string_list(args, "tags")?,
-                scope: parse_scope(args.get("scope"))?,
-                limit: opt_u64(args, "limit")?.map(|limit| limit as usize),
-            };
-            let experiences = app.stores().experiences.search(query).await?;
-            let experiences = to_value(&experiences)?;
-            Ok(json!({ "experiences": experiences }))
-        }
-        TOOL_GET_EXPERIENCE => {
-            let id = arg_str(args, "id")?;
-            let experience = app
-                .stores()
-                .experiences
-                .get(id)
-                .await?
-                .ok_or_else(|| OpError::NotFound(format!("经验 {id}")))?;
-            to_value(&experience)
-        }
-        TOOL_RELATED_EXPERIENCES => {
-            let id = arg_str(args, "id")?;
-            if app.stores().experiences.get(id).await?.is_none() {
-                return Err(OpError::NotFound(format!("经验 {id}")));
-            }
-            let related = app.stores().experiences.related(id).await?;
-            let related: Vec<Value> = related
-                .into_iter()
-                .map(|(relation, experience)| json!({ "relation": relation, "experience": experience }))
-                .collect();
-            Ok(json!({ "id": id, "related": related }))
-        }
-        TOOL_LIST_METHODS => {
-            let mut tags = Vec::new();
-            if let Some(tag) = opt_str(args, "tag")?
-                && !tag.trim().is_empty()
-            {
-                tags.push(tag.trim().to_string());
-            }
-            let status = match opt_str(args, "status")? {
-                Some(status) => Some(parse_method_status(status)?),
-                None => None,
-            };
-            let methods = app
-                .stores()
-                .methods
-                .search(MethodQuery {
-                    tags,
-                    status,
-                    ..MethodQuery::default()
-                })
-                .await?;
-            let methods: Vec<Value> = methods.iter().map(method_summary).collect();
-            Ok(json!({ "methods": methods }))
-        }
-        TOOL_GET_METHOD => {
-            let id = arg_str(args, "id")?;
-            let method = app
-                .stores()
-                .methods
-                .get(id)
-                .await?
-                .ok_or_else(|| OpError::NotFound(format!("方法 {id}")))?;
-            to_value(&method)
-        }
-        TOOL_SEARCH_METHODS => {
-            let mut tags = Vec::new();
-            if let Some(tag) = opt_str(args, "tag")?
-                && !tag.trim().is_empty()
-            {
-                tags.push(tag.trim().to_string());
-            }
-            let status = match opt_str(args, "status")? {
-                Some(status) => Some(parse_method_status(status)?),
-                None => None,
-            };
-            let methods = app
-                .stores()
-                .methods
-                .search(MethodQuery {
-                    query: opt_str(args, "query")?.unwrap_or("").to_string(),
-                    tags,
-                    op: opt_str(args, "op")?.unwrap_or("").to_string(),
-                    status,
-                })
-                .await?;
-            let methods: Vec<Value> = methods.iter().map(method_summary).collect();
-            Ok(json!({ "methods": methods }))
-        }
-        other => Err(OpError::UnknownTool(other.to_string())),
-    }
+        (None, None) => view.graph.contexts.clone(),
+    };
+    let entries = to_value(&entries)?;
+    Ok(json!({
+        "graph": params.graph,
+        "node": params.node,
+        "entry": params.entry,
+        "entries": entries,
+    }))
 }
 
-/// 分发一次写端点工具调用。
-pub async fn call_write(
+pub(crate) async fn graph_ready(app: &App, params: GraphParams) -> Result<Value, OpError> {
+    let graph_id = params.graph;
+    let view = app.snapshot(&graph_id).await?;
+    let ready: Vec<&str> = view
+        .graph
+        .frontier()
+        .into_iter()
+        .map(|node| node.id.as_str())
+        .collect();
+    let running: Vec<&str> = view
+        .graph
+        .nodes
+        .iter()
+        .filter(|node| node.status == NodeStatus::Running)
+        .map(|node| node.id.as_str())
+        .collect();
+    Ok(json!({
+        "graph": graph_id,
+        "rev": view.graph.rev,
+        "ready": ready,
+        "running": running,
+        "in_flight": view.in_flight,
+        "paused": view.paused,
+        "auto": view.running,
+        "last_error": view.last_error,
+    }))
+}
+
+pub(crate) async fn graph_log(app: &App, params: GraphLogParams) -> Result<Value, OpError> {
+    let view = app.snapshot(&params.graph).await?;
+    let entries: Vec<_> = view
+        .graph
+        .log
+        .iter()
+        .filter(|entry| params.since.is_none_or(|since| entry.seq > since))
+        .cloned()
+        .collect();
+    let log = to_value(&entries)?;
+    Ok(json!({
+        "graph": params.graph,
+        "seq": view.graph.seq,
+        "rev": view.graph.rev,
+        "log": log,
+    }))
+}
+
+pub(crate) async fn graph_stats(app: &App, params: GraphParams) -> Result<Value, OpError> {
+    let graph_id = params.graph;
+    let view = app.snapshot(&graph_id).await?;
+    let graph_data = &view.graph;
+    let mut usage = Usage::default();
+    for node in &graph_data.nodes {
+        add_usage(&mut usage, node.usage);
+    }
+    let usage = to_value(&usage)?;
+    let criteria = to_value(&graph_data.criteria)?;
+    Ok(json!({
+        "graph": graph_id,
+        "status": status_str(graph_data.status),
+        "rev": graph_data.rev,
+        "seq": graph_data.seq,
+        "nodes": node_counts(graph_data),
+        "agents": graph_data.agents.len(),
+        "contexts": graph_data.contexts.len(),
+        "criteria": criteria,
+        "usage": usage,
+        "in_flight": view.in_flight,
+        "paused": view.paused,
+        "auto": view.running,
+        "last_error": view.last_error,
+    }))
+}
+
+pub(crate) async fn search_experiences(
     app: &App,
-    tool: &str,
-    args: &Map<String, Value>,
+    params: SearchExperiencesParams,
 ) -> Result<Value, OpError> {
-    match tool {
-        TOOL_CREATE_GRAPH => {
-            let goal = arg_str(args, "goal")?;
-            let criteria = opt_str(args, "criteria")?.unwrap_or("");
-            let card_url = opt_str(args, "card_url")?.unwrap_or("");
-            let method_id = opt_str(args, "method_id")?.unwrap_or("").to_string();
-            let mut method_version = opt_str(args, "method_version")?.unwrap_or("").to_string();
-            if !method_id.is_empty() {
-                let method = app
-                    .stores()
-                    .methods
-                    .get(&method_id)
-                    .await?
-                    .ok_or_else(|| OpError::NotFound(format!("方法 {method_id}")))?;
-                if method_version.is_empty() {
-                    method_version = method.version;
-                }
-            }
-            let graph = app
-                .create_graph(goal, criteria, card_url, &method_id, &method_version)
-                .await?;
-            Ok(json!({
-                "graph": graph.id,
-                "rev": graph.rev,
-                "method_id": graph.method_id,
-                "method_version": graph.method_version,
-            }))
-        }
-        TOOL_DELETE_GRAPH => {
-            let graph = arg_str(args, "graph")?;
-            app.delete_graph(graph).await?;
-            Ok(json!({ "graph": graph, "deleted": true }))
-        }
-        TOOL_RUN_GRAPH => {
-            let graph = arg_str(args, "graph")?;
-            let handle = app.handle(graph)?;
-            handle.run().await?;
-            Ok(json!({ "graph": graph, "running": true }))
-        }
-        TOOL_PAUSE_GRAPH => {
-            let graph = arg_str(args, "graph")?;
-            let handle = app.handle(graph)?;
-            handle.pause().await?;
-            Ok(json!({ "graph": graph, "paused": true }))
-        }
-        TOOL_STEP_GRAPH => {
-            let graph = arg_str(args, "graph")?;
-            let handle = app.handle(graph)?;
-            let step = handle.step().await?;
-            let usage = to_value(&step.usage)?;
-            Ok(json!({
-                "graph": graph,
-                "started": step.started,
-                "done": step.done,
-                "failed": step.failed,
-                "cancelled": step.cancelled,
-                "usage": usage,
-                "rev": step.rev,
-            }))
-        }
-        TOOL_WRITE_EXPERIENCE => {
-            let links = parse_links(args.get("links"))?;
-            let input = ExperienceInput {
-                question: arg_str(args, "question")?.to_string(),
-                answer: arg_str(args, "answer")?.to_string(),
-                evidence: opt_value_list(args, "evidence")?,
-                scope: parse_scope(args.get("scope"))?,
-                tags: opt_string_list(args, "tags")?,
-                confidence: opt_f64(args, "confidence")?,
-                ttl_days: opt_i64(args, "ttl_days")?,
-                author: opt_str(args, "author")?.unwrap_or("").to_string(),
-                links,
-            };
-            let experience = app.stores().experiences.write(input).await?;
-            to_value(&experience)
-        }
-        TOOL_VERIFY_EXPERIENCE => {
-            let id = arg_str(args, "id")?;
-            let verdict = arg_str(args, "verdict")?;
-            let note = opt_str(args, "note")?.unwrap_or("");
-            let experience = app.stores().experiences.verify(id, verdict, note).await?;
-            to_value(&experience)
-        }
-        TOOL_CREATE_METHOD => {
-            let input = MethodInput {
-                id: opt_str(args, "id")?.unwrap_or("").to_string(),
-                name: arg_str(args, "name")?.to_string(),
-                intent: opt_str(args, "intent")?.unwrap_or("").to_string(),
-                version: opt_str(args, "version")?.unwrap_or("").to_string(),
-                criteria: opt_str(args, "criteria")?.unwrap_or("").to_string(),
-                tags: opt_string_list(args, "tags")?,
-                scope: parse_scope(args.get("scope"))?,
-                preconditions: opt_str(args, "preconditions")?.unwrap_or("").to_string(),
-                resolve_when: opt_str(args, "resolve_when")?.unwrap_or("").to_string(),
-                tools: opt_string_list(args, "tools")?,
-                env: opt_string_list(args, "env")?,
-                source_runs: opt_string_list(args, "source_runs")?,
-            };
-            let method = app.stores().methods.create(input).await?;
-            to_value(&method)
-        }
-        TOOL_ADD_METHOD_NODE => {
-            let method_id = arg_str(args, "method")?;
-            let node = MethodNode {
-                id: arg_str(args, "id")?.to_string(),
-                title: opt_str(args, "title")?.unwrap_or("").to_string(),
-                role: match opt_str(args, "role")? {
-                    Some(role) => parse_role(role)?,
-                    None => Role::Worker,
-                },
-                agent: opt_str(args, "agent")?.unwrap_or("").to_string(),
-                does: opt_str(args, "does")?.unwrap_or("").to_string(),
-                returns: opt_str(args, "returns")?.unwrap_or("").to_string(),
-                check: opt_str(args, "check")?.unwrap_or("").to_string(),
-                op: opt_str(args, "op")?.unwrap_or("").to_string(),
-                resolve_when: opt_str(args, "resolve_when")?.unwrap_or("").to_string(),
-                needs: opt_string_list(args, "needs")?,
-                context: opt_string_list(args, "context")?,
-            };
-            let method = app.stores().methods.add_node(method_id, node).await?;
-            to_value(&method)
-        }
-        TOOL_LINK_METHOD_NODES => {
-            let method_id = arg_str(args, "method")?;
-            let kind = parse_edge_kind(opt_str(args, "kind")?.unwrap_or("needs"))?;
-            let method = app
-                .stores()
-                .methods
-                .link(
-                    method_id,
-                    arg_str(args, "from")?,
-                    arg_str(args, "to")?,
-                    kind,
-                )
-                .await?;
-            to_value(&method)
-        }
-        TOOL_UPDATE_METHOD_STATUS => {
-            let method_id = arg_str(args, "method")?;
-            let status = parse_method_status(arg_str(args, "status")?)?;
-            let method = app.stores().methods.set_status(method_id, status).await?;
-            to_value(&method)
-        }
-        _ => call_graph_write(app, tool, args).await,
-    }
+    let query = ExperienceQuery {
+        question: params.question.unwrap_or_default(),
+        tags: params.tags.unwrap_or_default(),
+        scope: params.scope.map(ScopeParam::into_scope).unwrap_or_default(),
+        limit: params.limit.map(|limit| limit as usize),
+    };
+    let experiences = app.stores().experiences.search(query).await?;
+    let experiences = to_value(&experiences)?;
+    Ok(json!({ "experiences": experiences }))
 }
 
-async fn call_graph_write(
+pub(crate) async fn get_experience(
     app: &App,
-    tool: &str,
-    args: &Map<String, Value>,
+    params: ExperienceIdParams,
 ) -> Result<Value, OpError> {
-    let graph = arg_str(args, "graph")?;
-    let handle = app.handle(graph)?;
-    match tool {
-        TOOL_ADD_AGENT => {
-            let agent = Agent {
-                id: arg_str(args, "id")?.to_string(),
-                role: parse_role(arg_str(args, "role")?)?,
-                card_url: opt_str(args, "card_url")?.unwrap_or("").to_string(),
-            };
-            write_op(&handle, args, WriteOp::AddAgent { agent }).await
-        }
-        TOOL_ADD_NODE => {
-            let node = Node {
-                id: arg_str(args, "id")?.to_string(),
-                title: opt_str(args, "title")?.unwrap_or("").to_string(),
-                agent: arg_str(args, "agent")?.to_string(),
-                payload: opt_str(args, "payload")?.unwrap_or("").to_string(),
-                needs: opt_string_list(args, "needs")?,
-                context: opt_string_list(args, "context")?,
-                status: NodeStatus::Pending,
-                result: None,
-                note: None,
-                attempt: 0,
-                attempt_session: String::new(),
-                usage: Usage::default(),
-            };
-            write_op(
-                &handle,
-                args,
-                WriteOp::AddNode {
-                    node: Box::new(node),
-                },
-            )
-            .await
-        }
-        TOOL_LINK_NODES => {
-            let kind = parse_edge_kind(opt_str(args, "kind")?.unwrap_or("needs"))?;
-            write_op(
-                &handle,
-                args,
-                WriteOp::Link {
-                    from: arg_str(args, "from")?.to_string(),
-                    to: arg_str(args, "to")?.to_string(),
-                    kind,
-                },
-            )
-            .await
-        }
-        TOOL_WRITE_ENTRY => {
-            let entry = Entry::new(
-                arg_str(args, "id")?,
-                arg_str(args, "owner")?,
-                opt_str(args, "kind")?.unwrap_or(""),
-                arg_str(args, "text")?,
-            );
-            write_op(&handle, args, WriteOp::AddContext { entry }).await
-        }
-        TOOL_CLAIM_NODE => {
-            let node = arg_str(args, "node")?.to_string();
-            write_op(&handle, args, WriteOp::Claim { node }).await
-        }
-        TOOL_SUBMIT_NODE => {
-            let node = arg_str(args, "node")?.to_string();
-            let result = arg_str(args, "result")?.to_string();
-            let usage = parse_usage(args.get("usage"))?;
-            write_op(
-                &handle,
-                args,
-                WriteOp::Submit {
-                    node,
-                    result,
-                    usage,
-                    expected_attempt: None,
-                },
-            )
-            .await
-        }
-        TOOL_FAIL_NODE => {
-            let node = arg_str(args, "node")?.to_string();
-            let note = opt_str(args, "note")?.unwrap_or("").to_string();
-            let usage = parse_usage(args.get("usage"))?;
-            write_op(
-                &handle,
-                args,
-                WriteOp::Fail {
-                    node,
-                    note,
-                    usage,
-                    expected_attempt: None,
-                },
-            )
-            .await
-        }
-        TOOL_CANCEL_NODE => {
-            let node = arg_str(args, "node")?.to_string();
-            let note = opt_str(args, "note")?.unwrap_or("").to_string();
-            let usage = parse_usage(args.get("usage"))?;
-            write_op(
-                &handle,
-                args,
-                WriteOp::Cancel {
-                    node,
-                    note,
-                    usage,
-                    expected_attempt: None,
-                },
-            )
-            .await
-        }
-        TOOL_RETRY_NODE => {
-            let node = arg_str(args, "node")?.to_string();
-            write_op(&handle, args, WriteOp::Retry { node }).await
-        }
-        TOOL_SUPERSEDE_NODE => {
-            let node = arg_str(args, "node")?.to_string();
-            let note = opt_str(args, "note")?.unwrap_or("").to_string();
-            write_op(&handle, args, WriteOp::Supersede { node, note }).await
-        }
-        TOOL_REVISE_NODE => {
-            let node = arg_str(args, "node")?.to_string();
-            let replacement = args
-                .get("replacement")
-                .ok_or_else(|| OpError::BadArgs("缺少对象字段 replacement".to_string()))?;
-            let replacement = node_from_value(replacement)?;
-            write_op(
-                &handle,
-                args,
-                WriteOp::Revise {
-                    node,
-                    replacement: Box::new(replacement),
-                },
-            )
-            .await
-        }
-        TOOL_ACCEPT_GRAPH => write_op(&handle, args, WriteOp::Accept).await,
-        TOOL_FINISH_GRAPH => write_op(&handle, args, WriteOp::Finish).await,
-        other => Err(OpError::UnknownTool(other.to_string())),
-    }
+    let experience = app
+        .stores()
+        .experiences
+        .get(&params.id)
+        .await?
+        .ok_or_else(|| OpError::NotFound(format!("经验 {}", params.id)))?;
+    to_value(&experience)
 }
 
-async fn write_op(
-    handle: &GraphHandle,
-    args: &Map<String, Value>,
-    op: WriteOp,
+pub(crate) async fn related_experiences(
+    app: &App,
+    params: ExperienceIdParams,
 ) -> Result<Value, OpError> {
-    let rev = arg_u64(args, "rev")?;
+    if app.stores().experiences.get(&params.id).await?.is_none() {
+        return Err(OpError::NotFound(format!("经验 {}", params.id)));
+    }
+    let related = app.stores().experiences.related(&params.id).await?;
+    let related: Vec<Value> = related
+        .into_iter()
+        .map(|(relation, experience)| json!({ "relation": relation, "experience": experience }))
+        .collect();
+    Ok(json!({ "id": params.id, "related": related }))
+}
+
+pub(crate) async fn list_methods(app: &App, params: ListMethodsParams) -> Result<Value, OpError> {
+    let mut tags = Vec::new();
+    if let Some(tag) = params.tag
+        && !tag.trim().is_empty()
+    {
+        tags.push(tag.trim().to_string());
+    }
+    let methods = app
+        .stores()
+        .methods
+        .search(MethodQuery {
+            tags,
+            status: params.status.map(MethodStatusArg::into_status),
+            ..MethodQuery::default()
+        })
+        .await?;
+    let methods: Vec<Value> = methods.iter().map(method_summary).collect();
+    Ok(json!({ "methods": methods }))
+}
+
+pub(crate) async fn get_method(app: &App, params: MethodIdParams) -> Result<Value, OpError> {
+    let method = app
+        .stores()
+        .methods
+        .get(&params.id)
+        .await?
+        .ok_or_else(|| OpError::NotFound(format!("方法 {}", params.id)))?;
+    to_value(&method)
+}
+
+pub(crate) async fn search_methods(
+    app: &App,
+    params: SearchMethodsParams,
+) -> Result<Value, OpError> {
+    let mut tags = Vec::new();
+    if let Some(tag) = params.tag
+        && !tag.trim().is_empty()
+    {
+        tags.push(tag.trim().to_string());
+    }
+    let methods = app
+        .stores()
+        .methods
+        .search(MethodQuery {
+            query: params.query.unwrap_or_default(),
+            tags,
+            op: params.op.unwrap_or_default(),
+            status: params.status.map(MethodStatusArg::into_status),
+        })
+        .await?;
+    let methods: Vec<Value> = methods.iter().map(method_summary).collect();
+    Ok(json!({ "methods": methods }))
+}
+
+pub(crate) async fn create_graph(app: &App, params: CreateGraphParams) -> Result<Value, OpError> {
+    let criteria = params.criteria.unwrap_or_default();
+    let card_url = params.card_url.unwrap_or_default();
+    let method_id = params.method_id.unwrap_or_default();
+    let mut method_version = params.method_version.unwrap_or_default();
+    if !method_id.is_empty() {
+        let method = app
+            .stores()
+            .methods
+            .get(&method_id)
+            .await?
+            .ok_or_else(|| OpError::NotFound(format!("方法 {method_id}")))?;
+        if method_version.is_empty() {
+            method_version = method.version;
+        }
+    }
+    let graph = app
+        .create_graph(
+            &params.goal,
+            &criteria,
+            &card_url,
+            &method_id,
+            &method_version,
+        )
+        .await?;
+    Ok(json!({
+        "graph": graph.id,
+        "rev": graph.rev,
+        "method_id": graph.method_id,
+        "method_version": graph.method_version,
+    }))
+}
+
+pub(crate) async fn delete_graph(app: &App, params: GraphParams) -> Result<Value, OpError> {
+    app.delete_graph(&params.graph).await?;
+    Ok(json!({ "graph": params.graph, "deleted": true }))
+}
+
+pub(crate) async fn run_graph(app: &App, params: GraphParams) -> Result<Value, OpError> {
+    let handle = app.handle(&params.graph)?;
+    handle.run().await?;
+    Ok(json!({ "graph": params.graph, "running": true }))
+}
+
+pub(crate) async fn pause_graph(app: &App, params: GraphParams) -> Result<Value, OpError> {
+    let handle = app.handle(&params.graph)?;
+    handle.pause().await?;
+    Ok(json!({ "graph": params.graph, "paused": true }))
+}
+
+pub(crate) async fn step_graph(app: &App, params: GraphParams) -> Result<Value, OpError> {
+    let handle = app.handle(&params.graph)?;
+    let step = handle.step().await?;
+    let usage = to_value(&step.usage)?;
+    Ok(json!({
+        "graph": params.graph,
+        "started": step.started,
+        "done": step.done,
+        "failed": step.failed,
+        "cancelled": step.cancelled,
+        "usage": usage,
+        "rev": step.rev,
+    }))
+}
+
+pub(crate) async fn write_experience(
+    app: &App,
+    params: WriteExperienceParams,
+) -> Result<Value, OpError> {
+    let links = params
+        .links
+        .unwrap_or_default()
+        .into_iter()
+        .map(|link| {
+            (
+                link.to,
+                link.relation.unwrap_or_else(|| "related".to_string()),
+            )
+        })
+        .collect();
+    let input = ExperienceInput {
+        question: params.question,
+        answer: params.answer,
+        evidence: params.evidence.unwrap_or_default(),
+        scope: params.scope.map(ScopeParam::into_scope).unwrap_or_default(),
+        tags: params.tags.unwrap_or_default(),
+        confidence: params.confidence,
+        ttl_days: params.ttl_days,
+        author: params.author.unwrap_or_default(),
+        links,
+    };
+    let experience = app.stores().experiences.write(input).await?;
+    to_value(&experience)
+}
+
+pub(crate) async fn verify_experience(
+    app: &App,
+    params: VerifyExperienceParams,
+) -> Result<Value, OpError> {
+    let experience = app
+        .stores()
+        .experiences
+        .verify(
+            &params.id,
+            params.verdict.as_str(),
+            params.note.as_deref().unwrap_or(""),
+        )
+        .await?;
+    to_value(&experience)
+}
+
+pub(crate) async fn create_method(app: &App, params: CreateMethodParams) -> Result<Value, OpError> {
+    let input = MethodInput {
+        id: params.id.unwrap_or_default(),
+        name: params.name,
+        intent: params.intent.unwrap_or_default(),
+        version: params.version.unwrap_or_default(),
+        criteria: params.criteria.unwrap_or_default(),
+        tags: params.tags.unwrap_or_default(),
+        scope: params.scope.map(ScopeParam::into_scope).unwrap_or_default(),
+        preconditions: params.preconditions.unwrap_or_default(),
+        resolve_when: params.resolve_when.unwrap_or_default(),
+        tools: params.tools.unwrap_or_default(),
+        env: params.env.unwrap_or_default(),
+        source_runs: params.source_runs.unwrap_or_default(),
+    };
+    let method = app.stores().methods.create(input).await?;
+    to_value(&method)
+}
+
+pub(crate) async fn add_method_node(
+    app: &App,
+    params: AddMethodNodeParams,
+) -> Result<Value, OpError> {
+    let node = MethodNode {
+        id: params.id,
+        title: params.title.unwrap_or_default(),
+        role: params.role.map(RoleArg::into_role).unwrap_or(Role::Worker),
+        agent: params.agent.unwrap_or_default(),
+        does: params.does.unwrap_or_default(),
+        returns: params.returns.unwrap_or_default(),
+        check: params.check.unwrap_or_default(),
+        op: params.op.unwrap_or_default(),
+        resolve_when: params.resolve_when.unwrap_or_default(),
+        needs: params.needs.unwrap_or_default(),
+        context: params.context.unwrap_or_default(),
+    };
+    let method = app.stores().methods.add_node(&params.method, node).await?;
+    to_value(&method)
+}
+
+pub(crate) async fn link_method_nodes(
+    app: &App,
+    params: LinkMethodNodesParams,
+) -> Result<Value, OpError> {
+    let kind = params.kind.unwrap_or_default().into_kind();
+    let method = app
+        .stores()
+        .methods
+        .link(&params.method, &params.from, &params.to, kind)
+        .await?;
+    to_value(&method)
+}
+
+pub(crate) async fn update_method_status(
+    app: &App,
+    params: UpdateMethodStatusParams,
+) -> Result<Value, OpError> {
+    let method = app
+        .stores()
+        .methods
+        .set_status(&params.method, params.status.into_status())
+        .await?;
+    to_value(&method)
+}
+
+pub(crate) async fn add_agent(app: &App, params: AddAgentParams) -> Result<Value, OpError> {
+    let handle = app.handle(&params.graph)?;
+    let agent = Agent {
+        id: params.id,
+        role: params.role.into_role(),
+        card_url: params.card_url.unwrap_or_default(),
+    };
+    write_op(&handle, params.rev, WriteOp::AddAgent { agent }).await
+}
+
+pub(crate) async fn add_node(app: &App, params: AddNodeParams) -> Result<Value, OpError> {
+    let handle = app.handle(&params.graph)?;
+    let node = Node {
+        id: params.id,
+        title: params.title.unwrap_or_default(),
+        agent: params.agent,
+        payload: params.payload.unwrap_or_default(),
+        needs: params.needs.unwrap_or_default(),
+        context: params.context.unwrap_or_default(),
+        status: NodeStatus::Pending,
+        result: None,
+        note: None,
+        attempt: 0,
+        attempt_session: String::new(),
+        usage: Usage::default(),
+    };
+    write_op(
+        &handle,
+        params.rev,
+        WriteOp::AddNode {
+            node: Box::new(node),
+        },
+    )
+    .await
+}
+
+pub(crate) async fn link_nodes(app: &App, params: LinkNodesParams) -> Result<Value, OpError> {
+    let handle = app.handle(&params.graph)?;
+    let kind = params.kind.unwrap_or_default().into_kind();
+    write_op(
+        &handle,
+        params.rev,
+        WriteOp::Link {
+            from: params.from,
+            to: params.to,
+            kind,
+        },
+    )
+    .await
+}
+
+pub(crate) async fn write_entry(app: &App, params: WriteEntryParams) -> Result<Value, OpError> {
+    let handle = app.handle(&params.graph)?;
+    let entry = Entry::new(
+        &params.id,
+        &params.owner,
+        params.kind.as_deref().unwrap_or(""),
+        &params.text,
+    );
+    write_op(&handle, params.rev, WriteOp::AddContext { entry }).await
+}
+
+pub(crate) async fn claim_node(app: &App, params: NodeWriteParams) -> Result<Value, OpError> {
+    let handle = app.handle(&params.graph)?;
+    write_op(&handle, params.rev, WriteOp::Claim { node: params.node }).await
+}
+
+pub(crate) async fn submit_node(app: &App, params: SubmitNodeParams) -> Result<Value, OpError> {
+    let handle = app.handle(&params.graph)?;
+    let usage = parse_usage(params.usage.as_ref())?;
+    write_op(
+        &handle,
+        params.rev,
+        WriteOp::Submit {
+            node: params.node,
+            result: params.result,
+            usage,
+            expected_attempt: None,
+        },
+    )
+    .await
+}
+
+pub(crate) async fn fail_node(app: &App, params: FailNodeParams) -> Result<Value, OpError> {
+    let handle = app.handle(&params.graph)?;
+    let usage = parse_usage(params.usage.as_ref())?;
+    write_op(
+        &handle,
+        params.rev,
+        WriteOp::Fail {
+            node: params.node,
+            note: params.note.unwrap_or_default(),
+            usage,
+            expected_attempt: None,
+        },
+    )
+    .await
+}
+
+pub(crate) async fn cancel_node(app: &App, params: CancelNodeParams) -> Result<Value, OpError> {
+    let handle = app.handle(&params.graph)?;
+    let usage = parse_usage(params.usage.as_ref())?;
+    write_op(
+        &handle,
+        params.rev,
+        WriteOp::Cancel {
+            node: params.node,
+            note: params.note.unwrap_or_default(),
+            usage,
+            expected_attempt: None,
+        },
+    )
+    .await
+}
+
+pub(crate) async fn retry_node(app: &App, params: NodeWriteParams) -> Result<Value, OpError> {
+    let handle = app.handle(&params.graph)?;
+    write_op(&handle, params.rev, WriteOp::Retry { node: params.node }).await
+}
+
+pub(crate) async fn supersede_node(
+    app: &App,
+    params: SupersedeNodeParams,
+) -> Result<Value, OpError> {
+    let handle = app.handle(&params.graph)?;
+    write_op(
+        &handle,
+        params.rev,
+        WriteOp::Supersede {
+            node: params.node,
+            note: params.note.unwrap_or_default(),
+        },
+    )
+    .await
+}
+
+pub(crate) async fn revise_node(app: &App, params: ReviseNodeParams) -> Result<Value, OpError> {
+    let handle = app.handle(&params.graph)?;
+    let replacement = params.replacement.into_node();
+    write_op(
+        &handle,
+        params.rev,
+        WriteOp::Revise {
+            node: params.node,
+            replacement: Box::new(replacement),
+        },
+    )
+    .await
+}
+
+pub(crate) async fn accept_graph(app: &App, params: GraphRevParams) -> Result<Value, OpError> {
+    let handle = app.handle(&params.graph)?;
+    write_op(&handle, params.rev, WriteOp::Accept).await
+}
+
+pub(crate) async fn finish_graph(app: &App, params: GraphRevParams) -> Result<Value, OpError> {
+    let handle = app.handle(&params.graph)?;
+    write_op(&handle, params.rev, WriteOp::Finish).await
+}
+
+async fn write_op(handle: &GraphHandle, rev: u64, op: WriteOp) -> Result<Value, OpError> {
     let applied = handle.write(&Actor::system(), rev, op).await?;
     let mut value = json!({ "graph": handle.id(), "rev": applied.rev });
     if let Some(id) = applied.id {
@@ -796,97 +1459,6 @@ fn topo_order(graph: &Graph) -> Vec<String> {
         }
     }
     order
-}
-
-fn node_from_value(value: &Value) -> Result<Node, OpError> {
-    let map = value
-        .as_object()
-        .ok_or_else(|| OpError::BadArgs("replacement 必须是对象".to_string()))?;
-    let node_id = match opt_str(map, "id")? {
-        Some(id) => id,
-        None => arg_str(map, "node")?,
-    };
-    Ok(Node {
-        id: node_id.to_string(),
-        title: opt_str(map, "title")?.unwrap_or("").to_string(),
-        agent: arg_str(map, "agent")?.to_string(),
-        payload: opt_str(map, "payload")?.unwrap_or("").to_string(),
-        needs: opt_string_list(map, "needs")?,
-        context: opt_string_list(map, "context")?,
-        status: NodeStatus::Pending,
-        result: None,
-        note: None,
-        attempt: 0,
-        attempt_session: String::new(),
-        usage: Usage::default(),
-    })
-}
-
-fn parse_role(value: &str) -> Result<Role, OpError> {
-    match value {
-        "planner" => Ok(Role::Planner),
-        "scout" => Ok(Role::Scout),
-        "worker" => Ok(Role::Worker),
-        "deliverer" => Ok(Role::Deliverer),
-        "system" => Err(OpError::BadArgs(
-            "图内智能体不能使用 system 角色".to_string(),
-        )),
-        other => Err(OpError::BadArgs(format!("未知角色：{other}"))),
-    }
-}
-
-fn parse_edge_kind(value: &str) -> Result<EdgeKind, OpError> {
-    match value {
-        "needs" => Ok(EdgeKind::Needs),
-        "joins" => Ok(EdgeKind::Joins),
-        other => Err(OpError::BadArgs(format!("未知边类型：{other}"))),
-    }
-}
-
-fn parse_method_status(value: &str) -> Result<MethodStatus, OpError> {
-    MethodStatus::parse(value).ok_or_else(|| OpError::BadArgs(format!("未知方法状态：{value}")))
-}
-
-fn parse_scope(value: Option<&Value>) -> Result<Scope, OpError> {
-    match value {
-        None | Some(Value::Null) => Ok(Scope::default()),
-        Some(Value::Object(map)) => {
-            let field = |key: &str| -> Result<String, OpError> {
-                match map.get(key) {
-                    None | Some(Value::Null) => Ok(String::new()),
-                    Some(Value::String(value)) => Ok(value.trim().to_string()),
-                    Some(_) => Err(OpError::BadArgs(format!("scope.{key} 必须是字符串"))),
-                }
-            };
-            Ok(Scope {
-                os: field("os")?,
-                runtime: field("runtime")?,
-                tool: field("tool")?,
-                version: field("version")?,
-                note: field("note")?,
-            })
-        }
-        Some(_) => Err(OpError::BadArgs("scope 必须是对象".to_string())),
-    }
-}
-
-fn parse_links(value: Option<&Value>) -> Result<Vec<(String, String)>, OpError> {
-    match value {
-        None | Some(Value::Null) => Ok(Vec::new()),
-        Some(Value::Array(values)) => {
-            let mut links = Vec::new();
-            for value in values {
-                let map = value
-                    .as_object()
-                    .ok_or_else(|| OpError::BadArgs("links 的元素必须是对象".to_string()))?;
-                let to = arg_str(map, "to")?.to_string();
-                let relation = opt_str(map, "relation")?.unwrap_or("related").to_string();
-                links.push((to, relation));
-            }
-            Ok(links)
-        }
-        Some(_) => Err(OpError::BadArgs("links 必须是对象数组".to_string())),
-    }
 }
 
 fn to_value<T: Serialize>(value: &T) -> Result<Value, OpError> {

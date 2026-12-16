@@ -12,6 +12,7 @@ rmcp = { workspace = true, features = ["macros", "server", "transport-async-rw",
  "transport-io"] }
 serde.workspace = true
 serde_json.workspace = true
+schemars.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 futures.workspace = true

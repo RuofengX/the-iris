@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::StreamExt;
+use schemars::JsonSchema;
 use serde::Deserialize;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
@@ -22,7 +23,7 @@ use crate::backend::{
 use crate::service::{ActiveExecGuard, Service, TenantState};
 
 /// shell 动作。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ShellAction {
     /// 执行命令。
@@ -38,7 +39,7 @@ pub enum ShellAction {
 }
 
 /// 运行模式。默认后台，不阻塞工具调用。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ShellMode {
     /// 后台运行，立即返回会话名。
@@ -49,30 +50,30 @@ pub enum ShellMode {
 }
 
 /// shell 工具参数。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ShellArgs {
-    /// 动作。
+    /// 动作
     pub action: ShellAction,
-    /// `run` 必填的命令。
+    /// action=run 时要执行的命令
     #[serde(default)]
     pub command: Option<String>,
-    /// 运行模式，默认后台。
+    /// 运行模式，默认 background（立即返回）
     #[serde(default)]
     pub mode: ShellMode,
-    /// 会话名，默认 `default`。
+    /// 后台会话名，默认 default；只允许字母、数字、下划线、连字符和点
     #[serde(default)]
     pub session: Option<String>,
-    /// 前台超时，秒；0 表示不限，不给则用配置里的默认值。
+    /// foreground 等待上限，秒；0 或不给表示不限
     #[serde(default)]
     pub timeout_secs: Option<u64>,
-    /// `send` 写入内容。
+    /// action=send 要写入标准输入的内容
     #[serde(default)]
     pub input: Option<String>,
-    /// `send` 时不自动补换行。
+    /// action=send 时按原样写入，不自动补换行
     #[serde(default)]
     pub raw: bool,
-    /// `output` 取尾部多少行，不给就返回全部。
+    /// action=output 取最后多少行，不给则返回全部
     #[serde(default)]
     pub lines: Option<usize>,
 }
