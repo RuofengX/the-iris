@@ -19,7 +19,8 @@
 #   只配一张默认卡片 iris；工具由调用者在 A2A 请求 metadata 的 iris.mcp 里
 #   按请求提供（irisOS 里 irish 每轮选运行环境：沙盒会话给 boxes MCP，本机会话
 #   给 irish 自己的本机 shell MCP），能启动哪些 MCP 命令由
-#   IRIS_INFER__MCP_COMMANDS 白名单决定。
+#   IRIS_INFER__MCP_COMMANDS 白名单决定，能连哪些 HTTP MCP 地址由
+#   IRIS_INFER__MCP_URLS 前缀白名单决定（默认空，不允许 HTTP）。
 
 [Unit]
 Description=irisOS infer 推理服务
@@ -66,6 +67,8 @@ Environment='IRIS_INFER__AGENTS=[{"id":"iris","name":"iris 推理助手","descri
 # 允许调用者按请求启动的 MCP 命令白名单（JSON）：boxes 沙盒与 irish 自己的
 # 本机 shell MCP。
 Environment='IRIS_INFER__MCP_COMMANDS=["/usr/bin/boxes","/usr/bin/irish"]'
+# 允许调用者按请求连接的 HTTP MCP 地址前缀白名单（JSON）；默认空表示不允许。
+Environment='IRIS_INFER__MCP_URLS=[]'
 # 按任务 MCP：khala 的节点作用域端点在 A2A metadata 的 iris.mcp 里交给 infer；
 # 节点代理只接受 `khala node-mcp --socket <该目录下的 *.sock>`，目录留空则拒绝。
 Environment=IRIS_INFER__NODE_SOCKET_DIR=/run/iris/sockets/khala-nodes

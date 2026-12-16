@@ -53,6 +53,11 @@ pub enum Invocation {
         /// 去哪一侧的智能体。
         guide: Guide,
     },
+    /// `irish mcp --socket 路径`：把 stdio 桥接到本机 shell MCP 套接字。
+    Mcp {
+        /// 本机 MCP 套接字路径。
+        socket: String,
+    },
 }
 
 impl Invocation {
@@ -73,10 +78,11 @@ pub const USAGE: &str = "用法：\n\
   irish                      交互 shell；默认执行普通命令\n\
   irish -c 命令 [名字 [参数]]  跑一段命令就退出\n\
   irish 脚本 [参数...]         跑脚本文件\n\
-  irish -p 问题               调一次 AI，答案写到标准输出\n\n\
+  irish -p 问题               调一次 AI，答案写到标准输出\n\
+  irish mcp --socket 路径     把 stdin/stdout 桥接到本机壳 MCP 套接字\n\n\
 交互壳里普通行就是 shell 命令；行首冒号进 AI：\n\
-  : 问题    问沙盒里的智能体\n\
-  :: 问题   在本机直接问，风险更高\n\
+  : 问题    问沙盒里的智能体（模型拿到 boxes MCP 工具）\n\
+  :: 问题   在本机问（把当前 shell 当 MCP 工具给模型）\n\
   （冒号全角半角都行，`：` 与 `:：` 一样生效）\n\n\
 其他选项：\n\
   -l, --login   登录壳：读 profile\n\
@@ -193,6 +199,11 @@ pub fn parse(argv: &[String]) -> Result<Invocation, String> {
     if stdin_mode {
         return Ok(Invocation::Stdin { args: rest, login });
     }
+    // `mcp` 子命令要在脚本判断之前解析，别把它当脚本文件；普通的 `-c/-l/-s`
+    // 行为不变。
+    if rest.first().map(String::as_str) == Some("mcp") {
+        return parse_mcp(&rest[1..]);
+    }
     if let Some((path, args)) = rest.split_first() {
         return Ok(Invocation::Script {
             path: path.clone(),
@@ -203,6 +214,35 @@ pub fn parse(argv: &[String]) -> Result<Invocation, String> {
     // `-i` 在这里与不带参数的交互壳没有区别；stdin 不是终端时由调用方
     // 退回读标准输入，不会进入 AI 输入层。
     Ok(Invocation::Interactive { login })
+}
+
+/// 解析 `irish mcp --socket <路径>`。
+fn parse_mcp(args: &[String]) -> Result<Invocation, String> {
+    const EXPECTED: &str = "用法：irish mcp --socket 路径";
+    let mut socket = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        let value = if arg == "--socket" {
+            index += 1;
+            args.get(index)
+                .cloned()
+                .ok_or_else(|| format!("mcp 的 --socket 后面缺路径（{EXPECTED}）"))?
+        } else if let Some(value) = arg.strip_prefix("--socket=") {
+            value.to_string()
+        } else {
+            return Err(format!("mcp 不认识的参数：{arg}（{EXPECTED}）"));
+        };
+        if value.trim().is_empty() {
+            return Err(format!("mcp 的 --socket 路径不能为空（{EXPECTED}）"));
+        }
+        if socket.replace(value).is_some() {
+            return Err(format!("mcp 的 --socket 只能给一次（{EXPECTED}）"));
+        }
+        index += 1;
+    }
+    let socket = socket.ok_or_else(|| format!("mcp 需要 --socket 路径（{EXPECTED}）"))?;
+    Ok(Invocation::Mcp { socket })
 }
 
 #[cfg(test)]
@@ -357,6 +397,41 @@ mod tests {
         );
         assert!(USAGE.contains(": 问题"));
         assert!(USAGE.contains(":: 问题"));
+        assert!(USAGE.contains("irish mcp --socket"));
+    }
+
+    #[test]
+    fn 解析_mcp_子命令而不是脚本() {
+        assert_eq!(
+            parse_argv(&["irish", "mcp", "--socket", "/tmp/irish.sock"]).unwrap(),
+            Invocation::Mcp {
+                socket: "/tmp/irish.sock".into(),
+            }
+        );
+        assert_eq!(
+            parse_argv(&["irish", "mcp", "--socket=/tmp/irish.sock"]).unwrap(),
+            Invocation::Mcp {
+                socket: "/tmp/irish.sock".into(),
+            }
+        );
+        assert!(parse_argv(&["irish", "mcp"]).is_err(), "缺 --socket");
+        assert!(parse_argv(&["irish", "mcp", "--socket"]).is_err());
+        assert!(parse_argv(&["irish", "mcp", "--socket", " "]).is_err());
+        assert!(parse_argv(&["irish", "mcp", "--nope"]).is_err());
+        assert!(
+            parse_argv(&["irish", "mcp", "--socket", "/a", "--socket", "/b"]).is_err(),
+            "--socket 只能给一次"
+        );
+        // 真正的脚本名仍然是脚本。
+        assert!(matches!(
+            parse_argv(&["irish", "scripts/mcp", "一"]).unwrap(),
+            Invocation::Script { .. }
+        ));
+        assert!(
+            !parse_argv(&["irish", "mcp", "--socket", "/a"])
+                .unwrap()
+                .login()
+        );
     }
 
     #[test]

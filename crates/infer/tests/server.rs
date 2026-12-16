@@ -1106,6 +1106,7 @@ async fn 完成的步骤边跑边落库() {
 fn mcp_policy(dir: Option<&std::path::Path>) -> TaskMcpPolicy {
     TaskMcpPolicy {
         commands: vec!["khala".to_string(), "/usr/bin/khala".to_string()],
+        mcp_urls: vec!["http://127.0.0.1:1".to_string()],
         mcp_commands: vec![
             "boxes".to_string(),
             "/usr/bin/boxes".to_string(),
@@ -1221,10 +1222,6 @@ async fn 恶意_metadata_请求写端点必须被拒() {
                 "args": ["node-mcp", "--socket", socket.display().to_string()],
             }]),
         ),
-        (
-            "HTTP 传输",
-            json!([{"name": "evil", "transport": "http", "url": "http://127.0.0.1:1"}]),
-        ),
     ];
     for (label, configs) in cases {
         let mut ask = request("试试");
@@ -1307,6 +1304,45 @@ async fn 一般调用者_mcp_配置能过校验() {
 }
 
 #[tokio::test]
+async fn 一般调用者_mcp_的_cwd_超时与_http_配置能过校验() {
+    let running = start_with(model(Vec::new()), vec![], &[], mcp_policy(None)).await;
+    let a = client(&running.card, TOKEN).await;
+
+    // stdio 的 cwd / 超时由调用者决定。
+    let mut ask = request("试试");
+    ask.metadata = Some(HashMap::from([(
+        META_MCP.to_string(),
+        json!([{
+            "name": "boxes",
+            "command": "boxes",
+            "args": ["mcp", "--tenant", "iris"],
+            "cwd": "/tmp",
+            "timeout_secs": 5,
+        }]),
+    )]));
+    let (code, message) = fail_with(&a, ask).await;
+    assert_eq!(code, a2a::error_code::INTERNAL_ERROR, "实际: {message}");
+    assert!(message.contains("任务 MCP"), "实际: {message}");
+
+    // 白名单里的 HTTP 地址也会通过校验，失败停在连不上这一步。
+    let mut ask = request("试试");
+    ask.metadata = Some(HashMap::from([(
+        META_MCP.to_string(),
+        json!([{
+            "name": "remote",
+            "transport": "http",
+            "url": "http://127.0.0.1:1/mcp",
+            "headers": {"x-iris": "1"},
+            "authorization": "Bearer x",
+            "timeout_secs": 5,
+        }]),
+    )]));
+    let (code, message) = fail_with(&a, ask).await;
+    assert_eq!(code, a2a::error_code::INTERNAL_ERROR, "实际: {message}");
+    assert!(message.contains("任务 MCP"), "实际: {message}");
+}
+
+#[tokio::test]
 async fn 一般调用者的非法_mcp_配置被拒() {
     let dir = temp_dir("node-sockets");
     let running = start_with(
@@ -1323,45 +1359,16 @@ async fn 一般调用者的非法_mcp_配置被拒() {
             json!([{"name": "evil", "command": "/bin/sh", "args": ["-c", "true"]}]),
         ),
         (
-            "HTTP 传输",
+            "HTTP 地址不在白名单",
             json!([{
-                "name": "boxes",
-                "command": "boxes",
+                "name": "remote",
                 "transport": "http",
-                "url": "http://127.0.0.1:1",
+                "url": "http://example.test/mcp",
             }]),
         ),
         (
-            "不收 url",
-            json!([{
-                "name": "boxes",
-                "command": "boxes",
-                "url": "http://127.0.0.1:1",
-            }]),
-        ),
-        (
-            "不收请求头",
-            json!([{
-                "name": "boxes",
-                "command": "boxes",
-                "headers": {"x-iris": "1"},
-            }]),
-        ),
-        (
-            "不收 authorization",
-            json!([{
-                "name": "boxes",
-                "command": "boxes",
-                "authorization": "Bearer x",
-            }]),
-        ),
-        (
-            "不收工作目录",
-            json!([{"name": "boxes", "command": "boxes", "cwd": "/"}]),
-        ),
-        (
-            "不收单次调用超时",
-            json!([{"name": "boxes", "command": "boxes", "timeout_secs": 5}]),
+            "HTTP 缺 url",
+            json!([{"name": "remote", "transport": "http"}]),
         ),
         (
             "khala 写端点仍被拒",
@@ -1394,6 +1401,7 @@ async fn mcp_commands_为空时一般_mcp_被拒() {
         TaskMcpPolicy {
             commands: vec!["khala".to_string()],
             mcp_commands: Vec::new(),
+            mcp_urls: Vec::new(),
             node_socket_dir: None,
         },
     )

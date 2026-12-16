@@ -100,6 +100,8 @@ pub struct TaskMcpPolicy {
     pub commands: Vec<String>,
     /// 允许调用者按请求启动的 MCP 程序（程序名或绝对路径）；空表示不允许。
     pub mcp_commands: Vec<String>,
+    /// 允许调用者按请求连接的 HTTP MCP 地址前缀；空表示不允许 HTTP MCP。
+    pub mcp_urls: Vec<String>,
     /// 允许节点代理连接的节点套接字目录；`None` 表示不接受节点作用域 MCP。
     pub node_socket_dir: Option<PathBuf>,
 }
@@ -645,29 +647,77 @@ fn task_mcp(ctx: &ExecutorContext, shared: &Shared) -> Result<Option<Vec<McpConf
 
 /// 校验一条按任务 MCP 配置。
 ///
-/// 所有配置都先拒绝 HTTP 传输/选项、`cwd` 与单次调用超时。然后分两路：
+/// 先看命令是不是 khala 节点代理（[`TaskMcpPolicy::commands`]）：是就只接受
+/// `<程序> node-mcp --socket <节点套接字目录>/<名字>.sock` 这一种形状，且
+/// 不收 `env`、`cwd`、单次调用超时与 HTTP；否则没有写端点权限的节点任务可以把
+/// `khala mcp --endpoint write --socket <写套接字>` 当按任务 MCP 起起来，以
+/// iris-infer 的身份拿到 `Actor::system()` 级写端点，绕过节点 attempt 屏障。
 ///
-/// - 一般调用者 MCP：命令（trim 后精确匹配）在 [`TaskMcpPolicy::mcp_commands`]
-///   里就接受，`args`、`env` 与 `prefix_tools` 由调用者按请求决定。
-/// - khala 节点代理：命令在 [`TaskMcpPolicy::commands`] 里，只接受
-///   `<程序> node-mcp --socket <节点套接字目录>/<名字>.sock`，且 `env` 必须为空。
-///   否则没有写端点权限的节点任务可以把 `khala mcp --endpoint write --socket
-///   <写套接字>` 当按任务 MCP 起起来，以 iris-infer 的身份拿到 `Actor::system()`
-///   级写端点，绕过节点 attempt 屏障。
+/// 其余调用者 MCP 走通用配置：
+///
+/// - stdio：命令在 [`TaskMcpPolicy::mcp_commands`] 里，`args`、`env`、`cwd`、
+///   `prefix_tools` 与单次调用超时都由调用者决定。
+/// - HTTP：`url` 在 [`TaskMcpPolicy::mcp_urls`] 的前缀列表里，`headers`、
+///   `authorization`、单次调用超时都由调用者决定。
 fn check_task_mcp(config: &McpConfig, policy: &TaskMcpPolicy) -> Result<(), String> {
-    if config.is_http() {
-        return Err("只接受 stdio 的 MCP".to_string());
-    }
-    if config.url.is_some() || !config.headers.is_empty() || config.authorization.is_some() {
-        return Err("不收 HTTP 选项".to_string());
-    }
-    if config.cwd.is_some() {
-        return Err("不收工作目录".to_string());
-    }
-    if config.timeout_secs.is_some() {
-        return Err("不收单次调用超时".to_string());
-    }
     let command = config.command.trim();
+    if policy
+        .commands
+        .iter()
+        .any(|allowed| allowed.trim() == command)
+    {
+        if config.is_http() {
+            return Err("节点代理只接受 stdio".to_string());
+        }
+        if config.url.is_some() || !config.headers.is_empty() || config.authorization.is_some() {
+            return Err("节点代理不收 HTTP 选项".to_string());
+        }
+        if !config.env.is_empty() {
+            return Err("节点代理不收环境变量".to_string());
+        }
+        if config.cwd.is_some() {
+            return Err("节点代理不收工作目录".to_string());
+        }
+        if config.timeout_secs.is_some() {
+            return Err("节点代理不收单次调用超时".to_string());
+        }
+        let dir = policy
+            .node_socket_dir
+            .as_deref()
+            .ok_or_else(|| "没有配 IRIS_INFER__NODE_SOCKET_DIR".to_string())?;
+        return match config.args.as_slice() {
+            [subcommand, flag, socket] if subcommand == "node-mcp" && flag == "--socket" => {
+                let socket = Path::new(socket);
+                let name = socket
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or_default();
+                if socket.parent() != Some(dir) || !name.ends_with(".sock") {
+                    return Err(format!(
+                        "节点代理套接字要落在节点套接字目录 {} 下的 *.sock: {}",
+                        dir.display(),
+                        socket.display()
+                    ));
+                }
+                Ok(())
+            }
+            args => Err(format!(
+                "节点代理参数只接受 node-mcp --socket <路径>，实得 {args:?}"
+            )),
+        };
+    }
+
+    if config.is_http() {
+        let url = config.url.as_deref().map(str::trim).unwrap_or_default();
+        if url.is_empty() {
+            return Err("HTTP MCP 缺少 url".to_string());
+        }
+        if !url_allowed(url, &policy.mcp_urls) {
+            return Err(format!("HTTP MCP 地址不在 IRIS_INFER__MCP_URLS 里: {url}"));
+        }
+        return Ok(());
+    }
+
     if policy
         .mcp_commands
         .iter()
@@ -675,42 +725,25 @@ fn check_task_mcp(config: &McpConfig, policy: &TaskMcpPolicy) -> Result<(), Stri
     {
         return Ok(());
     }
-    if !policy
-        .commands
-        .iter()
-        .any(|allowed| allowed.trim() == command)
-    {
-        return Err(format!(
-            "命令不在 IRIS_INFER__MCP_COMMANDS 或 IRIS_INFER__TASK_MCP_COMMANDS 里: {command}"
-        ));
-    }
-    if !config.env.is_empty() {
-        return Err("节点代理不收环境变量".to_string());
-    }
-    let dir = policy
-        .node_socket_dir
-        .as_deref()
-        .ok_or_else(|| "没有配 IRIS_INFER__NODE_SOCKET_DIR".to_string())?;
-    match config.args.as_slice() {
-        [subcommand, flag, socket] if subcommand == "node-mcp" && flag == "--socket" => {
-            let socket = Path::new(socket);
-            let name = socket
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or_default();
-            if socket.parent() != Some(dir) || !name.ends_with(".sock") {
-                return Err(format!(
-                    "节点代理套接字要落在节点套接字目录 {} 下的 *.sock: {}",
-                    dir.display(),
-                    socket.display()
-                ));
-            }
-            Ok(())
-        }
-        args => Err(format!(
-            "节点代理参数只接受 node-mcp --socket <路径>，实得 {args:?}"
-        )),
-    }
+    Err(format!(
+        "命令不在 IRIS_INFER__MCP_COMMANDS 或 IRIS_INFER__TASK_MCP_COMMANDS 里: {command}"
+    ))
+}
+
+/// HTTP MCP 的 URL 是否命中允许的前缀。
+///
+/// 前缀按 URL 段边界匹配：允许 `http://host:port` 可以覆盖它下面的任意路径，
+/// 但不会匹配 `http://host:port.evil.com`。
+fn url_allowed(url: &str, allowed: &[String]) -> bool {
+    let url = url.trim().trim_end_matches('/');
+    allowed.iter().any(|prefix| {
+        let prefix = prefix.trim().trim_end_matches('/');
+        !prefix.is_empty()
+            && (url == prefix
+                || url
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('/')))
+    })
 }
 
 fn store_error(error: core::StoreError) -> A2AError {

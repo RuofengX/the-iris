@@ -54,8 +54,9 @@
 | `IRIS_INFER__DB` | 会话库（SQLite） | `~/.local/share/iris/infer.db` |
 | `IRIS_INFER__CLIENTS` | 客户端凭据，JSON 数组：`[{"name":"iris","token_file":"iris-infer-client-iris","uids":[1000]}]`；`token_file`/`token_env` 与 `uids` 至少有一个，带 `uids` 的客户端可用 UDS 连接，peer uid（`SO_PEERCRED`）命中即视为该客户端主体 | `[]` |
 | `IRIS_INFER__AGENTS` | 智能体，JSON 数组（见下） | `[]` |
-| `IRIS_INFER__MCP_COMMANDS` | 允许调用者从 metadata 的 `iris.mcp` 按请求启动的 MCP 程序（程序名或绝对路径），JSON 数组；命中的命令按调用者给的 `args`、`env`、`prefix_tools` 以 stdio 启动（仍不收 HTTP、`cwd` 与单次调用超时）；空数组禁用一般调用者 MCP | `["boxes","/usr/bin/boxes","irish","/usr/bin/irish"]` |
-| `IRIS_INFER__TASK_MCP_COMMANDS` | 允许以 khala 节点代理形状启动的程序（程序名或绝对路径），JSON 数组；只接受 `node-mcp --socket <节点套接字目录>/<名字>.sock`，不收额外参数、`env`、`cwd` 与 HTTP | `["khala","/usr/bin/khala"]` |
+| `IRIS_INFER__MCP_COMMANDS` | 允许调用者从 metadata 的 `iris.mcp` 按请求启动的 stdio MCP 程序（程序名或绝对路径），JSON 数组；命中的命令按调用者给的 `args`、`env`、`cwd`、`prefix_tools`、`timeout_secs` 启动；空数组禁用 stdio 调用者 MCP | `["boxes","/usr/bin/boxes","irish","/usr/bin/irish"]` |
+| `IRIS_INFER__MCP_URLS` | 允许调用者从 metadata 的 `iris.mcp` 连接的 HTTP MCP 地址前缀（如 `http://127.0.0.1:9000`），JSON 数组；`headers`、`authorization`、`timeout_secs` 由调用者定；空数组禁用 HTTP 调用者 MCP | `[]` |
+| `IRIS_INFER__TASK_MCP_COMMANDS` | 允许以 khala 节点代理形状启动的程序（程序名或绝对路径），JSON 数组；只接受 `node-mcp --socket <节点套接字目录>/<名字>.sock`，不收额外参数、`env`、`cwd`、单次调用超时与 HTTP | `["khala","/usr/bin/khala"]` |
 | `IRIS_INFER__NODE_SOCKET_DIR` | khala 节点代理允许连接的节点套接字目录（khala 的 `node_socket_dir`，`~` 展开）；留空则不接受节点作用域 MCP | 空 |
 
 `agents` 里每个元素：`id`、`name`、`description`、`version`、`model`、`system_prompt`、
@@ -64,10 +65,12 @@ infer 是纯推理服务，工具由调用者按请求提供。
 
 按任务 MCP（请求 metadata 的 `iris.mcp`，值是 `McpConfig` JSON 数组）的总体规则：
 
-- 两路校验：一般调用者 MCP（命令在 `IRIS_INFER__MCP_COMMANDS` 里，stdio，`args`/`env`/
-  `prefix_tools` 由调用者定）与 khala 节点代理形状（命令在 `IRIS_INFER__TASK_MCP_COMMANDS`
-  里，且只能是 `node-mcp --socket <节点套接字目录>/<名字>.sock`，`env` 为空）。两路都
-  拒绝 HTTP、`cwd` 与单次调用超时；命令不在白名单时明确报错。凭据不进消息、
+- 两路校验：一般调用者 MCP（stdio 命令在 `IRIS_INFER__MCP_COMMANDS` 里，`args`/`env`/
+  `cwd`/`prefix_tools`/`timeout_secs` 由调用者定；HTTP 的 `url` 前缀在
+  `IRIS_INFER__MCP_URLS` 里，`headers`/`authorization`/`timeout_secs` 由调用者定）
+  与 khala 节点代理形状（命令在 `IRIS_INFER__TASK_MCP_COMMANDS` 里，且只能是
+  `node-mcp --socket <节点套接字目录>/<名字>.sock`，`env` 为空，不收 `cwd`、超时与
+  HTTP）。命令不在白名单或 URL 不在白名单时明确报错。凭据不进消息、
   `Task.history`、`Task.metadata` 与日志。
 - 请求带 `iris.mcp` 时，任务只拿这些 MCP 的工具，不继承智能体基础工具。
 - 自调用子任务（`iris.parent_task_id` 非空）只能拿父任务有的工具；父任务是带
@@ -99,11 +102,22 @@ infer 是纯推理服务，工具由调用者按请求提供。
 
 | 变量 | 含义 | 默认 |
 | --- | --- | --- |
-| `IRIS_IRISH__A2A__SOCKET` | infer 的 Unix 套接字路径；文件存在就直接走 UDS（不需要 URL 与 token），不存在时退回 `*_URL`/`*_TOKEN_ENV`；都没有时报错 | `/run/iris/sockets/infer.sock` |
-| `IRIS_IRISH__A2A__SANDBOX__URL` | 沙盒智能体的 A2A base URL | 空 |
+| `IRIS_IRISH__A2A__SOCKET` | infer 的 Unix 套接字路径；文件存在就直接走 UDS（不需要 URL 与 token），此时对应的 URL 留空会用根卡片 `http://localhost`；不存在时退回 `*_URL`/`*_TOKEN_ENV`；都没有时报错 | `/run/iris/sockets/infer.sock` |
+| `IRIS_IRISH__A2A__SANDBOX__URL` | 沙盒智能体的 A2A base URL；非空时优先于 UDS 默认卡地址 | 空 |
 | `IRIS_IRISH__A2A__SANDBOX__TOKEN_ENV` | 从哪个环境变量读 token | 空 |
-| `IRIS_IRISH__A2A__LOCAL__URL` | 本机智能体的 A2A base URL | 空 |
+| `IRIS_IRISH__A2A__LOCAL__URL` | 本机智能体的 A2A base URL；非空时优先于 UDS 默认卡地址 | 空 |
 | `IRIS_IRISH__A2A__LOCAL__TOKEN_ENV` | 从哪个环境变量读 token | 空 |
+| `IRIS_IRISH__BOXES__COMMAND` | `boxes` 程序路径（单冒号给 infer 的 MCP 命令） | `/usr/bin/boxes` |
+| `IRIS_IRISH__BOXES__SOCKET` | boxes 守护套接字，传给 `boxes mcp` 的 `IRIS_BOXES__SOCKET_PATH`；不存在时明确报错 | `/run/iris/sockets/boxes.sock` |
+| `IRIS_IRISH__BOXES__TENANT` | `boxes mcp --tenant` 绑定的租户 | `iris` |
+| `IRIS_IRISH__HOST__SOCKET_DIR` | 本机 shell MCP 套接字目录（套接字名 `irish-<uid>-<pid>.sock`） | `/run/iris/sockets` |
+| `IRIS_IRISH__HOST__COMMAND` | `irish mcp --socket` 的子进程命令；留空用当前可执行文件 | 空 |
+| `IRIS_IRISH__HOST__SOCKET_GROUP` | 本机 MCP 套接字属组（组名或数字 gid）；留空不改组 | 空 |
+
+- 行首 `:` 走沙盒智能体：本轮 A2A 请求带 `iris.mcp`，内容为 `boxes mcp --tenant <tenant>` 的 stdio MCP 配置，环境里带 `IRIS_BOXES__SOCKET_PATH`。boxes 套接字不存在时报错，不静默降级。
+- 行首 `::` 走本机智能体：第一次 `::` 时懒启动把当前交互 shell 包装成 MCP 的本地服务，本轮 A2A 请求带 `iris.mcp`，内容为 `irish mcp --socket <socket>` 的 stdio MCP 配置；命令直接在当前 shell 里执行，命令输出与模型文字按时间顺序印在同一个终端（不使用 raw mode）。
+- 本机 MCP 在主目录可用时用 `0660` 与可选 `HOST__SOCKET_GROUP`；目录不可用时退回 `$XDG_RUNTIME_DIR/iris` 或临时目录 `iris-<uid>`（目录 `0700`、套接字 `0600`，只适合同 uid 本地调试）。irisOS 的 `/run/iris/sockets` 用 setgid `2775` 让套接字自动继承 `iris-services` 组，`iris-infer` 才能以同组连接。
+- `irish mcp --socket <路径>` 是独立子命令：只把 stdio 桥接到本机 MCP 套接字，不读 irish 配置、不启动 shell，供 infer 作为 stdio MCP 子进程启动。
 
 ### skill（`crates/skill`）
 
@@ -166,7 +180,9 @@ LoadCredential=iris-infer-api-key:/var/lib/iris/credstore/iris-infer-api-key
   `/etc/profile.d/iris-a2a.sh` 会被 provision 删掉）。
 - `irish` 是登录 shell、没有 systemd 单元：零配置时靠 `IRIS_IRISH__A2A__SOCKET`
   的默认路径（`/run/iris/sockets/infer.sock`）走 UDS，不需要 `IRIS_IRISH__A2A__*`
-  环境变量，也不需要 token；要改用远端/TCP 时自己配 `*_URL` 与 `*_TOKEN_ENV`。
+  环境变量，也不需要 token；只有一张卡片，默认走根卡片地址 `http://localhost`，要改用远端/TCP 时自己配 `*_URL` 与
+  `*_TOKEN_ENV`。`IRIS_IRISH__BOXES__SOCKET` 默认 `/run/iris/sockets/boxes.sock`，
+  本机 MCP 套接字默认放 `/run/iris/sockets`（共享目录按组可访问，供 `iris-infer` 连接）。
 - 本机客户端没有 token，也不落任何明文文件：只有 provider API key 走 systemd
   加密凭证（`LoadCredentialEncrypted`）。
 - UDS 上监听与 TCP 同一套 A2A 路由（JSON-RPC、SSE、卡片与 `/healthz`）；

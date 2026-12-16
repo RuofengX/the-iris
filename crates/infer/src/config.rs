@@ -3,8 +3,8 @@
 //! - 标量与子表（`IRIS_INFER__LISTEN`、`IRIS_INFER__PROVIDER__MODEL`、
 //!   `IRIS_INFER__PROVIDERS__<NAME>__MODEL` 等）由 `core::config::from_env`
 //!   交给 figment 按 `__` 分层解析；
-//! - 列表类（`CLIENTS`、`AGENTS`、`TASK_MCP_COMMANDS`、`MCP_COMMANDS`）是一个
-//!   装 JSON 文本的环境变量，自己解析。
+//! - 列表类（`CLIENTS`、`AGENTS`、`TASK_MCP_COMMANDS`、`MCP_COMMANDS`、
+//!   `MCP_URLS`）是一个装 JSON 文本的环境变量，自己解析。
 //!
 //! 没设的键用本文件里的默认值，不认识的变量忽略；没有配置文件，也没有默认
 //! 配置文件生成。变量表见 `docs/design/config.md`。
@@ -20,7 +20,13 @@ use serde::Deserialize;
 /// 环境变量前缀。
 const PREFIX: &str = "IRIS_INFER__";
 /// 装 JSON 文本的键（前缀后的名字），不交给 figment。
-const JSON_KEYS: &[&str] = &["CLIENTS", "AGENTS", "TASK_MCP_COMMANDS", "MCP_COMMANDS"];
+const JSON_KEYS: &[&str] = &[
+    "CLIENTS",
+    "AGENTS",
+    "TASK_MCP_COMMANDS",
+    "MCP_COMMANDS",
+    "MCP_URLS",
+];
 
 /// infer 的配置。
 ///
@@ -57,6 +63,10 @@ pub struct Config {
     /// 命中的命令按调用者给的 `args`、`env`、`prefix_tools` 以 stdio 启动，
     /// 见 [`core::protocol::META_MCP`]；空列表表示不允许调用者提供 MCP。
     pub mcp_commands: Vec<String>,
+    /// 允许调用者从请求 metadata 的 `iris.mcp` 连接的 HTTP MCP 地址
+    /// （URL 前缀，如 `http://127.0.0.1:9000`）；空列表表示不允许
+    /// HTTP MCP。
+    pub mcp_urls: Vec<String>,
     /// 允许以 khala 节点代理形状启动的程序（程序名或绝对路径）。
     ///
     /// 只允许它以 `node-mcp --socket <节点套接字目录>/<名字>.sock` 的形状
@@ -86,6 +96,7 @@ impl Default for Config {
                 "irish".to_string(),
                 "/usr/bin/irish".to_string(),
             ],
+            mcp_urls: Vec::new(),
             task_mcp_commands: vec!["khala".to_string(), "/usr/bin/khala".to_string()],
             node_socket_dir: String::new(),
         }
@@ -152,6 +163,9 @@ impl Config {
         if let Some(commands) = core::config::env_json("IRIS_INFER__MCP_COMMANDS")? {
             config.mcp_commands = commands;
         }
+        if let Some(urls) = core::config::env_json("IRIS_INFER__MCP_URLS")? {
+            config.mcp_urls = urls;
+        }
         if let Some(commands) = core::config::env_json("IRIS_INFER__TASK_MCP_COMMANDS")? {
             config.task_mcp_commands = commands;
         }
@@ -216,6 +230,7 @@ mod tests {
         "IRIS_INFER__CLIENTS",
         "IRIS_INFER__AGENTS",
         "IRIS_INFER__MCP_COMMANDS",
+        "IRIS_INFER__MCP_URLS",
         "IRIS_INFER__TASK_MCP_COMMANDS",
         "IRIS_INFER__NODE_SOCKET_DIR",
     ];
@@ -253,6 +268,7 @@ mod tests {
                 "/usr/bin/irish".to_string(),
             ]
         );
+        assert!(config.mcp_urls.is_empty(), "默认不接受的 HTTP MCP");
         assert_eq!(
             config.task_mcp_commands,
             ["khala".to_string(), "/usr/bin/khala".to_string()]
@@ -288,6 +304,7 @@ mod tests {
                 r#"[{"id":"sandbox","name":"沙盒","model":"fast/chat","default":true,"allow_self":true}]"#,
             );
             std::env::set_var("IRIS_INFER__MCP_COMMANDS", r#"["boxes","/usr/bin/irish"]"#);
+            std::env::set_var("IRIS_INFER__MCP_URLS", r#"["http://127.0.0.1:9000"]"#);
             std::env::set_var("IRIS_INFER__TASK_MCP_COMMANDS", r#"["khala"]"#);
             std::env::set_var("IRIS_INFER__NODE_SOCKET_DIR", "/run/iris/node-sockets");
         }
@@ -319,6 +336,7 @@ mod tests {
             config.mcp_commands,
             ["boxes".to_string(), "/usr/bin/irish".to_string()]
         );
+        assert_eq!(config.mcp_urls, ["http://127.0.0.1:9000".to_string()]);
         assert_eq!(config.task_mcp_commands, ["khala".to_string()]);
         assert_eq!(config.node_socket_dir, "/run/iris/node-sockets");
     }

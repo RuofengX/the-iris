@@ -1,13 +1,15 @@
 //! 交互壳的输入路由：把一行输入分给 shell 或 AI。
 //!
-//! 只有行首的冒号进 AI：一个 `:` 问沙盒智能体，`::` 在本机问；两个冒号可以是
-//! 半角与全角任意组合（`::`、`:：`、`：:`、`：：`）。引导符与问题之间不需要
-//! 空白，`：你好` 与 `: 你好` 等价。其余行原样交给 shell：`ls` 就是 `ls`。
+//! 只有行首的冒号进 AI：一个 `:` 问沙盒智能体（带 boxes MCP），`::` 在本机问
+//! （带当前交互 shell 作为本机 MCP）；两个冒号可以是半角与全角任意组合
+//! （`::`、`:：`、`：:`、`：：`）。引导符与问题之间不需要空白，`：你好` 与
+//! `: 你好` 等价。其余行原样交给 shell：`ls` 就是 `ls`。
 //!
 //! 路由只负责决定去向，不执行。这样它可以单独测试，也让非交互路径（`-c`、
 //! 脚本、非 TTY）干脆不经过它。
 
-/// 引导符：`:` 进默认的沙盒智能体，`::` 在本机直接问（类似 sudo，风险更高）。
+/// 引导符：`:` 进默认的沙盒智能体（带 boxes MCP），`::` 在本机直接问
+/// （把当前交互 shell 当 MCP 工具给模型，风险更高）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Guide {
     /// `:`：默认（沙盒）智能体。
@@ -39,6 +41,14 @@ impl Guide {
             Self::Sandbox => "IRIS_IRISH__A2A__SANDBOX__URL",
             Self::Local => "IRIS_IRISH__A2A__LOCAL__URL",
         }
+    }
+
+    /// 走 Unix 套接字且没配 URL 时的默认 base URL。
+    ///
+    /// infer 只有一张卡片，根路径 `/.well-known/agent-card.json` 指向它；
+    /// `:` 与 `::` 的区别只在本轮提供的 MCP 环境，不在卡片。
+    pub fn default_url(self) -> &'static str {
+        "http://localhost"
     }
 }
 

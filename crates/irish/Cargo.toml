@@ -11,7 +11,11 @@ ratatui.workspace = true
 crossterm.workspace = true
 tui-markdown.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
+schemars.workspace = true
+rmcp = { workspace = true, features = ["macros", "server", "transport-async-rw", "transport-io"] }
+libc.workspace = true
 a2a-lf.workspace = true
 a2a-client-lf.workspace = true
 brush-core.workspace = true
@@ -22,4 +26,3 @@ brush-interactive = { workspace = true, features = ["reedline"] }
 a2a-server-lf.workspace = true
 axum.workspace = true
 futures.workspace = true
-serde_json.workspace = true

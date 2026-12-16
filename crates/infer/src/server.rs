@@ -299,6 +299,7 @@ fn task_mcp_policy(config: &Config) -> TaskMcpPolicy {
     TaskMcpPolicy {
         commands: config.task_mcp_commands.clone(),
         mcp_commands: config.mcp_commands.clone(),
+        mcp_urls: config.mcp_urls.clone(),
         node_socket_dir: (!dir.is_empty()).then(|| core::config::expand_home(dir)),
     }
 }
