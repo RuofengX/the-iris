@@ -1,36 +1,32 @@
-//! `skill` 的配置文件。
+//! `skill` 的配置：只从 `IRIS_SKILL__*` 环境变量读。
 //!
-//! 配置路径遵循 XDG：`--config` 优先，其次
-//! `XDG_CONFIG_HOME/iris/skill.toml`，缺省 `~/.config/iris/skill.toml`。
-//! 文件不存在时生成默认配置。
+//! 标量（`SOCKET`、`DB`、`PAGE_SIZE`、`READ_ONLY` 等）由 figment 按 `__`
+//! 分层解析；`ROOTS` 是一个装 JSON 文本的环境变量：
+//! `[{"alias":"agents","path":"~/.agents/skills","writable":true}]`。
+//! 没设的键用本文件里的默认值，不认识的变量忽略。没有配置文件、没有
+//! `--config`，也不生成默认配置。变量表见 `docs/design/config.md`。
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
+use figment::Figment;
+use figment::providers::Env;
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use thiserror::Error;
+
+/// 环境变量前缀。
+const PREFIX: &str = "IRIS_SKILL__";
+/// 装 JSON 文本的键（前缀后的名字），不交给 figment。
+const JSON_KEYS: &[&str] = &["ROOTS"];
 
 /// 配置错误。
 #[derive(Debug, Error)]
 pub enum ConfigError {
-    #[error("读写配置 {path} 失败: {source}")]
-    Io {
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
-
-    #[error("解析配置 {path} 失败: {source}")]
-    Toml {
-        path: PathBuf,
-        #[source]
-        source: toml::de::Error,
-    },
+    #[error("配置不合法: {0}")]
+    Env(String),
 
     #[error("配置无效: {0}")]
     Invalid(String),
-
-    #[error("无法确定家目录（HOME 未设置）")]
-    NoHome,
 }
 
 /// 一个扫描根。
@@ -38,7 +34,7 @@ pub enum ConfigError {
 pub struct Root {
     /// 根别名，同时是 URI 的命名空间：`skill://<alias>/<name>/SKILL.md`。
     pub alias: String,
-    /// 根目录路径（已展开 `~` 与相对路径）。
+    /// 根目录路径（已展开 `~`）。
     pub path: PathBuf,
     /// 是否允许写工具写入该根。
     pub writable: bool,
@@ -90,13 +86,12 @@ const DEFAULT_MAX_SCAN_DEPTH: usize = 8;
 
 impl Default for Config {
     fn default() -> Self {
-        let base = PathBuf::new();
         Self {
-            socket: resolve_path(DEFAULT_SOCKET, &base),
+            socket: expand_home(DEFAULT_SOCKET),
             socket_mode: "0660".to_string(),
             socket_dir: String::new(),
             socket_group: String::new(),
-            db: resolve_path(DEFAULT_DB, &base),
+            db: expand_home(DEFAULT_DB),
             include_nested: false,
             cache_ttl_ms: DEFAULT_CACHE_TTL_MS,
             page_size: DEFAULT_PAGE_SIZE,
@@ -105,34 +100,34 @@ impl Default for Config {
             max_scan_depth: DEFAULT_MAX_SCAN_DEPTH,
             read_only: false,
             dangerous: false,
-            roots: default_roots(&base),
+            roots: default_roots(),
         }
     }
 }
 
-fn default_roots(base: &Path) -> Vec<Root> {
+fn default_roots() -> Vec<Root> {
     vec![
         Root {
             alias: "agents".into(),
-            path: resolve_path("~/.agents/skills", base),
+            path: expand_home("~/.agents/skills"),
             writable: true,
             include_hidden: false,
         },
         Root {
             alias: "claude".into(),
-            path: resolve_path("~/.claude/skills", base),
+            path: expand_home("~/.claude/skills"),
             writable: false,
             include_hidden: false,
         },
         Root {
             alias: "pi".into(),
-            path: resolve_path("~/.pi/agent/skills", base),
+            path: expand_home("~/.pi/agent/skills"),
             writable: false,
             include_hidden: false,
         },
         Root {
             alias: "codex".into(),
-            path: resolve_path("~/.codex/skills", base),
+            path: expand_home("~/.codex/skills"),
             writable: false,
             include_hidden: true,
         },
@@ -140,72 +135,22 @@ fn default_roots(base: &Path) -> Vec<Root> {
 }
 
 impl Config {
-    /// 缺省配置路径：`XDG_CONFIG_HOME/iris/skill.toml` 或 `~/.config/iris/skill.toml`。
-    pub fn default_path() -> Result<PathBuf, ConfigError> {
-        if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-            return Ok(PathBuf::from(dir).join("iris").join("skill.toml"));
-        }
-        let home = home_dir().ok_or(ConfigError::NoHome)?;
-        Ok(home.join(".config").join("iris").join("skill.toml"))
-    }
-
-    /// 读取配置；文件不存在时生成默认配置并返回 `created = true`。
-    pub async fn load_or_create(path: &Path) -> Result<(Self, bool), ConfigError> {
-        match tokio::fs::read_to_string(path).await {
-            Ok(text) => {
-                let config = Self::from_toml(&text, path)?;
-                Ok((config, false))
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let text = default_toml();
-                if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                    tokio::fs::create_dir_all(parent)
-                        .await
-                        .map_err(|source| ConfigError::Io {
-                            path: parent.to_path_buf(),
-                            source,
-                        })?;
-                }
-                tokio::fs::write(path, &text)
-                    .await
-                    .map_err(|source| ConfigError::Io {
-                        path: path.to_path_buf(),
-                        source,
-                    })?;
-                let config = Self::from_toml(&text, path)?;
-                Ok((config, true))
-            }
-            Err(source) => Err(ConfigError::Io {
-                path: path.to_path_buf(),
-                source,
-            }),
-        }
-    }
-
-    /// 从 TOML 文本解析；相对路径相对配置文件所在目录。
-    pub fn from_toml(text: &str, path: &Path) -> Result<Self, ConfigError> {
-        let raw: RawConfig = toml::from_str(text).map_err(|source| ConfigError::Toml {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        let base = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."))
-            .to_path_buf();
-        let socket = resolve_path(raw.socket.as_deref().unwrap_or(DEFAULT_SOCKET), &base);
-        let db = resolve_path(raw.db.as_deref().unwrap_or(DEFAULT_DB), &base);
-        let roots = match raw.roots {
+    /// 从 `IRIS_SKILL__*` 环境变量读配置；没设的键用默认值，读到的值要过校验。
+    pub fn load() -> Result<Self, ConfigError> {
+        let raw: RawConfig = from_env(JSON_KEYS)?;
+        let socket = expand_home(raw.socket.as_deref().unwrap_or(DEFAULT_SOCKET));
+        let db = expand_home(raw.db.as_deref().unwrap_or(DEFAULT_DB));
+        let roots = match env_json::<Vec<RawRoot>>("ROOTS")? {
             Some(roots) => roots
                 .into_iter()
                 .map(|root| Root {
-                    path: resolve_path(&root.path, &base),
+                    path: expand_home(&root.path),
                     alias: root.alias,
                     writable: root.writable,
                     include_hidden: root.include_hidden,
                 })
                 .collect(),
-            None => default_roots(&base),
+            None => default_roots(),
         };
         let config = Self {
             socket,
@@ -311,7 +256,7 @@ impl Config {
             .file_name()
             .map(|name| name.to_os_string())
             .unwrap_or_else(|| std::ffi::OsString::from("skill.sock"));
-        resolve_path(dir, Path::new(".")).join(file_name)
+        expand_home(dir).join(file_name)
     }
 
     /// 解析后的套接字权限位。
@@ -328,6 +273,29 @@ impl Config {
     }
 }
 
+/// 按 `IRIS_SKILL__` 前缀读环境变量并解析成 `T`。
+///
+/// 标量与子表交给 figment 按 `__` 分层解析；`json_keys` 里的键不交给它，
+/// 由 [`env_json`] 自己读。
+fn from_env<T: DeserializeOwned>(json_keys: &[&str]) -> Result<T, ConfigError> {
+    Figment::new()
+        .merge(Env::prefixed(PREFIX).ignore(json_keys).split("__"))
+        .extract()
+        .map_err(|error| ConfigError::Env(error.to_string()))
+}
+
+/// 读一个装 JSON 文本的环境变量（`IRIS_SKILL__<key>`）；没设或空白返回 `None`。
+fn env_json<T: DeserializeOwned>(key: &str) -> Result<Option<T>, ConfigError> {
+    let name = format!("{PREFIX}{key}");
+    let raw = match std::env::var(&name) {
+        Ok(raw) if !raw.trim().is_empty() => raw,
+        _ => return Ok(None),
+    };
+    serde_json::from_str(raw.trim())
+        .map(Some)
+        .map_err(|error| ConfigError::Env(format!("环境变量 {name} 不是合法 JSON: {error}")))
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct RawConfig {
@@ -335,6 +303,7 @@ struct RawConfig {
     #[serde(default, deserialize_with = "deserialize_opt_mode")]
     socket_mode: Option<String>,
     socket_dir: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_text")]
     socket_group: Option<String>,
     db: Option<String>,
     include_nested: Option<bool>,
@@ -345,7 +314,6 @@ struct RawConfig {
     max_scan_depth: Option<usize>,
     read_only: Option<bool>,
     dangerous: Option<bool>,
-    roots: Option<Vec<RawRoot>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -356,66 +324,6 @@ struct RawRoot {
     writable: bool,
     #[serde(default)]
     include_hidden: bool,
-}
-
-/// 首次运行时写出的默认配置文本。
-pub fn default_toml() -> String {
-    r#"# the-iris skill 配置（首次运行自动生成）。
-# socket 是 `skill serve` 监听的 Unix 域套接字；db 是 SQLite 索引库。
-# 路径支持开头的 `~`；相对路径相对本配置文件所在目录解析。
-
-socket = "~/.agents/skill.sock"
-# 套接字权限（八进制）；默认 0660 便于同组服务（如系统服务 infer）连接。
-# 跨 UID 接入时建议把 socket_dir 设到 /run/iris/skill/，并配 0660 + socket_group。
-socket_mode = "0660"
-# 可选：替换套接字目录（文件名沿用 socket 的文件名）。
-socket_dir = ""
-# 可选：套接字所属组（组名或 gid）；留空不改组。
-socket_group = ""
-db = "~/.agents/skill.db"
-
-# 默认是否列出嵌套技能（也影响 SEP-2640 skills/list）。
-include_nested = false
-# 列表/读取结果的缓存提示（毫秒）。
-cache_ttl_ms = 5000
-# 列表分页每页条数。
-page_size = 50
-# 单个文件读取与写入的上限（字节）。
-max_read_bytes = 1048576
-# 单次列表响应的大致字节上限，超过时用游标分页。
-max_response_bytes = 8388608
-# 根扫描最大递归深度。
-max_scan_depth = 8
-
-# 只读模式：true 时只注册读工具（skills_list / skill_load / skill_read /
-# skill_validate），守护进程只绑定读端点，不绑定写端点。
-# 默认 false；默认的 `skill mcp` 本身就接读端点，所以智能体不改配置也是只读。
-read_only = false
-# 是否绑定 dangerous 端点（`<socket>.dangerous`）：只有打开它才注册 skill_delete。
-# 普通写端点（`skill mcp --endpoint write`）仍然不含 skill_delete。默认 false。
-dangerous = false
-
-# 可写根优先，其余按配置顺序决定去重与重名优先级。
-[[roots]]
-alias = "agents"
-path = "~/.agents/skills"
-writable = true
-
-[[roots]]
-alias = "claude"
-path = "~/.claude/skills"
-
-[[roots]]
-alias = "pi"
-path = "~/.pi/agent/skills"
-
-[[roots]]
-alias = "codex"
-path = "~/.codex/skills"
-# 含 ~/.codex/skills/.system 下的内置技能。
-include_hidden = true
-"#
-    .to_string()
 }
 
 fn deserialize_opt_mode<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
@@ -431,7 +339,31 @@ where
     Ok(
         Option::<Value>::deserialize(deserializer)?.map(|value| match value {
             Value::Text(text) => text,
-            Value::Number(number) => format!("{number:o}"),
+            // 环境变量里的 `0660` 会被 figment 解析成整数 660；按十进制文本
+            // 还原，后面 `parse_octal_mode` 再把它当八进制数字解析。
+            Value::Number(number) => number.to_string(),
+        }),
+    )
+}
+
+/// 纯数字（例如数字 gid）与 `true`/`false` 会被 figment 解析成对应类型；
+/// 这里按原文本还原成字符串，避免这些合法字符串值解析失败。
+fn deserialize_opt_text<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Value {
+        Text(String),
+        Number(u64),
+        Bool(bool),
+    }
+    Ok(
+        Option::<Value>::deserialize(deserializer)?.map(|value| match value {
+            Value::Text(text) => text,
+            Value::Number(number) => number.to_string(),
+            Value::Bool(flag) => flag.to_string(),
         }),
     )
 }
@@ -501,16 +433,6 @@ fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// 展开路径开头的 `~`；相对路径基于 `base`。
-pub fn resolve_path(raw: &str, base: &Path) -> PathBuf {
-    let path = expand_home(raw);
-    if path.is_absolute() {
-        path
-    } else {
-        base.join(path)
-    }
-}
-
 /// 展开开头的 `~` 与 `~/`。不处理 `~user`。
 pub fn expand_home(raw: &str) -> PathBuf {
     let Some(rest) = raw.strip_prefix('~') else {
@@ -532,9 +454,41 @@ pub fn expand_home(raw: &str) -> PathBuf {
 mod tests {
     use super::*;
 
+    /// 环境变量是进程级状态，测试之间必须串行。
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// 每个测试可能设置的变量；测试开始与结束都清掉。
+    const KEYS: &[&str] = &[
+        "IRIS_SKILL__SOCKET",
+        "IRIS_SKILL__SOCKET_MODE",
+        "IRIS_SKILL__SOCKET_DIR",
+        "IRIS_SKILL__SOCKET_GROUP",
+        "IRIS_SKILL__DB",
+        "IRIS_SKILL__ROOTS",
+        "IRIS_SKILL__INCLUDE_NESTED",
+        "IRIS_SKILL__CACHE_TTL_MS",
+        "IRIS_SKILL__PAGE_SIZE",
+        "IRIS_SKILL__MAX_READ_BYTES",
+        "IRIS_SKILL__MAX_RESPONSE_BYTES",
+        "IRIS_SKILL__MAX_SCAN_DEPTH",
+        "IRIS_SKILL__READ_ONLY",
+        "IRIS_SKILL__DANGEROUS",
+    ];
+
+    fn clear() {
+        for key in KEYS {
+            // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+            unsafe {
+                std::env::remove_var(key);
+            }
+        }
+    }
+
     #[test]
     fn 默认配置包含四个根且只有_agents_可写() {
-        let config = Config::default();
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        clear();
+        let config = Config::load().unwrap();
         let aliases: Vec<&str> = config.roots.iter().map(|r| r.alias.as_str()).collect();
         assert_eq!(aliases, ["agents", "claude", "pi", "codex"]);
         assert!(config.roots[0].writable);
@@ -543,135 +497,164 @@ mod tests {
         assert!(!config.roots[3].writable);
         assert!(config.roots[3].include_hidden);
         assert!(!config.include_nested);
-    }
-
-    #[tokio::test]
-    async fn 配置不存在时生成默认配置并再次读取() {
-        let dir = std::env::temp_dir().join(format!(
-            "the-iris-skill-config-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let path = dir.join("skill.toml");
-        let (config, created) = Config::load_or_create(&path).await.unwrap();
-        assert!(created);
-        assert!(path.exists());
-        assert_eq!(config.roots.len(), 4);
         assert_eq!(config.cache_ttl_ms, 5000);
-
-        let (again, created) = Config::load_or_create(&path).await.unwrap();
-        assert!(!created);
-        assert_eq!(again.socket, config.socket);
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(config.page_size, 50);
+        assert_eq!(config.max_read_bytes, 1024 * 1024);
+        assert_eq!(config.max_scan_depth, 8);
     }
 
     #[test]
-    fn 相对根路径相对配置文件目录解析() {
-        let base = Path::new("/tmp/iris");
-        let text = r#"
-[[roots]]
-alias = "proj"
-path = "skills"
-writable = true
-"#;
-        let config = Config::from_toml(text, &base.join("skill.toml")).unwrap();
+    fn 环境变量覆盖标量与_roots() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        clear();
+        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+        unsafe {
+            std::env::set_var("IRIS_SKILL__SOCKET", "/tmp/skill-test.sock");
+            std::env::set_var("IRIS_SKILL__DB", "/tmp/skill-test.db");
+            std::env::set_var("IRIS_SKILL__PAGE_SIZE", "25");
+            std::env::set_var("IRIS_SKILL__MAX_READ_BYTES", "4096");
+            std::env::set_var("IRIS_SKILL__INCLUDE_NESTED", "true");
+            std::env::set_var("IRIS_SKILL__DANGEROUS", "true");
+            std::env::set_var(
+                "IRIS_SKILL__ROOTS",
+                r#"[{"alias":"proj","path":"~/.agents/proj","writable":true,"include_hidden":true}]"#,
+            );
+            std::env::set_var("IRIS_SKILL__NOPE", "ignored");
+        }
+        let config = Config::load().unwrap();
+        clear();
+
+        assert_eq!(config.socket, PathBuf::from("/tmp/skill-test.sock"));
+        assert_eq!(config.db, PathBuf::from("/tmp/skill-test.db"));
+        assert_eq!(config.page_size, 25);
+        assert_eq!(config.max_read_bytes, 4096);
+        assert!(config.include_nested);
+        assert!(config.dangerous);
+        assert!(!config.read_only);
         assert_eq!(config.roots.len(), 1);
-        assert_eq!(config.roots[0].path, PathBuf::from("/tmp/iris/skills"));
+        assert_eq!(config.roots[0].alias, "proj");
+        assert_eq!(config.roots[0].path, expand_home("~/.agents/proj"));
         assert!(config.roots[0].writable);
+        assert!(config.roots[0].include_hidden);
+    }
+
+    #[test]
+    fn 非法_roots_json_报配置错() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        clear();
+        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+        unsafe {
+            std::env::set_var("IRIS_SKILL__ROOTS", "[{\"alias\":");
+        }
+        let result = Config::load();
+        clear();
+        let error = result.expect_err("非法 JSON 应报错");
+        assert!(
+            error.to_string().contains("IRIS_SKILL__ROOTS"),
+            "实际: {error}"
+        );
     }
 
     #[test]
     fn alias_重复或含非法字符会被拒绝() {
-        let dup = r#"
-[[roots]]
-alias = "a"
-path = "/x"
-[[roots]]
-alias = "a"
-path = "/y"
-"#;
-        assert!(Config::from_toml(dup, Path::new("/tmp/skill.toml")).is_err());
-        let bad = r#"
-[[roots]]
-alias = "a/b"
-path = "/x"
-"#;
-        assert!(Config::from_toml(bad, Path::new("/tmp/skill.toml")).is_err());
-    }
-
-    #[test]
-    fn 默认配置路径遵循_xdg() {
-        let previous = std::env::var_os("XDG_CONFIG_HOME");
-        // SAFETY: 只有本测试读写该环境变量，且测试结束会恢复。
-        unsafe {
-            std::env::set_var("XDG_CONFIG_HOME", "/tmp/iris-skill-xdg-test");
-        }
-        assert_eq!(
-            Config::default_path().unwrap(),
-            PathBuf::from("/tmp/iris-skill-xdg-test/iris/skill.toml")
-        );
-        unsafe {
-            match previous {
-                Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
-                None => std::env::remove_var("XDG_CONFIG_HOME"),
-            }
-        }
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        clear();
+        let dup = Config {
+            roots: vec![
+                Root {
+                    alias: "a".into(),
+                    path: PathBuf::from("/x"),
+                    writable: false,
+                    include_hidden: false,
+                },
+                Root {
+                    alias: "a".into(),
+                    path: PathBuf::from("/y"),
+                    writable: false,
+                    include_hidden: false,
+                },
+            ],
+            ..Config::default()
+        };
+        assert!(dup.validate().is_err());
+        let bad = Config {
+            roots: vec![Root {
+                alias: "a/b".into(),
+                path: PathBuf::from("/x"),
+                writable: false,
+                include_hidden: false,
+            }],
+            ..Config::default()
+        };
+        assert!(bad.validate().is_err());
     }
 
     #[test]
     fn 只读模式与_dangerous_开关默认关闭且互斥() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        clear();
         let config = Config::default();
         assert!(!config.read_only);
         assert!(!config.dangerous);
-        let text = r#"
-read_only = true
-dangerous = true
-"#;
-        assert!(Config::from_toml(text, Path::new("/tmp/skill.toml")).is_err());
-        let text = r#"
-read_only = true
-"#;
-        let config = Config::from_toml(text, Path::new("/tmp/skill.toml")).unwrap();
-        assert!(config.read_only);
-        assert!(!config.dangerous);
-        let text = r#"
-dangerous = true
-"#;
-        let config = Config::from_toml(text, Path::new("/tmp/skill.toml")).unwrap();
-        assert!(!config.read_only);
-        assert!(config.dangerous);
-    }
 
-    #[test]
-    fn 默认配置文本能解析并保留可写根() {
-        let config = Config::from_toml(&default_toml(), Path::new("/tmp/skill.toml")).unwrap();
-        assert_eq!(config.roots.len(), 4);
-        assert!(config.roots[0].writable);
-        assert!(config.roots[3].include_hidden);
+        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+        unsafe {
+            std::env::set_var("IRIS_SKILL__READ_ONLY", "true");
+            std::env::set_var("IRIS_SKILL__DANGEROUS", "true");
+        }
+        let both = Config::load();
+        clear();
+        assert!(both.is_err(), "read_only 与 dangerous 同时为 true 应报错");
+
+        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+        unsafe {
+            std::env::set_var("IRIS_SKILL__READ_ONLY", "true");
+        }
+        let readonly = Config::load().unwrap();
+        clear();
+        assert!(readonly.read_only);
+        assert!(!readonly.dangerous);
+
+        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+        unsafe {
+            std::env::set_var("IRIS_SKILL__DANGEROUS", "true");
+        }
+        let dangerous = Config::load().unwrap();
+        clear();
+        assert!(!dangerous.read_only);
+        assert!(dangerous.dangerous);
     }
 
     #[test]
     fn 套接字默认权限与目录配置() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        clear();
         let config = Config::default();
         assert_eq!(config.socket_mode, "0660");
         assert_eq!(config.socket_mode_bits(), 0o660);
-        let text = r#"
-socket = "/tmp/skill.sock"
-socket_mode = "0660"
-socket_dir = "/run/iris/skill"
-socket_group = "1234"
-"#;
-        let config = Config::from_toml(text, Path::new("/tmp/skill.toml")).unwrap();
+
+        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+        unsafe {
+            std::env::set_var("IRIS_SKILL__SOCKET", "/tmp/skill.sock");
+            std::env::set_var("IRIS_SKILL__SOCKET_MODE", "0660");
+            std::env::set_var("IRIS_SKILL__SOCKET_DIR", "/run/iris/skill");
+            std::env::set_var("IRIS_SKILL__SOCKET_GROUP", "1234");
+        }
+        let config = Config::load().unwrap();
+        clear();
         assert_eq!(config.socket_mode_bits(), 0o660);
         assert_eq!(
             config.socket_path(),
             PathBuf::from("/run/iris/skill/skill.sock")
         );
         assert_eq!(resolve_group("1234").unwrap(), 1234);
-        let bad = Config::from_toml("socket_mode = \"999\"", Path::new("/tmp/skill.toml"));
+
+        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+        unsafe {
+            std::env::set_var("IRIS_SKILL__SOCKET_MODE", "999");
+        }
+        let bad = Config::load();
+        clear();
         assert!(bad.is_err());
     }
 }

@@ -20,7 +20,7 @@ MCP 客户端 --stdio--> boxes mcp --tenant <id>
 ```
 
 - `boxes serve`：守护进程，监听 Unix 域套接字（默认权限 `0660`，可用
-  `socket_mode`/`socket_dir`/`socket_group` 配置），按租户懒创建
+  `IRIS_BOXES__SOCKET_MODE`/`IRIS_BOXES__SOCKET_DIR`/`IRIS_BOXES__SOCKET_GROUP` 配置），按租户懒创建
   容器，定时回收空闲容器，启动时按标签对账清理孤儿容器。
 - `boxes mcp --tenant <id>`：stdio 代理。连接先向守护进程发送租户前言，守护
   进程校验租户 id、并按连接方的 Unix peer credentials（`SO_PEERCRED`）校验它
@@ -36,14 +36,13 @@ MCP 客户端 --stdio--> boxes mcp --tenant <id>
   `boxes serve` 的用户）访问。所以每个用户默认只能访问自己的租户；别的用户
   即使能连上套接字（例如同组 `0660`）也会被拒绝。
 - **允许列表**：要跨 UID 接入（例如系统服务 infer 连某个用户的 boxes），把
-  对端 uid 写进对应租户的 `tenants.<id>.uids = [...]`。列表非空时**完全按列表
+  对端 uid 写进对应租户的 `IRIS_BOXES__TENANTS` 的 `uids`。列表非空时**完全按列表
   校验**，不隐含守护进程自身 uid；要把自己也写上。
 
-```toml
+```sh
 # 只允许 iris 用户与系统服务 iris-infer 访问租户 iris；其他租户仍然只允许
 # 守护进程自身的 uid。
-[tenants.iris]
-uids = [1000, 999]
+IRIS_BOXES__TENANTS='{"iris":{"uids":[1000,999]}}' boxes serve
 ```
 
 校验发生在 MCP 握手与任何业务操作之前：无权访问连接直接关闭，不会创建容器、
@@ -58,76 +57,64 @@ systemctl --user enable --now podman.socket
 # 预先准备镜像（默认不自动拉取）
 podman pull docker.io/library/debian:12-slim
 
-# 启动守护进程；首次运行会生成默认配置
+# 启动守护进程
 boxes serve
 
 # 另一个进程/客户端：把 stdio MCP 连接绑定到租户 alice
 boxes mcp --tenant alice
 ```
 
-配置路径：`--config <path>` 优先，其次 `XDG_CONFIG_HOME/iris/boxes.toml`，
-缺省 `~/.config/iris/boxes.toml`。文件不存在时按默认值生成。跨 UID 接入
-（例如系统服务 infer 连 iris 用户的 boxes）还要在 `[tenants.<id>] uids` 里
-写出对端 uid，否则连接会被拒。
+配置只从 `IRIS_BOXES__*` 环境变量读，标量按 `__` 分层；没有配置文件、没有
+`--config`，也不生成默认配置。没设的变量用默认值，不认识的变量忽略。变量表如下
+（详见 `docs/design/config.md`）；跨 UID 接入（例如系统服务 infer 连 iris 用户的
+boxes）还要在 `IRIS_BOXES__TENANTS` 里写出对端 uid，否则连接会被拒：
 
-默认配置如下（`boxes serve` 生成的 TOML 与之等价）：
+| 变量 | 含义 | 默认 |
+| --- | --- | --- |
+| `IRIS_BOXES__SOCKET_PATH` | 套接字路径（`~` 展开） | `~/.agents/boxes.sock` |
+| `IRIS_BOXES__SOCKET_DIR` | 非空时只替换套接字目录、保留原文件名 | 空 |
+| `IRIS_BOXES__SOCKET_MODE` | 套接字权限（八进制） | `0660` |
+| `IRIS_BOXES__SOCKET_GROUP` | 套接字属组（组名或 gid） | 空 |
+| `IRIS_BOXES__PODMAN_SOCKET` | Podman 的 Docker 兼容 API 地址（`unix://...` 或绝对路径） | 由 `XDG_RUNTIME_DIR` / uid 推导 |
+| `IRIS_BOXES__IMAGE` | 租户容器镜像 | `docker.io/library/debian:12-slim` |
+| `IRIS_BOXES__ALLOW_IMAGE_PULL` | 本地缺镜像时是否自动拉取 | `false` |
+| `IRIS_BOXES__WORKSPACE_ROOT` | 租户工作目录根（挂到 `/workspace`） | `~/.agents/boxes/workspaces` |
+| `IRIS_BOXES__IDLE_TTL_SECS` | 空闲多久后回收容器（秒） | `1800` |
+| `IRIS_BOXES__REAPER_INTERVAL_SECS` | 清理任务运行间隔（秒） | `60` |
+| `IRIS_BOXES__READ_ONLY_ROOT` | 容器根文件系统只读 | `true` |
+| `IRIS_BOXES__NETWORK_MODE` | 容器网络模式（禁止 `host`） | `none` |
+| `IRIS_BOXES__SELINUX_RELABEL` | 挂载工作目录时加 SELinux `:Z` | `true` |
+| `IRIS_BOXES__TMPFS_SIZE_MB` | 容器内 `/tmp`、`/run` 的 tmpfs 大小（MB） | `64` |
+| `IRIS_BOXES__LIMITS__MEMORY_MB` | 内存上限（MB） | `512` |
+| `IRIS_BOXES__LIMITS__CPUS` | CPU 核数上限 | `1.0` |
+| `IRIS_BOXES__LIMITS__PIDS_LIMIT` | 最大进程数 | `128` |
+| `IRIS_BOXES__LIMITS__NOFILE` | 单进程打开文件数上限 | `1024` |
+| `IRIS_BOXES__SHELL__DEFAULT_TIMEOUT_SECS` | 前台默认超时（秒） | `120` |
+| `IRIS_BOXES__SHELL__MAX_TIMEOUT_SECS` | 前台最大超时（秒） | `600` |
+| `IRIS_BOXES__SHELL__MAX_OUTPUT_BYTES` | 单路输出字节上限 | `32768` |
+| `IRIS_BOXES__SHELL__MAX_SESSION_BUFFER_BYTES` | 后台会话环形缓冲上限 | `65536` |
+| `IRIS_BOXES__SHELL__MAX_SESSIONS` | 每租户后台会话数上限 | `16` |
+| `IRIS_BOXES__FS__MAX_READ_BYTES` | 单次读取字节上限 | `262144` |
+| `IRIS_BOXES__FS__MAX_WRITE_BYTES` | 单次写入/编辑字节上限 | `1048576` |
+| `IRIS_BOXES__FS__MAX_LIST_ENTRIES` | 单次列举条目上限 | `1000` |
+| `IRIS_BOXES__FS__MAX_READ_LINES` | 文本一次最多返回行数 | `2000` |
+| `IRIS_BOXES__TENANTS` | 租户授权，JSON 映射（见下） | `{}` |
 
-```toml
-podman_socket = "unix:///run/user/1000/podman/podman.sock" # 缺省由 XDG_RUNTIME_DIR/uid 推导
-image = "docker.io/library/debian:12-slim"
-allow_image_pull = false
-socket_path = "~/.agents/boxes.sock"
-# 缺省套接字权限 0660；跨 UID 接入时建议：
-# socket_mode = "0660"
-# socket_dir = "/run/iris/boxes"
-# socket_group = "iris"
-socket_mode = "0660"
-socket_dir = ""
-socket_group = ""
-workspace_root = "~/.agents/boxes/workspaces"
-idle_ttl_secs = 1800
-reaper_interval_secs = 60
-read_only_root = true
-network_mode = "none"
-selinux_relabel = true
-tmpfs_size_mb = 64
-
-[limits]
-memory_mb = 512
-cpus = 1.0
-pids_limit = 128
-nofile = 1024
-
-[shell]
-default_timeout_secs = 120
-max_timeout_secs = 600
-max_output_bytes = 32768
-max_session_buffer_bytes = 65536
-max_sessions = 16
-
-[fs]
-max_read_bytes = 262144
-max_write_bytes = 1048576
-max_list_entries = 1000
-max_read_lines = 2000
-```
-
-租户授权默认不需要配置（只有守护进程自身的 uid 能用任何租户）；跨 UID 接入
-时加表：
-
-```toml
-# 允许列出的 uid 访问该租户；没列出的租户仍然只允许守护进程自身的 uid。
-[tenants.iris]
-uids = [1000, 999]
-```
-
-环境变量用 `BOXES_` 前缀覆盖，嵌套用双下划线，例如：
+租户授权默认不需要配置（只有守护进程自身的 uid 能用任何租户）；跨 UID 接入时用
+`IRIS_BOXES__TENANTS`：
 
 ```sh
-BOXES_PODMAN_SOCKET=unix:///run/user/1000/podman/podman.sock \
-BOXES_IMAGE=docker.io/library/almalinux:10-minimal \
-BOXES_NETWORK_MODE=none \
-BOXES_LIMITS__MEMORY_MB=1024 \
+# 允许列出的 uid 访问该租户；没列出的租户仍然只允许守护进程自身的 uid。
+IRIS_BOXES__TENANTS='{"iris":{"uids":[1000,999]}}'
+```
+
+其它变量举例：
+
+```sh
+IRIS_BOXES__PODMAN_SOCKET=unix:///run/user/1000/podman/podman.sock \
+IRIS_BOXES__IMAGE=docker.io/library/almalinux:10-minimal \
+IRIS_BOXES__NETWORK_MODE=none \
+IRIS_BOXES__LIMITS__MEMORY_MB=1024 \
 boxes serve
 ```
 
@@ -149,11 +136,11 @@ boxes serve
 选项。默认值：
 
 - rootless Podman；`userns=keep-id`，以宿主 `uid:gid` 运行；
-- 根文件系统只读（`read_only_root = true`，可配置覆盖）；`/workspace` 是唯一
-  可写 bind 挂载（默认 `:rw,Z`，SELinux 重标记可用 `selinux_relabel` 关闭）；
+- 根文件系统只读（`IRIS_BOXES__READ_ONLY_ROOT=true`，可配置覆盖）；`/workspace` 是唯一
+  可写 bind 挂载（默认 `:rw,Z`，SELinux 重标记可用 `IRIS_BOXES__SELINUX_RELABEL=false` 关闭）；
 - `cap_drop = ["ALL"]`，`no-new-privileges`，不覆盖 seccomp（使用 Podman 默认
   seccomp profile）；
-- 默认 `network_mode = "none"`。可配置为受控网络名（字母、数字、下划线、连字符、
+- 默认 `IRIS_BOXES__NETWORK_MODE=none`。可配置为受控网络名（字母、数字、下划线、连字符、
   点），但拒绝 `host` 与 `container:` 等共享用法；模型无法指定网络；
 - `/tmp` 与 `/run` 是受限 tmpfs：`/tmp` 使用 `noexec,nosuid,nodev`；
 - `memory_mb`、`cpus`、`pids_limit`、`nofile` 来自配置，分别映射到内存、
@@ -174,7 +161,7 @@ boxes serve
   `boxes-<tenant>`、标签、宿主工作目录名，避免路径穿越与标签注入。
 - **租户授权**：租户既是命名空间也是授权边界。连接前言的租户 id 只是请求，
   能不能用看连接方的 `SO_PEERCRED` uid：默认只允许守护进程自身的 uid；
-  `[tenants.<id>] uids = [...]` 非空时完全按列表校验。详见上面「租户是命名空间，
+  `IRIS_BOXES__TENANTS` 里的 `uids` 非空时完全按列表校验。详见上面「租户是命名空间，
   也是授权边界」。
 - **一租户一容器**：每租户宿主持久工作目录
   `<workspace_root>/<tenant>`（权限 `0700`）挂到容器 `/workspace`；容器是易失
@@ -285,7 +272,7 @@ cargo test -p boxes -- --ignored --nocapture
   骨架照搬 khala 的 Unix 套接字多连接 + stdio 代理模式。
 - 容器 API：复用 `bollard` 0.22（Docker 兼容层，连接时协商 API 版本）和
   `bollard` 的 exec/create/inspect/list/remove 类型；不自造模型或 Podman 客户端。
-- 配置：复用 `figment` + `toml`（与 core 一致的环境变量覆盖方式）；
+- 配置：复用 `figment` 解析环境变量（与 core 一致的方式）；
   base64 用 `base64`，指纹用 `sha2`。
 - 自研部分仅为项目独有编排：租户校验、容器规格与标签/指纹、生命周期与对账、
   空闲回收、shell wrapper 与会话表、fs 路径校验、MCP 工具分发。未自造 JSON-RPC
@@ -306,7 +293,7 @@ cargo test -p boxes -- --ignored --nocapture
   限制生效，需要在宿主机为用户 systemd 配置 `Delegate=`，上线前用 `podman info`
    验证。
 6. **SELinux `:Z`**：默认开启以适配 Fedora bootc；非 SELinux 主机或宿主目录不
-   希望被重标记时设 `selinux_relabel = false`。
+   希望被重标记时设 `IRIS_BOXES__SELINUX_RELABEL=false`。
 7. **fs 并发与 TOCTOU**：已改用 `openat2` + 目录 FD 逐段打开，I/O 基于已打开
    的 FD（不再检查路径后再按路径打开），显著缩小了同一用户下的符号链接竞态窗口。
    残留风险主要是服务端配置的宿主根路径本身；容器进程若能重命名/替换整个工作
@@ -320,10 +307,10 @@ cargo test -p boxes -- --ignored --nocapture
 10. **Podman API 兼容性**：默认单测只用 mock；真实 Podman 的 exec 流、archive
     之外的路径、资源限制、`userns=keep-id` 与网络模式需在目标 Podman/bootc 上
     跑 `#[ignore]` 集成测试确认。
-11. **传输与鉴权**：只提供本地 Unix 套接字（默认 0660，可配 `socket_mode`/
-    `socket_dir`/`socket_group` 用于跨 UID 接入）+ stdio 代理，没有 Streamable
+11. **传输与鉴权**：只提供本地 Unix 套接字（默认 0660，可配 `IRIS_BOXES__SOCKET_MODE`/
+    `IRIS_BOXES__SOCKET_DIR`/`IRIS_BOXES__SOCKET_GROUP` 用于跨 UID 接入）+ stdio 代理，没有 Streamable
     HTTP、多用户鉴权或 OAuth；连接前言的租户绑定是内部协议，不是外部公开协议。
-    跨 UID 接入还要在 `[tenants.<id>] uids` 里显式授权对方的 uid，套接字权限
+    跨 UID 接入还要在 `IRIS_BOXES__TENANTS` 里显式授权对方的 uid，套接字权限
     本身不放宽租户访问。
 12. **持久化**：未使用 SQLite；状态由 Podman 标签 + 宿主工作目录派生。快照/
     备份工作目录、删除租户、磁盘配额尚未实现。

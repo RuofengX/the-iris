@@ -11,7 +11,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use core::config::Config;
 use khala::config::{A2aConfig, KhalaConfig};
 use khala::daemon::{self, App};
 use khala::graph::{
@@ -54,24 +53,22 @@ impl Drop for TempDir {
     }
 }
 
-fn base_config(dir: &Path) -> Config {
-    let mut config = Config::default();
-    config.daemon.socket_path = dir.join("khala.sock").display().to_string();
-    config.daemon.graphs_dir = dir.join("graphs").display().to_string();
-    config.daemon.max_graphs = 16;
-    config.daemon.max_parallel_nodes = 4;
-    config.daemon.model_concurrency = 4;
-    config.agent.retries = 0;
-    config
-}
-
-fn base_khala(dir: &Path) -> KhalaConfig {
+fn base_config(dir: &Path) -> KhalaConfig {
     KhalaConfig {
+        socket: dir.join("khala.sock").display().to_string(),
         db_dir: dir.join("db").display().to_string(),
         node_socket_dir: dir.join("node-sockets").display().to_string(),
+        max_graphs: 16,
+        max_parallel_nodes: 4,
+        model_concurrency: 4,
+        retries: 0,
         a2a: A2aConfig::default(),
         ..KhalaConfig::default()
     }
+}
+
+fn base_khala(dir: &Path) -> KhalaConfig {
+    base_config(dir)
 }
 
 fn args(value: Value) -> Map<String, Value> {
@@ -201,13 +198,9 @@ fn is_hex_id(id: &str) -> bool {
 async fn 建图加节点调度回写查询() {
     let dir = TempDir::new("flow");
     let recorded = Arc::new(Mutex::new(Vec::new()));
-    let app = App::new(
-        base_config(&dir.0),
-        base_khala(&dir.0),
-        immediate_dispatcher(recorded.clone()),
-    )
-    .await
-    .expect("构造 App 失败");
+    let app = App::new(base_khala(&dir.0), immediate_dispatcher(recorded.clone()))
+        .await
+        .expect("构造 App 失败");
 
     let created = wr(
         &app,
@@ -390,12 +383,10 @@ async fn 节点作用域凭据只能写本次尝试() {
             })
         })
     };
-    let mut config = base_config(&dir.0);
-    config.daemon.max_parallel_nodes = 2;
-    config.agent.retries = 1;
-    let app = App::new(config, base_khala(&dir.0), dispatch)
-        .await
-        .expect("构造 App 失败");
+    let mut config = base_khala(&dir.0);
+    config.max_parallel_nodes = 2;
+    config.retries = 1;
+    let app = App::new(config, dispatch).await.expect("构造 App 失败");
 
     let created = wr(&app, "create_graph", json!({"goal": "作用域测试"})).await;
     let graph = created["graph"].as_str().unwrap().to_string();
@@ -721,7 +712,7 @@ async fn 外部取消在飞节点会通知_a2a_任务() {
             })
         })
     };
-    let app = App::new(base_config(&dir.0), base_khala(&dir.0), dispatch)
+    let app = App::new(base_khala(&dir.0), dispatch)
         .await
         .expect("构造 App 失败");
     let created = wr(&app, "create_graph", json!({"goal": "取消测试"})).await;
@@ -769,15 +760,10 @@ async fn 外部取消在飞节点会通知_a2a_任务() {
 async fn sqlite_独立库落盘与重启读回() {
     let dir = TempDir::new("persist");
     let recorded = Arc::new(Mutex::new(Vec::new()));
-    let config = base_config(&dir.0);
     let khala_config = base_khala(&dir.0);
-    let app = App::new(
-        config.clone(),
-        khala_config.clone(),
-        immediate_dispatcher(recorded.clone()),
-    )
-    .await
-    .expect("构造 App 失败");
+    let app = App::new(khala_config.clone(), immediate_dispatcher(recorded.clone()))
+        .await
+        .expect("构造 App 失败");
 
     let created = wr(
         &app,
@@ -957,7 +943,7 @@ async fn sqlite_独立库落盘与重启读回() {
 
     // 重开 App：图、经验、方法都从各自的 SQLite 库读回。
     let recorded = Arc::new(Mutex::new(Vec::new()));
-    let app = App::new(config, khala_config, immediate_dispatcher(recorded))
+    let app = App::new(khala_config, immediate_dispatcher(recorded))
         .await
         .expect("重启构造 App 失败");
     let got = rd(&app, "get_graph", json!({"graph": graph})).await;
@@ -1007,7 +993,6 @@ async fn sqlite_独立库落盘与重启读回() {
 #[tokio::test]
 async fn 启动恢复把_running_节点标为_interrupted() {
     let dir = TempDir::new("recover");
-    let config = base_config(&dir.0);
     let khala = base_khala(&dir.0);
     let mut graph = Graph::new("g1", "目标", "验收");
     let system = Actor::system();
@@ -1070,7 +1055,7 @@ async fn 启动恢复把_running_节点标为_interrupted() {
     drop(stores);
 
     let recorded = Arc::new(Mutex::new(Vec::new()));
-    let app = App::new(config, khala, immediate_dispatcher(recorded.clone()))
+    let app = App::new(khala, immediate_dispatcher(recorded.clone()))
         .await
         .expect("构造 App 失败");
     let view = app.snapshot("g1").await.unwrap();
@@ -1254,12 +1239,10 @@ async fn 旧尝试的迟到写入在新尝试开始后被拒绝() {
             })
         })
     };
-    let mut config = base_config(&dir.0);
-    config.daemon.max_parallel_nodes = 1;
-    config.agent.retries = 1;
-    let app = App::new(config, base_khala(&dir.0), dispatch)
-        .await
-        .expect("构造 App 失败");
+    let mut config = base_khala(&dir.0);
+    config.max_parallel_nodes = 1;
+    config.retries = 1;
+    let app = App::new(config, dispatch).await.expect("构造 App 失败");
     let created = wr(&app, "create_graph", json!({"goal": "屏障测试"})).await;
     let graph = created["graph"].as_str().unwrap().to_string();
     let rev = created["rev"].as_u64().unwrap();
@@ -1353,11 +1336,9 @@ async fn 尝试序号重启后继续递增且会话_id_不泄露图_id() {
             })
         })
     };
-    let mut config = base_config(&dir.0);
-    config.agent.retries = 1;
-    let app = App::new(config, base_khala(&dir.0), dispatch)
-        .await
-        .expect("构造 App 失败");
+    let mut config = base_khala(&dir.0);
+    config.retries = 1;
+    let app = App::new(config, dispatch).await.expect("构造 App 失败");
     let created = wr(&app, "create_graph", json!({"goal": "尝试序号"})).await;
     let graph = created["graph"].as_str().unwrap().to_string();
     let rev = created["rev"].as_u64().unwrap();
@@ -1401,15 +1382,11 @@ async fn 尝试序号重启后继续递增且会话_id_不泄露图_id() {
 
     // 重启后尝试序号从图数据库继续，不复用旧 attempt。
     let recorded_again = Arc::new(Mutex::new(Vec::new()));
-    let mut config = base_config(&dir.0);
-    config.agent.retries = 0;
-    let app = App::new(
-        config,
-        base_khala(&dir.0),
-        immediate_dispatcher(recorded_again.clone()),
-    )
-    .await
-    .expect("重启构造 App 失败");
+    let mut config = base_khala(&dir.0);
+    config.retries = 0;
+    let app = App::new(config, immediate_dispatcher(recorded_again.clone()))
+        .await
+        .expect("重启构造 App 失败");
     let view = app.snapshot(&graph).await.unwrap();
     let node_a = view.graph.node("a").unwrap();
     assert_eq!(node_a.attempt, 2);

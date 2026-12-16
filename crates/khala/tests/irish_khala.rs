@@ -8,9 +8,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use core::config::Config;
 use core::tool::{McpConfig, McpServer};
-use khala::config::KhalaConfig;
 use rig_core::tool::ToolExecutionError;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -39,26 +37,28 @@ impl Drop for TempDir {
     }
 }
 
-fn write_config(dir: &Path, socket: &Path) -> PathBuf {
-    let path = dir.join("khala.toml");
-    let mut config = Config::default();
-    config.daemon.socket_path = socket.display().to_string();
-    config.daemon.graphs_dir = dir.join("graphs").display().to_string();
-    let text = format!(
-        "{}\n[khala]\ndb_dir = {:?}\nnode_socket_dir = {:?}\n",
-        config.to_toml().unwrap(),
-        dir.join("db").display().to_string(),
-        dir.join("node-sockets").display().to_string()
-    );
-    std::fs::write(&path, text).unwrap();
-    path
+/// khala 子进程的环境变量：套接字、数据库与节点套接字目录都在临时目录下。
+fn khala_env(dir: &Path, socket: &Path) -> Vec<(String, String)> {
+    vec![
+        (
+            "IRIS_KHALA__SOCKET".to_string(),
+            socket.display().to_string(),
+        ),
+        (
+            "IRIS_KHALA__DB_DIR".to_string(),
+            dir.join("db").display().to_string(),
+        ),
+        (
+            "IRIS_KHALA__NODE_SOCKET_DIR".to_string(),
+            dir.join("node-sockets").display().to_string(),
+        ),
+    ]
 }
 
-async fn start_serve(config: &Path, socket: &Path) -> Child {
+async fn start_serve(env: &[(String, String)], socket: &Path) -> Child {
     let mut serve = Command::new(env!("CARGO_BIN_EXE_khala"))
-        .arg("--config")
-        .arg(config)
         .arg("serve")
+        .envs(env.iter().cloned())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -91,15 +91,12 @@ fn error_json(error: &ToolExecutionError) -> Value {
     serde_json::from_str(text).expect("错误输出应当是 JSON")
 }
 
-async fn connect(config: &Path, args: &[&str]) -> McpServer {
+async fn connect(env: &[(String, String)], args: &[&str]) -> McpServer {
     let mcp_config = McpConfig {
         name: "khala".to_string(),
         command: env!("CARGO_BIN_EXE_khala").to_string(),
-        args: {
-            let mut all = vec!["--config".to_string(), config.display().to_string()];
-            all.extend(args.iter().map(|arg| arg.to_string()));
-            all
-        },
+        args: args.iter().map(|arg| arg.to_string()).collect(),
+        env: env.iter().cloned().collect(),
         ..McpConfig::default()
     };
     tokio::time::timeout(Duration::from_secs(10), McpServer::connect(mcp_config))
@@ -112,11 +109,11 @@ async fn connect(config: &Path, args: &[&str]) -> McpServer {
 async fn irish_的_mcp_客户端连到真实_khala_并调用读与写端点() {
     let dir = TempDir::new("e2e");
     let socket = dir.0.join("khala.sock");
-    let config_path = write_config(&dir.0, &socket);
-    let serve = start_serve(&config_path, &socket).await;
+    let env = khala_env(&dir.0, &socket);
+    let serve = start_serve(&env, &socket).await;
 
     // 读端点：irish 默认加载这个端点，只有查询工具。
-    let read = connect(&config_path, &["mcp"]).await;
+    let read = connect(&env, &["mcp"]).await;
     let read_tools = tokio::time::timeout(Duration::from_secs(10), read.tools(false))
         .await
         .expect("取读工具列表超时")
@@ -128,7 +125,7 @@ async fn irish_的_mcp_客户端连到真实_khala_并调用读与写端点() {
     assert!(!read_names.contains(&"add_node"));
 
     // 写端点：显式连接，只有写工具。
-    let write = connect(&config_path, &["mcp", "--endpoint", "write"]).await;
+    let write = connect(&env, &["mcp", "--endpoint", "write"]).await;
     let write_tools = tokio::time::timeout(Duration::from_secs(10), write.tools(false))
         .await
         .expect("取写工具列表超时")
@@ -212,58 +209,4 @@ async fn irish_的_mcp_客户端连到真实_khala_并调用读与写端点() {
     let shutdown = tokio::time::timeout(Duration::from_secs(5), read.shutdown()).await;
     assert!(shutdown.is_ok(), "关闭读 MCP 连接超时");
     stop_serve(serve).await;
-}
-
-#[test]
-fn 示例配置可由_config_load_解析() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/examples/khala.toml");
-    let config = Config::load(khala::config::MODULE, &path).expect("示例配置应当能加载");
-
-    assert_eq!(config.agent.retries, 3);
-    assert_eq!(config.daemon.socket_path, "~/.agents/khala.sock");
-    assert_eq!(config.daemon.graphs_dir, "~/.agents/graphs");
-    assert_eq!(config.daemon.max_graphs, 16);
-    assert_eq!(config.daemon.max_parallel_nodes, 4);
-    assert_eq!(config.daemon.model_concurrency, 8);
-
-    let khala = KhalaConfig::load(&path).expect("示例配置里的 [khala] 段应当能加载");
-    assert_eq!(khala.db_dir, "~/.agents/khala");
-    assert_eq!(khala.node_socket_dir, "");
-    assert_eq!(khala.a2a.card_url, "http://127.0.0.1:8080");
-    assert_eq!(khala.a2a.bearer_token_env, "IRIS_KHALA_A2A_TOKEN");
-    assert!(khala.a2a.bearer_token_file.is_empty());
-}
-
-#[test]
-fn irish_配置里的_khala_条目能加载为_mcp_服务器() {
-    let dir = TempDir::new("irish-config");
-    let path = dir.0.join("infer.toml");
-    std::fs::write(
-        &path,
-        r#"
-[[mcp.servers]]
-name = "khala"
-command = "khala"
-args = ["mcp"]
-prefix_tools = false
-
-[[mcp.servers]]
-name = "khala-write"
-command = "khala"
-args = ["mcp", "--endpoint", "write"]
-prefix_tools = false
-"#,
-    )
-    .unwrap();
-
-    let config = Config::load("infer", &path).expect("配置片段应当能加载");
-    assert_eq!(config.mcp.servers.len(), 2);
-    let read = &config.mcp.servers[0];
-    assert_eq!(read.name, "khala");
-    assert_eq!(read.command, "khala");
-    assert_eq!(read.args, vec!["mcp"]);
-    assert!(!read.prefix_tools);
-    assert!(!read.is_http());
-    let write = &config.mcp.servers[1];
-    assert_eq!(write.args, vec!["mcp", "--endpoint", "write"]);
 }

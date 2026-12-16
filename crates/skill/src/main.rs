@@ -1,19 +1,20 @@
 //! the-iris 技能库服务端入口，同时提供 stdio 代理。
 //!
 //! 用法：
-//! - `skill serve` 监听 Unix 域套接字端点：读端点（`socket`，只注册读工具）、
-//!   写端点（`<socket>.write`，加创建/改写工具），配置 `dangerous = true` 时
-//!   才绑定 dangerous 端点（`<socket>.dangerous`，额外注册 `skill_delete`）。
-//!   套接字权限默认 0660，可用 `socket_mode` 配置，另有 `socket_dir`、
-//!   `socket_group` 可选；`read_only = true` 时只绑定读端点。收到 Ctrl-C 或
-//!   SIGTERM 时停止接受新连接并删除套接字文件后退出。
+//! - `skill serve` 监听 Unix 域套接字端点：读端点（`IRIS_SKILL__SOCKET`，只
+//!   注册读工具）、写端点（`<socket>.write`，加创建/改写工具），配置
+//!   `IRIS_SKILL__DANGEROUS=true` 时才绑定 dangerous 端点
+//!   （`<socket>.dangerous`，额外注册 `skill_delete`）。套接字权限默认 0660，
+//!   可用 `IRIS_SKILL__SOCKET_MODE` 配置，另有 `IRIS_SKILL__SOCKET_DIR`、
+//!   `IRIS_SKILL__SOCKET_GROUP` 可选；`IRIS_SKILL__READ_ONLY=true` 时只绑定
+//!   读端点。收到 Ctrl-C 或 SIGTERM 时停止接受新连接并删除套接字文件后退出。
 //! - `skill mcp [--endpoint read|write|dangerous] [--socket <path>]` 把标准
 //!   输入输出桥接到守护进程的某个端点，默认读端点（只读），客户端只需会说
 //!   stdio。infer 的默认智能体用 `skill mcp` 就是只读的。
 //!
-//! 配置路径遵循 XDG：`--config` 优先，其次
-//! `XDG_CONFIG_HOME/iris/skill.toml`，缺省 `~/.config/iris/skill.toml`；
-//! 文件不存在时按默认值生成。
+//! 配置只从 `IRIS_SKILL__*` 环境变量读（变量表见 `docs/design/config.md`）：
+//! 标量按 `__` 分层，`IRIS_SKILL__ROOTS` 是装 JSON 的根列表。没有配置文件、
+//! 没有 `--config`，也不生成默认配置。
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -50,10 +51,6 @@ impl Endpoint {
 #[derive(Parser)]
 #[command(name = "skill", version, about = "the-iris 技能库服务端")]
 struct Args {
-    /// 配置文件路径。缺省遵循 XDG 规则。
-    #[arg(long, global = true)]
-    config: Option<PathBuf>,
-
     #[command(subcommand)]
     command: Command,
 }
@@ -84,14 +81,7 @@ async fn main() {
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
-    let config_path = match args.config {
-        Some(path) => path,
-        None => Config::default_path()?,
-    };
-    let (config, created) = Config::load_or_create(&config_path).await?;
-    if created {
-        eprintln!("已生成配置：{}", config_path.display());
-    }
+    let config = Config::load()?;
 
     match args.command {
         Command::Serve => {
@@ -162,7 +152,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 eprintln!("skill 正在监听 {}（{label}）", socket.display());
             }
             if read_only {
-                eprintln!("skill：只读模式（read_only = true），只提供读端点");
+                eprintln!("skill：只读模式（IRIS_SKILL__READ_ONLY=true），只提供读端点");
             }
 
             // 每个端点一个服务任务；任何一个结束或收到退出信号就整体收手。
@@ -205,14 +195,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Command::Mcp { endpoint, socket } => {
             if config.read_only && !matches!(endpoint, Endpoint::Read) {
                 return Err(format!(
-                    "配置为只读模式（read_only = true），没有{}端点；只能接读端点",
+                    "配置为只读模式（IRIS_SKILL__READ_ONLY=true），没有{}端点；只能接读端点",
                     endpoint.label()
                 )
                 .into());
             }
             if matches!(endpoint, Endpoint::Dangerous) && !config.dangerous {
                 return Err(
-                    "没有开 dangerous 端点：在配置里设 dangerous = true 后重启 skill serve".into(),
+                    "没有开 dangerous 端点：设 IRIS_SKILL__DANGEROUS=true 后重启 skill serve"
+                        .into(),
                 );
             }
             let read_socket = config.socket_path();

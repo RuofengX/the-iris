@@ -12,7 +12,7 @@ serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 clap.workspace = true
-toml.workspace = true
+figment.workspace = true
 rusqlite.workspace = true
 tokio-rusqlite.workspace = true
 # 与 rmcp 的 skills-fs 使用同一个 YAML 解析器，避免两套解析结果不一致。

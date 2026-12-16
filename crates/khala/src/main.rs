@@ -9,27 +9,20 @@
 //! - `khala node-mcp --socket <path>` 把 stdio 桥接到节点作用域端点；路径就是
 //!   本次节点尝试的凭据（由 khala 放进 A2A metadata，交给 infer 侧环境）。
 //!
-//! 配置路径：`--config` 优先，缺省 `XDG_CONFIG_HOME/iris/khala.toml`，再其次
-//! `~/.config/iris/khala.toml`；低优先级还会读 irisOS 分发的
-//! `/etc/iris/khala.toml`、内核 cmdline 的 `irisos.*` 与 `IRIS_*` 环境变量。
-//! khala 不读 infer 与 irish 的配置文件。
+//! 配置只从 `IRIS_KHALA__*` 环境变量读（变量表见 `docs/design/config.md`）：
+//! 标量与子表按 `__` 分层。没有配置文件、没有 `--config`，也不生成默认配置。
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use core::config::{Config, user_config_path};
-use khala::config::{KhalaConfig, MODULE};
+use khala::config::KhalaConfig;
 use khala::daemon::{self, App, ReadHandler, WriteHandler};
 
 /// 命令行参数。
 #[derive(Parser)]
 #[command(name = "khala", version, about = "the-iris 可查询推理图库")]
 struct Args {
-    /// 配置文件路径。缺省遵循 XDG 规则。
-    #[arg(long, global = true)]
-    config: Option<PathBuf>,
-
     #[command(subcommand)]
     command: Command,
 }
@@ -75,15 +68,11 @@ async fn main() {
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
-    let config_path = args.config.unwrap_or_else(|| user_config_path(MODULE));
-    // 不用 load_or_create：在 iris 用户家目录生成默认配置会盖掉
-    // /etc/iris/khala.toml 里的 [daemon] socket_path（跨 UID 通道）。
-    let config = Config::load(MODULE, &config_path)?;
-    let khala_config = KhalaConfig::load(&config_path)?;
+    let khala_config = KhalaConfig::load()?;
 
     match args.command {
         Command::Serve => {
-            let read_socket = khala_config.control_socket_path(&config.daemon_socket());
+            let read_socket = khala_config.control_socket_path();
             let write_socket = daemon::write_socket_path(&read_socket);
             let options = daemon::SocketOptions {
                 mode: khala_config.socket_mode_bits(),
@@ -95,7 +84,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             };
             let read_listener = daemon::bind_unix_with(&read_socket, options).await?;
             let write_listener = daemon::bind_unix_with(&write_socket, options).await?;
-            let app = Arc::new(App::from_config(config, khala_config).await?);
+            let app = Arc::new(App::from_config(khala_config).await?);
             eprintln!(
                 "khala 正在监听 {}（读）与 {}（写）",
                 read_socket.display(),
@@ -130,7 +119,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             result?;
         }
         Command::Mcp { endpoint, socket } => {
-            let read_socket = khala_config.control_socket_path(&config.daemon_socket());
+            let read_socket = khala_config.control_socket_path();
             let socket = socket.unwrap_or_else(|| match endpoint {
                 Endpoint::Read => read_socket.clone(),
                 Endpoint::Write => daemon::write_socket_path(&read_socket),
