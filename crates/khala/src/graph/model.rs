@@ -234,6 +234,12 @@ pub struct Node {
     /// 备注：失败原因、取消原因、取代说明等。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// 节点当前尝试序号（单调递增，持久化在节点行里）。
+    #[serde(default)]
+    pub attempt: u64,
+    /// 当前尝试的 A2A 会话 id（随机值，不反推出图 id）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub attempt_session: String,
     /// 模型用量，直接复用 rig 的 [`Usage`]。
     #[serde(default, skip_serializing_if = "usage_is_empty")]
     pub usage: Usage,
@@ -341,6 +347,9 @@ pub struct Graph {
     pub rev: u64,
     /// 日志序号。
     pub seq: u64,
+    /// 单调递增的尝试序号（跨重启持久化）。
+    #[serde(default)]
+    pub attempt_seq: u64,
     /// 验收。
     #[serde(default)]
     pub criteria: Criteria,
@@ -458,6 +467,16 @@ pub enum WriteOp {
         /// 节点 id。
         node: String,
     },
+    /// 开始一次节点尝试：节点必须是 running；记录递增的尝试序号与本次 A2A
+    /// 会话 id（随机值，用于 A2A contextId，不泄露图 id）。执行器专用。
+    BeginAttempt {
+        /// 节点 id。
+        node: String,
+        /// 本次尝试序号，必须大于当前 `attempt_seq`。
+        attempt: u64,
+        /// 本次尝试的随机会话 id。
+        context_id: String,
+    },
     /// 重跑节点：interrupted -> pending，清掉备注，等待重新调度。
     ///
     /// 启动恢复把上次退出时的 `running` 节点标成 `interrupted`；客户端决定重跑
@@ -474,6 +493,8 @@ pub enum WriteOp {
         result: String,
         /// 模型用量。
         usage: Usage,
+        /// 节点作用域写入要求匹配的当前尝试序号；system 可省略。
+        expected_attempt: Option<u64>,
     },
     /// 标记失败：running -> failed。
     Fail {
@@ -483,6 +504,8 @@ pub enum WriteOp {
         note: String,
         /// 累计用量。
         usage: Usage,
+        /// 节点作用域写入要求匹配的当前尝试序号；system 可省略。
+        expected_attempt: Option<u64>,
     },
     /// 取消节点：pending/running/interrupted -> cancelled。
     Cancel {
@@ -492,6 +515,8 @@ pub enum WriteOp {
         note: String,
         /// 累计用量。
         usage: Usage,
+        /// 节点作用域写入要求匹配的当前尝试序号；system 可省略。
+        expected_attempt: Option<u64>,
     },
     /// 取代节点：保留节点，只标 superseded 并记下备注。
     ///
@@ -530,6 +555,7 @@ impl WriteOp {
             Self::Link { .. } => "link",
             Self::AddContext { .. } => "add_context",
             Self::Claim { .. } => "claim",
+            Self::BeginAttempt { .. } => "begin_attempt",
             Self::Retry { .. } => "retry",
             Self::Submit { .. } => "submit",
             Self::Fail { .. } => "fail",
@@ -606,6 +632,16 @@ pub enum GraphError {
         status: NodeStatus,
         /// 操作名。
         op: &'static str,
+    },
+    /// 节点作用域写入携带的尝试序号已过期（节点已进入下一次尝试）。
+    #[error("节点 {node} 的尝试已过期：携带 {expected}，当前 {actual}")]
+    AttemptMismatch {
+        /// 节点 id。
+        node: String,
+        /// 写入携带的尝试序号。
+        expected: u64,
+        /// 节点当前尝试序号。
+        actual: u64,
     },
     /// 角色或领取人不允许该操作。
     #[error("权限不足：角色 {role} 不能执行 {op}")]
@@ -705,6 +741,7 @@ impl Graph {
             status: GraphStatus::Open,
             rev: 0,
             seq: 0,
+            attempt_seq: 0,
             criteria: Criteria {
                 text: criteria.into(),
                 passed: false,
@@ -1237,6 +1274,38 @@ impl Graph {
                 self.nodes[index].note = None;
                 Ok((detail, None))
             }
+            WriteOp::BeginAttempt {
+                node,
+                attempt,
+                context_id,
+            } => {
+                let index = self.node_index(&node)?;
+                let status = self.nodes[index].status;
+                if status != NodeStatus::Running {
+                    return Err(GraphError::InvalidTransition {
+                        node,
+                        status,
+                        op: "begin_attempt",
+                    });
+                }
+                if context_id.is_empty() {
+                    return Err(GraphError::Invalid(format!(
+                        "节点 {node} 的尝试会话 id 不能为空"
+                    )));
+                }
+                if attempt <= self.attempt_seq {
+                    return Err(GraphError::Invalid(format!(
+                        "节点 {node} 的尝试序号必须递增：当前 {}，收到 {attempt}",
+                        self.attempt_seq
+                    )));
+                }
+                self.attempt_seq = attempt;
+                let detail = format!("{node}: attempt {attempt}");
+                let target = &mut self.nodes[index];
+                target.attempt = attempt;
+                target.attempt_session = context_id;
+                Ok((detail, None))
+            }
             WriteOp::Retry { node } => {
                 let index = self.node_index(&node)?;
                 let status = self.nodes[index].status;
@@ -1256,8 +1325,19 @@ impl Graph {
                 node,
                 result,
                 usage,
+                expected_attempt,
             } => {
                 let index = self.node_index(&node)?;
+                if let Some(expected) = expected_attempt {
+                    let actual = self.nodes[index].attempt;
+                    if actual != expected {
+                        return Err(GraphError::AttemptMismatch {
+                            node,
+                            expected,
+                            actual,
+                        });
+                    }
+                }
                 let status = self.nodes[index].status;
                 if status != NodeStatus::Running {
                     return Err(GraphError::InvalidTransition {
@@ -1273,8 +1353,23 @@ impl Graph {
                 target.usage = usage;
                 Ok((detail, None))
             }
-            WriteOp::Fail { node, note, usage } => {
+            WriteOp::Fail {
+                node,
+                note,
+                usage,
+                expected_attempt,
+            } => {
                 let index = self.node_index(&node)?;
+                if let Some(expected) = expected_attempt {
+                    let actual = self.nodes[index].attempt;
+                    if actual != expected {
+                        return Err(GraphError::AttemptMismatch {
+                            node,
+                            expected,
+                            actual,
+                        });
+                    }
+                }
                 let status = self.nodes[index].status;
                 if status != NodeStatus::Running {
                     return Err(GraphError::InvalidTransition {
@@ -1290,8 +1385,23 @@ impl Graph {
                 target.usage = usage;
                 Ok((detail, None))
             }
-            WriteOp::Cancel { node, note, usage } => {
+            WriteOp::Cancel {
+                node,
+                note,
+                usage,
+                expected_attempt,
+            } => {
                 let index = self.node_index(&node)?;
+                if let Some(expected) = expected_attempt {
+                    let actual = self.nodes[index].attempt;
+                    if actual != expected {
+                        return Err(GraphError::AttemptMismatch {
+                            node,
+                            expected,
+                            actual,
+                        });
+                    }
+                }
                 let status = self.nodes[index].status;
                 if !matches!(
                     status,
@@ -1467,6 +1577,12 @@ impl Graph {
         if node.usage != Usage::default() {
             return Err(GraphError::Invalid(format!(
                 "新节点 {} 的 usage 必须为空",
+                node.id
+            )));
+        }
+        if node.attempt != 0 || !node.attempt_session.is_empty() {
+            return Err(GraphError::Invalid(format!(
+                "新节点 {} 不能带尝试记录",
                 node.id
             )));
         }

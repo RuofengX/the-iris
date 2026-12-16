@@ -8,7 +8,7 @@
 
 ```text
 MCP 客户端 --stdio--> boxes mcp --tenant <id>
-                          |  Unix 域套接字（0600），首行 JSON 前言 {"tenant":"<id>"}
+                          |  Unix 域套接字（默认 0660，可配），首行 JSON 前言 {"tenant":"<id>"}
                           v
                      boxes serve
                           |  bollard（Docker 兼容 API）
@@ -19,7 +19,8 @@ MCP 客户端 --stdio--> boxes mcp --tenant <id>
         宿主目录 ~/.agents/boxes/workspaces/<tenant> --> /workspace
 ```
 
-- `boxes serve`：守护进程，监听 Unix 域套接字（权限 `0600`），按租户懒创建
+- `boxes serve`：守护进程，监听 Unix 域套接字（默认权限 `0660`，可用
+  `socket_mode`/`socket_dir`/`socket_group` 配置），按租户懒创建
   容器，定时回收空闲容器，启动时按标签对账清理孤儿容器。
 - `boxes mcp --tenant <id>`：stdio 代理。连接先向守护进程发送租户前言，守护
   进程校验租户 id 后把这条 MCP 会话绑定到该租户；工具参数里没有租户选项，模型
@@ -51,6 +52,13 @@ podman_socket = "unix:///run/user/1000/podman/podman.sock" # 缺省由 XDG_RUNTI
 image = "docker.io/library/debian:12-slim"
 allow_image_pull = false
 socket_path = "~/.agents/boxes.sock"
+# 缺省套接字权限 0660；跨 UID 接入时建议：
+# socket_mode = "0660"
+# socket_dir = "/run/iris/boxes"
+# socket_group = "iris"
+socket_mode = "0660"
+socket_dir = ""
+socket_group = ""
 workspace_root = "~/.agents/boxes/workspaces"
 idle_ttl_secs = 1800
 reaper_interval_secs = 60
@@ -193,10 +201,12 @@ boxes serve
 
 安全实现路径：宿主工作目录由每租户的 bind mount 与容器 `/workspace` 共享，
 fs 工具直接操作该宿主目录，而不是走 Podman archive API（避免 tar 历史安全问题
-与整目录传输开销，也与 `docs/research/toolbox.md` 推荐的 v1 主路径一致）。路径
-校验先在语法层拒绝 `..`、出界绝对路径与 NUL，再对已存在路径做 `canonicalize`
-并要求仍在工作目录内；写入/创建/删除时对最近已存在祖先做同样检查，并额外拒绝
-通过最终符号链接写入。删除符号链接只删除链接本身。
+与整目录传输开销，也与 `docs/research/toolbox.md` 推荐的 v1 主路径一致）。语法层
+先拒绝 `..`、出界绝对路径与 NUL；再从可信工作目录 FD 出发，用 `openat2`
+（`RESOLVE_BENEATH` / `NO_SYMLINKS` / `O_NOFOLLOW`）逐段打开，所有实际 I/O 都基于
+已打开的 FD，不在路径检查后再按路径重开。写入/创建拒绝符号链接；删除符号链接只
+删除链接本身。`fs_read` 的文本按流式跳过行再取 `limit`，二进制按字节 seek；
+跨 `max_read_bytes` 首块之后的偏移也能读到。
 
 ## 测试
 
@@ -257,19 +267,21 @@ cargo test -p boxes -- --ignored --nocapture
    验证。
 6. **SELinux `:Z`**：默认开启以适配 Fedora bootc；非 SELinux 主机或宿主目录不
    希望被重标记时设 `selinux_relabel = false`。
-7. **fs 并发与 TOCTOU**：`canonicalize` 校验与后续文件操作之间存在同一用户下的
-   竞态窗口（容器内进程可同时改符号链接）；这是本地单用户沙盒的已知残留风险。
-   更强实现可在后续改用 `openat2`/`RESOLVE_BENEATH` 或容器内 helper。
-8. **大文件读取**：`fs_read` 单次从文件开头读取最多 `max_read_bytes` 字节；
-   `offset`/`limit` 在本次读取窗口内生效，超过上限的文件会被截断并标记
-   `truncated_by_size`，无法跳到窗口之后的尾部。
+7. **fs 并发与 TOCTOU**：已改用 `openat2` + 目录 FD 逐段打开，I/O 基于已打开
+   的 FD（不再检查路径后再按路径打开），显著缩小了同一用户下的符号链接竞态窗口。
+   残留风险主要是服务端配置的宿主根路径本身；容器进程若能重命名/替换整个工作
+   目录仍需宿主层权限保护。
+8. **大文件读取**：`fs_read` 已支持跨 `max_read_bytes` 的 offset/limit 分页
+   （文本流式跳行、二进制 seek）；单次输出仍受 `max_read_bytes` 与 `max_read_lines`
+   限制。
 9. **守护进程重启**：优雅退出会停止已知租户容器（保留容器与工作目录，下次启动
    对账接管）；异常崩溃时容器和其中后台进程可能继续运行，下次启动对账会接管或
    清理容器，内存中的会话表丢失。
 10. **Podman API 兼容性**：默认单测只用 mock；真实 Podman 的 exec 流、archive
     之外的路径、资源限制、`userns=keep-id` 与网络模式需在目标 Podman/bootc 上
     跑 `#[ignore]` 集成测试确认。
-11. **传输与鉴权**：只提供本地 Unix 套接字（0600）+ stdio 代理，没有 Streamable
+11. **传输与鉴权**：只提供本地 Unix 套接字（默认 0660，可配 `socket_mode`/
+    `socket_dir`/`socket_group` 用于跨 UID 接入）+ stdio 代理，没有 Streamable
     HTTP、多用户鉴权或 OAuth；连接前言的租户绑定是内部协议，不是外部公开协议。
 12. **持久化**：未使用 SQLite；状态由 Podman 标签 + 宿主工作目录派生。快照/
     备份工作目录、删除租户、磁盘配额尚未实现。

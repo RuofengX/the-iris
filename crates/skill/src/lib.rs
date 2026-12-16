@@ -15,6 +15,7 @@ pub mod index;
 pub mod library;
 pub mod model;
 pub mod scanner;
+mod safe_fs;
 pub mod tools;
 pub mod uri;
 

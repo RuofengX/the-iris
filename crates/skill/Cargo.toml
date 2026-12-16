@@ -20,3 +20,5 @@ yaml_serde = "0.10"
 base64 = "0.22"
 percent-encoding = "2"
 mime_guess = "2"
+rustix.workspace = true
+libc.workspace = true

@@ -106,6 +106,8 @@ mod tests {
             status: NodeStatus::Done,
             result: Some(result.into()),
             note: None,
+            attempt: 0,
+            attempt_session: String::new(),
             usage: Usage::default(),
         }
     }
@@ -118,6 +120,7 @@ mod tests {
             status: Default::default(),
             rev: 0,
             seq: 0,
+            attempt_seq: 0,
             criteria: Default::default(),
             agents: vec![Agent {
                 id: "w".into(),

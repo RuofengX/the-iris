@@ -1,19 +1,22 @@
 //! 节点作用域：`(graph, node, attempt)` 凭据与节点 MCP 端点。
 //!
-//! 每次节点尝试都会在 `node_socket_dir/<图 id>/<token>.sock` 上起一个只属于
-//! 本次尝试的 MCP 端点（socket 文件与目录权限分别 0600/0700，路径里带随机
-//! token）。端点只注册 `submit` / `fail` / `cancel` 三个工具，不接受 graph、
-//! node 或 attempt 参数：服务端从连接上的 token 解析出作用域，并用
+//! 每次节点尝试都会在 `node_socket_dir/<token>.sock` 上起一个只属于
+//! 本次尝试的 MCP 端点（socket 与目录权限默认 0660/0700，可配置；路径里带
+//! 随机 token）。端点只注册 `submit` / `fail` / `cancel` 三个工具，不接受
+//! graph、node 或 attempt 参数：服务端从连接上的 token 解析出作用域，并用
 //! `Actor::node(agent, role, node)` 写图。因此子代理或模型无法通过改参数把
 //! 结果写到父节点、别的节点、别的尝试或别的图。
 //!
 //! 端点生命周期跟尝试绑定：尝试结束或图关闭时撤销 token、关闭监听器并删掉
-//! socket 文件；旧 token 再调工具会返回 `attempt_invalid`。
+//! socket 文件；旧 token 再调工具会返回 `attempt_invalid`。此外节点持久状态
+//! 记录当前 attempt，节点作用域写入携带 `expected_attempt`，在图会话串行
+//! 提交时原子校验；旧尝试即使已经在飞、在撤销后才恢复也会被拒绝。
 
 use std::collections::HashMap;
 use std::future::Future;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use rmcp::model::{
@@ -148,20 +151,77 @@ pub struct NodeScoper {
     handle: GraphHandle,
     registry: Arc<AttemptRegistry>,
     socket_dir: PathBuf,
+    socket_mode: u32,
+    socket_group: Option<u32>,
+    dir_mode: u32,
 }
 
 impl NodeScoper {
     /// 为 `handle` 对应的图建作用域绑定器；端点放在 `socket_dir` 下。
     pub fn new(handle: GraphHandle, registry: Arc<AttemptRegistry>, socket_dir: PathBuf) -> Self {
+        Self::with_socket_options(handle, registry, socket_dir, 0o660, None, 0o700)
+    }
+
+    /// 建作用域绑定器，并指定节点套接字与目录的权限/组。
+    pub fn with_socket_options(
+        handle: GraphHandle,
+        registry: Arc<AttemptRegistry>,
+        socket_dir: PathBuf,
+        socket_mode: u32,
+        socket_group: Option<u32>,
+        dir_mode: u32,
+    ) -> Self {
         Self {
             handle,
             registry,
             socket_dir,
+            socket_mode,
+            socket_group,
+            dir_mode,
         }
     }
 }
 
 impl AttemptBinder for NodeScoper {
+    fn record_attempt(
+        &self,
+        graph_id: String,
+        node_id: String,
+        attempt: u64,
+        context_id: String,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+        let handle = self.handle.clone();
+        Box::pin(async move {
+            if graph_id != handle.id() {
+                return Err(format!(
+                    "作用域图 {graph_id} 与会话图 {} 不一致",
+                    handle.id()
+                ));
+            }
+            for _ in 0..16 {
+                let view = handle.snapshot().await.map_err(|error| error.to_string())?;
+                let rev = view.graph.rev;
+                let op = WriteOp::BeginAttempt {
+                    node: node_id.clone(),
+                    attempt,
+                    context_id: context_id.clone(),
+                };
+                match handle.write(&Actor::system(), rev, op).await {
+                    Ok(_) => return Ok(()),
+                    Err(OpError::Graph(GraphError::RevConflict { .. })) => {
+                        tokio::task::yield_now().await;
+                    }
+                    Err(error) => return Err(error.to_string()),
+                }
+            }
+            Err("版本冲突重试过多".to_string())
+        })
+    }
+
+    fn persists_attempts(&self) -> bool {
+        true
+    }
+
     fn begin(&self, scope: &AttemptScope) -> Result<AttemptGrant, String> {
         if scope.graph_id != self.handle.id() {
             return Err(format!(
@@ -172,14 +232,21 @@ impl AttemptBinder for NodeScoper {
         }
         std::fs::create_dir_all(&self.socket_dir)
             .map_err(|error| format!("创建节点套接字目录失败：{error}"))?;
-        let _ = std::fs::set_permissions(&self.socket_dir, std::fs::Permissions::from_mode(0o700));
+        if let Some(gid) = self.socket_group {
+            std::os::unix::fs::chown(&self.socket_dir, None, Some(gid))
+                .map_err(|error| format!("设置节点套接字目录组失败：{error}"))?;
+        }
+        std::fs::set_permissions(&self.socket_dir, std::fs::Permissions::from_mode(self.dir_mode))
+            .map_err(|error| format!("设置节点套接字目录权限失败：{error}"))?;
         let token = attempt_token();
         let socket = self.socket_dir.join(format!("{token}.sock"));
         let listener = std::os::unix::net::UnixListener::bind(&socket)
             .map_err(|error| format!("绑定节点 MCP 套接字失败：{error}"))?;
-        if let Err(error) =
-            std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
-        {
+        let options = super::SocketOptions {
+            mode: self.socket_mode,
+            group: self.socket_group,
+        };
+        if let Err(error) = super::apply_socket_permissions(&socket, &options) {
             let _ = std::fs::remove_file(&socket);
             return Err(format!("设置节点 MCP 套接字权限失败：{error}"));
         }
@@ -354,6 +421,7 @@ pub async fn call_node_tool(
                     node: active.node_id.clone(),
                     result,
                     usage,
+                    expected_attempt: Some(active.attempt),
                 },
                 "done",
             )
@@ -366,6 +434,7 @@ pub async fn call_node_tool(
                     node: active.node_id.clone(),
                     note,
                     usage,
+                    expected_attempt: Some(active.attempt),
                 },
                 "failed",
             )
@@ -378,6 +447,7 @@ pub async fn call_node_tool(
                     node: active.node_id.clone(),
                     note,
                     usage,
+                    expected_attempt: Some(active.attempt),
                 },
                 "cancelled",
             )
@@ -394,7 +464,6 @@ pub async fn call_node_tool(
                     active.cancel.cancel();
                 }
                 return Ok(json!({
-                    "graph": active.graph_id,
                     "node": active.node_id,
                     "attempt": active.attempt,
                     "status": status,

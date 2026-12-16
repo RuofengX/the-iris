@@ -39,9 +39,19 @@ model_concurrency = 8
 [khala]
 # 三个模块独立 SQLite 库所在目录：graphs.db / experiences.db / methods.db。
 db_dir = "~/.agents/khala"
+# 控制端点（读/写）套接字权限（八进制，默认 0660）与可选目录/组。
+# 控制端点路径默认沿用 [daemon].socket_path；socket_dir 非空时只替换目录、
+# 保留文件名。要给系统服务 infer（不同 UID）访问，建议配到 /run/iris/khala/ 并设 0660 + 组。
+socket_mode = "0660"
+socket_dir = ""
+socket_group = ""
 # 节点作用域 MCP 套接字目录；留空用 <db_dir>/node-sockets。
 # 注意 Unix 套接字路径总长要小于约 108 字节，目录不要太深。
 node_socket_dir = ""
+# 节点作用域套接字权限/组；跨 UID 时可把目录权限设为 0750。
+node_socket_mode = "0660"
+node_socket_group = ""
+node_socket_dir_mode = "0700"
 
 [khala.a2a]
 # infer 的 AgentCard 地址：base URL（会拼 /.well-known/agent-card.json）或完整卡片 URL。

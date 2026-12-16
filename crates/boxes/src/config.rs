@@ -48,6 +48,17 @@ pub struct Config {
     pub allow_image_pull: bool,
     /// 对外监听的 Unix 域套接字路径（`boxes serve` 与 `boxes mcp`）。
     pub socket_path: String,
+    /// 套接字权限（八进制，默认 `0660`）。
+    ///
+    /// 为了让系统服务 infer（不同 UID）能连接，推荐配到共享组可访问的
+    /// 目录（如 `/run/iris/boxes/`）并设 `0660` + `socket_group`。
+    #[serde(deserialize_with = "deserialize_mode")]
+    pub socket_mode: String,
+    /// 可选的套接字目录；非空时套接字文件放在该目录下，文件名仍取
+    /// `socket_path` 的文件名。
+    pub socket_dir: String,
+    /// 可选的套接字所属组（组名或数字 gid）；留空表示不改组。
+    pub socket_group: String,
     /// 每租户持久工作目录的根目录（挂到容器 `/workspace`）。
     pub workspace_root: String,
     /// 空闲多久后回收容器，秒。
@@ -77,6 +88,9 @@ impl Default for Config {
             image: "docker.io/library/debian:12-slim".to_string(),
             allow_image_pull: false,
             socket_path: "~/.agents/boxes.sock".to_string(),
+            socket_mode: "0660".to_string(),
+            socket_dir: String::new(),
+            socket_group: String::new(),
             workspace_root: "~/.agents/boxes/workspaces".to_string(),
             idle_ttl_secs: 1800,
             reaper_interval_secs: 60,
@@ -249,6 +263,22 @@ impl Config {
         if self.socket_path.trim().is_empty() {
             return invalid("socket_path 不能为空".to_string());
         }
+        if parse_octal_mode(&self.socket_mode).is_none() {
+            return invalid(format!(
+                "socket_mode 不是合法的八进制权限（如 0660）: {:?}",
+                self.socket_mode
+            ));
+        }
+        if self.socket_dir.contains('\0') {
+            return invalid("socket_dir 不能包含 NUL 字符".to_string());
+        }
+        let group = self.socket_group.trim();
+        if group
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+        {
+            return invalid("socket_group 不能包含空白或控制字符".to_string());
+        }
         if self.workspace_root.trim().is_empty() {
             return invalid("workspace_root 不能为空".to_string());
         }
@@ -337,9 +367,23 @@ impl Config {
         self.podman_socket.trim()
     }
 
-    /// 对外套接字路径，展开 `~`。
+    /// 生效的套接字路径：`socket_dir` 非空时替换目录，保留 `socket_path` 的文件名；展开 `~`。
     pub fn socket_path(&self) -> PathBuf {
-        expand_home(&self.socket_path)
+        let base = expand_home(self.socket_path.trim());
+        let dir = self.socket_dir.trim();
+        if dir.is_empty() {
+            return base;
+        }
+        let file_name = base
+            .file_name()
+            .map(|name| name.to_os_string())
+            .unwrap_or_else(|| std::ffi::OsString::from("boxes.sock"));
+        expand_home(dir).join(file_name)
+    }
+
+    /// 解析后的套接字权限位。
+    pub fn socket_mode_bits(&self) -> u32 {
+        parse_octal_mode(&self.socket_mode).unwrap_or(0o660)
     }
 
     /// 工作目录根目录，展开 `~`。
@@ -358,7 +402,81 @@ impl Config {
     }
 }
 
-/// 当前用户默认的 rootless Podman 套接字。
+fn deserialize_mode<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Value {
+        Text(String),
+        Number(u64),
+    }
+    match Value::deserialize(deserializer)? {
+        Value::Text(text) => Ok(text),
+        // TOML 的 0o660 会按整数到达；转成八进制字符串统一处理。
+        Value::Number(number) => Ok(format!("{number:o}")),
+    }
+}
+
+/// 解析八进制权限字符串（`"0660"`、`"0o660"`、`"660"`）；非法返回 `None`。
+pub fn parse_octal_mode(raw: &str) -> Option<u32> {
+    let text = raw.trim();
+    let digits = text
+        .strip_prefix("0o")
+        .or_else(|| text.strip_prefix("0O"))
+        .unwrap_or(text);
+    if digits.is_empty() || !digits.bytes().all(|byte| (b'0'..=b'7').contains(&byte)) {
+        return None;
+    }
+    u32::from_str_radix(digits, 8)
+        .ok()
+        .filter(|mode| *mode <= 0o7777)
+}
+
+/// 解析组名或数字 gid，返回 gid。
+pub fn resolve_group(name: &str) -> Result<u32, ConfigError> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(ConfigError::Invalid("socket_group 不能为空".to_string()));
+    }
+    if let Ok(gid) = name.parse::<u32>() {
+        return Ok(gid);
+    }
+    let c_name = std::ffi::CString::new(name)
+        .map_err(|_| ConfigError::Invalid("socket_group 含 NUL 字符".to_string()))?;
+    let mut buffer_size: usize = 16 * 1024;
+    loop {
+        let mut group: libc::group = unsafe { std::mem::zeroed() };
+        let mut buffer = vec![0u8; buffer_size];
+        let mut result: *mut libc::group = std::ptr::null_mut();
+        // SAFETY: 传入的缓冲区与 group 结构有效；getgrnam_r 写入它们。
+        let code = unsafe {
+            libc::getgrnam_r(
+                c_name.as_ptr(),
+                &mut group,
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                &mut result,
+            )
+        };
+        if code == libc::ERANGE && buffer_size < 1024 * 1024 {
+            buffer_size *= 2;
+            continue;
+        }
+        if code != 0 {
+            return Err(ConfigError::Invalid(format!(
+                "解析 socket_group `{name}` 失败: {}",
+                std::io::Error::from_raw_os_error(code)
+            )));
+        }
+        if result.is_null() {
+            return Err(ConfigError::Invalid(format!("socket_group 不存在: {name}")));
+        }
+        return Ok(group.gr_gid);
+    }
+}
+
 ///
 /// 优先 `$XDG_RUNTIME_DIR/podman/podman.sock`，否则
 /// `unix:///run/user/<uid>/podman/podman.sock`。
@@ -581,5 +699,31 @@ mod tests {
             assert_eq!(expanded, home.join(".agents/boxes.sock"));
         }
         assert_eq!(expand_home("/tmp/a"), PathBuf::from("/tmp/a"));
+    }
+
+    #[test]
+    fn 套接字默认权限与目录配置() {
+        let config = Config::default();
+        assert_eq!(config.socket_mode, "0660");
+        assert_eq!(config.socket_mode_bits(), 0o660);
+        assert_eq!(config.socket_path(), expand_home("~/.agents/boxes.sock"));
+
+        let text = "socket_path = \"~/.agents/boxes.sock\"\nsocket_mode = 0o660\nsocket_dir = \"/run/iris/boxes\"\nsocket_group = \"1234\"\n";
+        let dir = TempDir::new("socket-config");
+        let path = dir.0.join("boxes.toml");
+        std::fs::write(&path, text).unwrap();
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config.socket_mode_bits(), 0o660);
+        assert_eq!(
+            config.socket_path(),
+            PathBuf::from("/run/iris/boxes/boxes.sock")
+        );
+        assert_eq!(resolve_group("1234").unwrap(), 1234);
+
+        let bad = Config {
+            socket_mode: "999".to_string(),
+            ..Config::default()
+        };
+        assert!(bad.validate().is_err());
     }
 }

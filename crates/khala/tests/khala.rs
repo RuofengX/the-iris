@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -14,7 +15,8 @@ use core::config::Config;
 use khala::config::{A2aConfig, KhalaConfig};
 use khala::daemon::{self, App};
 use khala::graph::{
-    Actor, Agent, DispatchOutcome, Graph, NodeDispatcher, NodeStatus, NodeTask, Role, WriteOp,
+    Actor, Agent, DispatchOutcome, Graph, GraphError, NodeDispatcher, NodeStatus, NodeTask, Role,
+    WriteOp,
 };
 use khala::store::{ExperienceQuery, Scope};
 use rig_core::completion::Usage;
@@ -28,7 +30,7 @@ use rmcp::service::RunningService;
 use rmcp::transport::async_rw::AsyncRwTransport;
 use serde_json::{Map, Value, json};
 use tokio::net::UnixStream;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
 
@@ -68,6 +70,7 @@ fn base_khala(dir: &Path) -> KhalaConfig {
         db_dir: dir.join("db").display().to_string(),
         node_socket_dir: dir.join("node-sockets").display().to_string(),
         a2a: A2aConfig::default(),
+        ..KhalaConfig::default()
     }
 }
 
@@ -455,6 +458,12 @@ async fn 节点作用域凭据只能写本次尝试() {
 
     // 当前尝试可以提交自己的节点结果。
     let current_socket = a_second.endpoint["socket"].as_str().unwrap().to_string();
+    let socket_mode = std::fs::metadata(&current_socket)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(socket_mode, 0o660, "节点套接字默认权限应为 0660");
     let a_client = connect_unix(Path::new(&current_socket)).await;
     let tools = a_client.peer().list_tools(None).await.unwrap();
     let names: Vec<&str> = tools.tools.iter().map(|tool| tool.name.as_ref()).collect();
@@ -632,6 +641,8 @@ async fn 节点作用域_actor_越权被拒() {
                         status: NodeStatus::Pending,
                         result: None,
                         note: None,
+                        attempt: 0,
+                        attempt_session: String::new(),
                         usage: Usage::default(),
                     }),
                 },
@@ -653,6 +664,7 @@ async fn 节点作用域_actor_越权被拒() {
                 node: "a".into(),
                 result: "越权".into(),
                 usage: Usage::default(),
+                expected_attempt: None,
             },
         )
         .expect_err("不能提交别的节点");
@@ -672,6 +684,8 @@ async fn 节点作用域_actor_越权被拒() {
                     status: NodeStatus::Pending,
                     result: None,
                     note: None,
+                    attempt: 0,
+                    attempt_session: String::new(),
                     usage: Usage::default(),
                 }),
             },
@@ -1028,6 +1042,8 @@ async fn 启动恢复把_running_节点标为_interrupted() {
                     status: NodeStatus::Pending,
                     result: None,
                     note: None,
+                    attempt: 0,
+                    attempt_session: String::new(),
                     usage: Usage::default(),
                 }),
             },
@@ -1058,5 +1074,333 @@ async fn 启动恢复把_running_节点标为_interrupted() {
     .await;
     let view = app.snapshot("g1").await.unwrap();
     assert_eq!(view.graph.node("a").unwrap().status, NodeStatus::Pending);
+    app.shutdown_all().await;
+}
+
+#[test]
+fn 节点写操作必须匹配当前尝试() {
+    let mut graph = Graph::new("g", "目标", "验收");
+    let system = Actor::system();
+    graph
+        .apply(
+            &system,
+            graph.rev,
+            WriteOp::AddAgent {
+                agent: Agent {
+                    id: "w".into(),
+                    role: Role::Worker,
+                    card_url: String::new(),
+                },
+            },
+        )
+        .unwrap();
+    graph
+        .apply(
+            &system,
+            graph.rev,
+            WriteOp::AddNode {
+                node: Box::new(khala::graph::Node {
+                    id: "n".into(),
+                    title: String::new(),
+                    agent: "w".into(),
+                    payload: String::new(),
+                    needs: Vec::new(),
+                    context: Vec::new(),
+                    status: NodeStatus::Pending,
+                    result: None,
+                    note: None,
+                    attempt: 0,
+                    attempt_session: String::new(),
+                    usage: Usage::default(),
+                }),
+            },
+        )
+        .unwrap();
+    graph
+        .apply(&system, graph.rev, WriteOp::Claim { node: "n".into() })
+        .unwrap();
+    graph
+        .apply(
+            &system,
+            graph.rev,
+            WriteOp::BeginAttempt {
+                node: "n".into(),
+                attempt: 1,
+                context_id: "session-1".into(),
+            },
+        )
+        .unwrap();
+    graph
+        .apply(
+            &system,
+            graph.rev,
+            WriteOp::BeginAttempt {
+                node: "n".into(),
+                attempt: 2,
+                context_id: "session-2".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(graph.attempt_seq, 2);
+    let error = graph
+        .apply(
+            &system,
+            graph.rev,
+            WriteOp::Submit {
+                node: "n".into(),
+                result: "旧尝试".into(),
+                usage: Usage::default(),
+                expected_attempt: Some(1),
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(error, GraphError::AttemptMismatch { actual: 2, .. }),
+        "实际：{error}"
+    );
+    assert_eq!(graph.node("n").unwrap().status, NodeStatus::Running);
+    graph
+        .apply(
+            &system,
+            graph.rev,
+            WriteOp::Submit {
+                node: "n".into(),
+                result: "新尝试".into(),
+                usage: Usage::default(),
+                expected_attempt: Some(2),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        graph.node("n").unwrap().result.as_deref(),
+        Some("新尝试")
+    );
+}
+
+#[tokio::test]
+async fn 旧尝试的迟到写入在新尝试开始后被拒绝() {
+    let dir = TempDir::new("barrier");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let attempt1_ready = Arc::new(Notify::new());
+    let attempt2_ready = Arc::new(Notify::new());
+    let release_first = Arc::new(Notify::new());
+    let dispatch: NodeDispatcher = {
+        let recorded = recorded.clone();
+        let attempt1_ready = attempt1_ready.clone();
+        let attempt2_ready = attempt2_ready.clone();
+        let release_first = release_first.clone();
+        Arc::new(move |task| {
+            let recorded = recorded.clone();
+            let attempt1_ready = attempt1_ready.clone();
+            let attempt2_ready = attempt2_ready.clone();
+            let release_first = release_first.clone();
+            Box::pin(async move {
+                recorded.lock().await.push(record_task(&task));
+                if task.attempt == 1 {
+                    attempt1_ready.notify_one();
+                    release_first.notified().await;
+                    DispatchOutcome::Failed {
+                        note: "第一次失败".to_string(),
+                        usage: Usage::default(),
+                    }
+                } else {
+                    attempt2_ready.notify_one();
+                    tokio::select! {
+                        _ = task.cancel.cancelled() => DispatchOutcome::Cancelled {
+                            usage: Usage::default(),
+                        },
+                        _ = std::future::pending::<()>() => unreachable!(),
+                    }
+                }
+            })
+        })
+    };
+    let mut config = base_config(&dir.0);
+    config.daemon.max_parallel_nodes = 1;
+    config.agent.retries = 1;
+    let app = App::new(config, base_khala(&dir.0), dispatch)
+        .await
+        .expect("构造 App 失败");
+    let created = wr(&app, "create_graph", json!({"goal": "屏障测试"})).await;
+    let graph = created["graph"].as_str().unwrap().to_string();
+    let rev = created["rev"].as_u64().unwrap();
+    let rev = wr(
+        &app,
+        "supersede_node",
+        json!({"graph": graph, "rev": rev, "node": "goal", "note": "跳过"}),
+    )
+    .await["rev"]
+        .as_u64()
+        .unwrap();
+    wr(
+        &app,
+        "add_node",
+        json!({"graph": graph, "rev": rev, "id": "a", "agent": "planner"}),
+    )
+    .await;
+    wr(&app, "run_graph", json!({"graph": graph})).await;
+
+    tokio::time::timeout(Duration::from_secs(10), attempt1_ready.notified())
+        .await
+        .expect("等待第一次尝试超时");
+    let first = recorded
+        .lock()
+        .await
+        .iter()
+        .find(|record| record.attempt == 1)
+        .cloned()
+        .expect("第一次尝试已记录");
+    // 旧调用在第一次尝试期间已拿到作用域（模拟在飞请求阻塞在写图前）。
+    let stale = app
+        .attempts()
+        .scope(&first.token)
+        .expect("第一次尝试应仍在注册表");
+    release_first.notify_one();
+    tokio::time::timeout(Duration::from_secs(10), attempt2_ready.notified())
+        .await
+        .expect("等待第二次尝试超时");
+    let view = app.snapshot(&graph).await.unwrap();
+    assert_eq!(view.graph.node("a").unwrap().attempt, 2);
+
+    // 旧调用恢复：把它当初拿到的旧作用域放回注册表再提交，图会话必须拒绝。
+    app.attempts().insert(first.token.clone(), stale);
+    let denied = khala::daemon::attempts::call_node_tool(
+        app.attempts(),
+        &first.token,
+        "submit",
+        &args(json!({"result": "旧尝试结果"})),
+    )
+    .await
+    .expect_err("旧尝试写入应被拒绝");
+    assert_eq!(denied.code(), "attempt_invalid", "实际：{denied}");
+    let view = app.snapshot(&graph).await.unwrap();
+    let node = view.graph.node("a").unwrap();
+    assert_eq!(node.status, NodeStatus::Running);
+    assert!(node.result.is_none(), "旧尝试不得写入结果");
+    assert_eq!(node.attempt, 2);
+    app.attempts().finish(&first.token);
+    app.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn 尝试序号重启后继续递增且会话_id_不泄露图_id() {
+    let dir = TempDir::new("attempt-seq");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let calls = Arc::new(Mutex::new(HashMap::<String, usize>::new()));
+    let dispatch: NodeDispatcher = {
+        let recorded = recorded.clone();
+        let calls = calls.clone();
+        Arc::new(move |task| {
+            let recorded = recorded.clone();
+            let calls = calls.clone();
+            Box::pin(async move {
+                recorded.lock().await.push(record_task(&task));
+                let count = {
+                    let mut map = calls.lock().await;
+                    let entry = map.entry(task.node.id.clone()).or_insert(0);
+                    *entry += 1;
+                    *entry
+                };
+                if task.node.id == "a" && count == 1 {
+                    return DispatchOutcome::Failed {
+                        note: "第一次失败".to_string(),
+                        usage: Usage::default(),
+                    };
+                }
+                DispatchOutcome::Done {
+                    result: format!("结果 {}", task.node.id),
+                    usage: Usage::default(),
+                }
+            })
+        })
+    };
+    let mut config = base_config(&dir.0);
+    config.agent.retries = 1;
+    let app = App::new(config, base_khala(&dir.0), dispatch)
+        .await
+        .expect("构造 App 失败");
+    let created = wr(&app, "create_graph", json!({"goal": "尝试序号"})).await;
+    let graph = created["graph"].as_str().unwrap().to_string();
+    let rev = created["rev"].as_u64().unwrap();
+    let rev = wr(
+        &app,
+        "supersede_node",
+        json!({"graph": graph, "rev": rev, "node": "goal", "note": "跳过"}),
+    )
+    .await["rev"]
+        .as_u64()
+        .unwrap();
+    wr(
+        &app,
+        "add_node",
+        json!({"graph": graph, "rev": rev, "id": "a", "agent": "planner"}),
+    )
+    .await;
+    wr(&app, "run_graph", json!({"graph": graph})).await;
+    let id = graph.clone();
+    let view = wait_for("a 完成", || {
+        let app = &app;
+        let id = id.clone();
+        async move {
+            let view = app.snapshot(&id).await.ok()?;
+            (view.graph.node("a").map(|node| node.status) == Some(NodeStatus::Done)
+                && view.in_flight == 0
+                && !view.running)
+                .then_some(view)
+        }
+    })
+    .await;
+    let node_a = view.graph.node("a").unwrap();
+    assert_eq!(node_a.attempt, 2);
+    let session = node_a.attempt_session.clone();
+    assert_eq!(session.len(), 32);
+    assert!(session.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert!(!session.contains(&graph), "会话 id 不能由图 id 推出");
+    assert_ne!(session, graph);
+    app.shutdown_all().await;
+    drop(app);
+
+    // 重启后尝试序号从图数据库继续，不复用旧 attempt。
+    let recorded_again = Arc::new(Mutex::new(Vec::new()));
+    let mut config = base_config(&dir.0);
+    config.agent.retries = 0;
+    let app = App::new(
+        config,
+        base_khala(&dir.0),
+        immediate_dispatcher(recorded_again.clone()),
+    )
+    .await
+    .expect("重启构造 App 失败");
+    let view = app.snapshot(&graph).await.unwrap();
+    let node_a = view.graph.node("a").unwrap();
+    assert_eq!(node_a.attempt, 2);
+    assert_eq!(node_a.attempt_session, session, "会话 id 持久化");
+    let rev = view.graph.rev;
+    wr(
+        &app,
+        "add_node",
+        json!({"graph": graph, "rev": rev, "id": "b", "agent": "planner"}),
+    )
+    .await;
+    wr(&app, "run_graph", json!({"graph": graph})).await;
+    let id = graph.clone();
+    wait_for("b 完成", || {
+        let app = &app;
+        let id = id.clone();
+        async move {
+            let view = app.snapshot(&id).await.ok()?;
+            (view.graph.node("b").map(|node| node.status) == Some(NodeStatus::Done)
+                && view.in_flight == 0
+                && !view.running)
+                .then_some(view)
+        }
+    })
+    .await;
+    let recorded_again = recorded_again.lock().await.clone();
+    let b = recorded_again
+        .iter()
+        .find(|record| record.node == "b")
+        .expect("b 应被派发");
+    assert_eq!(b.attempt, 3, "重启后新尝试应为 3 而不是重计为 1");
     app.shutdown_all().await;
 }

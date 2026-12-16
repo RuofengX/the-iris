@@ -517,6 +517,8 @@ async fn call_graph_write(
                 status: NodeStatus::Pending,
                 result: None,
                 note: None,
+                attempt: 0,
+                attempt_session: String::new(),
                 usage: Usage::default(),
             };
             write_op(
@@ -565,6 +567,7 @@ async fn call_graph_write(
                     node,
                     result,
                     usage,
+                    expected_attempt: None,
                 },
             )
             .await
@@ -573,13 +576,33 @@ async fn call_graph_write(
             let node = arg_str(args, "node")?.to_string();
             let note = opt_str(args, "note")?.unwrap_or("").to_string();
             let usage = parse_usage(args.get("usage"))?;
-            write_op(&handle, args, WriteOp::Fail { node, note, usage }).await
+            write_op(
+                &handle,
+                args,
+                WriteOp::Fail {
+                    node,
+                    note,
+                    usage,
+                    expected_attempt: None,
+                },
+            )
+            .await
         }
         TOOL_CANCEL_NODE => {
             let node = arg_str(args, "node")?.to_string();
             let note = opt_str(args, "note")?.unwrap_or("").to_string();
             let usage = parse_usage(args.get("usage"))?;
-            write_op(&handle, args, WriteOp::Cancel { node, note, usage }).await
+            write_op(
+                &handle,
+                args,
+                WriteOp::Cancel {
+                    node,
+                    note,
+                    usage,
+                    expected_attempt: None,
+                },
+            )
+            .await
         }
         TOOL_RETRY_NODE => {
             let node = arg_str(args, "node")?.to_string();
@@ -793,6 +816,8 @@ fn node_from_value(value: &Value) -> Result<Node, OpError> {
         status: NodeStatus::Pending,
         result: None,
         note: None,
+        attempt: 0,
+        attempt_session: String::new(),
         usage: Usage::default(),
     })
 }

@@ -59,7 +59,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     match args.command {
         Command::Serve => {
-            let socket = config.socket.clone();
+            let socket = config.socket_path();
+            let config_for_socket = config.clone();
             let library = Arc::new(Library::open(config).await?);
             let summary = library.scan_all().await?;
             eprintln!(
@@ -80,7 +81,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     );
                 }
             }
-            let listener = daemon::bind_unix(&socket).await?;
+            let listener = daemon::bind_unix_with(
+                &socket,
+                daemon::SocketOptions {
+                    mode: config_for_socket.socket_mode_bits(),
+                    group: if config_for_socket.socket_group.trim().is_empty() {
+                        None
+                    } else {
+                        Some(skill::config::resolve_group(&config_for_socket.socket_group)?)
+                    },
+                },
+            )
+            .await?;
             eprintln!("skill 正在监听 {}", socket.display());
             let handler = SkillHandler::new(library);
             let mut result: Result<(), Box<dyn std::error::Error>> = Ok(());
@@ -102,7 +114,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             result?;
         }
         Command::Mcp => {
-            daemon::proxy_stdio(&config.socket).await?;
+            daemon::proxy_stdio(config.socket_path()).await?;
         }
     }
     Ok(())

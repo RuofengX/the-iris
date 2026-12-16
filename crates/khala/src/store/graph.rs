@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS graphs (
     status TEXT NOT NULL,
     rev INTEGER NOT NULL,
     seq INTEGER NOT NULL,
+    attempt_seq INTEGER NOT NULL DEFAULT 0,
     criteria_text TEXT NOT NULL,
     criteria_passed INTEGER NOT NULL,
     criteria_by TEXT,
@@ -50,6 +51,8 @@ CREATE TABLE IF NOT EXISTS nodes (
     result TEXT,
     note TEXT,
     usage TEXT,
+    attempt INTEGER NOT NULL DEFAULT 0,
+    attempt_session TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (graph_id, id)
 );
 CREATE TABLE IF NOT EXISTS edges (
@@ -166,6 +169,24 @@ impl GraphStore {
         let conn = AsyncConnection::open(path).await?;
         conn.call(|conn| {
             conn.execute_batch(SCHEMA)?;
+            ensure_column(
+                conn,
+                "graphs",
+                "attempt_seq",
+                "attempt_seq INTEGER NOT NULL DEFAULT 0",
+            )?;
+            ensure_column(
+                conn,
+                "nodes",
+                "attempt",
+                "attempt INTEGER NOT NULL DEFAULT 0",
+            )?;
+            ensure_column(
+                conn,
+                "nodes",
+                "attempt_session",
+                "attempt_session TEXT NOT NULL DEFAULT ''",
+            )?;
             Ok(())
         })
         .await?;
@@ -183,11 +204,12 @@ impl GraphStore {
                     tx.execute(&format!("DELETE FROM {table} WHERE graph_id = ?1"), [id])?;
                 }
                 tx.execute(
-                    "INSERT INTO graphs (id, goal, status, rev, seq, criteria_text, \
+                    "INSERT INTO graphs (id, goal, status, rev, seq, attempt_seq, criteria_text, \
                      criteria_passed, criteria_by, method_id, method_version) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
                      ON CONFLICT(id) DO UPDATE SET goal = excluded.goal, \
                      status = excluded.status, rev = excluded.rev, seq = excluded.seq, \
+                     attempt_seq = excluded.attempt_seq, \
                      criteria_text = excluded.criteria_text, \
                      criteria_passed = excluded.criteria_passed, \
                      criteria_by = excluded.criteria_by, \
@@ -199,6 +221,7 @@ impl GraphStore {
                         graph_status_str(graph.status),
                         graph.rev as i64,
                         graph.seq as i64,
+                        graph.attempt_seq as i64,
                         graph.criteria.text,
                         graph.criteria.passed as i64,
                         graph.criteria.by,
@@ -229,8 +252,8 @@ impl GraphStore {
                     };
                     tx.execute(
                         "INSERT INTO nodes (graph_id, ord, id, title, agent, payload, needs, \
-                         context, status, result, note, usage) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                         context, status, result, note, usage, attempt, attempt_session) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                         params![
                             id,
                             ord as i64,
@@ -244,6 +267,8 @@ impl GraphStore {
                             node.result,
                             node.note,
                             usage,
+                            node.attempt as i64,
+                            node.attempt_session,
                         ],
                     )?;
                 }
@@ -341,9 +366,25 @@ impl GraphStore {
     }
 }
 
+fn ensure_column(
+    conn: &rusqlite::Connection,
+    table: &str,
+    column: &str,
+    definition: &str,
+) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let columns= stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if !columns.iter().any(|existing| existing == column) {
+        conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {definition}"), [])?;
+    }
+    Ok(())
+}
+
 fn load_graph(conn: &mut rusqlite::Connection, id: &str) -> rusqlite::Result<Option<Graph>> {
     let row = conn.query_row(
-        "SELECT goal, status, rev, seq, criteria_text, criteria_passed, criteria_by, \
+        "SELECT goal, status, rev, seq, attempt_seq, criteria_text, criteria_passed, criteria_by, \
          method_id, method_version FROM graphs WHERE id = ?1",
         [id],
         |row| {
@@ -352,11 +393,12 @@ fn load_graph(conn: &mut rusqlite::Connection, id: &str) -> rusqlite::Result<Opt
                 row.get::<_, String>(1)?,
                 row.get::<_, i64>(2)?,
                 row.get::<_, i64>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, i64>(5)?,
-                row.get::<_, Option<String>>(6)?,
-                row.get::<_, String>(7)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, Option<String>>(7)?,
                 row.get::<_, String>(8)?,
+                row.get::<_, String>(9)?,
             ))
         },
     );
@@ -365,6 +407,7 @@ fn load_graph(conn: &mut rusqlite::Connection, id: &str) -> rusqlite::Result<Opt
         status,
         rev,
         seq,
+        attempt_seq,
         criteria_text,
         criteria_passed,
         criteria_by,
@@ -391,8 +434,8 @@ fn load_graph(conn: &mut rusqlite::Connection, id: &str) -> rusqlite::Result<Opt
 
     let nodes = {
         let mut stmt = conn.prepare(
-            "SELECT id, title, agent, payload, needs, context, status, result, note, usage \
-             FROM nodes WHERE graph_id = ?1 ORDER BY ord",
+            "SELECT id, title, agent, payload, needs, context, status, result, note, usage, \
+             attempt, attempt_session FROM nodes WHERE graph_id = ?1 ORDER BY ord",
         )?;
         let rows = stmt.query_map([id], |row| {
             let needs: String = row.get(4)?;
@@ -409,6 +452,8 @@ fn load_graph(conn: &mut rusqlite::Connection, id: &str) -> rusqlite::Result<Opt
                 status: node_status_from_str(&status)?,
                 result: row.get(7)?,
                 note: row.get(8)?,
+                attempt: row.get::<_, i64>(10)? as u64,
+                attempt_session: row.get(11)?,
                 usage: match usage {
                     Some(text) => from_json(&text)?,
                     None => Usage::default(),
@@ -470,6 +515,7 @@ fn load_graph(conn: &mut rusqlite::Connection, id: &str) -> rusqlite::Result<Opt
         status: status_from_str(&status)?,
         rev: rev as u64,
         seq: seq as u64,
+        attempt_seq: attempt_seq as u64,
         criteria: crate::graph::Criteria {
             text: criteria_text,
             passed: criteria_passed != 0,

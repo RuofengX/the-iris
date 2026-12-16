@@ -6,7 +6,8 @@
 //!
 //! 每条 Unix 连接先发一行 JSON 前言 `{"tenant":"<id>"}`，守护进程校验租户
 //! id 后把该连接上的 rmcp 会话绑定到该租户；后续工具参数无法更改租户。
-//! 套接字权限 0600，只允许本用户访问。
+//! 套接字权限默认 0660（可用 `socket_mode`/`socket_dir`/`socket_group` 配置），
+//! 便于同组服务（如系统服务 infer）访问。
 //! 标准输出是 MCP 协议通道；本模块只往 stderr 写日志与错误。
 
 use std::io;
@@ -90,11 +91,45 @@ pub enum DaemonError {
     InvalidTenant(String),
 }
 
-/// 绑定 Unix 域套接字：建父目录，清理遗留套接字，权限设为 0600。
+/// 套接字文件权限与所属组选项。
+#[derive(Debug, Clone, Copy)]
+pub struct SocketOptions {
+    /// 文件权限位（如 `0o660`）。
+    pub mode: u32,
+    /// 所属组 gid；`None` 表示不改组。
+    pub group: Option<u32>,
+}
+
+impl Default for SocketOptions {
+    fn default() -> Self {
+        // 默认 0660：配合共享组允许同组服务（如 iris-infer）连接。
+        Self {
+            mode: 0o660,
+            group: None,
+        }
+    }
+}
+
+/// 绑定 Unix 域套接字（旧接口，保持 0600 兼容）。
+pub async fn bind_unix(path: impl AsRef<Path>) -> Result<UnixListener, DaemonError> {
+    bind_unix_with(
+        path,
+        SocketOptions {
+            mode: 0o600,
+            group: None,
+        },
+    )
+    .await
+}
+
+/// 绑定 Unix 域套接字：建父目录，清理遗留套接字，按选项设置权限与组。
 ///
 /// 路径上已有活着的服务时返回 [`DaemonError::AlreadyRunning`]；已有普通文件
 /// 或目录时返回 [`DaemonError::NotASocket`]，不删用户文件。
-pub async fn bind_unix(path: impl AsRef<Path>) -> Result<UnixListener, DaemonError> {
+pub async fn bind_unix_with(
+    path: impl AsRef<Path>,
+    options: SocketOptions,
+) -> Result<UnixListener, DaemonError> {
     let path = path.as_ref();
     if let Some(parent) = path
         .parent()
@@ -160,8 +195,17 @@ pub async fn bind_unix(path: impl AsRef<Path>) -> Result<UnixListener, DaemonErr
         source,
     })?;
 
+    if let Some(gid) = options.group {
+        if let Err(source) = std::os::unix::fs::chown(path, None, Some(gid)) {
+            let _ = tokio::fs::remove_file(path).await;
+            return Err(DaemonError::Bind {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    }
     if let Err(source) =
-        tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).await
+        tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(options.mode)).await
     {
         let _ = tokio::fs::remove_file(path).await;
         return Err(DaemonError::Bind {
@@ -532,5 +576,23 @@ mod tests {
             io::ErrorKind::PermissionDenied,
             "x"
         )));
+    }
+
+    #[tokio::test]
+    async fn bind_unix_with_支持自定义权限() {
+        let dir = TempDir::new("daemon-mode");
+        let socket = dir.0.join("boxes.sock");
+        let listener = bind_unix_with(
+            &socket,
+            SocketOptions {
+                mode: 0o660,
+                group: None,
+            },
+        )
+        .await
+        .unwrap();
+        let mode = std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o660);
+        drop(listener);
     }
 }

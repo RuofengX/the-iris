@@ -38,6 +38,7 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
 
 use core::infer::Cancel;
+use crate::util::random_hex;
 
 use super::add_usage;
 use super::input::{self, NodeInput};
@@ -130,6 +131,24 @@ pub struct AttemptGrant {
 
 /// 节点尝试作用域绑定器：登记/撤销 `(graph, node, attempt)` 凭据与节点 MCP 端点。
 pub trait AttemptBinder: Send + Sync {
+    /// 把本次尝试序号与随机会话 id 持久化到图状态（节点写入屏障用）。
+    ///
+    /// 默认不做任何事（无节点端点的测试绑定器）；节点作用域绑定器应写入
+    /// `BeginAttempt` 并更新节点当前尝试。
+    fn record_attempt(
+        &self,
+        graph_id: String,
+        node_id: String,
+        attempt: u64,
+        context_id: String,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+        let _ = (graph_id, node_id, attempt, context_id);
+        Box::pin(async { Ok(()) })
+    }
+    /// 该绑定器是否把尝试持久化到图（决定写回是否带 `expected_attempt`）。
+    fn persists_attempts(&self) -> bool {
+        false
+    }
     /// 登记一次尝试并返回凭据与端点。
     fn begin(&self, scope: &AttemptScope) -> Result<AttemptGrant, String>;
     /// 结束一次尝试，撤销令牌并关闭端点。
@@ -290,6 +309,8 @@ impl Executor {
         save: SaveFn,
     ) -> Self {
         config.max_parallel = config.max_parallel.max(1);
+        // 尝试序号持久化在图里；重启后从已有最大值继续，不重计。
+        let attempt_seq = graph.attempt_seq;
         Self {
             graph,
             config,
@@ -297,7 +318,7 @@ impl Executor {
             save,
             control: Control::default(),
             tasks: HashMap::new(),
-            attempt_counter: Arc::new(AtomicU64::new(0)),
+            attempt_counter: Arc::new(AtomicU64::new(attempt_seq)),
         }
     }
 
@@ -419,6 +440,7 @@ impl Executor {
                         id,
                         "节点任务异常退出（结果通道关闭）".to_string(),
                         Usage::default(),
+                        None,
                     );
                     if let Err(error) = self.apply_outcome(outcome, &mut report).await {
                         first_error.get_or_insert(error);
@@ -536,6 +558,7 @@ impl Executor {
                 node,
                 note: "图已关闭，在飞节点取消".to_string(),
                 usage: Usage::default(),
+                expected_attempt: None,
             };
             if let Err(error) = self.write(&Actor::system(), rev, op).await {
                 eprintln!("khala：关闭图时取消节点失败：{error}");
@@ -568,6 +591,7 @@ impl Executor {
                             id,
                             "节点任务异常退出（结果通道关闭）".to_string(),
                             Usage::default(),
+                            None,
                         );
                         if let Err(error) = self.apply_outcome(outcome, report).await {
                             first_error.get_or_insert(error);
@@ -670,7 +694,12 @@ impl Executor {
                 Ok(outcome) => outcome,
                 Err(_) => {
                     attempts.finish_node(&graph_id, &id);
-                    NodeOutcome::failed(id, "节点任务 panic".to_string(), Usage::default())
+                    NodeOutcome::failed(
+                        id,
+                        "节点任务 panic".to_string(),
+                        Usage::default(),
+                        None,
+                    )
                 }
             };
             let _ = tx.send(outcome);
@@ -720,16 +749,19 @@ impl Executor {
                 node: outcome.node,
                 result: outcome.result.unwrap_or_default(),
                 usage,
+                expected_attempt: outcome.attempt,
             },
             OutcomeKind::Failed => WriteOp::Fail {
                 node: outcome.node,
                 note: outcome.note,
                 usage,
+                expected_attempt: outcome.attempt,
             },
             OutcomeKind::Cancelled => WriteOp::Cancel {
                 node: outcome.node,
                 note: outcome.note,
                 usage,
+                expected_attempt: outcome.attempt,
             },
         };
         match self.write_current(&actor, op).await {
@@ -746,6 +778,14 @@ impl Executor {
                 add_usage(&mut report.usage, usage);
                 let detail = format!(
                     "跳过节点 {node_id} 的 {} 写回：节点已是 {status}",
+                    kind.as_str()
+                );
+                self.write_skip_log(&actor, detail).await
+            }
+            Err(GraphError::AttemptMismatch { actual, .. }) => {
+                add_usage(&mut report.usage, usage);
+                let detail = format!(
+                    "跳过节点 {node_id} 的 {} 写回：节点已进入尝试 {actual}",
                     kind.as_str()
                 );
                 self.write_skip_log(&actor, detail).await
@@ -774,37 +814,83 @@ impl NodeWorker {
                 node.id.clone(),
                 "节点 id 不合法".to_string(),
                 Usage::default(),
+                None,
             );
         }
         let mut usage = Usage::default();
         let mut note = String::new();
+        let mut last_attempt = None;
         for _ in 0..self.retries + 1 {
             if self.cancel.is_cancelled() {
-                return NodeOutcome::cancelled(node.id.clone(), usage, "已取消".to_string());
+                return NodeOutcome::cancelled(
+                    node.id.clone(),
+                    usage,
+                    "已取消".to_string(),
+                    last_attempt,
+                );
             }
             match self.attempt(&node, &agent, &input).await {
-                Attempt::Done { text, usage: used } => {
+                Attempt::Done {
+                    text,
+                    usage: used,
+                    attempt,
+                } => {
                     add_usage(&mut usage, used);
-                    return NodeOutcome::done(node.id.clone(), text, usage);
+                    return NodeOutcome::done(node.id.clone(), text, usage, attempt);
                 }
-                Attempt::Cancelled { usage: used } => {
+                Attempt::Cancelled {
+                    usage: used,
+                    attempt,
+                } => {
                     add_usage(&mut usage, used);
-                    return NodeOutcome::cancelled(node.id.clone(), usage, "已取消".to_string());
+                    return NodeOutcome::cancelled(
+                        node.id.clone(),
+                        usage,
+                        "已取消".to_string(),
+                        attempt,
+                    );
                 }
                 Attempt::Failed {
                     note: reason,
                     usage: used,
+                    attempt,
                 } => {
                     add_usage(&mut usage, used);
                     note = reason;
+                    last_attempt = attempt.or(last_attempt);
                 }
             }
         }
-        NodeOutcome::failed(node.id.clone(), note, usage)
+        NodeOutcome::failed(node.id.clone(), note, usage, last_attempt)
     }
 
     async fn attempt(&self, node: &Node, agent: &Agent, input: &NodeInput) -> Attempt {
         let attempt = self.attempt_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        let context_id = random_hex(16);
+        if let Err(error) = self
+            .attempts
+            .record_attempt(
+                self.graph_id.clone(),
+                node.id.clone(),
+                attempt,
+                context_id.clone(),
+            )
+            .await
+        {
+            return Attempt::Failed {
+                note: format!("记录节点尝试失败：{error}"),
+                usage: Usage::default(),
+                attempt: None,
+            };
+        }
+        let expected_attempt = if self.attempts.persists_attempts() {
+            Some(attempt)
+        } else {
+            None
+        };
+        let mut task_node = node.clone();
+        task_node.attempt = attempt;
+        task_node.attempt_session = context_id;
         let scope = AttemptScope {
             graph_id: self.graph_id.clone(),
             node_id: node.id.clone(),
@@ -820,6 +906,7 @@ impl NodeWorker {
                 return Attempt::Failed {
                     note: format!("准备节点作用域 MCP 端点失败：{error}"),
                     usage: Usage::default(),
+                    attempt: expected_attempt,
                 };
             }
         };
@@ -828,7 +915,10 @@ impl NodeWorker {
             biased;
             _ = self.cancel.cancelled() => {
                 self.attempts.finish(&grant.token);
-                return Attempt::Cancelled { usage: Usage::default() };
+                return Attempt::Cancelled {
+                    usage: Usage::default(),
+                    attempt: expected_attempt,
+                };
             }
             permit = self.slots.clone().acquire_owned() => match permit {
                 Ok(permit) => permit,
@@ -837,13 +927,14 @@ impl NodeWorker {
                     return Attempt::Failed {
                         note: "A2A 并发信号量已关闭".to_string(),
                         usage: Usage::default(),
+                        attempt: expected_attempt,
                     };
                 }
             },
         };
         let task = NodeTask {
             graph_id: self.graph_id.clone(),
-            node: node.clone(),
+            node: task_node,
             agent: agent.clone(),
             attempt,
             input: input.text.clone(),
@@ -857,15 +948,24 @@ impl NodeWorker {
         if self.cancel.is_cancelled() {
             return Attempt::Cancelled {
                 usage: outcome_usage(&outcome),
+                attempt: expected_attempt,
             };
         }
         match outcome {
             DispatchOutcome::Done { result, usage } => Attempt::Done {
                 text: result,
                 usage,
+                attempt: expected_attempt,
             },
-            DispatchOutcome::Cancelled { usage } => Attempt::Cancelled { usage },
-            DispatchOutcome::Failed { note, usage } => Attempt::Failed { note, usage },
+            DispatchOutcome::Cancelled { usage } => Attempt::Cancelled {
+                usage,
+                attempt: expected_attempt,
+            },
+            DispatchOutcome::Failed { note, usage } => Attempt::Failed {
+                note,
+                usage,
+                attempt: expected_attempt,
+            },
         }
     }
 }
@@ -885,36 +985,41 @@ pub(crate) struct NodeOutcome {
     result: Option<String>,
     usage: Usage,
     note: String,
+    /// 产生该结果的尝试序号；节点作用域绑定时用于写屏障校验。
+    attempt: Option<u64>,
 }
 
 impl NodeOutcome {
-    fn done(node: String, result: String, usage: Usage) -> Self {
+    fn done(node: String, result: String, usage: Usage, attempt: Option<u64>) -> Self {
         Self {
             node,
             kind: OutcomeKind::Done,
             result: Some(result),
             usage,
             note: String::new(),
+            attempt,
         }
     }
 
-    fn failed(node: String, note: String, usage: Usage) -> Self {
+    fn failed(node: String, note: String, usage: Usage, attempt: Option<u64>) -> Self {
         Self {
             node,
             kind: OutcomeKind::Failed,
             result: None,
             usage,
             note,
+            attempt,
         }
     }
 
-    fn cancelled(node: String, usage: Usage, note: String) -> Self {
+    fn cancelled(node: String, usage: Usage, note: String, attempt: Option<u64>) -> Self {
         Self {
             node,
             kind: OutcomeKind::Cancelled,
             result: None,
             usage,
             note,
+            attempt,
         }
     }
 }
@@ -946,7 +1051,18 @@ impl OutcomeKind {
 /// 一次尝试的结果。
 #[derive(Debug, Clone, PartialEq)]
 enum Attempt {
-    Done { text: String, usage: Usage },
-    Cancelled { usage: Usage },
-    Failed { note: String, usage: Usage },
+    Done {
+        text: String,
+        usage: Usage,
+        attempt: Option<u64>,
+    },
+    Cancelled {
+        usage: Usage,
+        attempt: Option<u64>,
+    },
+    Failed {
+        note: String,
+        usage: Usage,
+        attempt: Option<u64>,
+    },
 }

@@ -30,7 +30,7 @@ MCP 客户端 --stdio--> skill mcp --Unix 套接字--> skill serve（SQLite 索�
 ## CLI 用法
 
 ```sh
-# 常驻守护进程：监听 Unix 域套接字（0600）；Ctrl-C / SIGTERM 优雅退出并删除套接字
+# 常驻守护进程：监听 Unix 域套接字（默认 0660，可配置）；Ctrl-C / SIGTERM 优雅退出并删除套接字
 skill serve [--config <path>]
 
 # stdio 代理：把标准输入输出桥接到守护进程
@@ -45,6 +45,10 @@ skill mcp [--config <path>]
 
 ```toml
 socket = "~/.agents/skill.sock"   # 守护进程 Unix 套接字
+# 套接字权限默认 0660；跨 UID 接入时建议 socket_dir = "/run/iris/skill" + socket_group = "iris"
+socket_mode = "0660"
+socket_dir = ""
+socket_group = ""
 db = "~/.agents/skill.db"         # SQLite 索引库
 
 include_nested = false   # 默认是否列出嵌套技能；也可在 skills_list 传 nested=true
@@ -170,7 +174,7 @@ include_hidden = true    # 扫描 .codex/skills/.system 等隐藏目录
 ## 写入安全与语义
 
 - 只允许写 `writable = true` 的根；技能目录的规范真实路径必须在可写根的规范路径之内（可写根里的 symlink 指向根外会被拒绝）。
-- 路径校验逐段进行：拒绝绝对路径、Windows 盘符、`..`/`.`/空段、反斜杠、NUL、`.git`/`node_modules`；`skill_write_file` 逐段拒绝任何已存在的 symlink，目标必须是普通文件（或不存在），拒绝目录与 FIFO/设备等特殊文件。
+- 路径校验逐段进行：拒绝绝对路径、Windows 盘符、`..`/`.`/空段、反斜杠、NUL、`.git`/`node_modules`；读取与写入都从可信根目录/技能目录 FD 出发用 `openat2`（`RESOLVE_BENEATH`/`NO_SYMLINKS`/`O_NOFOLLOW`）逐段打开，实际 I/O 作用在已打开的 FD 上，不在检查后按路径重开。`skill_write_file` 逐段拒绝任何已存在的 symlink，目标必须是普通文件（或不存在），拒绝目录与 FIFO/设备等特殊文件。
 - 原子写：同目录隐藏临时文件（`.<name>.tmp-<pid>-<纳秒时间戳>`）写入 + `sync_all` + `rename`；失败清理临时文件。
 - `expected_digest`：`skill_write` 与 `skill_delete` 必填，同时校验数据库摘要与实际磁盘 `SKILL.md` 摘要（以磁盘为准）；`skill_write_file` 可选，提供时校验目标文件当前摘要（目标不存在也视为不匹配）。不匹配返回 `digest_mismatch` 与 expected/actual 细节。
 - `skill_write` 的 body-only / `frontmatter_patch` 保留未改动 frontmatter 块的原始文本与注释；被 patch 的顶层键重新序列化为 YAML，`null` 表示删除该键；未改动块原样拼接。

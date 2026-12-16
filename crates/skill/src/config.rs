@@ -51,6 +51,12 @@ pub struct Root {
 pub struct Config {
     /// 守护进程监听的 Unix 域套接字。
     pub socket: PathBuf,
+    /// 套接字权限（八进制，默认 `0660`）。
+    pub socket_mode: String,
+    /// 可选的套接字目录；非空时套接字放在该目录下，文件名取 `socket` 的文件名。
+    pub socket_dir: String,
+    /// 可选的套接字所属组（组名或数字 gid）；留空表示不改组。
+    pub socket_group: String,
     /// SQLite 索引库路径。
     pub db: PathBuf,
     /// 默认是否把嵌套技能列入列表。
@@ -82,6 +88,9 @@ impl Default for Config {
         let base = PathBuf::new();
         Self {
             socket: resolve_path(DEFAULT_SOCKET, &base),
+            socket_mode: "0660".to_string(),
+            socket_dir: String::new(),
+            socket_group: String::new(),
             db: resolve_path(DEFAULT_DB, &base),
             include_nested: false,
             cache_ttl_ms: DEFAULT_CACHE_TTL_MS,
@@ -193,6 +202,9 @@ impl Config {
         };
         let config = Self {
             socket,
+            socket_mode: raw.socket_mode.unwrap_or_else(|| "0660".to_string()),
+            socket_dir: raw.socket_dir.unwrap_or_default(),
+            socket_group: raw.socket_group.unwrap_or_default(),
             db,
             include_nested: raw.include_nested.unwrap_or(false),
             cache_ttl_ms: raw
@@ -222,6 +234,24 @@ impl Config {
         }
         if self.max_scan_depth == 0 {
             return Err(ConfigError::Invalid("max_scan_depth 不能为 0".into()));
+        }
+        if parse_octal_mode(&self.socket_mode).is_none() {
+            return Err(ConfigError::Invalid(format!(
+                "socket_mode 不是合法的八进制权限（如 0660）: {:?}",
+                self.socket_mode
+            )));
+        }
+        if self.socket_dir.contains('\0') {
+            return Err(ConfigError::Invalid("socket_dir 不能包含 NUL 字符".into()));
+        }
+        let group = self.socket_group.trim();
+        if group
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(ConfigError::Invalid(
+                "socket_group 不能包含空白或控制字符".into(),
+            ));
         }
         let mut seen = std::collections::HashSet::new();
         for root in &self.roots {
@@ -263,6 +293,25 @@ impl Config {
             .find(|(_, root)| root.alias == alias)
     }
 
+    /// 生效的套接字路径：`socket_dir` 非空时替换目录，保留 `socket` 的文件名。
+    pub fn socket_path(&self) -> PathBuf {
+        let dir = self.socket_dir.trim();
+        if dir.is_empty() {
+            return self.socket.clone();
+        }
+        let file_name = self
+            .socket
+            .file_name()
+            .map(|name| name.to_os_string())
+            .unwrap_or_else(|| std::ffi::OsString::from("skill.sock"));
+        resolve_path(dir, Path::new(".")).join(file_name)
+    }
+
+    /// 解析后的套接字权限位。
+    pub fn socket_mode_bits(&self) -> u32 {
+        parse_octal_mode(&self.socket_mode).unwrap_or(0o660)
+    }
+
     /// 第一个可写根（按配置顺序）。
     pub fn first_writable_root(&self) -> Option<(usize, &Root)> {
         self.roots
@@ -276,6 +325,10 @@ impl Config {
 #[serde(default)]
 struct RawConfig {
     socket: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_mode")]
+    socket_mode: Option<String>,
+    socket_dir: Option<String>,
+    socket_group: Option<String>,
     db: Option<String>,
     include_nested: Option<bool>,
     cache_ttl_ms: Option<u64>,
@@ -303,6 +356,13 @@ pub fn default_toml() -> String {
 # 路径支持开头的 `~`；相对路径相对本配置文件所在目录解析。
 
 socket = "~/.agents/skill.sock"
+# 套接字权限（八进制）；默认 0660 便于同组服务（如系统服务 infer）连接。
+# 跨 UID 接入时建议把 socket_dir 设到 /run/iris/skill/，并配 0660 + socket_group。
+socket_mode = "0660"
+# 可选：替换套接字目录（文件名沿用 socket 的文件名）。
+socket_dir = ""
+# 可选：套接字所属组（组名或 gid）；留空不改组。
+socket_group = ""
 db = "~/.agents/skill.db"
 
 # 默认是否列出嵌套技能（也影响 SEP-2640 skills/list）。
@@ -339,6 +399,80 @@ path = "~/.codex/skills"
 include_hidden = true
 "#
         .to_string()
+}
+
+fn deserialize_opt_mode<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Value {
+        Text(String),
+        Number(u64),
+    }
+    Ok(Option::<Value>::deserialize(deserializer)?.map(|value| match value {
+        Value::Text(text) => text,
+        Value::Number(number) => format!("{number:o}"),
+    }))
+}
+
+/// 解析八进制权限字符串（`"0660"`、`"0o660"`、`"660"`）；非法返回 `None`。
+pub fn parse_octal_mode(raw: &str) -> Option<u32> {
+    let text = raw.trim();
+    let digits = text
+        .strip_prefix("0o")
+        .or_else(|| text.strip_prefix("0O"))
+        .unwrap_or(text);
+    if digits.is_empty() || !digits.bytes().all(|byte| (b'0'..=b'7').contains(&byte)) {
+        return None;
+    }
+    u32::from_str_radix(digits, 8)
+        .ok()
+        .filter(|mode| *mode <= 0o7777)
+}
+
+/// 解析组名或数字 gid，返回 gid。
+pub fn resolve_group(name: &str) -> Result<u32, ConfigError> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(ConfigError::Invalid("socket_group 不能为空".into()));
+    }
+    if let Ok(gid) = name.parse::<u32>() {
+        return Ok(gid);
+    }
+    let c_name = std::ffi::CString::new(name)
+        .map_err(|_| ConfigError::Invalid("socket_group 含 NUL 字符".into()))?;
+    let mut buffer_size: usize = 16 * 1024;
+    loop {
+        let mut group: libc::group = unsafe { std::mem::zeroed() };
+        let mut buffer = vec![0u8; buffer_size];
+        let mut result: *mut libc::group = std::ptr::null_mut();
+        // SAFETY: 传入的缓冲区与 group 结构有效；getgrnam_r 写入它们。
+        let code = unsafe {
+            libc::getgrnam_r(
+                c_name.as_ptr(),
+                &mut group,
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                &mut result,
+            )
+        };
+        if code == libc::ERANGE && buffer_size < 1024 * 1024 {
+            buffer_size *= 2;
+            continue;
+        }
+        if code != 0 {
+            return Err(ConfigError::Invalid(format!(
+                "解析 socket_group `{name}` 失败: {}",
+                std::io::Error::from_raw_os_error(code)
+            )));
+        }
+        if result.is_null() {
+            return Err(ConfigError::Invalid(format!("socket_group 不存在: {name}")));
+        }
+        return Ok(group.gr_gid);
+    }
 }
 
 /// 家目录。
@@ -474,5 +608,24 @@ path = "/x"
         assert_eq!(config.roots.len(), 4);
         assert!(config.roots[0].writable);
         assert!(config.roots[3].include_hidden);
+    }
+
+    #[test]
+    fn 套接字默认权限与目录配置() {
+        let config = Config::default();
+        assert_eq!(config.socket_mode, "0660");
+        assert_eq!(config.socket_mode_bits(), 0o660);
+        let text = r#"
+socket = "/tmp/skill.sock"
+socket_mode = "0660"
+socket_dir = "/run/iris/skill"
+socket_group = "1234"
+"#;
+        let config = Config::from_toml(text, Path::new("/tmp/skill.toml")).unwrap();
+        assert_eq!(config.socket_mode_bits(), 0o660);
+        assert_eq!(config.socket_path(), PathBuf::from("/run/iris/skill/skill.sock"));
+        assert_eq!(resolve_group("1234").unwrap(), 1234);
+        let bad = Config::from_toml("socket_mode = \"999\"", Path::new("/tmp/skill.toml"));
+        assert!(bad.is_err());
     }
 }

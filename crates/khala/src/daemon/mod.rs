@@ -103,8 +103,49 @@ pub fn write_socket_path(read_socket: &Path) -> PathBuf {
     read_socket.with_file_name(format!("{name}.write"))
 }
 
-/// 绑定 Unix 域套接字：建父目录，清理遗留套接字，权限设为 0600。
+/// 套接字文件权限与所属组选项。
+#[derive(Debug, Clone, Copy)]
+pub struct SocketOptions {
+    /// 文件权限位（如 `0o660`）。
+    pub mode: u32,
+    /// 所属组 gid；`None` 表示不改组。
+    pub group: Option<u32>,
+}
+
+impl Default for SocketOptions {
+    fn default() -> Self {
+        Self {
+            mode: 0o660,
+            group: None,
+        }
+    }
+}
+
+/// 给套接字文件设置所属组与权限（先 chown 再 chmod，避免 chown 清掉权限位）。
+pub fn apply_socket_permissions(path: &Path, options: &SocketOptions) -> io::Result<()> {
+    if let Some(gid) = options.group {
+        std::os::unix::fs::chown(path, None, Some(gid))?;
+    }
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(options.mode))
+}
+
+/// 绑定 Unix 域套接字（旧接口，保持 0600 兼容）。
 pub async fn bind_unix(path: impl AsRef<Path>) -> Result<UnixListener, DaemonError> {
+    bind_unix_with(
+        path,
+        SocketOptions {
+            mode: 0o600,
+            group: None,
+        },
+    )
+    .await
+}
+
+/// 绑定 Unix 域套接字：建父目录，清理遗留套接字，按选项设置权限与组。
+pub async fn bind_unix_with(
+    path: impl AsRef<Path>,
+    options: SocketOptions,
+) -> Result<UnixListener, DaemonError> {
     let path = path.as_ref();
     if let Some(parent) = path
         .parent()
@@ -170,9 +211,7 @@ pub async fn bind_unix(path: impl AsRef<Path>) -> Result<UnixListener, DaemonErr
         source,
     })?;
 
-    if let Err(source) =
-        tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).await
-    {
+    if let Err(source) = apply_socket_permissions(path, &options) {
         let _ = tokio::fs::remove_file(path).await;
         return Err(DaemonError::Bind {
             path: path.to_path_buf(),

@@ -104,11 +104,10 @@ impl A2aDispatcher {
         );
         let metadata = khala_metadata(&task);
         let mut message = Message::new(A2aRole::User, vec![Part::text(task.input.clone())]);
-        message.context_id = Some(format!(
-            "khala:{}:{}:{}",
-            task.graph_id, task.node.id, task.attempt
-        ));
-        // 消息上的 metadata 只放非敏感谱系；凭据与节点 MCP 只走在请求
+        // A2A contextId 只使用本次尝试的随机会话 id（持久化在图节点里），
+        // 不携带图 id，避免拿到会话 id 就能反推出可写图凭据。
+        message.context_id = Some(attempt_context_id(&task));
+        // 消息上的 metadata 只放非敏感节点尝试信息；凭据与节点 MCP 只走在请求
         // metadata，不会进 Task.history。
         message.metadata = Some(khala_lineage_metadata(&task));
         let streams = card.capabilities.streaming == Some(true);
@@ -153,11 +152,22 @@ impl A2aDispatcher {
     }
 }
 
-/// 把节点作用域与图信息放进 A2A 请求 metadata。
+/// 本次尝试的 A2A contextId：优先用图节点持久化的随机会话 id，
+/// 缺失时现场生成随机值；两者都不含图 id。
+fn attempt_context_id(task: &NodeTask) -> String {
+    if task.node.attempt_session.is_empty() {
+        crate::util::random_hex(16)
+    } else {
+        task.node.attempt_session.clone()
+    }
+}
+
+/// 请求 metadata 里的节点尝试信息与 `iris.mcp` 节点作用域 MCP 描述。
 ///
-/// 除了 khala 自己的 `khala.*` 字段，还写一份 `iris.mcp`：这是 infer
-/// 的按任务 MCP 约定（`McpConfig` JSON 数组），把本次尝试的节点作用
-/// 域 MCP 以 `khala node-mcp --socket <path>` stdio 代理接进节点任务。
+/// 图 id 是写 capability，不写进 A2A metadata（也不写进消息 metadata 与
+/// contextId）。`iris.mcp` 的 `command` 是 `khala node-mcp --socket <path>`
+/// 的程序名 `khala`，与 infer 默认的 `task_mcp_commands`
+/// （`khala` / `/usr/bin/khala`）白名单一致。
 fn khala_metadata(task: &NodeTask) -> HashMap<String, Value> {
     let mut metadata = khala_lineage_metadata(task);
     if !task.endpoint.is_null() {
@@ -189,13 +199,9 @@ fn khala_metadata(task: &NodeTask) -> HashMap<String, Value> {
     metadata
 }
 
-/// 非敏感谱系：图、节点、尝试、智能体与角色。可放进消息 metadata。
+/// 非敏感谱系：节点、尝试、智能体与角色。可放进消息 metadata；不含图 id。
 fn khala_lineage_metadata(task: &NodeTask) -> HashMap<String, Value> {
     let mut metadata = HashMap::new();
-    metadata.insert(
-        "khala.graph_id".to_string(),
-        serde_json::json!(task.graph_id),
-    );
     metadata.insert("khala.node_id".to_string(), serde_json::json!(task.node.id));
     metadata.insert("khala.attempt".to_string(), serde_json::json!(task.attempt));
     metadata.insert(
@@ -708,5 +714,92 @@ fn state_name(state: &TaskState) -> &'static str {
         TaskState::InputRequired => "TASK_STATE_INPUT_REQUIRED",
         TaskState::Rejected => "TASK_STATE_REJECTED",
         TaskState::AuthRequired => "TASK_STATE_AUTH_REQUIRED",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::infer::Cancel;
+    use rig_core::completion::Usage;
+    use serde_json::json;
+
+    use super::*;
+    use crate::graph::{Agent, Node, NodeStatus, Role};
+
+    fn sample_task() -> NodeTask {
+        NodeTask {
+            graph_id: "SECRET_GRAPH_ID_0123456789ABCDEF".to_string(),
+            node: Node {
+                id: "n1".to_string(),
+                title: String::new(),
+                agent: "w".to_string(),
+                payload: String::new(),
+                needs: Vec::new(),
+                context: Vec::new(),
+                status: NodeStatus::Running,
+                result: None,
+                note: None,
+                attempt: 2,
+                attempt_session: "random-context-123".to_string(),
+                usage: Usage::default(),
+            },
+            agent: Agent {
+                id: "w".to_string(),
+                role: Role::Worker,
+                card_url: String::new(),
+            },
+            attempt: 2,
+            input: "做任务".to_string(),
+            cancel: Cancel::new(),
+            endpoint: json!({
+                "transport": "unix",
+                "socket": "/tmp/node.sock",
+                "token": "token-1",
+                "tools": ["submit", "fail", "cancel"],
+                "command": ["khala", "node-mcp", "--socket", "/tmp/node.sock"],
+            }),
+            token: "token-1".to_string(),
+        }
+    }
+
+    #[test]
+    fn a2a_请求不带图_id_且_context_id_为随机会话_id() {
+        let task = sample_task();
+        assert_eq!(attempt_context_id(&task), "random-context-123");
+        let metadata = khala_metadata(&task);
+        let text = serde_json::to_string(&metadata).unwrap();
+        assert!(!text.contains("SECRET_GRAPH_ID"), "metadata 不得含图 id：{text}");
+        assert_eq!(metadata["khala.node_id"], "n1");
+        assert_eq!(metadata["khala.attempt"], 2);
+        let lineage = khala_lineage_metadata(&task);
+        let lineage_text = serde_json::to_string(&lineage).unwrap();
+        assert!(!lineage_text.contains("SECRET_GRAPH_ID"));
+        assert!(!lineage_text.contains("graph_id"));
+    }
+
+    #[test]
+    fn iris_mcp_命令与_infer_白名单一致() {
+        let task = sample_task();
+        let metadata = khala_metadata(&task);
+        let servers = metadata["iris.mcp"].as_array().expect("iris.mcp 数组");
+        let server = &servers[0];
+        assert_eq!(server["command"], "khala");
+        assert_eq!(
+            server["args"],
+            json!(["node-mcp", "--socket", "/tmp/node.sock"])
+        );
+        // infer 默认 task_mcp_commands 白名单。
+        let command = server["command"].as_str().unwrap();
+        assert!(matches!(command, "khala" | "/usr/bin/khala"));
+    }
+
+    #[test]
+    fn 缺少持久化会话_id_时_回退为随机值() {
+        let mut task = sample_task();
+        task.node.attempt_session.clear();
+        let context_id = attempt_context_id(&task);
+        assert_eq!(context_id.len(), 32);
+        assert!(context_id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_ne!(context_id, task.graph_id);
     }
 }

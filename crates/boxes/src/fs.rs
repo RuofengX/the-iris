@@ -2,10 +2,13 @@
 //!
 //! 宿主上的租户工作目录以 bind 方式挂到容器 `/workspace`，两边看到同一份
 //! 文件；文件操作直接作用于该宿主目录，无需经过 Podman archive API。安全
-//! 边界靠严格路径校验：拒绝 `..`、工作目录外的绝对路径、符号链接逃逸（对
-//! 已存在路径做 canonicalize 后必须在工作目录内），并限制单次读写大小。
-//! 这不是任意容器系统文件访问工具。
+//! 边界靠目录 FD + `openat2`：语法层拒绝 `..`、工作目录外的绝对路径与 NUL，
+//! 再从可信工作目录 FD 出发逐段打开并在已打开 FD 上做 I/O（`RESOLVE_BENEATH`
+//! 拒绝符号链接逃逸，写入/创建加 `NO_SYMLINKS`/`O_NOFOLLOW`），并限制单次
+//! 读写大小。这不是任意容器系统文件访问工具。
 
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::os::fd::OwnedFd;
 use std::path::{Component, Path, PathBuf};
 
 use base64::Engine;
@@ -14,7 +17,8 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::backend::{FileKind, WORKSPACE_MOUNT};
-use crate::service::{Service, TenantState, is_not_found_error};
+use crate::fs_safe::{self, FsError};
+use crate::service::{Service, TenantState};
 
 /// 单次列举最大深度。
 const MAX_LIST_DEPTH: usize = 16;
@@ -172,120 +176,57 @@ pub fn normalize_relative(input: &str) -> Result<PathBuf, String> {
     Ok(relative)
 }
 
-async fn canonical_root(root: &Path) -> Result<PathBuf, String> {
-    tokio::fs::canonicalize(root)
-        .await
-        .map_err(|error| format!("工作目录不可用（{}）: {error}", root.display()))
+fn not_found(original: &str) -> String {
+    format!("路径不存在: {original}")
 }
 
-/// 解析已存在路径：canonicalize 后必须仍在工作目录内。
-async fn resolve_existing(root: &Path, rel: &Path, original: &str) -> Result<PathBuf, String> {
-    let base = canonical_root(root).await?;
-    let joined = base.join(rel);
-    let canonical = match tokio::fs::canonicalize(&joined).await {
-        Ok(path) => path,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(format!("路径不存在: {original}"));
-        }
-        Err(error) => return Err(format!("解析路径 {original} 失败: {error}")),
-    };
-    if !canonical.starts_with(&base) {
-        return Err(format!(
-            "路径 {original} 超出工作目录 {WORKSPACE_MOUNT}（符号链接或路径逃逸被拒绝）"
-        ));
-    }
-    Ok(canonical)
+fn escape_message(original: &str) -> String {
+    format!(
+        "路径 {original} 超出工作目录 {WORKSPACE_MOUNT}（符号链接或路径逃逸被拒绝）"
+    )
 }
 
-/// 解析待创建/写入路径：目标不能是符号链接，已存在祖先的真实路径必须在
-/// 工作目录内。
-async fn resolve_for_create(root: &Path, rel: &Path, original: &str) -> Result<PathBuf, String> {
-    let base = canonical_root(root).await?;
-    let target = base.join(rel);
-    match tokio::fs::symlink_metadata(&target).await {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(format!("不允许通过符号链接写入或修改: {original}"));
-        }
-        Ok(_) => {
-            let canonical = tokio::fs::canonicalize(&target)
-                .await
-                .map_err(|error| format!("解析路径 {original} 失败: {error}"))?;
-            if !canonical.starts_with(&base) {
-                return Err(format!(
-                    "路径 {original} 超出工作目录 {WORKSPACE_MOUNT}（符号链接或路径逃逸被拒绝）"
-                ));
-            }
-            return Ok(canonical);
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(format!("检查路径 {original} 失败: {error}")),
-    }
-
-    let mut cursor = target.parent();
-    let mut ancestor = None;
-    while let Some(path) = cursor {
-        match tokio::fs::symlink_metadata(path).await {
-            Ok(_) => {
-                ancestor = Some(path.to_path_buf());
-                break;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => cursor = path.parent(),
-            Err(error) => return Err(format!("检查路径 {original} 失败: {error}")),
-        }
-    }
-    let Some(ancestor) = ancestor else {
-        return Err(format!("解析路径 {original} 失败：工作目录不存在"));
-    };
-    let canonical_ancestor = tokio::fs::canonicalize(&ancestor)
-        .await
-        .map_err(|error| format!("解析路径 {original} 失败: {error}"))?;
-    if !canonical_ancestor.starts_with(&base) {
-        return Err(format!(
-            "路径 {original} 超出工作目录 {WORKSPACE_MOUNT}（符号链接或路径逃逸被拒绝）"
-        ));
-    }
-    Ok(target)
+fn symlink_write_message(original: &str) -> String {
+    format!("不允许通过符号链接写入或修改: {original}")
 }
 
-/// 解析待删除路径：符号链接只删链接本身，但父目录必须在工作目录内。
-async fn resolve_for_remove(root: &Path, rel: &Path, original: &str) -> Result<PathBuf, String> {
-    let base = canonical_root(root).await?;
-    let target = base.join(rel);
-    let meta = tokio::fs::symlink_metadata(&target)
-        .await
-        .map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                format!("路径不存在: {original}")
-            } else {
-                format!("检查路径 {original} 失败: {error}")
-            }
-        })?;
-    if meta.file_type().is_symlink() {
-        let parent = target
-            .parent()
-            .ok_or_else(|| format!("解析路径 {original} 失败"))?;
-        let canonical_parent = tokio::fs::canonicalize(parent)
-            .await
-            .map_err(|error| format!("解析路径 {original} 失败: {error}"))?;
-        if !canonical_parent.starts_with(&base) {
-            return Err(format!(
-                "路径 {original} 超出工作目录 {WORKSPACE_MOUNT}（符号链接或路径逃逸被拒绝）"
-            ));
-        }
-        let name = target
-            .file_name()
-            .ok_or_else(|| format!("解析路径 {original} 失败"))?;
-        return Ok(canonical_parent.join(name));
+fn resolve_error(error: FsError, original: &str) -> String {
+    match error {
+        FsError::NotFound => not_found(original),
+        FsError::Escape | FsError::Symlink => escape_message(original),
+        FsError::NotDir => format!("解析路径 {original} 失败: 不是目录"),
+        FsError::IsDir => format!("目标是目录，请用 fs_list: {original}"),
+        FsError::NotRegular => format!("不是普通文件: {original}"),
+        FsError::NotEmpty => format!("目录非空，需要 recursive=true 才能删除: {original}"),
+        FsError::Io(error) => format!("解析路径 {original} 失败: {error}"),
     }
-    let canonical = tokio::fs::canonicalize(&target)
-        .await
-        .map_err(|error| format!("解析路径 {original} 失败: {error}"))?;
-    if !canonical.starts_with(&base) {
-        return Err(format!(
-            "路径 {original} 超出工作目录 {WORKSPACE_MOUNT}（符号链接或路径逃逸被拒绝）"
-        ));
+}
+
+fn write_error(error: FsError, original: &str) -> String {
+    match error {
+        FsError::NotFound => not_found(original),
+        FsError::Escape | FsError::Symlink => symlink_write_message(original),
+        FsError::IsDir => format!("目标是目录，不能写入: {original}"),
+        FsError::NotDir => format!("路径 {original} 的父级不是目录"),
+        FsError::NotRegular => format!("不是普通文件: {original}"),
+        FsError::NotEmpty => format!("目录非空，需要 recursive=true 才能删除: {original}"),
+        FsError::Io(error) => format!("操作路径 {original} 失败: {error}"),
     }
-    Ok(canonical)
+}
+
+fn open_root(workspace: &Path) -> Result<OwnedFd, String> {
+    fs_safe::open_root(workspace).map_err(|error| match error {
+        FsError::Io(error) => format!("工作目录不可用（{}）: {error}", workspace.display()),
+        other => format!(
+            "工作目录不可用（{}）: {}",
+            workspace.display(),
+            resolve_error(other, &workspace.display().to_string())
+        ),
+    })
+}
+
+fn blocking_error(error: tokio::task::JoinError) -> String {
+    format!("内部错误: {error}")
 }
 
 fn pretty(value: serde_json::Value) -> Result<String, String> {
@@ -302,26 +243,60 @@ pub async fn read(
     if rel.as_os_str().is_empty() {
         return Err("fs_read 需要文件路径，不能是工作目录".to_string());
     }
-    let resolved = resolve_existing(state.workspace(), &rel, &args.path).await?;
-    let backend = service.backend();
-    let stat = backend
-        .stat_path(&resolved)
-        .await
-        .map_err(|error| error.to_string())?;
-    if stat.kind == FileKind::Dir {
-        return Err(format!("目标是目录，请用 fs_list: {}", args.path));
-    }
-
+    let workspace = state.workspace().to_path_buf();
     let max_read = service.config().fs.max_read_bytes;
-    let read = backend
-        .read_file(&resolved, max_read)
+    let max_lines = service.config().fs.max_read_lines;
+    tokio::task::spawn_blocking(move || read_blocking(&workspace, &rel, args, max_read, max_lines))
         .await
-        .map_err(|error| error.to_string())?;
-    let looks_text = std::str::from_utf8(&read.data).is_ok() && !read.data.contains(&0);
+        .map_err(blocking_error)?
+}
+
+fn read_blocking(
+    workspace: &Path,
+    rel: &Path,
+    args: ReadArgs,
+    max_read: usize,
+    max_read_lines: usize,
+) -> Result<String, String> {
+    let root = open_root(workspace)?;
+    let mut file =
+        fs_safe::open_file_read(&root, rel).map_err(|error| resolve_error(error, &args.path))?;
+    let size = file
+        .metadata()
+        .map_err(|error| format!("读取文件信息失败: {error}"))?
+        .len();
+
+    // 自动判断编码只看最多 max_read 字节的前缀；流式文本读取不受首块限制。
+    let prefix_len = size.min(max_read as u64) as usize;
+    let mut prefix = vec![0u8; prefix_len];
+    if prefix_len > 0 {
+        file.seek(SeekFrom::Start(0))
+            .map_err(|error| format!("读取文件失败: {error}"))?;
+        let mut filled = 0usize;
+        while filled < prefix_len {
+            let read = file
+                .read(&mut prefix[filled..])
+                .map_err(|error| format!("读取文件失败: {error}"))?;
+            if read == 0 {
+                break;
+            }
+            filled += read;
+        }
+        prefix.truncate(filled);
+    }
+    let contains_nul = prefix.contains(&0);
+    let utf8_error = std::str::from_utf8(&prefix).err();
+    let utf8_ok = utf8_error.is_none();
+    // 前缀恰好在多字节字符中间截断时，文件后面还有内容，按文本处理。
+    let incomplete_tail = matches!(
+        &utf8_error,
+        Some(error) if error.error_len().is_none() && prefix.len() == max_read && size > max_read as u64
+    );
+    let looks_text = !contains_nul && (utf8_ok || incomplete_tail);
     let use_text = match args.encoding {
         ReadEncoding::Auto => looks_text,
         ReadEncoding::Text => {
-            if std::str::from_utf8(&read.data).is_err() {
+            if !utf8_ok && !incomplete_tail {
                 return Err(format!(
                     "文件不是合法 UTF-8 文本，请用 encoding=base64: {}",
                     args.path
@@ -331,24 +306,70 @@ pub async fn read(
         }
         ReadEncoding::Base64 => false,
     };
+    let truncated_by_size = size > max_read as u64;
 
     if use_text {
-        let text = std::str::from_utf8(&read.data)
-            .map_err(|_| format!("文件不是合法 UTF-8 文本: {}", args.path))?;
-        let lines: Vec<&str> = text.lines().collect();
-        let total_lines = lines.len();
-        let offset = args.offset.unwrap_or(0) as usize;
+        let offset = usize::try_from(args.offset.unwrap_or(0)).unwrap_or(usize::MAX);
         let limit = args.limit.unwrap_or(200);
         if limit == 0 {
             return Err("limit 必须大于 0".to_string());
         }
-        let max_lines = service.config().fs.max_read_lines;
-        if limit > max_lines {
-            return Err(format!("limit 不能超过 {max_lines} 行"));
+        if limit > max_read_lines {
+            return Err(format!("limit 不能超过 {max_read_lines} 行"));
         }
-        let selected: Vec<&str> = lines.iter().skip(offset).take(limit).copied().collect();
-        let content = selected.join("\n");
-        let more_lines = offset.saturating_add(selected.len()) < total_lines;
+        file.seek(SeekFrom::Start(0))
+            .map_err(|error| format!("读取文件失败: {error}"))?;
+        let mut reader = BufReader::new(file);
+        let mut total_lines = 0usize;
+        let mut selected_count = 0usize;
+        let mut content = String::new();
+        let mut captured_bytes = 0usize;
+        let mut capped = false;
+        let mut buffer = Vec::new();
+        loop {
+            buffer.clear();
+            let read = reader
+                .read_until(b'\n', &mut buffer)
+                .map_err(|error| format!("读取文件失败: {error}"))?;
+            if read == 0 {
+                break;
+            }
+            if buffer.last() == Some(&b'\n') {
+                buffer.pop();
+                if buffer.last() == Some(&b'\r') {
+                    buffer.pop();
+                }
+            }
+            let line = std::str::from_utf8(&buffer)
+                .map_err(|_| format!("文件不是合法 UTF-8 文本: {}", args.path))?;
+            if total_lines >= offset && selected_count < limit {
+                selected_count += 1;
+                if !capped {
+                    if selected_count > 1 {
+                        if captured_bytes >= max_read {
+                            capped = true;
+                        } else {
+                            content.push('\n');
+                            captured_bytes += 1;
+                        }
+                    }
+                    if !capped {
+                        let available = max_read.saturating_sub(captured_bytes);
+                        let mut take = line.len().min(available);
+                        while take > 0 && !line.is_char_boundary(take) {
+                            take -= 1;
+                        }
+                        content.push_str(&line[..take]);
+                        captured_bytes += take;
+                        if take < line.len() {
+                            capped = true;
+                        }
+                    }
+                }
+            }
+            total_lines += 1;
+        }
+        let more_lines = offset.saturating_add(selected_count) < total_lines;
         pretty(json!({
             "path": args.path,
             "encoding": "utf8",
@@ -356,12 +377,12 @@ pub async fn read(
             "offset": offset,
             "limit": limit,
             "total_lines": total_lines,
-            "size": read.size,
-            "truncated": read.truncated || more_lines,
-            "truncated_by_size": read.truncated,
+            "size": size,
+            "truncated": truncated_by_size || more_lines || capped,
+            "truncated_by_size": truncated_by_size,
         }))
     } else {
-        let offset = args.offset.unwrap_or(0) as usize;
+        let offset = args.offset.unwrap_or(0);
         let limit = args.limit.unwrap_or(max_read);
         if limit == 0 {
             return Err("limit 必须大于 0".to_string());
@@ -369,18 +390,36 @@ pub async fn read(
         if limit > max_read {
             return Err(format!("limit 不能超过单次读取上限 {max_read} 字节"));
         }
-        let start = offset.min(read.data.len());
-        let end = start.saturating_add(limit).min(read.data.len());
-        let encoded = STANDARD.encode(&read.data[start..end]);
+        let start = offset.min(size);
+        let mut data = Vec::new();
+        if start < size {
+            file.seek(SeekFrom::Start(start))
+                .map_err(|error| format!("读取文件失败: {error}"))?;
+            let remaining = (size - start).min(limit as u64) as usize;
+            data.resize(remaining, 0);
+            let mut filled = 0usize;
+            while filled < remaining {
+                let read = file
+                    .read(&mut data[filled..])
+                    .map_err(|error| format!("读取文件失败: {error}"))?;
+                if read == 0 {
+                    break;
+                }
+                filled += read;
+            }
+            data.truncate(filled);
+        }
+        let end = start.saturating_add(data.len() as u64);
+        let encoded = STANDARD.encode(&data);
         pretty(json!({
             "path": args.path,
             "encoding": "base64",
             "content": encoded,
             "offset": start,
             "limit": limit,
-            "size": read.size,
-            "truncated": read.truncated || (end as u64) < read.size,
-            "truncated_by_size": read.truncated,
+            "size": size,
+            "truncated": truncated_by_size || end < size,
+            "truncated_by_size": truncated_by_size,
         }))
     }
 }
@@ -408,21 +447,24 @@ pub async fn write(
             data.len()
         ));
     }
-    let target = resolve_for_create(state.workspace(), &rel, &args.path).await?;
-    let backend = service.backend();
-    if let Some(parent) = target.parent() {
-        backend
-            .create_dir_all(parent)
-            .await
-            .map_err(|error| format!("创建父目录失败: {error}"))?;
-    }
-    backend
-        .write_file(&target, &data)
-        .await
-        .map_err(|error| error.to_string())?;
+    let workspace = state.workspace().to_path_buf();
+    let original = args.path.clone();
+    let bytes_written = data.len();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let root = open_root(&workspace)?;
+        let mut file = fs_safe::open_file_write(&root, &rel)
+            .map_err(|error| write_error(error, &original))?;
+        file.write_all(&data)
+            .map_err(|error| format!("写入文件失败: {error}"))?;
+        file.sync_all()
+            .map_err(|error| format!("同步文件失败: {error}"))?;
+        Ok(())
+    })
+    .await
+    .map_err(blocking_error)??;
     pretty(json!({
         "path": args.path,
-        "bytes_written": data.len(),
+        "bytes_written": bytes_written,
     }))
 }
 
@@ -439,50 +481,68 @@ pub async fn edit(
     if args.old_string.is_empty() {
         return Err("old_string 不能为空".to_string());
     }
-    let resolved = resolve_existing(state.workspace(), &rel, &args.path).await?;
-    let backend = service.backend();
+    let workspace = state.workspace().to_path_buf();
     let max_write = service.config().fs.max_write_bytes;
     let read_limit = max_write.max(service.config().fs.max_read_bytes);
-    let read = backend
-        .read_file(&resolved, read_limit)
-        .await
-        .map_err(|error| error.to_string())?;
-    if read.truncated {
-        return Err(format!(
-            "文件超过编辑大小上限 {read_limit} 字节: {}",
-            args.path
-        ));
-    }
-    let text = String::from_utf8(read.data)
-        .map_err(|_| format!("只能编辑 UTF-8 文本文件: {}", args.path))?;
-    let count = text.matches(&args.old_string).count();
-    if count == 0 {
-        return Err(format!("文件中没有找到 old_string: {}", args.path));
-    }
-    let (new_text, replaced) = if args.replace_all {
-        (text.replace(&args.old_string, &args.new_string), count)
-    } else {
-        if count > 1 {
+    let path_display = args.path.clone();
+    let old_string = args.old_string.clone();
+    let new_string = args.new_string.clone();
+    let replace_all = args.replace_all;
+    let (replaced, bytes_written) = tokio::task::spawn_blocking(move || -> Result<(usize, usize), String> {
+        let root = open_root(&workspace)?;
+        let mut file = fs_safe::open_file_edit(&root, &rel)
+            .map_err(|error| write_error(error, &path_display))?;
+        let meta = file
+            .metadata()
+            .map_err(|error| format!("读取文件信息失败: {error}"))?;
+        if meta.len() > read_limit as u64 {
             return Err(format!(
-                "old_string 在文件中出现 {count} 次，请提供更多上下文或设置 replace_all=true"
+                "文件超过编辑大小上限 {read_limit} 字节: {path_display}"
             ));
         }
-        (text.replacen(&args.old_string, &args.new_string, 1), 1)
-    };
-    if new_text.len() > max_write {
-        return Err(format!(
-            "编辑后大小 {} 字节超过写入上限 {max_write} 字节",
-            new_text.len()
-        ));
-    }
-    backend
-        .write_file(&resolved, new_text.as_bytes())
-        .await
-        .map_err(|error| error.to_string())?;
+        let mut data = Vec::new();
+        file.seek(SeekFrom::Start(0))
+            .map_err(|error| format!("读取文件失败: {error}"))?;
+        file.read_to_end(&mut data)
+            .map_err(|error| format!("读取文件失败: {error}"))?;
+        let text = String::from_utf8(data)
+            .map_err(|_| format!("只能编辑 UTF-8 文本文件: {path_display}"))?;
+        let count = text.matches(&old_string).count();
+        if count == 0 {
+            return Err(format!("文件中没有找到 old_string: {path_display}"));
+        }
+        let (new_text, replaced) = if replace_all {
+            (text.replace(&old_string, &new_string), count)
+        } else {
+            if count > 1 {
+                return Err(format!(
+                    "old_string 在文件中出现 {count} 次，请提供更多上下文或设置 replace_all=true"
+                ));
+            }
+            (text.replacen(&old_string, &new_string, 1), 1)
+        };
+        if new_text.len() > max_write {
+            return Err(format!(
+                "编辑后大小 {} 字节超过写入上限 {max_write} 字节",
+                new_text.len()
+            ));
+        }
+        file.seek(SeekFrom::Start(0))
+            .map_err(|error| format!("写入文件失败: {error}"))?;
+        file.set_len(0)
+            .map_err(|error| format!("写入文件失败: {error}"))?;
+        file.write_all(new_text.as_bytes())
+            .map_err(|error| format!("写入文件失败: {error}"))?;
+        file.sync_all()
+            .map_err(|error| format!("同步文件失败: {error}"))?;
+        Ok((replaced, new_text.len()))
+    })
+    .await
+    .map_err(blocking_error)??;
     pretty(json!({
         "path": args.path,
         "replaced": replaced,
-        "bytes_written": new_text.len(),
+        "bytes_written": bytes_written,
     }))
 }
 
@@ -498,15 +558,6 @@ pub async fn list(
         args.path.clone()
     };
     let rel = normalize_relative(&path_input)?;
-    let resolved = resolve_existing(state.workspace(), &rel, &path_input).await?;
-    let backend = service.backend();
-    let stat = backend
-        .stat_path(&resolved)
-        .await
-        .map_err(|error| error.to_string())?;
-    if stat.kind != FileKind::Dir {
-        return Err(format!("不是目录: {path_input}"));
-    }
     if let Some(requested) = args.max_depth {
         if requested == 0 || requested > MAX_LIST_DEPTH {
             return Err(format!("max_depth 必须在 1..={MAX_LIST_DEPTH} 之间"));
@@ -521,16 +572,36 @@ pub async fn list(
         1
     };
     let max_entries = service.config().fs.max_list_entries;
+    let workspace = state.workspace().to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        list_blocking(&workspace, &rel, &path_input, depth, max_entries)
+    })
+    .await
+    .map_err(blocking_error)?
+}
+
+fn list_blocking(
+    workspace: &Path,
+    rel: &Path,
+    path_input: &str,
+    depth: usize,
+    max_entries: usize,
+) -> Result<String, String> {
+    let root = open_root(workspace)?;
+    let start = fs_safe::open_dir(&root, rel).map_err(|error| match error {
+        FsError::NotDir => format!("不是目录: {path_input}"),
+        other => resolve_error(other, path_input),
+    })?;
 
     struct Pending {
-        abs: PathBuf,
+        dir: OwnedFd,
         rel: PathBuf,
         depth_left: usize,
     }
 
     let mut stack = vec![Pending {
-        abs: resolved,
-        rel,
+        dir: start,
+        rel: rel.to_path_buf(),
         depth_left: depth,
     }];
     let mut entries = Vec::new();
@@ -540,10 +611,8 @@ pub async fn list(
         if truncated {
             break;
         }
-        let children = backend
-            .list_dir(&dir.abs)
-            .await
-            .map_err(|error| format!("列举目录 {} 失败: {error}", dir.rel.display()))?;
+        let children = fs_safe::list_dir(&dir.dir)
+            .map_err(|error| format!("列举目录 {} 失败: {}", dir.rel.display(), resolve_error(error, path_input)))?;
         for child in children {
             if entries.len() >= max_entries {
                 truncated = true;
@@ -562,11 +631,20 @@ pub async fn list(
                 "size": child.size,
             }));
             if child.kind == FileKind::Dir && dir.depth_left > 1 {
-                stack.push(Pending {
-                    abs: dir.abs.join(&child.name),
-                    rel: child_rel,
-                    depth_left: dir.depth_left - 1,
-                });
+                match fs_safe::open_child_dir(&dir.dir, &child.name) {
+                    Ok(fd) => stack.push(Pending {
+                        dir: fd,
+                        rel: child_rel,
+                        depth_left: dir.depth_left - 1,
+                    }),
+                    Err(FsError::NotFound) | Err(FsError::Symlink) | Err(FsError::Escape) => {}
+                    Err(error) => {
+                        return Err(format!(
+                            "列举目录 {child_rel_text} 失败: {}",
+                            resolve_error(error, path_input)
+                        ));
+                    }
+                }
             }
         }
     }
@@ -590,29 +668,23 @@ pub async fn stat(
     state: &TenantState,
     args: StatArgs,
 ) -> Result<String, String> {
+    let _ = service;
     let rel = normalize_relative(&args.path)?;
-    let resolved = resolve_existing(state.workspace(), &rel, &args.path).await?;
-    let backend = service.backend();
-    let metadata = backend
-        .stat_path(&resolved)
-        .await
-        .map_err(|error| error.to_string())?;
-    let symlink = if rel.as_os_str().is_empty() {
-        false
-    } else {
-        let base = canonical_root(state.workspace()).await?;
-        backend
-            .stat_path(&base.join(&rel))
-            .await
-            .map(|stat| stat.kind == FileKind::Symlink)
-            .unwrap_or(false)
-    };
-    pretty(json!({
-        "path": args.path,
-        "kind": metadata.kind.as_str(),
-        "size": metadata.size,
-        "symlink": symlink,
-    }))
+    let workspace = state.workspace().to_path_buf();
+    let original = args.path.clone();
+    tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let root = open_root(&workspace)?;
+        let info = fs_safe::stat(&root, &rel)
+            .map_err(|error| resolve_error(error, &original))?;
+        pretty(json!({
+            "path": original,
+            "kind": info.kind.as_str(),
+            "size": info.size,
+            "symlink": info.symlink,
+        }))
+    })
+    .await
+    .map_err(blocking_error)?
 }
 
 /// `fs_mkdir` 实现。
@@ -621,26 +693,24 @@ pub async fn mkdir(
     state: &TenantState,
     args: MkdirArgs,
 ) -> Result<String, String> {
+    let _ = service;
     let rel = normalize_relative(&args.path)?;
     if rel.as_os_str().is_empty() {
         return pretty(json!({"path": args.path, "created": false}));
     }
-    let target = resolve_for_create(state.workspace(), &rel, &args.path).await?;
-    let backend = service.backend();
-    match backend.stat_path(&target).await {
-        Ok(stat) if stat.kind == FileKind::Dir => {
-            pretty(json!({"path": args.path, "created": false}))
-        }
-        Ok(_) => Err(format!("路径已存在且不是目录: {}", args.path)),
-        Err(error) if is_not_found_error(&error) => {
-            backend
-                .create_dir_all(&target)
-                .await
-                .map_err(|error| format!("创建目录失败: {error}"))?;
-            pretty(json!({"path": args.path, "created": true}))
-        }
-        Err(error) => Err(error.to_string()),
-    }
+    let workspace = state.workspace().to_path_buf();
+    let original = args.path.clone();
+    let created = tokio::task::spawn_blocking(move || -> Result<bool, String> {
+        let root = open_root(&workspace)?;
+        fs_safe::mkdir_all(&root, &rel).map_err(|error| match error {
+            FsError::NotDir => format!("路径已存在且不是目录: {original}"),
+            FsError::Symlink | FsError::Escape => symlink_write_message(&original),
+            other => write_error(other, &original),
+        })
+    })
+    .await
+    .map_err(blocking_error)??;
+    pretty(json!({"path": args.path, "created": created}))
 }
 
 /// `fs_remove` 实现。
@@ -649,16 +719,27 @@ pub async fn remove(
     state: &TenantState,
     args: RemoveArgs,
 ) -> Result<String, String> {
+    let _ = service;
     let rel = normalize_relative(&args.path)?;
     if rel.as_os_str().is_empty() {
         return Err("不能删除工作目录本身".to_string());
     }
-    let target = resolve_for_remove(state.workspace(), &rel, &args.path).await?;
-    service
-        .backend()
-        .remove_path(&target, args.recursive)
-        .await
-        .map_err(|error| error.to_string())?;
+    let workspace = state.workspace().to_path_buf();
+    let original = args.path.clone();
+    let recursive = args.recursive;
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let root = open_root(&workspace)?;
+        fs_safe::remove(&root, &rel, recursive).map_err(|error| match error {
+            FsError::NotFound => not_found(&original),
+            FsError::NotEmpty => {
+                format!("目录非空，需要 recursive=true 才能删除: {original}")
+            }
+            FsError::Symlink | FsError::Escape => escape_message(&original),
+            other => resolve_error(other, &original),
+        })
+    })
+    .await
+    .map_err(blocking_error)??;
     pretty(json!({"path": args.path, "removed": true}))
 }
 
@@ -1383,5 +1464,82 @@ mod tests {
         );
         assert_eq!(link_stat["symlink"], true);
         assert_eq!(link_stat["kind"], "file");
+    }
+
+    #[tokio::test]
+    async fn 大文件按偏移跨块读取() {
+        let mut config = Config::default();
+        config.fs.max_read_bytes = 32;
+        config.fs.max_read_lines = 100;
+        let (_dir, _backend, service, state) = setup_with(config).await;
+
+        // 文本：文件远超 32 字节，偏移到首块之后的行仍能读到。
+        let mut lines = String::new();
+        for index in 0..20 {
+            lines.push_str(&format!("line-{index:02}\n"));
+        }
+        write(
+            &service,
+            &state,
+            WriteArgs {
+                path: "long.txt".to_string(),
+                content: lines,
+                encoding: WriteEncoding::Utf8,
+            },
+        )
+        .await
+        .unwrap();
+        let after_block = parse(
+            &read(
+                &service,
+                &state,
+                ReadArgs {
+                    path: "long.txt".to_string(),
+                    offset: Some(15),
+                    limit: Some(2),
+                    encoding: ReadEncoding::Auto,
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(after_block["encoding"], "utf8");
+        assert_eq!(after_block["content"], "line-15\nline-16");
+        assert_eq!(after_block["total_lines"], 20);
+        assert_eq!(after_block["truncated_by_size"], true);
+
+        // base64：按字节偏移 seek 到首块之后。
+        let raw: Vec<u8> = (0..100u8).collect();
+        write(
+            &service,
+            &state,
+            WriteArgs {
+                path: "blob.bin".to_string(),
+                content: STANDARD.encode(&raw),
+                encoding: WriteEncoding::Base64,
+            },
+        )
+        .await
+        .unwrap();
+        let slice = parse(
+            &read(
+                &service,
+                &state,
+                ReadArgs {
+                    path: "blob.bin".to_string(),
+                    offset: Some(70),
+                    limit: Some(10),
+                    encoding: ReadEncoding::Base64,
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let decoded = STANDARD
+            .decode(slice["content"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(decoded, raw[70..80]);
+        assert_eq!(slice["offset"], 70);
+        assert_eq!(slice["truncated"], true);
     }
 }

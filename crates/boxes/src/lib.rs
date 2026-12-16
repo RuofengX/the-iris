@@ -10,6 +10,7 @@ pub mod backend;
 pub mod config;
 pub mod daemon;
 pub mod fs;
+mod fs_safe;
 pub mod mcp;
 pub mod service;
 pub mod shell;

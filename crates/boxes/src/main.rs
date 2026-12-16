@@ -74,7 +74,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             );
 
             let socket = config.socket_path();
-            let listener = daemon::bind_unix(&socket).await?;
+            let group = if config.socket_group.trim().is_empty() {
+                None
+            } else {
+                Some(boxes::config::resolve_group(&config.socket_group)?)
+            };
+            let options = daemon::SocketOptions {
+                mode: config.socket_mode_bits(),
+                group,
+            };
+            let listener = daemon::bind_unix_with(&socket, options).await?;
 
             let reaper = tokio::spawn({
                 let service = Arc::clone(&service);

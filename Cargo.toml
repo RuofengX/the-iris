@@ -46,4 +46,7 @@ brush-interactive = "0.5"
 clap = { version = "4.6.10", features = ["derive"] }
 figment = { version = "0.10.19", features = ["toml", "env"] }
 axum = "0.8"
+# 用 openat2/RESOLVE_BENEATH 做文件操作，避免路径检查与打开之间的竞态。
+rustix = { version = "1", features = ["fs"] }
+libc = "0.2"
 base64 = "0.23"

@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::backend::{
-    BackendError, ContainerBackend, ContainerInfo, ContainerSpec, WORKSPACE_MOUNT,
+    ContainerBackend, ContainerInfo, ContainerSpec, WORKSPACE_MOUNT,
 };
 use crate::config::{Config, ConfigError, Limits, current_uid_gid};
 use crate::shell::ShellSessions;
@@ -483,11 +483,6 @@ impl std::fmt::Debug for Service {
             .field("config", &self.config)
             .finish_non_exhaustive()
     }
-}
-
-/// 从后端错误判断是否只是文件不存在。
-pub(crate) fn is_not_found_error(error: &BackendError) -> bool {
-    matches!(error, BackendError::Io(io) if io.kind() == std::io::ErrorKind::NotFound)
 }
 
 #[cfg(test)]

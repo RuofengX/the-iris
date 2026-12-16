@@ -94,6 +94,7 @@ impl OpError {
                 GraphError::DuplicateEdge { .. } => "duplicate_edge",
                 GraphError::Cycle(_) => "cycle",
                 GraphError::InvalidTransition { .. } => "invalid_transition",
+                GraphError::AttemptMismatch { .. } => "attempt_invalid",
                 GraphError::Denied { .. } => "denied",
                 GraphError::NotQuiescent => "not_quiescent",
                 GraphError::NotAccepted => "not_accepted",

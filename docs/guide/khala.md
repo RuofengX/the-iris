@@ -27,7 +27,7 @@ irish 与 khala 互不依赖，只共同依赖 `core`。在 irish 里使用 khal
 | `khala mcp` | 薄代理。把标准输入输出桥接到正在运行的 `khala serve`，客户端只需要会说 stdio MCP。 |
 
 - 两个子命令读取同一份配置（见「配置路径与首次生成」），使用同一个 `daemon.socket_path`。
-- 套接字文件权限固定为 `0600`，只允许当前用户连接；`khala serve` 会创建父目录并清理上次崩溃留下的旧套接字（见「故障排查」）。
+- 套接字文件默认权限为 `0660`（旧接口 `bind_unix` 仍保留 `0600`），可通过 `[khala].socket_mode` 与 `socket_group` 配置；`khala serve` 会创建父目录并清理上次崩溃留下的旧套接字（见「故障排查」）。
 - `khala mcp` 没有守护进程时以非零码退出，并提示先运行 `khala serve`。
 - 标准输出是 MCP 协议通道（尤其是 `mcp` 子命令）；日志、警告与错误都写到标准错误。
 
@@ -37,7 +37,7 @@ irish 与 khala 互不依赖，只共同依赖 `core`。在 irish 里使用 khal
 MCP 客户端（irish、其他 MCP 客户端）
         | stdio（换行分隔的 JSON-RPC）
    khala mcp（薄代理，不做协议解析）
-        | Unix 域套接字（同一套 MCP 协议，权限 0600）
+        | Unix 域套接字（同一套 MCP 协议，默认权限 0660，可配）
    khala serve（守护进程）
      |- App：配置、全局模型并发信号量、图注册表
      |- 每张图一个会话任务：消息通道串行处理读写、调度节点、落盘
@@ -148,6 +148,23 @@ khala --config /path/to/config.toml mcp
 | `max_parallel_nodes` | `4` | 每张图同时运行的节点数上限。小于 1 按 1 处理。 |
 | `model_concurrency` | `8` | 全局同时进行的模型调用数上限，跨图共享一个信号量；一次节点推理尝试（含多步工具循环）持有许可，释放后再允许其他尝试进入。小于 1 按 1 处理。 |
 
+### `[khala]` 套接字配置
+
+控制端点沿用 `[daemon].socket_path`；`[khala]` 中的套接字相关配置项如下（不配时使用默认值，路径仍在 `~/.agents`）：
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `socket_mode` | `"0660"` | 控制端点（读/写）套接字权限，八进制，也可写成数字 `0o660`。 |
+| `socket_dir` | `""` | 可选；非空时替换控制端点套接字目录，文件名仍取 `daemon.socket_path` 的文件名。 |
+| `socket_group` | `""` | 可选；套接字所属组（组名或数字 gid）。 |
+| `node_socket_mode` | `"0660"` | 每尝试的节点作用域 MCP 套接字权限。 |
+| `node_socket_group` | `""` | 可选；节点套接字所属组。 |
+| `node_socket_dir_mode` | `"0700"` | 节点套接字目录权限；跨 UID 访问时可设 `"0750"`。 |
+
+要让以另一个 UID 运行的系统服务 `iris-infer` 访问，应把 `socket_dir` 配到
+`/run/iris/khala/`（节点套接字用 `node_socket_dir = "/run/iris/khala/node-sockets"`），
+并设 `0660` + `socket_group = "iris"`（需要目录可穿过时把 `node_socket_dir_mode` 设为 `0750`）。
+
 ### `[[mcp.servers]]`
 
 `[mcp].servers` 是外部 MCP 服务器列表。`khala serve` 启动时逐个连接，把取到的工具提供给节点（按 `Agent.tools` 白名单过滤）；`irish` 也读取同一个 `[mcp]` 配置块，把工具交给自己对话里的模型。连不上或列工具失败只向 stderr 打警告，不影响启动。
@@ -254,6 +271,15 @@ khala 暴露两个 MCP 工具：`graphs`（全局掌握）与 `graph`（单图�
 ```
 
 失败不会抛 JSON-RPC 协议错误，客户端直接读工具结果里的错误码即可。
+
+### 图 id 是写凭据（读即写）
+
+秘密图 id 是「持有即能写」的能力凭据：拿到图 id 就能在写端点调用 `add_node`、
+`submit_node`、`delete_graph` 等写操作。读端点的 `list_graphs`、`get_graph` 等目前
+仍会列出图 id，所以**能访问读端点就等于能写图**（读即写）；不要把读端点或图 id
+分享给不应修改图的人。节点尝试的 A2A 请求不再携带图 id：A2A `contextId` 是每次
+尝试随机生成并持久化在节点状态里的会话 id，消息/请求 metadata 只带节点与尝试
+信息。
 
 ### `graphs` 工具
 

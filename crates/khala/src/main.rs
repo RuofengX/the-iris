@@ -83,10 +83,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     match args.command {
         Command::Serve => {
-            let read_socket = config.daemon_socket();
+            let read_socket = khala_config.control_socket_path(&config.daemon_socket());
             let write_socket = daemon::write_socket_path(&read_socket);
-            let read_listener = daemon::bind_unix(&read_socket).await?;
-            let write_listener = daemon::bind_unix(&write_socket).await?;
+            let options = daemon::SocketOptions {
+                mode: khala_config.socket_mode_bits(),
+                group: if khala_config.socket_group.trim().is_empty() {
+                    None
+                } else {
+                    Some(khala::config::resolve_group(&khala_config.socket_group)?)
+                },
+            };
+            let read_listener = daemon::bind_unix_with(&read_socket, options).await?;
+            let write_listener = daemon::bind_unix_with(&write_socket, options).await?;
             let app = Arc::new(App::from_config(config, khala_config).await?);
             eprintln!(
                 "khala 正在监听 {}（读）与 {}（写）",
@@ -122,9 +130,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             result?;
         }
         Command::Mcp { endpoint, socket } => {
+            let read_socket = khala_config.control_socket_path(&config.daemon_socket());
             let socket = socket.unwrap_or_else(|| match endpoint {
-                Endpoint::Read => config.daemon_socket(),
-                Endpoint::Write => daemon::write_socket_path(&config.daemon_socket()),
+                Endpoint::Read => read_socket.clone(),
+                Endpoint::Write => daemon::write_socket_path(&read_socket),
             });
             daemon::proxy_stdio(socket).await?;
         }

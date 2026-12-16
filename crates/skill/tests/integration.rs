@@ -57,6 +57,9 @@ fn root(alias: &str, path: impl Into<PathBuf>, writable: bool, include_hidden: b
 fn config(roots: Vec<Root>, max_read_bytes: u64, page_size: usize) -> Config {
     Config {
         socket: PathBuf::from("/tmp/the-iris-skill-unused.sock"),
+        socket_mode: "0660".to_string(),
+        socket_dir: String::new(),
+        socket_group: String::new(),
         db: PathBuf::from("/tmp/the-iris-skill-unused.db"),
         include_nested: false,
         cache_ttl_ms: 5_000,

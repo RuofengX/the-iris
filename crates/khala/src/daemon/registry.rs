@@ -104,6 +104,7 @@ pub struct App {
     a2a_slots: Arc<Semaphore>,
     max_graphs: usize,
     create_lock: tokio::sync::Mutex<()>,
+    node_socket_group: Option<u32>,
 }
 
 impl App {
@@ -118,6 +119,14 @@ impl App {
         let stores = Stores::open(&khala.db_dir()).await?;
         let slots = config.daemon.model_concurrency.max(1);
         let max_graphs = config.daemon.max_graphs.max(1);
+        let node_socket_group = if khala.node_socket_group.trim().is_empty() {
+            None
+        } else {
+            Some(
+                crate::config::resolve_group(&khala.node_socket_group)
+                    .map_err(|error| AppError::InvalidGraph(error.to_string()))?,
+            )
+        };
         let app = Self {
             config: Arc::new(config),
             khala: Arc::new(khala),
@@ -128,6 +137,7 @@ impl App {
             a2a_slots: a2a_semaphore(slots),
             max_graphs,
             create_lock: tokio::sync::Mutex::new(()),
+            node_socket_group,
         };
         app.scan().await?;
         Ok(app)
@@ -245,6 +255,8 @@ impl App {
                         status: NodeStatus::Pending,
                         result: None,
                         note: None,
+                        attempt: 0,
+                        attempt_session: String::new(),
                         usage: Usage::default(),
                     }),
                 },
@@ -334,8 +346,18 @@ impl App {
         };
         let attempts = self.attempts.clone();
         let socket_dir = self.khala.node_socket_dir();
+        let socket_mode = self.khala.node_socket_mode_bits();
+        let dir_mode = self.khala.node_socket_dir_mode_bits();
+        let socket_group = self.node_socket_group;
         let make_binder = Box::new(move |handle: GraphHandle| -> Arc<dyn AttemptBinder> {
-            Arc::new(NodeScoper::new(handle, attempts, socket_dir))
+            Arc::new(NodeScoper::with_socket_options(
+                handle,
+                attempts,
+                socket_dir,
+                socket_mode,
+                socket_group,
+                dir_mode,
+            ))
         });
         spawn_session(graph, config, self.dispatch.clone(), save, make_binder)
     }
