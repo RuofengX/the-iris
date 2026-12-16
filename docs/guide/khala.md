@@ -134,8 +134,8 @@ khala 作为 A2A 客户端连 infer 的配置：
 前缀 `IRIS_`，层级用 `__`，环境变量优先级最高，未知变量被忽略。示例：
 
 ```sh
-IRIS_DAEMON__SOCKET_PATH=/run/iris/sockets/khala.sock
-IRIS_AGENT__RETRIES=1
+IRIS_KHALA__SOCKET=khala.sock
+IRIS_KHALA__RETRIES=1
 IRIS_KHALA__DB_DIR=/var/lib/iris-khala
 IRIS_KHALA__SOCKET_DIR=/run/iris/sockets
 IRIS_KHALA__SOCKET_MODE=0660

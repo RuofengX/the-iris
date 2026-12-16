@@ -313,7 +313,7 @@ sudo systemctl restart iris-infer.service
 ### `khala`
 
 - CLI：`khala serve`（单元里给出）、`khala mcp [--endpoint read|write] [--socket <path>]`、`khala node-mcp --socket <path>`。
-- 配置变量：`IRIS_KHALA__SOCKET`、`DB_DIR`、`SOCKET_MODE`、`SOCKET_DIR`、`SOCKET_GROUP`、`NODE_SOCKET_*`、`MAX_GRAPHS`、`MAX_PARALLEL_NODES`、`MODEL_CONCURRENCY`、`RETRIES`，以及 `IRIS_KHALA__A2A__CARD_URL` / `BEARER_TOKEN_ENV` / `BEARER_TOKEN_FILE`。
+- 配置变量：`IRIS_KHALA__SOCKET`、`DB_DIR`、`SOCKET_MODE`、`SOCKET_DIR`、`SOCKET_GROUP`、`NODE_SOCKET_*`、`RETRIES`，以及 `IRIS_KHALA__A2A__CARD_URL` / `BEARER_TOKEN_ENV` / `BEARER_TOKEN_FILE`。
 - 存储：`IRIS_KHALA__DB_DIR` 下的 `graphs.db`、`experiences.db`、`methods.db`。
 - 套接字：读端点 = `IRIS_KHALA__SOCKET`（`SOCKET_DIR` 非空时只换目录），写端点 = 读端点加 `.write`；跨 UID 配 `IRIS_KHALA__SOCKET_DIR=/run/iris/sockets` + `SOCKET_GROUP=iris-services`，节点套接字用 `IRIS_KHALA__NODE_SOCKET_DIR=/run/iris/sockets/khala-nodes`、`NODE_SOCKET_GROUP=iris-services`、`NODE_SOCKET_DIR_MODE=0750`。
 - 不持 provider key：节点推理经 A2A 交 `infer`，凭据从 `/etc/iris/a2a.env` 的 `IRIS_KHALA_A2A_TOKEN` 读（`iris-khala.service` 的 `EnvironmentFile=-/etc/iris/a2a.env`）。

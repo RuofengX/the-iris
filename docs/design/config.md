@@ -73,9 +73,6 @@
 | `IRIS_KHALA__A2A__BEARER_TOKEN` | 凭据明文（不推荐） | 空 |
 | `IRIS_KHALA__A2A__BEARER_TOKEN_ENV` | 从哪个环境变量读凭据 | 空 |
 | `IRIS_KHALA__A2A__BEARER_TOKEN_FILE` | 凭据文件路径或凭证名 | 空 |
-| `IRIS_KHALA__MAX_GRAPHS` | 同时保留的图数量 | `16` |
-| `IRIS_KHALA__MAX_PARALLEL_NODES` | 每张图同时运行的节点数 | `4` |
-| `IRIS_KHALA__MODEL_CONCURRENCY` | 全局同时进行的模型调用数 | `8` |
 | `IRIS_KHALA__RETRIES` | 节点失败重试次数（总尝试 `retries + 1`） | `3` |
 
 ### irish（`crates/irish`）
