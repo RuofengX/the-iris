@@ -25,15 +25,13 @@ use core::a2a::{
     Call, CallError, Reply, client_from_card, client_from_card_over_socket,
     resolve_card_over_socket,
 };
+use core::protocol::{META_MCP, META_USAGE};
 use rig_core::completion::Usage;
 use serde_json::Value;
 use tokio::sync::Mutex;
 
 use crate::config::A2aConfig;
 use crate::graph::{DispatchOutcome, NodeTask};
-
-/// 远端终态 metadata 里的累计用量键（rig `Usage` 的 JSON）。
-const METADATA_USAGE: &str = "iris.usage";
 
 /// A2A 节点派发器。
 #[derive(Clone)]
@@ -172,7 +170,7 @@ fn khala_metadata(task: &NodeTask) -> HashMap<String, Value> {
             if !parts.is_empty() {
                 let program = parts.remove(0);
                 metadata.insert(
-                    "iris.mcp".to_string(),
+                    META_MCP.to_string(),
                     serde_json::json!([{
                         "name": "khala-node",
                         "command": program,
@@ -214,7 +212,7 @@ fn reply_outcome(reply: Reply, usage: Usage) -> DispatchOutcome {
         Some(state) => DispatchOutcome::Failed {
             note: format!(
                 "A2A 任务未完成：state={}，{}",
-                state_name(&state),
+                core::a2a::state_name(&state),
                 text.trim()
             ),
             usage,
@@ -222,11 +220,11 @@ fn reply_outcome(reply: Reply, usage: Usage) -> DispatchOutcome {
     }
 }
 
-/// 从 metadata 里读远端上报的累计用量 [`METADATA_USAGE`]。
+/// 从 metadata 里读远端上报的累计用量 [`META_USAGE`]。
 ///
 /// 缺键或解析失败都返回 `None`，调用方当作用量未上报处理。
 fn usage_from(metadata: Option<&HashMap<String, Value>>) -> Option<Usage> {
-    let value = metadata?.get(METADATA_USAGE)?;
+    let value = metadata?.get(META_USAGE)?;
     serde_json::from_value(value.clone()).ok()
 }
 
@@ -249,14 +247,6 @@ fn event_usage(event: &StreamResponse) -> Option<Usage> {
         StreamResponse::StatusUpdate(update) => usage_from(update.metadata.as_ref()),
         StreamResponse::ArtifactUpdate(update) => usage_from(update.artifact.metadata.as_ref()),
     }
-}
-
-/// 任务状态名，用上游的 `Serialize` 得到 `TASK_STATE_*`。
-fn state_name(state: &TaskState) -> String {
-    serde_json::to_value(state)
-        .ok()
-        .and_then(|value| value.as_str().map(str::to_string))
-        .unwrap_or_else(|| "TASK_STATE_UNSPECIFIED".to_string())
 }
 
 #[cfg(test)]
@@ -357,7 +347,7 @@ mod tests {
 
     fn usage_metadata(usage: &Usage) -> HashMap<String, Value> {
         HashMap::from([(
-            METADATA_USAGE.to_string(),
+            META_USAGE.to_string(),
             serde_json::to_value(usage).expect("用量能序列化"),
         )])
     }
@@ -443,7 +433,7 @@ mod tests {
     #[test]
     fn 缺失或非法的_iris_usage_按未上报处理() {
         assert_eq!(usage_from(None), None);
-        let bad = HashMap::from([(METADATA_USAGE.to_string(), json!({"input_tokens": "十"}))]);
+        let bad = HashMap::from([(META_USAGE.to_string(), json!({"input_tokens": "十"}))]);
         assert_eq!(usage_from(Some(&bad)), None);
     }
 

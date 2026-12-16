@@ -302,7 +302,8 @@ async fn khala_mcp_在守护进程没启动时非零退出并给出提示() {
         .expect("运行 khala mcp 失败");
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("khala serve"), "实际：{stderr}");
+    assert!(stderr.contains("连不上守护进程"), "实际：{stderr}");
+    assert!(stderr.contains("请先启动服务"), "实际：{stderr}");
 }
 
 #[test]

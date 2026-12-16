@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use core::daemon::{SocketOptions, bind_unix_with, proxy_stdio, serve_unix, shutdown_signal};
 use khala::config::KhalaConfig;
 use khala::daemon::{self, App, Handler, Surface};
 
@@ -74,7 +75,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Command::Serve => {
             let read_socket = khala_config.control_socket_path();
             let write_socket = daemon::write_socket_path(&read_socket);
-            let options = daemon::SocketOptions {
+            let options = SocketOptions {
                 mode: khala_config.socket_mode_bits(),
                 group: if khala_config.socket_group.trim().is_empty() {
                     None
@@ -82,18 +83,24 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     Some(khala::config::resolve_group(&khala_config.socket_group)?)
                 },
             };
-            let read_listener = daemon::bind_unix_with(&read_socket, options).await?;
-            let write_listener = daemon::bind_unix_with(&write_socket, options).await?;
+            let read_listener = bind_unix_with(&read_socket, options).await?;
+            let write_listener = bind_unix_with(&write_socket, options).await?;
             let app = Arc::new(App::from_config(khala_config).await?);
             eprintln!(
                 "khala 正在监听 {}（读）与 {}（写）",
                 read_socket.display(),
                 write_socket.display()
             );
-            let read_serve =
-                daemon::serve_unix(read_listener, Handler::new(app.clone(), Surface::Read));
-            let write_serve =
-                daemon::serve_unix(write_listener, Handler::new(app.clone(), Surface::Write));
+            let read_serve = serve_unix(
+                read_listener,
+                Handler::new(app.clone(), Surface::Read),
+                "khala",
+            );
+            let write_serve = serve_unix(
+                write_listener,
+                Handler::new(app.clone(), Surface::Write),
+                "khala",
+            );
             tokio::pin!(read_serve);
             tokio::pin!(write_serve);
             let mut result: Result<(), Box<dyn std::error::Error>> = Ok(());
@@ -104,7 +111,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 served = &mut write_serve => {
                     result = served.map_err(Into::into);
                 }
-                _ = shutdown_signal() => {
+                _ = shutdown_signal("khala") => {
                     eprintln!("khala 收到退出信号，关闭图会话");
                     app.shutdown_all().await;
                 }
@@ -126,38 +133,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Endpoint::Read => read_socket.clone(),
                 Endpoint::Write => daemon::write_socket_path(&read_socket),
             });
-            daemon::proxy_stdio(socket).await?;
+            proxy_stdio(socket).await?;
         }
         Command::NodeMcp { socket } => {
-            daemon::proxy_stdio(socket).await?;
+            proxy_stdio(socket).await?;
         }
     }
     Ok(())
-}
-
-/// 等退出信号：Ctrl-C 或 Unix SIGTERM。
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        if let Err(error) = tokio::signal::ctrl_c().await {
-            eprintln!("khala：监听 Ctrl-C 失败：{error}");
-        }
-    };
-    #[cfg(unix)]
-    let terminate = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut signal) => {
-                let _ = signal.recv().await;
-            }
-            Err(error) => {
-                eprintln!("khala：监听 SIGTERM 失败：{error}");
-                std::future::pending::<()>().await;
-            }
-        }
-    };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-    tokio::select! {
-        _ = ctrl_c => {}
-        _ = terminate => {}
-    }
 }

@@ -34,10 +34,10 @@ use serde_json::{Value, json};
 use super::args::parse_usage;
 use super::error::OpError;
 use super::mcp::tool_result;
-use super::serve_unix;
 use super::session::GraphHandle;
 use crate::graph::{Actor, AttemptBinder, AttemptGrant, AttemptScope, Role, WriteOp};
 use crate::util::attempt_token;
+use core::daemon::{SocketOptions, apply_socket_permissions, serve_unix};
 use core::infer::Cancel;
 
 /// 节点作用域 MCP 工具：提交本次尝试的结果。
@@ -238,11 +238,11 @@ impl AttemptBinder for NodeScoper {
         let socket = self.socket_dir.join(format!("{token}.sock"));
         let listener = std::os::unix::net::UnixListener::bind(&socket)
             .map_err(|error| format!("绑定节点 MCP 套接字失败：{error}"))?;
-        let options = super::SocketOptions {
+        let options = SocketOptions {
             mode: self.socket_mode,
             group: self.socket_group,
         };
-        if let Err(error) = super::apply_socket_permissions(&socket, &options) {
+        if let Err(error) = apply_socket_permissions(&socket, &options) {
             let _ = std::fs::remove_file(&socket);
             return Err(format!("设置节点 MCP 套接字权限失败：{error}"));
         }
@@ -259,8 +259,8 @@ impl AttemptBinder for NodeScoper {
         };
         let handler = NodeScopedHandler::new(self.registry.clone(), token.clone());
         let join = tokio::spawn(async move {
-            if let Err(error) = serve_unix(listener, handler).await {
-                eprintln!("khala：节点 MCP 连接结束：{error}");
+            if let Err(error) = serve_unix(listener, handler, "khala 节点").await {
+                eprintln!("khala：节点 MCP 监听结束：{error}");
             }
         });
         let abort = join.abort_handle();

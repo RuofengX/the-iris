@@ -46,7 +46,6 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use super::topo_sort;
-use crate::util::hex;
 
 /// 图状态。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -354,7 +353,7 @@ impl Entry {
 
     /// 一段文本的 SHA-256 摘要，十六进制小写。
     pub fn sha_of(text: &str) -> String {
-        hex(&Sha256::digest(text.as_bytes()))
+        hex::encode(Sha256::digest(text.as_bytes()))
     }
 }
 

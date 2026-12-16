@@ -7,7 +7,8 @@
 
 use std::path::PathBuf;
 
-use core::config::{expand_home, read_credential_spec};
+pub use core::config::parse_octal_mode;
+use core::config::{deserialize_mode, deserialize_text, expand_home, resolve_credential};
 use serde::Deserialize;
 use thiserror::Error;
 
@@ -98,16 +99,7 @@ impl A2aConfig {
     /// 生效的 Bearer 凭据。优先级：文件/凭证 > 环境变量。
     /// 空内容自动跳过；都为空时返回 `None`（不发 Authorization 头）。
     pub fn bearer(&self) -> Option<String> {
-        read_credential_spec(&self.bearer_token_file).or_else(|| {
-            let name = self.bearer_token_env.trim();
-            if name.is_empty() {
-                return None;
-            }
-            std::env::var(name).ok().and_then(|value| {
-                let value = value.trim();
-                (!value.is_empty()).then(|| value.to_string())
-            })
-        })
+        resolve_credential(Some(&self.bearer_token_file), Some(&self.bearer_token_env))
     }
 }
 
@@ -152,16 +144,7 @@ impl KhalaConfig {
     /// 生效的控制端点套接字路径：`socket_dir` 非空时替换目录，保留 `socket`
     /// 的文件名；否则沿用 `socket`；都展开 `~`。
     pub fn control_socket_path(&self) -> PathBuf {
-        let base = expand_home(self.socket.trim());
-        let dir = self.socket_dir.trim();
-        if dir.is_empty() {
-            return base;
-        }
-        let file_name = base
-            .file_name()
-            .map(|name| name.to_os_string())
-            .unwrap_or_else(|| std::ffi::OsString::from("khala.sock"));
-        expand_home(dir).join(file_name)
+        core::config::socket_path(&self.socket, &self.socket_dir)
     }
 
     /// 控制端点套接字权限位。
@@ -180,70 +163,14 @@ impl KhalaConfig {
     }
 }
 
-fn deserialize_mode<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Value {
-        Text(String),
-        Number(u64),
-    }
-    match Value::deserialize(deserializer)? {
-        Value::Text(text) => Ok(text),
-        // 环境变量里的 `0660` 会被 figment 解析成整数 660；按十进制文本还原，
-        // 后面 `parse_octal_mode` 再把它当八进制数字解析。
-        Value::Number(number) => Ok(number.to_string()),
-    }
-}
-
-/// 纯数字（例如数字 gid）与 `true`/`false` 会被 figment 解析成对应类型；
-/// 这里按原文本还原成字符串，避免这些合法字符串值解析失败。
-fn deserialize_text<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Value {
-        Text(String),
-        Number(u64),
-        Bool(bool),
-    }
-    Ok(match Value::deserialize(deserializer)? {
-        Value::Text(text) => text,
-        Value::Number(number) => number.to_string(),
-        Value::Bool(flag) => flag.to_string(),
-    })
-}
-
-/// 解析八进制权限字符串（`"0660"`、`"0o660"`、`"660"`）；非法返回 `None`。
-pub fn parse_octal_mode(raw: &str) -> Option<u32> {
-    let text = raw.trim();
-    let digits = text
-        .strip_prefix("0o")
-        .or_else(|| text.strip_prefix("0O"))
-        .unwrap_or(text);
-    if digits.is_empty() || !digits.bytes().all(|byte| (b'0'..=b'7').contains(&byte)) {
-        return None;
-    }
-    u32::from_str_radix(digits, 8)
-        .ok()
-        .filter(|mode| *mode <= 0o7777)
-}
-
-/// 解析组名或数字 gid，返回 gid。
+/// 解析组名或数字 gid，返回 gid。解析走 `core::config::resolve_group`，
+/// 出错时保留 khala 配置项名的文案。
 pub fn resolve_group(name: &str) -> Result<u32, ConfigError> {
     let name = name.trim();
     if name.is_empty() {
         return Err(ConfigError("socket_group 不能为空".to_string()));
     }
-    if let Ok(gid) = name.parse::<u32>() {
-        return Ok(gid);
-    }
-    uzers::get_group_by_name(name)
-        .map(|group| group.gid())
+    core::config::resolve_group(name)
         .ok_or_else(|| ConfigError(format!("socket_group 不存在或无法解析: {name}")))
 }
 

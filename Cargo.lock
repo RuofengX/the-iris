@@ -2440,6 +2440,7 @@ dependencies = [
  "clap",
  "core",
  "futures",
+ "hex",
  "rand 0.8.8",
  "rig-core",
  "rmcp",
@@ -2451,7 +2452,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-rusqlite",
- "uzers",
 ]
 
 [[package]]

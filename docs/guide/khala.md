@@ -529,11 +529,11 @@ khala serve
 
 ### 启动与套接字
 
-- **`已有 khala 正在监听 <路径>，请先停掉它或换一个套接字路径`**：同一路径已有活着的 `khala serve`。停掉旧进程，或改 `IRIS_KHALA__SOCKET`（并给 `mcp` 同样的环境变量）。
+- **`已有服务正在监听 <路径>，请先停掉它或换一个套接字路径`**：同一路径已有活着的 `khala serve`。停掉旧进程，或改 `IRIS_KHALA__SOCKET`（并给 `mcp` 同样的环境变量）。
 - **`<路径> 已存在且不是套接字文件，拒绝覆盖`**：路径上是一个普通文件或目录，`serve` 不会删除它。换路径或手动处理该文件。
 - **上次崩溃留下的套接字文件**：`khala serve` 会发现它是套接字且连接被拒绝（或已消失），自动删掉后重新绑定。
 - **套接字权限**：绑定后按 `IRIS_KHALA__SOCKET_MODE` 设置（默认 `0660`），可用 `ls -l <socket>` 确认。其他用户连接失败属于预期；跨 UID 使用见上面的变量表。
-- **`khala mcp` 非零退出并提示 `连不上 khala（...）: ...。请先运行 khala serve。`**：先启动 `khala serve`；再确认 `serve` 与 `mcp` 看到同一个 `IRIS_KHALA__SOCKET` / `IRIS_KHALA__SOCKET_DIR`。
+- **`khala mcp` 非零退出并提示 `连不上守护进程（...）: ...。请先启动服务。`**：先启动 `khala serve`；再确认 `serve` 与 `mcp` 看到同一个 `IRIS_KHALA__SOCKET` / `IRIS_KHALA__SOCKET_DIR`。
 - **节点套接字绑定失败**：`IRIS_KHALA__NODE_SOCKET_DIR` 路径太长（Unix 套接字上限约 108 字节）或目录不可写。缩深目录或改这个变量。
 
 ### 配置与 A2A
