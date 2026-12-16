@@ -135,9 +135,9 @@ infer 是纯推理服务，工具由调用者按请求提供。
 | `IRIS_SKILL__SOCKET_GROUP` | 套接字属组 | 空 |
 | `IRIS_SKILL__DB` | 索引库（SQLite） | `~/.agents/skill.db` |
 | `IRIS_SKILL__ROOTS` | 技能根，JSON 数组：`[{"alias":"agents","path":"~/.agents/skills","writable":true}]` | 内置常见根 |
-| `IRIS_SKILL__INCLUDE_NESTED` | 是否列嵌套技能 | 见 crate 文档 |
-| `IRIS_SKILL__CACHE_TTL_MS` | 索引缓存时长 | 见 crate 文档 |
-| `IRIS_SKILL__PAGE_SIZE` | 每页条数 | 见 crate 文档 |
+| `IRIS_SKILL__INCLUDE_NESTED` | 是否列嵌套技能 | `false` |
+| `IRIS_SKILL__CACHE_TTL_MS` | 索引缓存时长 | `5000` |
+| `IRIS_SKILL__PAGE_SIZE` | 每页条数 | `50` |
 | `IRIS_SKILL__READ_ONLY` | 只绑读端点 | `false` |
 | `IRIS_SKILL__DANGEROUS` | 开放 `skill_delete` 所在端点 | `false` |
 
@@ -154,7 +154,7 @@ infer 是纯推理服务，工具由调用者按请求提供。
 | `IRIS_BOXES__WORKSPACE_ROOT` | 租户工作目录根 |
 | `IRIS_BOXES__IDLE_TTL_SECS` / `__REAPER_INTERVAL_SECS` | 空闲容器回收与清理间隔 |
 | `IRIS_BOXES__NETWORK_MODE` / `__READ_ONLY_ROOT` / `__SELINUX_RELABEL` | 容器参数（容器不设内存/CPU/pids 配额） |
-| `IRIS_BOXES__SHELL__DEFAULT_TIMEOUT_SECS` | 前台默认超时（秒，子表 `[shell]`，0 表示不限），同名规则同上 |
+| `IRIS_BOXES__SHELL__DEFAULT_TIMEOUT_SECS` | 前台默认超时（秒，子表 `[shell]`，0 表示不限） |
 | `IRIS_BOXES__TENANTS` | 租户授权，JSON：`{"iris":{"uids":[1000,999]}}` |
 
 ## irisOS 里怎么写

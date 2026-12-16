@@ -410,7 +410,7 @@ sudo systemctl restart iris-infer.service
 - systemd unit（本次重跑）：`systemd-analyze verify --man=no`（经 `nix shell nixpkgs#systemd`）检查四个单元，退出码 1，只有 `ExecStart` 的 `/usr/bin/{infer,khala,boxes}` 在宿主上不存在的预期错误；带 `10-user-manager.conf` / `20-local-client.conf` / `10-tenants.conf` 副本重跑同样只有这三条，drop-in 语法与环境赋值无告警。单元与 drop-in 里的 JSON（`IRIS_INFER__CLIENTS`、`IRIS_INFER__AGENTS`）用 python `json.loads` 解过。
 - sysusers（本次重跑）：在临时 root 中用 `systemd-sysusers --root=<temp>` 应用 `irisos/sysusers/iris.conf`，退出码 0，创建 `iris-services` 组（验证环境 GID 999）与 `iris-infer` 用户/组（UID/GID 998，home `/var/lib/iris-infer`，`iris-services` 成员包含 `iris-infer`）。
 - tmpfiles：之前记录过 `irisos/tmpfiles/iris.conf` 能被 `systemd-tmpfiles` 解析并创建 `/var/lib/iris`（0755）与 `/var/lib/iris/credstore`（0700）；后来新增的 `/run/iris/sockets` 行本次环境没有 `systemd-tmpfiles`，未复核。本次把它改成 2775 setgid（root:iris-services，`d /run/iris/sockets 2775 root iris-services -`），与 `provision.sh` 对齐：套接字由 `iris` / `iris-infer` 在该目录里自己创建，0755 时绑不上，setgid 让 `irish` 在本机 socket 上创建的套接字属组为 `iris-services`。仍待上机用 `ls -ld /run/iris/sockets` 复核。
-- Containerfile：人工核对指令序列、COPY 源路径、enable 与 lint 顺序；没有用容器构建器解析或执行。本次删掉了 `config/irisos.toml` 与 `kargs/10-iris.toml` 的 COPY/安装，剩下的 COPY 源（`dist/*`、四个单元、`sysusers/iris.conf`、`tmpfiles/iris.conf`、`provision.sh`）都存在。没有新增 YAML 文件。
+- Containerfile：人工核对指令序列、COPY 源路径、enable 与 lint 顺序；没有用容器构建器解析或执行。本次删掉了 `config/irisos.toml` 与 `kargs/10-iris.toml` 的 COPY/安装，剩下的 COPY 源（`dist/*`、`render-config.py`、`dist/irisos.toml`、四个单元、`sysusers/iris.conf`、`tmpfiles/iris.conf`、`provision.sh`）都由构建 skill 或仓库提供（`dist/irisos.toml` 需先运行 skill 生成）。没有新增 YAML 文件。
 
 明确未验证（不能声称已验证）：
 

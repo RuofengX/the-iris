@@ -125,8 +125,9 @@ socket_path = "~/.agents/boxes.sock"
 socket_dir = "/run/iris/sockets"
 socket_mode = "0660"
 socket_group = "iris-services"
-# IRIS_BOXES__PODMAN_SOCKET：rootless Podman Docker 兼容 API
-podman_socket = "unix:///run/user/1000/podman/podman.sock"
+# IRIS_BOXES__PODMAN_SOCKET：rootless Podman Docker 兼容 API；
+# ${primary_uid} 会在渲染时替换成主用户实际 uid
+podman_socket = "unix:///run/user/${primary_uid}/podman/podman.sock"
 # IRIS_BOXES__PODMAN_TIMEOUT_SECS：0 表示不限
 podman_timeout_secs = 0
 # IRIS_BOXES__IMAGE

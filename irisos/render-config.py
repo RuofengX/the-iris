@@ -266,7 +266,10 @@ def render_env(data, uid_map, primary_user):
     _check_unknown(boxes, set(BOXES_KEYS) | {"shell", "tenants"}, "boxes")
     for key, env_key in BOXES_KEYS.items():
         if key in boxes:
-            envs["boxes"][f"IRIS_BOXES__{env_key}"] = boxes[key]
+            value = boxes[key]
+            if key == "podman_socket" and isinstance(value, str):
+                value = value.replace("${primary_uid}", str(uid_map["primary"]))
+            envs["boxes"][f"IRIS_BOXES__{env_key}"] = value
     if "shell" in boxes:
         shell = _expect_table(boxes["shell"], "boxes.shell")
         _check_unknown(shell, {"default_timeout_secs"}, "boxes.shell")
