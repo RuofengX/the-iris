@@ -290,6 +290,28 @@ run_as_primary() {
         "$@"
 }
 
+# 把 iris-infer 挂到 iris 用户的 systemd 用户管理器上。
+# systemd 的 system 与 user 是两套单元图，系统单元不能 After= 用户单元；所以写
+# drop-in 让它依赖系统单元 user@<uid>.service，套接字是否已就绪由
+# iris-infer.service 的 ExecStartPre 等。uid 从系统解析，不写死数字。
+wire_infer_user_dependency() {
+    local uid dropin_dir dropin
+    uid=$(id -u "$PRIMARY_USER")
+    dropin_dir="/etc/systemd/system/${INFER_UNIT}.d"
+    dropin="$dropin_dir/10-user-manager.conf"
+    install -d -m 0755 "$dropin_dir" || die "创建 $dropin_dir 失败"
+    cat > "$dropin" <<EOF || die "写 $dropin 失败"
+# 由 provision.sh 生成：$INFER_UNIT 依赖 $PRIMARY_USER（uid ${uid}）的用户管理器。
+[Unit]
+After=user@${uid}.service
+Wants=user@${uid}.service
+EOF
+    log "已写 $dropin：$INFER_UNIT 依赖 user@${uid}.service"
+    if ! systemctl daemon-reload; then
+        die "systemctl daemon-reload 失败"
+    fi
+}
+
 enable_linger_and_user_services() {
     if ! loginctl enable-linger "$PRIMARY_USER"; then
         die "loginctl enable-linger $PRIMARY_USER 失败"
@@ -565,6 +587,7 @@ main() {
 
     # 先写 a2a.env 与 boxes.env，再启动用户服务；否则它们读不到 token 与租户授权。
     setup_a2a
+    wire_infer_user_dependency
     enable_linger_and_user_services
     inject_api_key
     print_verification

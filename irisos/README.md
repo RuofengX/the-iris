@@ -177,9 +177,17 @@ sudo /usr/libexec/irisos/provision.sh
 
 - `/run` 下的目录在重启后由 `tmpfiles.d` 重建，不要手工持久化修改权限。
 - `ProtectHome=yes` 也隐藏 `/run/user`，所以把用户服务 socket 放 `$XDG_RUNTIME_DIR` 下对 infer 无效，必须放 `/run/iris/sockets`。
-- 把 MCP 挂给 infer 智能体时，在 `iris-infer.service` 的 `IRIS_INFER__AGENTS`（JSON）
-  里给智能体加 `mcp` 项（`command` 与 `args` 用 `boxes mcp --tenant iris`、`skill mcp`、`khala mcp` 这类
-  stdio 代理）；`khala` 的写端点用 `args = ["mcp", "--endpoint", "write"]`。
+- 把 MCP 挂给 infer 智能体：`iris-infer.service` 的 `IRIS_INFER__AGENTS`（JSON）里
+  `sandbox` 智能体已挂了三个只读 MCP 代理（`boxes mcp --tenant iris`、`skill mcp`、
+  `khala mcp`，各自带 `IRIS_*__SOCKET_DIR=/run/iris/sockets`）；要挂写端点用
+  `args = ["mcp", "--endpoint", "write"]`，改完同步改同一单元里的
+  `IRISOS_MCP_SOCKETS`（`ExecStartPre` 等的套接字列表）。
+- **启动顺序**：infer 连不上任何一个 MCP 服务会直接启动失败（不静默降级）。
+  systemd 的 system 与 user 是两套单元图，系统单元不能 `After=` 用户单元，所以：
+  - `provision.sh` 写 drop-in `/etc/systemd/system/iris-infer.service.d/10-user-manager.conf`，
+    内容是 `After=user@<uid>.service` 与 `Wants=user@<uid>.service`（uid 从系统解析）；
+  - `iris-infer.service` 的 `ExecStartPre` 再等 `IRISOS_MCP_SOCKETS` 里三个套接字文件
+    出现（Unix socket）；等不到则启动超时失败，由 `Restart=on-failure` 重试。
 
 ## 5. 改配置
 
