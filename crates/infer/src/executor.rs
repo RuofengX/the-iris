@@ -18,6 +18,18 @@
 //! - 流式事件：文本与思考的分片各走一个 artifact，结束时用完整答案替换
 //!   文本 artifact（`append=false`），再发终态。队列满时丢弃分片，最终
 //!   答案总是完整发送。
+//! - 持久化：会话上下文（`Context`）在接收提示时先存一次，每个完成的 step
+//!   之后再存一次，任务结束时再存一次；保存都在同一个后台任务里串行执行。
+//!   所以进行中的消息不丢：进程被杀后重新打开同一个 `contextId`，上下文里有
+//!   已完成的步骤。
+//! - **只保证已完成任务的恢复**：任务记录本身（`Task` 的 history、artifacts、
+//!   metadata）仍由官方 `InMemoryTaskStore` 放在内存里，重启后全部丢失，客户端
+//!   拿旧 `taskId` 读不到也续跑不了。重启后能恢复的是会话上下文；要完整的
+//!   任务记录需要换成持久化的官方 `TaskStore` 实现。
+//! - 用量：终态 status update 的 metadata 与终态答案 artifact 的 metadata 都
+//!   带 [`METADATA_USAGE`]（`iris.usage`，`Run.usage` 的 JSON），供 khala 等
+//!   A2A 客户端读回累计用量。artifact metadata 会被官方 handler 落进
+//!   `Task.artifacts`，所以 `GetTask` 也能读到。
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,19 +43,24 @@ use a2a_server::{AgentExecutor, ExecutorContext, ServiceParams};
 use futures::stream::BoxStream;
 use rig_core::DynModel;
 use rig_core::completion::Message as RigMessage;
+use rig_core::completion::Usage;
 use rig_core::completion::message::{StopReason, ToolResult};
 use rig_core::operation::Completion;
 use rig_core::streaming::{Item, StreamEvent};
 use rig_core::tool::DynamicTool;
+use serde_json::Value;
 use tokio::sync::mpsc;
 
-use core::{Cancel, End, Inference, McpConfig, McpServer, SessionStore, TaskScope};
+use core::{Cancel, Context, End, Inference, McpConfig, McpServer, SessionStore, TaskScope};
 
 /// 请求 metadata 里的按任务 MCP 服务器列表（`McpConfig` 的 JSON 数组）。
 pub const METADATA_MCP: &str = "iris.mcp";
 
 /// 请求 metadata 里的父任务 id。
 pub const METADATA_PARENT: &str = "iris.parent_task_id";
+
+/// 终态 metadata 里的累计用量键（rig `Usage` 的 JSON）。
+pub const METADATA_USAGE: &str = "iris.usage";
 
 /// 文本答案的 artifact id。
 const TEXT_ARTIFACT: &str = "response";
@@ -284,10 +301,33 @@ async fn run_task(
 
     send(&sender, task_snapshot(&ctx)).await;
 
+    // 会话持久化队列：提示先存一次，每个完成的 step 再存一次，结束时再存一次。
+    // 保存都在同一个后台任务里串行执行，避免并发写同一份 rig-memory 日志。
+    let (save_tx, mut save_rx) = mpsc::unbounded_channel::<Context>();
+    let saver = {
+        let store = shared.store.clone();
+        let key = key.clone();
+        tokio::spawn(async move {
+            let mut result = Ok(());
+            while let Some(context) = save_rx.recv().await {
+                // 已经出错也继续把队列排空，免得投递方卡住。
+                if result.is_ok() {
+                    result = store.save(&key, &context).await.map_err(store_error);
+                }
+            }
+            result
+        })
+    };
+    let _ = save_tx.send(context.clone());
+
+    let step_saves = save_tx.clone();
     let mut inference = Inference::new(agent.model.clone(), context)
         .with_tools(tools)
         .with_task_scope(scope)
-        .with_cancel(cancel.clone());
+        .with_cancel(cancel.clone())
+        .with_step_hook(move |context| {
+            let _ = step_saves.send(context.clone());
+        });
     if let Some(temperature) = agent.temperature {
         inference = inference.with_temperature(temperature);
     }
@@ -347,17 +387,17 @@ async fn run_task(
             &tool_context,
             TaskState::Working,
             Some(format!("工具 {} {state}", result.name)),
+            None,
         );
         let _ = tool_sender.try_send(Ok(update));
     };
 
     let outcome = inference.run_streaming_with_tools(on_event, on_tool).await;
     let context = inference.into_context();
-    shared
-        .store
-        .save(&key, &context)
-        .await
-        .map_err(store_error)?;
+    // 最后一份上下文走同一个队列；关掉队列后等全部保存落盘。
+    let _ = save_tx.send(context);
+    drop(save_tx);
+    flush(saver).await?;
 
     let run = match outcome {
         Ok(run) => run,
@@ -369,6 +409,7 @@ async fn run_task(
                     &context_id,
                     TaskState::Failed,
                     Some(format!("推理失败: {error}")),
+                    None,
                 ),
             )
             .await;
@@ -384,11 +425,21 @@ async fn run_task(
     match &run.end {
         End::Answer | End::AlreadyAnswered => {
             if !final_text.trim().is_empty() {
-                send(&sender, final_artifact(&task_id, &context_id, final_text)).await;
+                send(
+                    &sender,
+                    final_artifact(&task_id, &context_id, final_text, &run.usage),
+                )
+                .await;
             }
             send(
                 &sender,
-                status_update(&task_id, &context_id, TaskState::Completed, None),
+                status_update(
+                    &task_id,
+                    &context_id,
+                    TaskState::Completed,
+                    None,
+                    usage_metadata(&run.usage),
+                ),
             )
             .await;
         }
@@ -397,11 +448,21 @@ async fn run_task(
             // 整段替换会把用户已经看到的半截答案换成上一步的旧内容，所以文本
             // 已经流出去时不再动文本 artifact；一个字都没流出去时才补发答案。
             if !streamed_text.load(Ordering::Relaxed) && !final_text.trim().is_empty() {
-                send(&sender, final_artifact(&task_id, &context_id, final_text)).await;
+                send(
+                    &sender,
+                    final_artifact(&task_id, &context_id, final_text, &run.usage),
+                )
+                .await;
             }
             send(
                 &sender,
-                status_update(&task_id, &context_id, TaskState::Canceled, None),
+                status_update(
+                    &task_id,
+                    &context_id,
+                    TaskState::Canceled,
+                    None,
+                    usage_metadata(&run.usage),
+                ),
             )
             .await;
         }
@@ -413,6 +474,7 @@ async fn run_task(
                     &context_id,
                     TaskState::Failed,
                     Some(stop_reason_text(stop)),
+                    usage_metadata(&run.usage),
                 ),
             )
             .await;
@@ -425,6 +487,7 @@ async fn run_task(
                     &context_id,
                     TaskState::Failed,
                     Some("模型要求调用工具，但这次推理没有可用的工具".to_string()),
+                    usage_metadata(&run.usage),
                 ),
             )
             .await;
@@ -551,6 +614,7 @@ fn status_update(
     context_id: &str,
     state: TaskState,
     text: Option<String>,
+    metadata: Option<HashMap<String, Value>>,
 ) -> StreamResponse {
     StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
         task_id: task_id.to_string(),
@@ -560,8 +624,25 @@ fn status_update(
             message: text.map(|text| Message::new(a2a::Role::Agent, vec![Part::text(text)])),
             timestamp: None,
         },
-        metadata: None,
+        metadata,
     })
+}
+
+/// 终态 metadata：把累计用量写成 [`METADATA_USAGE`]。
+///
+/// 序列化失败（理论不会发生）就不带这个键，客户端当作用量未上报。
+fn usage_metadata(usage: &Usage) -> Option<HashMap<String, Value>> {
+    serde_json::to_value(usage)
+        .ok()
+        .map(|value| HashMap::from([(METADATA_USAGE.to_string(), value)]))
+}
+
+/// 等串行保存任务把队列里的上下文全部写盘。
+async fn flush(saver: tokio::task::JoinHandle<Result<(), A2AError>>) -> Result<(), A2AError> {
+    match saver.await {
+        Ok(result) => result,
+        Err(error) => Err(A2AError::internal(format!("会话保存任务失败: {error}"))),
+    }
 }
 
 fn artifact_update(
@@ -571,12 +652,29 @@ fn artifact_update(
     append: bool,
     text: String,
 ) -> StreamResponse {
-    artifact_event(task_id, context_id, artifact_id, append, Some(false), text)
+    artifact_event(
+        task_id,
+        context_id,
+        artifact_id,
+        append,
+        Some(false),
+        text,
+        None,
+    )
 }
 
-fn final_artifact(task_id: &str, context_id: &str, text: String) -> StreamResponse {
-    // 完整答案替换流式分片拼出来的内容。
-    artifact_event(task_id, context_id, TEXT_ARTIFACT, false, Some(true), text)
+fn final_artifact(task_id: &str, context_id: &str, text: String, usage: &Usage) -> StreamResponse {
+    // 完整答案替换流式分片拼出来的内容。用量也写进 artifact metadata：
+    // 官方 handler 会把 artifact metadata 落进 `Task.artifacts`，`GetTask` 读得到。
+    artifact_event(
+        task_id,
+        context_id,
+        TEXT_ARTIFACT,
+        false,
+        Some(true),
+        text,
+        usage_metadata(usage),
+    )
 }
 
 fn artifact_event(
@@ -586,6 +684,7 @@ fn artifact_event(
     append: bool,
     last_chunk: Option<bool>,
     text: String,
+    metadata: Option<HashMap<String, Value>>,
 ) -> StreamResponse {
     StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
         task_id: task_id.to_string(),
@@ -595,7 +694,7 @@ fn artifact_event(
             name: None,
             description: None,
             parts: vec![Part::text(text)],
-            metadata: None,
+            metadata,
             extensions: None,
         },
         append: Some(append),

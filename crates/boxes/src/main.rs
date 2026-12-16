@@ -103,9 +103,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             });
 
             eprintln!("boxes 正在监听 {}", socket.display());
+            let access = Arc::new(boxes::tenant::TenantAccess::new(
+                boxes::config::current_uid_gid().0,
+                &config.tenants,
+            ));
             let mut result: Result<(), Box<dyn std::error::Error>> = Ok(());
             tokio::select! {
-                served = daemon::serve_unix(listener, Arc::clone(&service)) => {
+                served = daemon::serve_unix(listener, Arc::clone(&service), access) => {
                     result = served.map_err(Into::into);
                 }
                 _ = shutdown_signal() => {

@@ -23,7 +23,7 @@ use tokio::sync::Notify;
 
 use core::config::InferAgent;
 use core::{SessionStore, TaskScope};
-use infer::{AgentRuntime, METADATA_PARENT, Shared, assemble, build_card};
+use infer::{AgentRuntime, METADATA_PARENT, METADATA_USAGE, Shared, assemble, build_card};
 
 const AGENT: &str = "test";
 const TOKEN: &str = "t0k";
@@ -63,6 +63,16 @@ fn temp_db() -> std::path::PathBuf {
 fn turn(events: impl IntoIterator<Item = MockStreamEvent>) -> Vec<MockStreamEvent> {
     let mut events: Vec<MockStreamEvent> = events.into_iter().collect();
     events.push(MockStreamEvent::final_response(Usage::default()));
+    events
+}
+
+/// 一轮流式回复，结束帧带上指定用量。
+fn turn_with_usage(
+    events: impl IntoIterator<Item = MockStreamEvent>,
+    usage: Usage,
+) -> Vec<MockStreamEvent> {
+    let mut events: Vec<MockStreamEvent> = events.into_iter().collect();
+    events.push(MockStreamEvent::final_response(usage));
     events
 }
 
@@ -150,6 +160,18 @@ fn list_request() -> ListTasksRequest {
         include_artifacts: None,
         tenant: None,
     }
+}
+
+/// 立刻返回的工具。
+fn quick_tool() -> DynamicTool {
+    DynamicTool::new_with_context(
+        rig_core::completion::message::ToolName::new("quick").unwrap(),
+        "立刻返回",
+        json!({"type": "object", "properties": {}}),
+        |_context: &mut ToolContext, _arguments: Value| {
+            Box::pin(async move { Ok(ToolOutput::text("好了")) })
+        },
+    )
 }
 
 /// 一个卡在工具里的工具：开工时通知一次，然后一直睡。
@@ -590,4 +612,214 @@ async fn 取回的任务保留用户消息且不带按任务_mcp_配置() {
         !json.contains("iris.mcp"),
         "按任务 MCP 配置不该进任务: {json}"
     );
+}
+
+/// 会话在库里的键：`<主体><智能体><上下文>` 的长度前缀编码。
+fn stored_key(context_id: &str) -> String {
+    format!(
+        "{}:tester{}:{AGENT}{}:{context_id}",
+        "tester".len(),
+        AGENT.len(),
+        context_id.len()
+    )
+}
+
+/// 等存储里出现足够多的消息（保存是异步串行的，给一点时间）。
+async fn wait_context(running: &Running, key: &str, len: usize) -> core::Context {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let context = running.shared.store.load(key).await.expect("读回上下文");
+        if context.len() >= len || tokio::time::Instant::now() >= deadline {
+            return context;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn 终态事件与答案_artifact_都带累计用量() {
+    let usage = Usage::new()
+        .input_tokens(10)
+        .output_tokens(5)
+        .total_tokens(15);
+    let running = start(
+        model([turn_with_usage([MockStreamEvent::text("你好。")], usage)]),
+        vec![],
+    )
+    .await;
+    let a = client(&running.card, TOKEN).await;
+    let events = collect(&a, &request("在吗")).await;
+    let (task_id, state, text) = summarize(&events);
+    assert_eq!(state, Some(TaskState::Completed));
+    assert_eq!(text, "你好。");
+
+    // 终态 status update 的 metadata 带 iris.usage。
+    let status = events
+        .iter()
+        .find_map(|event| match event {
+            StreamResponse::StatusUpdate(update) if update.status.state == TaskState::Completed => {
+                Some(update)
+            }
+            _ => None,
+        })
+        .expect("要有完成态 status update");
+    let value = status
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get(METADATA_USAGE))
+        .expect("终态 status update 要带 iris.usage");
+    let reported: Usage =
+        serde_json::from_value(value.clone()).expect("iris.usage 要能解析回 rig 的 Usage");
+    assert_eq!(reported, usage);
+
+    // 答案 artifact 的 metadata 也带，官方 handler 会把它落进 Task.artifacts。
+    let event_artifact = events
+        .iter()
+        .find_map(|event| match event {
+            StreamResponse::ArtifactUpdate(update)
+                if update
+                    .artifact
+                    .metadata
+                    .as_ref()
+                    .is_some_and(|metadata| metadata.contains_key(METADATA_USAGE)) =>
+            {
+                Some(&update.artifact)
+            }
+            _ => None,
+        })
+        .expect("答案 artifact 的 metadata 要带 iris.usage");
+    let reported: Usage = serde_json::from_value(
+        event_artifact
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get(METADATA_USAGE))
+            .cloned()
+            .expect("iris.usage"),
+    )
+    .expect("iris.usage 要能解析回 rig 的 Usage");
+    assert_eq!(reported, usage);
+
+    // GetTask 读回来的任务里也看得到这份用量。
+    let task = a
+        .get_task(&GetTaskRequest {
+            id: task_id.expect("任务 id"),
+            history_length: None,
+            tenant: None,
+        })
+        .await
+        .expect("取回任务");
+    let artifact = task
+        .artifacts
+        .as_ref()
+        .expect("任务要保留 artifacts")
+        .iter()
+        .find(|artifact| artifact.artifact_id == "response")
+        .expect("要有答案 artifact");
+    let reported: Usage = serde_json::from_value(
+        artifact
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get(METADATA_USAGE))
+            .cloned()
+            .expect("答案 artifact 落库后也要带 iris.usage"),
+    )
+    .expect("iris.usage 要能解析回 rig 的 Usage");
+    assert_eq!(reported, usage);
+}
+
+#[tokio::test]
+async fn 接收提示后先落库() {
+    let started = Arc::new(Notify::new());
+    let running = start(
+        model([
+            turn([MockStreamEvent::tool_call("call_1", "block", json!({}))]),
+            turn([MockStreamEvent::text("完成")]),
+        ]),
+        vec![blocking_tool(Arc::clone(&started))],
+    )
+    .await;
+    let a = client(&running.card, TOKEN).await;
+
+    let mut stream = a
+        .send_streaming_message(&request("慢活"))
+        .await
+        .expect("开始任务");
+    let first = stream.next().await.expect("首个事件").expect("事件");
+    let (task_id, context_id) = ids_from(&first);
+
+    tokio::time::timeout(Duration::from_secs(10), started.notified())
+        .await
+        .expect("工具该开始执行");
+    // 第一个 step 还没完成，但提示已经落库，重启后不会丢。
+    let context = wait_context(&running, &stored_key(&context_id), 2).await;
+    assert_eq!(context.len(), 2, "system 与提示要先落库");
+    assert_eq!(context[1], rig_core::completion::Message::user("慢活"));
+
+    let task = a
+        .cancel_task(&CancelTaskRequest {
+            id: task_id,
+            metadata: None,
+            tenant: None,
+        })
+        .await
+        .expect("取消失败");
+    assert_eq!(task.status.state, TaskState::Canceled);
+    let mut events = vec![first];
+    while let Some(event) = stream.next().await {
+        events.push(event.expect("取消后事件"));
+    }
+    let (_, state, _) = summarize(&events);
+    assert_eq!(state, Some(TaskState::Canceled));
+}
+
+#[tokio::test]
+async fn 完成的步骤边跑边落库() {
+    let started = Arc::new(Notify::new());
+    let running = start(
+        model([
+            turn([MockStreamEvent::tool_call("call_1", "quick", json!({}))]),
+            turn([MockStreamEvent::tool_call("call_2", "block", json!({}))]),
+            turn([MockStreamEvent::text("完成")]),
+        ]),
+        vec![quick_tool(), blocking_tool(Arc::clone(&started))],
+    )
+    .await;
+    let a = client(&running.card, TOKEN).await;
+
+    let mut stream = a
+        .send_streaming_message(&request("两步活"))
+        .await
+        .expect("开始任务");
+    let first = stream.next().await.expect("首个事件").expect("事件");
+    let (task_id, context_id) = ids_from(&first);
+
+    // 第二个 step 的工具开始执行时，第一个 step 的回复与工具结果已经落库。
+    tokio::time::timeout(Duration::from_secs(10), started.notified())
+        .await
+        .expect("工具该开始执行");
+    let key = stored_key(&context_id);
+    let context = wait_context(&running, &key, 4).await;
+    assert_eq!(context.len(), 4, "system、提示、第一步回复与工具结果");
+    assert_eq!(context[1], rig_core::completion::Message::user("两步活"));
+    assert!(
+        matches!(context[2], rig_core::completion::Message::Assistant(_)),
+        "第二步回复要落库"
+    );
+    assert_eq!(context[3].results().count(), 1, "第一步的工具结果要落库");
+
+    let task = a
+        .cancel_task(&CancelTaskRequest {
+            id: task_id,
+            metadata: None,
+            tenant: None,
+        })
+        .await
+        .expect("取消失败");
+    assert_eq!(task.status.state, TaskState::Canceled);
+    let mut events = vec![first];
+    while let Some(event) = stream.next().await {
+        events.push(event.expect("取消后事件"));
+    }
+    let (_, state, _) = summarize(&events);
+    assert_eq!(state, Some(TaskState::Canceled));
 }

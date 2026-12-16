@@ -40,6 +40,8 @@
 //! - 流没有步的开始与结束标记。步界与工具执行时点不在事件里。
 //! - 工具结果另开一条回调交出去。它在这一步的工具全部执行完、结果写回上下文后调用，
 //!   所以界面能在下一段文本到达前把工具块落进历史。
+//! - 需要边跑边保存进度时用 [`Inference::with_step_hook`]：每个完成的 step 写回
+//!   上下文后调用一次，拿到只读上下文。
 //!
 //! # 取消
 //!
@@ -321,6 +323,11 @@ impl ContextValue for TaskScope {
     const KEY: &'static str = "iris.task_scope";
 }
 
+/// 每个完成的 step 写回上下文后调用的回调。
+///
+/// 带 `Sync`：推理的 future 在 await 期间持有 `&Inference`。
+type StepHook = Box<dyn FnMut(&Context) + Send + Sync>;
+
 /// 一次推理的配置与执行者。
 ///
 /// 模型来自 rig 的模型句柄，工具来自 rig 的 `DynamicTool`，对话状态是唯一的
@@ -335,6 +342,8 @@ pub struct Inference {
     cancel: Option<Cancel>,
     /// 每次工具调用注入 `ToolContext` 的任务作用域。
     task_scope: Option<TaskScope>,
+    /// 每个完成的 step 写回上下文后调用的回调。
+    step_hook: Option<StepHook>,
 }
 
 impl Inference {
@@ -358,6 +367,7 @@ impl Inference {
             temperature: None,
             cancel: None,
             task_scope: None,
+            step_hook: None,
         }
     }
 
@@ -408,6 +418,25 @@ impl Inference {
     /// 本次推理的任务作用域，只读。
     pub fn task_scope(&self) -> Option<&TaskScope> {
         self.task_scope.as_ref()
+    }
+
+    /// 接上一个 step 回调：每个完成的 step 写回上下文之后调用一次。
+    ///
+    /// 回调拿到只读上下文，此时这一轮的回复与工具结果都已入栈，下一步还没开始，
+    /// 所以可以在这里保存进度（例如落盘），推理中途被打断也不丢已完成的步骤。
+    /// 回调在推理任务上同步调用，不要在里面长时间阻塞；要写盘就在回调里投递，
+    /// 由别的任务完成。
+    pub fn with_step_hook(mut self, hook: impl FnMut(&Context) + Send + Sync + 'static) -> Self {
+        self.step_hook = Some(Box::new(hook));
+        self
+    }
+
+    /// 记下已完成的一步，并把它交给 step 回调。
+    fn record_step(&mut self, run: &mut Run, step: Step) {
+        run.steps.push(step);
+        if let Some(hook) = &mut self.step_hook {
+            hook(&self.context);
+        }
     }
 
     /// 是否已被要求取消。没有设置标记时永远为假。
@@ -560,7 +589,7 @@ impl Inference {
                 let unexecuted = DispatchResult::failed(ToolExecutionError::other(reason));
                 let results = calls.iter().map(|call| call.answer(&unexecuted)).collect();
                 let step = settle(&mut self.context, reply, stop, results, &mut on_tool).await;
-                run.steps.push(step);
+                self.record_step(&mut run, step);
                 run.end = end;
                 return Ok(run);
             }
@@ -568,7 +597,7 @@ impl Inference {
             if calls.is_empty() {
                 run.end = End::Answer;
                 let step = settle(&mut self.context, reply, stop, Vec::new(), &mut on_tool).await;
-                run.steps.push(step);
+                self.record_step(&mut run, step);
                 return Ok(run);
             }
 
@@ -588,7 +617,7 @@ impl Inference {
                 results.push(call.answer(&outcome));
             }
             let step = settle(&mut self.context, reply, stop, results, &mut on_tool).await;
-            run.steps.push(step);
+            self.record_step(&mut run, step);
             if stopped {
                 run.end = End::Cancelled;
                 return Ok(run);
@@ -877,6 +906,33 @@ mod tests {
         assert_eq!(requests[1].chat_history.len(), 3);
         assert_eq!(requests[1].tools.len(), 1);
         assert_eq!(requests[1].tools[0].name, ToolName::new("add").unwrap());
+    }
+
+    #[tokio::test]
+    async fn step_回调拿到每步写完的上下文() {
+        let model = MockCompletionModel::from_stream_turns([
+            turn([MockStreamEvent::tool_call(
+                "call_1",
+                "add",
+                json!({"a": 1, "b": 2}),
+            )]),
+            turn([MockStreamEvent::text("等于 3。")]),
+        ]);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+        let recorded = Arc::clone(&seen);
+        let mut inference = Inference::new(
+            model,
+            Context::from_messages([Message::user("1 加 2 是多少")]).await,
+        )
+        .with_tools([adder()])
+        .with_step_hook(move |context| {
+            recorded.lock().expect("记录锁").push(context.len());
+        });
+
+        let run = inference.run().await.expect("推理不该失败");
+        assert_eq!(run.steps.len(), 2);
+        // 第一步（回复 + 工具结果）后 3 条，第二步（回复）后 4 条。
+        assert_eq!(*seen.lock().expect("记录锁"), vec![3, 4]);
     }
 
     #[tokio::test]

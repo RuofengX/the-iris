@@ -363,7 +363,8 @@ prefix_tools = true
 3. 组装节点输入材料（见下），以 A2A `SendMessage`（流式或非流式）发给 `Agent.card_url` 对应的卡片；卡片地址留空时用 `[khala.a2a].card_url`。Bearer 凭据取 `[khala.a2a]` 的生效值。
 4. 请求 metadata 带 `khala.node_id`、`khala.attempt`、`khala.agent_id`、`khala.role`（非敏感谱系），以及 `khala.node_mcp`、`khala.graph_token` 与服务端据此生成的 `iris.mcp`（一个名为 `khala-node` 的 stdio 服务器，命令即 `khala node-mcp --socket <path>`）。消息 metadata 只放非敏感谱系，凭据不进消息与 `Task.history`。A2A `contextId` 用本次尝试的随机 `attempt_session`，不含图 id。
 5. 结果写回有三条路径：模型经任务 MCP 调用 `submit`/`fail`/`cancel`；或 A2A 任务终态映射为 `done`/`failed`/`cancelled` 由执行器写回（带 `expected_attempt`）。写回遇到 `invalid_transition` 或 `attempt_mismatch`（外部已取消/取代，或节点已进入下一次尝试）时按幂等跳过，并追加一条 `op = "skip"` 的日志。
-6. 取消：外部 `cancel_node` 或关闭图时，执行器向远端发 `CancelTask`（管理 RPC 最多等 2 秒，不是任务执行超时），被取消的节点标 `cancelled`。
+6. 用量：`infer` 在终态 status update、任务快照与答案 artifact 的 metadata 里写 `iris.usage`（rig `Usage` 的 JSON）；khala 读回填进节点 `usage`。缺键或解析失败当作未上报（空用量），不把成功调用变失败。
+7. 取消：外部 `cancel_node` 或关闭图时，执行器向远端发 `CancelTask`（管理 RPC 最多等 2 秒，不是任务执行超时），被取消的节点标 `cancelled`。
 
 不设步数、深度、上下文窗口、token 预算或单任务超时；并发限制（每图并行数、全局 A2A 槽）属于机器资源管理。
 

@@ -5,9 +5,12 @@
 //! ```
 //!
 //! 每条 Unix 连接先发一行 JSON 前言 `{"tenant":"<id>"}`，守护进程校验租户
-//! id 后把该连接上的 rmcp 会话绑定到该租户；后续工具参数无法更改租户。
+//! id、并用连接方的 Unix peer credentials（`SO_PEERCRED` 里的 uid）校验它有没有
+//! 权限访问这个租户，然后把该连接上的 rmcp 会话绑定到该租户；后续工具参数无法
+//! 更改租户。租户默认只允许守护进程自身的 uid 访问（即每用户只能用自己的租户），
+//! 跨 UID 接入要把对端 uid 写进配置的 `[tenants.<id>] uids = [...]`。
 //! 套接字权限默认 0660（可用 `socket_mode`/`socket_dir`/`socket_group` 配置），
-//! 便于同组服务（如系统服务 infer）访问。
+//! 便于同组服务（如系统服务 infer）访问；但套接字可读写不等于能访问任意租户。
 //! 标准输出是 MCP 协议通道；本模块只往 stderr 写日志与错误。
 
 use std::io;
@@ -26,7 +29,7 @@ use tokio::net::{UnixListener, UnixStream};
 
 use crate::mcp::BoxesHandler;
 use crate::service::Service;
-use crate::tenant::validate_tenant;
+use crate::tenant::{TenantAccess, validate_tenant};
 
 /// 连接前言最大字节数。
 const MAX_HELLO_BYTES: usize = 1024;
@@ -89,6 +92,14 @@ pub enum DaemonError {
     /// 租户 id 不合法。
     #[error("租户 id 不合法: {0}")]
     InvalidTenant(String),
+
+    /// 读连接方凭据（`SO_PEERCRED`）失败。
+    #[error("读取连接方凭据失败: {0}")]
+    PeerCred(#[source] io::Error),
+
+    /// 连接方 uid 无权访问该租户。
+    #[error("无权访问：{0}")]
+    Forbidden(String),
 }
 
 /// 套接字文件权限与所属组选项。
@@ -228,7 +239,14 @@ fn is_transient_accept_error(error: &io::Error) -> bool {
 }
 
 /// 在 Unix 监听套接字上为每个连接跑一个绑定租户的 MCP 会话，直到监听出错。
-pub async fn serve_unix(listener: UnixListener, service: Arc<Service>) -> Result<(), DaemonError> {
+///
+/// 每条连接先按 [`TenantAccess`] 校验对端 uid 能不能访问前言的租户，拒绝时
+/// 直接关连接。
+pub async fn serve_unix(
+    listener: UnixListener,
+    service: Arc<Service>,
+    access: Arc<TenantAccess>,
+) -> Result<(), DaemonError> {
     loop {
         let stream = match listener.accept().await {
             Ok((stream, _address)) => stream,
@@ -236,8 +254,9 @@ pub async fn serve_unix(listener: UnixListener, service: Arc<Service>) -> Result
             Err(error) => return Err(error.into()),
         };
         let service = Arc::clone(&service);
+        let access = Arc::clone(&access);
         tokio::spawn(async move {
-            if let Err(error) = serve_connection(stream, service).await {
+            if let Err(error) = serve_connection(stream, service, access).await {
                 eprintln!("boxes：MCP 连接结束：{error}");
             }
         });
@@ -277,12 +296,19 @@ async fn read_hello(stream: &mut UnixStream) -> Result<(String, Vec<u8>), Daemon
     Ok((hello.tenant, rest))
 }
 
-/// 在一条连接上完成租户绑定与 MCP 握手，跑到对端断开。
+/// 在一条连接上完成租户校验、授权与 MCP 握手，跑到对端断开。
 async fn serve_connection(
     mut stream: UnixStream,
     service: Arc<Service>,
+    access: Arc<TenantAccess>,
 ) -> Result<(), DaemonError> {
+    let uid = peer_uid(&stream)?;
     let (tenant, rest) = read_hello(&mut stream).await?;
+    if !access.allows(&tenant, uid) {
+        return Err(DaemonError::Forbidden(format!(
+            "uid {uid} 无权访问租户 {tenant}"
+        )));
+    }
     let handler = BoxesHandler::new(service, tenant).map_err(DaemonError::InvalidTenant)?;
     let (read_half, write_half) = stream.into_split();
     let reader = AsyncReadExt::chain(std::io::Cursor::new(rest), read_half);
@@ -296,6 +322,14 @@ async fn serve_connection(
         .await
         .map_err(|error| DaemonError::Session(error.to_string()))?;
     Ok(())
+}
+
+/// 读连接方进程的 uid（Unix 域套接字的 `SO_PEERCRED`，由 tokio 封装）。
+fn peer_uid(stream: &UnixStream) -> Result<u32, DaemonError> {
+    stream
+        .peer_cred()
+        .map(|credentials| credentials.uid())
+        .map_err(DaemonError::PeerCred)
 }
 
 /// 把标准输入输出桥接到正在运行的 boxes，并声明绑定租户。
@@ -352,13 +386,30 @@ mod tests {
 
     use super::*;
     use crate::backend::mock::{MockBackend, MockPlan};
+    use crate::config::{Config, TenantConfig, current_uid_gid};
     use crate::test_util::{TempDir, test_config};
 
-    async fn setup() -> (TempDir, Arc<MockBackend>, Arc<Service>) {
+    /// 默认测试环境：守护进程 uid 就是当前进程 uid，未配置租户列表。
+    async fn setup() -> (TempDir, Arc<MockBackend>, Arc<Service>, Arc<TenantAccess>) {
+        setup_with(|_| {}).await
+    }
+
+    /// 按需要改配置后再建服务与访问控制。
+    async fn setup_with(
+        tweak: impl FnOnce(&mut Config),
+    ) -> (TempDir, Arc<MockBackend>, Arc<Service>, Arc<TenantAccess>) {
         let dir = TempDir::new("daemon");
+        let mut config = test_config(&dir);
+        tweak(&mut config);
+        let access = Arc::new(TenantAccess::new(current_uid_gid().0, &config.tenants));
         let backend = Arc::new(MockBackend::new());
-        let service = Arc::new(Service::new(test_config(&dir), backend.clone()).unwrap());
-        (dir, backend, service)
+        let service = Arc::new(Service::new(config, backend.clone()).unwrap());
+        (dir, backend, service, access)
+    }
+
+    /// 当前测试进程的 uid。
+    fn my_uid() -> u32 {
+        current_uid_gid().0
     }
 
     async fn connect_bound(
@@ -428,11 +479,11 @@ mod tests {
 
     #[tokio::test]
     async fn unix_套接字上绑定租户并调用工具() {
-        let (dir, backend, service) = setup().await;
+        let (dir, backend, service, access) = setup().await;
         backend.add_plan("echo", MockPlan::stdout("ok\n", 0));
         let socket = dir.0.join("boxes.sock");
         let listener = bind_unix(&socket).await.unwrap();
-        let server = tokio::spawn(serve_unix(listener, service));
+        let server = tokio::spawn(serve_unix(listener, service, access));
 
         let alice = connect_bound(&socket, "alice").await;
         let info = alice.peer().peer_info().expect("缺少握手信息");
@@ -478,10 +529,10 @@ mod tests {
 
     #[tokio::test]
     async fn 非法连接前言被拒绝并关闭连接() {
-        let (dir, _backend, service) = setup().await;
+        let (dir, _backend, service, access) = setup().await;
         let socket = dir.0.join("boxes.sock");
         let listener = bind_unix(&socket).await.unwrap();
-        let server = tokio::spawn(serve_unix(listener, service));
+        let server = tokio::spawn(serve_unix(listener, service, access));
 
         for hello in ["{\"tenant\":\"../bad\"}\n", "not-json\n", "\n"] {
             let mut stream = UnixStream::connect(&socket).await.unwrap();
@@ -498,10 +549,10 @@ mod tests {
 
     #[tokio::test]
     async fn 代理桥接把_duplex_上的_mcp_绑定租户() {
-        let (dir, backend, service) = setup().await;
+        let (dir, backend, service, access) = setup().await;
         let socket = dir.0.join("boxes.sock");
         let listener = bind_unix(&socket).await.unwrap();
-        let server = tokio::spawn(serve_unix(listener, service));
+        let server = tokio::spawn(serve_unix(listener, service, access));
 
         let (client_io, proxy_io) = tokio::io::duplex(256 * 1024);
         let (proxy_read, proxy_write) = tokio::io::split(proxy_io);
@@ -536,6 +587,77 @@ mod tests {
             .expect("代理没有退出")
             .expect("代理任务失败");
         assert!(proxy_result.is_ok(), "代理失败: {proxy_result:?}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn 连接方_uid_由_so_peercred_给出() {
+        let dir = TempDir::new("peercred");
+        let socket = dir.0.join("boxes.sock");
+        let listener = bind_unix(&socket).await.unwrap();
+        let client = UnixStream::connect(&socket).await.unwrap();
+        let (server_side, _peer) = listener.accept().await.unwrap();
+        assert_eq!(peer_uid(&server_side).unwrap(), my_uid());
+        drop(client);
+    }
+
+    #[tokio::test]
+    async fn 不在允许列表里的租户连接被拒绝() {
+        let (dir, _backend, service, access) = setup_with(|config| {
+            // alice 只授权给另一个 uid，当前进程（连接方）不该能访问。
+            config.tenants.insert(
+                "alice".to_string(),
+                TenantConfig {
+                    uids: vec![my_uid().wrapping_add(1)],
+                },
+            );
+        })
+        .await;
+        let socket = dir.0.join("boxes.sock");
+        let listener = bind_unix(&socket).await.unwrap();
+        let server = tokio::spawn(serve_unix(listener, service, access));
+
+        let mut stream = UnixStream::connect(&socket).await.unwrap();
+        stream.write_all(b"{\"tenant\":\"alice\"}\n").await.unwrap();
+        let mut buffer = [0u8; 64];
+        let read = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut buffer))
+            .await
+            .expect("等待关闭超时")
+            .unwrap_or(0);
+        assert_eq!(read, 0, "无权访问租户的连接应被关闭");
+
+        // bob 没写进允许列表，走默认规则：守护进程自身 uid 可以访问。
+        let bob = connect_bound(&socket, "bob").await;
+        assert_eq!(bob.peer().list_tools(None).await.unwrap().tools.len(), 8);
+        bob.cancel().await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn 允许列表里写下当前_uid_就能访问租户() {
+        let (dir, backend, service, access) = setup_with(|config| {
+            config.tenants.insert(
+                "alice".to_string(),
+                TenantConfig {
+                    uids: vec![my_uid()],
+                },
+            );
+        })
+        .await;
+        let socket = dir.0.join("boxes.sock");
+        let listener = bind_unix(&socket).await.unwrap();
+        let server = tokio::spawn(serve_unix(listener, service, access));
+
+        let alice = connect_bound(&socket, "alice").await;
+        let result = call_tool(
+            &alice,
+            "fs_write",
+            json!({"path": "note.txt", "content": "hello"}),
+        )
+        .await;
+        assert_ne!(result.is_error, Some(true), "实际: {}", text(&result));
+        assert_eq!(backend.container_names(), vec!["boxes-alice"]);
+        alice.cancel().await.unwrap();
         server.abort();
     }
 
