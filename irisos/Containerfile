@@ -17,7 +17,11 @@
 #   boxes 的沙箱镜像由运行时管理。
 # - 镜像里不放入任何密钥；唯一的密钥（provider API key）只通过首次启动
 #   provision.sh 用 systemd-creds 加密写入 /var/lib/iris/credstore/。本机客户端
-#   之间走 UDS 按 uid 认证，没有 token，也不生成 /etc/iris/*.env 或 profile.d。
+#   之间走 UDS 按 uid 认证，没有 token。
+# - 服务配置来自构建时剥离了 api_key 的 irisos.toml（dist/irisos.toml，由
+#   .agents/skills/irisos-build 生成）；首次启动时 provision.sh 调
+#   render-config.py 渲染到 /etc/systemd/.../10-config.conf 与
+#   /etc/profile.d/60-iris-irish.sh；单元里的 Environment= 只是默认值。
 # - /etc 是机器本地持久状态；人类用户与含数字 uid 的 drop-in（infer 的
 #   IRIS_INFER__CLIENTS uid 白名单、boxes 的 IRIS_BOXES__TENANTS）都不烤进镜像
 #   （由 provision.sh 在首次启动时写进 /etc/systemd/...）；服务的配置在各自
@@ -46,6 +50,7 @@ RUN dnf -y install \
         sudo \
         shadow-utils \
         patchelf \
+        python3 \
     && dnf clean all
 
 # 服务二进制统一放 /usr/bin，避免自定义路径的 SELinux 上下文问题。
@@ -77,8 +82,9 @@ RUN set -eu; \
     done
 
 # systemd 单元：系统级 1 个，用户级 3 个。
-# 服务的配置就是各单元里的 Environment=（变量表见 docs/design/config.md）；
-# 镜像里没有配置文件，也没有内核启动参数。
+# 单元里的 Environment= 是默认值；实际配置来自 irisos.toml，由
+# provision.sh 调 render-config.py 在首次启动时渲染到 /etc/systemd/.../10-config.conf。
+# 镜像里没有密钥，也没有内核启动参数。
 # 用户单元在构建期不能 systemctl --user enable，由 provision.sh 在首次启动时启用。
 COPY systemd/system/iris-infer.service /usr/lib/systemd/system/iris-infer.service
 COPY systemd/user/iris-skill.service /usr/lib/systemd/user/iris-skill.service
@@ -89,10 +95,15 @@ COPY systemd/user/iris-boxes.service /usr/lib/systemd/user/iris-boxes.service
 COPY sysusers/iris.conf /usr/lib/sysusers.d/iris.conf
 COPY tmpfiles/iris.conf /usr/lib/tmpfiles.d/iris.conf
 
-# 首次启动 provisioning 脚本：装进镜像但不自动执行，由管理员手动运行。
+# 首次启动 provisioning 脚本与配置渲染器：装进镜像但不自动执行，由管理员手动
+# 运行。dist/irisos.toml 是构建脚本从仓库根 irisos.toml 剥离 api_key 后的
+# 无密钥副本（先用 .agents/skills/irisos-build 生成）。
 RUN install -d -m 0755 /usr/libexec/irisos
 COPY provision.sh /usr/libexec/irisos/provision.sh
-RUN chmod 0755 /usr/libexec/irisos/provision.sh
+COPY render-config.py /usr/libexec/irisos/render-config.py
+COPY dist/irisos.toml /usr/libexec/irisos/irisos.toml
+RUN chmod 0755 /usr/libexec/irisos/provision.sh /usr/libexec/irisos/render-config.py \
+    && chmod 0644 /usr/libexec/irisos/irisos.toml
 
 # 让 irish 成为合法登录 shell；保留 bash/sh 供 root、break-glass 管理员与脚本使用。
 # /etc/shells 属于机器本地状态；provision.sh 会再幂等检查一次。

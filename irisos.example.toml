@@ -4,9 +4,10 @@
 #   cp irisos.example.toml irisos.toml
 #
 # 注意：
-# - 这是示例/对照文件。当前本地 VM 脚本（irisos/dist/vm/boot.sh）会读取
-#   [provider].api_key 注入测试 VM；其余字段当前对应的是运行时环境变量
-#   （IRIS_<CRATE>__<KEY>，见 docs/design/config.md 与 irisos/systemd/ 单元）。
+# - 这是部署配置的唯一来源：irisos/render-config.py 把它渲染成各服务的
+#   systemd drop-in（/etc/systemd/.../10-config.conf）与 irish 的
+#   /etc/profile.d/60-iris-irish.sh；provision.sh 在首次启动时执行。
+#   irisos/dist/vm/boot.sh 还会读取 [provider].api_key 注入测试 VM。
 # - 密钥不要提交进仓库。正式部署用 provision.sh --api-key-file <文件>，
 #   经 systemd-creds 加密后放进 /var/lib/iris/credstore/iris-infer-api-key。
 
@@ -65,11 +66,13 @@ node_socket_dir = "/run/iris/sockets/khala-nodes"
 
 # IRIS_INFER__CLIENTS：能访问 infer 的客户端。带 uids 的客户端可用 UDS 的
 # SO_PEERCRED 按 peer uid 认证；token_file/token_env 用于 TCP HTTP 客户端。
+# uids 里可以写数字，也可以写符号 "root"/"primary"/"breakglass"/"infer"，
+# provision.sh 渲染时会按本机实际 uid 替换。
 [[infer.clients]]
 name = "iris"
 # token_file = "iris-infer-client-iris"   # 裸名在 $CREDENTIALS_DIRECTORY 下找
 # token_env = "IRIS_A2A_TOKEN"
-uids = [0, 1000, 1001, 1002, 990]
+uids = ["root", "primary", "breakglass", "infer"]
 
 # IRIS_INFER__AGENTS：智能体卡片。infer 不挂固定 MCP，工具由每轮请求提供。
 [[infer.agents]]
@@ -144,10 +147,10 @@ selinux_relabel = true
 [boxes.shell]
 default_timeout_secs = 0
 
-# IRIS_BOXES__TENANTS：租户及允许连接它的 uid 列表；irisOS provision 会
-# 把主用户与 iris-infer 的 uid 写进 /etc/systemd/user/iris-boxes.service.d/10-tenants.conf
+# IRIS_BOXES__TENANTS：租户及允许连接它的 uid 列表；同样支持符号 uid，
+# 由 provision.sh 渲染进 /etc/systemd/user/iris-boxes.service.d/10-config.conf。
 [boxes.tenants.iris]
-uids = [1000, 990]
+uids = ["primary", "infer"]
 
 # ============================================================================
 # skill（IRIS_SKILL__*）：技能库 MCP 服务（主用户 systemd --user）

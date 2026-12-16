@@ -4,16 +4,16 @@
 # 在已启动的 irisOS 上以 root 运行；幂等，可反复执行：
 #   sudo /usr/libexec/irisos/provision.sh [选项]
 #
-# 配置不在这里：每个服务的配置就是它 systemd 单元里的 Environment=（见
-# /usr/lib/systemd/{system,user}/iris-*.service 与 docs/design/config.md）。
-# 本脚本不分发服务配置，只写两类机器本地内容：
+# 服务的配置来自 irisos.toml（默认 /usr/libexec/irisos/irisos.toml，或
+# --config-file 指定）。本脚本调用 /usr/libexec/irisos/render-config.py 把
+# irisos.toml 渲染成各单元 /etc/systemd/.../10-config.conf 与 irish 的
+# /etc/profile.d/60-iris-irish.sh；没有 irisos.toml 时退回旧的内置默认行为。
+# 脚本还写两类机器本地内容：
 #   - provider API key 的加密凭证 /var/lib/iris/credstore/iris-infer-api-key
 #     （systemd encrypted credential，只有 iris-infer.service 读得到）；
-#   - 含数字 uid 的 systemd drop-in：infer 的本机客户端 uid 白名单
-#     （IRIS_INFER__CLIENTS 的 uids）与 boxes 的租户授权（IRIS_BOXES__TENANTS）。
+#   - 旧的含数字 uid 的 systemd drop-in（仅在无 irisos.toml 时使用）。
 # 本机客户端经 /run/iris/sockets/infer.sock 按 SO_PEERCRED uid 认证，不生成
-# token、不写 /etc/iris/*.env 或 /etc/profile.d 钩子；token 只剩 provider API key。
-#
+# token、不写 /etc/iris/*.env；token 只剩 provider API key。
 # 本脚本做的事：
 #   1. 应用 sysusers，确认 iris-infer 系统用户、iris-services 组与
 #      /var/lib/iris/credstore；
@@ -23,8 +23,8 @@
 #   4. 删掉旧版留下的 A2A token/环境文件（幂等，见 LEGACY_A2A_FILES）；
 #   5. 写 systemd drop-in：iris-infer 依赖用户管理器（10-user-manager.conf）与
 #      本机客户端 uid 白名单（20-local-client.conf），再 systemctl daemon-reload；
-#   6. 写用户 drop-in /etc/systemd/user/iris-boxes.service.d/10-tenants.conf
-#      （IRIS_BOXES__TENANTS，uid 从系统解析）；
+#   6. 从 irisos.toml 渲染各服务 /etc/systemd/.../10-config.conf 与 irish
+#      的 /etc/profile.d/60-iris-irish.sh（无 irisos.toml 时退回旧 uid drop-in）；
 #   7. 开启 iris 的 linger，并在用户管理器 daemon-reload 后启用用户级
 #      podman.socket、iris-skill、iris-khala、iris-boxes；
 #   8. 把 provider API key 用 systemd-creds 加密写入
@@ -45,9 +45,14 @@ CRED_NAME="iris-infer-api-key"
 CRED_DIR="/var/lib/iris/credstore"
 CRED_PATH="${CRED_DIR}/${CRED_NAME}"
 INFER_UNIT="iris-infer.service"
-# drop-in 里要拼数字 uid，所以由本脚本写（不用配置文件、不恢复 /etc/iris/*.env）。
 INFER_DROPIN_DIR="/etc/systemd/system/${INFER_UNIT}.d"
 BOXES_DROPIN_DIR="/etc/systemd/user/iris-boxes.service.d"
+IRISOS_LIBEXEC="/usr/libexec/irisos"
+BUNDLED_CONFIG_FILE="${IRISOS_LIBEXEC}/irisos.toml"
+LOCAL_CONFIG_DIR="/etc/irisos"
+LOCAL_CONFIG_FILE="${LOCAL_CONFIG_DIR}/irisos.toml"
+RENDER_CONFIG="${IRISOS_LIBEXEC}/render-config.py"
+CONFIG_FILE=""
 # 旧版（bearer token 接线）留下的文件：每次运行都删掉，幂等。
 LEGACY_A2A_FILES=(
     /etc/iris/a2a-token
@@ -71,12 +76,15 @@ usage() {
 
 在已启动的 irisOS 上以 root 运行（幂等，可重复执行）。
 
-服务的配置在各自 systemd 单元的 Environment= 里（变量表见仓库里的
-docs/design/config.md）；本脚本不分发服务配置，只写 provider API key 的
-加密凭证与含数字 uid 的 drop-in（infer 的本机客户端 uid 白名单、boxes 的
-租户授权）。
+服务的配置来自 irisos.toml（默认 /usr/libexec/irisos/irisos.toml，或本脚本
+的 --config-file）；本脚本把它渲染成 systemd drop-in，并写 provider API key
+的加密凭证。变量表见仓库里的 docs/design/config.md。
 
 选项：
+  --config-file <path>   安装并应用 irisos.toml（剥离 api_key 后保存到
+                         /etc/irisos/irisos.toml，渲染各单元
+                         drop-in 与 irish 的 profile 环境脚本）；不给时
+                         若 /usr/libexec/irisos/irisos.toml 存在则用它。
   --api-key-file <path>  从文件读取 provider API key（去掉行尾 CR/LF），加密写入
                          /var/lib/iris/credstore/iris-infer-api-key 并重启
                          iris-infer.service。未提供时：若密文已存在则保留并重启
@@ -97,6 +105,11 @@ SSH_KEY_FILE=""
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
+        --config-file)
+            [ "$#" -ge 2 ] || die "--config-file 需要文件路径"
+            CONFIG_FILE="$2"
+            shift 2
+            ;;
         --api-key-file)
             [ "$#" -ge 2 ] || die "--api-key-file 需要文件路径"
             API_KEY_FILE="$2"
@@ -134,6 +147,40 @@ fi
 if [ -n "$API_KEY_FILE" ]; then
     [ -f "$API_KEY_FILE" ] && [ -r "$API_KEY_FILE" ] || die "API key 文件不存在或不可读：$API_KEY_FILE"
 fi
+if [ -n "$CONFIG_FILE" ]; then
+    [ -f "$CONFIG_FILE" ] && [ -r "$CONFIG_FILE" ] || die "配置文件不存在或不可读：$CONFIG_FILE"
+fi
+
+prepare_config() {
+    # 来源优先级：--config-file > 上一次安装的 /etc/irisos/irisos.toml >
+    # 镜像里烘焙的 /usr/libexec/irisos/irisos.toml（/usr 在 bootc 上只读）。
+    if [ -z "$CONFIG_FILE" ] && [ -f "$LOCAL_CONFIG_FILE" ]; then
+        CONFIG_FILE="$LOCAL_CONFIG_FILE"
+    fi
+    if [ -z "$CONFIG_FILE" ] && [ -f "$BUNDLED_CONFIG_FILE" ]; then
+        CONFIG_FILE="$BUNDLED_CONFIG_FILE"
+    fi
+    if [ -z "$CONFIG_FILE" ]; then
+        log "未提供 irisos.toml，使用单元内置默认配置"
+        return
+    fi
+    command -v python3 >/dev/null 2>&1 || die "使用 irisos.toml 需要 python3"
+    [ -f "$RENDER_CONFIG" ] || die "缺少配置渲染脚本：$RENDER_CONFIG"
+
+    # 无论输入来自 --config-file 还是镜像里的副本，都先剥离 api_key 再保存到
+    # /etc/irisos/irisos.toml，确保落盘副本不含密钥。
+    local tmp
+    tmp=$(mktemp) || die "创建临时文件失败"
+    if ! python3 "$RENDER_CONFIG" --config "$CONFIG_FILE" --strip-secrets "$tmp"; then
+        rm -f "$tmp"
+        die "irisos.toml 校验失败：$CONFIG_FILE"
+    fi
+    install -d -m 0755 "$LOCAL_CONFIG_DIR" || { rm -f "$tmp"; die "创建 $LOCAL_CONFIG_DIR 失败"; }
+    install -m 0644 "$tmp" "$LOCAL_CONFIG_FILE" || { rm -f "$tmp"; die "保存配置到 $LOCAL_CONFIG_FILE 失败"; }
+    rm -f "$tmp"
+    CONFIG_FILE="$LOCAL_CONFIG_FILE"
+    log "已安装无密钥副本 $CONFIG_FILE 并校验通过"
+}
 
 ensure_shells_entry() {
     if [ ! -e /etc/shells ]; then
@@ -361,8 +408,18 @@ EOF
     log "已写 $user_manager_dropin：$INFER_UNIT 依赖 user@${primary_uid}.service"
 
     local local_client_dropin="$INFER_DROPIN_DIR/20-local-client.conf"
-    local uids="0,${primary_uid},${breakglass_uid},${infer_uid}"
-    cat > "$local_client_dropin" <<EOF || die "写 $local_client_dropin 失败"
+    if [ -n "$CONFIG_FILE" ]; then
+        # 配置由 irisos.toml 渲染；先删掉旧的 uid 覆盖 drop-in，
+        # 避免它盖住 10-config.conf。
+        rm -f "$local_client_dropin"
+        python3 "$RENDER_CONFIG" --config "$CONFIG_FILE" --root / \
+            --primary-user "$PRIMARY_USER" --primary-uid "$primary_uid" \
+            --breakglass-user "$BREAKGLASS_USER" --breakglass-uid "$breakglass_uid" \
+            --infer-uid "$infer_uid" || die "渲染 irisos.toml 配置失败"
+        log "已从 $CONFIG_FILE 渲染 systemd 配置 drop-in 与 irish profile 环境脚本"
+    else
+        local uids="0,${primary_uid},${breakglass_uid},${infer_uid}"
+        cat > "$local_client_dropin" <<EOF || die "写 $local_client_dropin 失败"
 # 由 provision.sh 生成：本机 UDS 客户端 iris 的 uid 白名单。
 # infer 按连接方 SO_PEERCRED uid 认证本机客户端；这里允许 root（0）、$PRIMARY_USER
 # （${primary_uid}）、$BREAKGLASS_USER（${breakglass_uid}）与 $IRIS_INFER_USER
@@ -370,8 +427,9 @@ EOF
 [Service]
 Environment='IRIS_INFER__CLIENTS=[{"name":"iris","uids":[${uids}]}]'
 EOF
-    chmod 0644 "$local_client_dropin"
-    log "已写 $local_client_dropin：iris 客户端 uid 白名单 [${uids}]"
+        chmod 0644 "$local_client_dropin"
+        log "已写 $local_client_dropin：iris 客户端 uid 白名单 [${uids}]"
+    fi
 
     if ! systemctl daemon-reload; then
         die "systemctl daemon-reload 失败"
@@ -388,6 +446,11 @@ EOF
 # 要在 systemctl --user enable --now 之前落盘：用户管理器在 daemon-reload 后读它，
 # 否则 iris-boxes.service 读不到 IRIS_BOXES__TENANTS。
 write_boxes_tenant_dropin() {
+    if [ -n "$CONFIG_FILE" ]; then
+        rm -f "$BOXES_DROPIN_DIR/10-tenants.conf"
+        log "boxes 租户授权已由 $CONFIG_FILE 渲染（10-config.conf）"
+        return
+    fi
     local tenant="$PRIMARY_USER"
     local primary_uid infer_uid
     primary_uid=$(id -u "$PRIMARY_USER") || die "取 $PRIMARY_USER 的 uid 失败"
@@ -553,6 +616,7 @@ EOF
 
 main() {
     log "开始 provisioning（主用户=$PRIMARY_USER，break-glass=$BREAKGLASS_USER）"
+    prepare_config
     ensure_shells_entry
     ensure_sysusers_and_dirs
     ensure_primary_user
