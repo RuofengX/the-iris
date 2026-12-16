@@ -21,6 +21,8 @@
 //!
 //! - 模型回复整块入栈。思考块与厂商原生块都在，下一轮才能被正确重放。
 //! - 工具失败不中断推理。失败作为错误结果回填，模型据此改主意。
+//! - 回复里的每条工具调用都有一条工具结果。这一轮失败或没有可用的工具时，
+//!   调用不执行，但照样补一条错误结果，不留没有回应的调用。
 //! - 不设步数、深度或超时硬上限。只通过 [`Cancel`] 在检查点与工具执行期间响应
 //!   取消。
 //! - 推理不写隐藏状态。`Inference` 持有 `Context`，`run()` 前后是同一个对象，
@@ -114,9 +116,11 @@ impl Step {
 pub enum End {
     /// 模型给出了回答，没有更多的工具调用。
     Answer,
-    /// 模型要调工具，但这次推理没有注册任何工具。
+    /// 模型要调工具，但这次推理没有注册任何工具。这些调用各写了一条错误结果。
     UnresolvedToolCalls,
     /// 模型这一轮失败：被拒、被截断、被取消。这一轮不会重放。
+    ///
+    /// 这一轮里的工具调用不执行，但同样各写了一条错误结果。
     Failed(StopReason),
     /// 收到取消请求，这一轮提前收手。已经写回上下文的内容保留。
     Cancelled,
@@ -542,33 +546,29 @@ impl Inference {
                 .with_stop(stop.clone());
             self.context.push(Message::Assistant(assistant)).await;
 
-            if stop.is_failure() {
-                run.end = End::Failed(stop.clone());
-                run.steps.push(Step {
-                    reply,
-                    stop,
-                    tools: Vec::new(),
-                });
+            // 这一轮结束、但回复里的调用不会执行：模型失败，或一个工具都没注册。
+            // 回复已经入栈，所以照样给每条调用写一条错误结果，调用与结果数量
+            // 才相等。
+            let refused = if stop.is_failure() {
+                Some((End::Failed(stop.clone()), "模型这一轮失败，工具未执行"))
+            } else if self.tools.is_empty() && !calls.is_empty() {
+                Some((End::UnresolvedToolCalls, "这次推理没有可用工具"))
+            } else {
+                None
+            };
+            if let Some((end, reason)) = refused {
+                let unexecuted = DispatchResult::failed(ToolExecutionError::other(reason));
+                let results = calls.iter().map(|call| call.answer(&unexecuted)).collect();
+                let step = settle(&mut self.context, reply, stop, results, &mut on_tool).await;
+                run.steps.push(step);
+                run.end = end;
                 return Ok(run);
             }
 
             if calls.is_empty() {
                 run.end = End::Answer;
-                run.steps.push(Step {
-                    reply,
-                    stop,
-                    tools: Vec::new(),
-                });
-                return Ok(run);
-            }
-
-            if self.tools.is_empty() {
-                run.end = End::UnresolvedToolCalls;
-                run.steps.push(Step {
-                    reply,
-                    stop,
-                    tools: Vec::new(),
-                });
+                let step = settle(&mut self.context, reply, stop, Vec::new(), &mut on_tool).await;
+                run.steps.push(step);
                 return Ok(run);
             }
 
@@ -587,18 +587,8 @@ impl Inference {
                 };
                 results.push(call.answer(&outcome));
             }
-            self.context
-                .push(Message::tool_results(results.clone()))
-                .await;
-            // 结果已写回上下文，下一步的流还没开始，此刻交出去最准。
-            for result in &results {
-                on_tool(result);
-            }
-            run.steps.push(Step {
-                reply,
-                stop,
-                tools: results,
-            });
+            let step = settle(&mut self.context, reply, stop, results, &mut on_tool).await;
+            run.steps.push(step);
             if stopped {
                 run.end = End::Cancelled;
                 return Ok(run);
@@ -674,6 +664,33 @@ impl Inference {
     }
 }
 
+/// 写好一步的工具结果：写回上下文、交给回调，并记成一步。
+///
+/// 没有结果时不写工具结果消息，也不回调：没有要回应的调用。
+/// 结果先入栈再回调，所以回调收到它时，下一步的流还没开始。
+async fn settle<G>(
+    context: &mut Context,
+    reply: Vec<AssistantContent>,
+    stop: StopReason,
+    results: Vec<ToolResult>,
+    on_tool: &mut G,
+) -> Step
+where
+    G: FnMut(&ToolResult) + Send,
+{
+    if !results.is_empty() {
+        context.push(Message::tool_results(results.clone())).await;
+        for result in &results {
+            on_tool(result);
+        }
+    }
+    Step {
+        reply,
+        stop,
+        tools: results,
+    }
+}
+
 /// 取消后还没执行的工具调用，结果用这一条顶替。
 ///
 /// 上下文里调用与结果数量必须相等，否则下一次请求会被厂商拒绝。
@@ -723,6 +740,7 @@ mod tests {
 
     use rig_core::completion::message::{ToolName, ToolResultContent};
     use rig_core::completion::{AssistantContent, Message, Usage};
+    use rig_core::operation::Finish;
     use rig_core::streaming::{PartKind, StreamEvent};
     use rig_core::test_utils::{MOCK_PROVIDER, MockCompletionModel, MockStreamEvent};
     use rig_core::tool::{ToolExecutionError, ToolOutput};
@@ -915,9 +933,52 @@ mod tests {
 
         assert_eq!(run.end, End::UnresolvedToolCalls);
         assert_eq!(run.steps.len(), 1);
-        // 模型的回复留在上下文里，工具结果没有。
-        assert_eq!(ctx.len(), 2);
         assert_eq!(run.text(), "先算");
+
+        // 回复里的调用不执行，但结果照样写回：上下文里调用与结果数量相等。
+        assert_eq!(run.steps[0].tools.len(), 1, "调用要配一条结果");
+        assert!(run.steps[0].tools[0].is_error);
+        assert_eq!(
+            run.steps[0].tools[0].content[0].as_text(),
+            Some("这次推理没有可用工具")
+        );
+        assert_eq!(ctx.len(), 3, "用户、模型回复、工具结果");
+        let results: Vec<_> = ctx[2].results().collect();
+        assert_eq!(results.len(), 1);
+        assert!(results[0].is_error);
+        assert_eq!(results[0].name, ToolName::new("add").unwrap());
+    }
+
+    #[tokio::test]
+    async fn 模型失败时调用也配平() {
+        // 回复里带工具调用，但结束帧报了错：这一轮失败，调用不执行。
+        let failed = Finish {
+            error: Some("厂商拒绝了".to_string()),
+            ..Finish::default()
+        };
+        let model = MockCompletionModel::from_stream_turns([vec![
+            MockStreamEvent::tool_call("call_1", "add", json!({"a": 1, "b": 2})),
+            MockStreamEvent::FinalResponse(failed),
+        ]]);
+        let (run, ctx) = go(Inference::new(
+            model,
+            Context::from_messages([Message::user("加")]).await,
+        )
+        .with_tools([adder()]))
+        .await;
+
+        assert!(matches!(run.end, End::Failed(_)), "实际: {:?}", run.end);
+        assert_eq!(run.steps.len(), 1);
+        assert_eq!(run.steps[0].tools.len(), 1, "调用要配一条结果");
+        assert!(run.steps[0].tools[0].is_error);
+        assert_eq!(
+            run.steps[0].tools[0].content[0].as_text(),
+            Some("模型这一轮失败，工具未执行")
+        );
+        assert_eq!(ctx.len(), 3, "用户、模型回复、工具结果");
+        let results: Vec<_> = ctx[2].results().collect();
+        assert_eq!(results.len(), 1, "失败也要写回工具结果");
+        assert!(results[0].is_error);
     }
 
     #[tokio::test]
