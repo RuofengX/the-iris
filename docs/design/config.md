@@ -34,6 +34,10 @@
 | `IRIS_INFER__PROVIDER__API_KEY_FILE` | 密钥文件路径或 systemd 凭证名 |
 | `IRIS_INFER__PROVIDER__TIMEOUT_SECS` | 单次请求的连接与无响应等待上限，0 表示不限 |
 
+默认值：`MODEL` 空、`BASE_URL` 空、`API_KEY_ENV=OPENAI_API_KEY`、`API_KEY_FILE` 空、
+`TIMEOUT_SECS=120`。密钥查找顺序：`api_key_file` → `IRIS_API_KEY_FILE` →
+`$CREDENTIALS_DIRECTORY/iris-infer-api-key` → `api_key_env` 指名的环境变量。
+
 命名 provider：`IRIS_INFER__PROVIDERS__<NAME>__MODEL`（`__BASE_URL`、`__API_KEY_ENV`、
 `__API_KEY_FILE`、`__TIMEOUT_SECS` 同理）；模型引用写 `fast/模型名` 时用它。
 
@@ -111,7 +115,9 @@
 | `IRIS_BOXES__SOCKET_DIR` / `__SOCKET_MODE` / `__SOCKET_GROUP` | 套接字目录、权限、属组 |
 | `IRIS_BOXES__PODMAN_SOCKET` | Podman 的 Docker 兼容 API 地址 |
 | `IRIS_BOXES__IMAGE` | 租户容器镜像 |
+| `IRIS_BOXES__ALLOW_IMAGE_PULL` | 本地缺镜像时是否自动拉取 |
 | `IRIS_BOXES__WORKSPACE_ROOT` | 租户工作目录根 |
+| `IRIS_BOXES__IDLE_TTL_SECS` / `__REAPER_INTERVAL_SECS` | 空闲容器回收与清理间隔 |
 | `IRIS_BOXES__NETWORK_MODE` / `__READ_ONLY_ROOT` / `__TMPFS_SIZE_MB` / `__SELINUX_RELABEL` | 容器参数 |
 | `IRIS_BOXES__LIMITS__MEMORY_MB` / `__CPUS` / `__PIDS_LIMIT` / `__NOFILE` | 资源上限（子表 `[limits]`） |
 | `IRIS_BOXES__SHELL__*` | shell 工具上限（子表 `[shell]`），同名规则同上 |
