@@ -219,12 +219,13 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut remote = UnixStream::connect(socket_path)
-        .await
-        .map_err(|source| DaemonError::Connect {
-            path: socket_path.to_path_buf(),
-            source,
-        })?;
+    let mut remote =
+        UnixStream::connect(socket_path)
+            .await
+            .map_err(|source| DaemonError::Connect {
+                path: socket_path.to_path_buf(),
+                source,
+            })?;
     let mut local = tokio::io::join(reader, writer);
     tokio::io::copy_bidirectional(&mut remote, &mut local).await?;
     Ok(())
@@ -316,8 +317,24 @@ mod tests {
 
         let first = connect_client(&socket).await;
         let second = connect_client(&socket).await;
-        assert!(first.peer().list_tools(None).await.unwrap().tools.is_empty());
-        assert!(second.peer().list_tools(None).await.unwrap().tools.is_empty());
+        assert!(
+            first
+                .peer()
+                .list_tools(None)
+                .await
+                .unwrap()
+                .tools
+                .is_empty()
+        );
+        assert!(
+            second
+                .peer()
+                .list_tools(None)
+                .await
+                .unwrap()
+                .tools
+                .is_empty()
+        );
 
         first.cancel().await.unwrap();
         second.cancel().await.unwrap();

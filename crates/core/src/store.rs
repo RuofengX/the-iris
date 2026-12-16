@@ -129,11 +129,9 @@ impl SessionStore {
             for (index, message) in desired.iter().enumerate() {
                 let unchanged =
                     index < stored.messages().len() && stored.messages()[index].as_ref() == message;
-                if unchanged {
-                    if let Some(entry) = stored.entry(index) {
-                        entries.push(entry);
-                        continue;
-                    }
+                if unchanged && let Some(entry) = stored.entry(index) {
+                    entries.push(entry);
+                    continue;
                 }
                 entries.push(Entry::from(message.clone()));
             }

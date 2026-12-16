@@ -10,8 +10,7 @@ use rmcp::model::Tool;
 use serde_json::{Map, Value, json};
 
 use crate::library::{
-    CreateSkillArgs, DeleteSkillArgs, Library, WriteFileArgs, WriteSkillArgs,
-    decode_base64_content,
+    CreateSkillArgs, DeleteSkillArgs, Library, WriteFileArgs, WriteSkillArgs, decode_base64_content,
 };
 use crate::model::ToolError;
 use crate::uri;

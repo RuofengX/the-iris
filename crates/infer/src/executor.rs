@@ -24,8 +24,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use a2a::{
-    A2AError, AgentCard, Artifact, Message, Part, StreamResponse, Task,
-    TaskArtifactUpdateEvent, TaskState, TaskStatus, TaskStatusUpdateEvent,
+    A2AError, AgentCard, Artifact, Message, Part, StreamResponse, Task, TaskArtifactUpdateEvent,
+    TaskState, TaskStatus, TaskStatusUpdateEvent,
 };
 use a2a_server::{AgentExecutor, ExecutorContext, ServiceParams};
 use futures::stream::BoxStream;
@@ -124,9 +124,7 @@ impl AgentExecutor for InferExecutor {
         let cancels = Arc::clone(&self.cancels);
         let error_sender = sender.clone();
         tokio::spawn(async move {
-            if let Err(error) =
-                run_task(agent, shared, sessions, cancels, ctx, sender).await
-            {
+            if let Err(error) = run_task(agent, shared, sessions, cancels, ctx, sender).await {
                 let _ = error_sender.send(Err(error)).await;
             }
         });
@@ -134,10 +132,7 @@ impl AgentExecutor for InferExecutor {
         Box::pin(futures::stream::poll_fn(move |cx| receiver.poll_recv(cx)))
     }
 
-    fn cancel(
-        &self,
-        ctx: ExecutorContext,
-    ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+    fn cancel(&self, ctx: ExecutorContext) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
         let cancel = self
             .cancels
             .lock()
@@ -203,10 +198,7 @@ async fn run_task(
 
     // 会话键包含主体与智能体：不同客户端、不同智能体互不串会话。
     let key = session_key(&principal, &agent.id, &context_id);
-    let acquired = sessions
-        .lock()
-        .expect("会话表锁被毒化")
-        .insert(key.clone());
+    let acquired = sessions.lock().expect("会话表锁被毒化").insert(key.clone());
     if !acquired {
         return Err(A2AError::invalid_request(format!(
             "会话 {context_id} 已有任务在运行"
@@ -361,7 +353,11 @@ async fn run_task(
 
     let outcome = inference.run_streaming_with_tools(on_event, on_tool).await;
     let context = inference.into_context();
-    shared.store.save(&key, &context).await.map_err(store_error)?;
+    shared
+        .store
+        .save(&key, &context)
+        .await
+        .map_err(store_error)?;
 
     let run = match outcome {
         Ok(run) => run,
@@ -388,11 +384,7 @@ async fn run_task(
     match &run.end {
         End::Answer | End::AlreadyAnswered => {
             if !final_text.trim().is_empty() {
-                send(
-                    &sender,
-                    final_artifact(&task_id, &context_id, final_text),
-                )
-                .await;
+                send(&sender, final_artifact(&task_id, &context_id, final_text)).await;
             }
             send(
                 &sender,
@@ -405,11 +397,7 @@ async fn run_task(
             // 整段替换会把用户已经看到的半截答案换成上一步的旧内容，所以文本
             // 已经流出去时不再动文本 artifact；一个字都没流出去时才补发答案。
             if !streamed_text.load(Ordering::Relaxed) && !final_text.trim().is_empty() {
-                send(
-                    &sender,
-                    final_artifact(&task_id, &context_id, final_text),
-                )
-                .await;
+                send(&sender, final_artifact(&task_id, &context_id, final_text)).await;
             }
             send(
                 &sender,
@@ -476,11 +464,7 @@ fn session_key(principal: &str, agent: &str, context_id: &str) -> String {
 
 /// 把一条 A2A 消息里的全部文本片段拼成提示词。
 fn prompt_text(message: &Message) -> Option<String> {
-    let texts: Vec<&str> = message
-        .parts
-        .iter()
-        .filter_map(Part::as_text)
-        .collect();
+    let texts: Vec<&str> = message.parts.iter().filter_map(Part::as_text).collect();
     if texts.is_empty() {
         return None;
     }
@@ -523,10 +507,7 @@ fn store_error(error: core::StoreError) -> A2AError {
     A2AError::internal(format!("会话存储失败: {error}"))
 }
 
-async fn send(
-    sender: &mpsc::Sender<Result<StreamResponse, A2AError>>,
-    event: StreamResponse,
-) {
+async fn send(sender: &mpsc::Sender<Result<StreamResponse, A2AError>>, event: StreamResponse) {
     let _ = sender.send(Ok(event)).await;
 }
 
@@ -539,10 +520,10 @@ fn task_snapshot(ctx: &ExecutorContext) -> StreamResponse {
     let mut history = stored
         .and_then(|task| task.history.clone())
         .unwrap_or_default();
-    if history.is_empty() {
-        if let Some(message) = &ctx.message {
-            history.push(message.clone());
-        }
+    if history.is_empty()
+        && let Some(message) = &ctx.message
+    {
+        history.push(message.clone());
     }
     // 请求 metadata 里的按任务 MCP 配置（可能带 token）不进 Task。
     let metadata = stored
@@ -595,14 +576,7 @@ fn artifact_update(
 
 fn final_artifact(task_id: &str, context_id: &str, text: String) -> StreamResponse {
     // 完整答案替换流式分片拼出来的内容。
-    artifact_event(
-        task_id,
-        context_id,
-        TEXT_ARTIFACT,
-        false,
-        Some(true),
-        text,
-    )
+    artifact_event(task_id, context_id, TEXT_ARTIFACT, false, Some(true), text)
 }
 
 fn artifact_event(

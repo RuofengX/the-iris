@@ -278,10 +278,10 @@ pub async fn call_read(app: &App, tool: &str, args: &Map<String, Value>) -> Resu
         }
         TOOL_LIST_METHODS => {
             let mut tags = Vec::new();
-            if let Some(tag) = opt_str(args, "tag")? {
-                if !tag.trim().is_empty() {
-                    tags.push(tag.trim().to_string());
-                }
+            if let Some(tag) = opt_str(args, "tag")?
+                && !tag.trim().is_empty()
+            {
+                tags.push(tag.trim().to_string());
             }
             let status = match opt_str(args, "status")? {
                 Some(status) => Some(parse_method_status(status)?),
@@ -311,10 +311,10 @@ pub async fn call_read(app: &App, tool: &str, args: &Map<String, Value>) -> Resu
         }
         TOOL_SEARCH_METHODS => {
             let mut tags = Vec::new();
-            if let Some(tag) = opt_str(args, "tag")? {
-                if !tag.trim().is_empty() {
-                    tags.push(tag.trim().to_string());
-                }
+            if let Some(tag) = opt_str(args, "tag")?
+                && !tag.trim().is_empty()
+            {
+                tags.push(tag.trim().to_string());
             }
             let status = match opt_str(args, "status")? {
                 Some(status) => Some(parse_method_status(status)?),

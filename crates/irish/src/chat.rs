@@ -25,8 +25,8 @@ use ::a2a::{
 use a2a_client::agent_card::AgentCardResolver;
 use a2a_client::auth::AuthInterceptor;
 use a2a_client::{A2AClient, A2AClientFactory, Transport};
-use futures::StreamExt;
 use core::Cancel;
+use futures::StreamExt;
 use thiserror::Error;
 
 use crate::config::{A2a, Endpoint};
@@ -167,9 +167,7 @@ impl Chat {
 
 /// 取卡片、协商接口、加鉴权。卡片地址或接口不对时返回明确错误。
 async fn connect(guide: Guide, endpoint: &Endpoint, cancel: &Cancel) -> Result<Session, ChatError> {
-    let url = endpoint
-        .url()
-        .ok_or(ChatError::MissingUrl { guide })?;
+    let url = endpoint.url().ok_or(ChatError::MissingUrl { guide })?;
     let resolver = AgentCardResolver::new(None);
     let card: AgentCard = match wait_or_cancel(resolver.resolve(url), cancel).await {
         Waited::Value(result) => result.map_err(remote)?,
@@ -222,7 +220,7 @@ where
     // 借用与 guard 可变借用重叠。
     enum Step {
         Cancelled,
-        Next(Option<Result<StreamResponse, A2AError>>),
+        Next(Box<Option<Result<StreamResponse, A2AError>>>),
     }
 
     let mut assembly = Assembly::default();
@@ -230,14 +228,14 @@ where
         let step = tokio::select! {
             biased;
             () = cancel.cancelled() => Step::Cancelled,
-            next = stream.next() => Step::Next(next),
+            next = stream.next() => Step::Next(Box::new(next)),
         };
         let next = match step {
             Step::Cancelled => {
                 cancel_remote(client, guard).await;
                 return Err(ChatError::Cancelled);
             }
-            Step::Next(next) => next,
+            Step::Next(next) => *next,
         };
         let Some(event) = next else {
             if !assembly.settled() {
@@ -624,8 +622,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use ::a2a::{
-        AgentCapabilities, AgentInterface, Artifact, TaskArtifactUpdateEvent, TaskStatus,
-        TaskStatusUpdateEvent, TRANSPORT_PROTOCOL_JSONRPC,
+        AgentCapabilities, AgentInterface, Artifact, TRANSPORT_PROTOCOL_JSONRPC,
+        TaskArtifactUpdateEvent, TaskStatus, TaskStatusUpdateEvent,
     };
     use a2a_server::agent_card::agent_card_router;
     use a2a_server::jsonrpc::jsonrpc_router;
@@ -639,12 +637,15 @@ mod tests {
     use super::*;
     use crate::route::Mode;
 
+    /// 服务端收到的消息：context_id、父任务 id 与文本。
+    type Received = Vec<(Option<String>, Option<String>, String)>;
+
     /// 服务端记下的东西：收到的 CancelTask、收到的消息、上下文与任务 id。
     struct MockState {
         cancel_calls: AtomicUsize,
         started: Notify,
         cancelled: watch::Sender<bool>,
-        received: StdMutex<Vec<(Option<String>, Option<String>, String)>>,
+        received: StdMutex<Received>,
     }
 
     #[derive(Clone)]
@@ -666,10 +667,11 @@ mod tests {
         }
     }
 
-    fn channel_stream() -> (
-        mpsc::UnboundedSender<Result<StreamResponse, A2AError>>,
-        BoxStream<'static, Result<StreamResponse, A2AError>>,
-    ) {
+    /// 测试服务端的流式响应：发送端与流端。
+    type EventSender = mpsc::UnboundedSender<Result<StreamResponse, A2AError>>;
+    type EventStream = BoxStream<'static, Result<StreamResponse, A2AError>>;
+
+    fn channel_stream() -> (EventSender, EventStream) {
         let (sender, receiver) = mpsc::unbounded_channel();
         let stream = futures::stream::unfold(receiver, |mut receiver| async move {
             receiver.recv().await.map(|item| (item, receiver))
@@ -695,12 +697,7 @@ mod tests {
         })
     }
 
-    fn artifact_event(
-        task_id: &str,
-        context_id: &str,
-        text: &str,
-        append: bool,
-    ) -> StreamResponse {
+    fn artifact_event(task_id: &str, context_id: &str, text: &str, append: bool) -> StreamResponse {
         StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
             task_id: task_id.to_string(),
             context_id: context_id.to_string(),
@@ -739,7 +736,9 @@ mod tests {
             let context_id = ctx.context_id;
             state.received.lock().unwrap().push((
                 Some(context_id.clone()),
-                ctx.message.as_ref().and_then(|message| message.task_id.clone()),
+                ctx.message
+                    .as_ref()
+                    .and_then(|message| message.task_id.clone()),
                 text.clone(),
             ));
             let (sender, stream) = channel_stream();
@@ -825,26 +824,12 @@ mod tests {
                 }
 
                 if continued {
-                    let _ = sender.send(Ok(artifact_event(
-                        &task_id,
-                        &context_id,
-                        "续接完成",
-                        false,
-                    )));
+                    let _ =
+                        sender.send(Ok(artifact_event(&task_id, &context_id, "续接完成", false)));
                 } else {
                     // 两个分片：先发头，再追加正文，界面能看到增量。
-                    let _ = sender.send(Ok(artifact_event(
-                        &task_id,
-                        &context_id,
-                        "回声：",
-                        false,
-                    )));
-                    let _ = sender.send(Ok(artifact_event(
-                        &task_id,
-                        &context_id,
-                        &text,
-                        true,
-                    )));
+                    let _ = sender.send(Ok(artifact_event(&task_id, &context_id, "回声：", false)));
+                    let _ = sender.send(Ok(artifact_event(&task_id, &context_id, &text, true)));
                 }
                 let _ = sender.send(Ok(status_event(
                     &task_id,
@@ -894,7 +879,10 @@ mod tests {
     }
 
     /// 启动一个真实的 a2a-server-lf 服务，返回基地址与可观测状态。
-    async fn spawn_server(executor: MockExecutor, streaming: bool) -> (String, Arc<MockState>, JoinHandle<()>) {
+    async fn spawn_server(
+        executor: MockExecutor,
+        streaming: bool,
+    ) -> (String, Arc<MockState>, JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let base = format!("http://{addr}");
@@ -941,7 +929,9 @@ mod tests {
         let mut updates = Vec::new();
 
         let turn = chat
-            .ask(Guide::Sandbox, "你好", &cancel, |update| updates.push(update))
+            .ask(Guide::Sandbox, "你好", &cancel, |update| {
+                updates.push(update)
+            })
             .await
             .unwrap();
 
@@ -953,7 +943,10 @@ mod tests {
         let received = state.received.lock().unwrap().clone();
         assert_eq!(received.len(), 1);
         assert_eq!(received[0].2, "你好");
-        assert!(!received[0].0.as_deref().unwrap_or_default().is_empty(), "服务端应给出上下文 id");
+        assert!(
+            !received[0].0.as_deref().unwrap_or_default().is_empty(),
+            "服务端应给出上下文 id"
+        );
         handle.abort();
     }
 
@@ -990,10 +983,16 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(first.context_id, second.context_id, "同一对话该复用 context_id");
+        assert_eq!(
+            first.context_id, second.context_id,
+            "同一对话该复用 context_id"
+        );
         let received = state.received.lock().unwrap().clone();
         assert_eq!(received.len(), 2);
-        assert_eq!(received[0].0, received[1].0, "服务端两次看到同一个 context_id");
+        assert_eq!(
+            received[0].0, received[1].0,
+            "服务端两次看到同一个 context_id"
+        );
         handle.abort();
     }
 
@@ -1071,7 +1070,11 @@ mod tests {
         assert_eq!(second.text, "续接完成");
         let received = state.received.lock().unwrap().clone();
         assert_eq!(received.len(), 2);
-        assert_eq!(received[1].1.as_deref(), Some(task_id.as_str()), "续接要带 task_id");
+        assert_eq!(
+            received[1].1.as_deref(),
+            Some(task_id.as_str()),
+            "续接要带 task_id"
+        );
         handle.abort();
     }
 
@@ -1094,15 +1097,28 @@ mod tests {
     async fn 没配地址时给出明确错误() {
         let mut chat = Chat::new(A2a::default());
         let error = chat.check(Guide::Local).unwrap_err();
-        assert!(matches!(error, ChatError::MissingUrl { guide: Guide::Local }));
+        assert!(matches!(
+            error,
+            ChatError::MissingUrl {
+                guide: Guide::Local
+            }
+        ));
         assert!(error.to_string().contains("a2a.local.url"), "实际: {error}");
 
         let error = chat
             .ask(Guide::Sandbox, "问", &Cancel::new(), |_| {})
             .await
             .unwrap_err();
-        assert!(matches!(error, ChatError::MissingUrl { guide: Guide::Sandbox }));
-        assert!(error.to_string().contains("a2a.sandbox.url"), "实际: {error}");
+        assert!(matches!(
+            error,
+            ChatError::MissingUrl {
+                guide: Guide::Sandbox
+            }
+        ));
+        assert!(
+            error.to_string().contains("a2a.sandbox.url"),
+            "实际: {error}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

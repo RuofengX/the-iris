@@ -349,7 +349,10 @@ mod tests {
     fn 模式序列化用小写词() {
         let parsed: Mode = serde_json::from_str("\"chat\"").unwrap();
         assert_eq!(parsed, Mode::Chat);
-        assert_eq!(serde_json::to_string(&Mode::Command).unwrap(), "\"command\"");
+        assert_eq!(
+            serde_json::to_string(&Mode::Command).unwrap(),
+            "\"command\""
+        );
         assert_eq!(Mode::default(), Mode::Command);
     }
 }

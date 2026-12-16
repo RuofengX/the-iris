@@ -208,11 +208,8 @@ fn parse_text(text: &str, dir_name: &str) -> ParsedSkillMd {
         }
         None => {
             diagnostics.push(
-                Diagnostic::warning(
-                    "missing_description",
-                    "frontmatter 缺少 description",
-                )
-                .with_path("SKILL.md"),
+                Diagnostic::warning("missing_description", "frontmatter 缺少 description")
+                    .with_path("SKILL.md"),
             );
             String::new()
         }
@@ -285,11 +282,8 @@ fn parse_text(text: &str, dir_name: &str) -> ParsedSkillMd {
                 }
             }
             _ => diagnostics.push(
-                Diagnostic::warning(
-                    "metadata_not_mapping",
-                    "metadata 应为映射",
-                )
-                .with_path("SKILL.md"),
+                Diagnostic::warning("metadata_not_mapping", "metadata 应为映射")
+                    .with_path("SKILL.md"),
             ),
         }
     }
@@ -328,10 +322,7 @@ pub fn is_valid_skill_name(name: &str) -> bool {
     if name.is_empty() {
         return false;
     }
-    let uri = format!(
-        "skill://x/{}/SKILL.md",
-        crate::uri::encode_segment(name)
-    );
+    let uri = format!("skill://x/{}/SKILL.md", crate::uri::encode_segment(name));
     let skill = Skill::new(
         uri,
         SkillFrontmatter::new(name, "x"),
@@ -497,20 +488,14 @@ fn top_level_key(line: &str) -> Option<String> {
     if key.is_empty() {
         return None;
     }
-    Some(
-        key.trim_matches(|ch| ch == '"' || ch == '\'')
-            .to_string(),
-    )
+    Some(key.trim_matches(|ch| ch == '"' || ch == '\'').to_string())
 }
 
 /// 基于原始 frontmatter 文本应用顶层字段补丁。
 ///
 /// 未在 `patch` 中的顶层键保持原样（含注释与排版）；被修改的键会重新
 /// 序列化；值为 `null` 表示删除该键。修改后必须是合法 YAML 映射。
-pub fn patch_frontmatter_text(
-    raw: &str,
-    patch: &Map<String, Value>,
-) -> Result<String, String> {
+pub fn patch_frontmatter_text(raw: &str, patch: &Map<String, Value>) -> Result<String, String> {
     let mut header = String::new();
     let mut blocks: Vec<(String, String)> = Vec::new();
     let mut current: Option<(String, String)> = None;
@@ -616,11 +601,7 @@ mod tests {
         assert_eq!(parsed.description, long);
         assert!(parsed.raw_frontmatter.is_some());
         assert!(!parsed.disabled);
-        let codes: Vec<&str> = parsed
-            .diagnostics
-            .iter()
-            .map(|d| d.code.as_str())
-            .collect();
+        let codes: Vec<&str> = parsed.diagnostics.iter().map(|d| d.code.as_str()).collect();
         assert!(codes.contains(&"description_too_long"));
         assert!(codes.contains(&"allowed_tools_not_string"));
         assert!(codes.contains(&"compatibility_not_string"));
@@ -663,10 +644,12 @@ mod tests {
         assert!(parsed.raw_frontmatter.is_none());
         let split = split_frontmatter("# Just markdown\n");
         assert_eq!(split.body, "# Just markdown\n");
-        assert!(parsed
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "missing_frontmatter"));
+        assert!(
+            parsed
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "missing_frontmatter")
+        );
     }
 
     #[test]
@@ -683,7 +666,8 @@ mod tests {
 
     #[test]
     fn 写回补丁保留未修改的原始行与注释() {
-        let raw = "# 注释\nname: demo\ndescription: |\n  多行描述\nallowed-tools: Read\nversion: 1\n";
+        let raw =
+            "# 注释\nname: demo\ndescription: |\n  多行描述\nallowed-tools: Read\nversion: 1\n";
         let mut patch = Map::new();
         patch.insert("version".into(), Value::from(2));
         patch.insert("license".into(), Value::from("MIT"));

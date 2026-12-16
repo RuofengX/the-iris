@@ -629,12 +629,12 @@ impl Inference {
         };
 
         let mut context = ToolContext::new();
-        if let Some(scope) = &self.task_scope {
-            if let Err(error) = context.insert(scope.clone()) {
-                return DispatchResult::failed(ToolExecutionError::other(format!(
-                    "注入任务作用域失败: {error}"
-                )));
-            }
+        if let Some(scope) = &self.task_scope
+            && let Err(error) = context.insert(scope.clone())
+        {
+            return DispatchResult::failed(ToolExecutionError::other(format!(
+                "注入任务作用域失败: {error}"
+            )));
         }
         if let Some(cancel) = &self.cancel {
             context = context.with_scope(Arc::new(cancel.clone()));

@@ -545,7 +545,7 @@ async fn run_streaming(
     // guard 可变借用重叠。
     enum StreamStep {
         Cancelled,
-        Next(Option<Result<StreamResponse, A2AError>>),
+        Next(Box<Option<Result<StreamResponse, A2AError>>>),
     }
     let mut assembly = Assembly::default();
     loop {
@@ -554,17 +554,17 @@ async fn run_streaming(
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => StreamStep::Cancelled,
-                    next = stream.next() => StreamStep::Next(next),
+                    next = stream.next() => StreamStep::Next(Box::new(next)),
                 }
             }
-            None => StreamStep::Next(stream.next().await),
+            None => StreamStep::Next(Box::new(stream.next().await)),
         };
         let next = match step {
             StreamStep::Cancelled => {
                 cancel_remote(client, guard).await;
                 return Err(cancelled_error());
             }
-            StreamStep::Next(next) => next,
+            StreamStep::Next(next) => *next,
         };
         let Some(event) = next else {
             if !assembly.settled() {
@@ -1037,21 +1037,21 @@ fn reply_from_parts<'a>(
 
 /// 失败、被拒或被取消的任务转成工具错误；其余状态返回 JSON + 图片内容块。
 fn reply_output(reply: &CardReply) -> Result<ToolOutput, ToolExecutionError> {
-    if let Some(state) = &reply.state {
-        if matches!(
+    if let Some(state) = &reply.state
+        && matches!(
             state,
             TaskState::Failed | TaskState::Rejected | TaskState::Canceled
-        ) {
-            let detail = if reply.text.trim().is_empty() {
-                "无状态说明".to_string()
-            } else {
-                truncate_chars(reply.text.trim(), 1000)
-            };
-            return Err(ToolExecutionError::other(format!(
-                "A2A 任务未完成: state={}, {detail}",
-                state_name(state)
-            )));
-        }
+        )
+    {
+        let detail = if reply.text.trim().is_empty() {
+            "无状态说明".to_string()
+        } else {
+            truncate_chars(reply.text.trim(), 1000)
+        };
+        return Err(ToolExecutionError::other(format!(
+            "A2A 任务未完成: state={}, {detail}",
+            state_name(state)
+        )));
     }
 
     let mut images = Vec::new();
@@ -1228,10 +1228,11 @@ mod tests {
         }
     }
 
-    fn channel_stream() -> (
-        mpsc::UnboundedSender<Result<StreamResponse, A2AError>>,
-        BoxStream<'static, Result<StreamResponse, A2AError>>,
-    ) {
+    /// 测试服务端的流式响应：发送端与流端。
+    type EventSender = mpsc::UnboundedSender<Result<StreamResponse, A2AError>>;
+    type EventStream = BoxStream<'static, Result<StreamResponse, A2AError>>;
+
+    fn channel_stream() -> (EventSender, EventStream) {
         let (sender, receiver) = mpsc::unbounded_channel();
         let stream = futures::stream::unfold(receiver, |mut receiver| async move {
             receiver.recv().await.map(|item| (item, receiver))

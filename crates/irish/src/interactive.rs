@@ -69,7 +69,15 @@ impl IrisInput {
             .await
         });
         // 结果已经画在终端历史里，这里不需要再用。
-        let _ = tui::run(guide.label(), tui::Pending { task, updates, cancel }).await;
+        let _ = tui::run(
+            guide.label(),
+            tui::Pending {
+                task,
+                updates,
+                cancel,
+            },
+        )
+        .await;
     }
 }
 

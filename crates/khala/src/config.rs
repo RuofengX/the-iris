@@ -11,9 +11,9 @@
 
 use std::path::{Path, PathBuf};
 
+use core::config::{ConfigSources, expand_home};
 use figment::Figment;
 use figment::providers::{Env, Format, Toml};
-use core::config::{ConfigSources, expand_home};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 

@@ -195,14 +195,10 @@ impl Config {
             socket,
             db,
             include_nested: raw.include_nested.unwrap_or(false),
-            cache_ttl_ms: raw
-                .cache_ttl_ms
-                .unwrap_or(DEFAULT_CACHE_TTL_MS),
+            cache_ttl_ms: raw.cache_ttl_ms.unwrap_or(DEFAULT_CACHE_TTL_MS),
             page_size: raw.page_size.unwrap_or(DEFAULT_PAGE_SIZE),
             max_read_bytes: raw.max_read_bytes.unwrap_or(DEFAULT_MAX_READ_BYTES),
-            max_response_bytes: raw
-                .max_response_bytes
-                .unwrap_or(DEFAULT_MAX_RESPONSE_BYTES),
+            max_response_bytes: raw.max_response_bytes.unwrap_or(DEFAULT_MAX_RESPONSE_BYTES),
             max_scan_depth: raw.max_scan_depth.unwrap_or(DEFAULT_MAX_SCAN_DEPTH),
             roots,
         };
@@ -338,7 +334,7 @@ path = "~/.codex/skills"
 # 含 ~/.codex/skills/.system 下的内置技能。
 include_hidden = true
 "#
-        .to_string()
+    .to_string()
 }
 
 /// 家目录。

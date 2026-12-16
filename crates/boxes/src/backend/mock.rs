@@ -362,9 +362,7 @@ impl ContainerBackend for MockBackend {
         }
         let mut dir = None;
         let mut script = request.cmd.join(" ");
-        if request.cmd.len() >= 6
-            && request.cmd[0] == "/bin/sh"
-            && request.cmd[2].contains("boxes")
+        if request.cmd.len() >= 6 && request.cmd[0] == "/bin/sh" && request.cmd[2].contains("boxes")
         {
             dir = Some(request.cmd[4].clone());
             script = request.cmd[5].clone();

@@ -587,8 +587,8 @@ mod tests {
         use crate::test_util::TempDir;
 
         let dir = TempDir::new("podman-it");
-        let socket = std::env::var("BOXES_TEST_PODMAN_SOCKET")
-            .unwrap_or_else(|_| default_podman_socket());
+        let socket =
+            std::env::var("BOXES_TEST_PODMAN_SOCKET").unwrap_or_else(|_| default_podman_socket());
         let image = std::env::var("BOXES_TEST_IMAGE")
             .unwrap_or_else(|_| "docker.io/library/debian:12-slim".to_string());
         let config = Config {

@@ -490,9 +490,7 @@ mod tests {
             text(&result)
         );
         assert!(
-            !backend
-                .container_names()
-                .contains(&"boxes-bob".to_string()),
+            !backend.container_names().contains(&"boxes-bob".to_string()),
             "不应访问其他租户容器"
         );
 
@@ -534,10 +532,7 @@ mod tests {
             "实际: {}",
             text(&result)
         );
-        assert_eq!(
-            backend.container_names(),
-            vec!["boxes-alice", "boxes-bob"]
-        );
+        assert_eq!(backend.container_names(), vec!["boxes-alice", "boxes-bob"]);
 
         let result = call(
             &alice,

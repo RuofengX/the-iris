@@ -9,12 +9,12 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use rmcp::RoleClient;
 use rmcp::model::{
     CallToolRequestParams, ClientCapabilities, ClientConfig, ContentBlock, Implementation,
 };
 use rmcp::service::ServiceExt;
 use rmcp::transport::async_rw::AsyncRwTransport;
-use rmcp::RoleClient;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -141,10 +141,12 @@ async fn serve_与_mcp_代理的端到端冒烟() {
     .await
     .expect("Unix 套接字握手失败");
     let tools = client.peer().list_tools(None).await.unwrap();
-    assert!(tools
-        .tools
-        .iter()
-        .any(|tool| tool.name.as_ref() == "skills_list"));
+    assert!(
+        tools
+            .tools
+            .iter()
+            .any(|tool| tool.name.as_ref() == "skills_list")
+    );
     let args = json!({"source": "agents"}).as_object().unwrap().clone();
     let result = client
         .peer()
@@ -194,8 +196,7 @@ async fn serve_与_mcp_代理的端到端冒烟() {
     stdin.flush().await.unwrap();
     let response = read_line_value(&mut lines, 1).await;
     assert_eq!(
-        response["result"]["capabilities"]["extensions"]["io.modelcontextprotocol/skills"]
-            ["directoryRead"],
+        response["result"]["capabilities"]["extensions"]["io.modelcontextprotocol/skills"]["directoryRead"],
         true,
         "{response}"
     );

@@ -21,9 +21,9 @@ use rig_core::tool::{DynamicTool, ToolContext, ToolOutput};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
-use infer::{AgentRuntime, METADATA_PARENT, Shared, assemble, build_card};
 use core::config::InferAgent;
 use core::{SessionStore, TaskScope};
+use infer::{AgentRuntime, METADATA_PARENT, Shared, assemble, build_card};
 
 const AGENT: &str = "test";
 const TOKEN: &str = "t0k";
@@ -51,7 +51,10 @@ fn temp_db() -> std::path::PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|since| since.as_nanos())
         .unwrap_or_default();
-    let dir = std::env::temp_dir().join(format!("iris-infer-test-{}-{nanos}-{index}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "iris-infer-test-{}-{nanos}-{index}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&dir).expect("建临时目录");
     dir.join("infer.db")
 }
@@ -170,9 +173,7 @@ fn blocking_tool(started: Arc<Notify>) -> DynamicTool {
 fn ids_from(event: &StreamResponse) -> (String, String) {
     match event {
         StreamResponse::Task(task) => (task.id.clone(), task.context_id.clone()),
-        StreamResponse::StatusUpdate(update) => {
-            (update.task_id.clone(), update.context_id.clone())
-        }
+        StreamResponse::StatusUpdate(update) => (update.task_id.clone(), update.context_id.clone()),
         StreamResponse::ArtifactUpdate(update) => {
             (update.task_id.clone(), update.context_id.clone())
         }
@@ -353,10 +354,7 @@ async fn 请求_metadata_的父任务影响作用域深度() {
         METADATA_PARENT.to_string(),
         Value::String(parent_task.clone()),
     )]));
-    let mut stream = client
-        .send_streaming_message(&child)
-        .await
-        .expect("子任务");
+    let mut stream = client.send_streaming_message(&child).await.expect("子任务");
     let mut events = Vec::new();
     while let Some(event) = stream.next().await {
         events.push(event.expect("子任务事件"));
@@ -366,7 +364,10 @@ async fn 请求_metadata_的父任务影响作用域深度() {
 
     let child_scope = seen.lock().expect("记录锁")[1].clone();
     assert_eq!(child_scope.depth, 1);
-    assert_eq!(child_scope.parent_task_id.as_deref(), Some(parent_task.as_str()));
+    assert_eq!(
+        child_scope.parent_task_id.as_deref(),
+        Some(parent_task.as_str())
+    );
 }
 
 #[tokio::test]
@@ -580,7 +581,7 @@ async fn 取回的任务保留用户消息且不带按任务_mcp_配置() {
         .flat_map(|message| message.parts.iter().filter_map(Part::as_text))
         .collect();
     assert!(
-        texts.iter().any(|text| *text == "在吗"),
+        texts.contains(&"在吗"),
         "用户消息该在 history 里: {texts:?}"
     );
     // 按任务 MCP 配置带 token，不进 Task 的序列化结果。

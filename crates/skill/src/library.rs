@@ -106,7 +106,12 @@ pub struct FileWriteResult {
 pub fn decode_base64_content(text: &str) -> Result<Vec<u8>, ToolError> {
     base64::engine::general_purpose::STANDARD
         .decode(text.trim())
-        .map_err(|error| ToolError::new("invalid_arguments", format!("content 不是合法 base64：{error}")))
+        .map_err(|error| {
+            ToolError::new(
+                "invalid_arguments",
+                format!("content 不是合法 base64：{error}"),
+            )
+        })
 }
 
 impl Library {
@@ -166,9 +171,12 @@ impl Library {
     async fn scan_all_locked(&self) -> Result<ScanSummary, ToolError> {
         let roots = self.inner.config.roots.clone();
         let max_depth = self.inner.config.max_scan_depth;
-        let output = tokio::task::spawn_blocking(move || scanner::scan_all_roots(&roots, max_depth))
-            .await
-            .map_err(|error| ToolError::new("internal_error", format!("扫描任务失败：{error}")))?;
+        let output =
+            tokio::task::spawn_blocking(move || scanner::scan_all_roots(&roots, max_depth))
+                .await
+                .map_err(|error| {
+                    ToolError::new("internal_error", format!("扫描任务失败：{error}"))
+                })?;
         let summary = ScanSummary {
             skill_count: output.skills.len(),
             diagnostics: output.diagnostics.clone(),
@@ -276,7 +284,8 @@ impl Library {
             else {
                 continue;
             };
-            let rank = scanner::root_priority_rank(&root, root_index, self.inner.config.roots.len());
+            let rank =
+                scanner::root_priority_rank(&root, root_index, self.inner.config.roots.len());
             let dir_rel = info.dir_rel.clone();
             let dir_path = info.dir_path.clone();
             let nested = info.nested;
@@ -305,7 +314,11 @@ impl Library {
                         .inner
                         .conn
                         .call(move |conn| {
-                            Ok(index::delete_skill_by_location(conn, &root_alias, &dir_rel)?)
+                            Ok(index::delete_skill_by_location(
+                                conn,
+                                &root_alias,
+                                &dir_rel,
+                            )?)
                         })
                         .await;
                 }
@@ -360,9 +373,7 @@ impl Library {
         Ok(self
             .inner
             .conn
-            .call(move |conn| {
-                Ok(index::load_visible_skills_with_files(conn, include_nested)?)
-            })
+            .call(move |conn| Ok(index::load_visible_skills_with_files(conn, include_nested)?))
             .await?)
     }
 
@@ -449,9 +460,8 @@ impl Library {
                     Ok(None)
                 })
                 .await?;
-            return found.ok_or_else(|| {
-                ToolError::new("not_found", format!("未找到技能 {uri_str}"))
-            });
+            return found
+                .ok_or_else(|| ToolError::new("not_found", format!("未找到技能 {uri_str}")));
         }
         if let Some(name) = name_opt.map(str::trim).filter(|name| !name.is_empty()) {
             let name_owned = name.to_string();
@@ -693,8 +703,8 @@ impl Library {
         }
         let root_path = root.path.clone();
         let skill_dir = skill.dir_path.clone();
-        let (canonical_root, canonical_skill) = tokio::task::spawn_blocking(
-            move || -> Result<(PathBuf, PathBuf), ToolError> {
+        let (canonical_root, canonical_skill) =
+            tokio::task::spawn_blocking(move || -> Result<(PathBuf, PathBuf), ToolError> {
                 let canonical_root = fs::canonicalize(&root_path).map_err(|error| {
                     ToolError::new(
                         "io_error",
@@ -718,10 +728,11 @@ impl Library {
                     ));
                 }
                 Ok((canonical_root, canonical_skill))
-            },
-        )
-        .await
-        .map_err(|error| ToolError::new("internal_error", format!("路径检查失败：{error}")))??;
+            })
+            .await
+            .map_err(|error| {
+                ToolError::new("internal_error", format!("路径检查失败：{error}"))
+            })??;
         Ok((root, canonical_root, canonical_skill))
     }
 
@@ -747,7 +758,9 @@ impl Library {
         })
         .await
         .map_err(|error| ToolError::new("internal_error", format!("重扫任务失败：{error}")))?
-        .map_err(|message| ToolError::new("invalid_skill_md", format!("写入后校验失败：{message}")))?;
+        .map_err(|message| {
+            ToolError::new("invalid_skill_md", format!("写入后校验失败：{message}"))
+        })?;
         Ok(self
             .inner
             .conn
@@ -777,7 +790,9 @@ impl Library {
             ));
         }
         let content = frontmatter::render_skill_md(&name, &description, &args.extras, &args.body)
-            .map_err(|error| ToolError::new("invalid_skill_md", format!("生成 SKILL.md 失败：{error}")))?;
+            .map_err(|error| {
+            ToolError::new("invalid_skill_md", format!("生成 SKILL.md 失败：{error}"))
+        })?;
         if content.len() as u64 > self.inner.config.max_read_bytes {
             return Err(ToolError::new(
                 "too_large",
@@ -834,40 +849,49 @@ impl Library {
         let root_path = root.path.clone();
         let content_for_write = content.clone();
         let name_for_dir = name.clone();
-        let canonical_skill_dir = tokio::task::spawn_blocking(move || -> Result<PathBuf, ToolError> {
-            fs::create_dir_all(&root_path).map_err(|error| {
-                ToolError::new(
-                    "io_error",
-                    format!("创建可写根 {} 失败：{error}", root_path.display()),
-                )
-            })?;
-            let canonical_root = fs::canonicalize(&root_path).map_err(|error| {
-                ToolError::new(
-                    "io_error",
-                    format!("无法解析可写根 {}：{error}", root_path.display()),
-                )
-            })?;
-            let target = canonical_root.join(&name_for_dir);
-            match fs::symlink_metadata(&target) {
-                Ok(_) => {
+        let canonical_skill_dir =
+            tokio::task::spawn_blocking(move || -> Result<PathBuf, ToolError> {
+                fs::create_dir_all(&root_path).map_err(|error| {
+                    ToolError::new(
+                        "io_error",
+                        format!("创建可写根 {} 失败：{error}", root_path.display()),
+                    )
+                })?;
+                let canonical_root = fs::canonicalize(&root_path).map_err(|error| {
+                    ToolError::new(
+                        "io_error",
+                        format!("无法解析可写根 {}：{error}", root_path.display()),
+                    )
+                })?;
+                let target = canonical_root.join(&name_for_dir);
+                match fs::symlink_metadata(&target) {
+                    Ok(_) => {
+                        return Err(ToolError::new(
+                            "already_exists",
+                            format!("技能目录 {} 已存在", target.display()),
+                        ));
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(ToolError::new("io_error", error.to_string())),
+                }
+                fs::create_dir(&target).map_err(|error| {
+                    ToolError::new("io_error", format!("创建技能目录失败：{error}"))
+                })?;
+                if let Err(error) =
+                    atomic_write(&target.join("SKILL.md"), content_for_write.as_bytes())
+                {
+                    let _ = fs::remove_dir_all(&target);
                     return Err(ToolError::new(
-                        "already_exists",
-                        format!("技能目录 {} 已存在", target.display()),
+                        "io_error",
+                        format!("写入 SKILL.md 失败：{error}"),
                     ));
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(ToolError::new("io_error", error.to_string())),
-            }
-            fs::create_dir(&target)
-                .map_err(|error| ToolError::new("io_error", format!("创建技能目录失败：{error}")))?;
-            if let Err(error) = atomic_write(&target.join("SKILL.md"), content_for_write.as_bytes()) {
-                let _ = fs::remove_dir_all(&target);
-                return Err(ToolError::new("io_error", format!("写入 SKILL.md 失败：{error}")));
-            }
-            Ok(target)
-        })
-        .await
-        .map_err(|error| ToolError::new("internal_error", format!("创建任务失败：{error}")))??;
+                Ok(target)
+            })
+            .await
+            .map_err(|error| {
+                ToolError::new("internal_error", format!("创建任务失败：{error}"))
+            })??;
 
         let root_for_scan = root.clone();
         let name_for_scan = name.clone();
@@ -884,7 +908,9 @@ impl Library {
         })
         .await
         .map_err(|error| ToolError::new("internal_error", format!("扫描任务失败：{error}")))?
-        .map_err(|message| ToolError::new("invalid_skill_md", format!("写入后校验失败：{message}")))?;
+        .map_err(|message| {
+            ToolError::new("invalid_skill_md", format!("写入后校验失败：{message}"))
+        })?;
 
         let record = self
             .inner
@@ -1008,8 +1034,9 @@ impl Library {
                 &current_name,
             )
             .map_err(|error| ToolError::new("invalid_skill_md", error))?;
-            atomic_write(&file_path, new_content.as_bytes())
-                .map_err(|error| ToolError::new("io_error", format!("写入 SKILL.md 失败：{error}")))?;
+            atomic_write(&file_path, new_content.as_bytes()).map_err(|error| {
+                ToolError::new("io_error", format!("写入 SKILL.md 失败：{error}"))
+            })?;
             Ok(())
         })
         .await
@@ -1100,8 +1127,9 @@ impl Library {
                                 ));
                             }
                             if let Some(expected_digest) = &expected {
-                                let bytes = fs::read(&current)
-                                    .map_err(|error| ToolError::new("io_error", error.to_string()))?;
+                                let bytes = fs::read(&current).map_err(|error| {
+                                    ToolError::new("io_error", error.to_string())
+                                })?;
                                 let actual = sha256_digest(&bytes);
                                 if &actual != expected_digest {
                                     return Err(ToolError::new(
@@ -1219,9 +1247,7 @@ impl Library {
         let dir_rel = skill.dir_rel.clone();
         self.inner
             .conn
-            .call(move |conn| {
-                Ok(index::delete_skill_tree(conn, &root_alias, &dir_rel)?)
-            })
+            .call(move |conn| Ok(index::delete_skill_tree(conn, &root_alias, &dir_rel)?))
             .await?;
         Ok(skill)
     }
@@ -1258,8 +1284,8 @@ fn read_file_blocking(dir: &Path, rel: &str, limit: u64) -> Result<FileData, Too
             format!("文件 {rel} 指向技能目录外，拒绝读取"),
         ));
     }
-    let meta = fs::metadata(&canonical)
-        .map_err(|error| ToolError::new("io_error", error.to_string()))?;
+    let meta =
+        fs::metadata(&canonical).map_err(|error| ToolError::new("io_error", error.to_string()))?;
     if meta.is_dir() {
         return Err(ToolError::new("not_regular_file", format!("{rel} 是目录")));
     }
@@ -1305,10 +1331,7 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
-    let tmp = parent.join(format!(
-        ".{file_name}.tmp-{}-{unique}",
-        std::process::id()
-    ));
+    let tmp = parent.join(format!(".{file_name}.tmp-{}-{unique}", std::process::id()));
     let result = (|| -> std::io::Result<()> {
         let mut file = fs::OpenOptions::new()
             .write(true)

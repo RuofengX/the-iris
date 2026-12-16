@@ -200,10 +200,7 @@ pub fn parse(argv: &[String]) -> Result<Invocation, CliError> {
         });
     }
     if stdin_mode {
-        return Ok(Invocation::Stdin {
-            args: rest,
-            login,
-        });
+        return Ok(Invocation::Stdin { args: rest, login });
     }
     if let Some((path, args)) = rest.split_first() {
         return Ok(Invocation::Script {
@@ -364,7 +361,10 @@ mod tests {
         assert_eq!(parse_argv(&["irish", "-h"]).unwrap(), Invocation::Help);
         assert_eq!(parse_argv(&["irish", "--help"]).unwrap(), Invocation::Help);
         assert_eq!(parse_argv(&["irish", "-V"]).unwrap(), Invocation::Version);
-        assert_eq!(parse_argv(&["irish", "--version"]).unwrap(), Invocation::Version);
+        assert_eq!(
+            parse_argv(&["irish", "--version"]).unwrap(),
+            Invocation::Version
+        );
         assert!(USAGE.contains("! 问题"));
         assert!(USAGE.contains("^ 问题"));
         assert!(USAGE.contains("? ") || USAGE.contains("?        在"));
@@ -377,6 +377,9 @@ mod tests {
         assert!(parse_argv(&["irish", "--nope"]).is_err());
         assert!(parse_argv(&["irish", "-c"]).is_err(), "-c 缺命令");
         assert!(parse_argv(&["irish", "-p"]).is_err(), "-p 缺问题");
-        assert!(parse_argv(&["irish", "--local"]).is_err(), "--local 要配合 -p");
+        assert!(
+            parse_argv(&["irish", "--local"]).is_err(),
+            "--local 要配合 -p"
+        );
     }
 }

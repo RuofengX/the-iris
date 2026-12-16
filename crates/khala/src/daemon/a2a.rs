@@ -123,10 +123,12 @@ impl A2aDispatcher {
                 guard.disarm();
                 Ok(reply.into_outcome())
             }
-            Err(error) if error.cancelled => Ok(DispatchOutcome::Cancelled { usage: error.usage }),
+            Err(error) if error.cancelled => Ok(DispatchOutcome::Cancelled {
+                usage: *error.usage,
+            }),
             Err(error) => Ok(DispatchOutcome::Failed {
                 note: error.message,
-                usage: error.usage,
+                usage: *error.usage,
             }),
         }
     }
@@ -210,10 +212,13 @@ fn khala_lineage_metadata(task: &NodeTask) -> HashMap<String, Value> {
 }
 
 /// 一次 A2A 调用的失败信息；`cancelled` 表示已发过 CancelTask。
+///
+/// `usage` 用 `Box` 装：`Usage` 有一堆 `Option<u64>` 与 `Option<Cost>`，
+/// 直接内嵌会让 `Result<CardReply, CallError>` 的 `Err` 变体超过 128 字节。
 struct CallError {
     message: String,
     cancelled: bool,
-    usage: Usage,
+    usage: Box<Usage>,
 }
 
 impl CallError {
@@ -221,7 +226,7 @@ impl CallError {
         Self {
             message: message.into(),
             cancelled: false,
-            usage: Usage::default(),
+            usage: Box::default(),
         }
     }
 
@@ -229,7 +234,7 @@ impl CallError {
         Self {
             message: "已取消，A2A 任务已中断".to_string(),
             cancelled: true,
-            usage: Usage::default(),
+            usage: Box::default(),
         }
     }
 }
@@ -281,7 +286,7 @@ async fn run_streaming(
         tenant: None,
     };
     let mut stream = match wait_or_cancel(client.send_streaming_message(&request), cancel).await {
-        Waited::Value(result) => result.map_err(|error| remote_error(error))?,
+        Waited::Value(result) => result.map_err(remote_error)?,
         Waited::Cancelled => {
             cancel_remote(client, guard).await;
             return Err(CallError::cancelled());
@@ -289,21 +294,21 @@ async fn run_streaming(
     };
     enum StreamStep {
         Cancelled,
-        Next(Option<Result<StreamResponse, A2AError>>),
+        Next(Box<Option<Result<StreamResponse, A2AError>>>),
     }
     let mut assembly = Assembly::default();
     loop {
         let step = tokio::select! {
             biased;
             _ = cancel.cancelled() => StreamStep::Cancelled,
-            next = stream.next() => StreamStep::Next(next),
+            next = stream.next() => StreamStep::Next(Box::new(next)),
         };
         let next = match step {
             StreamStep::Cancelled => {
                 cancel_remote(client, guard).await;
                 return Err(CallError::cancelled());
             }
-            StreamStep::Next(next) => next,
+            StreamStep::Next(next) => *next,
         };
         let Some(event) = next else {
             if !assembly.settled() {
@@ -387,10 +392,7 @@ enum Waited<T> {
     Cancelled,
 }
 
-async fn wait_or_cancel<F: Future>(
-    future: F,
-    cancel: &core::infer::Cancel,
-) -> Waited<F::Output> {
+async fn wait_or_cancel<F: Future>(future: F, cancel: &core::infer::Cancel) -> Waited<F::Output> {
     tokio::select! {
         biased;
         _ = cancel.cancelled() => Waited::Cancelled,

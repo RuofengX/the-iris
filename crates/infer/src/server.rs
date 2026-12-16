@@ -27,11 +27,11 @@ use a2a_server::jsonrpc::jsonrpc_router;
 use a2a_server::{
     DefaultRequestHandler, InMemoryTaskStore, RequestAuthorizer, ServiceParams, StaticAgentCard,
 };
+use axum::Router;
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
-use axum::Router;
 use rig_core::tool::DynamicTool;
 use thiserror::Error;
 use tower::ServiceExt;
@@ -169,9 +169,7 @@ pub async fn build(config: &Config) -> Result<InferServer, InferError> {
         let card = build_card(spec, &base, id);
         let runtime = build_runtime(config, spec, &base, &shared).await?;
         runtimes.push(runtime);
-        if spec.default {
-            default_card = Some(card);
-        } else if default_card.is_none() {
+        if spec.default || default_card.is_none() {
             default_card = Some(card);
         }
     }
@@ -218,9 +216,7 @@ pub fn assemble(
         }
         let agent_router = Router::new()
             .nest("/jsonrpc", jsonrpc_dispatch(by_token))
-            .merge(agent_card_router(Arc::new(StaticAgentCard::new(
-                card,
-            ))));
+            .merge(agent_card_router(Arc::new(StaticAgentCard::new(card))));
         app = app.nest(&format!("/agents/{id}"), agent_router);
     }
 
