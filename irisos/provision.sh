@@ -135,6 +135,17 @@ ensure_sysusers_and_dirs() {
     fi
     log "系统用户 $IRIS_INFER_USER 已就绪"
 
+    # 共享组与 socket 目录：infer 与用户 MCP 服务都加入 iris-services。
+    if ! getent group iris-services >/dev/null 2>&1; then
+        die "iris-services 组不存在；请检查 /usr/lib/sysusers.d/iris.conf"
+    fi
+    if ! id "$IRIS_INFER_USER" | grep -q "iris-services"; then
+        usermod -aG iris-services "$IRIS_INFER_USER" || die "把 $IRIS_INFER_USER 加入 iris-services 失败"
+    fi
+    usermod -aG iris-services "$PRIMARY_USER" || die "把 $PRIMARY_USER 加入 iris-services 失败"
+    install -d -m 0775 -o root -g iris-services /run/iris/sockets
+    log "跨服务 socket 目录 /run/iris/sockets 已就绪（组 iris-services）"
+
     install -d -m 0755 -o root -g root /var/lib/iris
     chown root:root /var/lib/iris
     chmod 0755 /var/lib/iris

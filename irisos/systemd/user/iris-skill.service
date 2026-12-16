@@ -16,6 +16,8 @@ Description=irisOS skill MCP 技能服务（用户级）
 [Service]
 Type=simple
 ExecStart=/usr/bin/skill serve
+# 共享组：让系统级 infer 能通过 /run/iris 下的 0660 套接字访问。
+SupplementaryGroups=iris-services
 Restart=on-failure
 RestartSec=2
 TimeoutStopSec=15

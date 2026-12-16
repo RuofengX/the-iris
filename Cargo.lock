@@ -951,6 +951,7 @@ dependencies = [
  "http",
  "rig-core",
  "rig-memory",
+ "rig-reqwest",
  "rig-rmcp",
  "rig-sqlite",
  "rmcp",
