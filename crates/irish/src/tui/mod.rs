@@ -77,23 +77,12 @@ fn end_line(state: Option<&TaskState>) -> Option<Line<'static>> {
     ))
 }
 
-/// 界面同一时刻只有一个活跃块。块被换下时整块落进终端历史。
-#[derive(Debug, Default, PartialEq)]
-#[allow(clippy::large_enum_variant, reason = "文本块只有一个变体带数据")]
-enum Live {
-    /// 没有活跃块。忙时画等待行，闲时什么都不画。
-    #[default]
-    Idle,
-    /// 正在生成的回答文本。
-    Text(String),
-}
-
 /// 界面状态。
 struct App {
     /// 引导符标签：沙盒或本机。回答的提示符用它。
     label: String,
-    /// 当前活跃块。只有它在画布上。
-    live: Live,
+    /// 当前活跃块的文本。只有它在画布上。
+    live: Option<String>,
     /// 服务端正在干活的状态说明。
     progress: Option<String>,
     /// 服务端正在输出的思考文本（与回答分开，不拼进答案）。
@@ -111,7 +100,7 @@ impl App {
     fn new(label: &str) -> Self {
         Self {
             label: label.to_string(),
-            live: Live::Idle,
+            live: None,
             progress: None,
             reasoning: String::new(),
             flushed: Vec::new(),
@@ -127,10 +116,10 @@ impl App {
         self.dirty = true;
         match update {
             Update::Text(delta) => match &mut self.live {
-                Live::Text(buffer) => buffer.push_str(&delta),
-                _ => self.live = Live::Text(delta),
+                Some(buffer) => buffer.push_str(&delta),
+                None => self.live = Some(delta),
             },
-            Update::Replace(text) => self.live = Live::Text(text),
+            Update::Replace(text) => self.live = Some(text),
             Update::Reasoning(text) => self.reasoning = text,
             Update::Progress(text) => self.progress = Some(text),
         }
@@ -140,15 +129,13 @@ impl App {
     ///
     /// 队列由主循环取出写进终端，测试则直接看 `flushed`。
     fn flush(&mut self) {
-        let block = match std::mem::take(&mut self.live) {
-            Live::Idle => return,
-            Live::Text(text) => {
-                if text.trim().is_empty() {
-                    Vec::new()
-                } else {
-                    self.with_marker(markdown::render(&text), None)
-                }
-            }
+        let Some(text) = self.live.take() else {
+            return;
+        };
+        let block = if text.trim().is_empty() {
+            Vec::new()
+        } else {
+            self.with_marker(markdown::render(&text), None)
         };
         if !block.is_empty() {
             self.flushed.push(block);
@@ -212,9 +199,9 @@ impl App {
     /// 画布只画活跃块与进度。
     fn canvas(&self) -> Vec<Line<'static>> {
         let mut lines = match &self.live {
-            Live::Idle if self.busy => vec![self.waiting_line()],
-            Live::Idle => Vec::new(),
-            Live::Text(text) => {
+            None if self.busy => vec![self.waiting_line()],
+            None => Vec::new(),
+            Some(text) => {
                 let frame = self.busy.then(|| self.spinner());
                 if text.trim().is_empty() {
                     vec![Line::from(self.marker(frame))]
@@ -223,7 +210,7 @@ impl App {
                 }
             }
         };
-        if self.busy && !matches!(self.live, Live::Idle) {
+        if self.busy && self.live.is_some() {
             // 取消已请求、任务还没收手时，给出一行可见状态。
             if self.stopping {
                 lines.push(self.stopping_line());
@@ -261,27 +248,26 @@ impl App {
 /// 服务端工作进度的一行。
 fn progress_line(progress: &str, spinner: &str) -> Line<'static> {
     let single: String = progress.split_whitespace().collect::<Vec<_>>().join(" ");
-    let clipped: String = single.chars().take(120).collect();
     Line::from(Span::styled(
-        format!("{spinner} {clipped}"),
+        format!("{spinner} {single}"),
         Style::default().fg(Color::DarkGray),
     ))
 }
 
-/// 多行文本的最后一行（压掉空白，最多 120 字符），用作思考的预览。
+/// 多行文本的最后一行（压掉空白），用作思考的预览。
 fn tail_line(text: &str) -> Option<String> {
     let line = text
         .lines()
         .rev()
         .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
         .find(|line| !line.is_empty())?;
-    Some(line.chars().take(120).collect())
+    Some(line)
 }
 
 /// 持有终端原始模式，离开作用域就还原。
 ///
-/// 每一轮 AI 回答开始前 `enter`（resume），结束后 `leave`（suspend）；
-/// 中途出错或 panic 也能靠 Drop 还原，不会把 shell 的终端留在原始模式。
+/// 每一轮 AI 回答开始前 `enter`，结束时随作用域 drop 还原；中途出错或 panic
+/// 也能靠 Drop 还原，不会把 shell 的终端留在原始模式。
 struct Screen;
 
 impl Screen {
@@ -290,9 +276,6 @@ impl Screen {
         enable_raw_mode()?;
         Ok(Self)
     }
-
-    /// 还原终端。
-    fn leave(self) {}
 }
 
 impl Drop for Screen {
@@ -341,12 +324,10 @@ pub async fn run(label: &str, pending: Pending) -> Outcome {
     let mut app = App::new(label);
     app.busy = true;
     // 终端不支持内联视口（读不到光标位置）时不画界面，直接等结果。
-    let Ok((screen, mut terminal)) = setup() else {
+    let Ok((_screen, mut terminal)) = setup() else {
         return plain(task, updates).await;
     };
-    let outcome = drive(&mut app, &mut terminal, task, &mut updates, &cancel).await;
-    screen.leave();
-    outcome
+    drive(&mut app, &mut terminal, task, &mut updates, &cancel).await
 }
 
 /// 主循环：收更新、画帧、听取消键，直到后台任务结束。
@@ -601,10 +582,10 @@ mod tests {
         let mut app = busy_app("本机");
         app.apply(Update::Text("先看".into()));
         app.apply(Update::Text("磁盘".into()));
-        assert_eq!(app.live, Live::Text("先看磁盘".into()));
+        assert_eq!(app.live.as_deref(), Some("先看磁盘"));
 
         app.apply(Update::Replace("换了一段".into()));
-        assert_eq!(app.live, Live::Text("换了一段".into()));
+        assert_eq!(app.live.as_deref(), Some("换了一段"));
         let canvas = draw_text(&app);
         assert!(canvas.contains("换了一段"), "实际: {canvas}");
         assert!(!canvas.contains("磁盘"), "实际: {canvas}");
@@ -631,7 +612,7 @@ mod tests {
 
         // 回答开始后，思考不掺进回答文本。
         app.apply(Update::Text("磁盘够用".into()));
-        assert_eq!(app.live, Live::Text("磁盘够用".into()));
+        assert_eq!(app.live.as_deref(), Some("磁盘够用"));
         let lines = plain(&app.canvas());
         assert!(lines[0].contains("磁盘够用"), "实际: {lines:?}");
         assert!(!lines.concat().contains("思考"), "实际: {lines:?}");
@@ -673,7 +654,7 @@ mod tests {
         let blocks = history(&app);
         assert_eq!(blocks.len(), 1, "实际: {blocks:?}");
         assert!(blocks[0][0].contains("说到一半"), "实际: {:?}", blocks[0]);
-        assert_eq!(app.live, Live::Idle);
+        assert_eq!(app.live, None);
         assert!(!app.busy);
     }
 

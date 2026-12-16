@@ -5,14 +5,7 @@
 //! 位置参数、`-` 与 `--` 结束选项。clap 面向 GNU 选项风格，这些语义逐个绕开
 //! 反而比一个只走一遍参数的小函数难懂。
 
-use thiserror::Error;
-
 use crate::route::Guide;
-
-/// 解析失败。
-#[derive(Debug, Error)]
-#[error("{0}")]
-pub struct CliError(String);
 
 /// 这次启动要干什么。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,7 +88,7 @@ pub const USAGE: &str = "用法：\n\
   -V, --version 看版本\n";
 
 /// 解析命令行。`argv[0]` 可以是 `-irish`（登录壳叫法）。
-pub fn parse(argv: &[String]) -> Result<Invocation, CliError> {
+pub fn parse(argv: &[String]) -> Result<Invocation, String> {
     let argv0 = argv.first().map(String::as_str).unwrap_or("irish");
     let mut login = argv0.starts_with('-');
     let mut print = false;
@@ -103,7 +96,6 @@ pub fn parse(argv: &[String]) -> Result<Invocation, CliError> {
     let mut help = false;
     let mut version = false;
     let mut stdin_mode = false;
-    let mut interactive_flag = false;
     let mut command: Option<String> = None;
     let mut rest: Vec<String> = Vec::new();
 
@@ -122,9 +114,9 @@ pub fn parse(argv: &[String]) -> Result<Invocation, CliError> {
                 "local" => local = true,
                 "help" => help = true,
                 "version" => version = true,
-                "interactive" => interactive_flag = true,
+                "interactive" => {}
                 "stdin" => stdin_mode = true,
-                other => return Err(CliError(format!("不认识的选项：--{other}"))),
+                other => return Err(format!("不认识的选项：--{other}")),
             }
             index += 1;
             continue;
@@ -134,7 +126,7 @@ pub fn parse(argv: &[String]) -> Result<Invocation, CliError> {
             while let Some(flag) = chars.next() {
                 match flag {
                     'l' => login = true,
-                    'i' => interactive_flag = true,
+                    'i' => {}
                     's' => stdin_mode = true,
                     'p' => print = true,
                     'h' => help = true,
@@ -146,14 +138,14 @@ pub fn parse(argv: &[String]) -> Result<Invocation, CliError> {
                             index += 1;
                             argv.get(index)
                                 .cloned()
-                                .ok_or_else(|| CliError("-c 后面缺命令".into()))?
+                                .ok_or_else(|| "-c 后面缺命令".to_string())?
                         } else {
                             tail
                         };
                         command = Some(value);
                         break;
                     }
-                    other => return Err(CliError(format!("不认识的选项：-{other}"))),
+                    other => return Err(format!("不认识的选项：-{other}")),
                 }
             }
             index += 1;
@@ -179,7 +171,7 @@ pub fn parse(argv: &[String]) -> Result<Invocation, CliError> {
         let prompt = rest.join(" ");
         let prompt = prompt.trim();
         if prompt.is_empty() {
-            return Err(CliError("-p 后面缺问题，例如 irish -p 看下磁盘".into()));
+            return Err("-p 后面缺问题，例如 irish -p 看下磁盘".into());
         }
         return Ok(Invocation::Ask {
             prompt: prompt.to_string(),
@@ -187,7 +179,7 @@ pub fn parse(argv: &[String]) -> Result<Invocation, CliError> {
         });
     }
     if local {
-        return Err(CliError("--local 只和 -p 一起用".into()));
+        return Err("--local 只和 -p 一起用".into());
     }
     if let Some(command) = command {
         let mut rest = rest.into_iter();
@@ -211,7 +203,6 @@ pub fn parse(argv: &[String]) -> Result<Invocation, CliError> {
     }
     // `-i` 在这里与不带参数的交互壳没有区别；stdin 不是终端时由调用方
     // 退回读标准输入，不会进入 AI 输入层。
-    let _ = interactive_flag;
     Ok(Invocation::Interactive { login })
 }
 
@@ -219,7 +210,7 @@ pub fn parse(argv: &[String]) -> Result<Invocation, CliError> {
 mod tests {
     use super::*;
 
-    fn parse_argv(argv: &[&str]) -> Result<Invocation, CliError> {
+    fn parse_argv(argv: &[&str]) -> Result<Invocation, String> {
         let owned: Vec<String> = argv.iter().map(|arg| (*arg).to_string()).collect();
         parse(&owned)
     }

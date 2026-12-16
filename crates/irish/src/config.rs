@@ -10,17 +10,11 @@
 
 use core::config::from_env;
 use serde::Deserialize;
-use thiserror::Error;
 
 use crate::route::Mode;
 
 /// 环境变量前缀。
 const PREFIX: &str = "IRIS_IRISH__";
-
-/// 读配置失败。
-#[derive(Debug, Error)]
-#[error("读配置失败：{0}")]
-pub struct ConfigError(String);
 
 /// irish 的配置。
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -86,8 +80,8 @@ impl Endpoint {
 
 impl Config {
     /// 从 `IRIS_IRISH__*` 环境变量读配置。没设的键用默认值。
-    pub fn load() -> Result<Self, ConfigError> {
-        from_env(PREFIX, &[]).map_err(|error| ConfigError(error.to_string()))
+    pub fn load() -> Result<Self, core::config::ConfigError> {
+        from_env(PREFIX, &[])
     }
 }
 

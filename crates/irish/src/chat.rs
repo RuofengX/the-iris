@@ -5,37 +5,26 @@
 //! 并把流里的增量交给界面，以及 Ctrl-C 时向远端发 `CancelTask`。
 //!
 //! 协议客户端、传输协商、SSE 与鉴权全部复用官方 SDK：`AgentCardResolver` 取卡片，
-//! `A2AClientFactory::create_from_card` 协商接口，`AuthInterceptor::bearer` 加鉴权，
-//! `send_streaming_message` / `send_message` / `get_task` / `cancel_task` 是官方方法。
+//! 鉴权与接口协商走 [`core::a2a::client_from_card`]，流式/非流式收敛与取消守护复用
+//! [`core::a2a::call`]，事件累积（artifact 合并、答案取舍、思考分离）复用
+//! [`core::a2a::Assembly`]；这里只把事件折成界面的增量与最终回答。
 //!
-//! 为什么不复用 `core::tool::a2a`：那边是给模型用的「卡片即工具」，一次
-//! 调用结束后才把结果拼成一个 `ToolOutput`，中间过程不对外暴露，也没有
-//! 「继续同一对话」外的流式界面语义；irish 要的是把增量文本实时画到终端、按
-//! Ctrl-C 后立刻回到提示符。两边共用同一个官方客户端，只是用途不同。
+//! 不复用 `core::tool::a2a`：那边是给模型用的「卡片即工具」，一次调用结束后才把
+//! 结果拼成一个 `ToolOutput`，中间过程不对外暴露，也没有「继续同一对话」外的流式
+//! 界面语义；irish 要的是把增量文本实时画到终端、按 Ctrl-C 后立刻回到提示符。
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
 
-use ::a2a::{
-    A2AError, AgentCard, Artifact, CancelTaskRequest, GetTaskRequest, Message, Part, PartContent,
-    Role, SendMessageConfiguration, SendMessageRequest, SendMessageResponse, StreamResponse, Task,
-    TaskState,
-};
+use ::a2a::{A2AError, AgentCard, Message, Part, Role, StreamResponse, TaskState, TaskStatus};
 use a2a_client::agent_card::AgentCardResolver;
-use a2a_client::auth::AuthInterceptor;
-use a2a_client::{A2AClient, A2AClientFactory, Transport};
+use a2a_client::{A2AClient, Transport};
 use core::Cancel;
-use futures::StreamExt;
+use core::a2a::{Assembly, Call, client_from_card};
 use thiserror::Error;
 
 use crate::config::{A2a, Endpoint};
 use crate::route::Guide;
-
-/// 非流式卡片轮询间隔。
-const POLL_INTERVAL: Duration = Duration::from_millis(300);
-/// 取消时等 `CancelTask` 这个管理 RPC 的上限；不是任务执行超时。
-const CANCEL_TASK_GRACE: Duration = Duration::from_secs(2);
 
 /// 聊天出错。
 #[derive(Debug, Error)]
@@ -151,21 +140,31 @@ impl Chat {
         }
         let session = self.sessions.get_mut(&guide).expect("刚确认过会话存在");
         let client = Arc::clone(&session.client);
-        let mut guard = CancelGuard::new(Arc::clone(&client));
-        let result = if session.streaming {
-            stream_turn(&client, session, text, cancel, &mut guard, &mut on).await
-        } else {
-            poll_turn(&client, session, text, cancel, &mut guard, &mut on).await
-        };
-        match result {
-            Ok(turn) => {
-                guard.disarm();
-                session.context_id = turn.context_id.clone();
-                session.task_id = turn.continuation();
-                Ok(turn)
-            }
-            Err(error) => Err(error),
+        let streaming = session.streaming;
+        let call = Call::new(build_message(session, text))
+            .streaming(streaming)
+            .cancel(cancel.clone());
+        let mut emitter = Emitter::new(streaming, &mut on);
+        let reply = core::a2a::call(&client, call, |event| emitter.apply(event))
+            .await
+            .map_err(call_error)?;
+        let text = reply.text();
+        if reply.reasoning != emitter.emitted_reasoning {
+            (emitter.on)(Update::Reasoning(reply.reasoning.clone()));
         }
+        if text != emitter.emitted {
+            (emitter.on)(Update::Replace(text.clone()));
+        }
+        let turn = Turn {
+            text,
+            reasoning: reply.reasoning,
+            state: reply.state,
+            context_id: reply.context_id,
+            task_id: reply.task_id,
+        };
+        session.context_id = turn.context_id.clone();
+        session.task_id = turn.continuation();
+        Ok(turn)
     }
 }
 
@@ -173,159 +172,24 @@ impl Chat {
 async fn connect(guide: Guide, endpoint: &Endpoint, cancel: &Cancel) -> Result<Session, ChatError> {
     let url = endpoint.url().ok_or(ChatError::MissingUrl { guide })?;
     let resolver = AgentCardResolver::new(None);
-    let card: AgentCard = match wait_or_cancel(resolver.resolve(url), cancel).await {
-        Waited::Value(result) => result.map_err(remote)?,
-        Waited::Cancelled => return Err(ChatError::Cancelled),
-    };
+    let card: AgentCard = cancel
+        .run_until_cancelled(resolver.resolve(url))
+        .await
+        .ok_or(ChatError::Cancelled)?
+        .map_err(remote)?;
     let streaming = card.capabilities.streaming == Some(true);
-    let mut factory = A2AClientFactory::builder();
-    if let Some(token) = endpoint.token() {
-        factory = factory.with_interceptor(Arc::new(AuthInterceptor::bearer(token)));
-    }
-    let client = match wait_or_cancel(factory.build().create_from_card(&card), cancel).await {
-        Waited::Value(result) => result.map_err(remote)?,
-        Waited::Cancelled => return Err(ChatError::Cancelled),
-    };
+    let token = endpoint.token();
+    let client = cancel
+        .run_until_cancelled(client_from_card(&card, token.as_deref()))
+        .await
+        .ok_or(ChatError::Cancelled)?
+        .map_err(remote)?;
     Ok(Session {
         client: Arc::new(client),
         streaming,
         context_id: None,
         task_id: None,
     })
-}
-
-/// 流式路径：消费 SSE 事件，拿到 task_id 后登记取消守护。
-async fn stream_turn<F>(
-    client: &Arc<A2AClient<Box<dyn Transport>>>,
-    session: &Session,
-    text: &str,
-    cancel: &Cancel,
-    guard: &mut CancelGuard,
-    on: &mut F,
-) -> Result<Turn, ChatError>
-where
-    F: FnMut(Update) + Send,
-{
-    let request = SendMessageRequest {
-        message: build_message(session, text),
-        configuration: None,
-        metadata: None,
-        tenant: None,
-    };
-    let mut stream = match wait_or_cancel(client.send_streaming_message(&request), cancel).await {
-        Waited::Value(result) => result.map_err(remote)?,
-        Waited::Cancelled => {
-            cancel_remote(client, guard).await;
-            return Err(ChatError::Cancelled);
-        }
-    };
-
-    // 先把等待结果落到枚举里，离开 select 之后再处理取消，避开 stream
-    // 借用与 guard 可变借用重叠。
-    enum Step {
-        Cancelled,
-        Next(Box<Option<Result<StreamResponse, A2AError>>>),
-    }
-
-    let mut assembly = Assembly::default();
-    loop {
-        let step = tokio::select! {
-            biased;
-            () = cancel.cancelled() => Step::Cancelled,
-            next = stream.next() => Step::Next(Box::new(next)),
-        };
-        let next = match step {
-            Step::Cancelled => {
-                cancel_remote(client, guard).await;
-                return Err(ChatError::Cancelled);
-            }
-            Step::Next(next) => *next,
-        };
-        let Some(event) = next else {
-            if !assembly.settled() {
-                return Err(ChatError::Remote(
-                    "A2A 流在任务结束前中止（连接断开或被拒绝）".into(),
-                ));
-            }
-            break;
-        };
-        let event = event.map_err(remote)?;
-        let task_id = event_task_id(&event);
-        assembly.apply(event, on);
-        if let Some(task_id) = task_id.or_else(|| assembly.task_id.clone()) {
-            guard.arm(task_id);
-        }
-        if assembly.settled() {
-            break;
-        }
-    }
-    Ok(assembly.finish(on))
-}
-
-/// 非流式路径：`returnImmediately=true` 先拿 task_id，再轮询 `GetTask`。
-async fn poll_turn<F>(
-    client: &Arc<A2AClient<Box<dyn Transport>>>,
-    session: &Session,
-    text: &str,
-    cancel: &Cancel,
-    guard: &mut CancelGuard,
-    on: &mut F,
-) -> Result<Turn, ChatError>
-where
-    F: FnMut(Update) + Send,
-{
-    let request = SendMessageRequest {
-        message: build_message(session, text),
-        configuration: Some(SendMessageConfiguration {
-            accepted_output_modes: None,
-            task_push_notification_config: None,
-            history_length: None,
-            return_immediately: Some(true),
-        }),
-        metadata: None,
-        tenant: None,
-    };
-    let response = match wait_or_cancel(client.send_message(&request), cancel).await {
-        Waited::Value(result) => result.map_err(remote)?,
-        Waited::Cancelled => {
-            cancel_remote(client, guard).await;
-            return Err(ChatError::Cancelled);
-        }
-    };
-    let mut task = match response {
-        SendMessageResponse::Message(message) => {
-            let mut assembly = Assembly::default();
-            assembly.apply(StreamResponse::Message(message), on);
-            return Ok(assembly.finish(on));
-        }
-        SendMessageResponse::Task(task) => task,
-    };
-    let mut assembly = Assembly::default();
-    loop {
-        let id = task.id.clone();
-        guard.arm(id.clone());
-        assembly.apply_task(task, on);
-        if assembly.settled() {
-            break;
-        }
-        if sleep_or_cancel(POLL_INTERVAL, cancel).await {
-            cancel_remote(client, guard).await;
-            return Err(ChatError::Cancelled);
-        }
-        let get = GetTaskRequest {
-            id,
-            history_length: None,
-            tenant: None,
-        };
-        task = match wait_or_cancel(client.get_task(&get), cancel).await {
-            Waited::Value(result) => result.map_err(remote)?,
-            Waited::Cancelled => {
-                cancel_remote(client, guard).await;
-                return Err(ChatError::Cancelled);
-            }
-        };
-    }
-    Ok(assembly.finish(on))
 }
 
 fn build_message(session: &Session, text: &str) -> Message {
@@ -339,337 +203,104 @@ fn remote(error: A2AError) -> ChatError {
     ChatError::Remote(format!("{}（code {}）", error.message, error.code))
 }
 
-enum Waited<T> {
-    Value(T),
-    Cancelled,
-}
-
-async fn wait_or_cancel<F: Future>(future: F, cancel: &Cancel) -> Waited<F::Output> {
-    tokio::select! {
-        biased;
-        () = cancel.cancelled() => Waited::Cancelled,
-        value = future => Waited::Value(value),
-    }
-}
-
-/// 睡一会；被取消时返回 `true`。
-async fn sleep_or_cancel(duration: Duration, cancel: &Cancel) -> bool {
-    tokio::select! {
-        biased;
-        () = cancel.cancelled() => true,
-        () = tokio::time::sleep(duration) => false,
-    }
-}
-
-/// 取消守护：聊天 future 被 drop 时尽力发 `CancelTask`。
-struct CancelGuard {
-    client: Arc<A2AClient<Box<dyn Transport>>>,
-    task_id: Option<String>,
-    armed: bool,
-}
-
-impl CancelGuard {
-    fn new(client: Arc<A2AClient<Box<dyn Transport>>>) -> Self {
-        Self {
-            client,
-            task_id: None,
-            armed: true,
+fn call_error(error: core::a2a::CallError) -> ChatError {
+    match error {
+        core::a2a::CallError::Cancelled => ChatError::Cancelled,
+        core::a2a::CallError::Remote(error) => remote(error),
+        core::a2a::CallError::Incomplete => {
+            ChatError::Remote("A2A 流在任务结束前中止（连接断开或被拒绝）".into())
         }
     }
-
-    fn arm(&mut self, task_id: String) {
-        self.task_id = Some(task_id);
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
 }
 
-impl Drop for CancelGuard {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        let Some(task_id) = self.task_id.take() else {
-            return;
-        };
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        let client = Arc::clone(&self.client);
-        handle.spawn(async move {
-            let request = CancelTaskRequest {
-                id: task_id,
-                metadata: None,
-                tenant: None,
-            };
-            let _ = client.cancel_task(&request).await;
-        });
-    }
-}
-
-/// 显式向远端发 `CancelTask`（幂等），有界等完就返回；Drop guard 不再重发。
-async fn cancel_remote(client: &Arc<A2AClient<Box<dyn Transport>>>, guard: &mut CancelGuard) {
-    let Some(task_id) = guard.task_id.take() else {
-        guard.disarm();
-        return;
-    };
-    guard.disarm();
-    let client = Arc::clone(client);
-    let request = CancelTaskRequest {
-        id: task_id,
-        metadata: None,
-        tenant: None,
-    };
-    let task = tokio::spawn(async move {
-        let _ = client.cancel_task(&request).await;
-    });
-    let _ = tokio::time::timeout(CANCEL_TASK_GRACE, task).await;
-}
-
-/// 从流事件里取 task_id（直接回复的 Message 可能没有）。
-fn event_task_id(event: &StreamResponse) -> Option<String> {
-    match event {
-        StreamResponse::Task(task) => Some(task.id.clone()),
-        StreamResponse::StatusUpdate(update) => Some(update.task_id.clone()),
-        StreamResponse::ArtifactUpdate(update) => Some(update.task_id.clone()),
-        StreamResponse::Message(message) => message.task_id.clone(),
-    }
-}
-
-/// 是否已经到了可以收尾的状态：终态，或者服务端在等调用方输入/鉴权。
-fn settled_state(state: &TaskState) -> bool {
-    state.is_terminal() || matches!(state, TaskState::InputRequired | TaskState::AuthRequired)
-}
-
-/// 推理侧放思考的 artifact id。
+/// 把调用助手交出来的事件折成界面增量，并记住已经发出去的内容。
 ///
-/// infer 把正文放在 `response`，思考放在 `reasoning`；思考不算答案正文
-/// （与 `core::tool::a2a` 的 `split_reasoning` 同一约定）。
-const REASONING_ARTIFACT: &str = "reasoning";
-
-/// 把流式事件累积成最终回答。
-///
-/// 文本取舍与 `core::tool::a2a` 的工具回复一致：直接 `Message` 优先；
-/// 否则完成状态或没有状态消息时用 artifact 文本；再否则用状态消息；
-/// 都没有就用工作过程里的进度文本。`reasoning` artifact 的文本单独走
-/// 思考通道（[`Update::Reasoning`] 与 [`Turn::reasoning`]），不拼进答案。
-#[derive(Default)]
-struct Assembly {
-    task_id: Option<String>,
-    context_id: Option<String>,
-    state: Option<TaskState>,
-    progress: String,
-    status_message: Option<String>,
-    artifacts: Vec<(String, String)>,
-    message_text: Option<String>,
+/// 事件累积用 [`Assembly`]：artifact 合并、答案取舍与思考分离都和
+/// [`core::a2a::call`] 的最终回答同一套规则；这里只把它折成界面增量。
+struct Emitter<'a, F> {
+    on: &'a mut F,
+    /// 卡片支持流式：内容来自增量事件。
+    streaming: bool,
+    assembly: Assembly,
     /// 已经通过 [`Update::Text`] 发出去的那段回答文本。
     emitted: String,
     /// 已经通过 [`Update::Reasoning`] 发出去的思考文本。
     emitted_reasoning: String,
-    /// 本轮是否收到过增量的 `ArtifactUpdate`。
-    saw_artifact_update: bool,
 }
 
-impl Assembly {
+impl<F: FnMut(Update)> Emitter<'_, F> {
+    fn new(streaming: bool, on: &mut F) -> Emitter<'_, F> {
+        Emitter {
+            on,
+            streaming,
+            assembly: Assembly::default(),
+            emitted: String::new(),
+            emitted_reasoning: String::new(),
+        }
+    }
+
     /// 吃进一个流事件，把能显示的增量发出去。
-    fn apply<F: FnMut(Update)>(&mut self, event: StreamResponse, on: &mut F) {
+    fn apply(&mut self, event: &StreamResponse) {
         match event {
-            StreamResponse::Task(task) => self.apply_stream_task(task, on),
-            StreamResponse::Message(message) => {
-                if let Some(task_id) = message.task_id.clone() {
-                    self.task_id = Some(task_id);
+            StreamResponse::Task(task) => {
+                self.progress(&task.status);
+                // 流式路径的内容来自增量事件：任务快照只是服务端当前状态，可能
+                // 带上一轮的旧 artifact，不能当本轮的输出。非流式路径轮询到的
+                // 任务才是内容来源。
+                if self.streaming {
+                    return;
                 }
-                if let Some(context_id) = message.context_id.clone() {
-                    self.context_id = Some(context_id);
-                }
-                self.message_text = Some(text_of(&message.parts));
-                self.emit_stream(on);
             }
-            StreamResponse::StatusUpdate(update) => {
-                self.task_id = Some(update.task_id);
-                self.context_id = Some(update.context_id);
-                let message = update.status.message.as_ref().map(|m| text_of(&m.parts));
-                self.note(update.status.state, message, on);
-            }
-            StreamResponse::ArtifactUpdate(update) => {
-                self.saw_artifact_update = true;
-                self.task_id = Some(update.task_id);
-                self.context_id = Some(update.context_id);
-                merge_artifact(
-                    &mut self.artifacts,
-                    update.artifact,
-                    update.append.unwrap_or(false),
-                );
-                self.emit_stream(on);
-            }
+            StreamResponse::StatusUpdate(update) => self.progress(&update.status),
+            _ => {}
         }
+        self.assembly.apply(event);
+        self.emit();
     }
 
-    /// 流式路径收到任务快照：只认状态与标识。
-    ///
-    /// 快照里的 `artifacts` 来自任务库，可能是上一轮或上一步已经完成的内容；
-    /// 已经流出去的文本不能被它覆盖（取消时尤其如此），所以只有在本轮还没
-    /// 收到过 ArtifactUpdate、也还没输出过回答、并且快照已经是 `Completed`
-    /// （服务端只发快照不发增量时才靠它拿答案）时，才用它的 artifacts。
-    fn apply_stream_task<F: FnMut(Update)>(&mut self, task: Task, on: &mut F) {
-        let completed = task.status.state == TaskState::Completed;
-        let snapshot_artifacts = task.artifacts.unwrap_or_default();
-        self.task_id = Some(task.id);
-        self.context_id = Some(task.context_id);
-        let message = task.status.message.as_ref().map(|m| text_of(&m.parts));
-        self.note(task.status.state, message, on);
-        if completed && self.emitted.is_empty() && !self.saw_artifact_update {
-            self.artifacts = snapshot_artifacts
-                .iter()
-                .map(|artifact| (artifact.artifact_id.clone(), text_of(&artifact.parts)))
-                .collect();
+    /// 工作态的消息当进度；其它状态的消息进最终文本（由 [`Assembly`] 给出）。
+    fn progress(&mut self, status: &TaskStatus) {
+        if !matches!(status.state, TaskState::Working | TaskState::Submitted) {
+            return;
         }
-        self.emit_stream(on);
-    }
-
-    /// 吃进非流式路径的任务快照（轮询结果）：artifacts 是最新的权威状态。
-    fn apply_task<F: FnMut(Update)>(&mut self, task: Task, on: &mut F) {
-        self.task_id = Some(task.id);
-        self.context_id = Some(task.context_id);
-        self.artifacts = task
-            .artifacts
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .map(|artifact| (artifact.artifact_id.clone(), text_of(&artifact.parts)))
-            .collect();
-        let message = task.status.message.as_ref().map(|m| text_of(&m.parts));
-        self.note(task.status.state, message, on);
-        self.emit_stream(on);
-    }
-
-    /// 记下状态；工作态的消息当进度，其它状态的消息当最终说明。
-    fn note<F: FnMut(Update)>(&mut self, state: TaskState, message: Option<String>, on: &mut F) {
-        self.state = Some(state.clone());
-        let Some(text) = message.filter(|text| !text.trim().is_empty()) else {
+        let Some(message) = &status.message else {
             return;
         };
-        if matches!(state, TaskState::Working | TaskState::Submitted) {
-            self.progress.push_str(&text);
-            on(Update::Progress(text));
-        } else {
-            self.status_message = Some(text);
+        let text = parts_text(&message.parts);
+        if !text.trim().is_empty() {
+            (self.on)(Update::Progress(text));
         }
-    }
-
-    /// 本轮的回答文本：直接 `Message` 优先，否则非思考 artifact 的文本。
-    fn answer_text(&self) -> String {
-        if let Some(message) = &self.message_text {
-            return message.clone();
-        }
-        self.artifacts_text()
-    }
-
-    /// 非 `reasoning` artifact 的文本，按 artifact 顺序换行拼接。
-    fn artifacts_text(&self) -> String {
-        self.artifacts
-            .iter()
-            .filter(|(id, _)| id != REASONING_ARTIFACT)
-            .map(|(_, text)| text.as_str())
-            .filter(|text| !text.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    /// 思考通道的文本：只取 `reasoning` artifact。
-    fn reasoning_text(&self) -> String {
-        self.artifacts
-            .iter()
-            .filter(|(id, _)| id == REASONING_ARTIFACT)
-            .map(|(_, text)| text.as_str())
-            .filter(|text| !text.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n")
     }
 
     /// 把当前文本与已发出的对比：思考走独立的 [`Update::Reasoning`]，
     /// 回答走增量或整段替换。
-    fn emit_stream<F: FnMut(Update)>(&mut self, on: &mut F) {
-        let reasoning = self.reasoning_text();
-        if reasoning != self.emitted_reasoning {
-            on(Update::Reasoning(reasoning.clone()));
-            self.emitted_reasoning = reasoning;
+    fn emit(&mut self) {
+        let reply = self.assembly.current();
+        let current = reply.text();
+        if reply.reasoning != self.emitted_reasoning {
+            (self.on)(Update::Reasoning(reply.reasoning.clone()));
+            self.emitted_reasoning = reply.reasoning;
         }
-        let current = self.answer_text();
         if current == self.emitted {
             return;
         }
         match current.strip_prefix(&self.emitted) {
             Some(delta) => {
                 if !delta.is_empty() {
-                    on(Update::Text(delta.to_string()));
+                    (self.on)(Update::Text(delta.to_string()));
                 }
             }
-            None => on(Update::Replace(current.clone())),
+            None => (self.on)(Update::Replace(current.clone())),
         }
         self.emitted = current;
     }
-
-    /// 收尾时的最终文本。
-    fn final_text(&self) -> String {
-        if let Some(message) = &self.message_text {
-            return message.clone();
-        }
-        let artifacts = self.artifacts_text();
-        let completed = self.state == Some(TaskState::Completed);
-        if (completed || self.status_message.is_none()) && !artifacts.is_empty() {
-            return artifacts;
-        }
-        if let Some(message) = &self.status_message {
-            return message.clone();
-        }
-        self.progress.clone()
-    }
-
-    fn settled(&self) -> bool {
-        self.message_text.is_some() || self.state.as_ref().is_some_and(settled_state)
-    }
-
-    /// 收尾：必要的话把最终文本作为整段替换补发一次。
-    fn finish<F: FnMut(Update)>(self, on: &mut F) -> Turn {
-        let text = self.final_text();
-        if text != self.emitted {
-            on(Update::Replace(text.clone()));
-        }
-        let reasoning = self.reasoning_text();
-        Turn {
-            text,
-            reasoning,
-            state: self.state,
-            context_id: self.context_id,
-            task_id: self.task_id,
-        }
-    }
 }
 
-/// 按 `append` 合并 artifact 的文本。
-fn merge_artifact(artifacts: &mut Vec<(String, String)>, artifact: Artifact, append: bool) {
-    let text = text_of(&artifact.parts);
-    match artifacts
-        .iter_mut()
-        .find(|(id, _)| *id == artifact.artifact_id)
-    {
-        Some((_, existing)) if append => existing.push_str(&text),
-        Some((_, existing)) => *existing = text,
-        None => artifacts.push((artifact.artifact_id, text)),
-    }
-}
-
-/// 只取文本 part，多条之间换行。
-fn text_of(parts: &[Part]) -> String {
+/// 消息里的全部文本片段，多条之间换行。
+fn parts_text(parts: &[Part]) -> String {
     parts
         .iter()
-        .filter_map(|part| match &part.content {
-            PartContent::Text(text) => Some(text.as_str()),
-            _ => None,
-        })
+        .filter_map(Part::as_text)
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -681,7 +312,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use ::a2a::{
-        AgentCapabilities, AgentInterface, Artifact, TRANSPORT_PROTOCOL_JSONRPC,
+        AgentCapabilities, AgentInterface, Artifact, TRANSPORT_PROTOCOL_JSONRPC, Task,
         TaskArtifactUpdateEvent, TaskStatus, TaskStatusUpdateEvent,
     };
     use a2a_server::agent_card::agent_card_router;

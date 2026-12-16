@@ -253,10 +253,9 @@ fn check_defaults(agents: &[InferAgent]) -> Result<(), InferError> {
     Ok(())
 }
 
-/// 校验智能体 id：小写字母、数字与连字符，不能为空或超长。
+/// 校验智能体 id：小写字母、数字与连字符，不能为空。
 fn validate_agent_id(id: &str) -> Result<(), InferError> {
     let valid = !id.is_empty()
-        && id.len() <= 48
         && id
             .chars()
             .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
@@ -442,7 +441,9 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
 }
 
 /// 解析 `Bearer <token>`，scheme 不区分大小写。
-fn parse_bearer(header: &str) -> Option<&str> {
+///
+/// 路由分发与执行器认主体都走这一个解析。
+pub(crate) fn parse_bearer(header: &str) -> Option<&str> {
     let (scheme, token) = header.split_once(' ')?;
     if !scheme.eq_ignore_ascii_case("bearer") {
         return None;

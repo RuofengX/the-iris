@@ -16,8 +16,7 @@
 //! - 取消：`CancelTask` 置位 `Cancel`，推理在下一个检查点收手，上下文
 //!   照常写回。取消时不拿旧的已完成 step 覆盖已经流出的半截答案。
 //! - 流式事件：文本与思考的分片各走一个 artifact，结束时用完整答案替换
-//!   文本 artifact（`append=false`），再发终态。队列满时丢弃分片，最终
-//!   答案总是完整发送。
+//!   文本 artifact（`append=false`），再发终态。
 //! - 持久化：会话上下文（`Context`）在接收提示时先存一次，每个完成的 step
 //!   之后再存一次，任务结束时再存一次；保存都在同一个后台任务里串行执行。
 //!   所以进行中的消息不丢：进程被杀后重新打开同一个 `contextId`，上下文里有
@@ -67,9 +66,6 @@ const TEXT_ARTIFACT: &str = "response";
 
 /// 思考过程的 artifact id。
 const REASONING_ARTIFACT: &str = "reasoning";
-
-/// 事件队列容量。显示用的增量事件在队列满时丢弃，最终答案不受影响。
-const EVENT_QUEUE: usize = 256;
 
 /// 一个智能体运行期的全部固定部件。
 pub struct AgentRuntime {
@@ -128,7 +124,7 @@ impl AgentExecutor for InferExecutor {
         &self,
         ctx: ExecutorContext,
     ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
-        let (sender, receiver) = mpsc::channel(EVENT_QUEUE);
+        let (sender, mut receiver) = mpsc::unbounded_channel();
         // 取消句柄在任何 await 之前就登记：早到的 CancelTask 不会丢。
         let cancel = Cancel::new();
         self.cancels
@@ -142,10 +138,9 @@ impl AgentExecutor for InferExecutor {
         let error_sender = sender.clone();
         tokio::spawn(async move {
             if let Err(error) = run_task(agent, shared, sessions, cancels, ctx, sender).await {
-                let _ = error_sender.send(Err(error)).await;
+                let _ = error_sender.send(Err(error));
             }
         });
-        let mut receiver = receiver;
         Box::pin(futures::stream::poll_fn(move |cx| receiver.poll_recv(cx)))
     }
 
@@ -199,7 +194,7 @@ async fn run_task(
     sessions: Arc<Mutex<HashSet<String>>>,
     cancels: Arc<Mutex<HashMap<String, Cancel>>>,
     ctx: ExecutorContext,
-    sender: mpsc::Sender<Result<StreamResponse, A2AError>>,
+    sender: mpsc::UnboundedSender<Result<StreamResponse, A2AError>>,
 ) -> Result<(), A2AError> {
     let principal = principal_of(&ctx.service_params, &shared)
         .ok_or_else(|| A2AError::invalid_request("缺少有效的 bearer token"))?;
@@ -299,7 +294,7 @@ async fn run_task(
         task_id: task_id.clone(),
     };
 
-    send(&sender, task_snapshot(&ctx)).await;
+    send(&sender, task_snapshot(&ctx));
 
     // 会话持久化队列：提示先存一次，每个完成的 step 再存一次，结束时再存一次。
     // 保存都在同一个后台任务里串行执行，避免并发写同一份 rig-memory 日志。
@@ -372,8 +367,7 @@ async fn run_task(
             _ => None,
         };
         if let Some(update) = update {
-            // 队列满就丢掉这条分片；最终答案结束时整段重发。
-            let _ = event_sender.try_send(Ok(update));
+            let _ = event_sender.send(Ok(update));
         }
     };
 
@@ -389,7 +383,7 @@ async fn run_task(
             Some(format!("工具 {} {state}", result.name)),
             None,
         );
-        let _ = tool_sender.try_send(Ok(update));
+        let _ = tool_sender.send(Ok(update));
     };
 
     let outcome = inference.run_streaming_with_tools(on_event, on_tool).await;
@@ -411,8 +405,7 @@ async fn run_task(
                     Some(format!("推理失败: {error}")),
                     None,
                 ),
-            )
-            .await;
+            );
             return Ok(());
         }
     };
@@ -428,8 +421,7 @@ async fn run_task(
                 send(
                     &sender,
                     final_artifact(&task_id, &context_id, final_text, &run.usage),
-                )
-                .await;
+                );
             }
             send(
                 &sender,
@@ -440,8 +432,7 @@ async fn run_task(
                     None,
                     usage_metadata(&run.usage),
                 ),
-            )
-            .await;
+            );
         }
         End::Cancelled => {
             // `run.answer()` 只包含已完成的 step（半截流式回复不入栈），拿它
@@ -451,8 +442,7 @@ async fn run_task(
                 send(
                     &sender,
                     final_artifact(&task_id, &context_id, final_text, &run.usage),
-                )
-                .await;
+                );
             }
             send(
                 &sender,
@@ -463,8 +453,7 @@ async fn run_task(
                     None,
                     usage_metadata(&run.usage),
                 ),
-            )
-            .await;
+            );
         }
         End::Failed(stop) => {
             send(
@@ -476,8 +465,7 @@ async fn run_task(
                     Some(stop_reason_text(stop)),
                     usage_metadata(&run.usage),
                 ),
-            )
-            .await;
+            );
         }
         End::UnresolvedToolCalls => {
             send(
@@ -489,8 +477,7 @@ async fn run_task(
                     Some("模型要求调用工具，但这次推理没有可用的工具".to_string()),
                     usage_metadata(&run.usage),
                 ),
-            )
-            .await;
+            );
         }
     }
     Ok(())
@@ -499,11 +486,8 @@ async fn run_task(
 /// 从 `Authorization: Bearer <token>` 找到客户端名。
 fn principal_of(params: &ServiceParams, shared: &Shared) -> Option<String> {
     let header = params.get("authorization")?.first()?;
-    let (scheme, token) = header.split_once(' ')?;
-    if !scheme.eq_ignore_ascii_case("bearer") {
-        return None;
-    }
-    shared.tokens.get(token.trim()).cloned()
+    let token = crate::server::parse_bearer(header)?;
+    shared.tokens.get(token).cloned()
 }
 
 /// 会话键：`<主体><智能体><上下文>` 三段做长度前缀编码（每段 `<字节数>:<内容>`）。
@@ -570,8 +554,8 @@ fn store_error(error: core::StoreError) -> A2AError {
     A2AError::internal(format!("会话存储失败: {error}"))
 }
 
-async fn send(sender: &mpsc::Sender<Result<StreamResponse, A2AError>>, event: StreamResponse) {
-    let _ = sender.send(Ok(event)).await;
+fn send(sender: &mpsc::UnboundedSender<Result<StreamResponse, A2AError>>, event: StreamResponse) {
+    let _ = sender.send(Ok(event));
 }
 
 fn task_snapshot(ctx: &ExecutorContext) -> StreamResponse {

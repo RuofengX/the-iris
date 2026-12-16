@@ -55,12 +55,6 @@ impl Toolbox {
         Ok(self)
     }
 
-    /// 加系统外壳工具。
-    pub fn shell(self) -> Result<Self, ToolboxError> {
-        let tool = ShellTool::new();
-        self.push(tool.tool())
-    }
-
     /// 加一批现成的工具。其中任何一个重名就整批拒绝，已经加进来的不动。
     pub fn extend(
         mut self,
@@ -124,16 +118,6 @@ impl Toolbox {
     /// 只读视图。
     pub fn tools(&self) -> &[DynamicTool] {
         &self.tools
-    }
-
-    /// 工具数量。
-    pub fn len(&self) -> usize {
-        self.tools.len()
-    }
-
-    /// 是否没有工具。
-    pub fn is_empty(&self) -> bool {
-        self.tools.is_empty()
     }
 }
 

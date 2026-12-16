@@ -12,7 +12,6 @@ crossterm.workspace = true
 tui-markdown.workspace = true
 serde.workspace = true
 thiserror.workspace = true
-futures.workspace = true
 a2a-lf.workspace = true
 a2a-client-lf.workspace = true
 brush-core.workspace = true
@@ -22,4 +21,5 @@ brush-interactive = { workspace = true, features = ["reedline"] }
 [dev-dependencies]
 a2a-server-lf.workspace = true
 axum.workspace = true
+futures.workspace = true
 serde_json.workspace = true

@@ -81,7 +81,7 @@ use rig_core::{DynModel, ProviderError};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::context::{Context, ContextError};
+use crate::context::Context;
 
 /// 推理的一步：一次模型回复加上它要的工具结果。
 #[derive(Debug, Clone, PartialEq)]
@@ -200,10 +200,6 @@ pub enum InferError {
     /// 模型调用失败。传输层或厂商拒绝了这次请求。
     #[error("模型调用失败: {0}")]
     Model(Box<ProviderError>),
-
-    /// 读写上下文失败。
-    #[error("读写上下文失败: {0}")]
-    Context(#[from] ContextError),
 
     /// 工具集合里有重名工具。工具名是模型调用时的唯一标识，重名不静默取舍。
     #[error("工具重名: {0}")]
@@ -373,11 +369,6 @@ impl Inference {
     pub fn with_task_scope(mut self, scope: TaskScope) -> Self {
         self.task_scope = Some(scope);
         self
-    }
-
-    /// 本次推理的任务作用域，只读。
-    pub fn task_scope(&self) -> Option<&TaskScope> {
-        self.task_scope.as_ref()
     }
 
     /// 接上一个 step 回调：每个完成的 step 写回上下文之后调用一次。

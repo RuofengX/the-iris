@@ -8,14 +8,12 @@
 //! 沙箱与系统调用边界不在这里做。MCP 服务器所在的环境就是智能体运行的环境。
 
 use std::collections::HashMap;
-use std::path::Path;
 use std::time::Duration;
 
 use http::{HeaderName, HeaderValue};
 use rig_core::completion::message::ToolName;
 use rig_core::tool::DynamicTool;
 use rig_rmcp::McpConnection;
-use rmcp::model::{ClientCapabilities, ClientConfig, Implementation};
 use rmcp::service::{RunningService, Service};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
@@ -23,12 +21,6 @@ use rmcp::{RoleClient, ServiceExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
-
-/// 单次工具调用的默认上限。
-///
-/// `rig-rmcp` 的 `DEFAULT_MCP_TOOL_TIMEOUT` 是 300 秒。这里保留项目自己的
-/// 120 秒，配置项 `timeout_secs` 的语义因此不变。
-const DEFAULT_TIMEOUT_SECS: u64 = 120;
 
 /// 连接方式。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -65,7 +57,7 @@ pub struct McpConfig {
     pub cwd: Option<String>,
     /// 工具名加 `<服务器名>__` 前缀，避免多个服务器撞名。
     pub prefix_tools: bool,
-    /// 单次调用上限，秒。
+    /// 单次调用上限，秒。不填就不设超时。
     pub timeout_secs: Option<u64>,
 }
 
@@ -97,14 +89,6 @@ impl McpConfig {
     /// 是否是 HTTP 模式。
     pub fn is_http(&self) -> bool {
         self.transport == Transport::Http
-    }
-
-    /// 从文件读配置。
-    pub async fn list_from_path(path: impl AsRef<Path>) -> Result<Vec<Self>, McpError> {
-        let text = tokio::fs::read_to_string(path)
-            .await
-            .map_err(|error| McpError::Config(error.to_string()))?;
-        Self::list(&text)
     }
 }
 
@@ -159,18 +143,16 @@ pub enum McpError {
 pub struct McpServer {
     name: String,
     connection: McpConnection,
-    timeout: Duration,
+    /// 单次调用超时；`None` 表示不设超时。
+    timeout: Option<Duration>,
 }
 
 impl McpServer {
     /// 起进程、握手，拿到可用的服务器。
     pub async fn connect(config: McpConfig) -> Result<Self, McpError> {
         let name = server_name(&config);
-        let timeout = Duration::from_secs(config.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS));
-        let client = ClientConfig::new(
-            ClientCapabilities::default(),
-            Implementation::new(name.clone(), env!("CARGO_PKG_VERSION")),
-        );
+        let timeout = config.timeout_secs.map(Duration::from_secs);
+        let client = rig_rmcp::client_config(name.clone(), env!("CARGO_PKG_VERSION"));
 
         let service = match config.transport {
             Transport::Stdio => {
@@ -195,7 +177,11 @@ impl McpServer {
             }
         };
 
-        Ok(Self::attach_with(name, service, timeout))
+        Ok(Self {
+            name,
+            connection: McpConnection::new(service),
+            timeout,
+        })
     }
 
     /// 接管一个已经握手完成的连接。
@@ -205,28 +191,11 @@ impl McpServer {
         service: RunningService<RoleClient, S>,
         name: &str,
     ) -> Self {
-        Self::attach_with(
-            name.to_string(),
-            service,
-            Duration::from_secs(DEFAULT_TIMEOUT_SECS),
-        )
-    }
-
-    fn attach_with<S: Service<RoleClient>>(
-        name: String,
-        service: RunningService<RoleClient, S>,
-        timeout: Duration,
-    ) -> Self {
         Self {
-            name,
+            name: name.to_string(),
             connection: McpConnection::new(service),
-            timeout,
+            timeout: None,
         }
-    }
-
-    /// 服务器名。
-    pub fn name(&self) -> &str {
-        &self.name
     }
 
     /// 把服务器上的工具全部取回来，包成 rig 的工具。
@@ -328,8 +297,8 @@ mod tests {
 
     use rmcp::handler::server::ServerHandler;
     use rmcp::model::{
-        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ListToolsResult,
-        PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool as McpTool,
+        CallToolRequestParams, CallToolResponse, CallToolResult, ClientConfig, ContentBlock,
+        ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool as McpTool,
     };
     use rmcp::service::RequestContext;
     use rmcp::transport::async_rw::AsyncRwTransport;
@@ -406,10 +375,7 @@ mod tests {
         let client_transport = AsyncRwTransport::<RoleClient, _, _>::new(client_read, client_write);
         let server_transport = AsyncRwTransport::<RoleServer, _, _>::new(server_read, server_write);
 
-        let client = ClientConfig::new(
-            ClientCapabilities::default(),
-            Implementation::new("the-iris-test", "0.1.0"),
-        );
+        let client = rig_rmcp::client_config("the-iris-test", "0.1.0");
         let (server, client) = tokio::join!(
             Fixture.serve(server_transport),
             client.serve(client_transport)

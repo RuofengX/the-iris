@@ -5,7 +5,7 @@
 //!
 //! 默认后台运行：`mode=background` 启动后立刻返回，输出写进日志文件，
 //! 之后可以读输出、写输入、结束会话。需要等待命令结果的调用方显式指定
-//! `mode=foreground`，此时才等命令结束并带超时。
+//! `mode=foreground`；可以用 `timeout_secs` 指定等待上限，不填就一直等。
 //!
 //! 一个工具多个动作：`run` / `output` / `send` / `kill` / `list`。
 
@@ -26,12 +26,6 @@ use tokio::sync::Mutex;
 
 /// 工具名。
 pub const NAME: &str = "shell";
-
-/// 前台等待的默认上限。
-const DEFAULT_TIMEOUT_SECS: u64 = 120;
-
-/// 一次返回的文本上限，超出就截断。
-const MAX_OUTPUT_BYTES: usize = 32 * 1024;
 
 /// 一次调用要做的动作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -72,13 +66,13 @@ struct Args {
     /// 会话名，后台会话用，默认 `default`。
     #[serde(default)]
     session: Option<String>,
-    /// 前台等待上限，秒。
+    /// 前台等待上限，秒；不填就一直等。
     #[serde(default)]
     timeout_secs: Option<u64>,
     /// `send` 要写入的内容。
     #[serde(default)]
     input: Option<String>,
-    /// `output` 取最后多少行，默认 200。
+    /// `output` 取最后多少行；不填返回全部输出。
     #[serde(default)]
     lines: Option<usize>,
 }
@@ -218,11 +212,6 @@ impl ShellTool {
         })
     }
 
-    /// 正在用的外壳。
-    pub fn shell(&self) -> &Shell {
-        &self.shell
-    }
-
     /// 包成 rig 的工具。
     pub fn tool(self: &Arc<Self>) -> DynamicTool {
         let inner = Arc::clone(self);
@@ -270,8 +259,7 @@ impl ShellTool {
 
         match args.mode {
             Mode::Foreground => {
-                let timeout =
-                    Duration::from_secs(args.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS));
+                let timeout = args.timeout_secs.map(Duration::from_secs);
                 Ok(self.run_foreground(script, timeout).await)
             }
             Mode::Background => {
@@ -297,7 +285,6 @@ impl ShellTool {
 
     async fn output(&self, args: &Args) -> Result<String, String> {
         let session = session_name(args)?;
-        let lines = args.lines.unwrap_or(200);
 
         let mut sessions = self.sessions.lock().await;
         match sessions.get_mut(&session) {
@@ -308,7 +295,7 @@ impl ShellTool {
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
                     Err(error) => return Err(format!("读日志失败: {error}")),
                 };
-                Ok(tail(&text, lines))
+                Ok(tail(&text, args.lines))
             }
             None => Err(format!("没有名为 {session} 的会话")),
         }
@@ -380,24 +367,31 @@ impl ShellTool {
 
     // -- 运行方式 ----------------------------------------------------------
 
-    async fn run_foreground(&self, script: &str, timeout: Duration) -> String {
+    async fn run_foreground(&self, script: &str, timeout: Option<Duration>) -> String {
         let mut command = self.shell.command(script);
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        match tokio::time::timeout(timeout, command.output()).await {
-            Ok(Ok(output)) => report(
+        let running = command.output();
+        let report_output = |output: std::io::Result<std::process::Output>| match output {
+            Ok(output) => report(
                 output.status.code(),
                 &String::from_utf8_lossy(&output.stdout),
                 &String::from_utf8_lossy(&output.stderr),
             ),
-            Ok(Err(error)) => format!("命令启动失败: {error}"),
-            Err(_) => format!(
-                "命令超过 {} 秒未结束，已终止。可以改用默认的后台模式，再用 action=output、action=send、action=kill 管理会话。",
-                timeout.as_secs()
-            ),
+            Err(error) => format!("命令启动失败: {error}"),
+        };
+        match timeout {
+            Some(timeout) => match tokio::time::timeout(timeout, running).await {
+                Ok(output) => report_output(output),
+                Err(_) => format!(
+                    "命令超过 {} 秒未结束，已终止。可以改用默认的后台模式，再用 action=output、action=send、action=kill 管理会话。",
+                    timeout.as_secs()
+                ),
+            },
+            None => report_output(running.await),
         }
     }
 
@@ -462,7 +456,7 @@ fn tighten(_dir: &Path) -> std::io::Result<()> {
 const DESCRIPTION: &str = "\
 在系统外壳里执行命令、管理后台会话。\
 action=run 默认在后台启动并立刻返回，用 action=output 读输出、action=send 写输入、\
-action=kill 结束会话、action=list 列出会话；需要等待命令结束时可显式指定 mode=foreground（带 timeout_secs）。";
+action=kill 结束会话、action=list 列出会话；需要等待命令结束时可显式指定 mode=foreground（可用 timeout_secs 指定等待上限）。";
 
 /// 参数模式。
 fn schema() -> Value {
@@ -489,7 +483,7 @@ fn schema() -> Value {
             },
             "timeout_secs": {
                 "type": "integer",
-                "description": "mode=foreground 时的等待上限，秒，默认 120"
+                "description": "mode=foreground 时的等待上限，秒；不填就一直等"
             },
             "input": {
                 "type": "string",
@@ -497,7 +491,7 @@ fn schema() -> Value {
             },
             "lines": {
                 "type": "integer",
-                "description": "action=output 取最后多少行，默认 200"
+                "description": "action=output 取最后多少行；不填返回全部"
             }
         },
         "required": ["action"]
@@ -511,30 +505,32 @@ fn session_name(args: &Args) -> Result<String, String> {
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .unwrap_or("default");
-    let valid = name.len() <= 64
-        && name
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_');
+    let valid = name
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_');
     if valid {
         Ok(name.to_string())
     } else {
         Err(format!(
-            "会话名不合法：{name}（只允许 ASCII 字母、数字、- 与 _，最多 64 字符）"
+            "会话名不合法：{name}（只允许 ASCII 字母、数字、- 与 _）"
         ))
     }
 }
 
-/// 取最后若干行，并按字节上限截断。
-fn tail(text: &str, lines: usize) -> String {
-    let mut selected: Vec<&str> = text.lines().rev().take(lines).collect();
-    selected.reverse();
-    let mut joined = selected.join("\n");
-    if joined.len() > MAX_OUTPUT_BYTES {
-        let start = joined.len() - MAX_OUTPUT_BYTES;
-        let start = joined.floor_char_boundary(start);
-        joined = format!("…（前面还有内容，已截断）\n{}", &joined[start..]);
+/// 取最后若干行。
+fn tail(text: &str, lines: Option<usize>) -> String {
+    match lines {
+        Some(lines) => text
+            .lines()
+            .rev()
+            .take(lines)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n"),
+        None => text.to_string(),
     }
-    joined
 }
 
 /// 前台命令的报告。
@@ -558,13 +554,9 @@ fn report(code: Option<i32>, stdout: &str, stderr: &str) -> String {
                 text.push_str("没有输出\n");
             }
         }
-        (false, true) => text.push_str(&format!("{}\n", tail(out, 500))),
-        (true, false) => text.push_str(&format!("{}\n", tail(err, 500))),
-        (false, false) => text.push_str(&format!(
-            "标准输出:\n{}\n标准错误:\n{}\n",
-            tail(out, 500),
-            tail(err, 500)
-        )),
+        (false, true) => text.push_str(&format!("{out}\n")),
+        (true, false) => text.push_str(&format!("{err}\n")),
+        (false, false) => text.push_str(&format!("标准输出:\n{out}\n标准错误:\n{err}\n")),
     }
     text
 }
@@ -782,13 +774,14 @@ mod tests {
     }
 
     #[test]
-    fn 输出截断只留尾部() {
+    fn output_按行数取尾部() {
         let text = (0..1000)
             .map(|line| line.to_string())
             .collect::<Vec<_>>()
             .join("\n");
-        let cut = tail(&text, 10);
+        let cut = tail(&text, Some(10));
         assert_eq!(cut.lines().count(), 10);
         assert!(cut.starts_with("990"));
+        assert_eq!(tail(&text, None), text);
     }
 }

@@ -14,13 +14,11 @@
 //!   规则与结果相同。
 //! - 事件累积：把 `Task` / `Message` / `StatusUpdate` / `ArtifactUpdate` 合并成
 //!   一个答案，`append` 为真的 artifact 把文本续在上一个部件上。
-//! - 取消：调用方置位 [`Cancel`] 后中断并向远端显式发 `CancelTask`，有界等待
-//!   `CANCEL_TASK_GRACE` 后返回 [`CallError::Cancelled`]；调用 future 被 drop 时
-//!   由取消守护在后台补发。
+//! - 取消：调用方置位 [`Cancel`] 后中断并向远端显式发 `CancelTask`，然后返回
+//!   [`CallError::Cancelled`]；调用 future 被 drop 时由取消守护在后台补发。
 //! - 何时收尾：终态，或者远端在等调用方输入/鉴权。
 //!
-//! 客户端不设一刀切的深度/超时/步数预算；取消等待上限只限制 `CancelTask` 这个
-//! 管理 RPC，不是任务执行超时。
+//! 客户端不设深度、超时、步数预算，也不给取消 RPC 设等待上限。
 //!
 //! # 取舍规则
 //!
@@ -35,10 +33,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ::a2a::{
-    A2AError, Artifact, CancelTaskRequest, GetTaskRequest, Message, Part, PartContent,
+    A2AError, AgentCard, Artifact, CancelTaskRequest, GetTaskRequest, Message, Part, PartContent,
     SendMessageConfiguration, SendMessageRequest, SendMessageResponse, StreamResponse, TaskState,
 };
-use a2a_client::{A2AClient, Transport};
+use a2a_client::auth::AuthInterceptor;
+use a2a_client::{A2AClient, A2AClientFactory, Transport};
 use futures::StreamExt;
 use serde_json::Value;
 use thiserror::Error;
@@ -48,8 +47,6 @@ use crate::infer::Cancel;
 /// 推理侧放思考的 artifact id。不算答案正文。
 pub const REASONING_ARTIFACT_ID: &str = "reasoning";
 
-/// 显式 `CancelTask` 最多等这么久。只限制取消 RPC，不是任务执行超时。
-const CANCEL_TASK_GRACE: Duration = Duration::from_secs(2);
 /// 非流式卡片轮询 `GetTask` 的间隔。
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -143,6 +140,20 @@ impl Reply {
     }
 }
 
+/// 按卡片建立官方 A2A 客户端；`bearer` 非空时带 `Authorization: Bearer`。
+///
+/// 接口协商与传输选择都由 `a2a-client-lf` 的工厂完成，这里只把鉴权拦截器接上。
+pub async fn client_from_card(
+    card: &AgentCard,
+    bearer: Option<&str>,
+) -> Result<A2AClient<Box<dyn Transport>>, A2AError> {
+    let mut factory = A2AClientFactory::builder();
+    if let Some(token) = bearer {
+        factory = factory.with_interceptor(Arc::new(AuthInterceptor::bearer(token.to_string())));
+    }
+    factory.build().create_from_card(card).await
+}
+
 /// 发起一次调用，直到任务收尾、被取消或出错。
 ///
 /// `on_event` 每条事件回调一次，拿到的是官方的 [`StreamResponse`] 只读引用，
@@ -187,37 +198,24 @@ where
     };
     let mut stream =
         match wait_or_cancel(client.send_streaming_message(&send), cancel.as_ref()).await {
-            Waited::Value(result) => result.map_err(CallError::Remote)?,
-            Waited::Cancelled => {
-                cancel_remote(client, guard).await;
+            Some(result) => result.map_err(CallError::Remote)?,
+            None => {
+                cancel_remote(guard).await;
                 return Err(CallError::Cancelled);
             }
         };
 
-    // 先把等待结果落到枚举里，离开 select 之后再处理取消，避免 stream 借用与
-    // guard 可变借用重叠。
-    enum StreamStep {
-        Cancelled,
-        Next(Box<Option<Result<StreamResponse, A2AError>>>),
-    }
     let mut assembly = Assembly::default();
     loop {
-        let step = match cancel.as_ref() {
-            Some(cancel) => {
-                tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => StreamStep::Cancelled,
-                    next = stream.next() => StreamStep::Next(Box::new(next)),
+        let next = match cancel.as_ref() {
+            Some(cancel) => match cancel.run_until_cancelled(stream.next()).await {
+                Some(next) => next,
+                None => {
+                    cancel_remote(guard).await;
+                    return Err(CallError::Cancelled);
                 }
-            }
-            None => StreamStep::Next(Box::new(stream.next().await)),
-        };
-        let next = match step {
-            StreamStep::Cancelled => {
-                cancel_remote(client, guard).await;
-                return Err(CallError::Cancelled);
-            }
-            StreamStep::Next(next) => *next,
+            },
+            None => stream.next().await,
         };
         let Some(event) = next else {
             if !assembly.settled() {
@@ -228,7 +226,7 @@ where
         let event = event.map_err(CallError::Remote)?;
         let task_id = event_task_id(&event);
         on_event(&event);
-        assembly.apply(event);
+        assembly.apply(&event);
         if let Some(task_id) = task_id.or_else(|| assembly.task_id.clone()) {
             guard.arm(task_id);
         }
@@ -236,7 +234,7 @@ where
             break;
         }
     }
-    Ok(assembly.finish())
+    Ok(assembly.current())
 }
 
 /// 非流式路径：`returnImmediately=true` 先拿 task_id，再轮询 `GetTask`。
@@ -265,9 +263,9 @@ where
         tenant: None,
     };
     let response = match wait_or_cancel(client.send_message(&send), cancel.as_ref()).await {
-        Waited::Value(result) => result.map_err(CallError::Remote)?,
-        Waited::Cancelled => {
-            cancel_remote(client, guard).await;
+        Some(result) => result.map_err(CallError::Remote)?,
+        None => {
+            cancel_remote(guard).await;
             return Err(CallError::Cancelled);
         }
     };
@@ -280,15 +278,15 @@ where
     loop {
         let task_id = event_task_id(&event);
         on_event(&event);
-        assembly.apply(event);
+        assembly.apply(&event);
         if let Some(task_id) = task_id.or_else(|| assembly.task_id.clone()) {
             guard.arm(task_id);
         }
         if assembly.settled() {
-            return Ok(assembly.finish());
+            return Ok(assembly.current());
         }
         if sleep_or_cancel(POLL_INTERVAL, cancel.as_ref()).await {
-            cancel_remote(client, guard).await;
+            cancel_remote(guard).await;
             return Err(CallError::Cancelled);
         }
         let id = assembly.task_id.clone().ok_or(CallError::Incomplete)?;
@@ -298,44 +296,30 @@ where
             tenant: None,
         };
         event = match wait_or_cancel(client.get_task(&get), cancel.as_ref()).await {
-            Waited::Value(result) => StreamResponse::Task(result.map_err(CallError::Remote)?),
-            Waited::Cancelled => {
-                cancel_remote(client, guard).await;
+            Some(result) => StreamResponse::Task(result.map_err(CallError::Remote)?),
+            None => {
+                cancel_remote(guard).await;
                 return Err(CallError::Cancelled);
             }
         };
     }
 }
 
-enum Waited<T> {
-    Value(T),
-    Cancelled,
-}
-
-/// 等一个请求；取消优先。
-async fn wait_or_cancel<F: Future>(future: F, cancel: Option<&Cancel>) -> Waited<F::Output> {
+/// 等一个请求；被取消时返回 `None`。
+async fn wait_or_cancel<F: Future>(future: F, cancel: Option<&Cancel>) -> Option<F::Output> {
     match cancel {
-        Some(cancel) => {
-            tokio::select! {
-                biased;
-                () = cancel.cancelled() => Waited::Cancelled,
-                value = future => Waited::Value(value),
-            }
-        }
-        None => Waited::Value(future.await),
+        Some(cancel) => cancel.run_until_cancelled(future).await,
+        None => Some(future.await),
     }
 }
 
 /// 睡一会；被取消时返回 `true`。
 async fn sleep_or_cancel(duration: Duration, cancel: Option<&Cancel>) -> bool {
     match cancel {
-        Some(cancel) => {
-            tokio::select! {
-                biased;
-                () = cancel.cancelled() => true,
-                () = tokio::time::sleep(duration) => false,
-            }
-        }
+        Some(cancel) => cancel
+            .run_until_cancelled(tokio::time::sleep(duration))
+            .await
+            .is_none(),
         None => {
             tokio::time::sleep(duration).await;
             false
@@ -391,23 +375,19 @@ impl Drop for CancelGuard {
     }
 }
 
-/// 显式向远端发 `CancelTask`（幂等），有界等待后返回；Drop guard 不再重复发。
-async fn cancel_remote(client: &Arc<A2AClient<Box<dyn Transport>>>, guard: &mut CancelGuard) {
+/// 显式向远端发 `CancelTask`（幂等）；Drop guard 不再重复发。
+async fn cancel_remote(guard: &mut CancelGuard) {
     let Some(task_id) = guard.task_id.take() else {
         guard.disarm();
         return;
     };
     guard.disarm();
-    let client = Arc::clone(client);
     let request = CancelTaskRequest {
         id: task_id,
         metadata: None,
         tenant: None,
     };
-    let cancel = tokio::spawn(async move {
-        let _ = client.cancel_task(&request).await;
-    });
-    let _ = tokio::time::timeout(CANCEL_TASK_GRACE, cancel).await;
+    let _ = guard.client.cancel_task(&request).await;
 }
 
 /// 从流式事件里取 task_id（直接回复的 `Message` 可能没有）。
@@ -425,9 +405,12 @@ fn task_settled(state: &TaskState) -> bool {
     state.is_terminal() || matches!(state, TaskState::InputRequired | TaskState::AuthRequired)
 }
 
-/// 把流式事件与轮询到的任务累积成最终回答。
+/// 把流式事件与轮询到的任务累积成回答。
+///
+/// 一次调用的最终回答（[`call`]）与 streaming 界面都能用它：同一个事件顺序
+/// 得出同一个 [`Reply`]，artifact 合并、答案取舍与思考分离只有这一套规则。
 #[derive(Default)]
-struct Assembly {
+pub struct Assembly {
     task_id: Option<String>,
     context_id: Option<String>,
     state: Option<TaskState>,
@@ -440,14 +423,15 @@ struct Assembly {
 }
 
 impl Assembly {
-    fn apply(&mut self, event: StreamResponse) {
+    /// 吃进一个事件（流式的一条，或非流式轮询到的一个任务）。
+    pub fn apply(&mut self, event: &StreamResponse) {
         match event {
             StreamResponse::Task(task) => {
                 self.task_id = Some(task.id.clone());
                 self.context_id = Some(task.context_id.clone());
-                self.artifacts = task.artifacts.unwrap_or_default();
-                self.note(&task.status.state, task.status.message);
-                self.state = Some(task.status.state);
+                self.artifacts = task.artifacts.clone().unwrap_or_default();
+                self.note(&task.status.state, task.status.message.clone());
+                self.state = Some(task.status.state.clone());
             }
             StreamResponse::Message(message) => {
                 if let Some(task_id) = message.task_id.clone() {
@@ -456,20 +440,20 @@ impl Assembly {
                 if let Some(context_id) = message.context_id.clone() {
                     self.context_id = Some(context_id);
                 }
-                self.message = Some(message);
+                self.message = Some(message.clone());
             }
             StreamResponse::StatusUpdate(update) => {
-                self.task_id = Some(update.task_id);
-                self.context_id = Some(update.context_id);
-                self.note(&update.status.state, update.status.message);
-                self.state = Some(update.status.state);
+                self.task_id = Some(update.task_id.clone());
+                self.context_id = Some(update.context_id.clone());
+                self.note(&update.status.state, update.status.message.clone());
+                self.state = Some(update.status.state.clone());
             }
             StreamResponse::ArtifactUpdate(update) => {
-                self.task_id = Some(update.task_id);
-                self.context_id = Some(update.context_id);
+                self.task_id = Some(update.task_id.clone());
+                self.context_id = Some(update.context_id.clone());
                 merge_artifact(
                     &mut self.artifacts,
-                    update.artifact,
+                    update.artifact.clone(),
                     update.append.unwrap_or(false),
                 );
             }
@@ -491,11 +475,13 @@ impl Assembly {
         }
     }
 
-    fn settled(&self) -> bool {
+    /// 是否已经能给出最终回答：直接回了 `Message`，或状态已经收尾。
+    pub fn settled(&self) -> bool {
         self.message.is_some() || self.state.as_ref().is_some_and(task_settled)
     }
 
-    fn current(&self) -> Reply {
+    /// 当前累积出的回答。
+    pub fn current(&self) -> Reply {
         if let Some(message) = &self.message {
             let mut reply = reply_from_parts(
                 message.parts.iter(),
@@ -544,10 +530,6 @@ impl Assembly {
             state: self.state.clone(),
             ..Reply::default()
         }
-    }
-
-    fn finish(self) -> Reply {
-        self.current()
     }
 }
 
