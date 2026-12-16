@@ -1,16 +1,22 @@
-# 配置：只走环境变量
+# 配置：crate 只读环境变量，irisOS 由 irisos.toml 渲染
 
 每个 crate 是一个独立进程，各自读配置；irisOS 用 systemd 把这些进程编排在一起。
 
 ## 规则
 
-- **只有环境变量一个来源**。不读配置文件（没有 `/etc/iris/*.toml`、`~/.config/iris/*.toml`，
+- **crate 只读环境变量**。不读配置文件（没有 `/etc/iris/*.toml`、`~/.config/iris/*.toml`，
   没有 `--config`，也不自动生成默认配置）；不读内核命令行。
+- **irisOS 部署的唯一配置来源是仓库根的 `irisos.toml`**（字段全集见
+  `irisos.example.toml`，gitignore）。首次启动 `irisos/provision.sh` 用
+  `irisos/render-config.py` 把它渲染成各服务的 systemd drop-in 与 irish 的
+  profile 脚本；`/usr/lib/systemd/**` 里单元的 `Environment=` 只是模块默认值。
 - **各自读自己的**。每个 crate 自己定义配置结构、自己解析自己的环境变量；
   `core` 不再有共享的「大而全」配置结构。
-- **irisOS 里配置就是 systemd 单元**。进程的配置由单元里的 `Environment=`
-  （或 `EnvironmentFile=`）注入；改配置 = 改单元或用 `systemctl edit` 加 drop-in，
-  然后重启那个服务。
+- **irisOS 里渲染结果是 systemd drop-in**。`render-config.py` 按本机实际 uid 把
+  `IRIS_INFER__*`、`IRIS_BOXES__*`、`IRIS_SKILL__*`、`IRIS_KHALA__*` 与
+  `IRIS_IRISH__*` 写入 `/etc/systemd/.../10-config.conf` 和
+  `/etc/profile.d/60-iris-irish.sh`；改配置 = 改 `irisos.toml` 后重跑
+  `provision.sh --config-file <path>`（或重烘镜像）。
 - **命名**：`IRIS_<CRATE>__<KEY>`。`<KEY>` 是配置键路径的大写，层级用 `__` 连接。
   - 布尔写 `true` / `false`，数字写十进制文本。
   - 列表、映射这类结构化值用一个环境变量装 **JSON 文本**（例如
@@ -153,38 +159,28 @@ infer 是纯推理服务，工具由调用者按请求提供。
 
 ## irisOS 里怎么写
 
-irisOS 的四个单元（`iris-infer.service` 是系统服务，`iris-khala.service`、
-`iris-skill.service`、`iris-boxes.service` 是主用户的用户服务）各自带 `Environment=`：
+`irisos.toml` 是唯一来源。`provision.sh` 先把输入剥离 `api_key` 后保存到
+`/etc/irisos/irisos.toml`，再调用 `render-config.py` 生成：
 
-```ini
-# iris-infer.service（节选）
-[Service]
-Environment=IRIS_INFER__LISTEN=127.0.0.1:8787
-Environment=IRIS_INFER__DB=/var/lib/iris-infer/infer.db
-Environment=IRIS_INFER__PROVIDER__MODEL=deepseek-chat
-Environment=IRIS_INFER__PROVIDER__BASE_URL=https://api.deepseek.com/v1
-Environment=IRIS_INFER__PROVIDER__API_KEY_ENV=OPENAI_API_KEY
-LoadCredential=iris-infer-api-key:/var/lib/iris/credstore/iris-infer-api-key
-```
+| 生成物 | 来源 | 谁读 |
+| --- | --- | --- |
+| `/etc/systemd/system/iris-infer.service.d/10-config.conf` | `[provider]`、`[providers.*]`、`[infer]` | `iris-infer.service` |
+| `/etc/systemd/user/iris-boxes.service.d/10-config.conf` | `[boxes]`（含 tenants） | `iris-boxes.service` |
+| `/etc/systemd/user/iris-skill.service.d/10-config.conf` | `[skill]` | `iris-skill.service` |
+| `/etc/systemd/user/iris-khala.service.d/10-config.conf` | `[khala]` | `iris-khala.service` |
+| `/etc/profile.d/60-iris-irish.sh` | `[irish]` | 登录 shell / `irish` |
 
-- 列表类配置（`AGENTS`、`CLIENTS`、`TENANTS`、`ROOTS`）写成一行的 JSON 文本。
-- 需要拼数字 uid 的两处（`IRIS_INFER__CLIENTS` 的 `uids` 与 `IRIS_BOXES__TENANTS`）
-  由 provision 写成 systemd drop-in（`/etc/systemd/system/iris-infer.service.d/20-local-client.conf`、
-  `/etc/systemd/user/iris-boxes.service.d/10-tenants.conf`）；其余配置直接在单元里。
-- 改配置：改单元或加 drop-in（`systemctl edit iris-khala.service` /
-  `systemctl --user edit iris-khala.service`），再重启那个服务。
-- 运行时没有 `irisos.toml`（仓库根的 `irisos.toml` 只在本地构建/测试
-  脚本里读，见 `irisos/README.md` §3.1，不参与运行时），也没有
-  `/etc/iris/*.env` 或 `/etc/profile.d` 钩子；`/etc/iris/`
-  下不再有任何文件（旧版的 `a2a-token`、`a2a.env`、`boxes.env`、
-  `/etc/profile.d/iris-a2a.sh` 会被 provision 删掉）。
-- `irish` 是登录 shell、没有 systemd 单元：零配置时靠 `IRIS_IRISH__A2A__SOCKET`
-  的默认路径（`/run/iris/sockets/infer.sock`）走 UDS，不需要 `IRIS_IRISH__A2A__*`
-  环境变量，也不需要 token；只有一张卡片，默认走根卡片地址 `http://localhost`，要改用远端/TCP 时自己配 `*_URL` 与
-  `*_TOKEN_ENV`。`IRIS_IRISH__BOXES__SOCKET` 默认 `/run/iris/sockets/boxes.sock`，
-  本机 MCP 每次启动在 `/run/iris/sockets` 下建随机专用子目录（`0710+setgid`，属组 `iris-services` 只能穿过不能列目录）与随机名套接字（`0660`），完整路径只经本轮请求 metadata 交给 `iris-infer` 连接。
-- 本机客户端没有 token，也不落任何明文文件：只有 provider API key 走 systemd
-  加密凭证（`LoadCredentialEncrypted`）。
-- UDS 上监听与 TCP 同一套 A2A 路由（JSON-RPC、SSE、卡片与 `/healthz`）；
-  TCP 仍用 bearer token，UDS 按 `SO_PEERCRED` 的 peer uid 映射到客户端主体，
-  未命中的 uid 被拒（HTTP 403）。
+- 单元的 `Environment=` 保留模块默认值；有 `irisos.toml` 时由 `10-config.conf`
+  覆盖。`IRIS_INFER__CLIENTS` / `IRIS_BOXES__TENANTS` 的 `uids` 可写数字或符号
+  `"root"` / `"primary"` / `"breakglass"` / `"infer"`，渲染时解析成本机实际 uid。
+- 没有 `irisos.toml` 时 `provision.sh` 退回旧行为，直接写 `20-local-client.conf`
+  与 `/etc/systemd/user/iris-boxes.service.d/10-tenants.conf`。
+- `provider.api_key` 不进入任何生成的 drop-in、无密钥副本或镜像；它只在本地测试
+  VM 脚本和 `provision.sh --api-key-file` 中用于写入 systemd 加密凭证。
+- `/etc/iris/*.env` 不使用；旧版 `a2a-token`、`a2a.env`、`boxes.env` 与
+  `/etc/profile.d/iris-a2a.sh` 会被 provision 删掉。当前唯一的 profile.d 文件
+  是从 `[irish]` 生成的 `60-iris-irish.sh`。
+- 手动 `systemctl edit` 仍可写更高序号的 drop-in（如 `30-*.conf`）做单机覆盖；
+  这些不会写回 `irisos.toml`。
+- 变量表见下文各节；`irisos.toml` 的字段名就是环境变量去掉 `IRIS_<CRATE>__`
+  前缀后的小写形式，列表/映射在 TOML 里用数组/表，渲染时序列化为 JSON 文本。
