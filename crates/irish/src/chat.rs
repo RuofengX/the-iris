@@ -30,7 +30,7 @@ use crate::route::Guide;
 #[derive(Debug, Error)]
 pub enum ChatError {
     /// 这一侧还没配地址。
-    #[error("还没有配置{}智能体的地址：请在配置里设置 a2a.{}.url", .guide.label(), .guide.key())]
+    #[error("还没有配置{}智能体的地址：请设置环境变量 {}", .guide.label(), .guide.url_env())]
     MissingUrl {
         /// 缺配置的那一侧。
         guide: Guide,
@@ -38,9 +38,12 @@ pub enum ChatError {
     /// 远端或传输层出错。
     #[error("A2A 请求失败：{0}")]
     Remote(String),
-    /// 用户取消了这一轮。
+    /// 用户取消了这一轮，远端已确认任务中断。
     #[error("已中断")]
     Cancelled,
+    /// 取消没能确认：任务可能还在远端跑。
+    #[error("取消没能确认，任务可能还在远端跑：{0}")]
+    CancelUnconfirmed(String),
 }
 
 /// 流式更新。
@@ -206,6 +209,7 @@ fn remote(error: A2AError) -> ChatError {
 fn call_error(error: core::a2a::CallError) -> ChatError {
     match error {
         core::a2a::CallError::Cancelled => ChatError::Cancelled,
+        core::a2a::CallError::CancelUnconfirmed(reason) => ChatError::CancelUnconfirmed(reason),
         core::a2a::CallError::Remote(error) => remote(error),
         core::a2a::CallError::Incomplete => {
             ChatError::Remote("A2A 流在任务结束前中止（连接断开或被拒绝）".into())
@@ -939,7 +943,10 @@ mod tests {
                 guide: Guide::Local
             }
         ));
-        assert!(error.to_string().contains("a2a.local.url"), "实际: {error}");
+        assert!(
+            error.to_string().contains("IRIS_IRISH__A2A__LOCAL__URL"),
+            "实际: {error}"
+        );
 
         let error = chat
             .ask(Guide::Sandbox, "问", &Cancel::new(), |_| {})
@@ -952,7 +959,7 @@ mod tests {
             }
         ));
         assert!(
-            error.to_string().contains("a2a.sandbox.url"),
+            error.to_string().contains("IRIS_IRISH__A2A__SANDBOX__URL"),
             "实际: {error}"
         );
     }

@@ -36,11 +36,11 @@ impl Guide {
         }
     }
 
-    /// 配置里的名字，用于拼错误提示。
-    pub fn key(self) -> &'static str {
+    /// 配置里的地址变量名，用于拼错误提示。
+    pub fn url_env(self) -> &'static str {
         match self {
-            Self::Sandbox => "sandbox",
-            Self::Local => "local",
+            Self::Sandbox => "IRIS_IRISH__A2A__SANDBOX__URL",
+            Self::Local => "IRIS_IRISH__A2A__LOCAL__URL",
         }
     }
 }

@@ -54,6 +54,9 @@ Environment='IRIS_INFER__CLIENTS=[{"name":"iris","token_file":"iris-infer-client
 # 代理；host 是本机智能体，不挂工具。
 Environment='IRIS_INFER__AGENTS=[{"id":"sandbox","name":"iris 沙盒助手","description":"在 boxes 沙盒里执行命令与文件操作","version":"1.0","default":true,"mcp":[{"name":"boxes","command":"/usr/bin/boxes","args":["mcp","--tenant","iris"],"env":{"IRIS_BOXES__SOCKET_DIR":"/run/iris/sockets"},"prefix_tools":true},{"name":"skill","command":"/usr/bin/skill","args":["mcp"],"env":{"IRIS_SKILL__SOCKET_DIR":"/run/iris/sockets"},"prefix_tools":true},{"name":"khala","command":"/usr/bin/khala","args":["mcp"],"env":{"IRIS_KHALA__SOCKET_DIR":"/run/iris/sockets"},"prefix_tools":true}]},{"id":"host","name":"iris 本机助手","description":"直接在本机工作的智能体（高风险）","version":"1.0","default":false}]'
 
+# 按任务 MCP：khala 的节点作用域端点在 A2A metadata 的 iris.mcp 里交给 infer；
+# 只接受 `khala node-mcp --socket <该目录下的 *.sock>`，目录留空则拒绝按任务 MCP。
+Environment=IRIS_INFER__NODE_SOCKET_DIR=/run/iris/sockets/khala-nodes
 # 启动顺序。systemd 的 system 与 user 是两套单元图，系统单元不能 After= 用户单元；
 # 所以 provision.sh 写 drop-in 让本单元 After=/Wants= user@<uid>.service（依赖用户
 # 管理器），这里再等 AGENTS 里那三个 MCP 套接字出现。等的套接字与 AGENTS 的 mcp

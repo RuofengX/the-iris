@@ -85,14 +85,12 @@ fn outcome(result: Result<i32, Box<dyn std::error::Error>>) -> i32 {
 }
 
 /// 从标准输入读命令跑一遍（非交互，不解析 AI 前缀）。
+///
+/// 命令由 shell 自己一条条从标准输入读，不先把标准输入读尽：脚本里的命令
+/// （`cat`、`read`）还要从同一个标准输入取数据。
 async fn read_stdin(login: bool, name: String, args: Vec<String>) -> i32 {
-    let mut input = String::new();
-    if let Err(error) = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input) {
-        eprintln!("irish: 读标准输入失败：{error}");
-        return 1;
-    }
     let settings = Settings::new(login, name, args);
-    outcome(shell::run_stdin(settings, &input).await)
+    outcome(shell::run_stdin(settings).await)
 }
 
 /// `-p/--print` 的标准输出状态：保证最终看到的是服务端最终 artifact 文本。

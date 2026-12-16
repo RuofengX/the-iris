@@ -162,6 +162,54 @@ fn 非_tty_读标准输入并保留退出码() {
 }
 
 #[test]
+fn 非_tty_下命令与命令的输入共用标准输入() {
+    let home = Home::new("stdin-shared");
+
+    // 外部命令读走剩下的输入，不会被当成下一条 shell 命令。
+    let out = irish(&home, &[], Some("cat\nhello-from-stdin\n"));
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), "hello-from-stdin\n");
+    assert!(
+        !stderr(&out).contains("hello-from-stdin"),
+        "剩下的输入不该被当成命令：{}",
+        stderr(&out)
+    );
+
+    // 内建 `read` 也从同一个标准输入读一行。
+    let out = irish(&home, &[], Some("read x\nhello\necho got=$x\n"));
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), "got=hello\n");
+
+    // 读完之后还能接着执行后面的命令。
+    let out = irish(&home, &[], Some("read x\n一行字\ncat\n剩下的\n"));
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), "剩下的\n");
+}
+
+#[test]
+fn 非_tty_下多行输入算作同一条命令() {
+    let home = Home::new("stdin-multiline");
+
+    let out = irish(
+        &home,
+        &[],
+        Some("for i in 1 2; do\necho line-$i\ndone\necho 结束\n"),
+    );
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), "line-1\nline-2\n结束\n");
+
+    // here-document 的内容是数据，不是命令。
+    let out = irish(&home, &[], Some("cat <<EOF\n第一行\n第二行\nEOF\n"));
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), "第一行\n第二行\n");
+
+    // 行尾反斜杠续行。
+    let out = irish(&home, &[], Some("echo 甲\\\n乙\n"));
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), "甲乙\n");
+}
+
+#[test]
 fn 非交互不解析_ai_前缀() {
     let home = Home::new("no-ai");
 
@@ -299,13 +347,16 @@ fn 一次问_ai_没配地址时报错退出() {
     let out = irish(&home, &["-p", "看下磁盘"], None);
     assert_eq!(code(&out), 1);
     let text = stderr(&out);
-    assert!(text.contains("a2a.sandbox.url"), "实际: {text}");
+    assert!(
+        text.contains("IRIS_IRISH__A2A__SANDBOX__URL"),
+        "实际: {text}"
+    );
     assert!(stdout(&out).is_empty(), "出错不应该往标准输出写东西");
 
     let out = irish(&home, &["--local", "-p", "本机的事"], None);
     assert_eq!(code(&out), 1);
     assert!(
-        stderr(&out).contains("a2a.local.url"),
+        stderr(&out).contains("IRIS_IRISH__A2A__LOCAL__URL"),
         "实际: {}",
         stderr(&out)
     );

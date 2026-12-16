@@ -168,7 +168,10 @@ impl A2aCardBuilder {
     }
 
     /// 在已有工具名集合里选一个不撞名的名字：冲突时追加界面 URL 的短哈希后缀。
-    pub(crate) fn unique_name(&self, taken: &HashSet<String>) -> String {
+    ///
+    /// 用同一张卡片建多个工具（例如每个主体各一个、带各自 token 的自调用工具）
+    /// 时，先算一次再交给 [`name`](Self::name)，它们就共用一个名字。
+    pub fn unique_name(&self, taken: &HashSet<String>) -> String {
         let base = self.tool_name();
         if !taken.contains(&base) {
             return base;
@@ -639,6 +642,8 @@ mod tests {
     /// 测试服务端状态：记录收到的 CancelTask、context_id 与请求里的父任务 id。
     struct MockState {
         cancel_calls: AtomicUsize,
+        /// 取消 RPC 要失败（模拟远端拒絕取消）。
+        fail_cancel: bool,
         started: Notify,
         cancelled: watch::Sender<bool>,
         contexts: Mutex<Vec<String>>,
@@ -652,10 +657,20 @@ mod tests {
 
     impl MockExecutor {
         fn new() -> Self {
+            Self::with_cancel(false)
+        }
+
+        /// 取消 RPC 直接报错的远端。
+        fn failing_cancel() -> Self {
+            Self::with_cancel(true)
+        }
+
+        fn with_cancel(fail_cancel: bool) -> Self {
             let (cancelled, _receiver) = watch::channel(false);
             Self {
                 state: Arc::new(MockState {
                     cancel_calls: AtomicUsize::new(0),
+                    fail_cancel,
                     started: Notify::new(),
                     cancelled,
                     contexts: Mutex::new(Vec::new()),
@@ -867,6 +882,10 @@ mod tests {
         ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
             self.state.cancel_calls.fetch_add(1, Ordering::SeqCst);
             self.state.cancelled.send_replace(true);
+            if self.state.fail_cancel {
+                let error = A2AError::internal("远端拒绝取消");
+                return Box::pin(futures::stream::once(async move { Err(error) }));
+            }
             let (_sender, stream) = channel_stream();
             stream
         }
@@ -1213,6 +1232,54 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(seen > 0, "远端应收到 CancelTask");
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn 取消_rpc_失败时不声称已取消() {
+        let (base, state, handle) = spawn_server(MockExecutor::failing_cancel()).await;
+        let card = test_card(&base, true);
+        let client: Arc<A2AClient<Box<dyn Transport>>> =
+            Arc::new(a2a::client_from_card(&card, None).await.unwrap());
+        let cancel = Cancel::new();
+        let trigger = cancel.clone();
+        let wait = Arc::clone(&state);
+        let canceller = tokio::spawn(async move {
+            wait.started.notified().await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            trigger.cancel();
+        });
+        let message = Message::new(Role::User, vec![Part::text("慢".to_string())]);
+        let call = Call::new(message).streaming(true).cancel(cancel);
+        let error = a2a::call(&client, call, |_| {}).await.unwrap_err();
+        canceller.await.unwrap();
+        assert!(
+            matches!(error, a2a::CallError::CancelUnconfirmed(_)),
+            "远端没确认就不能说已取消：{error:?}"
+        );
+        assert!(error.to_string().contains("取消没能确认"), "实际: {error}");
+        assert!(
+            state.cancel_calls.load(Ordering::SeqCst) > 0,
+            "要真的向远端发过 CancelTask"
+        );
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn 还没拿到任务_id_就取消不算已取消() {
+        let (base, _state, handle) = spawn_server(MockExecutor::new()).await;
+        let card = test_card(&base, true);
+        let client: Arc<A2AClient<Box<dyn Transport>>> =
+            Arc::new(a2a::client_from_card(&card, None).await.unwrap());
+        let cancel = Cancel::new();
+        cancel.cancel();
+        let message = Message::new(Role::User, vec![Part::text("慢".to_string())]);
+        let call = Call::new(message).streaming(true).cancel(cancel);
+        let error = a2a::call(&client, call, |_| {}).await.unwrap_err();
+        assert!(
+            matches!(error, a2a::CallError::CancelUnconfirmed(_)),
+            "没拿到 task id 就取消，无从确认：{error:?}"
+        );
         handle.abort();
     }
 

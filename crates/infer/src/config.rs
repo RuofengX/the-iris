@@ -44,9 +44,14 @@ pub struct Config {
     pub clients: Vec<InferClient>,
     /// 智能体列表。
     pub agents: Vec<InferAgent>,
-    /// 允许从请求 metadata 的 `iris.mcp` 启动的 stdio 命令（程序名或绝对
-    /// 路径）。空列表表示不允许按任务 MCP。
+    /// 允许从请求 metadata 的 `iris.mcp` 启动的节点代理程序（程序名或绝对路径）。
+    ///
+    /// 只允许它以 `node-mcp --socket <路径>` 的形状启动，见
+    /// [`crate::executor::METADATA_MCP`]；空列表表示不允许按任务 MCP。
     pub task_mcp_commands: Vec<String>,
+    /// 按任务 MCP 允许连接的节点套接字目录（khala 的 `node_socket_dir`，
+    /// `~` 展开成家目录）。留空时不接受任何按任务 MCP。
+    pub node_socket_dir: String,
 }
 
 impl Default for Config {
@@ -60,6 +65,7 @@ impl Default for Config {
             clients: Vec::new(),
             agents: Vec::new(),
             task_mcp_commands: vec!["khala".to_string(), "/usr/bin/khala".to_string()],
+            node_socket_dir: String::new(),
         }
     }
 }
@@ -182,6 +188,7 @@ mod tests {
         "IRIS_INFER__CLIENTS",
         "IRIS_INFER__AGENTS",
         "IRIS_INFER__TASK_MCP_COMMANDS",
+        "IRIS_INFER__NODE_SOCKET_DIR",
     ];
 
     fn clear() {
@@ -208,7 +215,8 @@ mod tests {
             config.task_mcp_commands,
             ["khala".to_string(), "/usr/bin/khala".to_string()]
         );
-        assert_eq!(config.provider.timeout_secs, 120);
+        assert!(config.node_socket_dir.is_empty(), "默认不接受按任务 MCP");
+        assert_eq!(config.provider.timeout_secs, 0);
     }
 
     #[test]
@@ -235,6 +243,7 @@ mod tests {
                 r#"[{"id":"sandbox","name":"沙盒","model":"fast/chat","default":true,"allow_self":true}]"#,
             );
             std::env::set_var("IRIS_INFER__TASK_MCP_COMMANDS", r#"["khala"]"#);
+            std::env::set_var("IRIS_INFER__NODE_SOCKET_DIR", "/run/iris/node-sockets");
         }
         let config = Config::load().unwrap();
         clear();
@@ -261,6 +270,7 @@ mod tests {
         assert!(config.agents[0].default);
         assert!(config.agents[0].allow_self);
         assert_eq!(config.task_mcp_commands, ["khala".to_string()]);
+        assert_eq!(config.node_socket_dir, "/run/iris/node-sockets");
     }
 
     #[test]

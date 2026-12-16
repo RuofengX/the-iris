@@ -30,10 +30,6 @@ pub enum StoreError {
     /// rig-memory 读写会话失败（格式、并发修改、存储层失败等）。
     #[error("读写会话失败: {0}")]
     Session(#[from] SessionError),
-
-    /// 列举会话失败。
-    #[error("列出会话失败: {0}")]
-    Io(#[from] io::Error),
 }
 
 /// 按会话名保存和读取 [`Context`] 的 SQLite 会话存储。
@@ -47,8 +43,6 @@ pub enum StoreError {
 #[derive(Clone)]
 pub struct SessionStore {
     inner: SqliteSessionStore,
-    /// 同一个库的另一条连接，只用于列举日志名（`AsyncStore` 没有列名接口）。
-    conn: Connection,
 }
 
 impl SessionStore {
@@ -71,14 +65,10 @@ impl SessionStore {
 
     /// 接管一条已经打开的 `tokio-rusqlite` 连接。
     pub async fn from_connection(conn: Connection) -> Result<Self, StoreError> {
-        let list_conn = conn.clone();
         let inner = SqliteSessionStore::open(conn)
             .await
             .map_err(StoreError::Open)?;
-        Ok(Self {
-            inner,
-            conn: list_conn,
-        })
+        Ok(Self { inner })
     }
 
     /// 按会话名读回上下文。会话不存在时返回空上下文。
@@ -140,29 +130,6 @@ impl SessionStore {
         save_async(&self.inner, name, &mut stored).await?;
         Ok(())
     }
-
-    /// 列出这个数据库里保存过的会话名，按字典序。
-    ///
-    /// 底层 `rig-memory::AsyncStore` 没有列名接口，这里读 `rig-sqlite` 会话存储
-    /// 建好的 `rig_memory_logs` 表。表结构是 rig-sqlite 的存储细节，升级依赖时
-    /// 若表名变化需要跟着调整。
-    pub async fn list(&self) -> Result<Vec<String>, StoreError> {
-        let conn = self.conn.clone();
-        let names = conn
-            .call(|conn| {
-                let mut statement =
-                    conn.prepare("SELECT name FROM rig_memory_logs ORDER BY name")?;
-                let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-                let mut names = Vec::new();
-                for row in rows {
-                    names.push(row?);
-                }
-                Ok(names)
-            })
-            .await
-            .map_err(|error| StoreError::Io(io::Error::other(error.to_string())))?;
-        Ok(names)
-    }
 }
 
 /// 已存会话的消息与目标消息是否逐条相同。
@@ -217,7 +184,7 @@ mod tests {
         let reopened = SessionStore::open(&path).await.unwrap();
         let loaded = reopened.load("chat").await.unwrap();
         assert_eq!(loaded, context);
-        assert_eq!(reopened.list().await.unwrap(), vec!["chat".to_string()]);
+        assert!(reopened.load("别处").await.unwrap().is_empty());
         let _ = std::fs::remove_file(&path);
     }
 
@@ -278,10 +245,7 @@ mod tests {
 
         assert_eq!(store.load("alice").await.unwrap(), alice_changed);
         assert_eq!(store.load("bob").await.unwrap(), bob);
-        assert_eq!(
-            store.list().await.unwrap(),
-            vec!["alice".to_string(), "bob".to_string()]
-        );
+        assert!(store.load("carol").await.unwrap().is_empty());
         let _ = std::fs::remove_file(&path);
     }
 

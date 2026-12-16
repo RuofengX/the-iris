@@ -306,7 +306,7 @@ sudo systemctl restart iris-infer.service
 - CLI：`infer serve` 常驻；不生成默认配置。
 - 运行身份/目录：作为系统用户 `iris-infer` 运行，可写 `/var/lib/iris-infer`（`StateDirectory=`）与 `/run/iris-infer`（`RuntimeDirectory=`）；`HOME=/var/lib/iris-infer`（来自 passwd 记录）；`ProtectHome=yes` 隐藏 `/home`、`/root`、`/run/user`（用户级 socket 必须经 `/run/iris/sockets` 跨 UID 通道）。
 - 密钥读取：`IRIS_API_KEY_FILE` 或 `$CREDENTIALS_DIRECTORY/iris-infer-api-key`；单进程独占密钥。
-- 配置变量：`IRIS_INFER__LISTEN`（默认 `127.0.0.1:8787`）、`PUBLIC_URL`、`DB`、`CLIENTS`（JSON：`name` 与 `token_file`/`token_env`）、`AGENTS`（JSON：`id`/`name`/`description`/`version`/`model`/`system_prompt`/`temperature`/`allow_self`/`mcp`/`default`）、`TASK_MCP_COMMANDS`（默认 `khala`、`/usr/bin/khala`）；模型提供方在 `IRIS_INFER__PROVIDER__*` 与 `IRIS_INFER__PROVIDERS__<NAME>__*`。至少一个 client 与一个 agent 才能启动。
+- 配置变量：`IRIS_INFER__LISTEN`（默认 `127.0.0.1:8787`）、`PUBLIC_URL`、`DB`、`CLIENTS`（JSON：`name` 与 `token_file`/`token_env`）、`AGENTS`（JSON：`id`/`name`/`description`/`version`/`model`/`system_prompt`/`temperature`/`allow_self`/`mcp`/`default`）、`TASK_MCP_COMMANDS`（默认 `khala`、`/usr/bin/khala`，只接受 `node-mcp --socket <路径>` 形状）、`NODE_SOCKET_DIR`（按任务 MCP 允许的节点套接字目录，默认空即不接受按任务 MCP；`iris-infer.service` 设为 `/run/iris/sockets/khala-nodes`）；模型提供方在 `IRIS_INFER__PROVIDER__*` 与 `IRIS_INFER__PROVIDERS__<NAME>__*`。至少一个 client 与一个 agent 才能启动。
 - 监听与路由：loopback HTTP；`/healthz`、`/agents/<id>/.well-known/agent-card.json`、`/agents/<id>/jsonrpc`、根卡片 `/.well-known/agent-card.json`（指向 `default` 智能体）；每客户端一个 bearer token（`IRIS_INFER__CLIENTS`），`iris-infer.service` 的 `LoadCredentialEncrypted=iris-infer-client-iris` 对应 `token_file = "iris-infer-client-iris"`。
 - 不设步数/回合数/深度/上下文窗口/单任务超时硬上限；自调用默认关闭（`allow_self = false`）；取消走 `CancelTask`。
 - 日志写 stderr 由 journald 收集；收到 SIGTERM 优雅关闭（`TimeoutStopSec=15`）。

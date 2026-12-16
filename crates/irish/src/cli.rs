@@ -82,7 +82,7 @@ pub const USAGE: &str = "用法：\n\
 其他选项：\n\
   -l, --login   登录壳：读 profile\n\
   -i            强制交互（仍需终端）\n\
-  -s            从标准输出读命令\n\
+  -s            从标准输入读命令\n\
   --local       和 -p 一起用：走本机智能体而不是沙盒\n\
   -h, --help    看这份用法\n\
   -V, --version 看版本\n";

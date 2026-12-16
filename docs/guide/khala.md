@@ -181,7 +181,7 @@ export IRIS_INFER__AGENTS='[
 - `khala serve` 要先启动；`khala mcp` 连不上守护进程时非零退出，infer 连接该 MCP 服务器时会失败。
 - `prefix_tools = true` 时模型看到的工具名带 `<服务器名>__` 前缀（例如 `khala__list_graphs`、`khala-write__create_graph`）；写端点工具和读端点工具同名不同端点，用两个名字区分较清楚。
 - 读端点会列出图 id，而图 id 在写端点是编辑凭据：**不要把读端点给不该改图的模型或人**（见「图 id 是写凭据」）。
-- 节点作用域的 MCP 端点不要写在这里：它由 khala 按每次节点尝试生成，通过 A2A 请求 metadata 的 `iris.mcp` 以 `khala node-mcp --socket <path>` 交给 infer。`infer` 默认的 `IRIS_INFER__TASK_MCP_COMMANDS` 白名单包含 `khala` 与 `/usr/bin/khala`，命令名必须是这两者之一。
+- 节点作用域的 MCP 端点不要写在这里：它由 khala 按每次节点尝试生成，通过 A2A 请求 metadata 的 `iris.mcp` 以 `khala node-mcp --socket <path>` 交给 infer。infer 只接受节点代理的精确形状：`IRIS_INFER__TASK_MCP_COMMANDS` 里的程序（默认 `khala` 与 `/usr/bin/khala`）加参数 `node-mcp --socket <路径>`，不接受额外参数、`env`、`cwd` 与 HTTP；`<路径>` 必须直接落在 `IRIS_INFER__NODE_SOCKET_DIR` 下且以 `.sock` 结尾，该变量留空时不接受任何按任务 MCP。
 
 ## 5. MCP 接口参考
 
@@ -323,6 +323,9 @@ export IRIS_INFER__AGENTS='[
 - 外部写端点一律按 `Actor::system()` 写入，能执行全部写操作（包括越级领取、越过验收结束图）。
 - 节点作用域写操作以图内智能体的角色与绑定为准，只能 `submit`/`fail`/`cancel` 自己绑定的那个节点；写别的节点或改图结构返回 `denied`。带 `agent` 的发起者永远拿不到 system 权限。
 - 读操作对所有角色开放。
+- infer 侧的工具面：带节点凭据（请求 metadata 有 `iris.mcp`）的任务只拿节点授权工具
+  （`submit`/`fail`/`cancel`），不继承智能体在 `IRIS_INFER__AGENTS` 里挂的固定 MCP
+  工具（例如 `boxes`/`skill`）；把节点任务当父任务的子任务只能拿父任务有的工具。
 
 ### 节点执行流程
 
@@ -332,7 +335,7 @@ export IRIS_INFER__AGENTS='[
 4. 请求 metadata 带 `khala.node_id`、`khala.attempt`、`khala.agent_id`、`khala.role`（非敏感谱系），以及 `khala.node_mcp`、`khala.graph_token` 与服务端据此生成的 `iris.mcp`（一个名为 `khala-node` 的 stdio 服务器，命令即 `khala node-mcp --socket <path>`）。消息 metadata 只放非敏感谱系，凭据不进消息与 `Task.history`。A2A `contextId` 用本次尝试的随机 `attempt_session`，不含图 id。
 5. 结果写回有三条路径：模型经任务 MCP 调用 `submit`/`fail`/`cancel`；或 A2A 任务终态映射为 `done`/`failed`/`cancelled` 由执行器写回（带 `expected_attempt`）。写回遇到 `invalid_transition` 或 `attempt_mismatch`（外部已取消/取代，或节点已进入下一次尝试）时按幂等跳过，并追加一条 `op = "skip"` 的日志。
 6. 用量：`infer` 在终态 status update 与答案 artifact 的 metadata 里写 `iris.usage`（rig `Usage` 的 JSON），普通任务快照不带该键；khala 从这些事件、Task 快照与 artifact 的 metadata 读回填进节点 `usage`。缺键或解析失败当作未上报（空用量），不把成功调用变失败。
-7. 取消：外部 `cancel_node` 或关闭图时，取消句柄置位，`core::a2a` 向远端发 `CancelTask`（尽力发一次、忽略失败；调用 future 被 drop 时由取消守护补发，不设额外超时，也不是任务执行超时），被取消的节点标 `cancelled`。
+7. 取消：外部 `cancel_node` 或关闭图时，执行器向远端发 `CancelTask`，不设等待上限；远端确认 `canceled` 才算取消（节点标 `cancelled`），取消没能确认时节点标 `failed` 并在 `note` 里写明任务可能还在远端跑。
 
 不设步数、深度、上下文窗口、token 预算、并发上限或单任务超时。
 
@@ -545,7 +548,7 @@ khala serve
 - **工具调用返回 `error` JSON 而不是协议异常**：这是预期设计。读 `error` 错误码与 `message`；`rev_conflict` 带当前 `rev`，据此重试。
 - **`unknown_tool`**：读端点只注册查询工具，写端点只注册写工具；调用错端点会得到这个错误。
 - **`attempt_invalid`**：节点尝试已结束或被撤销，旧 token 的调用被拒绝。
-- **infer 没挂上 khala 节点工具**：检查 infer 的 `[infer] task_mcp_commands` 白名单是否包含 `khala` 或 `/usr/bin/khala`（默认包含）；模型没调用 `submit` 时，A2A 任务终态仍会由执行器写回。
+- **infer 没挂上 khala 节点工具**：检查 infer 的 `IRIS_INFER__TASK_MCP_COMMANDS` 是否包含 `khala` 或 `/usr/bin/khala`（默认包含），以及 `IRIS_INFER__NODE_SOCKET_DIR` 是否指向 khala 的节点套接字目录（默认空则拒绝按任务 MCP）；模型没调用 `submit` 时，A2A 任务终态仍会由执行器写回。
 
 ### 图与节点
 

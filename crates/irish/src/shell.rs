@@ -6,8 +6,18 @@
 //!
 //! 这些路径都不解析 AI 前缀：非交互模式没有 AI。
 
+use std::collections::HashMap;
+use std::io::{ErrorKind, Read as _};
+use std::os::fd::AsFd as _;
+use std::sync::Arc;
+
 use brush_builtins::{BuiltinSet, ShellBuilderExt};
+use brush_core::parser::ParseError;
 use brush_core::{ExecutionResult, Shell};
+use brush_interactive::{
+    InputBackend, InteractiveOptions, InteractivePrompt, InteractiveShell, ReadResult, ShellError,
+    ShellRef,
+};
 
 /// 一次启动的 shell 形态。
 #[derive(Debug, Clone)]
@@ -35,14 +45,40 @@ impl Settings {
 }
 
 /// 建一个 brush shell：bash 模式的内建、登录/交互选项、`$0` 与位置参数。
-pub async fn build(settings: Settings) -> Result<Shell, brush_core::Error> {
+///
+/// `read_commands_from_stdin` 对应 shell 的 `-s` 选项：命令从标准输入读时打开。
+pub async fn build(
+    settings: Settings,
+    read_commands_from_stdin: bool,
+) -> Result<Shell, brush_core::Error> {
+    build_with(settings, read_commands_from_stdin, None).await
+}
+
+/// 同 [`build`]；`stdin` 给定时用它当 shell 的标准输入（内建 `read` 与外部
+/// 命令都读它），而不是 `std::io::stdin()` 的全局缓冲。
+async fn build_with(
+    settings: Settings,
+    read_commands_from_stdin: bool,
+    stdin: Option<std::fs::File>,
+) -> Result<Shell, brush_core::Error> {
+    let fds: HashMap<_, _> = stdin
+        .into_iter()
+        .map(|file| {
+            (
+                brush_core::openfiles::OpenFiles::STDIN_FD,
+                brush_core::openfiles::OpenFile::from(file),
+            )
+        })
+        .collect();
     let mut builder = Shell::builder()
         .default_builtins(BuiltinSet::BashMode)
         .login(settings.login)
         .interactive(settings.interactive)
         .shell_name(settings.name)
         .shell_version(env!("CARGO_PKG_VERSION").to_string())
-        .shell_args(settings.args);
+        .shell_args(settings.args)
+        .read_commands_from_stdin(read_commands_from_stdin)
+        .fds(fds);
     // brush 默认的 PS1 带它自己的版本号（`\v` 固定展开成 brush 的版本），对用户
     // 没意义；环境里没给 PS1 时换成显示工作目录的提示符。profile/rc 里写的
     // PS1 在之后加载，仍然优先。
@@ -57,7 +93,7 @@ pub async fn run_command(
     settings: Settings,
     command: &str,
 ) -> Result<i32, Box<dyn std::error::Error>> {
-    let mut shell = build(settings).await?;
+    let mut shell = build(settings, false).await?;
     match shell.run_dash_c_command(command).await {
         Ok(result) => Ok(exit_code(&result)),
         Err(error) => {
@@ -73,7 +109,7 @@ pub async fn run_script(
     path: &str,
     args: Vec<String>,
 ) -> Result<i32, Box<dyn std::error::Error>> {
-    let mut shell = build(settings).await?;
+    let mut shell = build(settings, false).await?;
     match shell.run_script(path, args.into_iter()).await {
         Ok(result) => Ok(exit_code(&result)),
         Err(error) => {
@@ -83,18 +119,138 @@ pub async fn run_script(
     }
 }
 
-/// 把一段文本当标准输入里的脚本跑。
-pub async fn run_stdin(settings: Settings, input: &str) -> Result<i32, Box<dyn std::error::Error>> {
-    let mut shell = build(settings).await?;
-    let params = shell.default_exec_params();
-    let source = brush_core::SourceInfo::from("stdin");
-    match shell.run_string(input, &source, &params).await {
-        Ok(result) => Ok(exit_code(&result)),
-        Err(error) => {
-            report(&shell, &error);
-            Ok(1)
+/// 把标准输入当命令流跑：命令与命令读取的数据共用同一个标准输入。
+///
+/// 走 brush 自己的命令循环：一条一条从标准输入读，凑成一条完整命令就交给
+/// shell 执行，所以 `cat`、`read` 还能从同一个标准输入继续读后面的内容
+/// （与 `bash` 一致）。不能先把整个标准输入读成字符串再执行，那样命令就读
+/// 不到数据了。
+///
+/// 非交互时没有提示符，`PROMPT_COMMAND` 与 `PS1` 也不展开（与 `bash` 的
+/// `-s` 一致）。
+pub async fn run_stdin(settings: Settings) -> Result<i32, Box<dyn std::error::Error>> {
+    // 命令本身（内建 `read`、外部程序）要读同一个标准输入，所以给 shell 一个
+    // 不复用 `std::io::stdin()` 全局缓冲的副本；命令循环另用一份。
+    let shell = build_with(settings, true, Some(stdin_copy()?)).await?;
+    let shell: ShellRef = Arc::new(tokio::sync::Mutex::new(shell));
+    let mut input = StdinInput {
+        file: stdin_copy()?,
+    };
+    let mut interactive =
+        InteractiveShell::new(&shell, &mut input, &InteractiveOptions::default())?;
+    let result = interactive.run_interactively().await;
+    drop(interactive);
+    result?;
+    Ok(i32::from(shell.lock().await.last_exit_status()))
+}
+
+/// 标准输入的一个副本：读它推进的是同一个文件偏移，但不带缓冲。
+fn stdin_copy() -> std::io::Result<std::fs::File> {
+    let fd = std::io::stdin().as_fd().try_clone_to_owned()?;
+    Ok(std::fs::File::from(fd))
+}
+
+/// 从标准输入读命令的输入后端。
+///
+/// 不用 `brush_interactive::MinimalInputBackend`：它经 `std::io::stdin()` 带缓冲
+/// 地读行，一次会把管道里后面的数据也读进缓冲，命令自己（`cat`、外部程序）
+/// 就看不到本该属于它的输入了。这里直接读文件描述符，读到换行就停，把剩下的
+/// 留给命令；换行续行、多行结构靠 brush 的解析器判断还没读完。
+struct StdinInput {
+    /// 标准输入的一个副本。读它推进的是同一个文件偏移，但不用 `std::io::stdin()`
+    /// 的全局缓冲。
+    file: std::fs::File,
+}
+
+impl InputBackend for StdinInput {
+    async fn read_line(
+        &mut self,
+        shell_ref: &ShellRef<impl brush_core::ShellExtensions>,
+        _prompt: InteractivePrompt,
+    ) -> Result<ReadResult, ShellError> {
+        let mut program = String::new();
+        loop {
+            let Some(line) = self.read_one_line()? else {
+                break;
+            };
+            program.push_str(&line);
+            if !needs_more_input(shell_ref, &program).await {
+                break;
+            }
+        }
+        if program.is_empty() {
+            Ok(ReadResult::Eof)
+        } else {
+            Ok(ReadResult::Input(program))
         }
     }
+}
+
+impl StdinInput {
+    /// 读一行（含换行）；到标准输入末尾返回 `None`。
+    ///
+    /// 一次只读一个字节，不预读：剩下的输入留给脚本里的命令。
+    fn read_one_line(&mut self) -> Result<Option<String>, ShellError> {
+        let input_error = |error: std::io::Error| ShellError::InputError(error);
+        let mut bytes = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            match self.file.read(&mut byte) {
+                Ok(0) => break,
+                Ok(_) => {
+                    bytes.push(byte[0]);
+                    if byte[0] == b'\n' {
+                        break;
+                    }
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => return Err(input_error(error)),
+            }
+        }
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|error| input_error(std::io::Error::new(ErrorKind::InvalidData, error)))
+    }
+}
+
+/// 这串输入是不是还没写完、要再读一行才能交给 shell。
+///
+/// 规则跟 brush 自己的输入后端一样（`brush-interactive` 里那份是私有的）：解析器
+/// 说输入没到完、或者末尾是个续行的反斜杠换行，就接着读。用的是 brush 的公开
+/// 解析入口 `Shell::parse_string` 与它的 `ParseError`。
+async fn needs_more_input(
+    shell_ref: &ShellRef<impl brush_core::ShellExtensions>,
+    input: &str,
+) -> bool {
+    let shell = shell_ref.lock().await;
+    match shell.parse_string(input) {
+        // 还没到完：引号没关、here-document 没结束之类。
+        Err(ParseError::Tokenizing { inner, .. }) if inner.is_incomplete() => true,
+        Err(ParseError::ParsingAtEndOfInput) => true,
+        Err(_) => false,
+        Ok(_) => ends_with_line_continuation(&shell, input),
+    }
+}
+
+/// 行尾的反斜杠换行是续行：解析器在输入末尾会把它吞掉，去掉换行再问一次，
+/// 仍不完整才说明那个反斜杠真的在续行。
+fn ends_with_line_continuation(
+    shell: &Shell<impl brush_core::ShellExtensions>,
+    input: &str,
+) -> bool {
+    let Some(truncated) = input.strip_suffix('\n') else {
+        return false;
+    };
+    if !truncated.ends_with('\\') {
+        return false;
+    }
+    matches!(
+        shell.parse_string(truncated),
+        Err(ParseError::Tokenizing { inner, .. }) if inner.is_incomplete()
+    )
 }
 
 /// 执行结果里的退出码。

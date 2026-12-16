@@ -39,7 +39,7 @@ use tower::ServiceExt;
 use crate::config::{Config, InferAgent};
 use core::{A2aCardBuilder, A2aToolError, McpError, SessionStore, Toolbox};
 
-use crate::executor::{AgentRuntime, InferExecutor, Shared};
+use crate::executor::{AgentRuntime, InferExecutor, Shared, TaskMcpPolicy};
 
 /// infer 启动或运行时的错误。
 #[derive(Debug, Error)]
@@ -152,7 +152,8 @@ pub async fn build(config: &Config) -> Result<InferServer, InferError> {
         tokens,
         lineage: Mutex::new(HashMap::new()),
         task_owners: Mutex::new(HashMap::new()),
-        task_mcp_commands: infer.task_mcp_commands.clone(),
+        task_tools: Mutex::new(HashMap::new()),
+        task_mcp: task_mcp_policy(infer),
     });
     let base = infer.base_url();
 
@@ -182,6 +183,18 @@ pub async fn build(config: &Config) -> Result<InferServer, InferError> {
     ))
 }
 
+/// 按配置里的命令名单与节点套接字目录得出按任务 MCP 的允许范围。
+///
+/// 套接字目录展开 `~` 并去掉结尾斜杠，跟 khala 放进 `iris.mcp` 的路径对得上；
+/// 没配目录时保持 `None`，不接受任何按任务 MCP。
+fn task_mcp_policy(config: &Config) -> TaskMcpPolicy {
+    let dir = config.node_socket_dir.trim().trim_end_matches('/');
+    TaskMcpPolicy {
+        commands: config.task_mcp_commands.clone(),
+        node_socket_dir: (!dir.is_empty()).then(|| core::config::expand_home(dir)),
+    }
+}
+
 /// 用现成的智能体运行部件装配服务。
 ///
 /// `default_card` 是根路径 `/.well-known/agent-card.json` 指向的卡片。
@@ -202,7 +215,11 @@ pub fn assemble(
         let mut by_token: HashMap<String, Router> = HashMap::new();
         for (token, principal) in &shared.tokens {
             let router = per_principal.entry(principal.clone()).or_insert_with(|| {
-                let executor = InferExecutor::new(Arc::clone(&runtime), Arc::clone(&shared));
+                let executor = InferExecutor::new(
+                    Arc::clone(&runtime),
+                    Arc::clone(&shared),
+                    principal.clone(),
+                );
                 let handler = Arc::new(
                     DefaultRequestHandler::new(executor, InMemoryTaskStore::new())
                         .with_capabilities(card.capabilities.clone())
@@ -286,25 +303,37 @@ async fn build_runtime(
         toolbox = toolbox.mcp(mcp.clone()).await?;
     }
 
+    // 自调用：卡片指向本智能体自己，按主体各建一个，带那个主体自己的
+    // token，子任务就以它的身份执行。默认关闭。
+    let mut self_tools = HashMap::new();
     if spec.allow_self {
-        // 自调用：卡片指向本智能体自己，用已配置的任一 token 走本机
-        // loopback。默认关闭。
-        let Some(token) = shared.tokens.keys().next().cloned() else {
-            return Err(InferError::Config(
-                "allow_self 需要至少一个已配置的客户端 token".to_string(),
-            ));
-        };
         let self_base = format!("{base}/agents/{id}");
-        let builder = A2aCardBuilder::new(card.clone())
+        let taken: HashSet<String> = toolbox
+            .tools()
+            .iter()
+            .map(|tool| tool.name().as_str().to_string())
+            .collect();
+        let name = A2aCardBuilder::new(card.clone())
             .allow_self(true)
-            .self_url(self_base)
-            .bearer_token(token);
-        toolbox = toolbox.a2a_tool(builder).await?;
+            .self_url(self_base.clone())
+            .unique_name(&taken);
+        for (principal, token) in principal_tokens(&shared.tokens) {
+            let tool = A2aCardBuilder::new(card.clone())
+                .allow_self(true)
+                .self_url(self_base.clone())
+                .bearer_token(token)
+                .name(name.clone())
+                .build()
+                .await?;
+            self_tools.insert(principal, tool);
+        }
     }
 
     let tools = toolbox.into_tools();
     let system_prompt = if spec.system_prompt.trim().is_empty() {
-        default_prompt(spec, &id, &tools)
+        let mut listed = tools.clone();
+        listed.extend(self_tools.values().next().cloned());
+        default_prompt(spec, &id, &listed)
     } else {
         spec.system_prompt.clone()
     };
@@ -314,9 +343,27 @@ async fn build_runtime(
         card,
         model,
         tools,
+        self_tools,
         system_prompt,
         temperature: spec.temperature,
     })
+}
+
+/// 每个主体一个 token：同一个主体有多个 token 时取字典序最小的那个，结果稳定。
+fn principal_tokens(tokens: &HashMap<String, String>) -> Vec<(String, String)> {
+    let mut pairs: Vec<(&str, &str)> = tokens
+        .iter()
+        .map(|(token, principal)| (principal.as_str(), token.as_str()))
+        .collect();
+    pairs.sort();
+    let mut chosen: Vec<(String, String)> = Vec::new();
+    for (principal, token) in pairs {
+        if chosen.iter().any(|(seen, _)| seen == principal) {
+            continue;
+        }
+        chosen.push((principal.to_string(), token.to_string()));
+    }
+    chosen
 }
 
 /// 构造 AgentCard。

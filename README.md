@@ -18,8 +18,9 @@ crates/
   `irish` 与 `khala` 互不依赖。
 - `irish` 是交互 shell，AI 聊天经 A2A 调 `infer`，不持有模型密钥；节点推理也由
   `khala` 经 A2A 交给 `infer`。智能体可用的工具（`boxes`/`skill`/`khala` 的 MCP
-  端点）由 `infer` 的 `[[infer.agents.mcp]]` 配置；`khala mcp`（可加 `--endpoint read`
-  或 `--endpoint write`）是 khala 的 stdio 代理。
+  端点）由 `infer` 的 `IRIS_INFER__AGENTS` 里各智能体的 `mcp` 项配置（JSON）：
+  `IRIS_INFER__AGENTS='[{"id":"sandbox","mcp":[{"name":"boxes","command":"/usr/bin/boxes","args":["mcp","--tenant","iris"]}]}]'`；
+  `khala mcp`（可加 `--endpoint read` 或 `--endpoint write`）是 khala 的 stdio 代理。
 - 不设步数、回合数、深度、上下文窗口、token 预算、单任务超时之类硬上限，只做取消
   （`CancelTask`）。
 - 操作系统/裸金属层面的集成留给 the-iris OS 项目（见 [`irisos/README.md`](irisos/README.md)）。

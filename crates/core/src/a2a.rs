@@ -14,8 +14,10 @@
 //!   规则与结果相同。
 //! - 事件累积：把 `Task` / `Message` / `StatusUpdate` / `ArtifactUpdate` 合并成
 //!   一个答案，`append` 为真的 artifact 把文本续在上一个部件上。
-//! - 取消：调用方置位 [`Cancel`] 后中断并向远端显式发 `CancelTask`，然后返回
-//!   [`CallError::Cancelled`]；调用 future 被 drop 时由取消守护在后台补发。
+//! - 取消：调用方置位 [`Cancel`] 后中断并向远端显式发 `CancelTask`；远端确认
+//!   `Canceled` 才返回 [`CallError::Cancelled`]，否则返回
+//!   [`CallError::CancelUnconfirmed`]（任务可能还在跑）。调用 future 被 drop 时
+//!   由取消守护在后台补发（尽力而为，不看结果）。
 //! - 何时收尾：终态，或者远端在等调用方输入/鉴权。
 //!
 //! 客户端不设深度、超时、步数预算，也不给取消 RPC 设等待上限。
@@ -52,13 +54,18 @@ const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// 一次调用失败。
 ///
-/// 远端错误直接用上游的 [`A2AError`]；这里只多出两个上游没有的状态：
-/// 调用方取消，以及流在任务收尾前断开。
+/// 远端错误直接用上游的 [`A2AError`]；这里只多出三个上游没有的状态：
+/// 调用方取消（已确认与未确认），以及流在任务收尾前断开。
 #[derive(Debug, Error)]
 pub enum CallError {
-    /// 调用方取消：已向远端发过 `CancelTask`，任务已中断。
-    #[error("已取消，A2A 任务已中断")]
+    /// 调用方取消，且远端确认任务已到 `Canceled`。
+    #[error("已取消，远端确认 A2A 任务已中断")]
     Cancelled,
+
+    /// 显式取消没能得到远端确认：`CancelTask` 失败、还没拿到 task id，或远端
+    /// 返回的状态不是 `Canceled`。任务可能还在跑。
+    #[error("取消没能确认，任务可能还在跑：{0}")]
+    CancelUnconfirmed(String),
 
     /// 远端返回错误。
     #[error("A2A 请求失败: {}（code {}）", .0.message, .0.code)]
@@ -199,10 +206,7 @@ where
     let mut stream =
         match wait_or_cancel(client.send_streaming_message(&send), cancel.as_ref()).await {
             Some(result) => result.map_err(CallError::Remote)?,
-            None => {
-                cancel_remote(guard).await;
-                return Err(CallError::Cancelled);
-            }
+            None => return Err(cancel_error(guard).await),
         };
 
     let mut assembly = Assembly::default();
@@ -210,10 +214,7 @@ where
         let next = match cancel.as_ref() {
             Some(cancel) => match cancel.run_until_cancelled(stream.next()).await {
                 Some(next) => next,
-                None => {
-                    cancel_remote(guard).await;
-                    return Err(CallError::Cancelled);
-                }
+                None => return Err(cancel_error(guard).await),
             },
             None => stream.next().await,
         };
@@ -264,10 +265,7 @@ where
     };
     let response = match wait_or_cancel(client.send_message(&send), cancel.as_ref()).await {
         Some(result) => result.map_err(CallError::Remote)?,
-        None => {
-            cancel_remote(guard).await;
-            return Err(CallError::Cancelled);
-        }
+        None => return Err(cancel_error(guard).await),
     };
 
     let mut event = match response {
@@ -286,8 +284,7 @@ where
             return Ok(assembly.current());
         }
         if sleep_or_cancel(POLL_INTERVAL, cancel.as_ref()).await {
-            cancel_remote(guard).await;
-            return Err(CallError::Cancelled);
+            return Err(cancel_error(guard).await);
         }
         let id = assembly.task_id.clone().ok_or(CallError::Incomplete)?;
         let get = GetTaskRequest {
@@ -297,10 +294,7 @@ where
         };
         event = match wait_or_cancel(client.get_task(&get), cancel.as_ref()).await {
             Some(result) => StreamResponse::Task(result.map_err(CallError::Remote)?),
-            None => {
-                cancel_remote(guard).await;
-                return Err(CallError::Cancelled);
-            }
+            None => return Err(cancel_error(guard).await),
         };
     }
 }
@@ -375,19 +369,36 @@ impl Drop for CancelGuard {
     }
 }
 
+/// 显式取消：向远端发 `CancelTask`，按结果给出错误。
+async fn cancel_error(guard: &mut CancelGuard) -> CallError {
+    match cancel_remote(guard).await {
+        Ok(()) => CallError::Cancelled,
+        Err(reason) => CallError::CancelUnconfirmed(reason),
+    }
+}
+
 /// 显式向远端发 `CancelTask`（幂等）；Drop guard 不再重复发。
-async fn cancel_remote(guard: &mut CancelGuard) {
-    let Some(task_id) = guard.task_id.take() else {
-        guard.disarm();
-        return;
-    };
+///
+/// 只有远端确认任务到了 `Canceled` 才算取消成功；还没拿到 task id 时无从确认，
+/// 同样算未确认。
+async fn cancel_remote(guard: &mut CancelGuard) -> Result<(), String> {
     guard.disarm();
+    let Some(task_id) = guard.task_id.take() else {
+        return Err("还没拿到任务 id，无法确认远端任务是否已停".to_string());
+    };
     let request = CancelTaskRequest {
         id: task_id,
         metadata: None,
         tenant: None,
     };
-    let _ = guard.client.cancel_task(&request).await;
+    match guard.client.cancel_task(&request).await {
+        Ok(task) if task.status.state == TaskState::Canceled => Ok(()),
+        Ok(task) => Err(format!("远端返回状态 {:?}，不是已取消", task.status.state)),
+        Err(error) => Err(format!(
+            "CancelTask 请求失败：{}（code {}）",
+            error.message, error.code
+        )),
+    }
 }
 
 /// 从流式事件里取 task_id（直接回复的 `Message` 可能没有）。

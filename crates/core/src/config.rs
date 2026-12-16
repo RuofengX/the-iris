@@ -96,12 +96,11 @@ pub struct Provider {
     /// 带路径分隔符时作为文件路径（支持 `~`）；裸名字在
     /// `$CREDENTIALS_DIRECTORY` 下查找。
     pub api_key_file: Option<String>,
-    /// 单次请求的连接与无响应等待上限，秒。0 表示不限。
+    /// 单次请求的连接与无响应等待上限，秒。默认 0，不设上限。
     ///
-    /// 接在模型请求的 HTTP 客户端上（见 [`build_model`]）：连接不超过这么久，
-    /// 两次收到数据之间也不超过这么久。不用总时长上限，否则还在持续输出的
-    /// 流式回复会被从中截断。宿主加载不了系统 CA 证书时退回 rig 的共享客户端，
-    /// 此时超时不生效。
+    /// 只有调用方显式配了非零值才接在模型请求的 HTTP 客户端上（见
+    /// [`build_model`]）：连接不超过这么久，两次收到数据之间也不超过这么久。
+    /// 不用总时长上限，否则还在持续输出的流式回复会被从中截断。
     pub timeout_secs: u64,
 }
 
@@ -112,7 +111,7 @@ impl Default for Provider {
             base_url: None,
             api_key_env: "OPENAI_API_KEY".to_string(),
             api_key_file: None,
-            timeout_secs: 120,
+            timeout_secs: 0,
         }
     }
 }
@@ -408,7 +407,7 @@ mod tests {
         assert!(provider.base_url.is_none());
         assert_eq!(provider.api_key_env, "OPENAI_API_KEY");
         assert!(provider.api_key_file.is_none());
-        assert_eq!(provider.timeout_secs, 120);
+        assert_eq!(provider.timeout_secs, 0);
     }
 
     #[test]

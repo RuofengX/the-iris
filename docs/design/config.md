@@ -35,7 +35,8 @@
 | `IRIS_INFER__PROVIDER__TIMEOUT_SECS` | 单次请求的连接与无响应等待上限，0 表示不限 |
 
 默认值：`MODEL` 空、`BASE_URL` 空、`API_KEY_ENV=OPENAI_API_KEY`、`API_KEY_FILE` 空、
-`TIMEOUT_SECS=120`。密钥查找顺序：`api_key_file` → `IRIS_API_KEY_FILE` →
+`TIMEOUT_SECS=0`（不限，不设默认连接/读超时；要限就在 provider 里显式写 `TIMEOUT_SECS`）。
+密钥查找顺序：`api_key_file` → `IRIS_API_KEY_FILE` →
 `$CREDENTIALS_DIRECTORY/iris-infer-api-key` → `api_key_env` 指名的环境变量。
 
 命名 provider：`IRIS_INFER__PROVIDERS__<NAME>__MODEL`（`__BASE_URL`、`__API_KEY_ENV`、
@@ -50,11 +51,21 @@
 | `IRIS_INFER__DB` | 会话库（SQLite） | `~/.local/share/iris/infer.db` |
 | `IRIS_INFER__CLIENTS` | 客户端凭据，JSON 数组：`[{"name":"iris","token_file":"iris-infer-client-iris"}]` | `[]` |
 | `IRIS_INFER__AGENTS` | 智能体，JSON 数组（见下） | `[]` |
-| `IRIS_INFER__TASK_MCP_COMMANDS` | 允许按任务从 metadata 起的 stdio 命令，JSON 数组 | `["khala","/usr/bin/khala"]` |
+| `IRIS_INFER__TASK_MCP_COMMANDS` | 允许按任务从 metadata 的 `iris.mcp` 启动的节点代理程序（程序名或绝对路径），JSON 数组；只允许 `node-mcp --socket <节点套接字目录>/<名字>.sock` 这一种形状，不收额外参数、`env`、`cwd` 与 HTTP | `["khala","/usr/bin/khala"]` |
+| `IRIS_INFER__NODE_SOCKET_DIR` | 按任务 MCP 允许连接的节点套接字目录（khala 的 `node_socket_dir`，`~` 展开）；留空则不接受任何按任务 MCP | 空 |
 
 `agents` 里每个元素：`id`、`name`、`description`、`version`、`model`、`system_prompt`、
 `temperature`、`allow_self`、`default`、`mcp`（数组，每项 `name`、`command`、`args`、`env`、
 `prefix_tools` 等）。
+
+任务的有效工具取交集而不是相加：
+
+- 带节点态（请求 metadata 里有 `iris.mcp`）的任务只拿节点授权工具（例如 khala 的
+  `submit` / `fail` / `cancel`），不继承智能体的固定工具。
+- 自调用子任务（`iris.parent_task_id` 非空）只能拿父任务有的工具；父任务是节点任务时
+  子任务拿不到节点工具。父任务必须存在且属于当前主体，否则报 `invalid_params`。
+- 其余普通任务拿智能体的固定工具与它自己的自调用工具（`allow_self` 时按主体各一个，
+  带那个主体自己的 token）。
 
 ### khala（`crates/khala`）
 

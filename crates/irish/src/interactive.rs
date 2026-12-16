@@ -134,7 +134,7 @@ pub async fn run(login: bool, name: String) -> i32 {
 
     let mut settings = Settings::new(login, name, Vec::new());
     settings.interactive = true;
-    let shell = match shell::build(settings).await {
+    let shell = match shell::build(settings, false).await {
         Ok(shell) => shell,
         Err(error) => {
             eprintln!("irish: 启动交互 shell 失败：{error}");
