@@ -47,22 +47,36 @@ fn skill_bin() -> &'static str {
     env!("CARGO_BIN_EXE_skill")
 }
 
-fn write_config(dir: &std::path::Path, agents: &std::path::Path) -> PathBuf {
-    write_config_with(dir, agents, "")
-}
-
-fn write_config_with(dir: &std::path::Path, agents: &std::path::Path, extra: &str) -> PathBuf {
+/// skill 子进程的环境变量：套接字、索引库与唯一可写根都在临时目录下。
+fn skill_env(
+    dir: &std::path::Path,
+    agents: &std::path::Path,
+    extra: &[(&str, &str)],
+) -> Vec<(String, String)> {
     let socket = dir.join("skill.sock");
     let db = dir.join("index.db");
-    let config_path = dir.join("skill.toml");
-    let text = format!(
-        "socket = \"{}\"\ndb = \"{}\"\npage_size = 50\nmax_read_bytes = 4096\n{extra}\n[[roots]]\nalias = \"agents\"\npath = \"{}\"\nwritable = true\n",
-        socket.display(),
-        db.display(),
-        agents.display()
+    let roots = json!([{
+        "alias": "agents",
+        "path": agents.display().to_string(),
+        "writable": true
+    }])
+    .to_string();
+    let mut env = vec![
+        (
+            "IRIS_SKILL__SOCKET".to_string(),
+            socket.display().to_string(),
+        ),
+        ("IRIS_SKILL__DB".to_string(), db.display().to_string()),
+        ("IRIS_SKILL__PAGE_SIZE".to_string(), "50".to_string()),
+        ("IRIS_SKILL__MAX_READ_BYTES".to_string(), "4096".to_string()),
+        ("IRIS_SKILL__ROOTS".to_string(), roots),
+    ];
+    env.extend(
+        extra
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string())),
     );
-    fs::write(&config_path, text).unwrap();
-    config_path
+    env
 }
 
 async fn wait_connect(socket: &std::path::Path) -> Result<UnixStream, String> {
@@ -109,11 +123,12 @@ async fn serve_与_mcp_代理的端到端冒烟() {
         "---\nname: cli-skill\ndescription: CLI 测试技能\n---\n# CLI\n",
     )
     .unwrap();
-    let config_path = write_config(&tmp.0, &agents);
+    let env = skill_env(&tmp.0, &agents, &[]);
     let socket = tmp.0.join("skill.sock");
 
     let mut server = Command::new(skill_bin())
-        .args(["--config", config_path.to_str().unwrap(), "serve"])
+        .arg("serve")
+        .envs(env.iter().cloned())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -172,7 +187,8 @@ async fn serve_与_mcp_代理的端到端冒烟() {
 
     // skill mcp：stdio 代理到守护进程。
     let mut proxy = Command::new(skill_bin())
-        .args(["--config", config_path.to_str().unwrap(), "mcp"])
+        .arg("mcp")
+        .envs(env.iter().cloned())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -266,10 +282,11 @@ async fn serve_与_mcp_代理的端到端冒烟() {
 }
 
 /// 启动 `skill mcp` 代理，走完握手后返回 tools/list 里的工具名。
-async fn proxy_tool_names(config_path: &std::path::Path, extra_args: &[&str]) -> Vec<String> {
+async fn proxy_tool_names(env: &[(String, String)], extra_args: &[&str]) -> Vec<String> {
     let mut proxy = Command::new(skill_bin())
-        .args(["--config", config_path.to_str().unwrap(), "mcp"])
+        .arg("mcp")
         .args(extra_args)
+        .envs(env.iter().cloned())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -328,13 +345,14 @@ async fn 端点按工具面裁剪_dangerous_与只读模式() {
         "---\nname: cli-skill\ndescription: CLI 测试技能\n---\n# CLI\n",
     )
     .unwrap();
-    let config_path = write_config_with(&tmp.0, &agents, "dangerous = true\n");
+    let env = skill_env(&tmp.0, &agents, &[("IRIS_SKILL__DANGEROUS", "true")]);
     let socket = tmp.0.join("skill.sock");
     let write_socket = tmp.0.join("skill.sock.write");
     let dangerous_socket = tmp.0.join("skill.sock.dangerous");
 
     let mut server = Command::new(skill_bin())
-        .args(["--config", config_path.to_str().unwrap(), "serve"])
+        .arg("serve")
+        .envs(env.iter().cloned())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -349,18 +367,18 @@ async fn 端点按工具面裁剪_dangerous_与只读模式() {
     }
 
     // 默认 `skill mcp` 接读端点：只有四个读工具。
-    let read = proxy_tool_names(&config_path, &[]).await;
+    let read = proxy_tool_names(&env, &[]).await;
     assert_eq!(read.len(), 4, "读端点工具表: {read:?}");
     assert!(!read.iter().any(|name| name == "skill_create"), "{read:?}");
     // 写端点：加创建/改写工具，但不含 skill_delete。
-    let write = proxy_tool_names(&config_path, &["--endpoint", "write"]).await;
+    let write = proxy_tool_names(&env, &["--endpoint", "write"]).await;
     assert!(write.iter().any(|name| name == "skill_create"), "{write:?}");
     assert!(
         !write.iter().any(|name| name == "skill_delete"),
         "{write:?}"
     );
     // dangerous 端点：才有 skill_delete。
-    let dangerous = proxy_tool_names(&config_path, &["--endpoint", "dangerous"]).await;
+    let dangerous = proxy_tool_names(&env, &["--endpoint", "dangerous"]).await;
     assert!(
         dangerous.iter().any(|name| name == "skill_delete"),
         "{dangerous:?}"
@@ -378,10 +396,15 @@ async fn 端点按工具面裁剪_dangerous_与只读模式() {
         "---\nname: cli-skill\ndescription: CLI 测试技能\n---\n# CLI\n",
     )
     .unwrap();
-    let config2 = write_config_with(&readonly_dir, &agents2, "read_only = true\n");
+    let env2 = skill_env(
+        &readonly_dir,
+        &agents2,
+        &[("IRIS_SKILL__READ_ONLY", "true")],
+    );
     let socket2 = readonly_dir.join("skill.sock");
     let mut server2 = Command::new(skill_bin())
-        .args(["--config", config2.to_str().unwrap(), "serve"])
+        .arg("serve")
+        .envs(env2.iter().cloned())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -397,25 +420,20 @@ async fn 端点按工具面裁剪_dangerous_与只读模式() {
         !readonly_dir.join("skill.sock.dangerous").exists(),
         "只读模式不应绑定 dangerous 端点"
     );
-    let names = proxy_tool_names(&config2, &[]).await;
+    let names = proxy_tool_names(&env2, &[]).await;
     assert_eq!(names.len(), 4, "{names:?}");
 
     // 只读模式下接写端点直接报清楚错误。
     let output = Command::new(skill_bin())
-        .args([
-            "--config",
-            config2.to_str().unwrap(),
-            "mcp",
-            "--endpoint",
-            "write",
-        ])
+        .args(["mcp", "--endpoint", "write"])
+        .envs(env2.iter().cloned())
         .stdin(Stdio::null())
         .output()
         .await
         .expect("运行 skill mcp 失败");
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("read_only"), "实际: {stderr}");
+    assert!(stderr.contains("IRIS_SKILL__READ_ONLY"), "实际: {stderr}");
     server2.start_kill().ok();
     let _ = server2.wait().await;
 }

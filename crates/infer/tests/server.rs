@@ -21,8 +21,8 @@ use rig_core::tool::{DynamicTool, ToolContext, ToolOutput};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
-use core::config::InferAgent;
 use core::{SessionStore, TaskScope};
+use infer::config::InferAgent;
 use infer::{AgentRuntime, METADATA_PARENT, METADATA_USAGE, Shared, assemble, build_card};
 
 const AGENT: &str = "test";
@@ -253,15 +253,42 @@ fn summarize(events: &[StreamResponse]) -> (Option<String>, Option<TaskState>, S
 }
 
 #[test]
-fn 示例配置能加载且含至少一个客户端与智能体() {
-    let path =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/examples/infer.toml");
-    let config = core::config::Config::load("infer", &path).expect("示例配置应当能加载");
+fn 环境变量可以加载客户端与智能体配置() {
+    /// 环境变量是进程级状态，测试之间串行。
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    // SAFETY: 测试持锁，只改本进程环境。
+    unsafe {
+        std::env::set_var("IRIS_INFER__PROVIDER__MODEL", "deepseek-chat");
+        std::env::set_var("IRIS_INFER__PROVIDERS__FAST__MODEL", "deepseek-chat");
+        std::env::set_var("IRIS_INFER__LISTEN", "127.0.0.1:8787");
+        std::env::set_var(
+            "IRIS_INFER__CLIENTS",
+            r#"[{"name":"iris","token_env":"IRIS_TEST_INFER_CLIENT_TOKEN"}]"#,
+        );
+        std::env::set_var(
+            "IRIS_INFER__AGENTS",
+            r#"[{"id":"sandbox","name":"沙盒","model":"deepseek-chat","default":true}]"#,
+        );
+    }
+    let config = infer::config::Config::load().expect("环境变量配置应当能加载");
+    // SAFETY: 测试持锁，只改本进程环境。
+    unsafe {
+        for key in [
+            "IRIS_INFER__PROVIDER__MODEL",
+            "IRIS_INFER__PROVIDERS__FAST__MODEL",
+            "IRIS_INFER__LISTEN",
+            "IRIS_INFER__CLIENTS",
+            "IRIS_INFER__AGENTS",
+        ] {
+            std::env::remove_var(key);
+        }
+    }
     assert_eq!(config.provider.model, "deepseek-chat");
     assert_eq!(config.providers["fast"].model, "deepseek-chat");
-    assert_eq!(config.infer.listen, "127.0.0.1:8787");
-    assert!(!config.infer.clients.is_empty(), "至少要有一个客户端");
-    assert!(!config.infer.agents.is_empty(), "至少要有一个智能体");
+    assert_eq!(config.listen, "127.0.0.1:8787");
+    assert!(!config.clients.is_empty(), "至少要有一个客户端");
+    assert!(!config.agents.is_empty(), "至少要有一个智能体");
 }
 
 #[tokio::test]

@@ -1,6 +1,6 @@
 //! the-iris 技能库：多根目录聚合 + 零拷贝读取 + SQLite 元数据索引 + MCP 服务端。
 //!
-//! - [`config`]：XDG 配置与默认根。
+//! - [`config`]：`IRIS_SKILL__*` 环境变量配置与默认根。
 //! - [`frontmatter`]：`SKILL.md` 的宽松解析、校验与写回。
 //! - [`scanner`]：多根扫描、symlink、隐藏目录、嵌套与去重。
 //! - [`index`]：SQLite 索引（不存 `SKILL.md` 正文）。

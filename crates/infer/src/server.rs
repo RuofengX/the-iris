@@ -36,7 +36,7 @@ use rig_core::tool::DynamicTool;
 use thiserror::Error;
 use tower::ServiceExt;
 
-use core::config::{Config, InferAgent};
+use crate::config::{Config, InferAgent};
 use core::{A2aCardBuilder, A2aToolError, McpError, SessionStore, Toolbox};
 
 use crate::executor::{AgentRuntime, InferExecutor, Shared};
@@ -112,10 +112,10 @@ impl InferServer {
 
 /// 按配置构建服务。
 ///
-/// 配置里的 `infer.clients` 是 bearer token 列表，`infer.agents` 是智能体列表；
-/// 至少要有一个带 token 的客户端和一个智能体。
+/// 配置里的 `IRIS_INFER__CLIENTS` 是 bearer token 列表，`IRIS_INFER__AGENTS`
+/// 是智能体列表；至少要有一个带 token 的客户端和一个智能体。
 pub async fn build(config: &Config) -> Result<InferServer, InferError> {
-    let infer = &config.infer;
+    let infer = config;
     if infer.agents.is_empty() {
         return Err(InferError::Config("infer.agents 为空".to_string()));
     }
@@ -525,7 +525,7 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::check_defaults;
-    use core::config::InferAgent;
+    use crate::config::InferAgent;
 
     fn agent(id: &str, default: bool) -> InferAgent {
         InferAgent {

@@ -1,0 +1,292 @@
+//! infer 的配置：只从 `IRIS_INFER__*` 环境变量读。
+//!
+//! - 标量与子表（`IRIS_INFER__LISTEN`、`IRIS_INFER__PROVIDER__MODEL`、
+//!   `IRIS_INFER__PROVIDERS__<NAME>__MODEL` 等）由 `core::config::from_env`
+//!   交给 figment 按 `__` 分层解析；
+//! - 列表类（`CLIENTS`、`AGENTS`、`TASK_MCP_COMMANDS`）是一个装 JSON 文本的
+//!   环境变量，自己解析。
+//!
+//! 没设的键用本文件里的默认值，不认识的变量忽略；没有配置文件，也没有默认
+//! 配置文件生成。变量表见 `docs/design/config.md`。
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use core::config::{ModelError, Provider, ResolvedModel};
+use core::tool::McpConfig;
+use rig_core::DynModel;
+use rig_core::operation::Completion;
+use serde::Deserialize;
+
+/// 环境变量前缀。
+const PREFIX: &str = "IRIS_INFER__";
+/// 装 JSON 文本的键（前缀后的名字），不交给 figment。
+const JSON_KEYS: &[&str] = &["CLIENTS", "AGENTS", "TASK_MCP_COMMANDS"];
+
+/// infer 的配置。
+///
+/// infer 独占模型密钥（走 [`Provider::api_key_file`]），其余进程只持有访问
+/// infer 的 bearer token。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    /// 默认模型提供方。
+    pub provider: Provider,
+    /// 命名的模型提供方。模型引用写 `名称/模型` 时查这里。
+    pub providers: BTreeMap<String, Provider>,
+    /// 监听地址。
+    pub listen: String,
+    /// 对外可见的 base URL。留空时按 `listen` 推导。
+    pub public_url: Option<String>,
+    /// 会话存储的 SQLite 库。`~` 展开成家目录。
+    pub db: String,
+    /// 能访问 infer 的客户端凭据。
+    pub clients: Vec<InferClient>,
+    /// 智能体列表。
+    pub agents: Vec<InferAgent>,
+    /// 允许从请求 metadata 的 `iris.mcp` 启动的 stdio 命令（程序名或绝对
+    /// 路径）。空列表表示不允许按任务 MCP。
+    pub task_mcp_commands: Vec<String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            provider: Provider::default(),
+            providers: BTreeMap::new(),
+            listen: "127.0.0.1:8787".to_string(),
+            public_url: None,
+            db: "~/.local/share/iris/infer.db".to_string(),
+            clients: Vec::new(),
+            agents: Vec::new(),
+            task_mcp_commands: vec!["khala".to_string(), "/usr/bin/khala".to_string()],
+        }
+    }
+}
+
+/// 一个能访问 infer 的客户端凭据。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct InferClient {
+    /// 客户端名，作为会话隔离的主体标识。
+    pub name: String,
+    /// token 的文件规格：带路径分隔符当路径（支持 `~`），裸名字在
+    /// `$CREDENTIALS_DIRECTORY` 下查找。规则同 [`Provider::api_key_file`]。
+    pub token_file: Option<String>,
+    /// 从哪个环境变量读 token。
+    pub token_env: Option<String>,
+}
+
+impl InferClient {
+    /// 这个客户端生效的 token。文件规格优先，其次环境变量。
+    pub fn token(&self) -> Option<String> {
+        self.token_file
+            .as_deref()
+            .and_then(core::config::read_credential_spec)
+            .or_else(|| {
+                let name = self.token_env.as_deref()?.trim();
+                if name.is_empty() {
+                    return None;
+                }
+                std::env::var(name).ok().and_then(|value| {
+                    let trimmed = value.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_string())
+                })
+            })
+    }
+}
+
+/// infer 里的一个智能体。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct InferAgent {
+    /// 路由 id：小写字母、数字与连字符。卡片地址是 `<base>/agents/<id>`。
+    pub id: String,
+    /// 卡片名。
+    pub name: String,
+    /// 卡片描述。
+    pub description: String,
+    /// 卡片版本。
+    pub version: String,
+    /// 模型引用，规则同 [`Config::resolve_model`]。空则用默认 provider 的模型。
+    pub model: String,
+    /// 系统提示词；空则按工具自动生成。
+    pub system_prompt: String,
+    /// 采样温度。
+    pub temperature: Option<f64>,
+    /// 允许这个智能体通过 A2A 调自己。默认关闭。
+    pub allow_self: bool,
+    /// 这个智能体的工具：要连的 MCP 服务器。
+    pub mcp: Vec<McpConfig>,
+    /// 根路径 `/.well-known/agent-card.json` 指向这张卡片。
+    pub default: bool,
+}
+
+impl Config {
+    /// 从 `IRIS_INFER__*` 环境变量读配置。没设的键用默认值。
+    pub fn load() -> Result<Self, core::config::ConfigError> {
+        let mut config: Self = core::config::from_env(PREFIX, JSON_KEYS)?;
+        if let Some(clients) = core::config::env_json("IRIS_INFER__CLIENTS")? {
+            config.clients = clients;
+        }
+        if let Some(agents) = core::config::env_json("IRIS_INFER__AGENTS")? {
+            config.agents = agents;
+        }
+        if let Some(commands) = core::config::env_json("IRIS_INFER__TASK_MCP_COMMANDS")? {
+            config.task_mcp_commands = commands;
+        }
+        Ok(config)
+    }
+
+    /// 会话数据库路径，展开 `~`。
+    pub fn db_path(&self) -> PathBuf {
+        core::config::expand_home(&self.db)
+    }
+
+    /// 服务对外可见的 base URL，不带结尾斜杠。
+    pub fn base_url(&self) -> String {
+        let url = match self.public_url.as_deref().map(str::trim) {
+            Some(url) if !url.is_empty() => url.to_string(),
+            _ => format!("http://{}", self.listen.trim()),
+        };
+        url.trim_end_matches('/').to_string()
+    }
+
+    /// 解析模型引用。规则见 [`core::config::resolve_model`]。
+    pub fn resolve_model(&self, model: &str) -> Result<ResolvedModel, ModelError> {
+        core::config::resolve_model(&self.provider, &self.providers, model)
+    }
+
+    /// 按模型引用构造 rig 的模型客户端。规则见 [`core::config::build_model`]。
+    pub fn build_model(&self, model: &str) -> Result<DynModel<Completion>, ModelError> {
+        core::config::build_model(&self.provider, &self.providers, model)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 环境变量是进程级状态，测试之间必须串行。
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// 每个测试可能设置的变量；测试开始与结束都清掉。
+    const KEYS: &[&str] = &[
+        "IRIS_INFER__PROVIDER__MODEL",
+        "IRIS_INFER__PROVIDER__BASE_URL",
+        "IRIS_INFER__PROVIDER__TIMEOUT_SECS",
+        "IRIS_INFER__PROVIDERS__FAST__MODEL",
+        "IRIS_INFER__LISTEN",
+        "IRIS_INFER__PUBLIC_URL",
+        "IRIS_INFER__DB",
+        "IRIS_INFER__CLIENTS",
+        "IRIS_INFER__AGENTS",
+        "IRIS_INFER__TASK_MCP_COMMANDS",
+    ];
+
+    fn clear() {
+        for key in KEYS {
+            // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+            unsafe {
+                std::env::remove_var(key);
+            }
+        }
+    }
+
+    #[test]
+    fn 默认值可用() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        clear();
+        let config = Config::load().unwrap();
+        assert_eq!(config.listen, "127.0.0.1:8787");
+        assert_eq!(config.public_url, None);
+        assert_eq!(config.db, "~/.local/share/iris/infer.db");
+        assert_eq!(config.base_url(), "http://127.0.0.1:8787");
+        assert!(config.clients.is_empty());
+        assert!(config.agents.is_empty());
+        assert_eq!(
+            config.task_mcp_commands,
+            ["khala".to_string(), "/usr/bin/khala".to_string()]
+        );
+        assert_eq!(config.provider.timeout_secs, 120);
+    }
+
+    #[test]
+    fn 环境变量读标量子表与_json() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        clear();
+        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+        unsafe {
+            std::env::set_var("IRIS_INFER__PROVIDER__MODEL", "deepseek-chat");
+            std::env::set_var(
+                "IRIS_INFER__PROVIDER__BASE_URL",
+                "https://api.example.com/v1",
+            );
+            std::env::set_var("IRIS_INFER__PROVIDER__TIMEOUT_SECS", "60");
+            std::env::set_var("IRIS_INFER__PROVIDERS__FAST__MODEL", "fast-model");
+            std::env::set_var("IRIS_INFER__LISTEN", "127.0.0.1:9000");
+            std::env::set_var("IRIS_INFER__DB", "/tmp/infer-test.db");
+            std::env::set_var(
+                "IRIS_INFER__CLIENTS",
+                r#"[{"name":"iris","token_env":"IRIS_TEST_INFER_TOKEN"}]"#,
+            );
+            std::env::set_var(
+                "IRIS_INFER__AGENTS",
+                r#"[{"id":"sandbox","name":"沙盒","model":"fast/chat","default":true,"allow_self":true}]"#,
+            );
+            std::env::set_var("IRIS_INFER__TASK_MCP_COMMANDS", r#"["khala"]"#);
+        }
+        let config = Config::load().unwrap();
+        clear();
+
+        assert_eq!(config.provider.model, "deepseek-chat");
+        assert_eq!(
+            config.provider.base_url.as_deref(),
+            Some("https://api.example.com/v1")
+        );
+        assert_eq!(config.provider.timeout_secs, 60);
+        assert_eq!(config.providers["fast"].model, "fast-model");
+        assert_eq!(config.listen, "127.0.0.1:9000");
+        assert_eq!(config.db, "/tmp/infer-test.db");
+        assert_eq!(config.base_url(), "http://127.0.0.1:9000");
+        assert_eq!(config.clients.len(), 1);
+        assert_eq!(config.clients[0].name, "iris");
+        assert_eq!(
+            config.clients[0].token_env.as_deref(),
+            Some("IRIS_TEST_INFER_TOKEN")
+        );
+        assert_eq!(config.agents.len(), 1);
+        assert_eq!(config.agents[0].id, "sandbox");
+        assert_eq!(config.agents[0].model, "fast/chat");
+        assert!(config.agents[0].default);
+        assert!(config.agents[0].allow_self);
+        assert_eq!(config.task_mcp_commands, ["khala".to_string()]);
+    }
+
+    #[test]
+    fn 非法_json_报配置错() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        clear();
+        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+        unsafe {
+            std::env::set_var("IRIS_INFER__AGENTS", "{不是 JSON");
+        }
+        let error = Config::load().expect_err("非法 JSON 应报错");
+        clear();
+        assert!(
+            error.to_string().contains("IRIS_INFER__AGENTS"),
+            "实际: {error}"
+        );
+    }
+
+    #[test]
+    fn 库路径展开家目录() {
+        let config = Config {
+            db: "~/.agents/infer.db".to_string(),
+            ..Config::default()
+        };
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            assert_eq!(config.db_path(), home.join(".agents/infer.db"));
+        }
+    }
+}

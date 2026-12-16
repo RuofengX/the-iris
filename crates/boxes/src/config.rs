@@ -1,36 +1,37 @@
-//! 配置：TOML 文件加环境变量覆盖。
+//! 配置：只从 `IRIS_BOXES__*` 环境变量读。
 //!
-//! 环境变量用 `BOXES_` 前缀，层级用双下划线，例如：
-//! - `BOXES_PODMAN_SOCKET=unix:///tmp/podman.sock`
-//! - `BOXES_IMAGE=docker.io/library/debian:12-slim`
-//! - `BOXES_NETWORK_MODE=none`
-//! - `BOXES_LIMITS__MEMORY_MB=1024`
+//! 环境变量前缀 `IRIS_BOXES__`，层级用双下划线，例如：
+//! - `IRIS_BOXES__PODMAN_SOCKET=unix:///tmp/podman.sock`
+//! - `IRIS_BOXES__IMAGE=docker.io/library/debian:12-slim`
+//! - `IRIS_BOXES__NETWORK_MODE=none`
+//! - `IRIS_BOXES__LIMITS__MEMORY_MB=1024`
 //!
-//! 优先级：环境变量高于文件。
+//! 租户授权 `TENANTS` 是一个装 JSON 的环境变量：
+//! `IRIS_BOXES__TENANTS='{"iris":{"uids":[1000,999]}}'`。
+//! 没设的变量用本文件里的默认值，不认识的变量忽略；没有配置文件、没有
+//! `--config`，也不生成默认配置。变量表见 `docs/design/config.md`。
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use figment::Figment;
-use figment::providers::{Env, Format, Toml};
-use serde::{Deserialize, Serialize};
+use figment::providers::Env;
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use thiserror::Error;
+
+/// 环境变量前缀。
+const PREFIX: &str = "IRIS_BOXES__";
+/// 装 JSON 文本的键（前缀后的名字），不交给 figment。
+const JSON_KEYS: &[&str] = &["TENANTS"];
 
 /// 配置加载或校验失败。
 #[derive(Debug, Error)]
 pub enum ConfigError {
-    /// 读配置文件失败。
-    #[error("读配置失败: {0}")]
-    Read(#[from] std::io::Error),
-
-    /// 配置文件格式或类型不合法。
+    /// 环境变量读不出来：类型不符等。
     #[error("配置不合法: {0}")]
-    Figment(String),
-
-    /// 写默认配置失败。
-    #[error("生成配置失败: {0}")]
-    Write(#[from] toml::ser::Error),
+    Env(String),
 
     /// 配置值不满足安全约束。
     #[error("配置无效: {0}")]
@@ -38,7 +39,7 @@ pub enum ConfigError {
 }
 
 /// boxes 全部配置。
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct Config {
     /// rootless Podman API 的 Unix 域套接字。
@@ -59,6 +60,7 @@ pub struct Config {
     /// `socket_path` 的文件名。
     pub socket_dir: String,
     /// 可选的套接字所属组（组名或数字 gid）；留空表示不改组。
+    #[serde(deserialize_with = "deserialize_text")]
     pub socket_group: String,
     /// 每租户持久工作目录的根目录（挂到容器 `/workspace`）。
     pub workspace_root: String,
@@ -80,17 +82,18 @@ pub struct Config {
     pub shell: ShellConfig,
     /// fs 工具限制。
     pub fs: FsConfig,
-    /// 租户授权：`[tenants.<id>]`，键是租户 id，值是允许访问它的 uid 列表。
+    /// 租户授权：`IRIS_BOXES__TENANTS` 的 JSON，键是租户 id，值是允许访问它
+    /// 的 uid 列表。
     ///
     /// 没写在这里的租户只能由守护进程自身的 uid（即运行 `boxes serve` 的用户）
     /// 访问；要跨 UID 接入（例如系统服务 infer 连某用户的 boxes），把对端 uid
     /// 写进对应租户的 `uids`。
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[serde(default)]
     pub tenants: HashMap<String, TenantConfig>,
 }
 
 /// 一个租户的授权配置。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct TenantConfig {
     /// 允许访问该租户的连接方 uid 列表（Unix peer credentials 里的 uid）。
@@ -125,7 +128,7 @@ impl Default for Config {
 }
 
 /// 容器资源限制。
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct Limits {
     /// 内存上限，MB。
@@ -150,7 +153,7 @@ impl Default for Limits {
 }
 
 /// shell 工具限制。
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct ShellConfig {
     /// 前台默认超时，秒。
@@ -178,7 +181,7 @@ impl Default for ShellConfig {
 }
 
 /// fs 工具限制。
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct FsConfig {
     /// 单次读取字节上限。
@@ -203,51 +206,14 @@ impl Default for FsConfig {
 }
 
 impl Config {
-    /// 缺省配置路径：遵循 XDG，缺省 `~/.config/iris/boxes.toml`。
-    pub fn default_path() -> PathBuf {
-        if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME")
-            && !dir.is_empty()
-        {
-            return PathBuf::from(dir).join("iris").join("boxes.toml");
+    /// 从 `IRIS_BOXES__*` 环境变量读配置并校验；没设的键用默认值。
+    pub fn load() -> Result<Self, ConfigError> {
+        let mut config: Self = from_env(JSON_KEYS)?;
+        if let Some(tenants) = env_json::<HashMap<String, TenantConfig>>("TENANTS")? {
+            config.tenants = tenants;
         }
-        expand_home("~/.config/iris/boxes.toml")
-    }
-
-    /// 读一个配置文件，环境变量覆盖文件值，并校验配置。
-    pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
-        let figment = Figment::new()
-            .merge(Toml::file(path))
-            .merge(Env::prefixed("BOXES_").split("__"));
-        let config: Config = figment
-            .extract()
-            .map_err(|error| ConfigError::Figment(error.to_string()))?;
         config.validate()?;
         Ok(config)
-    }
-
-    /// 读配置文件；文件不存在就按默认值生成一份。
-    ///
-    /// 返回值第二项表示这次是否新建了文件。环境变量只覆盖返回的生效配置，
-    /// 不写进文件。
-    pub fn load_or_create(path: impl AsRef<Path>) -> Result<(Self, bool), ConfigError> {
-        let path = path.as_ref();
-        if path.exists() {
-            return Ok((Self::load(path)?, false));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let text = format!(
-            "# the-iris boxes 配置文件\n# 环境变量可用 BOXES_ 前缀覆盖，嵌套用双下划线。\n\n{}",
-            Config::default().to_toml()?
-        );
-        std::fs::write(path, text)?;
-        Ok((Self::load(path)?, true))
-    }
-
-    /// 转成 TOML 文本。
-    pub fn to_toml(&self) -> Result<String, ConfigError> {
-        Ok(toml::to_string_pretty(self)?)
     }
 
     /// 校验配置安全约束。
@@ -424,6 +390,29 @@ impl Config {
     }
 }
 
+/// 按 `IRIS_BOXES__` 前缀读环境变量并解析成 `T`。
+///
+/// 标量与子表交给 figment 按 `__` 分层解析；`json_keys` 里的键不交给它，
+/// 由 [`env_json`] 自己读。
+fn from_env<T: DeserializeOwned>(json_keys: &[&str]) -> Result<T, ConfigError> {
+    Figment::new()
+        .merge(Env::prefixed(PREFIX).ignore(json_keys).split("__"))
+        .extract()
+        .map_err(|error| ConfigError::Env(error.to_string()))
+}
+
+/// 读一个装 JSON 文本的环境变量（`IRIS_BOXES__<key>`）；没设或空白返回 `None`。
+fn env_json<T: DeserializeOwned>(key: &str) -> Result<Option<T>, ConfigError> {
+    let name = format!("{PREFIX}{key}");
+    let raw = match std::env::var(&name) {
+        Ok(raw) if !raw.trim().is_empty() => raw,
+        _ => return Ok(None),
+    };
+    serde_json::from_str(raw.trim())
+        .map(Some)
+        .map_err(|error| ConfigError::Env(format!("环境变量 {name} 不是合法 JSON: {error}")))
+}
+
 fn deserialize_mode<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -436,9 +425,30 @@ where
     }
     match Value::deserialize(deserializer)? {
         Value::Text(text) => Ok(text),
-        // TOML 的 0o660 会按整数到达；转成八进制字符串统一处理。
-        Value::Number(number) => Ok(format!("{number:o}")),
+        // 环境变量里的 `0660` 会被 figment 解析成整数 660；按十进制文本还原，
+        // 后面 `parse_octal_mode` 再把它当八进制数字解析。
+        Value::Number(number) => Ok(number.to_string()),
     }
+}
+
+/// 纯数字（例如数字 gid）与 `true`/`false` 会被 figment 解析成对应类型；
+/// 这里按原文本还原成字符串，避免这些合法字符串值解析失败。
+fn deserialize_text<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Value {
+        Text(String),
+        Number(u64),
+        Bool(bool),
+    }
+    Ok(match Value::deserialize(deserializer)? {
+        Value::Text(text) => text,
+        Value::Number(number) => number.to_string(),
+        Value::Bool(flag) => flag.to_string(),
+    })
 }
 
 /// 解析八进制权限字符串（`"0660"`、`"0o660"`、`"660"`）；非法返回 `None`。
@@ -548,12 +558,54 @@ pub fn expand_home(path: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::{ENV_LOCK, TempDir};
+    use crate::test_util::ENV_LOCK;
+
+    /// 每个测试可能设置的变量；测试开始与结束都清掉。
+    const KEYS: &[&str] = &[
+        "IRIS_BOXES__PODMAN_SOCKET",
+        "IRIS_BOXES__IMAGE",
+        "IRIS_BOXES__ALLOW_IMAGE_PULL",
+        "IRIS_BOXES__SOCKET_PATH",
+        "IRIS_BOXES__SOCKET_MODE",
+        "IRIS_BOXES__SOCKET_DIR",
+        "IRIS_BOXES__SOCKET_GROUP",
+        "IRIS_BOXES__WORKSPACE_ROOT",
+        "IRIS_BOXES__IDLE_TTL_SECS",
+        "IRIS_BOXES__REAPER_INTERVAL_SECS",
+        "IRIS_BOXES__READ_ONLY_ROOT",
+        "IRIS_BOXES__NETWORK_MODE",
+        "IRIS_BOXES__SELINUX_RELABEL",
+        "IRIS_BOXES__TMPFS_SIZE_MB",
+        "IRIS_BOXES__LIMITS__MEMORY_MB",
+        "IRIS_BOXES__LIMITS__CPUS",
+        "IRIS_BOXES__LIMITS__PIDS_LIMIT",
+        "IRIS_BOXES__LIMITS__NOFILE",
+        "IRIS_BOXES__SHELL__DEFAULT_TIMEOUT_SECS",
+        "IRIS_BOXES__SHELL__MAX_TIMEOUT_SECS",
+        "IRIS_BOXES__SHELL__MAX_OUTPUT_BYTES",
+        "IRIS_BOXES__SHELL__MAX_SESSION_BUFFER_BYTES",
+        "IRIS_BOXES__SHELL__MAX_SESSIONS",
+        "IRIS_BOXES__FS__MAX_READ_BYTES",
+        "IRIS_BOXES__FS__MAX_WRITE_BYTES",
+        "IRIS_BOXES__FS__MAX_LIST_ENTRIES",
+        "IRIS_BOXES__FS__MAX_READ_LINES",
+        "IRIS_BOXES__TENANTS",
+    ];
+
+    fn clear() {
+        for key in KEYS {
+            // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+            unsafe {
+                std::env::remove_var(key);
+            }
+        }
+    }
 
     #[test]
     fn 默认配置通过校验且安全默认正确() {
-        let config = Config::default();
-        config.validate().unwrap();
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear();
+        let config = Config::load().unwrap();
         assert_eq!(config.image, "docker.io/library/debian:12-slim");
         assert!(!config.allow_image_pull);
         assert!(config.read_only_root);
@@ -565,27 +617,22 @@ mod tests {
     }
 
     #[test]
-    fn 部分_toml_用默认值补齐并可被环境变量覆盖() {
+    fn 环境变量覆盖标量子表并保留其他默认值() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = TempDir::new("config-partial");
-        let path = dir.0.join("boxes.toml");
-        std::fs::write(
-            &path,
-            "image = \"docker.io/library/almalinux:10-minimal\"\n[limits]\nmemory_mb = 1024\n",
-        )
-        .unwrap();
-
+        clear();
         // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
         unsafe {
-            std::env::set_var("BOXES_NETWORK_MODE", "boxes-net");
-            std::env::set_var("BOXES_IDLE_TTL_SECS", "42");
+            std::env::set_var(
+                "IRIS_BOXES__IMAGE",
+                "docker.io/library/almalinux:10-minimal",
+            );
+            std::env::set_var("IRIS_BOXES__LIMITS__MEMORY_MB", "1024");
+            std::env::set_var("IRIS_BOXES__NETWORK_MODE", "boxes-net");
+            std::env::set_var("IRIS_BOXES__IDLE_TTL_SECS", "42");
+            std::env::set_var("IRIS_BOXES__NOPE", "1");
         }
-        let config = Config::load(&path).unwrap();
-        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
-        unsafe {
-            std::env::remove_var("BOXES_NETWORK_MODE");
-            std::env::remove_var("BOXES_IDLE_TTL_SECS");
-        }
+        let config = Config::load().unwrap();
+        clear();
 
         assert_eq!(config.image, "docker.io/library/almalinux:10-minimal");
         assert_eq!(config.limits.memory_mb, 1024);
@@ -593,23 +640,6 @@ mod tests {
         assert_eq!(config.network_mode, "boxes-net");
         assert_eq!(config.idle_ttl_secs, 42);
         assert!(config.read_only_root);
-    }
-
-    #[test]
-    fn 首次加载会生成默认配置() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = TempDir::new("config-create");
-        let path = dir.0.join("nested").join("boxes.toml");
-        assert!(!path.exists());
-        let (config, created) = Config::load_or_create(&path).unwrap();
-        assert!(created);
-        assert!(path.exists());
-        assert_eq!(config.network_mode, "none");
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("podman_socket"), "实际: {text}");
-
-        let (_, created_again) = Config::load_or_create(&path).unwrap();
-        assert!(!created_again);
     }
 
     #[test]
@@ -672,27 +702,6 @@ mod tests {
     }
 
     #[test]
-    fn 缺省配置路径遵循_xdg() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let saved = std::env::var_os("XDG_CONFIG_HOME");
-        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
-        unsafe {
-            std::env::set_var("XDG_CONFIG_HOME", "/tmp/boxes-xdg");
-        }
-        assert_eq!(
-            Config::default_path(),
-            PathBuf::from("/tmp/boxes-xdg/iris/boxes.toml")
-        );
-        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
-        unsafe {
-            match saved {
-                Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
-                None => std::env::remove_var("XDG_CONFIG_HOME"),
-            }
-        }
-    }
-
-    #[test]
     fn 默认_podman_socket_优先_xdg_runtime_dir() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let saved = std::env::var_os("XDG_RUNTIME_DIR");
@@ -724,15 +733,18 @@ mod tests {
     }
 
     #[test]
-    fn 租户授权配置解析与校验() {
-        let dir = TempDir::new("tenants-config");
-        let path = dir.0.join("boxes.toml");
-        std::fs::write(
-            &path,
-            "[tenants.iris]\nuids = [1000, 1001]\n\n[tenants.extra]\n",
-        )
-        .unwrap();
-        let config = Config::load(&path).unwrap();
+    fn 租户授权从_json_环境变量读并校验() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear();
+        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+        unsafe {
+            std::env::set_var(
+                "IRIS_BOXES__TENANTS",
+                r#"{"iris":{"uids":[1000,1001]},"extra":{}}"#,
+            );
+        }
+        let config = Config::load().unwrap();
+        clear();
         assert_eq!(config.tenants["iris"].uids, vec![1000, 1001]);
         assert!(config.tenants["extra"].uids.is_empty());
 
@@ -744,20 +756,38 @@ mod tests {
             matches!(bad.validate(), Err(ConfigError::Invalid(_))),
             "非法租户 id 要报配置错"
         );
+
+        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+        unsafe {
+            std::env::set_var("IRIS_BOXES__TENANTS", "{不是 JSON");
+        }
+        let result = Config::load();
+        clear();
+        let error = result.expect_err("非法 JSON 应报配置错");
+        assert!(
+            error.to_string().contains("IRIS_BOXES__TENANTS"),
+            "实际: {error}"
+        );
     }
 
     #[test]
     fn 套接字默认权限与目录配置() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear();
         let config = Config::default();
         assert_eq!(config.socket_mode, "0660");
         assert_eq!(config.socket_mode_bits(), 0o660);
         assert_eq!(config.socket_path(), expand_home("~/.agents/boxes.sock"));
 
-        let text = "socket_path = \"~/.agents/boxes.sock\"\nsocket_mode = 0o660\nsocket_dir = \"/run/iris/boxes\"\nsocket_group = \"1234\"\n";
-        let dir = TempDir::new("socket-config");
-        let path = dir.0.join("boxes.toml");
-        std::fs::write(&path, text).unwrap();
-        let config = Config::load(&path).unwrap();
+        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+        unsafe {
+            std::env::set_var("IRIS_BOXES__SOCKET_PATH", "~/.agents/boxes.sock");
+            std::env::set_var("IRIS_BOXES__SOCKET_MODE", "0660");
+            std::env::set_var("IRIS_BOXES__SOCKET_DIR", "/run/iris/boxes");
+            std::env::set_var("IRIS_BOXES__SOCKET_GROUP", "1234");
+        }
+        let config = Config::load().unwrap();
+        clear();
         assert_eq!(config.socket_mode_bits(), 0o660);
         assert_eq!(
             config.socket_path(),

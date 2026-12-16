@@ -7,7 +7,6 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use core::config::Config;
 use rmcp::RoleClient;
 use rmcp::ServiceExt;
 use rmcp::model::{
@@ -43,28 +42,28 @@ impl Drop for TempDir {
     }
 }
 
-fn write_config(dir: &Path, socket: &Path) -> PathBuf {
-    let path = dir.join("khala.toml");
-    let mut config = Config::default();
-    config.daemon.socket_path = socket.display().to_string();
-    config.daemon.graphs_dir = dir.join("graphs").display().to_string();
-    let db_dir = dir.join("db");
-    let sock_dir = dir.join("node-sockets");
-    let text = format!(
-        "{}\n[khala]\ndb_dir = {:?}\nnode_socket_dir = {:?}\n",
-        config.to_toml().unwrap(),
-        db_dir.display().to_string(),
-        sock_dir.display().to_string()
-    );
-    std::fs::write(&path, text).unwrap();
-    path
+/// khala 子进程的环境变量：套接字、数据库与节点套接字目录都在临时目录下。
+fn khala_env(dir: &Path, socket: &Path) -> Vec<(String, String)> {
+    vec![
+        (
+            "IRIS_KHALA__SOCKET".to_string(),
+            socket.display().to_string(),
+        ),
+        (
+            "IRIS_KHALA__DB_DIR".to_string(),
+            dir.join("db").display().to_string(),
+        ),
+        (
+            "IRIS_KHALA__NODE_SOCKET_DIR".to_string(),
+            dir.join("node-sockets").display().to_string(),
+        ),
+    ]
 }
 
-async fn start_serve(config: &Path, socket: &Path) -> Child {
+async fn start_serve(env: &[(String, String)], socket: &Path) -> Child {
     let mut serve = Command::new(env!("CARGO_BIN_EXE_khala"))
-        .arg("--config")
-        .arg(config)
         .arg("serve")
+        .envs(env.iter().cloned())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -92,9 +91,12 @@ async fn stop_serve(mut serve: Child) {
     let _ = serve.wait().await;
 }
 
-async fn connect(config: &Path, extra: &[&str]) -> RunningService<RoleClient, ClientConfig> {
+async fn connect(
+    env: &[(String, String)],
+    extra: &[&str],
+) -> RunningService<RoleClient, ClientConfig> {
     let mut command = Command::new(env!("CARGO_BIN_EXE_khala"));
-    command.arg("--config").arg(config).arg("mcp").args(extra);
+    command.arg("mcp").args(extra).envs(env.iter().cloned());
     let transport = TokioChildProcess::new(command).expect("启动 khala mcp 失败");
     let client = ClientConfig::new(
         ClientCapabilities::default(),
@@ -148,15 +150,15 @@ async fn tool_names(client: &RunningService<RoleClient, ClientConfig>) -> Vec<St
 async fn 读端点与写端点分离且能建图编辑查询() {
     let dir = TempDir::new("e2e");
     let socket = dir.0.join("khala.sock");
-    let config = write_config(&dir.0, &socket);
-    let serve = start_serve(&config, &socket).await;
+    let env = khala_env(&dir.0, &socket);
+    let serve = start_serve(&env, &socket).await;
     assert!(
         Path::new(&format!("{}.write", socket.display())).exists(),
         "写端点套接字应已创建"
     );
 
     // 默认连接读端点：只有查询工具。
-    let read = connect(&config, &[]).await;
+    let read = connect(&env, &[]).await;
     let read_names = tool_names(&read).await;
     let expected_read: Vec<String> = khala::daemon::read_tool_definitions()
         .into_iter()
@@ -168,7 +170,7 @@ async fn 读端点与写端点分离且能建图编辑查询() {
     assert!(read_names.contains(&"list_graphs".to_string()));
 
     // 显式写端点：只有写工具。
-    let write = connect(&config, &["--endpoint", "write"]).await;
+    let write = connect(&env, &["--endpoint", "write"]).await;
     let write_names = tool_names(&write).await;
     let expected_write: Vec<String> = khala::daemon::write_tool_definitions()
         .into_iter()
@@ -277,11 +279,10 @@ async fn 读端点与写端点分离且能建图编辑查询() {
 async fn khala_mcp_在守护进程没启动时非零退出并给出提示() {
     let dir = TempDir::new("noserve");
     let socket = dir.0.join("nope.sock");
-    let config = write_config(&dir.0, &socket);
+    let env = khala_env(&dir.0, &socket);
     let output = Command::new(env!("CARGO_BIN_EXE_khala"))
-        .arg("--config")
-        .arg(&config)
         .arg("mcp")
+        .envs(env.iter().cloned())
         .stdin(Stdio::null())
         .output()
         .await

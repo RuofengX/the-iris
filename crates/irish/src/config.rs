@@ -1,23 +1,21 @@
-//! irish 自己读的配置：`irish.toml` 里的 `[a2a]` 一段。
+//! irish 的配置：只从 `IRIS_IRISH__*` 环境变量读。
 //!
-//! `core` 的 [`core::config::Config`] 没有 A2A 接线的字段，所以 irish 读自己的
-//! 文件、只取自己需要的那一段；来源顺序与 `core` 一致（`/etc/iris/irish.toml`
-//! 加用户配置加 `IRIS_*` 环境变量，如 `IRIS_A2A__SANDBOX__URL`）。irish 不读
-//! infer 与 khala 的配置文件。
+//! 键是 `A2A__DEFAULT_MODE`、`A2A__SANDBOX__URL`、`A2A__SANDBOX__TOKEN_ENV`、
+//! `A2A__LOCAL__URL`、`A2A__LOCAL__TOKEN_ENV`，层级用 `__` 连接（变量表见
+//! `docs/design/config.md`）。没设的键用本文件里的默认值，不认识的变量忽略；
+//! 没有配置文件、没有 `--config`，也不生成默认配置。
 //!
 //! 启动普通 shell 时不读这里；只有交互壳需要默认模式、或者真要走 AI 时才
 //! 读配置，读不到就按默认值走，不影响登录与命令执行。
 
-use core::config::{ConfigSources, user_config_path};
-use figment::Figment;
-use figment::providers::{Env, Format, Toml};
-use serde::{Deserialize, Serialize};
+use core::config::from_env;
+use serde::Deserialize;
 use thiserror::Error;
 
 use crate::route::Mode;
 
-/// 配置文件名里的模块名（`irish.toml`）。
-const MODULE: &str = "irish";
+/// 环境变量前缀。
+const PREFIX: &str = "IRIS_IRISH__";
 
 /// 读配置失败。
 #[derive(Debug, Error)]
@@ -25,7 +23,7 @@ const MODULE: &str = "irish";
 pub struct ConfigError(String);
 
 /// irish 的配置。
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Config {
     /// AI 聊天接的 A2A 对端。
@@ -33,7 +31,7 @@ pub struct Config {
 }
 
 /// A2A 接线。
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct A2a {
     /// 交互壳启动时的默认模式：`command` 或 `chat`。
@@ -55,7 +53,7 @@ impl A2a {
 }
 
 /// 一张 AgentCard 所在服务的地址与鉴权。
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Endpoint {
     /// A2A 服务基地址（如 `http://127.0.0.1:8787`）。
@@ -87,27 +85,9 @@ impl Endpoint {
 }
 
 impl Config {
-    /// 按标准来源链读 `irish.toml`：缺省 `~/.config/iris/irish.toml`，
-    /// 低优先级叠加 `/etc/iris/irish.toml`。
+    /// 从 `IRIS_IRISH__*` 环境变量读配置。没设的键用默认值。
     pub fn load() -> Result<Self, ConfigError> {
-        Self::load_sources(&ConfigSources::standard(MODULE, user_config_path(MODULE)))
-    }
-
-    /// 按给定来源读配置：系统与用户配置文件，再加 `IRIS_*` 环境变量。
-    ///
-    /// 内核命令行里的 `irisos.*` 不读：那一条路径要复用 `core` 的私有
-    /// provider，目前先只走文件与环境变量。
-    pub fn load_sources(sources: &ConfigSources) -> Result<Self, ConfigError> {
-        let mut figment = Figment::new();
-        for path in std::iter::once(&sources.system).chain(sources.user.iter()) {
-            figment = figment.merge(Toml::file(path));
-        }
-        if sources.env {
-            figment = figment.merge(Env::prefixed("IRIS_").split("__"));
-        }
-        figment
-            .extract()
-            .map_err(|error| ConfigError(error.to_string()))
+        from_env(PREFIX, &[]).map_err(|error| ConfigError(error.to_string()))
     }
 }
 
@@ -116,36 +96,44 @@ mod tests {
     use super::*;
     use crate::route::Guide;
 
-    /// 把一段 TOML 写到临时文件，返回只含这个用户配置的来源。
-    fn sources_with(toml: &str, name: &str) -> ConfigSources {
-        let path =
-            std::env::temp_dir().join(format!("irish-config-{name}-{}.toml", std::process::id()));
-        std::fs::write(&path, toml).unwrap();
-        ConfigSources {
-            system: std::env::temp_dir().join("irish-nonexistent-system.toml"),
-            user: Some(path),
-            cmdline: String::new(),
-            env: false,
+    /// 环境变量是进程级状态，测试之间必须串行。
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// 每个测试可能设置的变量；测试开始与结束都清掉。
+    const KEYS: &[&str] = &[
+        "IRIS_IRISH__A2A__DEFAULT_MODE",
+        "IRIS_IRISH__A2A__SANDBOX__URL",
+        "IRIS_IRISH__A2A__SANDBOX__TOKEN_ENV",
+        "IRIS_IRISH__A2A__LOCAL__URL",
+        "IRIS_IRISH__A2A__LOCAL__TOKEN_ENV",
+    ];
+
+    fn clear() {
+        for key in KEYS {
+            // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+            unsafe {
+                std::env::remove_var(key);
+            }
         }
     }
 
     #[test]
     fn 读_a2a_两端与默认模式() {
-        let sources = sources_with(
-            r#"
-            [a2a]
-            default_mode = "chat"
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        clear();
+        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+        unsafe {
+            std::env::set_var("IRIS_IRISH__A2A__DEFAULT_MODE", "chat");
+            std::env::set_var("IRIS_IRISH__A2A__SANDBOX__URL", "http://127.0.0.1:8787");
+            std::env::set_var(
+                "IRIS_IRISH__A2A__SANDBOX__TOKEN_ENV",
+                "IRIS_A2A_SANDBOX_TOKEN",
+            );
+            std::env::set_var("IRIS_IRISH__A2A__LOCAL__URL", "http://127.0.0.1:8788");
+        }
+        let config = Config::load().unwrap();
+        clear();
 
-            [a2a.sandbox]
-            url = "http://127.0.0.1:8787"
-            token_env = "IRIS_A2A_SANDBOX_TOKEN"
-
-            [a2a.local]
-            url = "http://127.0.0.1:8788"
-            "#,
-            "basic",
-        );
-        let config = Config::load_sources(&sources).unwrap();
         assert_eq!(config.a2a.default_mode, Mode::Chat);
         assert_eq!(config.a2a.sandbox.url(), Some("http://127.0.0.1:8787"));
         assert_eq!(config.a2a.sandbox.token_env, "IRIS_A2A_SANDBOX_TOKEN");
@@ -161,38 +149,39 @@ mod tests {
     }
 
     #[test]
-    fn 没写_a2a_时用默认值() {
-        let sources = sources_with("[agent]\nretries = 1\n", "other-sections");
-        let config = Config::load_sources(&sources).unwrap();
+    fn 没设_a2a_时用默认值() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        clear();
+        let config = Config::load().unwrap();
         assert_eq!(config.a2a.default_mode, Mode::Command);
         assert_eq!(config.a2a.sandbox.url(), None);
         assert_eq!(config.a2a.local.url(), None);
     }
 
     #[test]
-    fn 示例配置能加载() {
-        let path =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/examples/irish.toml");
-        let sources = ConfigSources {
-            system: std::env::temp_dir().join("irish-nonexistent-system.toml"),
-            user: Some(path),
-            cmdline: String::new(),
-            env: false,
-        };
-        let config = Config::load_sources(&sources).expect("示例配置应当能加载");
-        assert_eq!(config.a2a.default_mode, Mode::Command);
-        assert_eq!(config.a2a.sandbox.url(), Some("http://127.0.0.1:8787"));
-        assert_eq!(
-            config.a2a.local.url(),
-            Some("http://127.0.0.1:8787/agents/host")
-        );
+    fn 空地址当成没配置() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        clear();
+        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+        unsafe {
+            std::env::set_var("IRIS_IRISH__A2A__LOCAL__URL", "  ");
+        }
+        let config = Config::load().unwrap();
+        clear();
+        assert_eq!(config.a2a.local.url(), None);
     }
 
     #[test]
-    fn 空地址当成没配置() {
-        let sources = sources_with("[a2a.local]\nurl = \"  \"\n", "blank");
-        let config = Config::load_sources(&sources).unwrap();
-        assert_eq!(config.a2a.local.url(), None);
+    fn 非法的默认模式报配置错() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        clear();
+        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+        unsafe {
+            std::env::set_var("IRIS_IRISH__A2A__DEFAULT_MODE", "nope");
+        }
+        let result = Config::load();
+        clear();
+        assert!(result.is_err(), "未知模式应报配置错");
     }
 
     #[test]

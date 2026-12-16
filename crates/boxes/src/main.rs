@@ -5,10 +5,10 @@
 //! - `boxes mcp --tenant <id>`：把标准输入输出桥接到守护进程，连接绑定
 //!   到指定租户。
 //!
-//! 配置路径：`--config` 优先，其次 `XDG_CONFIG_HOME/iris/boxes.toml`，
-//! 缺省 `~/.config/iris/boxes.toml`；文件不存在时按默认值生成。
+//! 配置只从 `IRIS_BOXES__*` 环境变量读（变量表见 `docs/design/config.md`）：
+//! 标量按 `__` 分层，`IRIS_BOXES__TENANTS` 是装 JSON 的租户授权。没有配置文件、
+//! 没有 `--config`，也不生成默认配置。
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -26,10 +26,6 @@ use clap::{Parser, Subcommand};
     about = "the-iris rootless Podman 沙盒 MCP 服务"
 )]
 struct Args {
-    /// 配置文件路径。缺省遵循 XDG 规则。
-    #[arg(long, global = true)]
-    config: Option<PathBuf>,
-
     #[command(subcommand)]
     command: Command,
 }
@@ -57,11 +53,7 @@ async fn main() {
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
-    let config_path = args.config.unwrap_or_else(Config::default_path);
-    let (config, created) = Config::load_or_create(&config_path)?;
-    if created {
-        eprintln!("已生成配置：{}", config_path.display());
-    }
+    let config = Config::load()?;
 
     match args.command {
         Command::Serve => {

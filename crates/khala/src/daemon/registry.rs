@@ -1,6 +1,6 @@
 //! 图注册表与应用全局状态。
 //!
-//! [`App`] 持有两份配置（`core` 的通用配置与 `[khala]` 段）、三个独立
+//! [`App`] 持有 khala 自己的配置、三个独立
 //! SQLite 库（图谱/经验/方法）、A2A 派发器、节点作用域注册表与图 id 到会话
 //! 句柄的注册表。每张图一个独立的会话任务，独立调度与落盘，图之间不共享
 //! 可变状态。
@@ -18,7 +18,6 @@ use crate::graph::{
 };
 use crate::store::Stores;
 use crate::util::secret_graph_id;
-use core::config::Config;
 
 use super::a2a::A2aDispatcher;
 use super::attempts::{AttemptRegistry, NodeScoper};
@@ -95,7 +94,6 @@ impl Drop for Registry {
 
 /// 守护进程全局状态。
 pub struct App {
-    config: Arc<Config>,
     khala: Arc<KhalaConfig>,
     stores: Stores,
     registry: Registry,
@@ -108,17 +106,13 @@ pub struct App {
 }
 
 impl App {
-    /// 用配置、khala 配置与注入的 A2A 派发器构造应用，并从 `graphs.db` 恢复已有图。
+    /// 用 khala 配置与注入的 A2A 派发器构造应用，并从 `graphs.db` 恢复已有图。
     ///
     /// 测试可注入假的 [`NodeDispatcher`]；真实入口用 [`App::from_config`]。
-    pub async fn new(
-        config: Config,
-        khala: KhalaConfig,
-        dispatch: NodeDispatcher,
-    ) -> Result<Self, AppError> {
+    pub async fn new(khala: KhalaConfig, dispatch: NodeDispatcher) -> Result<Self, AppError> {
         let stores = Stores::open(&khala.db_dir()).await?;
-        let slots = config.daemon.model_concurrency.max(1);
-        let max_graphs = config.daemon.max_graphs.max(1);
+        let slots = khala.model_concurrency.max(1);
+        let max_graphs = khala.max_graphs.max(1);
         let node_socket_group = if khala.node_socket_group.trim().is_empty() {
             None
         } else {
@@ -128,7 +122,6 @@ impl App {
             )
         };
         let app = Self {
-            config: Arc::new(config),
             khala: Arc::new(khala),
             stores,
             registry: Registry::new(),
@@ -143,19 +136,14 @@ impl App {
         Ok(app)
     }
 
-    /// 真实入口：用 `[khala.a2a]` 构造 A2A 派发器。
-    pub async fn from_config(config: Config, khala: KhalaConfig) -> Result<Self, AppError> {
+    /// 真实入口：用 `IRIS_KHALA__A2A__*` 构造 A2A 派发器。
+    pub async fn from_config(khala: KhalaConfig) -> Result<Self, AppError> {
         let dispatcher = A2aDispatcher::new(khala.a2a.clone());
         let dispatch: NodeDispatcher = Arc::new(move |task| {
             let dispatcher = dispatcher.clone();
             Box::pin(async move { dispatcher.dispatch(task).await })
         });
-        Self::new(config, khala, dispatch).await
-    }
-
-    /// 通用配置。
-    pub fn config(&self) -> &Arc<Config> {
-        &self.config
+        Self::new(khala, dispatch).await
     }
 
     /// khala 自己的配置。
@@ -329,9 +317,9 @@ impl App {
 
     fn spawn_for(&self, graph: Graph) -> GraphHandle {
         let mut config = ExecutorConfig::new();
-        config.max_parallel = self.config.daemon.max_parallel_nodes.max(1);
+        config.max_parallel = self.khala.max_parallel_nodes.max(1);
         config.a2a_slots = self.a2a_slots.clone();
-        config.retries = self.config.agent.retries;
+        config.retries = self.khala.retries;
         let save: SaveFn = {
             let store = self.stores.graphs.clone();
             Arc::new(move |graph: Graph| {

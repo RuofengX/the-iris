@@ -11,6 +11,7 @@
 //! - 不设步数、回合数、深度、上下文窗口或单任务超时之类的硬上限；
 //!   只通过 `CancelTask` 显式取消。
 
+pub mod config;
 pub mod executor;
 pub mod server;
 
