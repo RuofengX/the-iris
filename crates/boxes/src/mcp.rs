@@ -74,8 +74,8 @@ pub fn tool_definitions() -> Vec<Tool> {
         Tool::new(
             TOOL_SHELL,
             "在租户沙盒容器内执行 shell 命令并管理会话，工作目录 /workspace。\
-action=run 启动命令，默认后台运行并立即返回会话名；mode=foreground 等待结束（timeout_secs，默认 120），返回退出码与 stdout/stderr。\
-action=output 读会话输出尾部（lines 默认 200）；action=send 写标准输入（raw=true 不自动补换行）；action=kill 结束会话；action=list 列出会话。",
+action=run 启动命令，默认后台运行并立即返回会话名；mode=foreground 等待结束（timeout_secs，默认不限，0 也不限），返回退出码与 stdout/stderr。\
+action=output 读会话输出尾部（lines 不给则返回全部）；action=send 写标准输入（raw=true 不自动补换行）；action=kill 结束会话；action=list 列出会话。",
             schema(json!({
                 "type": "object",
                 "properties": {
@@ -99,7 +99,7 @@ action=output 读会话输出尾部（lines 默认 200）；action=send 写标�
                     },
                     "timeout_secs": {
                         "type": "integer",
-                        "description": "foreground 等待上限，秒"
+                        "description": "foreground 等待上限，秒；0 或不给表示不限"
                     },
                     "input": {
                         "type": "string",
@@ -111,7 +111,7 @@ action=output 读会话输出尾部（lines 默认 200）；action=send 写标�
                     },
                     "lines": {
                         "type": "integer",
-                        "description": "action=output 取最后多少行，默认 200"
+                        "description": "action=output 取最后多少行，不给则返回全部"
                     }
                 },
                 "required": ["action"]
@@ -120,14 +120,14 @@ action=output 读会话输出尾部（lines 默认 200）；action=send 写标�
         Tool::new(
             TOOL_FS_READ,
             "读取工作目录 /workspace 内的文件（path 为相对路径，也接受 /workspace/...）。\
-文本按行返回（offset 行偏移，默认 0；limit 行数，默认 200）；二进制内容自动用 base64 返回（offset/limit 为字节），也可显式指定 encoding。\
+文本按行返回（offset 行偏移，默认 0；limit 行数，不给就读到文件末尾）；二进制内容自动用 base64 返回（offset/limit 为字节），也可显式指定 encoding。\
 不能读工作目录外的路径，符号链接逃逸会被拒绝。",
             schema(json!({
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "工作目录内的相对路径"},
                     "offset": {"type": "integer", "description": "文本为行偏移，base64 为字节偏移，默认 0"},
-                    "limit": {"type": "integer", "description": "文本为行数（默认 200），base64 为字节数（默认读到文件末尾）"},
+                    "limit": {"type": "integer", "description": "文本为行数，base64 为字节数；不给就读到文件末尾"},
                     "encoding": {
                         "type": "string",
                         "enum": ["auto", "text", "base64"],
@@ -159,14 +159,14 @@ content 默认按 UTF-8 文本写入；encoding=base64 时写入 base64 解码�
         Tool::new(
             TOOL_FS_LIST,
             "列出工作目录 /workspace 内的目录内容（path 默认根目录）。\
-recursive=false 只列一层；recursive=true 默认深度 3，可用 max_depth 指定。\
+recursive=false 只列一层；recursive=true 默认遍历全部层级，可用 max_depth 指定。\
 不跟随符号链接。",
             schema(json!({
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "目录相对路径，默认 ."},
                     "recursive": {"type": "boolean", "description": "是否递归列举，默认 false"},
-                    "max_depth": {"type": "integer", "description": "递归深度；递归时默认 3"}
+                    "max_depth": {"type": "integer", "description": "递归深度；不给就遍历全部层级"}
                 }
             })),
         ),

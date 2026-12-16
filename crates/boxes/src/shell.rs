@@ -16,11 +16,10 @@ use serde::Deserialize;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
 
-use crate::backend::{ContainerBackend, ExecChunk, ExecHandle, ExecRequest, WORKSPACE_MOUNT};
+use crate::backend::{
+    BackendError, ContainerBackend, ExecChunk, ExecHandle, ExecRequest, WORKSPACE_MOUNT,
+};
 use crate::service::{ActiveExecGuard, Service, TenantState};
-
-/// `action=output` 默认取尾部多少行。
-const DEFAULT_OUTPUT_LINES: usize = 200;
 
 /// shell 动作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -64,7 +63,7 @@ pub struct ShellArgs {
     /// 会话名，默认 `default`。
     #[serde(default)]
     pub session: Option<String>,
-    /// 前台超时，秒。
+    /// 前台超时，秒；0 表示不限，不给则用配置里的默认值。
     #[serde(default)]
     pub timeout_secs: Option<u64>,
     /// `send` 写入内容。
@@ -73,7 +72,7 @@ pub struct ShellArgs {
     /// `send` 时不自动补换行。
     #[serde(default)]
     pub raw: bool,
-    /// `output` 取尾部多少行，默认 200。
+    /// `output` 取尾部多少行，不给就返回全部。
     #[serde(default)]
     pub lines: Option<usize>,
 }
@@ -87,11 +86,15 @@ pub enum SessionStatus {
     Exited(Option<i32>),
 }
 
-/// 取输出尾部 `lines` 行。
-fn render_tail(data: &[u8], lines: usize) -> String {
+/// 取输出尾部 `lines` 行；`None` 返回全部。
+fn render_tail(data: &[u8], lines: Option<usize>) -> String {
     let text = String::from_utf8_lossy(data);
-    let selected: Vec<&str> = text.lines().rev().take(lines).collect();
-    selected.into_iter().rev().collect::<Vec<_>>().join("\n")
+    let all: Vec<&str> = text.lines().collect();
+    let start = match lines {
+        Some(lines) => all.len().saturating_sub(lines),
+        None => 0,
+    };
+    all[start..].join("\n")
 }
 
 /// 一个后台会话。
@@ -389,7 +392,18 @@ async fn run_background(
                 }
             }
         }
-        let code = inspect_exit(backend.as_ref(), &reader_exec_id).await;
+        let code = match inspect_exit(backend.as_ref(), &reader_exec_id).await {
+            Ok(code) => code,
+            Err(error) => {
+                let note = format!("\n[查询退出码失败: {error}]\n");
+                reader_session
+                    .output
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .extend_from_slice(note.as_bytes());
+                None
+            }
+        };
         reader_session.set_status(SessionStatus::Exited(code));
         let _ = reader_session.finished_tx.send(true);
     });
@@ -467,9 +481,6 @@ async fn run_foreground(
     let timeout_secs = args
         .timeout_secs
         .unwrap_or(service.config().shell.default_timeout_secs);
-    if timeout_secs == 0 {
-        return Err("timeout_secs 必须大于 0".to_string());
-    }
 
     let dir = next_session_dir();
     let pid_file = format!("{dir}/pid");
@@ -506,31 +517,38 @@ async fn run_foreground(
         }
     };
 
-    match tokio::time::timeout(Duration::from_secs(timeout_secs), drain).await {
-        Ok(()) => {
-            kill_guard.disarm();
-            let code = inspect_exit(backend.as_ref(), &exec_id).await;
-            Ok(report_foreground(code, &stdout_buf, &stderr_buf))
+    let timed_out = if timeout_secs == 0 {
+        drain.await;
+        false
+    } else {
+        tokio::time::timeout(Duration::from_secs(timeout_secs), drain)
+            .await
+            .is_err()
+    };
+    if timed_out {
+        if let Err(error) = backend.kill_process_group(&container, &pid_file).await {
+            eprintln!("boxes：前台超时后结束进程组失败：{error}");
         }
-        Err(_) => {
-            if let Err(error) = backend.kill_process_group(&container, &pid_file).await {
-                eprintln!("boxes：前台超时后结束进程组失败：{error}");
-            }
-            kill_guard.disarm();
-            Ok(format_timeout(timeout_secs, &stdout_buf, &stderr_buf))
-        }
+        kill_guard.disarm();
+        return Ok(format_timeout(timeout_secs, &stdout_buf, &stderr_buf));
     }
+    kill_guard.disarm();
+    let code = inspect_exit(backend.as_ref(), &exec_id).await;
+    Ok(report_foreground(code, &stdout_buf, &stderr_buf))
 }
 
-async fn inspect_exit(backend: &dyn ContainerBackend, exec_id: &str) -> Option<i32> {
-    for _ in 0..20 {
-        match backend.inspect_exec(exec_id).await {
-            Ok(status) if !status.running => return status.exit_code.map(|code| code as i32),
-            Ok(_) => tokio::time::sleep(Duration::from_millis(25)).await,
-            Err(_) => return None,
+/// 轮询 exec 直到明确终态；只在后端确认终态或报错时返回，不设轮询次数。
+async fn inspect_exit(
+    backend: &dyn ContainerBackend,
+    exec_id: &str,
+) -> Result<Option<i32>, BackendError> {
+    loop {
+        let status = backend.inspect_exec(exec_id).await?;
+        if !status.running {
+            return Ok(status.exit_code.map(|code| code as i32));
         }
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    None
 }
 
 fn append_stream_sections(text: &mut String, stdout: &[u8], stderr: &[u8]) {
@@ -554,11 +572,16 @@ fn append_stream_sections(text: &mut String, stdout: &[u8], stderr: &[u8]) {
     }
 }
 
-fn report_foreground(code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> String {
-    let mut text = format!(
-        "退出码: {}\n",
-        code.map_or_else(|| "未知".to_string(), |code| code.to_string())
-    );
+fn report_foreground(
+    code: Result<Option<i32>, BackendError>,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> String {
+    let mut text = match code {
+        Ok(Some(code)) => format!("退出码: {code}\n"),
+        Ok(None) => "退出码: 未知\n".to_string(),
+        Err(error) => format!("退出码: 未知（查询失败: {error}）\n"),
+    };
     if stdout.is_empty() && stderr.is_empty() {
         text.push_str("没有输出\n");
     } else {
@@ -582,7 +605,7 @@ fn output(state: &Arc<TenantState>, args: &ShellArgs) -> Result<String, String> 
         .sessions
         .get(&name)
         .ok_or_else(|| format!("没有名为 {name} 的会话"))?;
-    let lines = args.lines.unwrap_or(DEFAULT_OUTPUT_LINES);
+    let lines = args.lines;
     let status = session.status();
     let mut text = {
         let data = session
@@ -764,13 +787,6 @@ mod tests {
         let error = execute(&service, &state, request).await.unwrap_err();
         assert!(error.contains("会话名"), "实际: {error}");
 
-        let mut request = args(ShellAction::Run);
-        request.command = Some("echo x".to_string());
-        request.mode = ShellMode::Foreground;
-        request.timeout_secs = Some(0);
-        let error = execute(&service, &state, request).await.unwrap_err();
-        assert!(error.contains("timeout_secs"), "实际: {error}");
-
         let request = args(ShellAction::List);
         assert_eq!(
             execute(&service, &state, request).await.unwrap(),
@@ -822,6 +838,20 @@ mod tests {
         let text = execute(&service, &state, request).await.unwrap();
         assert!(text.contains("退出码: 0"), "实际: {text}");
         assert!(text.contains("没有输出"), "实际: {text}");
+    }
+
+    #[tokio::test]
+    async fn 前台超时为_0_表示不限() {
+        let (_dir, backend, service, state) = setup().await;
+        backend.add_plan("echo slow", MockPlan::outputs("ok\n", "", 0));
+
+        let mut request = args(ShellAction::Run);
+        request.command = Some("echo slow".to_string());
+        request.mode = ShellMode::Foreground;
+        request.timeout_secs = Some(0);
+        let text = execute(&service, &state, request).await.unwrap();
+        assert!(text.contains("退出码: 0"), "实际: {text}");
+        assert!(backend.kill_calls().is_empty());
     }
 
     #[tokio::test]
@@ -932,12 +962,17 @@ mod tests {
 
     #[test]
     fn 输出取尾部若干行() {
-        assert_eq!(render_tail(b"a\nb\nc\nd\n", 2), "c\nd");
+        assert_eq!(render_tail(b"a\nb\nc\nd\n", Some(2)), "c\nd");
         assert_eq!(
-            render_tail(b"0123456789abcdefghij", 10),
+            render_tail(b"0123456789abcdefghij", Some(10)),
             "0123456789abcdefghij"
         );
-        assert_eq!(render_tail(b"", 5), "");
+        assert_eq!(render_tail(b"", Some(5)), "");
+        // 不给行数就返回全部，不做人为截断。
+        let many: String = (0..300).map(|index| format!("line-{index}\n")).collect();
+        let all = render_tail(many.as_bytes(), None);
+        assert_eq!(all.lines().count(), 300);
+        assert!(all.ends_with("line-299"));
     }
 
     #[tokio::test]

@@ -57,7 +57,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     match args.command {
         Command::Serve => {
-            let backend = Arc::new(PodmanBackend::connect(config.podman_socket()).await?);
+            let backend = Arc::new(
+                PodmanBackend::connect(config.podman_socket(), config.podman_timeout_secs).await?,
+            );
             let service = Arc::new(Service::new(config.clone(), backend)?);
             let report = service.reconcile().await?;
             eprintln!(

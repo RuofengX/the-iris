@@ -76,6 +76,7 @@ boxes）还要在 `IRIS_BOXES__TENANTS` 里写出对端 uid，否则连接会被
 | `IRIS_BOXES__SOCKET_MODE` | 套接字权限（八进制） | `0660` |
 | `IRIS_BOXES__SOCKET_GROUP` | 套接字属组（组名或 gid） | 空 |
 | `IRIS_BOXES__PODMAN_SOCKET` | Podman 的 Docker 兼容 API 地址（`unix://...` 或绝对路径） | 由 `XDG_RUNTIME_DIR` / uid 推导 |
+| `IRIS_BOXES__PODMAN_TIMEOUT_SECS` | bollard 请求（含连接）超时，秒；`0` 表示不限 | `0` |
 | `IRIS_BOXES__IMAGE` | 租户容器镜像 | `docker.io/library/debian:12-slim` |
 | `IRIS_BOXES__ALLOW_IMAGE_PULL` | 本地缺镜像时是否自动拉取 | `false` |
 | `IRIS_BOXES__WORKSPACE_ROOT` | 租户工作目录根（挂到 `/workspace`） | `~/.agents/boxes/workspaces` |
@@ -84,7 +85,7 @@ boxes）还要在 `IRIS_BOXES__TENANTS` 里写出对端 uid，否则连接会被
 | `IRIS_BOXES__READ_ONLY_ROOT` | 容器根文件系统只读 | `true` |
 | `IRIS_BOXES__NETWORK_MODE` | 容器网络模式（禁止 `host`） | `none` |
 | `IRIS_BOXES__SELINUX_RELABEL` | 挂载工作目录时加 SELinux `:Z` | `true` |
-| `IRIS_BOXES__SHELL__DEFAULT_TIMEOUT_SECS` | 前台默认超时（秒），调用方可用 `timeout_secs` 覆盖 | `120` |
+| `IRIS_BOXES__SHELL__DEFAULT_TIMEOUT_SECS` | 前台默认超时（秒，`0` 表示不限），调用方可用 `timeout_secs` 覆盖 | `0` |
 | `IRIS_BOXES__TENANTS` | 租户授权，JSON 映射（见下） | `{}` |
 
 租户授权默认不需要配置（只有守护进程自身的 uid 能用任何租户）；跨 UID 接入时用
@@ -128,7 +129,7 @@ boxes serve
 - `cap_drop = ["ALL"]`，`no-new-privileges`，不覆盖 seccomp（使用 Podman 默认
   seccomp profile）；
 - 默认 `IRIS_BOXES__NETWORK_MODE=none`。可配置为受控网络名（字母、数字、下划线、连字符、
-  点），但拒绝 `host` 与 `container:` 等共享用法；模型无法指定网络；
+  点，长度由 Podman 校验），但拒绝 `host` 与 `container:` 等共享用法；模型无法指定网络；
 - `/tmp` 与 `/run` 是 tmpfs：`/tmp` 使用 `noexec,nosuid,nodev`，不设大小上限；
 - 不给容器设资源配额：沙盒容器共享系统内存与 CPU，不写 `memory`、`nano_cpus`、
   `pids_limit` 或 `ulimits`；
@@ -144,7 +145,7 @@ boxes serve
 ## 租户、容器与会话
 
 - **租户校验**：租户 id 必须以 ASCII 字母或数字开头，只允许 ASCII 字母、数字、
-  下划线和连字符，最长 48 字符；拒绝 `.`、`/`、空白与 `..`。租户 id 用于容器名
+  下划线和连字符；拒绝 `.`、`/`、空白与 `..`。租户 id 用于容器名
   `boxes-<tenant>`、标签、宿主工作目录名，避免路径穿越与标签注入。
 - **租户授权**：租户既是命名空间也是授权边界。连接前言的租户 id 只是请求，
   能不能用看连接方的 `SO_PEERCRED` uid：默认只允许守护进程自身的 uid；
@@ -155,7 +156,8 @@ boxes serve
   资源，工作目录是持久数据。配置变化（镜像、网络、挂载等）会改变规格指纹，
   下次使用时重建容器，工作目录保留。
 - **懒创建**：第一次工具调用时才确保容器存在；同一租户并发请求由生命周期锁
-  串行化，不会重复创建。
+  串行化，不会重复创建。每次工具调用都会向后端对账缓存的容器状态，容器被外部
+  停止或删除后，下一次调用会自动重新启动或重建。
 - **空闲回收**：守护进程按 `reaper_interval_secs` 周期检查，超过 `idle_ttl_secs`
   没有活跃 exec 且无工具调用的租户会被 stop + remove 容器，工作目录保留。前台
   命令与运行中的后台会话都计入活跃。
@@ -177,10 +179,10 @@ boxes serve
 在租户容器内通过 `podman exec`（bollard exec API）执行命令，工作目录 `/workspace`。
 
 - `action=run` 且默认 `mode=background`：立即返回会话名与提示。
-- `mode=foreground`（`timeout_secs`，默认 120，没有上限）：等待结束，返回退出码、
+- `mode=foreground`（`timeout_secs`，默认不限，`0` 也不限）：等待结束，返回退出码、
   `标准输出:`、`标准错误:`（全量输出，不截断）。超时会在容器内按进程组杀掉命令并
   返回超时提示。
-- `action=output`：读会话输出尾部（默认最后 200 行，`lines` 可调）；输出缓冲不丢弃
+- `action=output`：读会话输出尾部（`lines` 可调；不给就返回全部输出）；输出缓冲不丢弃
   内容；会话结束后附带退出码状态行。
 - `action=send`：写标准输入；默认自动补换行，`raw=true` 按原样写入。
 - `action=kill`：按 pid 文件杀掉容器内进程组并移除会话。
@@ -198,15 +200,15 @@ boxes serve
 绝对路径出界、`..`、NUL 会被拒绝。
 
 - `fs_read`：`path`、可选 `offset`/`limit`、`encoding=auto|text|base64`。文本按行
-  分页（`offset` 行偏移，默认 0；`limit` 行数，默认 200）；二进制自动或显式按
+  分页（`offset` 行偏移，默认 0；`limit` 行数，不给就读到文件末尾）；二进制自动或显式按
   base64 返回（`offset`/`limit` 为字节，不给 `limit` 读到文件末尾）。没有字节上限；
   `truncated` 表示还有更多内容可分页读取。
 - `fs_write`：`path`、`content`、可选 `encoding=utf8|base64`。自动创建父目录；
-  默认编码 UTF-8；拒绝写入符号链接或目录；没有字节上限。
+  默认编码 UTF-8；拒绝写入符号链接、目录与 FIFO/设备等特殊文件；没有字节上限。
 - `fs_edit`：`path`、`old_string`、`new_string`、可选 `replace_all`。默认要求
   `old_string` 唯一匹配，否则报错；只编辑 UTF-8 文本。
-- `fs_list`：`path`（默认 `.`）、`recursive`（默认 false）、`max_depth`（默认
-  递归 3，没有上限）。不跟随符号链接；全量返回，不截断。
+- `fs_list`：`path`（默认 `.`）、`recursive`（默认 false）、`max_depth`（`recursive=true`
+  时不给就遍历全部层级）。不跟随符号链接；全量返回，不截断。
 - `fs_stat`：返回 `kind`、`size`、`symlink`；符号链接会校验目标不逃逸工作目录。
 - `fs_mkdir`：自动建父目录；已存在的目录返回 `created=false`。
 - `fs_remove`：删除文件/目录；非空目录必须显式 `recursive=true`；不能删除工作
@@ -236,9 +238,10 @@ cargo test -p boxes
 ```
 
 覆盖：租户校验、配置解析与环境变量覆盖、容器规格安全默认（纯函数检查创建
-body）、容器生命周期（懒创建、复用、TTL 回收、活跃 exec 保护、孤儿对账、非管理
+body）、容器生命周期（懒创建、复用、TTL 回收、活跃 exec 保护、外部停止/删除后恢复、孤儿对账、非管理
 容器保护、退出停止）、shell 参数校验与前后台会话管理（mock exec 输出/输入/kill、
-超时 kill、取消守卫）、fs 拒绝穿越与符号链接逃逸、分页读写、base64 往返、MCP 工具
+超时 kill、超时为 0 不限、取消守卫）、fs 拒绝穿越与符号链接逃逸、写入 FIFO 立刻报错不挂起、
+默认不截断的读取与递归列举、分页读写、base64 往返、MCP 工具
 调用与错误文本、租户隔离（处理器绑定、文件与会话互不可见、拒绝 tenant 参数）、
 Unix 套接字权限与连接前言校验、SO_PEERCRED 取对端 uid、租户授权（默认只允许
 守护进程自身 uid、允许列表校验、无权连接被关闭）、stdio 代理桥接。

@@ -267,16 +267,18 @@ impl Service {
 
     /// 确保租户容器已创建并运行；懒创建、复用已有容器。
     ///
-    /// 每次工具调用都会刷新租户活跃时间。
+    /// 每次工具调用都会刷新租户活跃时间。缓存只用于避开生命周期锁，容器实际
+    /// 状态每次都会向后端对账：容器被外部停止或删除后，下一次调用会重新启动
+    /// 或重建。
     pub async fn ensure_ready(&self, tenant: &str) -> Result<Arc<TenantState>, String> {
         let state = self.tenant_state(tenant)?;
         state.touch();
-        if state.container_info().is_some_and(|info| info.running) {
+        if self.container_running(&state).await? {
             return Ok(state);
         }
 
         let guard = state.lifecycle.lock().await;
-        if state.container_info().is_some_and(|info| info.running) {
+        if self.container_running(&state).await? {
             state.touch();
             drop(guard);
             return Ok(state);
@@ -294,6 +296,31 @@ impl Service {
         self.register_state(&state);
         drop(guard);
         Ok(state)
+    }
+
+    /// 缓存说运行中时再向后端确认一次；容器不在了或已停止就清掉缓存。
+    async fn container_running(&self, state: &TenantState) -> Result<bool, String> {
+        let Some(cached) = state.container_info() else {
+            return Ok(false);
+        };
+        if !cached.running {
+            return Ok(false);
+        }
+        let live = self
+            .backend
+            .inspect_container(&cached.name)
+            .await
+            .map_err(|error| error.to_string())?;
+        match live {
+            Some(info) if info.running => {
+                state.set_container(Some(info));
+                Ok(true)
+            }
+            _ => {
+                state.set_container(None);
+                Ok(false)
+            }
+        }
     }
 
     /// 确保租户状态仍在映射里（防止与空闲回收竞争后状态脱表）。
@@ -514,6 +541,30 @@ mod tests {
         assert_eq!(bob.workspace(), service.workspace_for("bob").as_path());
         assert_ne!(state.workspace(), bob.workspace());
         assert_eq!(backend.container_names(), vec!["boxes-alice", "boxes-bob"]);
+    }
+
+    #[tokio::test]
+    async fn 容器被外部停止或删除后下一次调用自动恢复() {
+        let dir = TempDir::new("svc-recover");
+        let backend = Arc::new(MockBackend::new());
+        let service = make_service(&dir, &backend, test_config(&dir));
+        let state = service.ensure_ready("alice").await.unwrap();
+        assert_eq!(backend.creates(), 1);
+
+        // 外部停止：缓存还写着运行中，后端已经停了。
+        backend.stop_container("boxes-alice").await.unwrap();
+        let recovered = service.ensure_ready("alice").await.unwrap();
+        assert_eq!(backend.creates(), 1, "同规格容器应重新启动而不是重建");
+        assert!(backend.container("boxes-alice").unwrap().running);
+        assert!(recovered.container_info().unwrap().running);
+        assert!(Arc::ptr_eq(&state, &recovered));
+
+        // 外部删除：容器不在了，要重新创建。
+        backend.remove_container("boxes-alice").await.unwrap();
+        let recovered = service.ensure_ready("alice").await.unwrap();
+        assert_eq!(backend.creates(), 2);
+        assert!(recovered.container_info().unwrap().running);
+        assert_eq!(backend.container_names(), vec!["boxes-alice"]);
     }
 
     #[tokio::test]

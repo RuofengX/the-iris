@@ -367,10 +367,9 @@ pub fn resolve_group(name: &str) -> Result<u32, ConfigError> {
     }
     let c_name = std::ffi::CString::new(name)
         .map_err(|_| ConfigError::Invalid("socket_group 含 NUL 字符".into()))?;
-    let mut buffer_size: usize = 16 * 1024;
+    let mut buffer = vec![0u8; 16 * 1024];
     loop {
         let mut group: libc::group = unsafe { std::mem::zeroed() };
-        let mut buffer = vec![0u8; buffer_size];
         let mut result: *mut libc::group = std::ptr::null_mut();
         // SAFETY: 传入的缓冲区与 group 结构有效；getgrnam_r 写入它们。
         let code = unsafe {
@@ -382,8 +381,10 @@ pub fn resolve_group(name: &str) -> Result<u32, ConfigError> {
                 &mut result,
             )
         };
-        if code == libc::ERANGE && buffer_size < 1024 * 1024 {
-            buffer_size *= 2;
+        if code == libc::ERANGE {
+            // 缓冲区不够：扩大后重试，不设人为上限。
+            let len = buffer.len() * 2;
+            buffer.resize(len, 0);
             continue;
         }
         if code != 0 {

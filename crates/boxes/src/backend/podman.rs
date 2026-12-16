@@ -24,8 +24,18 @@ use super::{
 };
 use crate::tenant::{LABEL_MANAGED, LABEL_SPEC, LABEL_TENANT, MANAGED_VALUE};
 
-/// bollard 连接 Podman API 的超时，秒。
-const CONNECT_TIMEOUT_SECS: u64 = 120;
+/// bollard 把超时秒数交给 `tokio::time::timeout` 控每个请求；到期时刻无法
+/// 表示的 `u64::MAX` 秒在 tokio 里等于没有超时。
+const NO_TIMEOUT_SECS: u64 = u64::MAX;
+
+/// bollard 的超时参数：配置里的 0 表示不限。
+fn bollard_timeout(timeout_secs: u64) -> u64 {
+    if timeout_secs == 0 {
+        NO_TIMEOUT_SECS
+    } else {
+        timeout_secs
+    }
+}
 
 /// 容器内杀掉进程组的脚本。
 ///
@@ -52,20 +62,25 @@ pub struct PodmanBackend {
 
 impl PodmanBackend {
     /// 连接配置指定的 Unix 域套接字，并协商 API 版本。
-    pub async fn connect(socket: &str) -> Result<Self, BackendError> {
+    ///
+    /// `timeout_secs` 为 0 表示不设请求超时。
+    pub async fn connect(socket: &str, timeout_secs: u64) -> Result<Self, BackendError> {
         let socket = socket.trim().to_string();
-        let docker =
-            Docker::connect_with_unix(&socket, CONNECT_TIMEOUT_SECS, bollard::API_DEFAULT_VERSION)
-                .map_err(|error| match &error {
-                    bollard::errors::Error::SocketNotFoundError(path) => BackendError::Connect {
-                        socket: socket.clone(),
-                        message: format!("套接字文件不存在: {path}"),
-                    },
-                    other => BackendError::Connect {
-                        socket: socket.clone(),
-                        message: other.to_string(),
-                    },
-                })?;
+        let docker = Docker::connect_with_unix(
+            &socket,
+            bollard_timeout(timeout_secs),
+            bollard::API_DEFAULT_VERSION,
+        )
+        .map_err(|error| match &error {
+            bollard::errors::Error::SocketNotFoundError(path) => BackendError::Connect {
+                socket: socket.clone(),
+                message: format!("套接字文件不存在: {path}"),
+            },
+            other => BackendError::Connect {
+                socket: socket.clone(),
+                message: other.to_string(),
+            },
+        })?;
         let docker = docker
             .negotiate_version()
             .await
@@ -451,6 +466,23 @@ mod tests {
     }
 
     #[test]
+    fn 超时配置_0_表示不限() {
+        assert_eq!(bollard_timeout(0), u64::MAX);
+        assert_eq!(bollard_timeout(30), 30);
+    }
+
+    #[tokio::test]
+    async fn 不限超时的请求不会被_tokio_打断() {
+        let outcome =
+            tokio::time::timeout(std::time::Duration::from_secs(bollard_timeout(0)), async {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                "done"
+            })
+            .await;
+        assert_eq!(outcome.unwrap(), "done");
+    }
+
+    #[test]
     fn 容器规格默认安全() {
         let body = build_create_body(&sample_spec());
         assert_eq!(
@@ -553,7 +585,7 @@ mod tests {
         };
         config.validate().unwrap();
         let backend = Arc::new(
-            PodmanBackend::connect(config.podman_socket())
+            PodmanBackend::connect(config.podman_socket(), config.podman_timeout_secs)
                 .await
                 .expect("连接 rootless Podman 失败：请先启用 podman.socket 并预载镜像"),
         );

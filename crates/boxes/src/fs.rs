@@ -29,12 +29,6 @@ use crate::backend::{FileKind, WORKSPACE_MOUNT};
 use crate::fs_safe::{self, FsError};
 use crate::service::TenantState;
 
-/// 文本读取的默认行数（分页每页条数；调用方可用 `limit` 覆盖）。
-const DEFAULT_READ_LINES: usize = 200;
-
-/// 递归列举的默认深度。
-const DEFAULT_LIST_DEPTH: usize = 3;
-
 /// 读编码。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -68,7 +62,7 @@ pub struct ReadArgs {
     /// 文本为行偏移（默认 0），base64 为字节偏移。
     #[serde(default)]
     pub offset: Option<u64>,
-    /// 文本为行数（默认 200），base64 为字节数（默认读到文件末尾）。
+    /// 文本为行数，base64 为字节数；不给就读到文件末尾。
     #[serde(default)]
     pub limit: Option<usize>,
     /// 编码。
@@ -103,7 +97,7 @@ pub struct ListArgs {
     /// 是否递归列举。
     #[serde(default)]
     pub recursive: bool,
-    /// 递归深度；默认 3，`recursive=false` 时固定只列一层。
+    /// 递归深度；不给就遍历所有层级，`recursive=false` 时固定只列一层。
     #[serde(default)]
     pub max_depth: Option<usize>,
 }
@@ -245,16 +239,22 @@ fn pretty(value: serde_json::Value) -> Result<String, String> {
 
 /// `fs_read` 实现。
 ///
-/// `offset`/`limit` 是分页能力：文本按行、base64 按字节；`truncated` 表示还有
-/// 更多内容没返回。
+/// `offset`/`limit` 是分页能力：文本按行、base64 按字节；不给 `limit` 读到末尾，
+/// `truncated` 表示还有更多内容没返回。
 pub async fn read(state: &TenantState, args: ReadArgs) -> Result<String, String> {
     let rel = normalize_relative(&args.path)?;
     if rel.as_os_str().is_empty() {
         return Err("fs_read 需要文件路径，不能是工作目录".to_string());
     }
-    let root = open_root(state.workspace())?;
-    let file =
-        fs_safe::open_file_read(&root, &rel).map_err(|error| resolve_error(error, &args.path))?;
+    let workspace = state.workspace().to_path_buf();
+    let original = args.path.clone();
+    // openat2 是同步系统调用，放进阻塞线程池，不占 Tokio worker。
+    let file = tokio::task::spawn_blocking(move || -> Result<std::fs::File, String> {
+        let root = open_root(&workspace)?;
+        fs_safe::open_file_read(&root, &rel).map_err(|error| resolve_error(error, &original))
+    })
+    .await
+    .map_err(blocking_error)??;
     let mut file = tokio::fs::File::from_std(file);
     let size = file
         .metadata()
@@ -288,9 +288,10 @@ pub async fn read(state: &TenantState, args: ReadArgs) -> Result<String, String>
         let start = usize::try_from(args.offset.unwrap_or(0))
             .unwrap_or(usize::MAX)
             .min(total);
-        let end = start
-            .saturating_add(args.limit.unwrap_or(DEFAULT_READ_LINES))
-            .min(total);
+        let end = match args.limit {
+            Some(limit) => start.saturating_add(limit).min(total),
+            None => total,
+        };
         return pretty(json!({
             "path": args.path,
             "encoding": "utf8",
@@ -332,9 +333,14 @@ pub async fn write(state: &TenantState, args: WriteArgs) -> Result<String, Strin
             .decode(args.content.as_bytes())
             .map_err(|error| format!("content 不是合法 base64: {error}"))?,
     };
-    let root = open_root(state.workspace())?;
-    let file =
-        fs_safe::open_file_write(&root, &rel).map_err(|error| write_error(error, &args.path))?;
+    let workspace = state.workspace().to_path_buf();
+    let original = args.path.clone();
+    let file = tokio::task::spawn_blocking(move || -> Result<std::fs::File, String> {
+        let root = open_root(&workspace)?;
+        fs_safe::open_file_write(&root, &rel).map_err(|error| write_error(error, &original))
+    })
+    .await
+    .map_err(blocking_error)??;
     let mut file = tokio::fs::File::from_std(file);
     file.write_all(&data)
         .await
@@ -357,9 +363,14 @@ pub async fn edit(state: &TenantState, args: EditArgs) -> Result<String, String>
     if args.old_string.is_empty() {
         return Err("old_string 不能为空".to_string());
     }
-    let root = open_root(state.workspace())?;
-    let file =
-        fs_safe::open_file_edit(&root, &rel).map_err(|error| write_error(error, &args.path))?;
+    let workspace = state.workspace().to_path_buf();
+    let original = args.path.clone();
+    let file = tokio::task::spawn_blocking(move || -> Result<std::fs::File, String> {
+        let root = open_root(&workspace)?;
+        fs_safe::open_file_edit(&root, &rel).map_err(|error| write_error(error, &original))
+    })
+    .await
+    .map_err(blocking_error)??;
     let mut file = tokio::fs::File::from_std(file);
     let mut data = Vec::new();
     file.read_to_end(&mut data)
@@ -409,9 +420,9 @@ pub async fn list(state: &TenantState, args: ListArgs) -> Result<String, String>
     };
     let rel = normalize_relative(&path_input)?;
     let depth = if args.recursive {
-        args.max_depth.unwrap_or(DEFAULT_LIST_DEPTH)
+        args.max_depth
     } else {
-        1
+        Some(1)
     };
     let workspace = state.workspace().to_path_buf();
     tokio::task::spawn_blocking(move || list_blocking(&workspace, &rel, &path_input, depth))
@@ -423,7 +434,7 @@ fn list_blocking(
     workspace: &Path,
     rel: &Path,
     path_input: &str,
-    depth: usize,
+    depth: Option<usize>,
 ) -> Result<String, String> {
     let root = open_root(workspace)?;
     let start = fs_safe::open_dir(&root, rel).map_err(|error| match error {
@@ -434,7 +445,7 @@ fn list_blocking(
     struct Pending {
         dir: OwnedFd,
         rel: PathBuf,
-        depth_left: usize,
+        depth_left: Option<usize>,
     }
 
     let mut stack = vec![Pending {
@@ -465,12 +476,16 @@ fn list_blocking(
                 "kind": child.kind.as_str(),
                 "size": child.size,
             }));
-            if child.kind == FileKind::Dir && dir.depth_left > 1 {
+            let descend = match dir.depth_left {
+                Some(left) => left > 1,
+                None => true,
+            };
+            if child.kind == FileKind::Dir && descend {
                 match fs_safe::open_child_dir(&dir.dir, &child.name) {
                     Ok(fd) => stack.push(Pending {
                         dir: fd,
                         rel: child_rel,
-                        depth_left: dir.depth_left - 1,
+                        depth_left: dir.depth_left.map(|left| left - 1),
                     }),
                     Err(FsError::NotFound) | Err(FsError::Symlink) | Err(FsError::Escape) => {}
                     Err(error) => {
@@ -566,6 +581,7 @@ mod tests {
     use std::os::unix::fs::symlink;
     use std::path::PathBuf;
     use std::sync::Arc;
+    use std::time::Duration;
 
     use super::*;
     use crate::backend::mock::MockBackend;
@@ -1261,5 +1277,121 @@ mod tests {
         assert_eq!(decoded, raw[70..80]);
         assert_eq!(slice["offset"], 70);
         assert_eq!(slice["truncated"], true);
+    }
+
+    #[tokio::test]
+    async fn 写入特殊文件立刻报错不挂起() {
+        let (_dir, state) = setup().await;
+        let fifo = state.workspace().join("pipe");
+        rustix::fs::mkfifoat(rustix::fs::CWD, &fifo, rustix::fs::Mode::from(0o644)).unwrap();
+        let args = || WriteArgs {
+            path: "pipe".to_string(),
+            content: "x".to_string(),
+            encoding: WriteEncoding::Utf8,
+        };
+
+        // 没有读者：非阻塞打开直接失败，不会卡在等读者上。
+        let error = tokio::time::timeout(Duration::from_secs(5), write(&state, args()))
+            .await
+            .expect("写 FIFO 不应阻塞")
+            .expect_err("写 FIFO 应报错");
+        assert!(error.contains("不是普通文件"), "实际: {error}");
+
+        // 有读者：打开会成功，但 fstat 发现不是普通文件，同样拒绝。
+        let _reader = rustix::fs::open(
+            &fifo,
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NONBLOCK,
+            rustix::fs::Mode::empty(),
+        )
+        .unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(5), write(&state, args()))
+            .await
+            .expect("写 FIFO 不应阻塞")
+            .expect_err("写 FIFO 应报错");
+        assert!(error.contains("不是普通文件"), "实际: {error}");
+    }
+
+    #[tokio::test]
+    async fn 默认不截断读取与递归列举() {
+        let (_dir, state) = setup().await;
+        let mut content = String::new();
+        for index in 0..300 {
+            content.push_str(&format!("line-{index}\n"));
+        }
+        write(
+            &state,
+            WriteArgs {
+                path: "many.txt".to_string(),
+                content,
+                encoding: WriteEncoding::Utf8,
+            },
+        )
+        .await
+        .unwrap();
+        let value = parse(
+            &read(
+                &state,
+                ReadArgs {
+                    path: "many.txt".to_string(),
+                    offset: None,
+                    limit: None,
+                    encoding: ReadEncoding::Auto,
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(value["total_lines"], 300);
+        assert_eq!(value["limit"], 300);
+        assert_eq!(value["truncated"], false);
+        assert!(value["content"].as_str().unwrap().contains("line-299"));
+
+        mkdir(
+            &state,
+            MkdirArgs {
+                path: "a/b/c/d/e/f".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+        let all = parse(
+            &list(
+                &state,
+                ListArgs {
+                    path: ".".to_string(),
+                    recursive: true,
+                    max_depth: None,
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let deepest = all["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["path"] == "a/b/c/d/e/f");
+        assert!(deepest, "不给 max_depth 应列到最深层: {all}");
+
+        let shallow = parse(
+            &list(
+                &state,
+                ListArgs {
+                    path: ".".to_string(),
+                    recursive: true,
+                    max_depth: Some(2),
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let paths: Vec<&str> = shallow["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry["path"] != "many.txt")
+            .map(|entry| entry["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(paths, vec!["a", "a/b"], "max_depth 应截断到该层");
     }
 }

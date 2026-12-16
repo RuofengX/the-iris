@@ -44,6 +44,8 @@ pub enum ConfigError {
 pub struct Config {
     /// rootless Podman API 的 Unix 域套接字。
     pub podman_socket: String,
+    /// bollard 请求（含连接）超时，秒；0 表示不限。
+    pub podman_timeout_secs: u64,
     /// 租户容器使用的镜像。
     pub image: String,
     /// 是否允许本地缺少镜像时自动拉取。默认关闭。
@@ -100,6 +102,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             podman_socket: default_podman_socket(),
+            podman_timeout_secs: 0,
             image: "docker.io/library/debian:12-slim".to_string(),
             allow_image_pull: false,
             socket_path: "~/.agents/boxes.sock".to_string(),
@@ -119,19 +122,11 @@ impl Default for Config {
 }
 
 /// shell 工具配置。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct ShellConfig {
-    /// 前台默认超时，秒（调用方可用 `timeout_secs` 覆盖）。
+    /// 前台默认超时，秒；0 表示不限（调用方可用 `timeout_secs` 覆盖）。
     pub default_timeout_secs: u64,
-}
-
-impl Default for ShellConfig {
-    fn default() -> Self {
-        Self {
-            default_timeout_secs: 120,
-        }
-    }
 }
 
 impl Config {
@@ -209,8 +204,8 @@ impl Config {
         }
 
         let mode = self.network_mode.trim();
-        if mode.is_empty() || mode.len() > 64 {
-            return invalid("network_mode 不能为空且不超过 64 个字符".to_string());
+        if mode.is_empty() {
+            return invalid("network_mode 不能为空".to_string());
         }
         if mode == "host" {
             return invalid("network_mode 不允许 host（默认 none，或使用受控网络名）".to_string());
@@ -222,10 +217,6 @@ impl Config {
             return invalid(format!(
                 "network_mode 含非法字符 `{mode}`：只允许字母、数字、下划线、连字符和点（不允许 container: 等共享用法）"
             ));
-        }
-
-        if self.shell.default_timeout_secs == 0 {
-            return invalid("shell.default_timeout_secs 必须大于 0".to_string());
         }
 
         for tenant in self.tenants.keys() {
@@ -412,15 +403,10 @@ pub fn default_podman_socket() -> String {
 
 /// 当前进程的 uid 与 gid。
 pub fn current_uid_gid() -> (u32, u32) {
-    #[cfg(unix)]
-    {
-        // SAFETY: getuid/getgid 无副作用，始终成功。
-        unsafe { (libc::getuid(), libc::getgid()) }
-    }
-    #[cfg(not(unix))]
-    {
-        (1000, 1000)
-    }
+    (
+        rustix::process::getuid().as_raw(),
+        rustix::process::getgid().as_raw(),
+    )
 }
 
 /// 把开头的 `~` 换成家目录（交给 `shellexpand::tilde`，语义与 shell 一致）。
@@ -436,6 +422,7 @@ mod tests {
     /// 每个测试可能设置的变量；测试开始与结束都清掉。
     const KEYS: &[&str] = &[
         "IRIS_BOXES__PODMAN_SOCKET",
+        "IRIS_BOXES__PODMAN_TIMEOUT_SECS",
         "IRIS_BOXES__IMAGE",
         "IRIS_BOXES__ALLOW_IMAGE_PULL",
         "IRIS_BOXES__SOCKET_PATH",
@@ -472,7 +459,8 @@ mod tests {
         assert_eq!(config.network_mode, "none");
         assert!(config.selinux_relabel);
         assert_eq!(config.idle_ttl_secs, 1800);
-        assert_eq!(config.shell.default_timeout_secs, 120);
+        assert_eq!(config.shell.default_timeout_secs, 0);
+        assert_eq!(config.podman_timeout_secs, 0);
         assert!(config.podman_socket.starts_with("unix://"));
     }
 
@@ -487,6 +475,7 @@ mod tests {
                 "docker.io/library/almalinux:10-minimal",
             );
             std::env::set_var("IRIS_BOXES__SHELL__DEFAULT_TIMEOUT_SECS", "300");
+            std::env::set_var("IRIS_BOXES__PODMAN_TIMEOUT_SECS", "45");
             std::env::set_var("IRIS_BOXES__NETWORK_MODE", "boxes-net");
             std::env::set_var("IRIS_BOXES__IDLE_TTL_SECS", "42");
             std::env::set_var("IRIS_BOXES__NOPE", "1");
@@ -496,6 +485,7 @@ mod tests {
 
         assert_eq!(config.image, "docker.io/library/almalinux:10-minimal");
         assert_eq!(config.shell.default_timeout_secs, 300);
+        assert_eq!(config.podman_timeout_secs, 45);
         assert_eq!(config.network_mode, "boxes-net");
         assert_eq!(config.idle_ttl_secs, 42);
         assert!(config.read_only_root);
@@ -537,12 +527,16 @@ mod tests {
             idle_ttl_secs: 0,
             ..Config::default()
         });
-        bad(Config {
-            shell: ShellConfig {
-                default_timeout_secs: 0,
-            },
+    }
+
+    #[test]
+    fn 网络名长度交给_podman_校验() {
+        let long = "net".repeat(64);
+        let config = Config {
+            network_mode: long,
             ..Config::default()
-        });
+        };
+        assert!(config.validate().is_ok(), "长度不应在 boxes 里限制");
     }
 
     #[test]

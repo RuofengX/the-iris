@@ -294,20 +294,34 @@ pub fn open_file_edit(root: &OwnedFd, rel: &Path) -> Result<File, FsError> {
 /// 创建或覆盖写入文件：逐段拒绝符号链接，自动创建父目录。
 ///
 /// 返回文件句柄与写入路径的最后一段；实际写作用在句柄上，不按路径重开。
+/// `NONBLOCK` 保证打开 FIFO 一类特殊文件时立刻返回而不是等读者，再用 `fstat`
+/// 确认句柄确实是普通文件。
 pub fn open_file_write(root: &OwnedFd, rel: &Path) -> Result<File, FsError> {
     let parts = components(rel);
     let Some((name, parent_parts)) = parts.split_last() else {
         return Err(FsError::IsDir);
     };
     let parent = open_dir_parts(root, parent_parts, true)?;
-    let fd = open_beneath(
+    let fd = match open_beneath(
         &parent,
         name,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::NOFOLLOW,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
         Mode::from(0o666),
         ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
-    )?;
-    Ok(File::from(fd))
+    ) {
+        Ok(fd) => fd,
+        // 非阻塞打开没有读者的 FIFO 会立刻返回 NXIO；按「不是普通文件」报。
+        Err(FsError::Io(error)) if error.raw_os_error() == Some(Errno::NXIO.raw_os_error()) => {
+            return Err(FsError::NotRegular);
+        }
+        Err(error) => return Err(error),
+    };
+    let stat = fstat(&fd).map_err(classify)?;
+    match FileType::from_raw_mode(stat.st_mode) {
+        FileType::Directory => Err(FsError::IsDir),
+        FileType::RegularFile => Ok(File::from(fd)),
+        _ => Err(FsError::NotRegular),
+    }
 }
 
 /// 递归创建目录；返回是否新建了目标目录（已存在的目录返回 `false`）。

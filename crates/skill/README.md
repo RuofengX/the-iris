@@ -121,7 +121,7 @@ IRIS_SKILL__ROOTS='[
 - 超长 description（>1024）、列表型 `allowed-tools`/`compatibility`、`metadata` 非字符串值、`name` 与目录名不一致等记为 warning，值按宽松方式保留。
 - 额外扩展字段原样保留在 frontmatter 中；原始 frontmatter 内部文本（`raw_frontmatter`）存入 SQLite，用于写回时保留原有排版与注释。
 - `disable-model-invocation: true`（或 `disable_model_invocation`、字符串 `"true"`）的技能从 `skills_list` 与 SEP-2640 `skills/list`、`resources/list` 中隐藏（仍可按 uri 直接加载用于诊断）。
-- 常见诊断码：`root_missing`、`root_unreadable`、`root_not_dir`、`dangling_symlink`、`symlink_escape`、`duplicate_skill`、`duplicate_name`、`duplicate_uri`、`duplicate_directory`、`missing_frontmatter`、`unclosed_frontmatter`、`invalid_frontmatter`、`frontmatter_not_mapping`、`missing_name`、`invalid_name`、`name_mismatch`、`missing_description`、`invalid_description`、`description_too_long`、`allowed_tools_not_string`、`compatibility_*`、`metadata_*`、`unreadable_file`、`unreadable_directory`、`unsupported_file`、`non_utf8_name`、`too_deep`、`root_skill_md_ignored`。
+- 常见诊断码：`root_missing`、`root_unreadable`、`root_not_dir`、`dangling_symlink`、`symlink_escape`、`duplicate_skill`、`duplicate_name`、`duplicate_uri`、`duplicate_directory`、`missing_frontmatter`、`unclosed_frontmatter`、`invalid_frontmatter`、`frontmatter_not_mapping`、`missing_name`、`invalid_name`、`name_mismatch`、`missing_description`、`invalid_description`、`description_too_long`、`allowed_tools_not_string`、`compatibility_*`、`metadata_*`、`unreadable_file`、`unreadable_directory`、`unsupported_file`、`non_utf8_name`、`root_skill_md_ignored`。
 
 ## URI 约定
 
@@ -177,14 +177,14 @@ IRIS_SKILL__ROOTS='[
 | --- | --- | --- |
 | `skills_list` | 可选 `query`（name/description 子串，忽略大小写）、`source`（根别名）、`nested`（默认取配置） | `{"count","skills":[{"name","description","uri","source","nested"}]}`，只返回第 1 层元数据；隐藏禁用项 |
 | `skill_load` | `uri` 或 `name` | `{"name","description","uri","source","nested","disabled","digest","size","frontmatter","body","files":[{"path","uri","size","digest"}],"diagnostics"}`；`body` 为去掉 frontmatter 的 Markdown 正文；`files` 只列支持文件不预读 |
-| `skill_read` | `uri`、`path`（相对技能目录） | `{"uri","path","size","digest","mime_type","encoding":"utf8"|"base64","content"}`；拒绝 `..`/绝对路径/symlink 逃逸/特殊文件/超限 |
+| `skill_read` | `uri`、`path`（相对技能目录） | `{"uri","path","size","digest","mime_type","encoding":"utf8"|"base64","content"}`；拒绝 `..`/绝对路径/symlink 逃逸/特殊文件 |
 | `skill_validate` | 可选 `uri`/`name`；都不给时返回全局扫描诊断与有诊断的技能汇总 | `{"ok","name","uri","source","diagnostics"}` 或 `{"ok","skill_count","diagnostics","skills_with_diagnostics"}` |
 | `skill_create` | `name`、`description`、可选 `body`、`source`、`frontmatter` 对象及其余顶层字段（作为额外 frontmatter 字段） | `{"created":true,"name","uri","source","digest","size"}`；只允许可写根，目标目录必须不存在 |
 | `skill_write` | `uri`/`name`；`content`（完整替换）或 `body`/`frontmatter_patch` 至少之一；必填 `expected_digest` | `{"updated":true,"name","uri","source","digest","size"}`；摘要不符返回 `digest_mismatch`；不支持改名 |
 | `skill_write_file` | `uri`/`name`、`path`、`content`、可选 `encoding`（`utf8` 默认或 `base64`）、可选 `expected_digest` | `{"written":true,"skill_uri","uri","path","size","digest"}`；不能写 `SKILL.md` |
 | `skill_delete` | `uri`/`name`、必填 `expected_digest` | `{"deleted":true,"name","uri","source"}`；递归删除技能目录并清理索引 |
 
-常见错误码：`invalid_arguments`、`invalid_name`、`invalid_path`、`path_escape`、`symlink_not_allowed`、`not_regular_file`、`too_large`、`not_found`、`ambiguous_name`、`already_exists`、`read_only_root`、`read_only`、`unknown_root`、`digest_mismatch`、`invalid_skill_md`、`db_error`、`io_error`、`internal_error`、`unknown_tool`。
+常见错误码：`invalid_arguments`、`invalid_name`、`invalid_path`、`path_escape`、`symlink_not_allowed`、`not_regular_file`、`not_found`、`ambiguous_name`、`already_exists`、`read_only_root`、`read_only`、`unknown_root`、`digest_mismatch`、`invalid_skill_md`、`db_error`、`io_error`、`internal_error`、`unknown_tool`。
 
 ## 写入安全与语义
 
@@ -194,7 +194,7 @@ IRIS_SKILL__ROOTS='[
 - `expected_digest`：`skill_write` 与 `skill_delete` 必填，同时校验数据库摘要与实际磁盘 `SKILL.md` 摘要（以磁盘为准）；`skill_write_file` 可选，提供时校验目标文件当前摘要（目标不存在也视为不匹配）。不匹配返回 `digest_mismatch` 与 expected/actual 细节。
 - `skill_write` 的 body-only / `frontmatter_patch` 保留未改动 frontmatter 块的原始文本与注释；被 patch 的顶层键重新序列化为 YAML，`null` 表示删除该键；未改动块原样拼接。
 - 写入后重新解析/扫描技能并更新 SQLite 索引，然后尝试发送 `resources/list_changed`。
-- `skill_delete` 递归删除规范技能目录（`std::fs::remove_dir_all`，不跟随目录内 symlink）；要求技能目录本身不是 symlink 且位于可写根内；同时删除嵌套子技能的索引。它不在读/写端点的工具列表里，只在 dangerous 端点（`IRIS_SKILL__DANGEROUS=true`）注册。
+- `skill_delete` 递归删除规范技能目录（FD 相对的 `safe_fs::remove_dir_tree_under`，从可写根目录 FD 出发逐段打开，不跟随目录内 symlink）；要求技能目录本身不是 symlink 且位于可写根内；同时删除嵌套子技能的索引。它不在读/写端点的工具列表里，只在 dangerous 端点（`IRIS_SKILL__DANGEROUS=true`）注册。
 - 工具面与根可写性是两层开关：`IRIS_SKILL__READ_ONLY=true` 让守护进程只提供读端点（只注册读工具）；把可写根全部设为 `writable: false`（或删掉可写根）则即使接写端点也写不进去。
 
 ## 测试
@@ -206,7 +206,7 @@ cargo test -p skill
 覆盖范围：
 
 - 单元测试：配置默认值与环境变量解析（含 `READ_ONLY`/`DANGEROUS` 互斥）、宽松 frontmatter 解析/写回补丁/YAML 转义、URI 编解码与路径校验、扫描（symlink、断链、隐藏目录、嵌套、去重、symlink 文件/目录逃逸不跟随、SKILL.md symlink 逃逸被拒、根下 symlink 仍跟随与重扫、坏文件仅诊断）、传输层（套接字权限、旧套接字清理、duplex 桥接、错误提示）。
-- 集成测试：多根聚合与来源可见性、重名候选、嵌套默认隐藏与 `IRIS_SKILL__INCLUDE_NESTED`/参数开启、禁用技能隐藏、`skill_read` 文本/base64/穿越/绝对路径/symlink 逃逸/大小限制、`skill_validate`、创建/写入/正文与 frontmatter patch/完整替换/`skill_write_file`/`skill_delete`、摘要冲突、只读根拒绝、原子写无临时文件残留、写后重读一致与索引更新、外部修改的 mtime 刷新、MCP duplex 上的 SEP-2640 方法（`skills/list`、`skills/get`、`resources/list`、`resources/read`、`resources/directory/read`）、工具面按端点裁剪（只读/写/dangerous）、工具面成功/失败文本、分页、`list_changed` 通知、环境变量 `IRIS_SKILL__INCLUDE_NESTED`。
+- 集成测试：多根聚合与来源可见性、重名候选、嵌套默认隐藏与 `IRIS_SKILL__INCLUDE_NESTED`/参数开启、禁用技能隐藏、`skill_read` 文本/base64/穿越/绝对路径/symlink 逃逸、`skill_validate`、创建/写入/正文与 frontmatter patch/完整替换/`skill_write_file`/`skill_delete`、摘要冲突、只读根拒绝、原子写无临时文件残留、写后重读一致与索引更新、外部修改的 mtime 刷新、MCP duplex 上的 SEP-2640 方法（`skills/list`、`skills/get`、`resources/list`、`resources/read`、`resources/directory/read`）、工具面按端点裁剪（只读/写/dangerous）、工具面成功/失败文本、分页、`list_changed` 通知、环境变量 `IRIS_SKILL__INCLUDE_NESTED`。
 - CLI 冒烟测试：真实启动 `skill serve`（Unix 套接字、权限与清理）、经套接字握手列工具与调用、`skill mcp` stdio 代理握手/列工具/调用、读/写/dangerous 端点工具面与 `IRIS_SKILL__READ_ONLY` 只绑定读端点、SIGTERM 优雅退出并删除套接字。
 
 ## 已知限制与待确认点
