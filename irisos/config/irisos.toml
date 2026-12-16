@@ -1,0 +1,86 @@
+# irisOS 集成配置：由 provision.sh 分发给各模块。
+#
+# 这份文件只属于 irisOS（操作系统层），描述「这台机器上各服务怎么接起来」。
+# 各模块（infer / khala / irish / skill / boxes）有自己的配置文件，
+# 由 provision.sh 从这里生成到 /etc/iris/<模块>.toml。
+#
+# 不写任何密钥：模型密钥只经 systemd credentials 给 iris-infer.service；
+# 客户端 token 由 provision.sh 生成并写入 /etc/iris/a2a-token 与密文。
+
+[provider]
+# 模型名由内核 cmdline（irisos.provider.model）或这里提供。
+model = ""
+# base_url = "https://api.deepseek.com/v1"
+# api_key_env 只是环境变量名，不是密钥值。
+api_key_env = "OPENAI_API_KEY"
+timeout_secs = 120
+
+# infer 系统服务：A2A 推理服务，独占模型密钥。
+[infer]
+listen = "127.0.0.1:8787"
+db = "/var/lib/iris-infer/infer.db"
+
+# 默认客户端：irish 与 khala 都用它（名字就是会话隔离的主体标识）。
+[[infer.clients]]
+name = "iris"
+token_file = "iris-infer-client-iris"
+
+# 沙盒智能体：工具走 boxes（MCP），聊天在沙盒里跑。
+[[infer.agents]]
+id = "sandbox"
+name = "iris 沙盒助手"
+description = "在 boxes 沙盒里执行命令与文件操作"
+version = "1.0"
+default = true
+
+[[infer.agents.mcp]]
+name = "boxes"
+command = "/usr/bin/boxes"
+args = ["mcp", "--config", "/etc/iris/boxes.toml", "--tenant", "default"]
+prefix_tools = true
+
+[[infer.agents.mcp]]
+name = "skill"
+command = "/usr/bin/skill"
+args = ["mcp", "--config", "/etc/iris/skill.toml"]
+prefix_tools = true
+
+[[infer.agents.mcp]]
+name = "khala"
+command = "/usr/bin/khala"
+args = ["mcp", "--config", "/etc/iris/khala.toml"]
+prefix_tools = true
+
+# 本机直问智能体：由 irish 的 ^ 前缀调用，高风险。
+[[infer.agents]]
+id = "host"
+name = "iris 本机助手"
+description = "直接在本机工作的智能体（高风险）"
+version = "1.0"
+
+# khala 用户服务：图推理 MCP。
+[daemon]
+socket_path = "/run/iris/sockets/khala.sock"
+
+[khala]
+db_dir = "~/.agents/khala"
+socket_mode = "0660"
+socket_group = "iris-services"
+node_socket_mode = "0660"
+node_socket_group = "iris-services"
+
+[khala.a2a]
+card_url = "http://127.0.0.1:8787/agents/sandbox"
+bearer_token_env = "IRIS_KHALA_A2A_TOKEN"
+
+# irish 登录 shell 的 AI 接线。
+[a2a]
+default_mode = "command"
+
+[a2a.sandbox]
+url = "http://127.0.0.1:8787"
+token_env = "IRIS_A2A_SANDBOX_TOKEN"
+
+[a2a.local]
+url = "http://127.0.0.1:8787/agents/host"
+token_env = "IRIS_A2A_LOCAL_TOKEN"
