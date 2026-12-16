@@ -8,9 +8,12 @@
 # 命令行、没有 --config）；变量表见 docs/design/config.md。
 # - 模型密钥：infer 从 IRIS_API_KEY_FILE（即 %d/iris-infer-api-key）或
 #   $CREDENTIALS_DIRECTORY/iris-infer-api-key 读取；单元里只写环境变量名，不落密钥。
-# - 客户端 token：IRIS_INFER__CLIENTS 的 token_file 写凭证名，infer 在
-#   $CREDENTIALS_DIRECTORY 下找；为每个客户端加下面这种行：
-#   LoadCredentialEncrypted=iris-infer-client-iris:/var/lib/iris/credstore/iris-infer-client-iris
+# - 本机客户端（irish、khala、任何本机程序）走 UDS 入口
+#   IRIS_INFER__SOCKET=/run/iris/sockets/infer.sock：连接方由 SO_PEERCRED 的
+#   uid 认证为 IRIS_INFER__CLIENTS 里的对应客户端，不需要 token；uids 由
+#   provision.sh 写 drop-in（20-local-client.conf）补上。
+# - token（CLIENTS 的 token_file / token_env）只用于 TCP HTTP 客户端；默认配置
+#   里没有任何客户端 token，也没有对应的 LoadCredentialEncrypted 行。
 # - 至少要有一个 client 与一个 agent 才能启动。
 # - sandbox 智能体挂了用户级 MCP 工具（boxes/skill/khala 的 stdio 代理）。infer
 #   启动时连不上某个 MCP 服务会直接失败（不静默降级），所以启动顺序由 systemd
@@ -27,8 +30,9 @@ Type=simple
 User=iris-infer
 Group=iris-infer
 
-# 持久状态 /var/lib/iris-infer，运行期目录 /run/iris-infer；
-# ProtectSystem=strict 下只有这些目录与凭证目录对服务可写。
+# 持久状态 /var/lib/iris-infer，运行期目录 /run/iris-infer；ProtectSystem=strict
+# 只把 /usr、/boot、/etc 挂成只读，/run 不在其中：共享套接字目录
+# /run/iris/sockets 由组权限 iris-services 放行。
 StateDirectory=iris-infer
 StateDirectoryMode=0750
 RuntimeDirectory=iris-infer
@@ -36,20 +40,25 @@ RuntimeDirectoryMode=0750
 
 # 系统凭证：由 PID 1 以 root 读取密文并解密，明文只挂给本服务。
 LoadCredentialEncrypted=iris-infer-api-key:/var/lib/iris/credstore/iris-infer-api-key
-# A2A 客户端 token（IRIS_INFER__CLIENTS 的 token_file = "iris-infer-client-iris"）。
-LoadCredentialEncrypted=iris-infer-client-iris:/var/lib/iris/credstore/iris-infer-client-iris
 Environment=IRIS_API_KEY_FILE=%d/iris-infer-api-key
 
 # 配置就是这里的 Environment=（变量表见 docs/design/config.md）。
 Environment=IRIS_INFER__LISTEN=127.0.0.1:8787
+# 公开的本机 Unix socket 入口：A2A 走这里，跨 UID 靠共享组 iris-services 的
+# 0660 权限（目录 /run/iris/sockets 见 irisos/README.md §4.2）。
+Environment=IRIS_INFER__SOCKET=/run/iris/sockets/infer.sock
+Environment=IRIS_INFER__SOCKET_MODE=0660
+Environment=IRIS_INFER__SOCKET_GROUP=iris-services
 # 会话数据库放在 StateDirectory 下。
 Environment=IRIS_INFER__DB=/var/lib/iris-infer/infer.db
 # 默认模型提供方。api_key_env 只是环境变量名，不是密钥值。
 Environment=IRIS_INFER__PROVIDER__MODEL=deepseek-chat
 Environment=IRIS_INFER__PROVIDER__BASE_URL=https://api.deepseek.com/v1
 Environment=IRIS_INFER__PROVIDER__API_KEY_ENV=OPENAI_API_KEY
-# 客户端凭据（JSON）：token_file 写凭证名，infer 在 $CREDENTIALS_DIRECTORY 下找。
-Environment='IRIS_INFER__CLIENTS=[{"name":"iris","token_file":"iris-infer-client-iris"}]'
+# 客户端凭据（JSON）：本机客户端不带 token，按 UDS 连接方的 SO_PEERCRED uid
+# 认证；uids 由 provision.sh 写 drop-in（20-local-client.conf）补上。
+# token_file / token_env 只用于 TCP HTTP 客户端。
+Environment='IRIS_INFER__CLIENTS=[{"name":"iris"}]'
 # 智能体（JSON）：sandbox 是根卡片（default），挂 boxes/skill/khala 三个只读 MCP
 # 代理；host 是本机智能体，不挂工具。
 Environment='IRIS_INFER__AGENTS=[{"id":"sandbox","name":"iris 沙盒助手","description":"在 boxes 沙盒里执行命令与文件操作","version":"1.0","default":true,"mcp":[{"name":"boxes","command":"/usr/bin/boxes","args":["mcp","--tenant","iris"],"env":{"IRIS_BOXES__SOCKET_DIR":"/run/iris/sockets"},"prefix_tools":true},{"name":"skill","command":"/usr/bin/skill","args":["mcp"],"env":{"IRIS_SKILL__SOCKET_DIR":"/run/iris/sockets"},"prefix_tools":true},{"name":"khala","command":"/usr/bin/khala","args":["mcp"],"env":{"IRIS_KHALA__SOCKET_DIR":"/run/iris/sockets"},"prefix_tools":true}]},{"id":"host","name":"iris 本机助手","description":"直接在本机工作的智能体（高风险）","version":"1.0","default":false}]'

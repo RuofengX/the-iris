@@ -4,26 +4,33 @@
 # 在已启动的 irisOS 上以 root 运行；幂等，可反复执行：
 #   sudo /usr/libexec/irisos/provision.sh [选项]
 #
-# 配置不在这里：每个服务的配置就是它 systemd 单元里的 Environment= /
-# EnvironmentFile=（见 /usr/lib/systemd/{system,user}/iris-*.service 与
-# docs/design/config.md）。本脚本不分发配置，只写 token、凭证与两个环境文件：
-# /etc/iris/a2a.env 与 /etc/iris/boxes.env。
+# 配置不在这里：每个服务的配置就是它 systemd 单元里的 Environment=（见
+# /usr/lib/systemd/{system,user}/iris-*.service 与 docs/design/config.md）。
+# 本脚本不分发服务配置，只写两类机器本地内容：
+#   - provider API key 的加密凭证 /var/lib/iris/credstore/iris-infer-api-key
+#     （systemd encrypted credential，只有 iris-infer.service 读得到）；
+#   - 含数字 uid 的 systemd drop-in：infer 的本机客户端 uid 白名单
+#     （IRIS_INFER__CLIENTS 的 uids）与 boxes 的租户授权（IRIS_BOXES__TENANTS）。
+# 本机客户端经 /run/iris/sockets/infer.sock 按 SO_PEERCRED uid 认证，不生成
+# token、不写 /etc/iris/*.env 或 /etc/profile.d 钩子；token 只剩 provider API key。
 #
 # 本脚本做的事：
-#   1. 应用 sysusers，确认 iris-infer 系统用户与 /var/lib/iris/credstore；
+#   1. 应用 sysusers，确认 iris-infer 系统用户、iris-services 组与
+#      /var/lib/iris/credstore；
 #   2. 创建/修正主用户 iris（登录 shell /usr/bin/irish）与 break-glass 管理员
 #      iris-admin（shell /bin/bash，wheel 组）；root 保持 /bin/bash 不改；
 #   3. 确认 /etc/shells 含 /usr/bin/irish；
-#   4. 生成 A2A 客户端 token（首次）：写 /etc/iris/a2a-token、infer 的加密
-#      凭证 iris-infer-client-iris、/etc/iris/a2a.env 与 /etc/profile.d 钩子
-#      （irish 的 A2A 接线）；并写 /etc/iris/boxes.env 给 boxes 授租户权限
+#   4. 删掉旧版留下的 A2A token/环境文件（幂等，见 LEGACY_A2A_FILES）；
+#   5. 写 systemd drop-in：iris-infer 依赖用户管理器（10-user-manager.conf）与
+#      本机客户端 uid 白名单（20-local-client.conf），再 systemctl daemon-reload；
+#   6. 写用户 drop-in /etc/systemd/user/iris-boxes.service.d/10-tenants.conf
 #      （IRIS_BOXES__TENANTS，uid 从系统解析）；
-#   5. 开启 iris 的 linger，并启用用户级 podman.socket、iris-skill、
-#      iris-khala、iris-boxes；
-#   6. 把 provider API key 用 systemd-creds 加密写入
+#   7. 开启 iris 的 linger，并在用户管理器 daemon-reload 后启用用户级
+#      podman.socket、iris-skill、iris-khala、iris-boxes；
+#   8. 把 provider API key 用 systemd-creds 加密写入
 #      /var/lib/iris/credstore/iris-infer-api-key（root:root 0600）并重启
 #      iris-infer.service；
-#   7. 可选安装 SSH 公钥（--ssh-key-file），最后打印验收命令。
+#   9. 可选安装 SSH 公钥（--ssh-key-file），最后打印验收命令。
 #
 # 不把密钥写入日志、镜像或命令行参数；密钥经文件或终端读入后直接管道给
 # systemd-creds。不要用 `bash -x` 运行本脚本。
@@ -37,15 +44,18 @@ IRIS_INFER_USER="iris-infer"
 CRED_NAME="iris-infer-api-key"
 CRED_DIR="/var/lib/iris/credstore"
 CRED_PATH="${CRED_DIR}/${CRED_NAME}"
-A2A_TOKEN_FILE="/etc/iris/a2a-token"
-A2A_ENV_FILE="/etc/iris/a2a.env"
-A2A_PROFILE="/etc/profile.d/iris-a2a.sh"
-# boxes 的租户授权（IRIS_BOXES__TENANTS）：要拼数字 uid，所以由本脚本写，
-# 供 iris-boxes.service 的 EnvironmentFile= 读。
-BOXES_ENV_FILE="/etc/iris/boxes.env"
-CLIENT_CRED_NAME="iris-infer-client-iris"
-CLIENT_CRED_PATH="${CRED_DIR}/${CLIENT_CRED_NAME}"
 INFER_UNIT="iris-infer.service"
+# drop-in 里要拼数字 uid，所以由本脚本写（不用配置文件、不恢复 /etc/iris/*.env）。
+INFER_DROPIN_DIR="/etc/systemd/system/${INFER_UNIT}.d"
+BOXES_DROPIN_DIR="/etc/systemd/user/iris-boxes.service.d"
+# 旧版（bearer token 接线）留下的文件：每次运行都删掉，幂等。
+LEGACY_A2A_FILES=(
+    /etc/iris/a2a-token
+    /etc/iris/a2a.env
+    /etc/iris/boxes.env
+    /etc/profile.d/iris-a2a.sh
+    /var/lib/iris/credstore/iris-infer-client-iris
+)
 PODMAN_SOCKET="podman.socket"
 USER_UNITS=(iris-skill.service iris-khala.service iris-boxes.service)
 FAILURES=0
@@ -62,8 +72,9 @@ usage() {
 在已启动的 irisOS 上以 root 运行（幂等，可重复执行）。
 
 服务的配置在各自 systemd 单元的 Environment= 里（变量表见仓库里的
-docs/design/config.md）；本脚本不分发配置，只写 token、凭证与
-/etc/iris/{a2a,boxes}.env。
+docs/design/config.md）；本脚本不分发服务配置，只写 provider API key 的
+加密凭证与含数字 uid 的 drop-in（infer 的本机客户端 uid 白名单、boxes 的
+租户授权）。
 
 选项：
   --api-key-file <path>  从文件读取 provider API key（去掉行尾 CR/LF），加密写入
@@ -290,26 +301,100 @@ run_as_primary() {
         "$@"
 }
 
-# 把 iris-infer 挂到 iris 用户的 systemd 用户管理器上。
-# systemd 的 system 与 user 是两套单元图，系统单元不能 After= 用户单元；所以写
-# drop-in 让它依赖系统单元 user@<uid>.service，套接字是否已就绪由
-# iris-infer.service 的 ExecStartPre 等。uid 从系统解析，不写死数字。
-wire_infer_user_dependency() {
-    local uid dropin_dir dropin
-    uid=$(id -u "$PRIMARY_USER")
-    dropin_dir="/etc/systemd/system/${INFER_UNIT}.d"
-    dropin="$dropin_dir/10-user-manager.conf"
-    install -d -m 0755 "$dropin_dir" || die "创建 $dropin_dir 失败"
-    cat > "$dropin" <<EOF || die "写 $dropin 失败"
-# 由 provision.sh 生成：$INFER_UNIT 依赖 $PRIMARY_USER（uid ${uid}）的用户管理器。
+# 删掉旧版留下的 A2A token/环境文件（幂等）。
+#
+# 旧版用 bearer token 把 irish/khala 接到 infer，provision 会写
+# /etc/iris/a2a-token、/etc/iris/a2a.env、/etc/iris/boxes.env、
+# /etc/profile.d/iris-a2a.sh 与 /var/lib/iris/credstore/iris-infer-client-iris。
+# 现在本机客户端走 /run/iris/sockets/infer.sock 按 uid 认证，这些文件都不该再
+# 存在（token 落盘本身就是审计/快照隐患），所以重跑时一律清掉。
+cleanup_legacy_a2a_files() {
+    local f removed=0
+    for f in "${LEGACY_A2A_FILES[@]}"; do
+        if [ -e "$f" ] || [ -L "$f" ]; then
+            if rm -f "$f"; then
+                log "已删除旧版 A2A 文件：$f"
+                removed=$((removed + 1))
+            else
+                warn "删除旧版 A2A 文件失败：$f"
+                FAILURES=$((FAILURES + 1))
+            fi
+        fi
+    done
+    if [ "$removed" -gt 0 ]; then
+        rmdir /etc/iris 2>/dev/null || true
+    fi
+}
+
+# 写 iris-infer 的系统级 drop-in 并 daemon-reload。
+#
+# - 10-user-manager.conf：把 iris-infer 挂到 iris 用户的 systemd 用户管理器上。
+#   systemd 的 system 与 user 是两套单元图，系统单元不能 After= 用户单元；所以
+#   写 drop-in 让它依赖系统单元 user@<uid>.service，套接字是否已就绪由
+#   iris-infer.service 的 ExecStartPre 等。
+# - 20-local-client.conf：IRIS_INFER__CLIENTS 的 uids 白名单。infer 的 UDS 入口
+#   /run/iris/sockets/infer.sock 按连接方 SO_PEERCRED uid 认证本机客户端；这里
+#   允许主用户与 iris-infer 自身以客户端 iris 身份连接，不需要 token。
+#
+# uid 从系统解析，不写死数字。要在 inject_api_key 重启 infer 之前落盘并 reload。
+write_infer_dropins() {
+    local primary_uid infer_uid
+    primary_uid=$(id -u "$PRIMARY_USER") || die "取 $PRIMARY_USER 的 uid 失败"
+    infer_uid=$(id -u "$IRIS_INFER_USER") || die "取 $IRIS_INFER_USER 的 uid 失败"
+
+    install -d -m 0755 "$INFER_DROPIN_DIR" || die "创建 $INFER_DROPIN_DIR 失败"
+
+    local user_manager_dropin="$INFER_DROPIN_DIR/10-user-manager.conf"
+    cat > "$user_manager_dropin" <<EOF || die "写 $user_manager_dropin 失败"
+# 由 provision.sh 生成：$INFER_UNIT 依赖 $PRIMARY_USER（uid ${primary_uid}）的用户管理器。
 [Unit]
-After=user@${uid}.service
-Wants=user@${uid}.service
+After=user@${primary_uid}.service
+Wants=user@${primary_uid}.service
 EOF
-    log "已写 $dropin：$INFER_UNIT 依赖 user@${uid}.service"
+    chmod 0644 "$user_manager_dropin"
+    log "已写 $user_manager_dropin：$INFER_UNIT 依赖 user@${primary_uid}.service"
+
+    local local_client_dropin="$INFER_DROPIN_DIR/20-local-client.conf"
+    cat > "$local_client_dropin" <<EOF || die "写 $local_client_dropin 失败"
+# 由 provision.sh 生成：本机 UDS 客户端 iris 的 uid 白名单。
+# infer 按连接方 SO_PEERCRED uid 认证本机客户端；这里允许 $PRIMARY_USER（${primary_uid}）
+# 与 $IRIS_INFER_USER（${infer_uid}）以客户端 iris 身份连接，不需要 token。
+[Service]
+Environment='IRIS_INFER__CLIENTS=[{"name":"iris","uids":[${primary_uid},${infer_uid}]}]'
+EOF
+    chmod 0644 "$local_client_dropin"
+    log "已写 $local_client_dropin：iris 客户端 uid 白名单 [${primary_uid},${infer_uid}]"
+
     if ! systemctl daemon-reload; then
         die "systemctl daemon-reload 失败"
     fi
+}
+
+# 写 boxes 的租户授权 drop-in：IRIS_BOXES__TENANTS。
+#
+# 租户 id 用主用户名，允许主用户与系统服务 iris-infer 访问。boxes 按连接方的
+# uid（SO_PEERCRED）判定能不能用某个租户：没在配置里列出的租户只允许守护进程
+# 自身的 uid；iris-infer 是系统服务、与主用户不同 UID，所以两个 uid 都要写进去。
+# uid 每次从系统解析，不写死数字。
+#
+# 要在 systemctl --user enable --now 之前落盘：用户管理器在 daemon-reload 后读它，
+# 否则 iris-boxes.service 读不到 IRIS_BOXES__TENANTS。
+write_boxes_tenant_dropin() {
+    local tenant="$PRIMARY_USER"
+    local primary_uid infer_uid
+    primary_uid=$(id -u "$PRIMARY_USER") || die "取 $PRIMARY_USER 的 uid 失败"
+    infer_uid=$(id -u "$IRIS_INFER_USER") || die "取 $IRIS_INFER_USER 的 uid 失败"
+
+    install -d -m 0755 "$BOXES_DROPIN_DIR" || die "创建 $BOXES_DROPIN_DIR 失败"
+    local dropin="$BOXES_DROPIN_DIR/10-tenants.conf"
+    cat > "$dropin" <<EOF || die "写 $dropin 失败"
+# 由 provision.sh 生成：boxes 的租户授权（IRIS_BOXES__TENANTS）。
+# 租户 $tenant 允许 $PRIMARY_USER（${primary_uid}）与 $IRIS_INFER_USER（${infer_uid}）访问。
+[Service]
+Environment='IRIS_BOXES__TENANTS={"$tenant":{"uids":[${primary_uid},${infer_uid}]}}'
+EOF
+    chmod 0644 "$dropin"
+    log "已写 $dropin：租户 $tenant 授权给 $PRIMARY_USER（${primary_uid}）与 $IRIS_INFER_USER（${infer_uid}）"
 }
 
 enable_linger_and_user_services() {
@@ -331,6 +416,8 @@ enable_linger_and_user_services() {
         die "/run/user/${PRIMARY_UID} 不存在；无法运行 systemctl --user"
     fi
 
+    # 先 daemon-reload 再 enable --now：让用户管理器读到上面写的
+    # /etc/systemd/user/iris-boxes.service.d/10-tenants.conf（IRIS_BOXES__TENANTS）。
     if ! run_as_primary systemctl --user daemon-reload; then
         die "systemctl --user daemon-reload 失败（用户 $PRIMARY_USER）"
     fi
@@ -357,118 +444,6 @@ enable_linger_and_user_services() {
             log "已启用并运行用户服务 $unit"
         fi
     done
-}
-
-# 生成一个 64 位十六进制的随机 token。
-make_token() {
-    od -An -tx1 -N32 /dev/urandom | tr -d ' \n'
-}
-
-# 确保 /etc/iris/boxes.env：boxes 的租户授权。
-#
-# 租户 id 用主用户名，允许主用户与系统服务 iris-infer 访问。boxes 按连接方的
-# uid（SO_PEERCRED）判定能不能用某个租户：没在配置里列出的租户只允许守护进程
-# 自身的 uid。iris-infer 是系统服务、与主用户不同 UID，所以要把两个 uid 都写进
-# IRIS_BOXES__TENANTS；uid 每次从系统解析，不写死数字。
-#
-# 写 /etc/iris/boxes.env（root:<主用户> 0640），由 iris-boxes.service 的
-# EnvironmentFile= 注入；每次重跑都重新生成。
-authorize_boxes_tenant() {
-    local tenant="$PRIMARY_USER"
-    local primary_uid infer_uid
-    primary_uid=$(id -u "$PRIMARY_USER") || die "取 $PRIMARY_USER 的 uid 失败"
-    infer_uid=$(id -u "$IRIS_INFER_USER") || die "取 $IRIS_INFER_USER 的 uid 失败"
-    ( umask 027
-      cat > "$BOXES_ENV_FILE" <<EOF
-# 由 irisos provision.sh 生成：boxes 的租户授权（IRIS_BOXES__TENANTS）。
-# 租户 $tenant 允许主用户 $PRIMARY_USER（$primary_uid）与 $IRIS_INFER_USER（$infer_uid）访问。
-IRIS_BOXES__TENANTS={"$tenant":{"uids":[$primary_uid,$infer_uid]}}
-EOF
-    )
-    chown root:"$PRIMARY_USER" "$BOXES_ENV_FILE"
-    chmod 0640 "$BOXES_ENV_FILE"
-    log "boxes 租户 $tenant 授权给 $PRIMARY_USER（$primary_uid）与 $IRIS_INFER_USER（$infer_uid）：$BOXES_ENV_FILE"
-}
-
-# A2A 接线与 boxes 租户授权。
-#
-# 配置本身在各服务的 systemd 单元里；这里只写 token、凭证与两个环境文件：
-# - /etc/iris/a2a-token（root:<主用户> 0640）：服务端与客户端的共同真源；
-# - 加密副本 /var/lib/iris/credstore/iris-infer-client-iris：infer 的
-#   IRIS_INFER__CLIENTS 用 token_file 从 $CREDENTIALS_DIRECTORY 读；
-# - /etc/iris/a2a.env（root:<主用户> 0640）：用户服务的 EnvironmentFile 与
-#   /etc/profile.d 钩子读它，供 irish（IRIS_A2A_*）与 khala（IRIS_KHALA_A2A_TOKEN）；
-# - /etc/profile.d/iris-a2a.sh（0644）：登录时导出 irish 的 IRIS_IRISH__A2A__*
-#   并加载 a2a.env（irish 是登录 shell，没有 systemd 单元）；
-# - /etc/iris/boxes.env（root:<主用户> 0640）：IRIS_BOXES__TENANTS，由
-#   authorize_boxes_tenant 生成。
-#
-# 要在启动用户服务之前跑：iris-boxes.service 的 EnvironmentFile= 指向
-# boxes.env，文件不在时它起不来。
-setup_a2a() {
-    install -d -m 0755 -o root -g root /etc/iris
-    install -d -m 0755 -o root -g root /etc/profile.d
-
-    authorize_boxes_tenant
-
-    local token=""
-    if [ -f "$A2A_TOKEN_FILE" ]; then
-        token=$(tr -d '\r\n' < "$A2A_TOKEN_FILE")
-    fi
-    if [ -z "$token" ]; then
-        token=$(make_token)
-        [ -n "$token" ] || die "生成 A2A 客户端 token 失败"
-        ( umask 027; printf '%s\n' "$token" > "$A2A_TOKEN_FILE" )
-        log "已生成 A2A 客户端 token：$A2A_TOKEN_FILE"
-    else
-        log "复用已有 A2A 客户端 token：$A2A_TOKEN_FILE"
-    fi
-    chown root:"$PRIMARY_USER" "$A2A_TOKEN_FILE"
-    chmod 0640 "$A2A_TOKEN_FILE"
-
-    local tmp="${CLIENT_CRED_PATH}.tmp.$$"
-    rm -f "$tmp"
-    if ! ( umask 077; printf '%s' "$token" | systemd-creds encrypt --name="$CLIENT_CRED_NAME" - "$tmp" ); then
-        rm -f "$tmp"
-        die "加密 A2A 客户端 token 失败；systemd-creds 需要持久 /var/lib/systemd 或 TPM2"
-    fi
-    chown root:root "$tmp"
-    chmod 0600 "$tmp"
-    mv -f "$tmp" "$CLIENT_CRED_PATH"
-    chown root:root "$CLIENT_CRED_PATH"
-    chmod 0600 "$CLIENT_CRED_PATH"
-    log "已写入 infer 的客户端 token 凭证：$CLIENT_CRED_PATH"
-
-    ( umask 027
-      cat > "$A2A_ENV_FILE" <<EOF
-# 由 irisos provision.sh 生成：irish / khala 调 infer 的 bearer token。
-IRIS_A2A_SANDBOX_TOKEN=$token
-IRIS_A2A_LOCAL_TOKEN=$token
-IRIS_KHALA_A2A_TOKEN=$token
-EOF
-    )
-    chown root:"$PRIMARY_USER" "$A2A_ENV_FILE"
-    chmod 0640 "$A2A_ENV_FILE"
-
-    cat > "$A2A_PROFILE" <<'EOF'
-# 由 irisos provision.sh 生成：irish（登录 shell）的 A2A 接线。
-# irish 不是常驻服务、没有 systemd 单元，配置就放在这里（变量名见
-# docs/design/config.md）；token 在 /etc/iris/a2a.env 里，登录时一起加载。
-export IRIS_IRISH__A2A__DEFAULT_MODE=command
-export IRIS_IRISH__A2A__SANDBOX__URL=http://127.0.0.1:8787
-export IRIS_IRISH__A2A__LOCAL__URL=http://127.0.0.1:8787/agents/host
-export IRIS_IRISH__A2A__SANDBOX__TOKEN_ENV=IRIS_A2A_SANDBOX_TOKEN
-export IRIS_IRISH__A2A__LOCAL__TOKEN_ENV=IRIS_A2A_LOCAL_TOKEN
-
-# irish 从环境变量读 infer 客户端的 bearer token（见 docs/research/irish.md）。
-if [ -r /etc/iris/a2a.env ]; then
-    set -a
-    . /etc/iris/a2a.env
-    set +a
-fi
-EOF
-    chmod 0644 "$A2A_PROFILE"
-    unset token
 }
 
 write_credential() {
@@ -550,15 +525,13 @@ print_verification() {
   systemctl status $INFER_UNIT --no-pager
   journalctl -u $INFER_UNIT -b --no-pager
   ls -lZ /var/lib/iris/credstore/iris-infer-api-key
-  ls -l /var/lib/iris/credstore/iris-infer-client-iris /etc/iris/a2a-token /etc/iris/a2a.env /etc/iris/boxes.env
-  cat /etc/iris/boxes.env
+  ls -l /etc/systemd/system/iris-infer.service.d /etc/systemd/user/iris-boxes.service.d
+  ls -lZ /run/iris/sockets
   systemctl cat $INFER_UNIT --no-pager
   curl -s http://127.0.0.1:8787/healthz
   curl -s http://127.0.0.1:8787/.well-known/agent-card.json
-  curl -s -H "Authorization: Bearer \$(cat /etc/iris/a2a-token)" \\
-       -H 'Content-Type: application/json' -H 'A2A-Version: 1.0' \\
-       -d '{"jsonrpc":"2.0","id":1,"method":"GetAgentCard","params":{}}' \\
-       http://127.0.0.1:8787/agents/sandbox/jsonrpc
+  curl -s --unix-socket /run/iris/sockets/infer.sock http://localhost/agents/sandbox/.well-known/agent-card.json
+  runuser -u $PRIMARY_USER -- $IRISH_BIN -p '! 你好'
   runuser -u $PRIMARY_USER -- env XDG_RUNTIME_DIR=/run/user/$PRIMARY_UID systemctl --user status $PODMAN_SOCKET ${USER_UNITS[*]} --no-pager
   runuser -u $PRIMARY_USER -- env XDG_RUNTIME_DIR=/run/user/$PRIMARY_UID systemctl --user cat ${USER_UNITS[*]} --no-pager
   runuser -u $PRIMARY_USER -- env XDG_RUNTIME_DIR=/run/user/$PRIMARY_UID journalctl --user -u iris-khala.service -b --no-pager
@@ -585,9 +558,12 @@ main() {
         log "未指定 --ssh-key-file；登录前请用 passwd 设置密码，或再次运行 --ssh-key-file <公钥文件>"
     fi
 
-    # 先写 a2a.env 与 boxes.env，再启动用户服务；否则它们读不到 token 与租户授权。
-    setup_a2a
-    wire_infer_user_dependency
+    # 顺序：先删旧版 A2A 文件，再落盘 uid 授权 drop-in（system 与 user 两套）
+    # 并 reload，再启动用户服务（否则 boxes 读不到 IRIS_BOXES__TENANTS），
+    # 最后注入 API key 重启 infer（此时 20-local-client.conf 已 daemon-reload）。
+    cleanup_legacy_a2a_files
+    write_infer_dropins
+    write_boxes_tenant_dropin
     enable_linger_and_user_services
     inject_api_key
     print_verification

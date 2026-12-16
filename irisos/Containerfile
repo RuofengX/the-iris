@@ -15,11 +15,13 @@
 # bootc 注意事项：
 # - 不要在构建期执行 podman pull/build（嵌套 OCI 层与 whiteout 问题）；
 #   boxes 的沙箱镜像由运行时管理。
-# - 镜像里不放入任何密钥；密钥只通过首次启动 provision.sh 用 systemd-creds
-#   加密写入 /var/lib/iris/credstore/。
-# - /etc 是机器本地持久状态；人类用户与 /etc/iris/ 下的 token、凭证、
-#   boxes.env 都不烤进镜像（由 provision.sh 在首次启动时生成）；服务的配置
-#   在各自 systemd 单元的 Environment= 里。
+# - 镜像里不放入任何密钥；唯一的密钥（provider API key）只通过首次启动
+#   provision.sh 用 systemd-creds 加密写入 /var/lib/iris/credstore/。本机客户端
+#   之间走 UDS 按 uid 认证，没有 token，也不生成 /etc/iris/*.env 或 profile.d。
+# - /etc 是机器本地持久状态；人类用户与含数字 uid 的 drop-in（infer 的
+#   IRIS_INFER__CLIENTS uid 白名单、boxes 的 IRIS_BOXES__TENANTS）都不烤进镜像
+#   （由 provision.sh 在首次启动时写进 /etc/systemd/...）；服务的配置在各自
+#   systemd 单元的 Environment= 里。
 # - SELinux 标签由 bootc 按策略动态生成，不要在这里 chcon。
 
 # 固定 digest 才能保证可复现；下面 tag 只是可替换占位。正式构建请先查询 digest：

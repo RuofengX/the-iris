@@ -7,6 +7,8 @@
 # 命令行、没有 --config）；变量表见 docs/design/config.md。
 # 跨 UID 通道：系统服务 iris-infer 要连得到，套接字放在共享目录 /run/iris/sockets
 # 与共享组 iris-services（provision.sh 创建，见 irisos/README.md §4.2）。
+# khala 调 infer 的 A2A 也走同一个共享目录里的 infer.sock（本机 UDS 入口），
+# 按连接方 uid 认证，不需要 bearer token。
 
 [Unit]
 Description=irisOS khala 图推理 MCP 服务（用户级）
@@ -14,8 +16,6 @@ Description=irisOS khala 图推理 MCP 服务（用户级）
 [Service]
 Type=simple
 ExecStart=/usr/bin/khala serve
-# infer 客户端的 bearer token（provision.sh 生成）。
-EnvironmentFile=-/etc/iris/a2a.env
 # 配置就是这里的 Environment=（变量表见 docs/design/config.md）。
 Environment=IRIS_KHALA__DB_DIR=~/.agents/khala
 Environment=IRIS_KHALA__SOCKET_DIR=/run/iris/sockets
@@ -24,9 +24,10 @@ Environment=IRIS_KHALA__SOCKET_GROUP=iris-services
 Environment=IRIS_KHALA__NODE_SOCKET_DIR=/run/iris/sockets/khala-nodes
 Environment=IRIS_KHALA__NODE_SOCKET_GROUP=iris-services
 Environment=IRIS_KHALA__NODE_SOCKET_DIR_MODE=0750
-# infer 的 AgentCard 地址；token 只写环境变量名（值在 /etc/iris/a2a.env）。
-Environment=IRIS_KHALA__A2A__CARD_URL=http://127.0.0.1:8787/agents/sandbox
-Environment=IRIS_KHALA__A2A__BEARER_TOKEN_ENV=IRIS_KHALA_A2A_TOKEN
+# infer 的本机 UDS 入口：非空时走 UDS、不用 bearer token；CARD_URL 里的主机名
+# 只用来拼 A2A 路径（实际连接走 SOCKET 指向的 Unix socket）。
+Environment=IRIS_KHALA__A2A__SOCKET=/run/iris/sockets/infer.sock
+Environment=IRIS_KHALA__A2A__CARD_URL=http://localhost/agents/sandbox
 # socket 的组由 Environment= 里的 SOCKET_GROUP 设置；用户单元不能
 # SupplementaryGroups。
 Restart=on-failure

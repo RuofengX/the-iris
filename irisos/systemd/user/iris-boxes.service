@@ -32,9 +32,9 @@ Environment=IRIS_BOXES__SOCKET_PATH=~/.agents/boxes.sock
 Environment=IRIS_BOXES__SOCKET_DIR=/run/iris/sockets
 Environment=IRIS_BOXES__SOCKET_MODE=0660
 Environment=IRIS_BOXES__SOCKET_GROUP=iris-services
-# 租户授权（IRIS_BOXES__TENANTS）：uid 要拼数字，由 provision.sh 从系统解析后
-# 写进这个文件（root:iris 0640）。
-EnvironmentFile=/etc/iris/boxes.env
+# 租户授权（IRIS_BOXES__TENANTS）要拼数字 uid，由 provision.sh 从系统解析后写
+# drop-in（/etc/systemd/user/iris-boxes.service.d/10-tenants.conf）；它必须在
+# systemctl --user enable --now 之前落盘且已 daemon-reload。
 # socket 的组由 Environment= 里的 SOCKET_GROUP 设置；用户单元不能
 # SupplementaryGroups（用户 systemd 不改组）。
 Restart=on-failure
