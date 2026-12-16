@@ -13,10 +13,10 @@ use rmcp::RoleClient;
 use rmcp::model::{
     CallToolRequestParams, ClientCapabilities, ClientConfig, ContentBlock, Implementation,
 };
-use rmcp::service::ServiceExt;
+use rmcp::service::{RunningService, ServiceExt};
+use rmcp::transport::TokioChildProcess;
 use rmcp::transport::async_rw::AsyncRwTransport;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::process::Command;
 
@@ -92,25 +92,29 @@ async fn wait_connect(socket: &std::path::Path) -> Result<UnixStream, String> {
     }
 }
 
-async fn read_line_value(
-    lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
-    expect_id: u64,
-) -> Value {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let line = tokio::time::timeout_at(deadline, lines.next_line())
-            .await
-            .expect("读取 stdio 响应超时")
-            .expect("读取 stdio 失败")
-            .expect("stdio 提前结束");
-        let value: Value = serde_json::from_str(&line)
-            .unwrap_or_else(|error| panic!("响应不是 JSON：{error}: {line}"));
-        if value.get("id").and_then(Value::as_u64) == Some(expect_id) {
-            return value;
-        }
-    }
+/// 用 rmcp 客户端经 stdio 拉起 `skill mcp`，完成握手后返回客户端。
+async fn connect_proxy(
+    env: &[(String, String)],
+    extra_args: &[&str],
+) -> RunningService<RoleClient, ClientConfig> {
+    let mut command = Command::new(skill_bin());
+    command
+        .arg("mcp")
+        .args(extra_args)
+        .envs(env.iter().cloned());
+    let transport = TokioChildProcess::builder(command)
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("启动 skill mcp 失败")
+        .0;
+    ClientConfig::new(
+        ClientCapabilities::default(),
+        Implementation::new("the-iris-cli-smoke", "0.1.0"),
+    )
+    .serve(transport)
+    .await
+    .expect("stdio 握手失败")
 }
-
 #[tokio::test]
 async fn serve_与_mcp_代理的端到端冒烟() {
     let tmp = TempDir::new("smoke");
@@ -184,81 +188,36 @@ async fn serve_与_mcp_代理的端到端冒烟() {
     client.cancel().await.unwrap();
 
     // skill mcp：stdio 代理到守护进程。
-    let mut proxy = Command::new(skill_bin())
-        .arg("mcp")
-        .envs(env.iter().cloned())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .expect("启动 skill mcp 失败");
-    let mut stdin = proxy.stdin.take().unwrap();
-    let stdout = proxy.stdout.take().unwrap();
-    let mut lines = BufReader::new(stdout).lines();
-
-    let initialize = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": "2025-11-25",
-            "capabilities": {},
-            "clientInfo": {"name": "cli-smoke", "version": "0.1.0"}
-        }
-    });
-    stdin
-        .write_all(format!("{initialize}\n").as_bytes())
-        .await
-        .unwrap();
-    stdin.flush().await.unwrap();
-    let response = read_line_value(&mut lines, 1).await;
-    assert_eq!(
-        response["result"]["capabilities"]["extensions"]["io.modelcontextprotocol/skills"]["directoryRead"],
-        true,
-        "{response}"
+    let proxy = connect_proxy(&env, &[]).await;
+    let info = proxy.peer().peer_info().expect("服务端握手信息缺失");
+    assert!(
+        info.capabilities
+            .skills()
+            .is_some_and(|skills| skills.directory_read),
+        "{:?}",
+        info.capabilities
     );
-    assert!(response["result"]["capabilities"]["resources"].is_object());
-
-    let initialized = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
-    stdin
-        .write_all(format!("{initialized}\n").as_bytes())
-        .await
-        .unwrap();
-    let list_tools = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"});
-    stdin
-        .write_all(format!("{list_tools}\n").as_bytes())
-        .await
-        .unwrap();
-    stdin.flush().await.unwrap();
-    let response = read_line_value(&mut lines, 2).await;
-    let names: Vec<&str> = response["result"]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|tool| tool["name"].as_str().unwrap())
-        .collect();
+    assert!(info.capabilities.resources.is_some());
+    let tools = proxy.peer().list_tools(None).await.unwrap();
+    let names: Vec<&str> = tools.tools.iter().map(|tool| tool.name.as_ref()).collect();
     assert!(names.contains(&"skills_list"), "{names:?}");
     assert!(names.contains(&"skill_load"), "{names:?}");
-
-    let call = json!({
-        "jsonrpc": "2.0",
-        "id": 3,
-        "method": "tools/call",
-        "params": {"name": "skills_list", "arguments": {}}
-    });
-    stdin
-        .write_all(format!("{call}\n").as_bytes())
+    let result = proxy
+        .peer()
+        .call_tool(CallToolRequestParams::new("skills_list"))
         .await
         .unwrap();
-    stdin.flush().await.unwrap();
-    let response = read_line_value(&mut lines, 3).await;
-    let listed: Value =
-        serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_ne!(result.is_error, Some(true));
+    let text = result
+        .content
+        .first()
+        .and_then(ContentBlock::as_text)
+        .unwrap()
+        .text
+        .as_str();
+    let listed: Value = serde_json::from_str(text).unwrap();
     assert_eq!(listed["skills"][0]["name"], "cli-skill");
-
-    proxy.kill().await.ok();
-    let _ = proxy.wait().await;
+    proxy.cancel().await.unwrap();
 
     // SIGTERM 优雅退出并清理套接字。
     let pid = server.id().expect("缺少服务端 pid");
@@ -279,57 +238,15 @@ async fn serve_与_mcp_代理的端到端冒烟() {
     );
 }
 
-/// 启动 `skill mcp` 代理，走完握手后返回 tools/list 里的工具名。
+/// 拉起 `skill mcp` 代理，走完握手后返回 tools/list 里的工具名。
 async fn proxy_tool_names(env: &[(String, String)], extra_args: &[&str]) -> Vec<String> {
-    let mut proxy = Command::new(skill_bin())
-        .arg("mcp")
-        .args(extra_args)
-        .envs(env.iter().cloned())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .expect("启动 skill mcp 失败");
-    let mut stdin = proxy.stdin.take().unwrap();
-    let stdout = proxy.stdout.take().unwrap();
-    let mut lines = BufReader::new(stdout).lines();
-
-    let initialize = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": "2025-11-25",
-            "capabilities": {},
-            "clientInfo": {"name": "cli-smoke", "version": "0.1.0"}
-        }
-    });
-    stdin
-        .write_all(format!("{initialize}\n").as_bytes())
-        .await
-        .unwrap();
-    stdin.flush().await.unwrap();
-    let _ = read_line_value(&mut lines, 1).await;
-    let initialized = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
-    stdin
-        .write_all(format!("{initialized}\n").as_bytes())
-        .await
-        .unwrap();
-    let list_tools = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"});
-    stdin
-        .write_all(format!("{list_tools}\n").as_bytes())
-        .await
-        .unwrap();
-    stdin.flush().await.unwrap();
-    let response = read_line_value(&mut lines, 2).await;
-    proxy.kill().await.ok();
-    let _ = proxy.wait().await;
-    response["result"]["tools"]
-        .as_array()
-        .unwrap()
+    let proxy = connect_proxy(env, extra_args).await;
+    let tools = proxy.peer().list_tools(None).await.unwrap();
+    proxy.cancel().await.ok();
+    tools
+        .tools
         .iter()
-        .map(|tool| tool["name"].as_str().unwrap().to_string())
+        .map(|tool| tool.name.as_ref().to_string())
         .collect()
 }
 

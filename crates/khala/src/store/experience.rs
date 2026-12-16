@@ -11,14 +11,13 @@
 //! 规则），再按相关性、置信度、时效与反驳数评分排序。
 
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio_rusqlite::Connection as AsyncConnection;
 
-use super::StoreError;
+use super::{StoreError, from_json, json_text, now_secs};
 use crate::util::random_hex;
 
 const SCHEMA: &str = r#"
@@ -199,24 +198,6 @@ pub struct Verification {
     pub note: String,
     /// 时间（Unix 秒）。
     pub at: i64,
-}
-
-fn now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or(0)
-}
-
-fn json_text<T: Serialize>(value: &T) -> Result<String, rusqlite::Error> {
-    serde_json::to_string(value)
-        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
-}
-
-fn from_json<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, rusqlite::Error> {
-    serde_json::from_str(text).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
-    })
 }
 
 /// 判断是否 CJK 字符（粗略覆盖汉字与日文假名）。

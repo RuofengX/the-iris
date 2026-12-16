@@ -5,18 +5,17 @@
 //! `op`/`resolve_when`）与边。它与运行图分开存放、分开建表，不把一次运行的
 //! 运行态污染模板。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio_rusqlite::Connection as AsyncConnection;
 
-use super::StoreError;
 use super::experience::Scope;
-use crate::graph::{EdgeKind, Role};
+use super::{StoreError, bad_enum, from_json, json_text, now_secs};
+use crate::graph::{EdgeKind, Role, topo_sort};
 use crate::util::random_hex;
 
 const SCHEMA: &str = r#"
@@ -285,48 +284,12 @@ pub struct MethodQuery {
     pub status: Option<MethodStatus>,
 }
 
-fn now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or(0)
-}
-
-fn json_text<T: Serialize>(value: &T) -> Result<String, rusqlite::Error> {
-    serde_json::to_string(value)
-        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
-}
-
-fn from_json<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, rusqlite::Error> {
-    serde_json::from_str(text).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
-    })
-}
-
 fn role_from_str(value: &str) -> Result<Role, rusqlite::Error> {
-    match value {
-        "planner" => Ok(Role::Planner),
-        "scout" => Ok(Role::Scout),
-        "worker" => Ok(Role::Worker),
-        "deliverer" => Ok(Role::Deliverer),
-        other => Err(rusqlite::Error::FromSqlConversionFailure(
-            2,
-            rusqlite::types::Type::Text,
-            format!("未知角色 {other}").into(),
-        )),
-    }
+    Role::parse(value).ok_or_else(|| bad_enum(2, format!("未知角色 {value}")))
 }
 
 fn edge_kind_from_str(value: &str) -> Result<EdgeKind, rusqlite::Error> {
-    match value {
-        "needs" => Ok(EdgeKind::Needs),
-        "joins" => Ok(EdgeKind::Joins),
-        other => Err(rusqlite::Error::FromSqlConversionFailure(
-            2,
-            rusqlite::types::Type::Text,
-            format!("未知边类型 {other}").into(),
-        )),
-    }
+    EdgeKind::parse(value).ok_or_else(|| bad_enum(2, format!("未知边类型 {value}")))
 }
 
 /// 计算方法内容签名：合约字段的稳定 JSON 的 SHA-256。
@@ -554,36 +517,14 @@ fn save_method(conn: &mut rusqlite::Connection, method: &Method) -> rusqlite::Re
 
 /// 检测方法图是否有环。
 fn has_cycle(method: &Method) -> bool {
-    let index: HashMap<&str, usize> = method
-        .nodes
-        .iter()
-        .enumerate()
-        .map(|(position, node)| (node.id.as_str(), position))
-        .collect();
-    let mut indegree = vec![0usize; method.nodes.len()];
-    let mut out: Vec<Vec<usize>> = vec![Vec::new(); method.nodes.len()];
-    for edge in &method.edges {
-        if let (Some(&from), Some(&to)) =
-            (index.get(edge.from.as_str()), index.get(edge.to.as_str()))
-        {
-            out[from].push(to);
-            indegree[to] += 1;
-        }
-    }
-    let mut stack: Vec<usize> = (0..method.nodes.len())
-        .filter(|&position| indegree[position] == 0)
-        .collect();
-    let mut visited = 0;
-    while let Some(position) = stack.pop() {
-        visited += 1;
-        for &next in &out[position] {
-            indegree[next] -= 1;
-            if indegree[next] == 0 {
-                stack.push(next);
-            }
-        }
-    }
-    visited != method.nodes.len()
+    let visited = topo_sort(
+        method.nodes.iter().map(|node| node.id.as_str()),
+        method
+            .edges
+            .iter()
+            .map(|edge| (edge.from.as_str(), edge.to.as_str())),
+    );
+    visited.len() != method.nodes.len()
 }
 
 /// 方法库句柄。

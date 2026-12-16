@@ -10,7 +10,10 @@
 //! `tokio_rusqlite::Connection`，连接可克隆，内部由各自的线程串行执行。
 
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use thiserror::Error;
 
 pub mod experience;
@@ -25,6 +28,32 @@ pub use graph::GraphStore;
 pub use method::{
     Method, MethodEdge, MethodInput, MethodNode, MethodQuery, MethodStatus, MethodStore,
 };
+
+/// 当前时间（Unix 秒）。
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// 序列化成写入库里的 JSON 文本。
+fn json_text<T: Serialize>(value: &T) -> Result<String, rusqlite::Error> {
+    serde_json::to_string(value)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+}
+
+/// 从库里读出的 JSON 文本反序列化。
+fn from_json<T: DeserializeOwned>(text: &str) -> Result<T, rusqlite::Error> {
+    serde_json::from_str(text).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
+    })
+}
+
+/// 枚举列读到未知取值时的 SQL 转换错误。
+fn bad_enum(column: usize, message: String) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(column, rusqlite::types::Type::Text, message.into())
+}
 
 /// 存储层错误。
 #[derive(Debug, Error)]

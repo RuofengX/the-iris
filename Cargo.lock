@@ -570,7 +570,6 @@ dependencies = [
  "clap",
  "figment",
  "futures",
- "libc",
  "rmcp",
  "rustix",
  "schemars",
@@ -580,6 +579,7 @@ dependencies = [
  "shellexpand",
  "thiserror 2.0.21",
  "tokio",
+ "uzers",
 ]
 
 [[package]]
@@ -4493,7 +4493,6 @@ dependencies = [
  "base64 0.22.1",
  "clap",
  "figment",
- "libc",
  "mime_guess",
  "percent-encoding",
  "rmcp",
@@ -4507,6 +4506,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-rusqlite",
+ "uzers",
  "yaml_serde",
 ]
 

@@ -15,8 +15,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::graph::{
-    Actor, Agent, EdgeKind, Entry, Graph, GraphError, GraphStatus, Node, NodeStatus, Role, WriteOp,
-    add_usage,
+    Actor, Agent, EdgeKind, Entry, Graph, GraphError, Node, NodeStatus, Role, WriteOp, add_usage,
+    topo_sort,
 };
 use crate::store::{
     ExperienceInput, ExperienceQuery, MethodInput, MethodNode, MethodQuery, MethodStatus, Scope,
@@ -855,7 +855,7 @@ pub(crate) async fn graph_stats(app: &App, params: GraphParams) -> Result<Value,
     let criteria = to_value(&graph_data.criteria)?;
     Ok(json!({
         "graph": graph_id,
-        "status": status_str(graph_data.status),
+        "status": graph_data.status.as_str(),
         "rev": graph_data.rev,
         "seq": graph_data.seq,
         "nodes": node_counts(graph_data),
@@ -1317,7 +1317,7 @@ fn summary(view: &GraphView) -> Value {
     json!({
         "id": graph.id,
         "goal": graph.goal,
-        "status": status_str(graph.status),
+        "status": graph.status.as_str(),
         "rev": graph.rev,
         "seq": graph.seq,
         "criteria_passed": graph.criteria.passed,
@@ -1344,13 +1344,6 @@ fn method_summary(method: &crate::store::Method) -> Value {
         "uses": method.uses,
         "success_rate": method.success_rate,
     })
-}
-
-fn status_str(status: GraphStatus) -> &'static str {
-    match status {
-        GraphStatus::Open => "open",
-        GraphStatus::Finished => "finished",
-    }
 }
 
 fn node_counts(graph: &Graph) -> Value {
@@ -1419,42 +1412,23 @@ fn tree_json(graph: &Graph) -> Value {
     })
 }
 
+/// 拓扑顺序：先按 Kahn 输出无环部分，有环时环上节点按原顺序接在后面。
 fn topo_order(graph: &Graph) -> Vec<String> {
-    use std::collections::{HashMap, VecDeque};
-
-    let index: HashMap<&str, usize> = graph
-        .nodes
-        .iter()
-        .enumerate()
-        .map(|(position, node)| (node.id.as_str(), position))
-        .collect();
-    let mut indegree = vec![0usize; graph.nodes.len()];
-    let mut out: Vec<Vec<usize>> = vec![Vec::new(); graph.nodes.len()];
-    for edge in &graph.edges {
-        if let (Some(&from), Some(&to)) =
-            (index.get(edge.from.as_str()), index.get(edge.to.as_str()))
-        {
-            out[from].push(to);
-            indegree[to] += 1;
-        }
-    }
-    let mut queue: VecDeque<usize> = (0..graph.nodes.len())
-        .filter(|&position| indegree[position] == 0)
-        .collect();
+    let visited = topo_sort(
+        graph.nodes.iter().map(|node| node.id.as_str()),
+        graph
+            .edges
+            .iter()
+            .map(|edge| (edge.from.as_str(), edge.to.as_str())),
+    );
     let mut seen = vec![false; graph.nodes.len()];
-    let mut order = Vec::new();
-    while let Some(position) = queue.pop_front() {
-        seen[position] = true;
-        order.push(graph.nodes[position].id.clone());
-        for &next in &out[position] {
-            indegree[next] -= 1;
-            if indegree[next] == 0 {
-                queue.push_back(next);
-            }
-        }
+    let mut order = Vec::with_capacity(graph.nodes.len());
+    for index in visited {
+        seen[index] = true;
+        order.push(graph.nodes[index].id.clone());
     }
-    for (position, node) in graph.nodes.iter().enumerate() {
-        if !seen[position] {
+    for (index, node) in graph.nodes.iter().enumerate() {
+        if !seen[index] {
             order.push(node.id.clone());
         }
     }

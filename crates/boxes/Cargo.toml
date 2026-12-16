@@ -11,7 +11,6 @@ bollard.workspace = true
 clap.workspace = true
 figment.workspace = true
 futures.workspace = true
-libc.workspace = true
 rustix = { workspace = true, features = ["process"] }
 rmcp = { workspace = true, features = ["macros", "server", "transport-async-rw", "transport-io"] }
 serde.workspace = true
@@ -21,3 +20,4 @@ sha2.workspace = true
 shellexpand.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+uzers = "0.12"

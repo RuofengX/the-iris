@@ -22,5 +22,9 @@ base64 = "0.22"
 percent-encoding = "2"
 mime_guess = "2"
 rustix.workspace = true
-libc.workspace = true
 shellexpand.workspace = true
+uzers = "0.12"
+
+[dev-dependencies]
+# 测试用 rmcp 客户端通过子进程传输拉起 `skill mcp`。
+rmcp = { workspace = true, features = ["transport-child-process"] }

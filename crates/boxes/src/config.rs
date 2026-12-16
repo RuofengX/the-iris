@@ -353,39 +353,12 @@ pub fn resolve_group(name: &str) -> Result<u32, ConfigError> {
     if let Ok(gid) = name.parse::<u32>() {
         return Ok(gid);
     }
-    let c_name = std::ffi::CString::new(name)
-        .map_err(|_| ConfigError::Invalid("socket_group 含 NUL 字符".to_string()))?;
-    let mut buffer = vec![0u8; 16 * 1024];
-    loop {
-        let mut group: libc::group = unsafe { std::mem::zeroed() };
-        let mut result: *mut libc::group = std::ptr::null_mut();
-        // SAFETY: 传入的缓冲区与 group 结构有效；getgrnam_r 写入它们。
-        let code = unsafe {
-            libc::getgrnam_r(
-                c_name.as_ptr(),
-                &mut group,
-                buffer.as_mut_ptr().cast(),
-                buffer.len(),
-                &mut result,
-            )
-        };
-        if code == libc::ERANGE {
-            // 缓冲区不够：扩大后重试。
-            let len = buffer.len() * 2;
-            buffer.resize(len, 0);
-            continue;
-        }
-        if code != 0 {
-            return Err(ConfigError::Invalid(format!(
-                "解析 socket_group `{name}` 失败: {}",
-                std::io::Error::from_raw_os_error(code)
-            )));
-        }
-        if result.is_null() {
-            return Err(ConfigError::Invalid(format!("socket_group 不存在: {name}")));
-        }
-        return Ok(group.gr_gid);
+    if name.contains('\0') {
+        return Err(ConfigError::Invalid("socket_group 含 NUL 字符".to_string()));
     }
+    uzers::get_group_by_name(name)
+        .map(|group| group.gid())
+        .ok_or_else(|| ConfigError::Invalid(format!("socket_group 不存在: {name}")))
 }
 
 ///

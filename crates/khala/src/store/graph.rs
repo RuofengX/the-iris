@@ -8,10 +8,9 @@ use std::path::Path;
 
 use rig_core::completion::Usage;
 use rusqlite::params;
-use serde::de::DeserializeOwned;
 use tokio_rusqlite::Connection as AsyncConnection;
 
-use super::StoreError;
+use super::{StoreError, bad_enum, from_json, json_text};
 use crate::graph::{
     Agent, Edge, EdgeKind, Entry, Graph, GraphStatus, LogEntry, Node, NodeStatus, Role,
 };
@@ -84,70 +83,20 @@ CREATE TABLE IF NOT EXISTS graph_log (
 );
 "#;
 
-fn json_text<T: serde::Serialize>(value: &T) -> Result<String, rusqlite::Error> {
-    serde_json::to_string(value)
-        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
-}
-
-fn from_json<T: DeserializeOwned>(text: &str) -> Result<T, rusqlite::Error> {
-    serde_json::from_str(text).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
-    })
-}
-
-fn bad_enum(column: usize, value: String) -> rusqlite::Error {
-    rusqlite::Error::FromSqlConversionFailure(
-        column,
-        rusqlite::types::Type::Text,
-        format!("未知取值 {value}").into(),
-    )
-}
-
 fn role_from_str(value: &str) -> Result<Role, rusqlite::Error> {
-    match value {
-        "planner" => Ok(Role::Planner),
-        "scout" => Ok(Role::Scout),
-        "worker" => Ok(Role::Worker),
-        "deliverer" => Ok(Role::Deliverer),
-        "system" => Ok(Role::System),
-        other => Err(bad_enum(2, other.to_string())),
-    }
+    Role::parse(value).ok_or_else(|| bad_enum(2, format!("未知取值 {value}")))
 }
 
 fn status_from_str(value: &str) -> Result<GraphStatus, rusqlite::Error> {
-    match value {
-        "open" => Ok(GraphStatus::Open),
-        "finished" => Ok(GraphStatus::Finished),
-        other => Err(bad_enum(2, other.to_string())),
-    }
+    GraphStatus::parse(value).ok_or_else(|| bad_enum(2, format!("未知取值 {value}")))
 }
 
 fn node_status_from_str(value: &str) -> Result<NodeStatus, rusqlite::Error> {
-    match value {
-        "pending" => Ok(NodeStatus::Pending),
-        "running" => Ok(NodeStatus::Running),
-        "done" => Ok(NodeStatus::Done),
-        "failed" => Ok(NodeStatus::Failed),
-        "cancelled" => Ok(NodeStatus::Cancelled),
-        "superseded" => Ok(NodeStatus::Superseded),
-        "interrupted" => Ok(NodeStatus::Interrupted),
-        other => Err(bad_enum(8, other.to_string())),
-    }
+    NodeStatus::parse(value).ok_or_else(|| bad_enum(8, format!("未知取值 {value}")))
 }
 
 fn edge_kind_from_str(value: &str) -> Result<EdgeKind, rusqlite::Error> {
-    match value {
-        "needs" => Ok(EdgeKind::Needs),
-        "joins" => Ok(EdgeKind::Joins),
-        other => Err(bad_enum(4, other.to_string())),
-    }
-}
-
-fn graph_status_str(status: GraphStatus) -> &'static str {
-    match status {
-        GraphStatus::Open => "open",
-        GraphStatus::Finished => "finished",
-    }
+    EdgeKind::parse(value).ok_or_else(|| bad_enum(4, format!("未知取值 {value}")))
 }
 
 /// 图谱库句柄。
@@ -218,7 +167,7 @@ impl GraphStore {
                     params![
                         id,
                         graph.goal,
-                        graph_status_str(graph.status),
+                        graph.status.as_str(),
                         graph.rev as i64,
                         graph.seq as i64,
                         graph.attempt_seq as i64,
