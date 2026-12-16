@@ -79,11 +79,11 @@ async fn build_with(
         .shell_args(settings.args)
         .read_commands_from_stdin(read_commands_from_stdin)
         .fds(fds);
-    // brush 默认的 PS1 带它自己的版本号（`\v` 固定展开成 brush 的版本），对用户
-    // 没意义；环境里没给 PS1 时换成显示工作目录的提示符。profile/rc 里写的
-    // PS1 在之后加载，仍然优先。
+    // brush 自己的默认 PS1 带版本号（`\v`），跟 bash 不一样；环境里没给 PS1 时
+    // 用 bash 的默认提示符 `[\u@\h \W]\$ `。profile/rc 里写的 PS1 在之后加载，
+    // 仍然优先。
     if std::env::var_os("PS1").is_none() {
-        builder = builder.var("PS1", brush_core::ShellVariable::new(r"\w $ "));
+        builder = builder.var("PS1", brush_core::ShellVariable::new(r"[\u@\h \W]\$ "));
     }
     builder.build().await
 }

@@ -93,7 +93,6 @@
 
 | 变量 | 含义 | 默认 |
 | --- | --- | --- |
-| `IRIS_IRISH__A2A__DEFAULT_MODE` | 默认模式：`command`（普通命令）或 `chat` | `command` |
 | `IRIS_IRISH__A2A__SOCKET` | infer 的 Unix 套接字路径；文件存在就直接走 UDS（不需要 URL 与 token），不存在时退回 `*_URL`/`*_TOKEN_ENV`；都没有时报错 | `/run/iris/sockets/infer.sock` |
 | `IRIS_IRISH__A2A__SANDBOX__URL` | 沙盒智能体的 A2A base URL | 空 |
 | `IRIS_IRISH__A2A__SANDBOX__TOKEN_ENV` | 从哪个环境变量读 token | 空 |

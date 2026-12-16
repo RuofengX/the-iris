@@ -2,10 +2,9 @@
 //!
 //! 行编辑、历史、补全、多行续行、Ctrl-C 清行都是 brush 的 `InteractiveShell`
 //! 与 reedline 后端现成的；irish 只在它们上面加一层输入路由：普通行原样
-//! 交回给 shell，`! ` / `^ ` 开头的行走 A2A，`?` 切换默认模式。
+//! 交回给 shell，`:` / `::` 开头的行走 A2A。提示符就是 shell 的 PS1，不加装饰。
 //!
-//! 启动不读模型配置、不连 infer：配置只用于默认模式与 A2A 地址，读失败就按
-//! 默认模式跑；连不上 infer 只影响 AI 行。
+//! 启动不读模型配置、不连 infer：连不上 infer 只影响 AI 行。
 
 use std::sync::Arc;
 
@@ -19,24 +18,22 @@ use tokio::sync::{Mutex, mpsc};
 
 use crate::chat::Chat;
 use crate::config::Config;
-use crate::route::{Guide, Route, Router, prompt_prefix};
+use crate::route::{Guide, Route, route};
 use crate::shell::{self, Settings};
 use crate::tui;
 
 /// 输入层：先走 brush 的 reedline 读一行，AI 行拦下来自己处理，其余交回 shell。
 struct IrisInput {
     base: ReedlineInputBackend,
-    router: Router,
     chat: Arc<Mutex<Chat>>,
 }
 
 impl IrisInput {
-    /// 用交互壳的 shell 引用建行编辑后端；同时记下默认模式与 A2A 配置。
+    /// 用交互壳的 shell 引用建行编辑后端；同时记下 A2A 配置。
     fn new(shell: &ShellRef, config: &Config) -> Result<Self, ShellError> {
         let base = ReedlineInputBackend::new(&UIOptions::default(), shell)?;
         Ok(Self {
             base,
-            router: Router::new(config.a2a.default_mode),
             chat: Arc::new(Mutex::new(Chat::new(config.a2a.clone()))),
         })
     }
@@ -88,13 +85,14 @@ impl InputBackend for IrisInput {
         prompt: InteractivePrompt,
     ) -> Result<ReadResult, ShellError> {
         let InteractivePrompt {
-            prompt: base,
+            prompt,
             alt_side_prompt,
             continuation_prompt,
         } = prompt;
         loop {
+            // 提示符就用 shell 自己的，不加任何装饰或引导符说明。
             let shown = InteractivePrompt {
-                prompt: format!("{} │ {base}", prompt_prefix(self.router.mode())),
+                prompt: prompt.clone(),
                 alt_side_prompt: alt_side_prompt.clone(),
                 continuation_prompt: continuation_prompt.clone(),
             };
@@ -103,14 +101,10 @@ impl InputBackend for IrisInput {
                 // Ctrl-C、Ctrl-D、键绑定命令原样交回交互循环。
                 other => return Ok(other),
             };
-            match self.router.route(&line) {
+            match route(&line) {
                 // 空行：重新显示提示符，不进历史（shell 本身也会忽略空行）。
                 Route::Empty => continue,
                 Route::Shell(line) => return Ok(ReadResult::Input(line)),
-                Route::Toggled(_) => {
-                    Self::remember(shell, &line).await;
-                    continue;
-                }
                 Route::Chat { guide, text } => {
                     Self::remember(shell, &line).await;
                     self.chat_turn(guide, text).await;
@@ -123,7 +117,7 @@ impl InputBackend for IrisInput {
 
 /// 跑交互壳：brush 的交互循环 + irish 的输入路由。返回进程退出码。
 pub async fn run(login: bool, name: String) -> i32 {
-    // 普通 shell 启动不该被配置读失败挡住：读不到就按默认模式跑，只提示一次。
+    // 普通 shell 启动不该被配置读失败挡住：读不到就按默认配置跑，只提示一次。
     let config = match Config::load() {
         Ok(config) => config,
         Err(error) => {

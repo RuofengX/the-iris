@@ -74,11 +74,10 @@ pub const USAGE: &str = "用法：\n\
   irish -c 命令 [名字 [参数]]  跑一段命令就退出\n\
   irish 脚本 [参数...]         跑脚本文件\n\
   irish -p 问题               调一次 AI，答案写到标准输出\n\n\
-交互壳里：\n\
-  ! 问题   问沙盒里的智能体（每次都要写引导符）\n\
-  ^ 问题   在本机直接问，风险更高\n\
-  $ 命令   显式按 shell 命令执行（默认聊天模式下也能跑命令）\n\
-  ?        在「默认命令」与「默认聊天」之间切换\n\n\
+交互壳里普通行就是 shell 命令；行首冒号进 AI：\n\
+  : 问题    问沙盒里的智能体\n\
+  :: 问题   在本机直接问，风险更高\n\
+  （冒号全角半角都行，`：` 与 `:：` 一样生效）\n\n\
 其他选项：\n\
   -l, --login   登录壳：读 profile\n\
   -i            强制交互（仍需终端）\n\
@@ -356,9 +355,8 @@ mod tests {
             parse_argv(&["irish", "--version"]).unwrap(),
             Invocation::Version
         );
-        assert!(USAGE.contains("! 问题"));
-        assert!(USAGE.contains("^ 问题"));
-        assert!(USAGE.contains("? ") || USAGE.contains("?        在"));
+        assert!(USAGE.contains(": 问题"));
+        assert!(USAGE.contains(":: 问题"));
     }
 
     #[test]

@@ -218,10 +218,15 @@ fn 非_tty_下多行输入算作同一条命令() {
 fn 非交互不解析_ai_前缀() {
     let home = Home::new("no-ai");
 
-    // `! echo hi` 在 shell 里是取反：先打印 hi，再返回 1。
+    // `! echo hi` 仍是 shell 的取反：先打印 hi，再返回 1。
     let out = irish(&home, &["-c", "! echo hi"], None);
     assert_eq!(code(&out), 1);
     assert_eq!(stdout(&out), "hi\n");
+
+    // 行首冒号在非交互下仍是 shell 内建 `:`，不当成 AI 问题。
+    let out = irish(&home, &["-c", ": 问题"], None);
+    assert_eq!(code(&out), 0);
+    assert!(stdout(&out).is_empty());
 
     // 管道里的 `!` 也不是 AI。
     let out = irish(&home, &[], Some("! false\n"));
@@ -340,7 +345,7 @@ fn 版本与用法() {
     let out = irish(&home, &["--help"], None);
     assert_eq!(code(&out), 0);
     let text = stdout(&out);
-    for expect in ["! 问题", "^ 问题", "-c", "-p"] {
+    for expect in [": 问题", ":: 问题", "-c", "-p"] {
         assert!(text.contains(expect), "用法里应有 {expect}：{text}");
     }
 }

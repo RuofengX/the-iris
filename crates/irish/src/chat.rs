@@ -1,7 +1,7 @@
 //! AI 聊天：通过 A2A 调 infer，irish 自己不跑模型。
 //!
 //! irish 不持模型密钥、不建模型客户端、不装配工具：这些都是 infer 那边的事。
-//! 这里只做三件事：按引导符找到对应的一侧（`!` 沙盒、`^` 本机），把问题发过去
+//! 这里只做三件事：按引导符找到对应的一侧（`:` 沙盒、`::` 本机），把问题发过去
 //! 并把流里的增量交给界面，以及 Ctrl-C 时向远端发 `CancelTask`。
 //!
 //! 协议客户端、传输协商、SSE 与鉴权全部复用官方 SDK：`AgentCardResolver` 取卡片，
@@ -351,7 +351,6 @@ mod tests {
 
     use super::*;
     use crate::config::Endpoint;
-    use crate::route::Mode;
 
     /// 服务端收到的消息：context_id、父任务 id 与文本。
     type Received = Vec<(Option<String>, Option<String>, String)>;
@@ -705,7 +704,6 @@ mod tests {
     /// 沙盒一侧指向给定的测试服务。
     fn chat_for(url: &str) -> Chat {
         Chat::new(A2a {
-            default_mode: Mode::Command,
             socket: String::new(),
             sandbox: Endpoint {
                 url: url.to_string(),
@@ -993,7 +991,6 @@ mod tests {
     async fn 套接字存在时直接走_uds_问答() {
         let (socket, state, handle) = spawn_uds_server(MockExecutor::new(), true).await;
         let mut chat = Chat::new(A2a {
-            default_mode: Mode::Command,
             socket: socket.to_string_lossy().into_owned(),
             sandbox: Endpoint::default(),
             local: Endpoint::default(),

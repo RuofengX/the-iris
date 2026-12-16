@@ -1,19 +1,17 @@
 //! irish 的配置：只从 `IRIS_IRISH__*` 环境变量读。
 //!
-//! 键是 `A2A__DEFAULT_MODE`、`A2A__SOCKET`、`A2A__SANDBOX__URL`、
-//! `A2A__SANDBOX__TOKEN_ENV`、`A2A__LOCAL__URL`、`A2A__LOCAL__TOKEN_ENV`，层级用
-//! `__` 连接（变量表见 `docs/design/config.md`）。没设的键用本文件里的默认值，
-//! 不认识的变量忽略；没有配置文件、没有 `--config`，也不生成默认配置。
+//! 键是 `A2A__SOCKET`、`A2A__SANDBOX__URL`、`A2A__SANDBOX__TOKEN_ENV`、
+//! `A2A__LOCAL__URL`、`A2A__LOCAL__TOKEN_ENV`，层级用 `__` 连接（变量表见
+//! `docs/design/config.md`）。没设的键用本文件里的默认值，不认识的变量忽略；
+//! 没有配置文件、没有 `--config`，也不生成默认配置。
 //!
-//! 启动普通 shell 时不读这里；只有交互壳需要默认模式、或者真要走 AI 时才
-//! 读配置，读不到就按默认值走，不影响登录与命令执行。
+//! 启动普通 shell 时不读这里；只有真要走 AI 时才读配置，读不到就按默认值走，
+//! 不影响登录与命令执行。
 
 use std::path::PathBuf;
 
 use core::config::from_env;
 use serde::Deserialize;
-
-use crate::route::Mode;
 
 /// 默认的 infer Unix 套接字路径。文件存在就直接走 UDS，不需要 URL 与 token。
 pub const DEFAULT_SOCKET: &str = "/run/iris/sockets/infer.sock";
@@ -33,20 +31,17 @@ pub struct Config {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct A2a {
-    /// 交互壳启动时的默认模式：`command` 或 `chat`。
-    pub default_mode: Mode,
     /// infer 的 Unix 套接字路径；文件存在就直接走 UDS，不需要 URL 与 token。
     pub socket: String,
-    /// `!` 引导符用的沙盒智能体。
+    /// `:` 引导符用的沙盒智能体。
     pub sandbox: Endpoint,
-    /// `^` 引导符用的本机智能体。
+    /// `::` 引导符用的本机智能体。
     pub local: Endpoint,
 }
 
 impl Default for A2a {
     fn default() -> Self {
         Self {
-            default_mode: Mode::Command,
             socket: DEFAULT_SOCKET.to_string(),
             sandbox: Endpoint::default(),
             local: Endpoint::default(),
@@ -118,7 +113,6 @@ mod tests {
 
     /// 每个测试可能设置的变量；测试开始与结束都清掉。
     const KEYS: &[&str] = &[
-        "IRIS_IRISH__A2A__DEFAULT_MODE",
         "IRIS_IRISH__A2A__SOCKET",
         "IRIS_IRISH__A2A__SANDBOX__URL",
         "IRIS_IRISH__A2A__SANDBOX__TOKEN_ENV",
@@ -136,12 +130,11 @@ mod tests {
     }
 
     #[test]
-    fn 读_a2a_两端与默认模式() {
+    fn 读_a2a_两端与套接字() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         clear();
         // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
         unsafe {
-            std::env::set_var("IRIS_IRISH__A2A__DEFAULT_MODE", "chat");
             std::env::set_var("IRIS_IRISH__A2A__SOCKET", "/tmp/irish-a2a-test.sock");
             std::env::set_var("IRIS_IRISH__A2A__SANDBOX__URL", "http://127.0.0.1:8787");
             std::env::set_var(
@@ -153,7 +146,6 @@ mod tests {
         let config = Config::load().unwrap();
         clear();
 
-        assert_eq!(config.a2a.default_mode, Mode::Chat);
         assert_eq!(config.a2a.socket, "/tmp/irish-a2a-test.sock");
         assert_eq!(config.a2a.sandbox.url(), Some("http://127.0.0.1:8787"));
         assert_eq!(config.a2a.sandbox.token_env, "IRIS_A2A_SANDBOX_TOKEN");
@@ -173,7 +165,6 @@ mod tests {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         clear();
         let config = Config::load().unwrap();
-        assert_eq!(config.a2a.default_mode, Mode::Command);
         assert_eq!(config.a2a.socket, DEFAULT_SOCKET);
         assert_eq!(config.a2a.sandbox.url(), None);
         assert_eq!(config.a2a.local.url(), None);
@@ -211,19 +202,6 @@ mod tests {
         let config = Config::load().unwrap();
         clear();
         assert_eq!(config.a2a.local.url(), None);
-    }
-
-    #[test]
-    fn 非法的默认模式报配置错() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-        clear();
-        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
-        unsafe {
-            std::env::set_var("IRIS_IRISH__A2A__DEFAULT_MODE", "nope");
-        }
-        let result = Config::load();
-        clear();
-        assert!(result.is_err(), "未知模式应报配置错");
     }
 
     #[test]
