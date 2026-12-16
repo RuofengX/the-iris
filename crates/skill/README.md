@@ -30,21 +30,37 @@ MCP 客户端 --stdio--> skill mcp --Unix 套接字--> skill serve（SQLite 索�
 ## CLI 用法
 
 ```sh
-# 常驻守护进程：监听 Unix 域套接字（默认 0660，可配置）；Ctrl-C / SIGTERM 优雅退出并删除套接字
+# 常驻守护进程：按配置绑定读/写/dangerous 端点（默认 0660，可配置）；
+# Ctrl-C / SIGTERM 优雅退出并删除套接字
 skill serve [--config <path>]
 
-# stdio 代理：把标准输入输出桥接到守护进程
-skill mcp [--config <path>]
+# stdio 代理：把标准输入输出桥接到守护进程的某个端点，默认读端点（只读）
+skill mcp [--endpoint read|write|dangerous] [--socket <path>] [--config <path>]
 ```
 
 配置路径遵循 XDG：`--config` 优先，其次 `$XDG_CONFIG_HOME/iris/skill.toml`，缺省 `~/.config/iris/skill.toml`。文件不存在时首次运行生成默认配置并在 stderr 提示。
+
+### 端点与工具面
+
+工具按端点分成三个工具面，默认只有读端点：
+
+| 端点 | 套接字 | 注册的工具 |
+| --- | --- | --- |
+| 读（默认） | `socket` | `skills_list`、`skill_load`、`skill_read`、`skill_validate` |
+| 写 | `<socket>.write` | 读工具加 `skill_create`、`skill_write`、`skill_write_file` |
+| dangerous | `<socket>.dangerous` | 读/写工具加 `skill_delete`（需配置 `dangerous = true`） |
+
+- `skill mcp` 不带参数接读端点，所以默认给智能体的就是只读工具面；`skill mcp --endpoint write` 才拿写工具。
+- `skill_delete` 不在读/写工具面里，只在 dangerous 端点（且配置 `dangerous = true` 时才会绑定该端点）。
+- `read_only = true` 时守护进程只绑定读端点、只注册读工具，写/dangerous 端点都不存在。
+- 套接字权限（默认 0660）与所属组是真正的接入控制；端点分离只是把模型能看到的工具面降到所需最小集。
 
 ## 配置格式
 
 默认生成的配置（字段均可用配置覆盖）：
 
 ```toml
-socket = "~/.agents/skill.sock"   # 守护进程 Unix 套接字
+socket = "~/.agents/skill.sock"   # 读端点（守护进程 Unix 套接字）
 # 套接字权限默认 0660；跨 UID 接入时建议 socket_dir = "/run/iris/skill" + socket_group = "iris"
 socket_mode = "0660"
 socket_dir = ""
@@ -57,6 +73,7 @@ page_size = 50           # 列表分页每页条数
 max_read_bytes = 1048576 # 单文件读取/写入上限（字节）
 max_response_bytes = 8388608 # 单次列表响应的大致字节上限，超过时用游标分页
 max_scan_depth = 8       # 根扫描最大递归深度
+read_only = false        # 只读模式：只绑定读端点、只注册读工具
 
 [[roots]]
 alias = "agents"
@@ -81,6 +98,7 @@ include_hidden = true    # 扫描 .codex/skills/.system 等隐藏目录
 - 不存在的根目录不会导致启动失败：跳过并记录 `root_missing` 诊断，stderr 也会打印 warning。
 - `alias` 只能包含 ASCII 字母数字与 `-_.`，不能以 `-` 开头，且不能重复；alias 是 URI 命名空间。
 - 默认只有 `agents` 可写；其余根只读。把某根设为 `writable = true` 才会允许写工具写入。
+- `read_only = true` 与 `dangerous = true` 不能同时开；`dangerous` 默认 `false`（不绑定 dangerous 端点）。
 - 默认未自动扫描 `<cwd>/.agents/skills` 等项目根；需要时在配置中追加只读或可写根（是否做项目自动发现与信任门留待产品确认）。
 
 ## 扫描、聚合与渐进披露规则
@@ -90,7 +108,8 @@ include_hidden = true    # 扫描 .codex/skills/.system 等隐藏目录
 - 一个目录包含普通文件 `SKILL.md` 即被识别为一个技能。根目录自身的 `SKILL.md` 不作为技能（给 `root_skill_md_ignored` 诊断）。
 - 默认只列顶层技能：已位于某个技能目录内部（祖先目录有 `SKILL.md`）的技能记为 `nested = true`，不出现在默认列表里；仍会被索引，可通过 `skills_list(nested=true)`、配置 `include_nested = true` 或显式 uri 按需访问。父技能的文件清单仍包含其嵌套子树文件（与 SEP-2640 一致）。
 - 隐藏目录：`.git`、`node_modules` 始终跳过；其他 `.` 开头条目默认跳过，根的 `include_hidden = true` 时扫描（默认 `codex` 根打开，从而导入 `.codex/skills/.system` 下的技能）。
-- 跟随 symlink：根下的 symlink 目录会被解析到规范真实路径，并记录规范路径到 SQLite；断链记为 `dangling_symlink` 后跳过。技能目录内部的 symlink 解析后必须仍位于该技能目录内，否则记 `symlink_escape` 跳过；目录环用已访问规范路径防止死循环。
+- 跟随 symlink：根下的 symlink 目录会被解析到规范真实路径，并记录规范路径到 SQLite；断链记为 `dangling_symlink` 后跳过。根下指向其它根或仓库的 symlink 照旧跟随（真实语料需要），但技能目录内部的 symlink 用 `RESOLVE_BENEATH` 限定在该技能目录里，解析后必须仍位于该技能目录内，否则记 `symlink_escape` 后跳过、不跟随；目录环用已访问的 `(设备号, inode)` 防止死循环。
+- 扫描全程从根 FD 出发（`safe_fs`，`openat2`）：目录列举、`SKILL.md` 与支持文件读取、摘要计算都作用在已打开的 FD 上，不在检查后按路径重开，扫描期间的 symlink 替换不会把技能外内容带进清单。
 - 非 UTF-8 名称、特殊文件（FIFO/设备等）跳过并记诊断；不设 512 文件 / 16 MiB 硬限，扫描上限由 `max_scan_depth`、`max_read_bytes` 与 `max_response_bytes` 控制。
 
 ### 去重与重名
@@ -156,7 +175,7 @@ include_hidden = true    # 扫描 .codex/skills/.system 等隐藏目录
 
 ### 兼容性工具面
 
-所有客户端（包括当前 irish 的通用 MCP 工具适配）都可用。工具失败返回 `CallToolResult::error` 文本（`{"error":{"code","message","details"?}}`），不抛 JSON-RPC 协议错误；成功返回简洁 JSON 文本。
+所有客户端（包括当前 irish 的通用 MCP 工具适配）都可用。工具集按端点裁剪（见「端点与工具面」）；工具失败返回 `CallToolResult::error` 文本（`{"error":{"code","message","details"?}}`），不抛 JSON-RPC 协议错误；成功返回简洁 JSON 文本。不在当前端点工具面里的工具当作 `unknown_tool` 拒绝。
 
 | 工具 | 主要参数 | 返回 |
 | --- | --- | --- |
@@ -179,8 +198,8 @@ include_hidden = true    # 扫描 .codex/skills/.system 等隐藏目录
 - `expected_digest`：`skill_write` 与 `skill_delete` 必填，同时校验数据库摘要与实际磁盘 `SKILL.md` 摘要（以磁盘为准）；`skill_write_file` 可选，提供时校验目标文件当前摘要（目标不存在也视为不匹配）。不匹配返回 `digest_mismatch` 与 expected/actual 细节。
 - `skill_write` 的 body-only / `frontmatter_patch` 保留未改动 frontmatter 块的原始文本与注释；被 patch 的顶层键重新序列化为 YAML，`null` 表示删除该键；未改动块原样拼接。
 - 写入后重新解析/扫描技能并更新 SQLite 索引，然后尝试发送 `resources/list_changed`。
-- `skill_delete` 递归删除规范技能目录（`std::fs::remove_dir_all`，不跟随目录内 symlink）；要求技能目录本身不是 symlink 且位于可写根内；同时删除嵌套子技能的索引。
-- 工具层默认不按「只读/读写」分开进程或开关：把可写根全部设为 `writable = false`（或删掉可写根）即可整体禁用写入。
+- `skill_delete` 递归删除规范技能目录（`std::fs::remove_dir_all`，不跟随目录内 symlink）；要求技能目录本身不是 symlink 且位于可写根内；同时删除嵌套子技能的索引。它不在读/写端点的工具列表里，只在 dangerous 端点（配置 `dangerous = true`）注册。
+- 工具面与根可写性是两层开关：`read_only = true` 让守护进程只提供读端点（只注册读工具）；把可写根全部设为 `writable = false`（或删掉可写根）则即使接写端点也写不进去。
 
 ## 测试
 
@@ -190,9 +209,9 @@ cargo test -p skill
 
 覆盖范围：
 
-- 单元测试：配置默认值与解析、宽松 frontmatter 解析/写回补丁/YAML 转义、URI 编解码与路径校验、扫描（symlink、断链、隐藏目录、嵌套、去重、symlink 逃逸、坏文件仅诊断）、传输层（套接字权限、旧套接字清理、duplex 桥接、错误提示）。
-- 集成测试：多根聚合与来源可见性、重名候选、嵌套默认隐藏与 `include_nested`/参数开启、禁用技能隐藏、`skill_read` 文本/base64/穿越/绝对路径/symlink 逃逸/大小限制、`skill_validate`、创建/写入/正文与 frontmatter patch/完整替换/`skill_write_file`/`skill_delete`、摘要冲突、只读根拒绝、原子写无临时文件残留、写后重读一致与索引更新、外部修改的 mtime 刷新、MCP duplex 上的 SEP-2640 方法（`skills/list`、`skills/get`、`resources/list`、`resources/read`、`resources/directory/read`）、工具面成功/失败文本、分页、`list_changed` 通知、配置 `include_nested`。
-- CLI 冒烟测试：真实启动 `skill serve`（Unix 套接字、权限与清理）、经套接字握手列工具与调用、`skill mcp` stdio 代理握手/列工具/调用、SIGTERM 优雅退出并删除套接字。
+- 单元测试：配置默认值与解析（含 `read_only`/`dangerous` 互斥）、宽松 frontmatter 解析/写回补丁/YAML 转义、URI 编解码与路径校验、扫描（symlink、断链、隐藏目录、嵌套、去重、symlink 文件/目录逃逸不跟随、SKILL.md symlink 逃逸被拒、根下 symlink 仍跟随与重扫、坏文件仅诊断）、传输层（套接字权限、旧套接字清理、duplex 桥接、错误提示）。
+- 集成测试：多根聚合与来源可见性、重名候选、嵌套默认隐藏与 `include_nested`/参数开启、禁用技能隐藏、`skill_read` 文本/base64/穿越/绝对路径/symlink 逃逸/大小限制、`skill_validate`、创建/写入/正文与 frontmatter patch/完整替换/`skill_write_file`/`skill_delete`、摘要冲突、只读根拒绝、原子写无临时文件残留、写后重读一致与索引更新、外部修改的 mtime 刷新、MCP duplex 上的 SEP-2640 方法（`skills/list`、`skills/get`、`resources/list`、`resources/read`、`resources/directory/read`）、工具面按端点裁剪（只读/写/dangerous）、工具面成功/失败文本、分页、`list_changed` 通知、配置 `include_nested`。
+- CLI 冒烟测试：真实启动 `skill serve`（Unix 套接字、权限与清理）、经套接字握手列工具与调用、`skill mcp` stdio 代理握手/列工具/调用、读/写/dangerous 端点工具面与 `read_only` 只绑定读端点、SIGTERM 优雅退出并删除套接字。
 
 ## 已知限制与待确认点
 
@@ -207,16 +226,22 @@ cargo test -p skill
 - 未集成 `npx skills` 的 lock 文件检测；建议不要把由它管理的目录设为可写根。
 - 非 UTF-8 文件名跳过并诊断；非 UTF-8 `SKILL.md` 有损解析并诊断。
 
-### 接入 infer 智能体（待确认）
+### 接入 infer 智能体
 
 irish 是交互 shell，AI 聊天经 A2A 调 `infer`，自己不再装配 MCP 工具；把 skill 挂给智能体要写在 infer 的智能体配置里：
 
 ```toml
+# 沙盒智能体：走默认的读端点，只能看技能、不能改；这是推荐的默认接法
 [[infer.agents.mcp]]
 name = "skills"
 command = "skill"
-args = ["mcp"]   # 可加 "--config", "/path/to/skill.toml"
+args = ["mcp"]            # 默认 --endpoint read，只有四个读工具
 prefix_tools = true
+
+# 需要写技能时，显式接写端点（不含 skill_delete）
+# args = ["mcp", "--endpoint", "write"]
+# 需要删技能时，先在 skill 配置里开 dangerous = true，再显式接 dangerous 端点
+# args = ["mcp", "--endpoint", "dangerous"]
 ```
 
-infer 通过 `core::tool::McpServer` 把 MCP tools 转成 `DynamicTool`，因此可立刻使用 `skills_list`/`skill_load`/`skill_read`/`skill_validate`（以及需要时的写工具）。二期可在 `core` 基于 `rmcp::Peer<RoleClient>` 暴露 `skills/list` 等原生 SEP-2640 客户端能力，并把第 1 层元数据注入 `<available_skills>`、按 origin 标注不可信内容、在激活时校验 digest 与逐技能批准；这些是待确认的产品决策。
+infer 通过 `core::tool::McpServer` 把 MCP tools 转成 `DynamicTool`，因此可立刻使用 `skills_list`/`skill_load`/`skill_read`/`skill_validate`（以及按需显式接写端点）。二期可在 `core` 基于 `rmcp::Peer<RoleClient>` 暴露 `skills/list` 等原生 SEP-2640 客户端能力，并把第 1 层元数据注入 `<available_skills>`、按 origin 标注不可信内容、在激活时校验 digest 与逐技能批准；这些是待确认的产品决策。

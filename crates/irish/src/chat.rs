@@ -61,6 +61,8 @@ pub enum Update {
     Text(String),
     /// 用整段文本替掉当前显示的内容（服务端重发 artifact 或收尾时定稿）。
     Replace(String),
+    /// 思考文本（`reasoning` artifact 的当前整段内容，不算答案正文）。
+    Reasoning(String),
     /// 服务端正在干活的状态说明。
     Progress(String),
 }
@@ -68,8 +70,10 @@ pub enum Update {
 /// 一轮聊天的结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Turn {
-    /// 最终回答文本。
+    /// 最终回答文本（只取 `response` 等非思考 artifact，或直接的 `Message`）。
     pub text: String,
+    /// 思考通道的文本（`reasoning` artifact），与回答分开。
+    pub reasoning: String,
     /// 终止状态；服务端直接回 `Message` 时为 `None`。
     pub state: Option<TaskState>,
     /// 本次任务所属的 A2A 上下文。
@@ -439,11 +443,18 @@ fn settled_state(state: &TaskState) -> bool {
     state.is_terminal() || matches!(state, TaskState::InputRequired | TaskState::AuthRequired)
 }
 
+/// 推理侧放思考的 artifact id。
+///
+/// infer 把正文放在 `response`，思考放在 `reasoning`；思考不算答案正文
+/// （与 `core::tool::a2a` 的 `split_reasoning` 同一约定）。
+const REASONING_ARTIFACT: &str = "reasoning";
+
 /// 把流式事件累积成最终回答。
 ///
 /// 文本取舍与 `core::tool::a2a` 的工具回复一致：直接 `Message` 优先；
 /// 否则完成状态或没有状态消息时用 artifact 文本；再否则用状态消息；
-/// 都没有就用工作过程里的进度文本。
+/// 都没有就用工作过程里的进度文本。`reasoning` artifact 的文本单独走
+/// 思考通道（[`Update::Reasoning`] 与 [`Turn::reasoning`]），不拼进答案。
 #[derive(Default)]
 struct Assembly {
     task_id: Option<String>,
@@ -453,15 +464,19 @@ struct Assembly {
     status_message: Option<String>,
     artifacts: Vec<(String, String)>,
     message_text: Option<String>,
-    /// 已经通过 [`Update::Text`] 发出去的那段文本。
+    /// 已经通过 [`Update::Text`] 发出去的那段回答文本。
     emitted: String,
+    /// 已经通过 [`Update::Reasoning`] 发出去的思考文本。
+    emitted_reasoning: String,
+    /// 本轮是否收到过增量的 `ArtifactUpdate`。
+    saw_artifact_update: bool,
 }
 
 impl Assembly {
     /// 吃进一个流事件，把能显示的增量发出去。
     fn apply<F: FnMut(Update)>(&mut self, event: StreamResponse, on: &mut F) {
         match event {
-            StreamResponse::Task(task) => self.apply_task(task, on),
+            StreamResponse::Task(task) => self.apply_stream_task(task, on),
             StreamResponse::Message(message) => {
                 if let Some(task_id) = message.task_id.clone() {
                     self.task_id = Some(task_id);
@@ -479,6 +494,7 @@ impl Assembly {
                 self.note(update.status.state, message, on);
             }
             StreamResponse::ArtifactUpdate(update) => {
+                self.saw_artifact_update = true;
                 self.task_id = Some(update.task_id);
                 self.context_id = Some(update.context_id);
                 merge_artifact(
@@ -491,7 +507,29 @@ impl Assembly {
         }
     }
 
-    /// 吃进一个任务快照（流式首帧或轮询结果）。
+    /// 流式路径收到任务快照：只认状态与标识。
+    ///
+    /// 快照里的 `artifacts` 来自任务库，可能是上一轮或上一步已经完成的内容；
+    /// 已经流出去的文本不能被它覆盖（取消时尤其如此），所以只有在本轮还没
+    /// 收到过 ArtifactUpdate、也还没输出过回答、并且快照已经是 `Completed`
+    /// （服务端只发快照不发增量时才靠它拿答案）时，才用它的 artifacts。
+    fn apply_stream_task<F: FnMut(Update)>(&mut self, task: Task, on: &mut F) {
+        let completed = task.status.state == TaskState::Completed;
+        let snapshot_artifacts = task.artifacts.unwrap_or_default();
+        self.task_id = Some(task.id);
+        self.context_id = Some(task.context_id);
+        let message = task.status.message.as_ref().map(|m| text_of(&m.parts));
+        self.note(task.status.state, message, on);
+        if completed && self.emitted.is_empty() && !self.saw_artifact_update {
+            self.artifacts = snapshot_artifacts
+                .iter()
+                .map(|artifact| (artifact.artifact_id.clone(), text_of(&artifact.parts)))
+                .collect();
+        }
+        self.emit_stream(on);
+    }
+
+    /// 吃进非流式路径的任务快照（轮询结果）：artifacts 是最新的权威状态。
     fn apply_task<F: FnMut(Update)>(&mut self, task: Task, on: &mut F) {
         self.task_id = Some(task.id);
         self.context_id = Some(task.context_id);
@@ -521,26 +559,45 @@ impl Assembly {
         }
     }
 
-    /// 流里正在生成的那段文本。
-    fn stream_text(&self) -> String {
+    /// 本轮的回答文本：直接 `Message` 优先，否则非思考 artifact 的文本。
+    fn answer_text(&self) -> String {
         if let Some(message) = &self.message_text {
             return message.clone();
         }
         self.artifacts_text()
     }
 
+    /// 非 `reasoning` artifact 的文本，按 artifact 顺序换行拼接。
     fn artifacts_text(&self) -> String {
         self.artifacts
             .iter()
+            .filter(|(id, _)| id != REASONING_ARTIFACT)
             .map(|(_, text)| text.as_str())
             .filter(|text| !text.is_empty())
             .collect::<Vec<_>>()
             .join("\n")
     }
 
-    /// 把当前文本与已发出的对比，发增量或整段替换。
+    /// 思考通道的文本：只取 `reasoning` artifact。
+    fn reasoning_text(&self) -> String {
+        self.artifacts
+            .iter()
+            .filter(|(id, _)| id == REASONING_ARTIFACT)
+            .map(|(_, text)| text.as_str())
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// 把当前文本与已发出的对比：思考走独立的 [`Update::Reasoning`]，
+    /// 回答走增量或整段替换。
     fn emit_stream<F: FnMut(Update)>(&mut self, on: &mut F) {
-        let current = self.stream_text();
+        let reasoning = self.reasoning_text();
+        if reasoning != self.emitted_reasoning {
+            on(Update::Reasoning(reasoning.clone()));
+            self.emitted_reasoning = reasoning;
+        }
+        let current = self.answer_text();
         if current == self.emitted {
             return;
         }
@@ -581,8 +638,10 @@ impl Assembly {
         if text != self.emitted {
             on(Update::Replace(text.clone()));
         }
+        let reasoning = self.reasoning_text();
         Turn {
             text,
+            reasoning,
             state: self.state,
             context_id: self.context_id,
             task_id: self.task_id,
@@ -698,11 +757,21 @@ mod tests {
     }
 
     fn artifact_event(task_id: &str, context_id: &str, text: &str, append: bool) -> StreamResponse {
+        artifact_event_with_id(task_id, context_id, "response", text, append)
+    }
+
+    fn artifact_event_with_id(
+        task_id: &str,
+        context_id: &str,
+        artifact_id: &str,
+        text: &str,
+        append: bool,
+    ) -> StreamResponse {
         StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
             task_id: task_id.to_string(),
             context_id: context_id.to_string(),
             artifact: Artifact {
-                artifact_id: "response".into(),
+                artifact_id: artifact_id.into(),
                 name: None,
                 description: None,
                 parts: vec![Part::text(text)],
@@ -711,6 +780,36 @@ mod tests {
             },
             append: Some(append),
             last_chunk: Some(false),
+            metadata: None,
+        })
+    }
+
+    /// 任务快照；`artifacts` 是任务库里已有的内容（可能来自上一轮）。
+    fn task_snapshot(
+        task_id: &str,
+        context_id: &str,
+        state: TaskState,
+        old_text: Option<&str>,
+    ) -> StreamResponse {
+        StreamResponse::Task(Task {
+            id: task_id.to_string(),
+            context_id: context_id.to_string(),
+            status: TaskStatus {
+                state,
+                message: None,
+                timestamp: None,
+            },
+            artifacts: old_text.map(|text| {
+                vec![Artifact {
+                    artifact_id: "response".into(),
+                    name: None,
+                    description: None,
+                    parts: vec![Part::text(text)],
+                    metadata: None,
+                    extensions: None,
+                }]
+            }),
+            history: None,
             metadata: None,
         })
     }
@@ -744,18 +843,10 @@ mod tests {
             let (sender, stream) = channel_stream();
 
             tokio::spawn(async move {
-                let initial = StreamResponse::Task(Task {
-                    id: task_id.clone(),
-                    context_id: context_id.clone(),
-                    status: TaskStatus {
-                        state: TaskState::Working,
-                        message: None,
-                        timestamp: None,
-                    },
-                    artifacts: None,
-                    history: None,
-                    metadata: None,
-                });
+                // “旧快照”与“服务端取消”两类用例的任务库里已经有上一轮的旧内容。
+                let old_text = (text.contains("旧快照") || text.contains("服务端取消"))
+                    .then_some("上一轮的回答");
+                let initial = task_snapshot(&task_id, &context_id, TaskState::Working, old_text);
                 let _ = sender.send(Ok(initial));
 
                 if text.contains("慢") {
@@ -821,6 +912,55 @@ mod tests {
                         TaskState::Working,
                         Some("正在跑命令"),
                     )));
+                }
+
+                if text.contains("思考") {
+                    let _ = sender.send(Ok(artifact_event_with_id(
+                        &task_id,
+                        &context_id,
+                        "reasoning",
+                        "先想一下",
+                        false,
+                    )));
+                    let _ = sender.send(Ok(artifact_event_with_id(
+                        &task_id,
+                        &context_id,
+                        "reasoning",
+                        "，再想一下",
+                        true,
+                    )));
+                    let _ = sender.send(Ok(artifact_event(&task_id, &context_id, "答案", false)));
+                    let _ = sender.send(Ok(status_event(
+                        &task_id,
+                        &context_id,
+                        TaskState::Completed,
+                        None,
+                    )));
+                    return;
+                }
+
+                if text.contains("旧快照") {
+                    // 快照里有上一轮的旧内容，本轮只发新回答。
+                    let _ = sender.send(Ok(artifact_event(&task_id, &context_id, "新回答", false)));
+                    let _ = sender.send(Ok(status_event(
+                        &task_id,
+                        &context_id,
+                        TaskState::Completed,
+                        None,
+                    )));
+                    return;
+                }
+
+                if text.contains("服务端取消") {
+                    // 流了一半就被服务端取消：快照里的旧内容不能覆盖已流出的文本。
+                    let _ = sender.send(Ok(artifact_event(&task_id, &context_id, "半截", false)));
+                    let _ = sender.send(Ok(status_event(
+                        &task_id,
+                        &context_id,
+                        TaskState::Canceled,
+                        None,
+                    )));
+                    return;
                 }
 
                 if continued {
@@ -965,6 +1105,71 @@ mod tests {
                 .iter()
                 .any(|update| matches!(update, Update::Progress(text) if text == "正在跑命令")),
             "实际: {updates:?}"
+        );
+        handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn 思考_artifact_走独立通道不进答案() {
+        let (base, _state, handle) = spawn_server(MockExecutor::new(), true).await;
+        let mut chat = chat_for(&base);
+        let mut updates = Vec::new();
+        let turn = chat
+            .ask(Guide::Sandbox, "思考", &Cancel::new(), |update| {
+                updates.push(update)
+            })
+            .await
+            .unwrap();
+        // 最终答案只取 response，思考单独成字段。
+        assert_eq!(turn.text, "答案");
+        assert_eq!(turn.reasoning, "先想一下，再想一下");
+        assert_eq!(texts(&updates), ["答案"]);
+        assert!(
+            updates.iter().any(
+                |update| matches!(update, Update::Reasoning(text) if text == "先想一下，再想一下")
+            ),
+            "思考应走 Reasoning 更新：{updates:?}"
+        );
+        handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn 旧快照的_artifact_不覆盖本轮流出的文本() {
+        let (base, _state, handle) = spawn_server(MockExecutor::new(), true).await;
+        let mut chat = chat_for(&base);
+        let mut updates = Vec::new();
+        let turn = chat
+            .ask(Guide::Sandbox, "旧快照", &Cancel::new(), |update| {
+                updates.push(update)
+            })
+            .await
+            .unwrap();
+        assert_eq!(turn.text, "新回答");
+        assert_eq!(texts(&updates), ["新回答"]);
+        assert!(
+            !format!("{updates:?}").contains("上一轮的回答"),
+            "任务库里的旧内容不应进入本轮输出：{updates:?}"
+        );
+        handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn 服务端取消时旧快照不覆盖已流出的文本() {
+        let (base, _state, handle) = spawn_server(MockExecutor::new(), true).await;
+        let mut chat = chat_for(&base);
+        let mut updates = Vec::new();
+        let turn = chat
+            .ask(Guide::Sandbox, "服务端取消", &Cancel::new(), |update| {
+                updates.push(update)
+            })
+            .await
+            .unwrap();
+        assert_eq!(turn.state, Some(TaskState::Canceled));
+        assert!(!turn.completed());
+        assert_eq!(turn.text, "半截");
+        assert!(
+            !format!("{updates:?}").contains("上一轮的回答"),
+            "取消时不应把旧内容发出去：{updates:?}"
         );
         handle.abort();
     }

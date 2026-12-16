@@ -48,11 +48,15 @@ fn skill_bin() -> &'static str {
 }
 
 fn write_config(dir: &std::path::Path, agents: &std::path::Path) -> PathBuf {
+    write_config_with(dir, agents, "")
+}
+
+fn write_config_with(dir: &std::path::Path, agents: &std::path::Path, extra: &str) -> PathBuf {
     let socket = dir.join("skill.sock");
     let db = dir.join("index.db");
     let config_path = dir.join("skill.toml");
     let text = format!(
-        "socket = \"{}\"\ndb = \"{}\"\npage_size = 50\nmax_read_bytes = 4096\n\n[[roots]]\nalias = \"agents\"\npath = \"{}\"\nwritable = true\n",
+        "socket = \"{}\"\ndb = \"{}\"\npage_size = 50\nmax_read_bytes = 4096\n{extra}\n[[roots]]\nalias = \"agents\"\npath = \"{}\"\nwritable = true\n",
         socket.display(),
         db.display(),
         agents.display()
@@ -259,4 +263,159 @@ async fn serve_与_mcp_代理的端到端冒烟() {
         tokio::fs::metadata(&socket).await.is_err(),
         "退出后应清理套接字文件"
     );
+}
+
+/// 启动 `skill mcp` 代理，走完握手后返回 tools/list 里的工具名。
+async fn proxy_tool_names(config_path: &std::path::Path, extra_args: &[&str]) -> Vec<String> {
+    let mut proxy = Command::new(skill_bin())
+        .args(["--config", config_path.to_str().unwrap(), "mcp"])
+        .args(extra_args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("启动 skill mcp 失败");
+    let mut stdin = proxy.stdin.take().unwrap();
+    let stdout = proxy.stdout.take().unwrap();
+    let mut lines = BufReader::new(stdout).lines();
+
+    let initialize = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": {"name": "cli-smoke", "version": "0.1.0"}
+        }
+    });
+    stdin
+        .write_all(format!("{initialize}\n").as_bytes())
+        .await
+        .unwrap();
+    stdin.flush().await.unwrap();
+    let _ = read_line_value(&mut lines, 1).await;
+    let initialized = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+    stdin
+        .write_all(format!("{initialized}\n").as_bytes())
+        .await
+        .unwrap();
+    let list_tools = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"});
+    stdin
+        .write_all(format!("{list_tools}\n").as_bytes())
+        .await
+        .unwrap();
+    stdin.flush().await.unwrap();
+    let response = read_line_value(&mut lines, 2).await;
+    proxy.kill().await.ok();
+    let _ = proxy.wait().await;
+    response["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn 端点按工具面裁剪_dangerous_与只读模式() {
+    let tmp = TempDir::new("endpoints");
+    let agents = tmp.0.join("agents");
+    fs::create_dir_all(agents.join("cli-skill")).unwrap();
+    fs::write(
+        agents.join("cli-skill/SKILL.md"),
+        "---\nname: cli-skill\ndescription: CLI 测试技能\n---\n# CLI\n",
+    )
+    .unwrap();
+    let config_path = write_config_with(&tmp.0, &agents, "dangerous = true\n");
+    let socket = tmp.0.join("skill.sock");
+    let write_socket = tmp.0.join("skill.sock.write");
+    let dangerous_socket = tmp.0.join("skill.sock.dangerous");
+
+    let mut server = Command::new(skill_bin())
+        .args(["--config", config_path.to_str().unwrap(), "serve"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("启动 skill serve 失败");
+    for path in [&socket, &write_socket, &dangerous_socket] {
+        if let Err(message) = wait_connect(path).await {
+            server.start_kill().ok();
+            panic!("{} 应处于监听状态：{message}", path.display());
+        }
+    }
+
+    // 默认 `skill mcp` 接读端点：只有四个读工具。
+    let read = proxy_tool_names(&config_path, &[]).await;
+    assert_eq!(read.len(), 4, "读端点工具表: {read:?}");
+    assert!(!read.iter().any(|name| name == "skill_create"), "{read:?}");
+    // 写端点：加创建/改写工具，但不含 skill_delete。
+    let write = proxy_tool_names(&config_path, &["--endpoint", "write"]).await;
+    assert!(write.iter().any(|name| name == "skill_create"), "{write:?}");
+    assert!(
+        !write.iter().any(|name| name == "skill_delete"),
+        "{write:?}"
+    );
+    // dangerous 端点：才有 skill_delete。
+    let dangerous = proxy_tool_names(&config_path, &["--endpoint", "dangerous"]).await;
+    assert!(
+        dangerous.iter().any(|name| name == "skill_delete"),
+        "{dangerous:?}"
+    );
+    server.start_kill().ok();
+    let _ = server.wait().await;
+
+    // read_only = true：只绑定读端点，没有写/dangerous 端点。
+    let readonly_dir = tmp.0.join("readonly");
+    fs::create_dir_all(&readonly_dir).unwrap();
+    let agents2 = readonly_dir.join("agents");
+    fs::create_dir_all(agents2.join("cli-skill")).unwrap();
+    fs::write(
+        agents2.join("cli-skill/SKILL.md"),
+        "---\nname: cli-skill\ndescription: CLI 测试技能\n---\n# CLI\n",
+    )
+    .unwrap();
+    let config2 = write_config_with(&readonly_dir, &agents2, "read_only = true\n");
+    let socket2 = readonly_dir.join("skill.sock");
+    let mut server2 = Command::new(skill_bin())
+        .args(["--config", config2.to_str().unwrap(), "serve"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("启动 skill serve 失败");
+    wait_connect(&socket2).await.unwrap();
+    assert!(
+        !readonly_dir.join("skill.sock.write").exists(),
+        "只读模式不应绑定写端点"
+    );
+    assert!(
+        !readonly_dir.join("skill.sock.dangerous").exists(),
+        "只读模式不应绑定 dangerous 端点"
+    );
+    let names = proxy_tool_names(&config2, &[]).await;
+    assert_eq!(names.len(), 4, "{names:?}");
+
+    // 只读模式下接写端点直接报清楚错误。
+    let output = Command::new(skill_bin())
+        .args([
+            "--config",
+            config2.to_str().unwrap(),
+            "mcp",
+            "--endpoint",
+            "write",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .expect("运行 skill mcp 失败");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("read_only"), "实际: {stderr}");
+    server2.start_kill().ok();
+    let _ = server2.wait().await;
 }

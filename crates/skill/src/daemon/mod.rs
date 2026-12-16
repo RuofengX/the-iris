@@ -1,14 +1,19 @@
 //! 守护进程与传输层，沿用 khala 的 `serve` + `mcp` 模式：
 //!
 //! ```text
-//! MCP 客户端 --stdio--> skill mcp --Unix 套接字--> skill serve
+//! 读端点：MCP 客户端 --stdio--> skill mcp                         --Unix 套接字--> skill serve
+//! 写端点：MCP 客户端 --stdio--> skill mcp --endpoint write         --Unix 套接字--> skill serve
+//! dangerous：MCP 客户端 --stdio--> skill mcp --endpoint dangerous --Unix 套接字--> skill serve
 //! ```
 //!
 //! - `serve` 监听 Unix 域套接字（默认权限 0660，可用 `socket_mode`/
-//!   `socket_dir`/`socket_group` 配置），每个连接起一个 rmcp 会话任务，
+//!   `socket_dir`/`socket_group` 配置）：读端点路径就是 `socket`，写端点与
+//!   dangerous 端点分别追加 `.write` 与 `.dangerous`（同 khala）。读端点只
+//!   注册读工具；写端点加创建/改写工具；`skill_delete` 只在 dangerous 端点
+//!   （默认不绑定，见配置 `dangerous`）。每个连接起一个 rmcp 会话任务，
 //!   用 `AsyncRwTransport` 承载换行分隔的 JSON-RPC。
-//! - `mcp` 把标准输入输出桥接到守护进程；两端都是同一套换行分帧，所以只做
-//!   字节级双向拷贝。
+//! - `mcp` 把标准输入输出桥接到守护进程；默认接读端点（只读）。两端都是
+//!   同一套换行分帧，所以只做字节级双向拷贝。
 //! - 每个连接克隆一份 handler；共享状态（技能库）放在 `Arc` 里。
 //!
 //! 标准输出是 MCP 协议通道；本模块只往 stderr 写日志与错误。
@@ -28,6 +33,24 @@ use tokio::net::{UnixListener, UnixStream};
 pub mod mcp;
 
 pub use mcp::SkillHandler;
+
+/// 写端点套接字路径：读端点路径后面追加 `.write`。
+pub fn write_socket_path(read_socket: &Path) -> PathBuf {
+    sibling_socket(read_socket, "write")
+}
+
+/// dangerous 端点套接字路径：读端点路径后面追加 `.dangerous`。
+pub fn dangerous_socket_path(read_socket: &Path) -> PathBuf {
+    sibling_socket(read_socket, "dangerous")
+}
+
+fn sibling_socket(read_socket: &Path, suffix: &str) -> PathBuf {
+    let name = read_socket
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("skill.sock");
+    read_socket.with_file_name(format!("{name}.{suffix}"))
+}
 
 /// 传输层错误。
 #[derive(Debug, Error)]

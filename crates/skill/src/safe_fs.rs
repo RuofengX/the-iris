@@ -4,12 +4,12 @@
 //! 目录；写入与创建额外加 `RESOLVE_NO_SYMLINKS` / `O_NOFOLLOW`。所有实际
 //! I/O 都作用于已打开的 FD，不在路径检查之后再按路径打开。
 
-use std::ffi::{CString, OsStr};
+use std::ffi::{CString, OsStr, OsString};
 use std::fs::File;
 use std::io;
-use std::os::fd::OwnedFd;
-use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
 
 use rustix::fs::{
     AtFlags, Dir, FileType, Mode, OFlags, ResolveFlags, fstat, mkdirat, openat2, statat, unlinkat,
@@ -94,6 +94,78 @@ fn file_kind(ty: FileType) -> EntryKind {
         FileType::Symlink => EntryKind::Symlink,
         _ => EntryKind::Other,
     }
+}
+
+/// 已打开 FD 的元数据（从 `fstat` 来，不经路径）。
+#[derive(Debug, Clone, Copy)]
+pub struct Meta {
+    /// 修改时间（纳秒，自 Unix 纪元）。
+    pub mtime_ns: i64,
+    /// 所在设备号；与 inode 一起标识同一真实文件/目录。
+    pub dev: u64,
+    /// inode 号。
+    pub ino: u64,
+}
+
+/// 取已打开 FD 的元数据。
+pub fn fd_meta(fd: &OwnedFd) -> Result<Meta, SafeError> {
+    let stat = fstat(fd).map_err(classify)?;
+    Ok(Meta {
+        mtime_ns: stat
+            .st_mtime
+            .saturating_mul(1_000_000_000)
+            .saturating_add(stat.st_mtime_nsec.min(i64::MAX as u64) as i64),
+        dev: stat.st_dev,
+        ino: stat.st_ino,
+    })
+}
+
+/// 已打开 FD 的规范真实路径（读 `/proc/self/fd` 链接；读不到返回 `None`）。
+///
+/// 只是观察已经打开的 FD，不按路径重开。
+pub fn fd_path(fd: &OwnedFd) -> Option<PathBuf> {
+    let link = std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd())).ok()?;
+    // 文件被删后内核会在路径后加 ` (deleted)`。
+    let text = link.to_string_lossy();
+    let stripped = text.strip_suffix(" (deleted)").unwrap_or(&text);
+    Some(PathBuf::from(stripped))
+}
+
+/// 读取目录中的原始条目名（除 `.`/`..`，按字节排序）；非 UTF-8 名字原样返回。
+pub fn dir_entry_names(dir: &OwnedFd) -> Result<Vec<OsString>, SafeError> {
+    let mut reader = Dir::read_from(dir).map_err(classify)?;
+    let mut names = Vec::new();
+    while let Some(entry) = reader.read() {
+        let entry = entry.map_err(classify)?;
+        let bytes = entry.file_name().to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        names.push(OsString::from_vec(bytes.to_vec()));
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// 按单层名字打开子目录，跟随 symlink（可指向目录外）。
+///
+/// 只用于根级别扫描：真实语料里 `~/.pi/agent/skills` 下的 symlink 指向其它
+/// 根或仓库，必须能跟进去。名字必须是单个目录项（不含 `/`、不是 `.`/`..`）。
+pub fn open_child_dir_follow(dir: &OwnedFd, name: &str) -> Result<OwnedFd, SafeError> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+        return Err(SafeError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("不是单层目录项名字：{name:?}"),
+        )));
+    }
+    openat2(
+        dir,
+        OsStr::new(name),
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::NO_MAGICLINKS,
+    )
+    .map_err(classify)
 }
 
 /// 打开可信的根目录。
