@@ -1,13 +1,11 @@
 # irisOS 部署指南
 
-irisOS 基于 Fedora bootc 45：服务二进制放 `/usr/bin`，由 systemd 部署；各模块读自己的配置文件（`infer.toml`、`khala.toml`、`irish.toml`、`skill.toml`、`boxes.toml`），由 irisOS 从 `/etc/iris/irisos.toml` 分发；模型非敏感配置也走内核 cmdline 的 `irisos.*`，API key 只通过 systemd credentials 交给系统服务 `iris-infer.service`；主用户 `iris` 的登录 shell 是 `/usr/bin/irish`，root 与 break-glass 管理员保留 bash。
+irisOS 基于 Fedora bootc 45：服务二进制放 `/usr/bin`，由 systemd 把各进程编排在一起；每个 crate 一个进程，只从自己的环境变量读配置——配置就写在各自 systemd 单元的 `Environment=`（与 `EnvironmentFile=`）里，改配置 = 改单元或用 drop-in + 重启那个服务。没有配置文件，也没有配置分发。API key 只通过 systemd credentials 交给系统服务 `iris-infer.service`；主用户 `iris` 的登录 shell 是 `/usr/bin/irish`，root 与 break-glass 管理员保留 bash。
 
 部署文件都在 [`irisos/`](../../irisos/README.md)：
 
 - 镜像定义：`irisos/Containerfile`
-- systemd 单元：`irisos/systemd/system/iris-infer.service`、`irisos/systemd/user/iris-{skill,khala,boxes}.service`
-- 启动参数：`irisos/kargs/10-iris.toml`
-- 集成配置：`irisos/config/irisos.toml`（安装到 `/usr/share/iris/irisos.toml`；provision 复制为 `/etc/iris/irisos.toml` 后分发到各模块的 `/etc/iris/{infer,khala,irish,skill,boxes}.toml`）
+- 每个进程一个 systemd 单元：`irisos/systemd/system/iris-infer.service`、`irisos/systemd/user/iris-{skill,khala,boxes}.service`（配置就是单元里的 `Environment=`，变量表见 [`docs/design/config.md`](../design/config.md)）
 - 系统用户/目录：`irisos/sysusers/iris.conf`、`irisos/tmpfiles/iris.conf`
 - 首次启动 provisioning：`irisos/provision.sh`
 
@@ -17,6 +15,6 @@ irisOS 基于 Fedora bootc 45：服务二进制放 `/usr/bin`，由 systemd 部�
 
 当前状态：
 
-- 工作区的六个 crate（`core`、`infer`、`irish`、`khala`、`skill`、`boxes`）已实现，不是空桩；`core` 的 cmdline 配置源与凭证文件读取已落地。
+- 工作区的六个 crate（`core`、`infer`、`irish`、`khala`、`skill`、`boxes`）已实现，不是空桩；配置走环境变量。
 - 部署文件做过静态校验；用 Fedora Cloud 45 镜像在 libvirt VM 里跑过 `provision.sh`，`iris-infer` 与三个用户服务 active，`irish -c` 可用；用本地 mock 模型端点跑通过真实 A2A 推理链路。
 - **bootc 镜像本身尚未实际启动验证**（构建与 lint 已在容器里做过，bootc-image-builder 在当前环境跑不了）。详见 [`irisos/README.md`](../../irisos/README.md) 的「校验与未验证项」。

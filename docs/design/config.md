@@ -1,0 +1,143 @@
+# 配置：只走环境变量
+
+每个 crate 是一个独立进程，各自读配置；irisOS 用 systemd 把这些进程编排在一起。
+
+## 规则
+
+- **只有环境变量一个来源**。不读配置文件（没有 `/etc/iris/*.toml`、`~/.config/iris/*.toml`，
+  没有 `--config`，也不自动生成默认配置）；不读内核命令行。
+- **各自读自己的**。每个 crate 自己定义配置结构、自己解析自己的环境变量；
+  `core` 不再有共享的「大而全」配置结构。
+- **irisOS 里配置就是 systemd 单元**。进程的配置由单元里的 `Environment=`
+  （或 `EnvironmentFile=`）注入；改配置 = 改单元或用 `systemctl edit` 加 drop-in，
+  然后重启那个服务。
+- **命名**：`IRIS_<CRATE>__<KEY>`。`<KEY>` 是配置键路径的大写，层级用 `__` 连接。
+  - 布尔写 `true` / `false`，数字写十进制文本。
+  - 列表、映射这类结构化值用一个环境变量装 **JSON 文本**（例如
+    `IRIS_INFER__AGENTS='[{"id":"sandbox",...}]'`）。
+  - 没设的变量用代码里的默认值；不认识的变量忽略。
+- **密钥不是配置**：模型密钥、A2A token 这些仍按名字去环境变量或文件里取
+  （`api_key_env` / `api_key_file` / `token_env` / `token_file`，`token_file` 的裸名字
+  在 `$CREDENTIALS_DIRECTORY` 下找）。环境变量里只放这些名字，不放密钥值。
+
+## 各进程的环境变量
+
+### infer（`crates/infer`）
+
+模型提供方：
+
+| 变量 | 含义 |
+| --- | --- |
+| `IRIS_INFER__PROVIDER__MODEL` | 默认 provider 的模型名 |
+| `IRIS_INFER__PROVIDER__BASE_URL` | 接口地址（OpenAI 兼容网关填到 `/v1`） |
+| `IRIS_INFER__PROVIDER__API_KEY_ENV` | 从哪个环境变量读密钥 |
+| `IRIS_INFER__PROVIDER__API_KEY_FILE` | 密钥文件路径或 systemd 凭证名 |
+| `IRIS_INFER__PROVIDER__TIMEOUT_SECS` | 单次请求的连接与无响应等待上限，0 表示不限 |
+
+命名 provider：`IRIS_INFER__PROVIDERS__<NAME>__MODEL`（`__BASE_URL`、`__API_KEY_ENV`、
+`__API_KEY_FILE`、`__TIMEOUT_SECS` 同理）；模型引用写 `fast/模型名` 时用它。
+
+服务本身：
+
+| 变量 | 含义 | 默认 |
+| --- | --- | --- |
+| `IRIS_INFER__LISTEN` | 监听地址 | `127.0.0.1:8787` |
+| `IRIS_INFER__PUBLIC_URL` | 对外可见的 base URL，留空按 `listen` 推导 | 空 |
+| `IRIS_INFER__DB` | 会话库（SQLite） | `~/.local/share/iris/infer.db` |
+| `IRIS_INFER__CLIENTS` | 客户端凭据，JSON 数组：`[{"name":"iris","token_file":"iris-infer-client-iris"}]` | `[]` |
+| `IRIS_INFER__AGENTS` | 智能体，JSON 数组（见下） | `[]` |
+| `IRIS_INFER__TASK_MCP_COMMANDS` | 允许按任务从 metadata 起的 stdio 命令，JSON 数组 | `["khala","/usr/bin/khala"]` |
+
+`agents` 里每个元素：`id`、`name`、`description`、`version`、`model`、`system_prompt`、
+`temperature`、`allow_self`、`default`、`mcp`（数组，每项 `name`、`command`、`args`、`env`、
+`prefix_tools` 等）。
+
+### khala（`crates/khala`）
+
+| 变量 | 含义 | 默认 |
+| --- | --- | --- |
+| `IRIS_KHALA__SOCKET` | 控制端点（读）套接字；写端点是它加 `.write` | `~/.agents/khala.sock` |
+| `IRIS_KHALA__DB_DIR` | SQLite 三库目录 | `~/.agents/khala` |
+| `IRIS_KHALA__SOCKET_DIR` | 非空时只替换套接字所在目录、保留原文件名 | 空 |
+| `IRIS_KHALA__SOCKET_MODE` | 套接字权限 | `0660` |
+| `IRIS_KHALA__SOCKET_GROUP` | 套接字属组 | 空 |
+| `IRIS_KHALA__NODE_SOCKET_DIR` | 节点作用域套接字目录，空则 `<db_dir>/node-sockets` | 空 |
+| `IRIS_KHALA__NODE_SOCKET_MODE` | 节点套接字权限 | `0660` |
+| `IRIS_KHALA__NODE_SOCKET_GROUP` | 节点套接字属组 | 空 |
+| `IRIS_KHALA__NODE_SOCKET_DIR_MODE` | 节点套接字目录权限 | `0700` |
+| `IRIS_KHALA__A2A__CARD_URL` | infer 的 AgentCard 地址 | 空 |
+| `IRIS_KHALA__A2A__BEARER_TOKEN` | 凭据明文（不推荐） | 空 |
+| `IRIS_KHALA__A2A__BEARER_TOKEN_ENV` | 从哪个环境变量读凭据 | 空 |
+| `IRIS_KHALA__A2A__BEARER_TOKEN_FILE` | 凭据文件路径或凭证名 | 空 |
+| `IRIS_KHALA__MAX_GRAPHS` | 同时保留的图数量 | `16` |
+| `IRIS_KHALA__MAX_PARALLEL_NODES` | 每张图同时运行的节点数 | `4` |
+| `IRIS_KHALA__MODEL_CONCURRENCY` | 全局同时进行的模型调用数 | `8` |
+| `IRIS_KHALA__RETRIES` | 节点失败重试次数（总尝试 `retries + 1`） | `3` |
+
+### irish（`crates/irish`）
+
+| 变量 | 含义 | 默认 |
+| --- | --- | --- |
+| `IRIS_IRISH__A2A__DEFAULT_MODE` | 默认模式：`command`（普通命令）或 `chat` | `command` |
+| `IRIS_IRISH__A2A__SANDBOX__URL` | 沙盒智能体的 A2A base URL | 空 |
+| `IRIS_IRISH__A2A__SANDBOX__TOKEN_ENV` | 从哪个环境变量读 token | 空 |
+| `IRIS_IRISH__A2A__LOCAL__URL` | 本机智能体的 A2A base URL | 空 |
+| `IRIS_IRISH__A2A__LOCAL__TOKEN_ENV` | 从哪个环境变量读 token | 空 |
+
+### skill（`crates/skill`）
+
+| 变量 | 含义 | 默认 |
+| --- | --- | --- |
+| `IRIS_SKILL__SOCKET` | 读端点套接字；写端点是 `.write`，危险端点是 `.dangerous` | `~/.agents/skill.sock` |
+| `IRIS_SKILL__SOCKET_DIR` | 非空时只替换套接字所在目录、保留原文件名 | 空 |
+| `IRIS_SKILL__SOCKET_MODE` | 套接字权限 | `0660` |
+| `IRIS_SKILL__SOCKET_GROUP` | 套接字属组 | 空 |
+| `IRIS_SKILL__DB` | 索引库（SQLite） | `~/.agents/skill.db` |
+| `IRIS_SKILL__ROOTS` | 技能根，JSON 数组：`[{"alias":"agents","path":"~/.agents/skills","writable":true}]` | 内置常见根 |
+| `IRIS_SKILL__INCLUDE_NESTED` | 是否列嵌套技能 | 见 crate 文档 |
+| `IRIS_SKILL__CACHE_TTL_MS` | 索引缓存时长 | 见 crate 文档 |
+| `IRIS_SKILL__PAGE_SIZE` | 每页条数 | 见 crate 文档 |
+| `IRIS_SKILL__MAX_READ_BYTES` | 读取上限 | 见 crate 文档 |
+| `IRIS_SKILL__MAX_RESPONSE_BYTES` | 响应上限 | 见 crate 文档 |
+| `IRIS_SKILL__MAX_SCAN_DEPTH` | 扫描深度 | 见 crate 文档 |
+| `IRIS_SKILL__READ_ONLY` | 只绑读端点 | `false` |
+| `IRIS_SKILL__DANGEROUS` | 开放 `skill_delete` 所在端点 | `false` |
+
+### boxes（`crates/boxes`）
+
+| 变量 | 含义 |
+| --- | --- |
+| `IRIS_BOXES__SOCKET_PATH` | 套接字路径（`~` 展开） |
+| `IRIS_BOXES__SOCKET_DIR` / `__SOCKET_MODE` / `__SOCKET_GROUP` | 套接字目录、权限、属组 |
+| `IRIS_BOXES__PODMAN_SOCKET` | Podman 的 Docker 兼容 API 地址 |
+| `IRIS_BOXES__IMAGE` | 租户容器镜像 |
+| `IRIS_BOXES__WORKSPACE_ROOT` | 租户工作目录根 |
+| `IRIS_BOXES__NETWORK_MODE` / `__READ_ONLY_ROOT` / `__TMPFS_SIZE_MB` / `__SELINUX_RELABEL` | 容器参数 |
+| `IRIS_BOXES__LIMITS__MEMORY_MB` / `__CPUS` / `__PIDS_LIMIT` / `__NOFILE` | 资源上限（子表 `[limits]`） |
+| `IRIS_BOXES__SHELL__*` | shell 工具上限（子表 `[shell]`），同名规则同上 |
+| `IRIS_BOXES__FS__*` | 文件工具上限（子表 `[fs]`） |
+| `IRIS_BOXES__TENANTS` | 租户授权，JSON：`{"iris":{"uids":[1000,999]}}` |
+
+## irisOS 里怎么写
+
+irisOS 的四个单元（`iris-infer.service` 是系统服务，`iris-khala.service`、
+`iris-skill.service`、`iris-boxes.service` 是主用户的用户服务）各自带 `Environment=`：
+
+```ini
+# iris-infer.service（节选）
+[Service]
+Environment=IRIS_INFER__LISTEN=127.0.0.1:8787
+Environment=IRIS_INFER__DB=/var/lib/iris-infer/infer.db
+Environment=IRIS_INFER__PROVIDER__MODEL=deepseek-chat
+Environment=IRIS_INFER__PROVIDER__BASE_URL=https://api.deepseek.com/v1
+Environment=IRIS_INFER__PROVIDER__API_KEY_ENV=OPENAI_API_KEY
+LoadCredential=iris-infer-api-key:/var/lib/iris/credstore/iris-infer-api-key
+```
+
+- 列表类配置（`AGENTS`、`CLIENTS`、`TENANTS`、`ROOTS`）写成一行的 JSON 文本。
+- 需要拼数字 uid 之类的东西（`IRIS_BOXES__TENANTS`）由 provision 写成
+  `EnvironmentFile=`（例如 `/etc/iris/boxes.env`）；其余配置直接在单元里。
+- 改配置：改单元或加 drop-in（`systemctl edit iris-khala.service` /
+  `systemctl --user edit iris-khala.service`），再重启那个服务。
+- 没有 `irisos.toml`，也没有 provision 的配置分发：`/etc/iris/` 下只留 token 与
+  凭证文件。
