@@ -1,8 +1,9 @@
 //! AI 聊天：通过 A2A 调 infer，irish 自己不跑模型。
 //!
-//! irish 不持模型密钥、不建模型客户端、不装配工具：这些都是 infer 那边的事。
-//! 这里只做三件事：按引导符找到对应的一侧（`:` 沙盒、`::` 本机），把问题发过去
-//! 并把流里的增量交给界面，以及 Ctrl-C 时向远端发 `CancelTask`。
+//! irish 不持模型密钥、不建模型客户端：这些是 infer 那边的事。irish 只按引导符
+//! 准备本轮要交给 infer 的 MCP 配置（`:` 沙盒走 boxes，`::` 本机把当前 shell 包装成
+//! MCP），把问题与 MCP 配置发过去，并把流里的增量交给界面；Ctrl-C 时向远端发
+//! `CancelTask`。
 //!
 //! 协议客户端、传输协商、SSE 与鉴权全部复用官方 SDK：`AgentCardResolver` 取卡片，
 //! 鉴权与接口协商走 [`core::a2a::client_from_card`]，流式/非流式收敛与取消守护复用
@@ -13,7 +14,8 @@
 //! 结果拼成一个 `ToolOutput`，中间过程不对外暴露，也没有「继续同一对话」外的流式
 //! 界面语义；irish 要的是把增量文本实时画到终端、按 Ctrl-C 后立刻回到提示符。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 use std::sync::Arc;
 
 use ::a2a::{A2AError, AgentCard, Message, Part, Role, StreamResponse, TaskState, TaskStatus};
@@ -21,9 +23,11 @@ use a2a_client::agent_card::AgentCardResolver;
 use a2a_client::{A2AClient, Transport};
 use core::Cancel;
 use core::a2a::{Assembly, Call, client_from_card, client_from_card_over_socket, parts_text};
+use core::protocol::META_MCP;
+use core::tool::McpConfig;
 use thiserror::Error;
 
-use crate::config::A2a;
+use crate::config::{A2a, Boxes, Host};
 use crate::route::Guide;
 
 /// 聊天出错。
@@ -48,6 +52,9 @@ pub enum ChatError {
     /// 取消没能确认：任务可能还在远端跑。
     #[error("取消没能确认，任务可能还在远端跑：{0}")]
     CancelUnconfirmed(String),
+    /// 准备本轮 MCP 配置失败。
+    #[error("{0}")]
+    McpSetup(String),
 }
 
 /// 流式更新。
@@ -129,13 +136,28 @@ impl Chat {
     }
 
     /// 问一句，把增量交给 `on`，返回这一轮的结果。
-    ///
-    /// 取消只置位 `cancel`；流在 `select!` 里收手后向远端发 `CancelTask`。
-    /// 上下文在成功后记入会话，下一句接着聊。
     pub async fn ask<F>(
         &mut self,
         guide: Guide,
         text: &str,
+        cancel: &Cancel,
+        on: F,
+    ) -> Result<Turn, ChatError>
+    where
+        F: FnMut(Update) + Send,
+    {
+        self.ask_with_mcp(guide, text, &[], cancel, on).await
+    }
+
+    /// 问一句，并把本轮 MCP 配置写进 A2A 请求 metadata 的 `iris.mcp`。
+    ///
+    /// 取消只置位 `cancel`；流在 `select!` 里收手后向远端发 `CancelTask`。
+    /// 上下文在成功后记入会话，下一句接着聊；会话续接语义与 MCP 配置无关。
+    pub async fn ask_with_mcp<F>(
+        &mut self,
+        guide: Guide,
+        text: &str,
+        mcps: &[McpConfig],
         cancel: &Cancel,
         mut on: F,
     ) -> Result<Turn, ChatError>
@@ -149,7 +171,9 @@ impl Chat {
         let session = self.sessions.get_mut(&guide).expect("刚确认过会话存在");
         let client = Arc::clone(&session.client);
         let streaming = session.streaming;
-        let call = Call::new(build_message(session, text))
+        let request_metadata = metadata_for(mcps);
+        let call = Call::new(build_message(session, text, mcps))
+            .metadata(request_metadata)
             .streaming(streaming)
             .cancel(cancel.clone());
         let mut emitter = Emitter::new(streaming, &mut on);
@@ -181,12 +205,9 @@ impl Chat {
 async fn connect(guide: Guide, cfg: &A2a, cancel: &Cancel) -> Result<Session, ChatError> {
     let endpoint = cfg.endpoint(guide);
     let socket = cfg.active_socket();
-    let base = match (socket.as_ref(), endpoint.url()) {
-        (Some(_), Some(url)) => url.to_string(),
-        (Some(_), None) => "http://localhost".to_string(),
-        (None, Some(url)) => url.to_string(),
-        (None, None) => return Err(ChatError::MissingUrl { guide }),
-    };
+    let base = cfg
+        .effective_url(guide)
+        .ok_or(ChatError::MissingUrl { guide })?;
     let (streaming, client) = if let Some(socket) = socket {
         let card: AgentCard = cancel
             .run_until_cancelled(core::a2a::resolve_card_over_socket(&base, &socket))
@@ -224,11 +245,73 @@ async fn connect(guide: Guide, cfg: &A2a, cancel: &Cancel) -> Result<Session, Ch
     })
 }
 
-fn build_message(session: &Session, text: &str) -> Message {
+fn build_message(session: &Session, text: &str, mcps: &[McpConfig]) -> Message {
     let mut message = Message::new(Role::User, vec![Part::text(text.to_string())]);
     message.context_id = session.context_id.clone();
     message.task_id = session.task_id.clone();
+    if let Some(metadata) = metadata_for(mcps) {
+        message.metadata = Some(metadata);
+    }
     message
+}
+
+/// 本轮 MCP 列表组成的 metadata（`iris.mcp` 键）；没有 MCP 时不设 metadata。
+fn metadata_for(mcps: &[McpConfig]) -> Option<HashMap<String, serde_json::Value>> {
+    if mcps.is_empty() {
+        return None;
+    }
+    let value = serde_json::to_value(mcps).expect("McpConfig 应当可以序列化");
+    let mut metadata = HashMap::new();
+    metadata.insert(META_MCP.to_string(), value);
+    Some(metadata)
+}
+
+/// 单冒号沙盒的 boxes MCP 配置；套接字不存在时明确报错，不静默降级。
+pub fn sandbox_mcp(boxes: &Boxes) -> Result<McpConfig, ChatError> {
+    let socket = boxes.socket_path();
+    if !socket.exists() {
+        return Err(ChatError::McpSetup(format!(
+            "找不到 boxes 套接字 {}：请检查 IRIS_IRISH__BOXES__SOCKET 或 iris-boxes 服务是否已启动",
+            socket.display()
+        )));
+    }
+    let mut env = HashMap::new();
+    env.insert(
+        "IRIS_BOXES__SOCKET_PATH".to_string(),
+        boxes.socket.trim().to_string(),
+    );
+    Ok(McpConfig {
+        name: "boxes".to_string(),
+        transport: core::tool::mcp::Transport::Stdio,
+        command: boxes.command.trim().to_string(),
+        args: vec![
+            "mcp".to_string(),
+            "--tenant".to_string(),
+            boxes.tenant.trim().to_string(),
+        ],
+        env,
+        prefix_tools: false,
+        ..McpConfig::default()
+    })
+}
+
+/// 双冒号本机的 irish MCP 配置：通过 `irish mcp --socket <路径>` 代理到本机服务。
+pub fn local_mcp(host: &Host, socket: &Path) -> Result<McpConfig, ChatError> {
+    let command = host
+        .command()
+        .map_err(|error| ChatError::McpSetup(format!("找不到 irish 可执行文件：{error}")))?;
+    Ok(McpConfig {
+        name: "irish".to_string(),
+        transport: core::tool::mcp::Transport::Stdio,
+        command,
+        args: vec![
+            "mcp".to_string(),
+            "--socket".to_string(),
+            socket.to_string_lossy().into_owned(),
+        ],
+        prefix_tools: false,
+        ..McpConfig::default()
+    })
 }
 
 fn remote(error: A2AError) -> ChatError {
@@ -361,6 +444,8 @@ mod tests {
         started: Notify,
         cancelled: watch::Sender<bool>,
         received: StdMutex<Received>,
+        message_metadata: StdMutex<Vec<Option<HashMap<String, serde_json::Value>>>>,
+        request_metadata: StdMutex<Vec<Option<HashMap<String, serde_json::Value>>>>,
     }
 
     #[derive(Clone)]
@@ -377,6 +462,8 @@ mod tests {
                     started: Notify::new(),
                     cancelled,
                     received: StdMutex::new(Vec::new()),
+                    message_metadata: StdMutex::new(Vec::new()),
+                    request_metadata: StdMutex::new(Vec::new()),
                 }),
             }
         }
@@ -495,6 +582,16 @@ mod tests {
                 .is_some();
             let task_id = ctx.task_id;
             let context_id = ctx.context_id;
+            state.message_metadata.lock().unwrap().push(
+                ctx.message
+                    .as_ref()
+                    .and_then(|message| message.metadata.clone()),
+            );
+            state
+                .request_metadata
+                .lock()
+                .unwrap()
+                .push(ctx.metadata.clone());
             state.received.lock().unwrap().push((
                 Some(context_id.clone()),
                 ctx.message
@@ -713,7 +810,8 @@ mod tests {
         })
     }
 
-    /// 启动一个只监听 Unix 套接字的 mock 服务，卡片根部指向 `http://localhost`。
+    /// 启动一个只监听 Unix 套接字的 mock 服务，卡片放在 infer 的默认路由
+    /// `/agents/sandbox` 下。
     async fn spawn_uds_server(
         executor: MockExecutor,
         streaming: bool,
@@ -727,13 +825,15 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("infer.sock");
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
-        let card = test_card("http://localhost", streaming);
+        let base = "http://localhost/agents/sandbox";
+        let card = test_card(base, streaming);
         let handler = DefaultRequestHandler::new(executor.clone(), InMemoryTaskStore::new())
             .with_capabilities(card.capabilities.clone());
         let handler = Arc::new(handler);
-        let app = axum::Router::new()
+        let agent = axum::Router::new()
             .nest("/jsonrpc", jsonrpc_router(Arc::clone(&handler)))
             .merge(agent_card_router(Arc::new(StaticAgentCard::new(card))));
+        let app = axum::Router::new().nest("/agents/sandbox", agent);
         let handle = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
@@ -1058,5 +1158,163 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, ChatError::Remote(_)), "实际: {error:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn 单冒号请求把_boxes_mcp_写进_metadata() {
+        let (base, state, handle) = spawn_server(MockExecutor::new(), true).await;
+        let mut chat = chat_for(&base);
+        let dir = std::env::temp_dir().join(format!(
+            "irish-boxes-sock-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("boxes.sock");
+        std::fs::write(&socket, b"").unwrap();
+        let boxes = Boxes {
+            command: "/usr/bin/boxes".to_string(),
+            socket: socket.to_string_lossy().into_owned(),
+            tenant: "iris".to_string(),
+        };
+        let mcp = sandbox_mcp(&boxes).unwrap();
+        chat.ask_with_mcp(Guide::Sandbox, "你好", &[mcp], &Cancel::new(), |_| {})
+            .await
+            .unwrap();
+
+        let message_metadata = state
+            .message_metadata
+            .lock()
+            .unwrap()
+            .pop()
+            .expect("收到请求")
+            .expect("Message.metadata 应带 iris.mcp");
+        let request_metadata = state
+            .request_metadata
+            .lock()
+            .unwrap()
+            .pop()
+            .expect("收到请求")
+            .expect("请求 metadata 应带 iris.mcp");
+        for metadata in [&message_metadata, &request_metadata] {
+            let servers = metadata
+                .get(META_MCP)
+                .and_then(serde_json::Value::as_array)
+                .expect("iris.mcp 应是 JSON 数组");
+            assert_eq!(servers.len(), 1, "实际: {servers:?}");
+            let server = &servers[0];
+            assert_eq!(server["name"], "boxes");
+            assert_eq!(server["command"], "/usr/bin/boxes");
+            assert_eq!(
+                server["args"],
+                serde_json::json!(["mcp", "--tenant", "iris"])
+            );
+            assert_eq!(
+                server["env"]["IRIS_BOXES__SOCKET_PATH"],
+                socket.to_string_lossy().as_ref()
+            );
+            assert_eq!(server["prefix_tools"], false);
+            assert!(server["transport"].as_str().is_some());
+        }
+        handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn 双冒号请求把_irish_本机_mcp_写进_metadata() {
+        let (base, state, handle) = spawn_server(MockExecutor::new(), true).await;
+        let mut chat = Chat::new(A2a {
+            socket: String::new(),
+            sandbox: Endpoint::default(),
+            local: Endpoint {
+                url: base.clone(),
+                token_env: String::new(),
+            },
+        });
+        let host = Host {
+            socket_dir: "/run/iris/sockets".to_string(),
+            command: "/usr/bin/irish".to_string(),
+            socket_group: String::new(),
+        };
+        let socket = Path::new("/run/iris/sockets/irish-1000-42.sock");
+        let mcp = local_mcp(&host, socket).unwrap();
+        chat.ask_with_mcp(Guide::Local, "你好", &[mcp], &Cancel::new(), |_| {})
+            .await
+            .unwrap();
+
+        let metadata = state
+            .message_metadata
+            .lock()
+            .unwrap()
+            .pop()
+            .expect("收到请求")
+            .expect("Message.metadata 应带 iris.mcp");
+        let servers = metadata
+            .get(META_MCP)
+            .and_then(serde_json::Value::as_array)
+            .expect("iris.mcp 应是 JSON 数组");
+        assert_eq!(servers.len(), 1, "实际: {servers:?}");
+        let server = &servers[0];
+        assert_eq!(server["name"], "irish");
+        assert_eq!(server["command"], "/usr/bin/irish");
+        assert_eq!(
+            server["args"],
+            serde_json::json!(["mcp", "--socket", "/run/iris/sockets/irish-1000-42.sock"])
+        );
+        assert_eq!(server["env"], serde_json::json!({}));
+        assert_eq!(server["prefix_tools"], false);
+
+        let request_metadata = state
+            .request_metadata
+            .lock()
+            .unwrap()
+            .pop()
+            .expect("收到请求")
+            .expect("请求 metadata 应带 iris.mcp");
+        assert!(request_metadata.contains_key(META_MCP));
+        handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn 没有_mcp_时不设_metadata() {
+        let (base, state, handle) = spawn_server(MockExecutor::new(), true).await;
+        let mut chat = chat_for(&base);
+        chat.ask(Guide::Sandbox, "你好", &Cancel::new(), |_| {})
+            .await
+            .unwrap();
+        assert!(
+            state
+                .message_metadata
+                .lock()
+                .unwrap()
+                .pop()
+                .unwrap()
+                .is_none(),
+            "没有 MCP 时 Message.metadata 不应出现"
+        );
+        assert!(
+            state
+                .request_metadata
+                .lock()
+                .unwrap()
+                .pop()
+                .unwrap()
+                .is_none(),
+            "没有 MCP 时请求 metadata 不应出现"
+        );
+        handle.abort();
+    }
+
+    #[test]
+    fn boxes_套接字缺失时给出明确错误() {
+        let boxes = Boxes {
+            command: "/usr/bin/boxes".to_string(),
+            socket: "/nonexistent/boxes-irish-test.sock".to_string(),
+            tenant: "iris".to_string(),
+        };
+        let error = sandbox_mcp(&boxes).unwrap_err().to_string();
+        assert!(error.contains("IRIS_IRISH__BOXES__SOCKET"), "实际: {error}");
+        assert!(error.contains("iris-boxes"), "实际: {error}");
     }
 }

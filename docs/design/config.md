@@ -93,11 +93,22 @@
 
 | 变量 | 含义 | 默认 |
 | --- | --- | --- |
-| `IRIS_IRISH__A2A__SOCKET` | infer 的 Unix 套接字路径；文件存在就直接走 UDS（不需要 URL 与 token），不存在时退回 `*_URL`/`*_TOKEN_ENV`；都没有时报错 | `/run/iris/sockets/infer.sock` |
-| `IRIS_IRISH__A2A__SANDBOX__URL` | 沙盒智能体的 A2A base URL | 空 |
+| `IRIS_IRISH__A2A__SOCKET` | infer 的 Unix 套接字路径；文件存在就直接走 UDS（不需要 URL 与 token），此时对应的 URL 留空会分别用 `http://localhost/agents/sandbox` 与 `http://localhost/agents/host`；不存在时退回 `*_URL`/`*_TOKEN_ENV`；都没有时报错 | `/run/iris/sockets/infer.sock` |
+| `IRIS_IRISH__A2A__SANDBOX__URL` | 沙盒智能体的 A2A base URL；非空时优先于 UDS 默认卡地址 | 空 |
 | `IRIS_IRISH__A2A__SANDBOX__TOKEN_ENV` | 从哪个环境变量读 token | 空 |
-| `IRIS_IRISH__A2A__LOCAL__URL` | 本机智能体的 A2A base URL | 空 |
+| `IRIS_IRISH__A2A__LOCAL__URL` | 本机智能体的 A2A base URL；非空时优先于 UDS 默认卡地址 | 空 |
 | `IRIS_IRISH__A2A__LOCAL__TOKEN_ENV` | 从哪个环境变量读 token | 空 |
+| `IRIS_IRISH__BOXES__COMMAND` | `boxes` 程序路径（单冒号给 infer 的 MCP 命令） | `/usr/bin/boxes` |
+| `IRIS_IRISH__BOXES__SOCKET` | boxes 守护套接字，传给 `boxes mcp` 的 `IRIS_BOXES__SOCKET_PATH`；不存在时明确报错 | `/run/iris/sockets/boxes.sock` |
+| `IRIS_IRISH__BOXES__TENANT` | `boxes mcp --tenant` 绑定的租户 | `iris` |
+| `IRIS_IRISH__HOST__SOCKET_DIR` | 本机 shell MCP 套接字目录（套接字名 `irish-<uid>-<pid>.sock`） | `/run/iris/sockets` |
+| `IRIS_IRISH__HOST__COMMAND` | `irish mcp --socket` 的子进程命令；留空用当前可执行文件 | 空 |
+| `IRIS_IRISH__HOST__SOCKET_GROUP` | 本机 MCP 套接字属组（组名或数字 gid）；留空不改组 | 空 |
+
+- 行首 `:` 走沙盒智能体：本轮 A2A 请求带 `iris.mcp`，内容为 `boxes mcp --tenant <tenant>` 的 stdio MCP 配置，环境里带 `IRIS_BOXES__SOCKET_PATH`。boxes 套接字不存在时报错，不静默降级。
+- 行首 `::` 走本机智能体：第一次 `::` 时懒启动把当前交互 shell 包装成 MCP 的本地服务，本轮 A2A 请求带 `iris.mcp`，内容为 `irish mcp --socket <socket>` 的 stdio MCP 配置；命令直接在当前 shell 里执行，命令输出与模型文字按时间顺序印在同一个终端（不使用 raw mode）。
+- 本机 MCP 在主目录可用时用 `0660` 与可选 `HOST__SOCKET_GROUP`；目录不可用时退回 `$XDG_RUNTIME_DIR/iris` 或临时目录 `iris-<uid>`（目录 `0700`、套接字 `0600`，只适合同 uid 本地调试）。irisOS 的 `/run/iris/sockets` 用 setgid `2775` 让套接字自动继承 `iris-services` 组，`iris-infer` 才能以同组连接。
+- `irish mcp --socket <路径>` 是独立子命令：只把 stdio 桥接到本机 MCP 套接字，不读 irish 配置、不启动 shell，供 infer 作为 stdio MCP 子进程启动。
 
 ### skill（`crates/skill`）
 
@@ -160,7 +171,10 @@ LoadCredential=iris-infer-api-key:/var/lib/iris/credstore/iris-infer-api-key
   `/etc/profile.d/iris-a2a.sh` 会被 provision 删掉）。
 - `irish` 是登录 shell、没有 systemd 单元：零配置时靠 `IRIS_IRISH__A2A__SOCKET`
   的默认路径（`/run/iris/sockets/infer.sock`）走 UDS，不需要 `IRIS_IRISH__A2A__*`
-  环境变量，也不需要 token；要改用远端/TCP 时自己配 `*_URL` 与 `*_TOKEN_ENV`。
+  环境变量，也不需要 token；两张基础卡默认走 `http://localhost/agents/sandbox`
+  与 `http://localhost/agents/host`，要改用远端/TCP 时自己配 `*_URL` 与
+  `*_TOKEN_ENV`。`IRIS_IRISH__BOXES__SOCKET` 默认 `/run/iris/sockets/boxes.sock`，
+  本机 MCP 套接字默认放 `/run/iris/sockets`（共享目录按组可访问，供 `iris-infer` 连接）。
 - 本机客户端没有 token，也不落任何明文文件：只有 provider API key 走 systemd
   加密凭证（`LoadCredentialEncrypted`）。
 - UDS 上监听与 TCP 同一套 A2A 路由（JSON-RPC、SSE、卡片与 `/healthz`）；

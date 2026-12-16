@@ -1,19 +1,28 @@
 //! irish：交互 shell，也是 AI 聊天入口。
 //!
 //! 默认执行普通命令（外壳内核直接复用 brush）；要聊 AI 就在行首写冒号：
-//! `: 问题` 问沙盒里的智能体，`:: 问题` 在本机问（全角半角冒号通用）。AI 聊天
-//! 通过 A2A 调 `infer`，irish 自己不跑模型、不持密钥。
+//! `: 问题` 问沙盒智能体（把 boxes MCP 配置带给 infer），`:: 问题` 在本机问
+//! （把当前交互 shell 包装成本机 MCP 给 infer，工具输出与模型文字按时间先后
+//! 在同一个终端交错；全角半角冒号通用）。AI 聊天通过 A2A 调 `infer`，irish
+//! 自己不跑模型、不持密钥。
+//!
+//! `irish mcp --socket <路径>` 只是 stdio 到本机 MCP 套接字的代理，供 infer 当
+//! stdio MCP 子进程启动：不读 irish 配置，不启动 shell。
 //!
 //! `-c`、脚本、非 TTY 与登录壳全部只走 shell，不解析 AI 前缀。
 
-use std::io::{IsTerminal, Write};
+use std::io::IsTerminal;
+use std::sync::Arc;
 
 use core::Cancel;
-use irish::chat::{Chat, ChatError, Turn, Update};
+use core::tool::McpConfig;
+use irish::chat::{self, Chat, ChatError, Turn, Update};
 use irish::cli::{self, Invocation};
 use irish::config::Config;
+use irish::host_mcp::HostMcp;
 use irish::route::Guide;
 use irish::shell::{self, Settings};
+use irish::stream::{LineWriter, Printed};
 
 #[tokio::main]
 async fn main() {
@@ -69,6 +78,13 @@ async fn run() -> i32 {
             }
         }
         Invocation::Ask { prompt, guide } => ask_once(prompt, guide).await,
+        Invocation::Mcp { socket } => match core::daemon::proxy_stdio(&socket).await {
+            Ok(()) => 0,
+            Err(error) => {
+                eprintln!("irish: {error}");
+                1
+            }
+        },
     }
 }
 
@@ -92,75 +108,6 @@ async fn read_stdin(login: bool, name: String, args: Vec<String>) -> i32 {
     outcome(shell::run_stdin(settings).await)
 }
 
-/// `-p/--print` 的标准输出状态：保证最终看到的是服务端最终 artifact 文本。
-///
-/// 终端写出去了就改不了，所以这里只能“对齐”：增量按顺序写；整段替换是已写
-/// 内容的延伸就只补差额，否则先停下增量、等收尾按最终文本补齐。
-struct Printed<F: FnMut(&str)> {
-    sink: F,
-    /// 已经写到标准输出的文本。
-    written: String,
-    /// 收到过与已写内容对不上的整段替换：先不接增量，等收尾对齐。
-    diverged: bool,
-}
-
-impl<F: FnMut(&str)> Printed<F> {
-    fn new(sink: F) -> Self {
-        Self {
-            sink,
-            written: String::new(),
-            diverged: false,
-        }
-    }
-
-    /// 把一段文本写出去，并记住已经写到哪里。
-    fn write(&mut self, text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        (self.sink)(text);
-        self.written.push_str(text);
-    }
-
-    /// 回答文本增量；已经跑偏时不接在旧内容后面。
-    fn text(&mut self, delta: &str) {
-        if !self.diverged {
-            self.write(delta);
-        }
-    }
-
-    /// 整段替换：是已写内容的延伸就只补新增部分，否则记下跑偏。
-    fn replace(&mut self, text: &str) {
-        match text.strip_prefix(self.written.as_str()).map(str::to_string) {
-            Some(suffix) => {
-                self.diverged = false;
-                self.write(&suffix);
-            }
-            None => self.diverged = true,
-        }
-    }
-
-    /// 收尾：按服务端最终 artifact 文本对齐。
-    ///
-    /// 能补差额就补（已写内容是最终文本的前缀）；对不上时已流出去的内容
-    /// 改不了，另起一行把最终文本补上，保证最后看到的就是最终文本。
-    fn settle(&mut self, final_text: &str) {
-        match final_text
-            .strip_prefix(self.written.as_str())
-            .map(str::to_string)
-        {
-            Some(suffix) => self.write(&suffix),
-            None if final_text != self.written => {
-                (self.sink)("\n");
-                self.written.clear();
-                self.write(final_text);
-            }
-            None => {}
-        }
-        self.diverged = false;
-    }
-}
-
 /// `-p/--print`：调一次 AI，答案流式写到标准输出。
 async fn ask_once(prompt: String, guide: Guide) -> i32 {
     let config = match Config::load() {
@@ -170,11 +117,56 @@ async fn ask_once(prompt: String, guide: Guide) -> i32 {
             return 1;
         }
     };
-    let mut chat = Chat::new(config.a2a);
+    let mut chat = Chat::new(config.a2a.clone());
     if let Err(error) = chat.check(guide) {
         eprintln!("✗ {error}");
         return 1;
     }
+
+    // 本轮 MCP 配置：沙盒带 boxes；本机用临时 brush shell 启动本机 MCP 服务，
+    // 退出时由 HostMcp 的 Drop 清理套接字。
+    let line = LineWriter::stdout();
+    let mut host = None;
+    let mcps: Vec<McpConfig> = match guide {
+        Guide::Sandbox => match chat::sandbox_mcp(&config.boxes) {
+            Ok(mcp) => vec![mcp],
+            Err(error) => {
+                eprintln!("✗ {error}");
+                return 1;
+            }
+        },
+        Guide::Local => {
+            let settings = Settings::new(false, "irish".to_string(), Vec::new());
+            let shell = match shell::build(settings, false).await {
+                Ok(shell) => shell,
+                Err(error) => {
+                    eprintln!("✗ 启动临时 shell 失败：{error}");
+                    return 1;
+                }
+            };
+            let shell = Arc::new(tokio::sync::Mutex::new(shell));
+            match HostMcp::start(shell, &config.host, line.clone()).await {
+                Ok(started) => host = Some(started),
+                Err(error) => {
+                    eprintln!("✗ {error}");
+                    return 1;
+                }
+            }
+            let socket = host
+                .as_ref()
+                .expect("刚启动本机 MCP")
+                .socket_path()
+                .to_path_buf();
+            match chat::local_mcp(&config.host, &socket) {
+                Ok(mcp) => vec![mcp],
+                Err(error) => {
+                    eprintln!("✗ {error}");
+                    return 1;
+                }
+            }
+        }
+    };
+    let _host = host;
 
     // Ctrl-C 取消远端任务。
     let cancel = Cancel::new();
@@ -187,12 +179,10 @@ async fn ask_once(prompt: String, guide: Guide) -> i32 {
         })
     };
 
-    let mut out = Printed::new(|text: &str| {
-        print!("{text}");
-        let _ = std::io::stdout().flush();
-    });
+    let sink_line = line.clone();
+    let mut out = Printed::new(move |text: &str| sink_line.write_str(text));
     let result = chat
-        .ask(guide, &prompt, &cancel, |update| match update {
+        .ask_with_mcp(guide, &prompt, &mcps, &cancel, |update| match update {
             Update::Text(delta) => out.text(&delta),
             Update::Replace(text) => out.replace(&text),
             // 标准输出只有最终回答：思考与进度不写进去。
@@ -204,9 +194,7 @@ async fn ask_once(prompt: String, guide: Guide) -> i32 {
     match result {
         Ok(turn) => {
             out.settle(&turn.text);
-            if !out.written.is_empty() {
-                println!();
-            }
+            line.ensure_newline();
             if turn.completed() {
                 0
             } else {
@@ -216,13 +204,12 @@ async fn ask_once(prompt: String, guide: Guide) -> i32 {
         }
         Err(ChatError::Cancelled) => {
             // 已经流出去的内容保持原样，不再拿任何旧内容去覆盖它。
-            if !out.written.is_empty() {
-                println!();
-            }
+            line.ensure_newline();
             eprintln!("已中断");
             130
         }
         Err(error) => {
+            line.ensure_newline();
             eprintln!("✗ {error}");
             1
         }
@@ -234,74 +221,5 @@ fn state_name(turn: &Turn) -> String {
     match &turn.state {
         Some(state) => format!("{state:?}"),
         None => "未给出状态".to_string(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Printed;
-
-    /// 用一个缓冲记下实际写出去的内容。
-    fn printed() -> (
-        Printed<impl FnMut(&str)>,
-        std::rc::Rc<std::cell::RefCell<String>>,
-    ) {
-        let buffer = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
-        let sink = {
-            let buffer = std::rc::Rc::clone(&buffer);
-            move |text: &str| buffer.borrow_mut().push_str(text)
-        };
-        (Printed::new(sink), buffer)
-    }
-
-    #[test]
-    fn 整段替换是已写出内容的延伸时只补差额() {
-        let (mut out, buffer) = printed();
-        out.text("回声：");
-        out.replace("回声：你好");
-        out.replace("回声：你好呀");
-        assert_eq!(*buffer.borrow(), "回声：你好呀");
-        assert_eq!(out.written, "回声：你好呀");
-    }
-
-    #[test]
-    fn 替换对不上时收尾把最终文本补上() {
-        let (mut out, buffer) = printed();
-        out.text("半截");
-        // 服务端整段改成另一份内容：已流出去的改不了，先停下增量。
-        out.replace("旧内容");
-        out.text("不能再接在旧内容后面");
-        assert_eq!(*buffer.borrow(), "半截");
-        assert_eq!(out.written, "半截");
-        out.settle("完整最终答案");
-        assert_eq!(*buffer.borrow(), "半截\n完整最终答案");
-        assert_eq!(out.written, "完整最终答案");
-    }
-
-    #[test]
-    fn 收尾时最终文本是已写出内容的延伸只补差额() {
-        let (mut out, buffer) = printed();
-        out.text("回声：");
-        out.settle("回声：你好");
-        assert_eq!(*buffer.borrow(), "回声：你好");
-        // 最终文本与已写内容一致时不再重复输出。
-        out.settle("回声：你好");
-        assert_eq!(*buffer.borrow(), "回声：你好");
-    }
-
-    #[test]
-    fn 没输出过时收尾直接输出最终文本() {
-        let (mut out, buffer) = printed();
-        out.settle("最终答案");
-        assert_eq!(*buffer.borrow(), "最终答案");
-    }
-
-    #[test]
-    fn 取消不调用收尾_已流出的内容不变() {
-        let (mut out, buffer) = printed();
-        out.text("半截");
-        // 取消路径不 settle；已写出去的内容保持原样，不会被旧内容覆盖。
-        assert_eq!(*buffer.borrow(), "半截");
-        assert_eq!(out.written, "半截");
     }
 }
