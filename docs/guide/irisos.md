@@ -9,7 +9,7 @@ irisOS 基于 Fedora bootc 45：服务二进制放 `/usr/bin`，由 systemd 把�
 - 系统用户/目录：`irisos/sysusers/iris.conf`、`irisos/tmpfiles/iris.conf`
 - 首次启动 provisioning：`irisos/provision.sh`
 
-完整的构建/安装步骤、A2A 接线、kargs 覆盖、密钥注入与轮换、升级回滚、验收检查清单、对其他 worker 实现的假设清单与已知风险，见 [`irisos/README.md`](../../irisos/README.md)。
+完整的构建/安装步骤、A2A 接线与 boxes 租户授权、改配置（systemd 单元）、密钥注入与轮换、升级回滚、验收检查清单、与各服务的对接约定与已知风险，见 [`irisos/README.md`](../../irisos/README.md)。
 
 决策与风险背景见 [`docs/research/overview.md`](../research/overview.md) 与 [`docs/research/irisos.md`](../research/irisos.md)。
 
