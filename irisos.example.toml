@@ -1,0 +1,13 @@
+# irisOS 本地测试/打包配置示例。
+#
+# 用法：复制为仓库根的 irisos.toml（已被 .gitignore 忽略），再填入真实 key：
+#   cp irisos.example.toml irisos.toml
+#
+# 注意：这不是运行时配置。运行时配置在
+# irisos/systemd/system/iris-infer.service 的 Environment= 里；
+# 这个文件只被 irisos/dist/vm/boot.sh 和测试脚本读取，用来给测试 VM 注入
+# provider API key（经 provision.sh 的 systemd-creds 加密落盘）。
+# 正式部署请直接使用 provision.sh --api-key-file <文件>，不要把 key 提交进仓库。
+
+[provider]
+api_key = "sk-请替换为真实key"
