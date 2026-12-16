@@ -233,7 +233,10 @@ impl Default for Agent {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Mcp {
-    /// 要连的服务器。连不上只警告，不影响启动。
+    /// 预留给顶层的 MCP 服务器列表。
+    ///
+    /// 当前没有消费者：infer 的智能体用 [`InferAgent::mcp`]，其余进程不连 MCP；
+    /// 字段与默认值保留给后续接回。
     pub servers: Vec<crate::tool::McpConfig>,
 }
 
@@ -242,6 +245,9 @@ pub struct Mcp {
 #[serde(default)]
 pub struct Storage {
     /// 对话文件目录。
+    ///
+    /// 当前没有消费者：会话存在 infer 的 SQLite 库（见 [`Infer::db`]）；字段与
+    /// 默认值保留给后续接回文件存储。
     pub chats_dir: String,
 }
 
@@ -548,8 +554,9 @@ impl Config {
 
     /// 按模型引用构造 rig 的模型客户端。
     ///
-    /// 所有 provider 都按 OpenAI 兼容协议连接，与 `irish` 的建法一致。
-    /// 只构造客户端，不发网络请求；密钥按所选 provider 的 [`Provider::api_key`] 读。
+    /// 所有 provider 都按 OpenAI 兼容协议连接（只开 `/chat/completions` 的网关
+    /// 才能用）。只构造客户端，不发网络请求；密钥按所选 provider 的
+    /// [`Provider::api_key`] 读。
     /// `provider.timeout_secs` 接在 HTTP 客户端上：连接与无响应等待都不超过它。
     /// 0 表示不限；建不出带超时的客户端时也沿用 rig 的共享客户端。
     pub fn build_model(&self, model: &str) -> Result<DynModel<Completion>, ModelError> {
@@ -681,7 +688,7 @@ pub fn read_kernel_cmdline() -> String {
 ///
 /// - 只接受 `irisos.<路径>=<值>`；路径用 `.` 分段，每段限 ASCII 字母、数字、
 ///   `_`、`-`，统一转小写；
-/// - 只允许 [`cmdline_allowed`] 列出的非敏感键；其余一律丢弃；
+/// - 只允许 `cmdline_allowed` 列出的非敏感键；其余一律丢弃；
 /// - `base_url`/`public_url` 额外拒绝 userinfo、query 与 fragment（`@`、`?`、`#`），
 ///   避免把密钥藏在 URL 里带进全员可读的 cmdline；
 /// - 值只允许 `[A-Za-z0-9._:/@?&=+%-~,]`，拒绝空白、引号、反斜杠、换行等；
@@ -743,6 +750,9 @@ fn valid_config_segment(segment: &str) -> bool {
 ///
 /// 用允许列表而不是字段名黑名单：密钥、密钥位置、环境变量名与任意数组
 /// 都不在内，宁可少接一个字段，也不让密钥或可疑配置进全员可读的 cmdline。
+///
+/// irish 自己的配置不从内核命令行读（它只走配置文件与环境变量），所以这里
+/// 没有 `a2a` 段。
 fn cmdline_allowed(path: &str) -> bool {
     let parts: Vec<&str> = path.split('.').collect();
     match parts.as_slice() {
@@ -759,7 +769,6 @@ fn cmdline_allowed(path: &str) -> bool {
         ),
         ["infer", key] => matches!(*key, "listen" | "public_url" | "db"),
         ["storage", key] => matches!(*key, "chats_dir"),
-        ["irish", key] => matches!(*key, "default_mode" | "allow_shell" | "host_chat"),
         _ => false,
     }
 }
@@ -820,27 +829,11 @@ fn merge_dict(target: &mut Dict, source: Dict) {
     }
 }
 
-/// 把开头的 `~` 换成家目录。
+/// 展开开头的 `~`：`~` 与 `~/` 换成家目录，`~用户` 写法与拿不到家目录时原样返回。
+///
+/// 展开交给 `shellexpand::tilde`，不自己拆字符串。
 pub fn expand_home(path: &str) -> std::path::PathBuf {
-    // 只为几行代码引依赖不划算，这里自己处理 `~` 与 `~/`。
-    // shortcut: 不支持 `~用户` 写法，需要时换 shellexpand。
-    let Some(rest) = path.strip_prefix('~') else {
-        return std::path::PathBuf::from(path);
-    };
-    if !rest.is_empty() && !rest.starts_with('/') && !rest.starts_with('\\') {
-        return std::path::PathBuf::from(path);
-    }
-
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(std::path::PathBuf::from);
-    match home {
-        Some(home) => {
-            let rest = rest.trim_start_matches(['/', '\\']);
-            home.join(rest)
-        }
-        None => std::path::PathBuf::from(path),
-    }
+    std::path::PathBuf::from(shellexpand::tilde(path).into_owned())
 }
 
 #[cfg(test)]
@@ -1215,6 +1208,17 @@ model_concurrency = 3
                 Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
                 None => std::env::remove_var("XDG_CONFIG_HOME"),
             }
+        }
+    }
+
+    #[test]
+    fn 家目录展开只处理当前用户与普通路径() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        assert_eq!(expand_home("/tmp/a"), PathBuf::from("/tmp/a"));
+        assert_eq!(expand_home("~other/a"), PathBuf::from("~other/a"));
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            assert_eq!(expand_home("~"), home);
+            assert_eq!(expand_home("~/a"), home.join("a"));
         }
     }
 

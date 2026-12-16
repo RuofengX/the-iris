@@ -8,6 +8,7 @@
 //!
 //! 优先级：环境变量高于文件。
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -79,6 +80,23 @@ pub struct Config {
     pub shell: ShellConfig,
     /// fs 工具限制。
     pub fs: FsConfig,
+    /// 租户授权：`[tenants.<id>]`，键是租户 id，值是允许访问它的 uid 列表。
+    ///
+    /// 没写在这里的租户只能由守护进程自身的 uid（即运行 `boxes serve` 的用户）
+    /// 访问；要跨 UID 接入（例如系统服务 infer 连某用户的 boxes），把对端 uid
+    /// 写进对应租户的 `uids`。
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub tenants: HashMap<String, TenantConfig>,
+}
+
+/// 一个租户的授权配置。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct TenantConfig {
+    /// 允许访问该租户的连接方 uid 列表（Unix peer credentials 里的 uid）。
+    ///
+    /// 非空时完全按列表校验，不隐含守护进程自身 uid；留空则用默认规则。
+    pub uids: Vec<u32>,
 }
 
 impl Default for Config {
@@ -101,6 +119,7 @@ impl Default for Config {
             limits: Limits::default(),
             shell: ShellConfig::default(),
             fs: FsConfig::default(),
+            tenants: HashMap::new(),
         }
     }
 }
@@ -354,6 +373,12 @@ impl Config {
         }
         if self.fs.max_read_lines == 0 {
             return invalid("fs.max_read_lines 必须大于 0".to_string());
+        }
+
+        for tenant in self.tenants.keys() {
+            if let Err(error) = crate::tenant::validate_tenant(tenant) {
+                return invalid(format!("tenants 里的租户 id 不合法：{error}"));
+            }
         }
 
         Ok(())
@@ -696,6 +721,29 @@ mod tests {
             assert_eq!(expanded, home.join(".agents/boxes.sock"));
         }
         assert_eq!(expand_home("/tmp/a"), PathBuf::from("/tmp/a"));
+    }
+
+    #[test]
+    fn 租户授权配置解析与校验() {
+        let dir = TempDir::new("tenants-config");
+        let path = dir.0.join("boxes.toml");
+        std::fs::write(
+            &path,
+            "[tenants.iris]\nuids = [1000, 1001]\n\n[tenants.extra]\n",
+        )
+        .unwrap();
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config.tenants["iris"].uids, vec![1000, 1001]);
+        assert!(config.tenants["extra"].uids.is_empty());
+
+        let bad = Config {
+            tenants: HashMap::from([("../bad".to_string(), TenantConfig::default())]),
+            ..Config::default()
+        };
+        assert!(
+            matches!(bad.validate(), Err(ConfigError::Invalid(_))),
+            "非法租户 id 要报配置错"
+        );
     }
 
     #[test]

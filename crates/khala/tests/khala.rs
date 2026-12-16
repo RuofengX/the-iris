@@ -1052,18 +1052,33 @@ async fn 启动恢复把_running_节点标为_interrupted() {
     graph
         .apply(&system, rev, WriteOp::Claim { node: "a".into() })
         .unwrap();
+    // 被打断前已经开过一次尝试，并记下了会话 id。
+    let rev = graph.rev;
+    graph
+        .apply(
+            &system,
+            rev,
+            WriteOp::BeginAttempt {
+                node: "a".into(),
+                attempt: 1,
+                context_id: "旧会话-id".into(),
+            },
+        )
+        .unwrap();
     let stores = khala::store::Stores::open(&khala.db_dir()).await.unwrap();
     stores.graphs.save(&graph).await.unwrap();
     drop(stores);
 
     let recorded = Arc::new(Mutex::new(Vec::new()));
-    let app = App::new(config, khala, immediate_dispatcher(recorded))
+    let app = App::new(config, khala, immediate_dispatcher(recorded.clone()))
         .await
         .expect("构造 App 失败");
     let view = app.snapshot("g1").await.unwrap();
     let node = view.graph.node("a").unwrap();
     assert_eq!(node.status, NodeStatus::Interrupted);
     assert_eq!(node.note.as_deref(), Some("上次退出时运行被打断"));
+    assert_eq!(node.attempt, 1, "恢复不改写已记录的尝试");
+    assert_eq!(node.attempt_session, "旧会话-id", "恢复不改写已记录的会话");
     let rev = view.graph.rev;
     wr(
         &app,
@@ -1073,6 +1088,34 @@ async fn 启动恢复把_running_节点标为_interrupted() {
     .await;
     let view = app.snapshot("g1").await.unwrap();
     assert_eq!(view.graph.node("a").unwrap().status, NodeStatus::Pending);
+
+    // 重跑起新 attempt，不复用旧会话 id，尝试序号从持久化的 attempt_seq 继续。
+    wr(&app, "run_graph", json!({"graph": "g1"})).await;
+    let view = wait_for("a 重跑完成", || {
+        let app = &app;
+        async move {
+            let view = app.snapshot("g1").await.ok()?;
+            (view.graph.node("a").map(|node| node.status) == Some(NodeStatus::Done)
+                && view.in_flight == 0
+                && !view.running)
+                .then_some(view)
+        }
+    })
+    .await;
+    let node = view.graph.node("a").unwrap();
+    assert_eq!(node.attempt, 2, "重跑要用新的尝试序号");
+    assert!(
+        !node.attempt_session.is_empty() && node.attempt_session != "旧会话-id",
+        "重跑不能复用旧会话 id：{}",
+        node.attempt_session
+    );
+    assert_eq!(node.result.as_deref(), Some("结果 a"));
+    let recorded = recorded.lock().await.clone();
+    let rerun = recorded
+        .iter()
+        .find(|record| record.node == "a")
+        .expect("重跑应派发一次");
+    assert_eq!(rerun.attempt, 2, "派发给智能体的也是新尝试");
     app.shutdown_all().await;
 }
 

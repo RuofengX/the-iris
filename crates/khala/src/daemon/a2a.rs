@@ -17,6 +17,11 @@
 //! - 监听父取消（[`Cancel`]）并显式向远端发 `CancelTask`，future 被 drop 时
 //!   也尽力取消。
 //!
+//! 用量：把远端终态 metadata 里的 [`METADATA_USAGE`]（`iris.usage`，rig `Usage`
+//! 的 JSON）解析回 `Usage` 填进 [`DispatchOutcome`]。infer 在终态 status
+//! update、Task 与答案 artifact 的 metadata 都写这个键；缺键或解析失败就当作
+//! 用量未上报（默认值），不把一次成功调用变成失败。
+//!
 //! 不设步数/深度/上下文窗口/token 预算/任务超时；`CANCEL_TASK_GRACE` 只限制
 //! 取消管理 RPC 的等待。
 
@@ -45,6 +50,8 @@ use crate::graph::{DispatchOutcome, NodeTask};
 const CANCEL_TASK_GRACE: Duration = Duration::from_secs(2);
 /// 非流式卡片轮询 GetTask 的间隔。
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// 远端终态 metadata 里的累计用量键（rig `Usage` 的 JSON）。
+const METADATA_USAGE: &str = "iris.usage";
 
 /// A2A 节点派发器。
 #[derive(Clone)]
@@ -275,6 +282,25 @@ impl CardReply {
             },
         }
     }
+}
+
+/// 从 metadata 里读远端上报的累计用量 [`METADATA_USAGE`]。
+///
+/// 缺键或解析失败都返回 `None`，调用方当作用量未上报处理。
+fn usage_from(metadata: Option<&HashMap<String, Value>>) -> Option<Usage> {
+    let value = metadata?.get(METADATA_USAGE)?;
+    serde_json::from_value(value.clone()).ok()
+}
+
+/// 从一条任务快照里读用量：先看任务 metadata，再看各 artifact 的 metadata。
+fn task_usage(task: &Task) -> Option<Usage> {
+    usage_from(task.metadata.as_ref()).or_else(|| {
+        task.artifacts.as_ref().and_then(|artifacts| {
+            artifacts
+                .iter()
+                .find_map(|artifact| usage_from(artifact.metadata.as_ref()))
+        })
+    })
 }
 
 /// 流式路径：消费事件直到终态或中断态。
@@ -517,6 +543,9 @@ impl Assembly {
     fn apply(&mut self, event: StreamResponse) {
         match event {
             StreamResponse::Task(task) => {
+                if let Some(usage) = task_usage(&task) {
+                    self.usage = usage;
+                }
                 self.task_id = Some(task.id.clone());
                 self.context_id = Some(task.context_id.clone());
                 self.artifacts = task.artifacts.unwrap_or_default();
@@ -530,17 +559,26 @@ impl Assembly {
                 if let Some(context_id) = message.context_id.clone() {
                     self.context_id = Some(context_id);
                 }
+                if let Some(usage) = usage_from(message.metadata.as_ref()) {
+                    self.usage = usage;
+                }
                 self.message = Some(message);
             }
             StreamResponse::StatusUpdate(update) => {
                 self.task_id = Some(update.task_id);
                 self.context_id = Some(update.context_id);
+                if let Some(usage) = usage_from(update.metadata.as_ref()) {
+                    self.usage = usage;
+                }
                 self.note(&update.status.state, update.status.message);
                 self.state = Some(update.status.state);
             }
             StreamResponse::ArtifactUpdate(update) => {
                 self.task_id = Some(update.task_id);
                 self.context_id = Some(update.context_id);
+                if let Some(usage) = usage_from(update.artifact.metadata.as_ref()) {
+                    self.usage = usage;
+                }
                 merge_artifact(
                     &mut self.artifacts,
                     update.artifact,
@@ -656,6 +694,7 @@ fn reply_from_message(message: Message) -> CardReply {
 }
 
 fn reply_from_task(task: Task) -> CardReply {
+    let usage = task_usage(&task).unwrap_or_default();
     let context_id = Some(task.context_id.clone());
     let task_id = Some(task.id.clone());
     let state = Some(task.status.state.clone());
@@ -670,18 +709,20 @@ fn reply_from_task(task: Task) -> CardReply {
         })
         .unwrap_or_default();
     let finished = task.status.state == TaskState::Completed;
-    if (finished || task.status.message.is_none()) && !artifact_parts.is_empty() {
-        return reply_from_parts(artifact_parts.into_iter(), context_id, task_id, state);
-    }
-    if let Some(message) = task.status.message {
-        return reply_from_parts(message.parts.iter(), context_id, task_id, state);
-    }
-    CardReply {
-        context_id,
-        task_id,
-        state,
-        ..CardReply::default()
-    }
+    let mut reply = if (finished || task.status.message.is_none()) && !artifact_parts.is_empty() {
+        reply_from_parts(artifact_parts.into_iter(), context_id, task_id, state)
+    } else if let Some(message) = task.status.message {
+        reply_from_parts(message.parts.iter(), context_id, task_id, state)
+    } else {
+        CardReply {
+            context_id,
+            task_id,
+            state,
+            ..CardReply::default()
+        }
+    };
+    reply.usage = usage;
+    reply
 }
 
 fn reply_from_parts<'a>(
@@ -806,5 +847,142 @@ mod tests {
         assert_eq!(context_id.len(), 32);
         assert!(context_id.bytes().all(|byte| byte.is_ascii_hexdigit()));
         assert_ne!(context_id, task.graph_id);
+    }
+
+    fn usage() -> Usage {
+        Usage::new()
+            .input_tokens(7)
+            .output_tokens(3)
+            .total_tokens(10)
+    }
+
+    fn usage_metadata(usage: &Usage) -> HashMap<String, Value> {
+        HashMap::from([(
+            METADATA_USAGE.to_string(),
+            serde_json::to_value(usage).expect("用量能序列化"),
+        )])
+    }
+
+    fn status_update(state: TaskState, metadata: Option<HashMap<String, Value>>) -> StreamResponse {
+        StreamResponse::StatusUpdate(::a2a::TaskStatusUpdateEvent {
+            task_id: "t1".to_string(),
+            context_id: "c1".to_string(),
+            status: ::a2a::TaskStatus {
+                state,
+                message: None,
+                timestamp: None,
+            },
+            metadata,
+        })
+    }
+
+    #[test]
+    fn 流式终态_status_update_的用量被解析进结果() {
+        let usage = usage();
+        let mut assembly = Assembly::default();
+        assembly.apply(status_update(
+            TaskState::Completed,
+            Some(usage_metadata(&usage)),
+        ));
+        let reply = assembly.finish();
+        assert_eq!(reply.usage, usage);
+        match reply.into_outcome() {
+            DispatchOutcome::Done { usage: used, .. } => assert_eq!(used, usage),
+            other => panic!("应为 Done：{other:?}"),
+        }
+    }
+
+    #[test]
+    fn 流式答案_artifact_的用量也被解析进结果() {
+        let usage = usage();
+        let mut assembly = Assembly::default();
+        assembly.apply(StreamResponse::ArtifactUpdate(
+            ::a2a::TaskArtifactUpdateEvent {
+                task_id: "t1".to_string(),
+                context_id: "c1".to_string(),
+                artifact: Artifact {
+                    artifact_id: "response".to_string(),
+                    name: None,
+                    description: None,
+                    parts: vec![Part::text("答案")],
+                    metadata: Some(usage_metadata(&usage)),
+                    extensions: None,
+                },
+                append: Some(false),
+                last_chunk: Some(true),
+                metadata: None,
+            },
+        ));
+        assembly.apply(status_update(TaskState::Completed, None));
+        let reply = assembly.finish();
+        assert_eq!(reply.text, "答案");
+        assert_eq!(reply.usage, usage);
+    }
+
+    #[test]
+    fn 非流式任务优先从_metadata_读用量() {
+        let from_task = usage();
+        let from_artifact = Usage::new().input_tokens(99).total_tokens(99);
+        let task = Task {
+            id: "t1".to_string(),
+            context_id: "c1".to_string(),
+            status: ::a2a::TaskStatus {
+                state: TaskState::Completed,
+                message: None,
+                timestamp: None,
+            },
+            artifacts: Some(vec![Artifact {
+                artifact_id: "response".to_string(),
+                name: None,
+                description: None,
+                parts: vec![Part::text("答案")],
+                metadata: Some(usage_metadata(&from_artifact)),
+                extensions: None,
+            }]),
+            history: None,
+            metadata: Some(usage_metadata(&from_task)),
+        };
+        let reply = reply_from_task(task);
+        assert_eq!(reply.text, "答案");
+        assert_eq!(reply.usage, from_task);
+        match reply.into_outcome() {
+            DispatchOutcome::Done { usage: used, .. } => assert_eq!(used, from_task),
+            other => panic!("应为 Done：{other:?}"),
+        }
+    }
+
+    #[test]
+    fn 非流式任务没有任务_metadata_时读_artifact_用量() {
+        let usage = usage();
+        let task = Task {
+            id: "t1".to_string(),
+            context_id: "c1".to_string(),
+            status: ::a2a::TaskStatus {
+                state: TaskState::Completed,
+                message: None,
+                timestamp: None,
+            },
+            artifacts: Some(vec![Artifact {
+                artifact_id: "response".to_string(),
+                name: None,
+                description: None,
+                parts: vec![Part::text("答案")],
+                metadata: Some(usage_metadata(&usage)),
+                extensions: None,
+            }]),
+            history: None,
+            metadata: None,
+        };
+        assert_eq!(reply_from_task(task).usage, usage);
+    }
+
+    #[test]
+    fn 缺失或非法的_iris_usage_按未上报处理() {
+        assert_eq!(usage_from(None), None);
+        let bad = HashMap::from([(METADATA_USAGE.to_string(), json!({"input_tokens": "十"}))]);
+        assert_eq!(usage_from(Some(&bad)), None);
+        let mut assembly = Assembly::default();
+        assembly.apply(status_update(TaskState::Completed, Some(bad)));
+        assert_eq!(assembly.finish().usage, Usage::default());
     }
 }

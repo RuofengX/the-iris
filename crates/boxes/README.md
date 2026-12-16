@@ -10,7 +10,7 @@
 MCP 客户端 --stdio--> boxes mcp --tenant <id>
                           |  Unix 域套接字（默认 0660，可配），首行 JSON 前言 {"tenant":"<id>"}
                           v
-                     boxes serve
+                     boxes serve（按 SO_PEERCRED 校验对端 uid 能不能用这个租户）
                           |  bollard（Docker 兼容 API）
                           v
               用户 rootless podman.socket
@@ -23,8 +23,31 @@ MCP 客户端 --stdio--> boxes mcp --tenant <id>
   `socket_mode`/`socket_dir`/`socket_group` 配置），按租户懒创建
   容器，定时回收空闲容器，启动时按标签对账清理孤儿容器。
 - `boxes mcp --tenant <id>`：stdio 代理。连接先向守护进程发送租户前言，守护
-  进程校验租户 id 后把这条 MCP 会话绑定到该租户；工具参数里没有租户选项，模型
+  进程校验租户 id、并按连接方的 Unix peer credentials（`SO_PEERCRED`）校验它
+  有权访问该租户后，把这条 MCP 会话绑定到该租户；工具参数里没有租户选项，模型
   无法选择或越权访问其他租户容器。
+
+## 租户是命名空间，也是授权边界
+
+租户 id 决定容器名、工作目录与会话表，但**能访问套接字不等于能访问任意
+租户**：守护进程对每条 Unix 连接取对端进程 uid，再按配置判定允许不允许。
+
+- **默认规则**：未在配置里列出的租户只允许守护进程自身的 uid（即运行
+  `boxes serve` 的用户）访问。所以每个用户默认只能访问自己的租户；别的用户
+  即使能连上套接字（例如同组 `0660`）也会被拒绝。
+- **允许列表**：要跨 UID 接入（例如系统服务 infer 连某个用户的 boxes），把
+  对端 uid 写进对应租户的 `tenants.<id>.uids = [...]`。列表非空时**完全按列表
+  校验**，不隐含守护进程自身 uid；要把自己也写上。
+
+```toml
+# 只允许 iris 用户与系统服务 iris-infer 访问租户 iris；其他租户仍然只允许
+# 守护进程自身的 uid。
+[tenants.iris]
+uids = [1000, 999]
+```
+
+校验发生在 MCP 握手与任何业务操作之前：无权访问连接直接关闭，不会创建容器、
+不会碰宿主目录。租户 id 自己仍然只当标识用，不参与授权判定。
 
 ## 用法
 
@@ -43,7 +66,9 @@ boxes mcp --tenant alice
 ```
 
 配置路径：`--config <path>` 优先，其次 `XDG_CONFIG_HOME/iris/boxes.toml`，
-缺省 `~/.config/iris/boxes.toml`。文件不存在时按默认值生成。
+缺省 `~/.config/iris/boxes.toml`。文件不存在时按默认值生成。跨 UID 接入
+（例如系统服务 infer 连 iris 用户的 boxes）还要在 `[tenants.<id>] uids` 里
+写出对端 uid，否则连接会被拒。
 
 默认配置如下（`boxes serve` 生成的 TOML 与之等价）：
 
@@ -85,6 +110,15 @@ max_read_bytes = 262144
 max_write_bytes = 1048576
 max_list_entries = 1000
 max_read_lines = 2000
+```
+
+租户授权默认不需要配置（只有守护进程自身的 uid 能用任何租户）；跨 UID 接入
+时加表：
+
+```toml
+# 允许列出的 uid 访问该租户；没列出的租户仍然只允许守护进程自身的 uid。
+[tenants.iris]
+uids = [1000, 999]
 ```
 
 环境变量用 `BOXES_` 前缀覆盖，嵌套用双下划线，例如：
@@ -138,6 +172,10 @@ boxes serve
 - **租户校验**：租户 id 必须以 ASCII 字母或数字开头，只允许 ASCII 字母、数字、
   下划线和连字符，最长 48 字符；拒绝 `.`、`/`、空白与 `..`。租户 id 用于容器名
   `boxes-<tenant>`、标签、宿主工作目录名，避免路径穿越与标签注入。
+- **租户授权**：租户既是命名空间也是授权边界。连接前言的租户 id 只是请求，
+  能不能用看连接方的 `SO_PEERCRED` uid：默认只允许守护进程自身的 uid；
+  `[tenants.<id>] uids = [...]` 非空时完全按列表校验。详见上面「租户是命名空间，
+  也是授权边界」。
 - **一租户一容器**：每租户宿主持久工作目录
   `<workspace_root>/<tenant>`（权限 `0700`）挂到容器 `/workspace`；容器是易失
   资源，工作目录是持久数据。配置变化（镜像、限制、网络、挂载等）会改变规格指纹，
@@ -222,7 +260,8 @@ body）、容器生命周期（懒创建、复用、TTL 回收、活跃 exec 保
 容器保护、退出停止）、shell 参数校验与前后台会话管理（mock exec 输出/输入/kill、
 超时 kill、取消守卫）、fs 拒绝穿越与符号链接逃逸、大小限制、base64 往返、MCP 工具
 调用与错误文本、租户隔离（处理器绑定、文件与会话互不可见、拒绝 tenant 参数）、
-Unix 套接字权限与连接前言校验、stdio 代理桥接。
+Unix 套接字权限与连接前言校验、SO_PEERCRED 取对端 uid、租户授权（默认只允许
+守护进程自身 uid、允许列表校验、无权连接被关闭）、stdio 代理桥接。
 
 真实 Podman 集成测试标记为 `#[ignore]`，需要本机 rootless Podman 套接字和已预载
 的镜像（不拉取、不访问网络）。先确保 `podman.socket` 可用并预载镜像，再运行：
@@ -257,7 +296,8 @@ cargo test -p boxes -- --ignored --nocapture
 1. **隔离强度**：rootless Podman 共享内核，适合作为单用户沙盒；恶意多租户需要
    microVM 等更强边界。
 2. **租户粒度**：当前租户 = 一个容器 + 一个工作目录；同租户多个 agent/会话共享
-   fs 与进程，彼此不隔离。租户应代表用户、会话还是 agent 仍待确认。
+   fs 与进程，彼此不隔离。租户默认归属运行 `boxes serve` 的用户（按 uid 授权），
+   租户应代表用户、会话还是 agent 仍待确认。
 3. **镜像与软件清单**：默认 `debian:12-slim`；`almalinux:10-minimal` 等需确认
    `/bin/sh`、`sleep infinity` 与 `setsid` 是否可用。镜像更新时需预载或允许拉取。
 4. **网络策略**：默认完全断网；可配置单个受控网络名，但没有 per-tenant 网络
@@ -283,5 +323,7 @@ cargo test -p boxes -- --ignored --nocapture
 11. **传输与鉴权**：只提供本地 Unix 套接字（默认 0660，可配 `socket_mode`/
     `socket_dir`/`socket_group` 用于跨 UID 接入）+ stdio 代理，没有 Streamable
     HTTP、多用户鉴权或 OAuth；连接前言的租户绑定是内部协议，不是外部公开协议。
+    跨 UID 接入还要在 `[tenants.<id>] uids` 里显式授权对方的 uid，套接字权限
+    本身不放宽租户访问。
 12. **持久化**：未使用 SQLite；状态由 Podman 标签 + 宿主工作目录派生。快照/
     备份工作目录、删除租户、磁盘配额尚未实现。

@@ -145,6 +145,12 @@ pub enum McpError {
     /// 工具名转不成 rig 的名字。
     #[error("MCP 工具名不可用: {0}")]
     ToolName(String),
+
+    /// 工具与工具箱里已有的工具重名。
+    ///
+    /// 工具名是模型调用时的唯一标识，重名不静默保留其中一份。
+    #[error("工具重名: {0}")]
+    Duplicate(String),
 }
 
 /// 连上的一个 MCP 服务器。

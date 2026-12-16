@@ -6,6 +6,7 @@ rust-version.workspace = true
 
 [dependencies]
 tokio.workspace = true
+tokio-util.workspace = true
 rig-core.workspace = true
 rig-reqwest.workspace = true
 rig-memory.workspace = true
@@ -19,6 +20,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 futures.workspace = true
 figment.workspace = true
+shellexpand.workspace = true
 tokio-rusqlite.workspace = true
 a2a-lf.workspace = true
 a2a-client-lf.workspace = true

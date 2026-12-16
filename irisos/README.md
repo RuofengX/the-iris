@@ -329,6 +329,7 @@ sudo systemctl restart iris-infer.service
 - CLI：`boxes serve` 常驻、`boxes mcp --tenant <id>` stdio 代理；用户单元用 `ExecStart=/usr/bin/boxes serve`。
 - 配置 `boxes.toml`：`--config` 优先，其次 `$XDG_CONFIG_HOME/iris/boxes.toml`，缺省 `~/.config/iris/boxes.toml`；文件不存在时生成默认。
 - 套接字：`socket_path = "~/.agents/boxes.sock"`，默认 `0660`；跨 UID 配 `socket_dir = "/run/iris/sockets"`、`socket_mode = "0660"`、`socket_group = "iris-services"`（文件名仍取 `socket_path` 的文件名）；`podman_socket` 缺省由 `XDG_RUNTIME_DIR`/uid 推导。
+- 租户授权：`boxes serve` 按连接方的 `SO_PEERCRED` uid 判定能不能访问前言的租户，默认只允许运行它的 `iris` 用户；系统级 `infer`（`iris-infer` uid）能访问 `boxes mcp --tenant iris`，要在 `boxes.toml` 里把 `iris-infer` 的 uid 写进 `[tenants.iris] uids = [...]`（列表非空时完全按列表校验，`iris` 自己要显式写上）。
 - 依赖用户级 rootless `podman.socket`（`$XDG_RUNTIME_DIR/podman/podman.sock`）；`iris-boxes.service` 用 `Wants=podman.socket`、`After=podman.socket` 声明依赖（没有单独 drop-in），provisioning 另外 `systemctl --user enable --now podman.socket`。
 - 需要 user namespace、`newuidmap/newgidmap` 与 subuid/subgid；不要给它加会阻断 rootless Podman 的加固（`NoNewPrivileges=yes`、严格 `ProtectSystem=` 等）。
 - 沙箱镜像由运行时管理；不要在 bootc 镜像构建期执行 `podman pull/build`；预载/离线镜像策略尚未实现。
