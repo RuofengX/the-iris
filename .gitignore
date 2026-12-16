@@ -3,3 +3,7 @@
 .direnv/
 # 本地构建/VM 测试用配置（可能含 provider key），不入库
 /irisos.toml
+
+# Python 缓存
+__pycache__/
+*.pyc
