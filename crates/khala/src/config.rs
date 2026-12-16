@@ -1,10 +1,11 @@
-//! khala 自己的配置段：`[khala]`。
+//! khala 自己的配置：`khala.toml` 里的 `[khala]` 段。
 //!
-//! `core` 的 [`core::config::Config`] 负责原有字段（守护进程套接字、
-//! 并发配置等）；本模块读取同一份配置文件里的 `[khala]` 段，不修改 `core`。
-//! 优先级与 `core` 一致：代码默认值 < `/usr/share/iris/config.toml` <
-//! `/etc/iris/config.toml` < 给定用户配置 < `IRIS_*` 环境变量（双下划线分层）。
-//! `IRIS_KHALA__DB_DIR`、`IRIS_KHALA__A2A__CARD_URL` 等覆盖对应字段。
+//! `core` 的 [`core::config::Config`] 负责它要用的字段（`[daemon]` 与 `[agent]`）；
+//! 本模块读取同一份 `khala.toml` 里的 `[khala]` 段，不修改 `core`。
+//! 优先级与 `core` 一致：代码默认值 < `/etc/iris/khala.toml`（irisOS 分发）<
+//! 给定用户配置（缺省 `~/.config/iris/khala.toml`）< `IRIS_*` 环境变量
+//! （双下划线分层）。`IRIS_KHALA__DB_DIR`、`IRIS_KHALA__A2A__CARD_URL` 等
+//! 覆盖对应字段。
 //!
 //! 内核命令行 `irisos.*` 不承载 khala 的 A2A 凭据；密钥类字段只从配置文件或
 //! 环境变量读取。
@@ -16,6 +17,9 @@ use figment::Figment;
 use figment::providers::{Env, Format, Toml};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+/// 配置文件名里的模块名（`khala.toml`）。
+pub const MODULE: &str = "khala";
 
 /// 读 khala 配置失败。
 #[derive(Debug, Error)]
@@ -130,18 +134,15 @@ struct KhalaRoot {
 }
 
 impl KhalaConfig {
-    /// 按标准来源链读配置；文件不存在时给默认值。
+    /// 按标准来源链读 `khala.toml`；文件不存在时给默认值。
     pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
-        Self::load_sources(&ConfigSources::standard(path))
+        Self::load_sources(&ConfigSources::standard(MODULE, path))
     }
 
     /// 按给定来源读配置，测试可注入临时文件与环境开关。
     pub fn load_sources(sources: &ConfigSources) -> Result<Self, ConfigError> {
         let mut figment = Figment::new();
-        for path in [&sources.share, &sources.system]
-            .into_iter()
-            .chain(sources.user.iter())
-        {
+        for path in std::iter::once(&sources.system).chain(sources.user.iter()) {
             figment = figment.merge(Toml::file(path));
         }
         if sources.env {

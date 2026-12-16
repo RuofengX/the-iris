@@ -1,14 +1,19 @@
 //! infer 的入口：A2A 推理服务器。
 //!
-//! 配置路径与 irish 一致：`--config` 优先，其次
-//! `XDG_CONFIG_HOME/iris/config.toml`，缺省 `~/.config/iris/config.toml`。
-//! 但这里**不生成**默认文件：infer 作为系统服务运行时 HOME 是自己的状态目录，
-//! 在那里生成一份默认配置会盖掉 `/etc/iris/config.toml` 里的 `[infer]`。
+//! 配置路径：`--config` 优先，缺省 `XDG_CONFIG_HOME/iris/infer.toml`，再其次
+//! `~/.config/iris/infer.toml`；低优先级还会读 irisOS 分发的
+//! `/etc/iris/infer.toml`、内核 cmdline 的 `irisos.*` 与 `IRIS_*` 环境变量。
+//! infer 不读其他模块的配置文件。
+//! 这里**不生成**默认文件：infer 作为系统服务运行时 HOME 是自己的状态目录，
+//! 在那里生成一份默认配置会盖掉 `/etc/iris/infer.toml` 里的 `[infer]`。
 
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
-use core::config::Config;
+use core::config::{Config, user_config_path};
+
+/// 配置文件名里的模块名。
+const MODULE: &str = "infer";
 
 /// 命令行参数。
 #[derive(Parser)]
@@ -39,8 +44,8 @@ async fn main() {
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
-    let path = args.config.unwrap_or_else(Config::default_path);
-    let config = Config::load(&path)?;
+    let path = args.config.unwrap_or_else(|| user_config_path(MODULE));
+    let config = Config::load(MODULE, &path)?;
 
     match args.command {
         Command::Serve => {

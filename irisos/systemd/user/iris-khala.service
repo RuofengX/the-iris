@@ -4,16 +4,17 @@
 # 镜像构建期无法 systemctl --user enable，由首次启动 provisioning 执行。
 #
 # 当前 crates/khala 已实现 `khala serve` 与 `khala mcp`（stdio 代理到
-# ~/.agents/khala.sock，0600）；默认读 XDG 配置 ~/.config/iris/config.toml。
-# 注意：core 的配置链（/usr/share/iris/config.toml、/etc/iris/config.toml）
-# 与 irisos.* 启动参数解析由另一个 worker 加入，最终路径以该实现为准。
+# ~/.agents/khala.sock，0600）；读自己的配置文件 khala.toml
+# （缺省 XDG 为 ~/.config/iris/khala.toml，这里的 --config 指向
+# irisOS 从 /etc/iris/irisos.toml 分发的那份），叠加 /etc/iris/khala.toml、
+# cmdline 的 irisos.* 与 IRIS_* 环境变量。
 
 [Unit]
 Description=irisOS khala 图推理 MCP 服务（用户级）
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/khala serve --config /etc/iris/config.toml
+ExecStart=/usr/bin/khala serve --config /etc/iris/khala.toml
 # infer 客户端的 bearer token（provision.sh 生成）。
 EnvironmentFile=-/etc/iris/a2a.env
 # socket 的组由 khala 配置的 socket_group 设置；用户单元不能

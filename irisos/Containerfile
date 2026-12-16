@@ -18,7 +18,7 @@
 #   boxes 的沙箱镜像由运行时管理。
 # - 镜像里不放入任何密钥；密钥只通过首次启动 provision.sh 用 systemd-creds
 #   加密写入 /var/lib/iris/credstore/。
-# - /etc 是机器本地持久状态；人类用户与 /etc/iris/config.toml 不烤进镜像。
+# - /etc 是机器本地持久状态；人类用户与 /etc/iris/irisos.toml 不烤进镜像。
 # - SELinux 标签由 bootc 按策略动态生成，不要在这里 chcon。
 
 # 固定 digest 才能保证可复现；下面 tag 只是可替换占位。正式构建请先查询 digest：
@@ -63,11 +63,12 @@ RUN for b in irish khala infer skill boxes; do \
                  --set-rpath /lib64:/usr/lib64 /usr/bin/$b; \
     done
 
-# 镜像默认配置放 /usr/share；机器本地覆盖放 /etc/iris/config.toml。
-# 配置优先级与字段说明见 config/config.toml 顶部注释与 README。
+# irisOS 集成配置的镜像默认副本：安装到 /usr/share，首次 provision 时复制为
+# 机器本地可改的 /etc/iris/irisos.toml（各模块配置再从它分发）。
+# 配置分发与字段说明见 config/irisos.toml 顶部注释与 README。
 RUN install -d -m 0755 /usr/share/iris
-COPY config/config.toml /usr/share/iris/config.toml
-RUN chmod 0644 /usr/share/iris/config.toml
+COPY config/irisos.toml /usr/share/iris/irisos.toml
+RUN chmod 0644 /usr/share/iris/irisos.toml
 
 # systemd 单元：系统级 1 个，用户级 3 个。
 # 用户单元在构建期不能 systemctl --user enable，由 provision.sh 在首次启动时启用。

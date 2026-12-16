@@ -1,0 +1,22 @@
+# irish 示例配置：`irish.toml`，只含 irish 自己读的 `[a2a]` 段。
+# 复制到 `~/.config/iris/irish.toml`；irisOS 上由 provision.sh 分发到
+# `/etc/iris/irish.toml`。
+#
+# irish 的 AI 聊天走 A2A 调 infer，自己不跑模型、不持密钥。地址是 A2A 服务的
+# base URL，卡片从 {url}/.well-known/agent-card.json 取；token_env 只写环境变量
+# 名，不落密钥（irisOS 由 /etc/profile.d/iris-a2a.sh 加载 /etc/iris/a2a.env）。
+# 对应的 infer 智能体要先在 `infer.toml` 里配好。
+
+[a2a]
+# 交互壳启动时的默认模式：command（默认）或 chat。
+default_mode = "command"
+
+[a2a.sandbox]
+# `!` 引导符：沙盒智能体（infer 根卡片指向标为 default 的智能体）。
+url = "http://127.0.0.1:8787"
+token_env = "IRIS_A2A_SANDBOX_TOKEN"
+
+[a2a.local]
+# `^` 引导符：本机智能体（infer 的 /agents/host）。
+url = "http://127.0.0.1:8787/agents/host"
+token_env = "IRIS_A2A_LOCAL_TOKEN"

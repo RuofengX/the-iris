@@ -40,7 +40,7 @@ impl Drop for TempDir {
 }
 
 fn write_config(dir: &Path, socket: &Path) -> PathBuf {
-    let path = dir.join("config.toml");
+    let path = dir.join("khala.toml");
     let mut config = Config::default();
     config.daemon.socket_path = socket.display().to_string();
     config.daemon.graphs_dir = dir.join("graphs").display().to_string();
@@ -217,15 +217,8 @@ async fn irish_的_mcp_客户端连到真实_khala_并调用读与写端点() {
 #[test]
 fn 示例配置可由_config_load_解析() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/examples/khala.toml");
-    let config = Config::load(&path).expect("示例配置应当能加载");
+    let config = Config::load(khala::config::MODULE, &path).expect("示例配置应当能加载");
 
-    assert_eq!(config.provider.model, "deepseek-chat");
-    assert_eq!(config.provider.api_key_env, "DEEPSEEK_API_KEY");
-    assert_eq!(
-        config.provider.base_url.as_deref(),
-        Some("https://api.deepseek.com/v1")
-    );
-    assert_eq!(config.providers["fast"].model, "deepseek-chat");
     assert_eq!(config.agent.retries, 3);
     assert_eq!(config.daemon.socket_path, "~/.agents/khala.sock");
     assert_eq!(config.daemon.graphs_dir, "~/.agents/graphs");
@@ -244,7 +237,7 @@ fn 示例配置可由_config_load_解析() {
 #[test]
 fn irish_配置里的_khala_条目能加载为_mcp_服务器() {
     let dir = TempDir::new("irish-config");
-    let path = dir.0.join("config.toml");
+    let path = dir.0.join("infer.toml");
     std::fs::write(
         &path,
         r#"
@@ -263,7 +256,7 @@ prefix_tools = false
     )
     .unwrap();
 
-    let config = Config::load(&path).expect("irish 配置片段应当能加载");
+    let config = Config::load("infer", &path).expect("配置片段应当能加载");
     assert_eq!(config.mcp.servers.len(), 2);
     let read = &config.mcp.servers[0];
     assert_eq!(read.name, "khala");

@@ -24,6 +24,29 @@ crates/
   （`CancelTask`）。
 - 操作系统/裸金属层面的集成留给 the-iris OS 项目（见 [`irisos/README.md`](irisos/README.md)）。
 
+## 配置
+
+各模块读自己的配置文件，不共用一份 `config.toml`；集成（把配置分发到各模块）
+由 irisOS 负责：
+
+| 模块 | 缺省文件（`--config` 可覆盖） | 段 |
+| --- | --- | --- |
+| `infer` | `~/.config/iris/infer.toml` | `[provider]`、`[providers.<name>]`、`[infer]` |
+| `khala` | `~/.config/iris/khala.toml` | `[daemon]`、`[agent]`、`[khala]` |
+| `irish` | `~/.config/iris/irish.toml` | `[a2a]` |
+| `skill` | `~/.config/iris/skill.toml` | skill 自己的字段 |
+| `boxes` | `~/.config/iris/boxes.toml` | boxes 自己的字段 |
+
+- 优先级（低到高）：代码默认值 < `/etc/iris/<模块>.toml`（irisOS 分发）<
+  用户配置（上表的缺省路径或 `--config`）< 内核 cmdline 的 `irisos.*`（仅 core 读）
+  < `IRIS_*` 环境变量。
+- 环境变量名就是配置路径的大写、层级用双下划线：`IRIS_INFER__LISTEN`、
+  `IRIS_KHALA__A2A__CARD_URL`、`IRIS_A2A__SANDBOX__URL`。
+- `infer` 与 `khala` 不生成默认文件（文件不存在就按默认值跑）；`skill`、`boxes`
+  缺文件时首次运行生成默认配置。
+- 示例：`docs/examples/` 下的 `infer.toml`、`khala.toml`、`irish.toml`；irisOS 的
+  集成配置见 [`irisos/config/irisos.toml`](irisos/config/irisos.toml)。
+
 ## 构建与测试
 
 ```sh
@@ -44,7 +67,7 @@ cargo run -p boxes --bin boxes -- serve
 - [`docs/guide/irisos.md`](docs/guide/irisos.md)：irisOS 部署指南。
 - [`docs/plan/khala.md`](docs/plan/khala.md)：多图守护进程与 MCP 接口计划（早期草案，文首有现状说明）。
 - [`docs/design/khala-concepts.md`](docs/design/khala-concepts.md)：从同名 khala 项目合并的概念（共享经验库）。
-- [`docs/examples/khala.toml`](docs/examples/khala.toml)：示例配置。
+- [`docs/examples/`](docs/examples)：各模块的示例配置（`infer.toml`、`khala.toml`、`irish.toml`）。
 - [`crates/skill/README.md`](crates/skill/README.md)、[`crates/boxes/README.md`](crates/boxes/README.md)：两个独立服务的配置与接口。
 
 ## 服务套接字与跨 UID 接入
@@ -58,7 +81,7 @@ cargo run -p boxes --bin boxes -- serve
   `socket_group = "iris-services"`；文件名仍取 `socket_path` 的文件名。
 - `skill`（`skill.toml`）：`socket_mode = "0660"`、`socket_dir = "/run/iris/sockets"`、
   `socket_group = "iris-services"`；文件名仍取 `socket` 的文件名。
-- `khala`（`config.toml`）：控制端点路径沿用 core 的 `[daemon].socket_path`，在
+- `khala`（`khala.toml`）：控制端点路径沿用 core 的 `[daemon].socket_path`，在
   `[khala]` 配 `socket_mode = "0660"`、`socket_group = "iris-services"`，可选
   `socket_dir = "/run/iris/sockets"`（非空时只替换目录、保留原文件名）；写端点是
   该路径加 `.write` 后缀。节点作用域套接字：

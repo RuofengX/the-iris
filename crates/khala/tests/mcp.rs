@@ -44,7 +44,7 @@ impl Drop for TempDir {
 }
 
 fn write_config(dir: &Path, socket: &Path) -> PathBuf {
-    let path = dir.join("config.toml");
+    let path = dir.join("khala.toml");
     let mut config = Config::default();
     config.daemon.socket_path = socket.display().to_string();
     config.daemon.graphs_dir = dir.join("graphs").display().to_string();

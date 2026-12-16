@@ -56,12 +56,12 @@ cargo build
 cargo run --bin khala -- serve
 
 # 指定配置文件
-cargo run --bin khala -- --config /path/to/config.toml serve
+cargo run --bin khala -- --config /path/to/khala.toml serve
 
 # stdio 代理：读端点（默认）或写端点
 khala mcp
 khala mcp --endpoint write
-khala --config /path/to/config.toml mcp --endpoint write
+khala --config /path/to/khala.toml mcp --endpoint write
 
 # 节点作用域代理（一般由 infer 的按任务 MCP 调起）
 khala node-mcp --socket /run/iris/sockets/khala-nodes/<token>.sock
@@ -74,22 +74,24 @@ khala node-mcp --socket /run/iris/sockets/khala-nodes/<token>.sock
 ### 配置路径
 
 1. 命令行全局参数 `--config <path>`。
-2. 环境变量 `XDG_CONFIG_HOME` 存在时：`$XDG_CONFIG_HOME/iris/config.toml`。
-3. 缺省：`~/.config/iris/config.toml`。
+2. 环境变量 `XDG_CONFIG_HOME` 存在时：`$XDG_CONFIG_HOME/iris/khala.toml`。
+3. 缺省：`~/.config/iris/khala.toml`。
 
-`khala` 不生成默认配置文件：文件不存在就按代码默认值跑。这一点是刻意的——在 `iris` 用户家目录生成默认文件会盖掉 `/etc/iris/config.toml` 里的 `[daemon] socket_path`（跨 UID 通道）。
+`khala` 不生成默认配置文件：文件不存在就按代码默认值跑。这一点是刻意的——在 `iris` 用户家目录生成默认文件会盖掉 `/etc/iris/khala.toml` 里的 `[daemon] socket_path`（跨 UID 通道）。
 
 ## 3. 配置
 
-配置分两段读取：`core` 的 `Config`（`[provider]`、`[providers.<name>]`、`[agent]`、`[storage]`、`[mcp]`、`[daemon]`、`[infer]`）与 khala 自己的 `[khala]`（含 `[khala.a2a]`）。两者读同一份文件，优先级（低到高）都是：
+khala 读自己的 `khala.toml`。其他模块各读各自的文件（`infer` 读 `infer.toml`，`irish` 读 `irish.toml`，`skill`/`boxes` 读 `skill.toml`/`boxes.toml`）；把配置分发到这些位置的是 irisOS（`/etc/iris/irisos.toml` → `/etc/iris/<模块>.toml`，见 [`irisos/README.md`](../../irisos/README.md)）。
 
-默认值 < `/usr/share/iris/config.toml` < `/etc/iris/config.toml` < 用户配置 < `/proc/cmdline` 的 `irisos.*`（仅 core 的 `Config` 读）< `IRIS_*` 环境变量
+配置分两段读取：`core` 的 `Config` 里的 `[daemon]` 与 `[agent]`，以及 khala 自己的 `[khala]`（含 `[khala.a2a]`）。两者读同一份 `khala.toml`，优先级（低到高）都是：
+
+默认值 < `/etc/iris/khala.toml`（irisOS 分发）< 用户配置（`--config`，缺省 `~/.config/iris/khala.toml`）< `/proc/cmdline` 的 `irisos.*`（仅 core 的 `Config` 读）< `IRIS_*` 环境变量
 
 `[khala]` 段不读 cmdline：凭据类字段不进全员可读的启动参数。
 
-### `[provider]` 与 `[providers.<name>]`
+### `[provider]` 与 `[providers.<name>]`（在 `infer.toml`）
 
-只有 `infer` 用它们构造模型；khala 不读模型密钥。字段：
+这两个段属于 `infer.toml`：只有 `infer` 用它们构造模型；khala 不读模型密钥，也不读这两个段（示例见 [`docs/examples/infer.toml`](../examples/infer.toml)）。字段：
 
 | 字段 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -167,6 +169,7 @@ IRIS_KHALA__A2A__CARD_URL=http://127.0.0.1:8787/agents/sandbox
 ```
 
 - 嵌套表字段用 `__` 连接：`IRIS_KHALA__A2A__CARD_URL` 对应 `[khala.a2a].card_url`。
+- 前缀固定是 `IRIS_`，接着就是配置里的段名：`IRIS_INFER__*` 属于 `infer`，`IRIS_KHALA__*` 属于 `khala`，`IRIS_A2A__*` 属于 `irish`。
 - 不要用环境变量传凭据明文（`IRIS_KHALA__A2A__BEARER_TOKEN` 会落到配置里明文位置）；用 `bearer_token_env` 或 `bearer_token_file`。
 - 数组形式的配置（如 `[[infer.clients]]`）建议写在文件里。
 - `khala serve` 与 `khala mcp` 要看到一致的套接字来源：如果改了 `socket_path` 或 `socket_dir`，启动 `mcp` 的进程也要有同一环境变量或同一 `--config`。
@@ -175,7 +178,7 @@ IRIS_KHALA__A2A__CARD_URL=http://127.0.0.1:8787/agents/sandbox
 
 写配置时不要按未实现的能力理解：
 
-- `[provider]`、`[providers.<name>]`、`[infer]`、`[a2a]`、`[storage]` 由 `infer` 或 `irish` 使用，khala 不读。
+- khala 只读 `khala.toml` 里的 `[agent]`、`[daemon]`、`[khala]`（含 `[khala.a2a]`）；`[provider]`、`[providers.<name>]`、`[infer]` 在 `infer.toml`，`[a2a]` 在 `irish.toml`，`[storage]` 目前没有消费者，khala 不读这些。
 - 顶层 `[[mcp.servers]]` 目前没有服务读取（core 保留该字段）；智能体的 MCP 服务器写在 `[[infer.agents.mcp]]`。
 - `[agent].system_prompt`、`temperature`、`backoff_secs` 与 `[daemon].graphs_dir` 在 khala 路径上没有消费者。
 
@@ -437,7 +440,7 @@ prefix_tools = true
 
 ```sh
 # 1) 配置：复制示例并填好 [khala.a2a].card_url 与凭据来源
-cp docs/examples/khala.toml ~/.config/iris/config.toml
+cp docs/examples/khala.toml ~/.config/iris/khala.toml
 
 # 2) 启动守护进程
 khala serve
@@ -566,7 +569,7 @@ khala serve
 - **`<路径> 已存在且不是套接字文件，拒绝覆盖`**：路径上是一个普通文件或目录，`serve` 不会删除它。换路径或手动处理该文件。
 - **上次崩溃留下的套接字文件**：`khala serve` 会发现它是套接字且连接被拒绝（或已消失），自动删掉后重新绑定。
 - **套接字权限**：绑定后按 `[khala].socket_mode` 设置（默认 `0660`），可用 `ls -l <socket>` 确认。其他用户连接失败属于预期；跨 UID 使用见「`[khala]`」的说明。
-- **`khala mcp` 非零退出并提示 `连不上 khala（...）: ...。请先运行 khala serve。`**：先启动 `khala serve`；再确认 `serve` 与 `mcp` 使用的套接字路径一致（检查两边的 `--config`、`XDG_CONFIG_HOME`、`~/.config/iris/config.toml` 与 `IRIS_DAEMON__SOCKET_PATH`/`IRIS_KHALA__SOCKET_DIR`）。
+- **`khala mcp` 非零退出并提示 `连不上 khala（...）: ...。请先运行 khala serve。`**：先启动 `khala serve`；再确认 `serve` 与 `mcp` 使用的套接字路径一致（检查两边的 `--config`、`XDG_CONFIG_HOME`、`~/.config/iris/khala.toml`、`/etc/iris/khala.toml` 与 `IRIS_DAEMON__SOCKET_PATH`/`IRIS_KHALA__SOCKET_DIR`）。
 - **节点套接字绑定失败**：`node_socket_dir` 路径太长（Unix 套接字上限约 108 字节）或目录不可写。缩深目录或改 `node_socket_dir`。
 
 ### 配置与 A2A

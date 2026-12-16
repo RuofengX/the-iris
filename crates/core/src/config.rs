@@ -1,22 +1,27 @@
-//! 配置：多来源 TOML 加环境变量覆盖。
+//! 配置：按模块读取 TOML 文件加环境变量覆盖。
+//!
+//! 每个项目读自己的配置文件，不共用一份 `config.toml`；集成（把各模块的
+//! 配置分发到下面这些路径）由 irisOS 负责：
+//! - infer：`infer.toml`（`[provider]`、`[providers.<name>]`、`[infer]`）；
+//! - khala：`khala.toml`（`[daemon]`、`[agent]`、`[khala]`）；
+//! - irish：`irish.toml`（irish 自己读，见 `crates/irish/src/config.rs`）。
 //!
 //! 本模块不携带默认配置文件，只提供按路径读取的接口。要不要生成文件、
 //! 生成到哪里，由调用方决定。
 //!
 //! 优先级从低到高：
 //! 1. 代码默认值；
-//! 2. `/usr/share/iris/config.toml`（镜像自带）；
-//! 3. `/etc/iris/config.toml`（机器本地）；
-//! 4. 用户配置（如 `~/.config/iris/config.toml`）；
-//! 5. `/proc/cmdline` 里的 `irisos.*` 启动参数；
-//! 6. `IRIS_*` 环境变量。
+//! 2. `/etc/iris/<module>.toml`（irisOS 分发的系统配置）；
+//! 3. 用户配置（`--config`，缺省 `~/.config/iris/<module>.toml`）；
+//! 4. `/proc/cmdline` 里的 `irisos.*` 启动参数；
+//! 5. `IRIS_*` 环境变量。
 //!
-//! 环境变量层级用双下划线，例如：
-//! - `IRIS_PROVIDER__MODEL`
-//! - `IRIS_PROVIDERS__FAST__MODEL`
-//! - `IRIS_AGENT__TEMPERATURE`
-//! - `IRIS_DAEMON__SOCKET_PATH`
-//! - `IRIS_STORAGE__CHATS_DIR`
+//! 环境变量名就是配置路径的大写、层级用双下划线，所以模块自己的段名就是前缀：
+//! - `IRIS_INFER__LISTEN`（`[infer].listen`）
+//! - `IRIS_KHALA__A2A__CARD_URL`（`[khala.a2a].card_url`）
+//! - `IRIS_A2A__SANDBOX__URL`（irish 的 `[a2a.sandbox].url`）
+//! - `IRIS_PROVIDER__MODEL`、`IRIS_PROVIDERS__FAST__MODEL`
+//! - `IRIS_AGENT__TEMPERATURE`、`IRIS_DAEMON__SOCKET_PATH`
 //!
 //! 内核启动参数用 `irisos.` 前缀，`.` 分隔配置路径，例如
 //! `irisos.provider.model=deepseek-chat` 映射到 `provider.model`；
@@ -41,10 +46,10 @@ use rig_core::providers::openai::wire::Route;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// 镜像自带的配置文件路径，优先级高于默认值，低于机器本地配置。
-pub const SYSTEM_SHARE_CONFIG: &str = "/usr/share/iris/config.toml";
-/// 机器本地的系统配置文件路径。
-pub const SYSTEM_CONFIG: &str = "/etc/iris/config.toml";
+/// 系统配置目录：irisOS 把各模块的配置分发到这里（`<module>.toml`）。
+pub const SYSTEM_CONFIG_DIR: &str = "/etc/iris";
+/// 用户配置目录名：`$XDG_CONFIG_HOME/iris/` 或 `~/.config/iris/`。
+pub const USER_CONFIG_DIR: &str = "iris";
 /// 内核命令行文件路径。
 pub const KERNEL_CMDLINE: &str = "/proc/cmdline";
 /// systemd 凭证目录里的默认密钥文件名。
@@ -439,21 +444,18 @@ pub enum ModelError {
 }
 
 impl Config {
-    /// 读配置。优先级从低到高：默认值 < `/usr/share/iris/config.toml` <
-    /// `/etc/iris/config.toml` < 给定用户配置 < `/proc/cmdline` 的 `irisos.*` <
-    /// `IRIS_*` 环境变量。缺失的文件跳过。
-    pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
-        Self::load_sources(&ConfigSources::standard(path))
+    /// 读某个模块的配置。优先级从低到高：默认值 < `/etc/iris/<module>.toml`
+    /// < 给定用户配置 < `/proc/cmdline` 的 `irisos.*` < `IRIS_*` 环境变量。
+    /// 缺失的文件跳过。
+    pub fn load(module: &str, path: impl AsRef<Path>) -> Result<Self, ConfigError> {
+        Self::load_sources(&ConfigSources::standard(module, path))
     }
 
     /// 按给定的全部来源加载配置。测试可以注入临时文件路径与命令行字符串，
     /// 不依赖真实 `/proc/cmdline`。
     pub fn load_sources(sources: &ConfigSources) -> Result<Self, ConfigError> {
         let mut figment = Figment::new();
-        for path in [&sources.share, &sources.system]
-            .into_iter()
-            .chain(sources.user.iter())
-        {
+        for path in std::iter::once(&sources.system).chain(sources.user.iter()) {
             // figment 的 Toml::file 对不存在的文件给空字典，不报错。
             figment = figment.merge(Toml::file(path));
         }
@@ -469,25 +471,6 @@ impl Config {
             .map_err(|error| ConfigError::Figment(error.to_string()))
     }
 
-    /// 读配置文件；文件不存在就按默认值生成一份。
-    ///
-    /// 新建的文件里只写默认值；环境变量只覆盖返回的生效配置，不写进文件，
-    /// 这样 `serve` 与 `mcp` 先后启动看到的配置一致。
-    /// 返回值第二项表示这次是否新建了文件。
-    pub fn load_or_create(path: impl AsRef<Path>) -> Result<(Self, bool), ConfigError> {
-        let path = path.as_ref();
-        if path.exists() {
-            return Ok((Self::load(path)?, false));
-        }
-
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, Config::default().to_toml()?)?;
-        // 文件按默认值落盘后，再按文件加环境变量合成生效配置。
-        Ok((Self::load(path)?, true))
-    }
-
     /// 转成 TOML 文本。
     pub fn to_toml(&self) -> Result<String, ConfigError> {
         Ok(toml::to_string_pretty(self)?)
@@ -496,14 +479,6 @@ impl Config {
     /// 生效的密钥。按默认 provider 的 [`Provider::api_key`] 规则查找。
     pub fn api_key(&self) -> Option<String> {
         self.provider.api_key()
-    }
-
-    /// 缺省配置路径。遵循 XDG，缺省 `~/.config/iris/config.toml`。
-    pub fn default_path() -> PathBuf {
-        if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME") {
-            return PathBuf::from(dir).join("iris").join("config.toml");
-        }
-        expand_home("~/.config/iris/config.toml")
     }
 
     /// 解析模型引用。
@@ -644,12 +619,10 @@ fn timed_http(timeout: Duration) -> Option<rig_reqwest::ReqwestClient> {
     Some(rig_reqwest::ReqwestClient::from(client))
 }
 
-/// 配置来源。优先级从低到高：`share` < `system` < `user` < `cmdline` < 环境变量。
+/// 配置来源。优先级从低到高：`system` < `user` < `cmdline` < 环境变量。
 #[derive(Debug, Clone)]
 pub struct ConfigSources {
-    /// 镜像自带配置，默认 [`SYSTEM_SHARE_CONFIG`]。
-    pub share: PathBuf,
-    /// 机器本地系统配置，默认 [`SYSTEM_CONFIG`]。
+    /// 系统配置，默认 [`system_config_path`]。
     pub system: PathBuf,
     /// 用户配置；`None` 表示没有。
     pub user: Option<PathBuf>,
@@ -660,16 +633,32 @@ pub struct ConfigSources {
 }
 
 impl ConfigSources {
-    /// 标准来源链：系统配置 + 给定用户配置 + `/proc/cmdline` + 环境变量。
-    pub fn standard(user: impl AsRef<Path>) -> Self {
+    /// 某个模块的标准来源链：`/etc/iris/<module>.toml` + 给定用户配置 +
+    /// `/proc/cmdline` + `IRIS_*` 环境变量。
+    pub fn standard(module: &str, user: impl AsRef<Path>) -> Self {
         Self {
-            share: PathBuf::from(SYSTEM_SHARE_CONFIG),
-            system: PathBuf::from(SYSTEM_CONFIG),
+            system: system_config_path(module),
             user: Some(user.as_ref().to_path_buf()),
             cmdline: read_kernel_cmdline(),
             env: true,
         }
     }
+}
+
+/// 某个模块的系统配置路径：`/etc/iris/<module>.toml`。
+pub fn system_config_path(module: &str) -> PathBuf {
+    PathBuf::from(SYSTEM_CONFIG_DIR).join(format!("{module}.toml"))
+}
+
+/// 某个模块的缺省用户配置路径：`$XDG_CONFIG_HOME/iris/<module>.toml`，
+/// 没有 `XDG_CONFIG_HOME` 时用 `~/.config/iris/<module>.toml`。
+pub fn user_config_path(module: &str) -> PathBuf {
+    if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME") {
+        return PathBuf::from(dir)
+            .join(USER_CONFIG_DIR)
+            .join(format!("{module}.toml"));
+    }
+    expand_home(&format!("~/.config/{USER_CONFIG_DIR}/{module}.toml"))
 }
 
 /// 读 `/proc/cmdline` 文本。文件不存在或读不到时返回空串（非 Linux 环境）。
@@ -879,13 +868,12 @@ mod tests {
         let path = temp_config_path("roundtrip");
         let _ = std::fs::remove_file(&path);
 
-        let (created, fresh) = Config::load_or_create(&path).unwrap();
-        assert!(fresh);
+        let created = Config::default();
+        std::fs::write(&path, created.to_toml().unwrap()).unwrap();
         assert_eq!(created.agent.temperature, None);
 
-        let again = Config::load(&path).unwrap();
+        let again = Config::load("infer", &path).unwrap();
         assert_eq!(again.storage.chats_dir, created.storage.chats_dir);
-        assert!(path.exists());
 
         std::fs::remove_file(&path).unwrap();
     }
@@ -911,7 +899,7 @@ url = "https://example.com/mcp"
         )
         .unwrap();
 
-        let config = Config::load(&path).unwrap();
+        let config = Config::load("infer", &path).unwrap();
         assert_eq!(config.mcp.servers.len(), 2);
         assert_eq!(config.mcp.servers[0].name, "fs");
         assert_eq!(config.mcp.servers[0].args.len(), 3);
@@ -936,7 +924,7 @@ url = "https://example.com/mcp"
             std::env::set_var("IRIS_PROVIDER__MODEL", "b");
             std::env::set_var("IRIS_PROVIDER__TIMEOUT_SECS", "60");
         }
-        let config = Config::load(&path).unwrap();
+        let config = Config::load("infer", &path).unwrap();
         unsafe {
             std::env::remove_var("IRIS_PROVIDER__MODEL");
             std::env::remove_var("IRIS_PROVIDER__TIMEOUT_SECS");
@@ -958,7 +946,7 @@ url = "https://example.com/mcp"
         unsafe {
             std::env::set_var("IRIS_AGENT__NOPE", "1");
         }
-        let config = Config::load(&path).unwrap();
+        let config = Config::load("infer", &path).unwrap();
         unsafe {
             std::env::remove_var("IRIS_AGENT__NOPE");
         }
@@ -968,23 +956,22 @@ url = "https://example.com/mcp"
     }
 
     #[test]
-    fn 首次创建也合并环境变量() {
+    fn 环境变量覆盖标量但不写进文件() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-        let path = temp_config_path("create-env");
-        let _ = std::fs::remove_file(&path);
+        let path = temp_config_path("default-env");
+        std::fs::write(&path, Config::default().to_toml().unwrap()).unwrap();
 
         // SAFETY: 测试持有 ENV_LOCK，只影响本进程。
         unsafe {
             std::env::set_var("IRIS_DAEMON__MAX_GRAPHS", "7");
         }
-        let (config, created) = Config::load_or_create(&path).unwrap();
+        let config = Config::load("khala", &path).unwrap();
         unsafe {
             std::env::remove_var("IRIS_DAEMON__MAX_GRAPHS");
         }
 
-        assert!(created);
         assert_eq!(config.daemon.max_graphs, 7);
-        // 新文件里仍是默认值，不把环境变量写死进文件。
+        // 文件里仍是默认值，不把环境变量写死进文件。
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(!text.contains("max_graphs = 7"));
         std::fs::remove_file(&path).unwrap();
@@ -1038,7 +1025,7 @@ model_concurrency = 3
         )
         .unwrap();
 
-        let config = Config::load(&path).unwrap();
+        let config = Config::load("infer", &path).unwrap();
         assert_eq!(config.provider.model, "default-model");
         assert_eq!(config.providers["fast"].model, "fast-model");
         assert_eq!(config.providers["fast"].api_key_env, "FAST_API_KEY");
@@ -1187,7 +1174,7 @@ model_concurrency = 3
     }
 
     #[test]
-    fn 缺省配置路径遵循_xdg() {
+    fn 缺省配置路径按模块分开() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         let saved = std::env::var_os("XDG_CONFIG_HOME");
 
@@ -1196,8 +1183,12 @@ model_concurrency = 3
             std::env::set_var("XDG_CONFIG_HOME", "/tmp/iris-xdg");
         }
         assert_eq!(
-            Config::default_path(),
-            std::path::PathBuf::from("/tmp/iris-xdg/iris/config.toml")
+            user_config_path("infer"),
+            std::path::PathBuf::from("/tmp/iris-xdg/iris/infer.toml")
+        );
+        assert_eq!(
+            user_config_path("khala"),
+            std::path::PathBuf::from("/tmp/iris-xdg/iris/khala.toml")
         );
 
         // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
@@ -1205,8 +1196,19 @@ model_concurrency = 3
             std::env::remove_var("XDG_CONFIG_HOME");
         }
         assert_eq!(
-            Config::default_path(),
-            expand_home("~/.config/iris/config.toml")
+            user_config_path("irish"),
+            expand_home("~/.config/iris/irish.toml")
+        );
+        assert_eq!(
+            system_config_path("irish"),
+            std::path::PathBuf::from("/etc/iris/irish.toml")
+        );
+
+        // 标准来源链里的系统配置也是模块自己的文件，不是共享 config.toml。
+        let sources = ConfigSources::standard("khala", expand_home("~/.config/iris/khala.toml"));
+        assert_eq!(
+            sources.system,
+            std::path::PathBuf::from("/etc/iris/khala.toml")
         );
 
         // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
@@ -1229,7 +1231,7 @@ model_concurrency = 3
             std::env::set_var("IRIS_PROVIDERS__FAST__MODEL", "b");
             std::env::set_var("IRIS_DAEMON__MAX_GRAPHS", "7");
         }
-        let config = Config::load(&path).unwrap();
+        let config = Config::load("infer", &path).unwrap();
         // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
         unsafe {
             std::env::remove_var("IRIS_PROVIDERS__FAST__MODEL");
@@ -1332,17 +1334,11 @@ model_concurrency = 3
     #[test]
     fn 配置优先级链() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-        let share = temp_config_path("priority-share");
         let system = temp_config_path("priority-system");
         let user = temp_config_path("priority-user");
         std::fs::write(
-            &share,
-            "[provider]\nmodel = \"share-model\"\nbase_url = \"https://share.example.com\"\ntimeout_secs = 30\n",
-        )
-        .unwrap();
-        std::fs::write(
             &system,
-            "[provider]\nmodel = \"system-model\"\n[daemon]\nmax_graphs = 4\n",
+            "[provider]\nmodel = \"system-model\"\nbase_url = \"https://system.example.com\"\ntimeout_secs = 30\n[daemon]\nmax_graphs = 4\n",
         )
         .unwrap();
         std::fs::write(
@@ -1352,7 +1348,6 @@ model_concurrency = 3
         .unwrap();
 
         let sources = ConfigSources {
-            share: share.clone(),
             system: system.clone(),
             user: Some(user.clone()),
             cmdline: "quiet irisos.provider.model=cmdline-model \
@@ -1367,7 +1362,7 @@ model_concurrency = 3
         );
         assert_eq!(
             config.provider.base_url.as_deref(),
-            Some("https://share.example.com")
+            Some("https://system.example.com")
         );
         assert_eq!(config.provider.timeout_secs, 30);
         assert_eq!(config.daemon.max_graphs, 7);
@@ -1376,7 +1371,7 @@ model_concurrency = 3
             "密钥类 cmdline 被拒绝"
         );
 
-        // 没有命令行时：用户配置覆盖 /etc，/etc 覆盖 /usr/share。
+        // 没有命令行时：用户配置覆盖 /etc/iris/<module>.toml。
         let without_cmdline = ConfigSources {
             cmdline: String::new(),
             ..sources.clone()
@@ -1413,7 +1408,6 @@ model_concurrency = 3
         assert_eq!(config.daemon.max_graphs, 9);
         assert_eq!(config.provider.timeout_secs, 30);
 
-        let _ = std::fs::remove_file(&share);
         let _ = std::fs::remove_file(&system);
         let _ = std::fs::remove_file(&user);
     }
