@@ -110,9 +110,11 @@ impl Default for A2a {
 }
 
 impl A2a {
-    /// 生效的套接字路径（展开 `~`）。
+    /// 生效的套接字路径（展开 `~`）；空串回退默认 UDS。
     pub fn socket_path(&self) -> PathBuf {
-        core::config::expand_home(self.socket.trim())
+        let raw = self.socket.trim();
+        let raw = if raw.is_empty() { DEFAULT_SOCKET } else { raw };
+        core::config::expand_home(raw)
     }
 }
 

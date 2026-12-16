@@ -254,7 +254,7 @@ pub fn sandbox_mcp(boxes: &Boxes) -> Result<McpConfig, ChatError> {
     let mut env = HashMap::new();
     env.insert(
         "IRIS_BOXES__SOCKET_PATH".to_string(),
-        boxes.socket.trim().to_string(),
+        socket.to_string_lossy().into_owned(),
     );
     Ok(McpConfig {
         name: "boxes".to_string(),

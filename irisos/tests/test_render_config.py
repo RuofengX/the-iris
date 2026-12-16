@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import importlib.util
+import subprocess
+import sys
 import tempfile
 import tomllib
 import unittest
@@ -11,6 +13,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 MODULE_PATH = ROOT / "irisos" / "render-config.py"
+EXAMPLE = ROOT / "irisos.example.toml"
 
 
 def load_render_module():
@@ -40,6 +43,7 @@ class RenderConfigTests(unittest.TestCase):
             self.assertIn("IRIS_INFER__DEFAULT_MCP=[]", infer_conf.read_text())
             self.assertIn('"allow_self":false', infer_conf.read_text())
             boxes_conf = root / "etc/systemd/user/iris-boxes.service.d/10-config.conf"
+            self.assertIn("unix:///run/user/1001/podman/podman.sock", boxes_conf.read_text())
             self.assertIn('IRIS_BOXES__TENANTS={"iris":{"uids":[1001,990]}}', boxes_conf.read_text())
             self.assertIn("IRIS_BOXES__SHELL__DEFAULT_TIMEOUT_SECS=0", boxes_conf.read_text())
             skill_conf = root / "etc/systemd/user/iris-skill.service.d/10-config.conf"
@@ -55,7 +59,6 @@ class RenderConfigTests(unittest.TestCase):
 
     def test_缺省_tenants_按本机_uid_补默认(self) -> None:
         envs = RENDER.render_env({"infer": {"socket": "/tmp/infer.sock"}}, self.uids, "iris")
-        self.assertNotIn("IRIS_INFER__CLIENTS", envs["infer"])
         self.assertEqual(
             envs["boxes"]["IRIS_BOXES__TENANTS"],
             {"iris": {"uids": [1001, 990]}},
@@ -76,6 +79,32 @@ class RenderConfigTests(unittest.TestCase):
         self.assertEqual(again["boxes"]["tenants"]["iris"]["uids"], ["primary", "infer"])
         RENDER.render_env(again, self.uids, "iris")
         self.assertNotIn("sk-请替换", text)
+
+
+    def test_百分号在_env_中转义(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            RENDER.render_to_root(
+                {"infer": {"agents": [{"id": "iris", "name": "100%", "description": "x", "version": "1"}]}},
+                self.uids,
+                "iris",
+                root,
+                "irisos.toml",
+            )
+            conf = root / "etc/systemd/system/iris-infer.service.d/10-config.conf"
+            self.assertIn("100%%", conf.read_text())
+
+    def test_非法符号_uid_报错(self) -> None:
+        with self.assertRaises(RENDER.ConfigError):
+            RENDER._resolve_uids(["not-a-uid"], self.uids, "test")
+
+    def test_check_模式接受示例(self) -> None:
+        result = subprocess.run(
+            [sys.executable, str(MODULE_PATH), "--config", str(EXAMPLE), "--check"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":

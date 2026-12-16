@@ -307,7 +307,7 @@ mod tests {
             server["args"],
             json!(["node-mcp", "--socket", "/tmp/node.sock"])
         );
-        // infer 默认 task_mcp_commands 白名单。
+        // 普通 stdio MCP 配置。
         let command = server["command"].as_str().unwrap();
         assert!(matches!(command, "khala" | "/usr/bin/khala"));
     }

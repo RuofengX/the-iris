@@ -5,8 +5,7 @@
 //!   注册读工具）、写端点（`<socket>.write`，加创建/改写工具），配置
 //!   `IRIS_SKILL__DANGEROUS=true` 时才绑定 dangerous 端点
 //!   （`<socket>.dangerous`，额外注册 `skill_delete`）。套接字权限默认 0660，
-//!   可用 `IRIS_SKILL__SOCKET_MODE` 配置，另有 `IRIS_SKILL__SOCKET_DIR`、
-//!   `IRIS_SKILL__SOCKET_GROUP` 可选；`IRIS_SKILL__READ_ONLY=true` 时只绑定
+//!   固定 0660，另有 `IRIS_SKILL__SOCKET_DIR` 可选；`IRIS_SKILL__READ_ONLY=true` 时只绑定
 //!   读端点。收到 Ctrl-C 或 SIGTERM 时停止接受新连接并删除套接字文件后退出。
 //! - `skill mcp [--endpoint read|write|dangerous] [--socket <path>]` 把标准
 //!   输入输出桥接到守护进程的某个端点，默认读端点（只读），客户端只需会说

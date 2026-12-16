@@ -968,7 +968,6 @@ dependencies = [
  "tokio",
  "tokio-rusqlite",
  "tokio-util",
- "uzers",
 ]
 
 [[package]]
@@ -2153,7 +2152,6 @@ dependencies = [
  "tokio",
  "tower",
  "url",
- "uzers",
 ]
 
 [[package]]

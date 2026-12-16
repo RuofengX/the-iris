@@ -53,6 +53,9 @@
               # 链接器。容器里没有 cc，cargo 会报 linker `cc` not found。
               pkgs.gcc
 
+              # 配置渲染器与测试（irisos/render-config.py、irisos/tests）。
+              pkgs.python3
+
               # rustc-wrapper，与 ~/.cargo/config.toml 一致。
               toolsPkgs.kache
             ];

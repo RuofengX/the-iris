@@ -18,7 +18,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use thiserror::Error;
 
-pub use core::config::{expand_home, parse_octal_mode};
+pub use core::config::expand_home;
 
 /// 环境变量前缀。
 const PREFIX: &str = "IRIS_BOXES__";
@@ -277,9 +277,7 @@ mod tests {
         "IRIS_BOXES__IMAGE",
         "IRIS_BOXES__ALLOW_IMAGE_PULL",
         "IRIS_BOXES__SOCKET_PATH",
-        "IRIS_BOXES__SOCKET_MODE",
         "IRIS_BOXES__SOCKET_DIR",
-        "IRIS_BOXES__SOCKET_GROUP",
         "IRIS_BOXES__WORKSPACE_ROOT",
         "IRIS_BOXES__IDLE_TTL_SECS",
         "IRIS_BOXES__REAPER_INTERVAL_SECS",
@@ -469,9 +467,6 @@ mod tests {
         // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
         unsafe {
             std::env::set_var("IRIS_BOXES__SOCKET_PATH", "~/.agents/boxes.sock");
-            if "IRIS_BOXES__" == "IRIS_SKILL__" {
-                std::env::set_var("IRIS_BOXES__SOCKET", "~/.agents/boxes.sock");
-            }
             std::env::set_var("IRIS_BOXES__SOCKET_DIR", "/run/iris/sockets");
         }
         let config = Config::load().unwrap();

@@ -9,7 +9,7 @@ description: 用仓库根的 irisos.toml 生成 systemd 配置并构建 irisOS b
 
 ## 前置条件
 
-- 在仓库的 nix devShell 中运行（需要 `cargo`、`podman`、`python3`）。
+- 在仓库的 nix devShell 中运行（需要 `cargo`、`python3`；构建镜像时还需宿主或环境里有 `podman`）。
 - 仓库根已有 `irisos.toml`；没有就复制 `irisos.example.toml` 并填入真实字段。
 - `irisos.toml` 里的 `provider.api_key` 只用于本地测试 VM；**不会进入镜像**。构建脚本会把它剥离，镜像里只保留 `api_key_file`/`api_key_env` 这类密钥引用。
 
@@ -44,4 +44,4 @@ description: 用仓库根的 irisos.toml 生成 systemd 配置并构建 irisOS b
 
 - 不要把含真实 `api_key` 的 `irisos.toml` 提交进 git（根 `.gitignore` 已忽略 `/irisos.toml`）。
 - 渲染器的字段映射与 `docs/design/config.md` 对应；未知字段会让脚本直接报错。
-- 本 skill 只构建镜像；本地测试 VM 用 `irisos/dist/vm/boot.sh`（会读取同一份 `irisos.toml`）。
+- 本 skill 只构建镜像；本地测试 VM 用本地脚本（`irisos/dist/vm/boot.sh`，不入库）（会读取同一份 `irisos.toml`）。

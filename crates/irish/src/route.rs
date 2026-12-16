@@ -35,18 +35,7 @@ impl Guide {
         }
     }
 
-    /// 配置里的地址变量名，用于拼错误提示。
-    pub fn url_env(self) -> &'static str {
-        match self {
-            Self::Sandbox => "IRIS_IRISH__A2A__SANDBOX__URL",
-            Self::Local => "IRIS_IRISH__A2A__LOCAL__URL",
-        }
-    }
-
-    /// 走 Unix 套接字且没配 URL 时的默认 base URL。
-    ///
-    /// infer 只有一张卡片，根路径 `/.well-known/agent-card.json` 指向它；
-    /// `:` 与 `::` 的区别只在本轮提供的 MCP 环境，不在卡片。
+    /// 默认卡片地址：infer 只有一张根卡片，`:` 与 `::` 共用。
     pub fn default_url(self) -> &'static str {
         "http://localhost"
     }

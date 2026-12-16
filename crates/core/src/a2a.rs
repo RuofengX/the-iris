@@ -197,7 +197,7 @@ pub async fn resolve_card_over_socket(
     AgentCardResolver::new(Some(client)).resolve(base).await
 }
 
-/// 按卡片建立走 Unix 域套接字的官方 A2A 客户端；UDS 上按 peer uid 认证，不带 bearer。
+/// 按卡片建立走 Unix 域套接字的官方 A2A 客户端；UDS 上免鉴权，不带 bearer。
 ///
 /// JSON-RPC 与 REST 传输工厂都换成走这个套接字的 reqwest 客户端；接口协商仍由
 /// `a2a-client-lf` 的工厂完成。

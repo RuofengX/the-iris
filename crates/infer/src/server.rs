@@ -290,17 +290,10 @@ async fn build_runtime(
 
     let mut self_tool = None;
     if spec.allow_self {
-        let self_base = format!("{}/agents/{id}", config.base_url());
-        let taken: HashSet<String> = HashSet::new();
-        let name = A2aCardBuilder::new(card.clone())
-            .allow_self(true)
-            .self_url(self_base)
-            .unique_name(&taken);
         let tool = A2aCardBuilder::new(card.clone())
             .allow_self(true)
             .self_url(format!("{}/agents/{id}", config.base_url()))
             .unix_socket(socket.to_path_buf())
-            .name(name)
             .build()
             .await?;
         self_tool = Some(tool);

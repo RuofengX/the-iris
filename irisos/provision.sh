@@ -101,6 +101,7 @@ EOF
 }
 
 API_KEY_FILE=""
+CONFIG_API_KEY=""
 SSH_KEY_FILE=""
 
 while [ "$#" -gt 0 ]; do
@@ -167,8 +168,9 @@ prepare_config() {
     command -v python3 >/dev/null 2>&1 || die "使用 irisos.toml 需要 python3"
     [ -f "$RENDER_CONFIG" ] || die "缺少配置渲染脚本：$RENDER_CONFIG"
 
-    # 无论输入来自 --config-file 还是镜像里的副本，都先剥离 api_key 再保存到
-    # /etc/irisos/irisos.toml，确保落盘副本不含密钥。
+    # 如果 irisos.toml 里填了 provider.api_key，先读进内存留给 inject_api_key；
+    # 随后剥离密钥落盘，确保 /etc/irisos/irisos.toml 不含密钥。
+    CONFIG_API_KEY=$(python3 -c 'import sys, tomllib; d=tomllib.load(open(sys.argv[1], "rb")); print(d.get("provider", {}).get("api_key", ""), end="")' "$CONFIG_FILE" 2>/dev/null || true)
     local tmp
     tmp=$(mktemp) || die "创建临时文件失败"
     if ! python3 "$RENDER_CONFIG" --config "$CONFIG_FILE" --strip-secrets "$tmp"; then
@@ -213,10 +215,10 @@ ensure_sysusers_and_dirs() {
         usermod -aG iris-services "$IRIS_INFER_USER" || die "把 $IRIS_INFER_USER 加入 iris-services 失败"
     fi
     usermod -aG iris-services "$PRIMARY_USER" || die "把 $PRIMARY_USER 加入 iris-services 失败"
-    install -d -m 2775 -o root -g iris-services /run/iris/sockets
+    install -d -m 3775 -o root -g iris-services /run/iris/sockets
     # install -d 对已存在的目录不改权限，稳妥起见再 chmod 一次（setgid + 组可写）。
-    chmod 2775 /run/iris/sockets
-    log "跨服务 socket 目录 /run/iris/sockets 已就绪（组 iris-services，2775）"
+    chmod 3775 /run/iris/sockets
+    log "跨服务 socket 目录 /run/iris/sockets 已就绪（组 iris-services，3775）"
 
     install -d -m 0755 -o root -g root /var/lib/iris
     chown root:root /var/lib/iris
@@ -276,10 +278,10 @@ ensure_primary_user() {
 # 不可列目录，避免组内进程（iris-infer 及其子进程）枚举文件名里的 attempt token；
 # infer 仍可按 khala 给出的已知具体路径连接。khala 每次尝试也会按同样权限修正。
 ensure_khala_node_socket_dir() {
-    install -d -m 0710 -o "$PRIMARY_USER" -g iris-services /run/iris/sockets/khala-nodes
+    install -d -m 2710 -o "$PRIMARY_USER" -g iris-services /run/iris/sockets/khala-nodes
     chown "$PRIMARY_USER":iris-services /run/iris/sockets/khala-nodes
-    chmod 0710 /run/iris/sockets/khala-nodes
-    log "节点套接字目录 /run/iris/sockets/khala-nodes 已就绪（$PRIMARY_USER:iris-services，0710）"
+    chmod 2710 /run/iris/sockets/khala-nodes
+    log "节点套接字目录 /run/iris/sockets/khala-nodes 已就绪（$PRIMARY_USER:iris-services，2710）"
 }
 
 ensure_breakglass_user() {
@@ -366,7 +368,7 @@ run_as_primary() {
 # 旧版用 bearer token 把 irish/khala 接到 infer，provision 会写
 # /etc/iris/a2a-token、/etc/iris/a2a.env、/etc/iris/boxes.env、
 # /etc/profile.d/iris-a2a.sh 与 /var/lib/iris/credstore/iris-infer-client-iris。
-# 现在本机客户端走 /run/iris/sockets/infer.sock 按 uid 认证，这些文件都不该再
+# 现在本机客户端走 /run/iris/sockets/infer.sock（免鉴权），这些文件都不该再
 # 存在（token 落盘本身就是审计/快照隐患），所以重跑时一律清掉。
 cleanup_legacy_a2a_files() {
     local f removed=0
@@ -393,8 +395,7 @@ cleanup_legacy_a2a_files() {
 #   写 drop-in 让它依赖系统单元 user@<uid>.service。
 # - 有 irisos.toml 时：调用 render-config.py 写 10-config.conf（infer/boxes/
 #   skill/khala 与 irish profile），并删除旧的 20-local-client.conf。
-# - 没有 irisos.toml 时：退回旧行为，写 20-local-client.conf 提供
-#   IRIS_INFER__CLIENTS 的 uids 白名单。
+# - 没有 irisos.toml 时：不做 infer 渲染；旧 20-local-client.conf 会删除。
 #
 # uid 从系统解析，不写死数字（root 恒为 0）。要在 inject_api_key 重启 infer
 # 之前落盘并 reload。
@@ -503,6 +504,9 @@ enable_linger_and_user_services() {
         if ! run_as_primary systemctl --user enable --now "$unit"; then
             warn "启用/启动 $unit 失败；用 systemctl --user status $unit 查看"
             FAILURES=$((FAILURES + 1))
+        elif [ -n "$CONFIG_FILE" ] && ! run_as_primary systemctl --user try-restart "$unit"; then
+            warn "重载配置后重启 $unit 失败；用 systemctl --user status $unit 查看"
+            FAILURES=$((FAILURES + 1))
         elif ! run_as_primary systemctl --user is-active --quiet "$unit"; then
             warn "$unit 已 enable 但当前不是 active（可能二进制尚未实现或配置不完整）；用 systemctl --user status $unit 查看"
             FAILURES=$((FAILURES + 1))
@@ -532,7 +536,13 @@ inject_api_key() {
     local have_cred=0
     local key=""
 
-    if [ -n "$API_KEY_FILE" ]; then
+    if [ -z "$API_KEY_FILE" ] && [ -n "${CONFIG_API_KEY:-}" ]; then
+        key="$CONFIG_API_KEY"
+        CONFIG_API_KEY=""
+        write_credential "$key"
+        unset key
+        have_cred=1
+    elif [ -n "$API_KEY_FILE" ]; then
         key=$(tr -d '\r\n' < "$API_KEY_FILE")
         if [ -z "$key" ]; then
             die "API key 文件为空：$API_KEY_FILE"
@@ -594,8 +604,6 @@ print_verification() {
   ls -l /etc/systemd/system/iris-infer.service.d /etc/systemd/user/iris-boxes.service.d
   ls -lZ /run/iris/sockets
   systemctl cat $INFER_UNIT --no-pager
-  curl -s http://127.0.0.1:8787/healthz
-  curl -s http://127.0.0.1:8787/.well-known/agent-card.json
   curl -s --unix-socket /run/iris/sockets/infer.sock http://localhost/.well-known/agent-card.json
   runuser -u $PRIMARY_USER -- $IRISH_BIN -p '你好'
   runuser -u $PRIMARY_USER -- env XDG_RUNTIME_DIR=/run/user/$PRIMARY_UID systemctl --user status $PODMAN_SOCKET ${USER_UNITS[*]} --no-pager
@@ -613,8 +621,8 @@ main() {
     log "开始 provisioning（主用户=$PRIMARY_USER，break-glass=$BREAKGLASS_USER）"
     prepare_config
     ensure_shells_entry
-    ensure_sysusers_and_dirs
     ensure_primary_user
+    ensure_sysusers_and_dirs
     ensure_khala_node_socket_dir
     ensure_breakglass_user
     ensure_root_shell
@@ -628,7 +636,7 @@ main() {
 
     # 顺序：先删旧版 A2A 文件，再落盘 uid 授权 drop-in（system 与 user 两套）
     # 并 reload，再启动用户服务（否则 boxes 读不到 IRIS_BOXES__TENANTS），
-    # 最后注入 API key 重启 infer（此时 20-local-client.conf 已 daemon-reload）。
+    # 最后注入 API key 重启 infer（此时 drop-in 已 daemon-reload）。
     cleanup_legacy_a2a_files
     write_infer_dropins
     write_boxes_tenant_dropin

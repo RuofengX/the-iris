@@ -222,7 +222,7 @@ impl Handler {
 impl Handler {
     #[tool(
         name = "create_graph",
-        description = "新建推理图。自动生成随机、不可枚举的秘密图 id，并创建默认 planner 智能体与 goal 节点；凭返回的 graph id 即可在写端点编辑。card_url 留空时用 khala 配置的默认 A2A 卡片地址。返回 {graph, rev}。"
+        description = "新建推理图。自动生成随机、不可枚举的秘密图 id，并创建默认 planner 智能体与 goal 节点；凭返回的 graph id 即可在写端点编辑。card_url 只按路径选 infer 上的智能体（如 /agents/<id>），host 被忽略；留空用 http://localhost。返回 {graph, rev}。"
     )]
     async fn create_graph(
         &self,
@@ -244,7 +244,7 @@ impl Handler {
 
     #[tool(
         name = "add_agent",
-        description = "给图加一个智能体。role 只能是 planner/scout/worker/deliverer（system 被拒）；card_url 是该智能体的 A2A 卡片地址，空串用默认地址。"
+        description = "给图加一个智能体。role 只能是 planner/scout/worker/deliverer（system 被拒）；card_url 是该智能体的 A2A 卡片路径（host 被忽略），空串用 http://localhost。"
     )]
     async fn add_agent(
         &self,

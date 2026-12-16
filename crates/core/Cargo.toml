@@ -31,8 +31,6 @@ sha2.workspace = true
 hex.workspace = true
 # 安全文件操作用 openat2/RESOLVE_BENEATH。
 rustix.workspace = true
-# 按组名解析 gid（socket_group）。
-uzers = "0.12"
 
 [dev-dependencies]
 rig-core = { workspace = true, features = ["test-utils"] }

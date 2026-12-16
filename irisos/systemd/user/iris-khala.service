@@ -1,5 +1,11 @@
 # irisOS khala 图谱 MCP 服务（用户级）。
+#
 # 配置来自 irisos.toml 渲染的 10-config.conf；下面的 Environment= 是默认值。
+# 只读自己的 IRIS_KHALA__*，不读配置文件、没有 --config；变量表见
+# docs/design/config.md。
+# - 节点套接字目录固定 0710：组内只能按已知具体路径穿过、不可列目录，
+#   不能枚举 attempt token；不要改成 0750。
+# - A2A 只走 infer 的本机 UDS（IRIS_KHALA__A2A__SOCKET），不做鉴权、没有 bearer。
 [Unit]
 Description=irisOS khala 图谱 MCP 服务（用户级）
 

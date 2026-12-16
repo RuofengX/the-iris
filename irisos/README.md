@@ -34,7 +34,7 @@ irisOS 用 systemd 把各进程编排在一起：每个 crate 一个进程、一
 | `irisos/systemd/user/iris-khala.service` | `/usr/lib/systemd/user/iris-khala.service` | 用户服务（`systemd --user`） |
 | `irisos/systemd/user/iris-boxes.service` | `/usr/lib/systemd/user/iris-boxes.service` | 用户服务；依赖用户级 rootless `podman.socket` |
 | `irisos/sysusers/iris.conf` | `/usr/lib/sysusers.d/iris.conf` | 系统用户 `iris-infer` 与共享组 `iris-services`（不创建人类用户） |
-| `irisos/tmpfiles/iris.conf` | `/usr/lib/tmpfiles.d/iris.conf` | `/var/lib/iris`、`/var/lib/iris/credstore` 与跨 UID 共享目录 `/run/iris/sockets`（2775 setgid root:iris-services，组要可写） |
+| `irisos/tmpfiles/iris.conf` | `/usr/lib/tmpfiles.d/iris.conf` | `/var/lib/iris`、`/var/lib/iris/credstore` 与跨 UID 共享目录 `/run/iris/sockets`（3775 setgid root:iris-services，组要可写） |
 | `irisos/provision.sh` | `/usr/libexec/irisos/provision.sh` | 首次启动 provisioning（不自动执行，手动以 root 运行；把 irisos.toml 渲染成 systemd 配置） |
 | `irisos/render-config.py` | `/usr/libexec/irisos/render-config.py` | 把 `irisos.toml` 渲染成各单元 `10-config.conf` 与 irish profile 脚本 |
 | `irisos.toml`（仓库根，gitignore） | `/usr/libexec/irisos/irisos.toml`（构建时剥离 `api_key`） | 部署配置唯一来源 |
@@ -45,7 +45,7 @@ irisOS 用 systemd 把各进程编排在一起：每个 crate 一个进程、一
 - **服务形态**：二进制直接放 `/usr/bin`，随 OS 镜像原子升级/回滚，不在构建期嵌套 `podman pull/build`。`infer` 是系统服务；`skill`、`khala`、`boxes` 是主用户 `iris` 的 `systemd --user` 服务（配合 linger）；`irish` 不是常驻服务，而是登录 shell。
 - **配置来源是 `irisos.toml`，运行时仍是环境变量**：每个 crate 仍只读自己的 `IRIS_<CRATE>__<键>` 环境变量；`irisos.toml` 由 `irisos/render-config.py` 翻译成 systemd drop-in（模块默认值仍写在单元 `Environment=` 里，drop-in 覆盖它）。uid 可以用符号 `"root"`/`"primary"`/`"breakglass"`/`"infer"`，渲染时按本机实际 uid 替换。`provider.api_key` 永远不会写进生成的 drop-in 或镜像，只用于本地测试 VM 注入和 `provision.sh --api-key-file`。改配置 = 改 `irisos.toml` 后重跑 `provision.sh --config-file <path>`（或重烘镜像）。完整变量表见 [`docs/design/config.md`](../docs/design/config.md)。
 - **本机 A2A 入口**：`infer` 的公开本机入口是 UDS `/run/iris/sockets/infer.sock`（0660，共享组 `iris-services`）。`irish`（默认）、`khala`（`IRIS_KHALA__A2A__SOCKET`）与任何本机程序都走它；infer 只在本机 UDS 上服务、不做鉴权，也不监听网络；唯一的密钥就是 provider API key。
-- **密钥隔离**：只有 `iris-infer.service` 持有上游 provider API key，通过 systemd encrypted credential 注入：`LoadCredentialEncrypted=iris-infer-api-key:/var/lib/iris/credstore/iris-infer-api-key`，并设 `Environment=IRIS_API_KEY_FILE=%d/iris-infer-api-key`。密文放 `/var/lib/iris/credstore/`（0600 root:root；`/var` 不随 rollback 回滚）。`irish`、`khala`、`skill`、`boxes` 都不持有 provider key；它们之间的本机 A2A 也不需要任何 token（见上一条）。
+- **密钥隔离**：只有 `iris-infer.service` 持有上游 provider API key（注意 infer 可被 `iris-services` 组用户请求启动任意 stdio MCP 子进程，这些子进程与 infer 同 uid，可读其 `$CREDENTIALS_DIRECTORY`；「独占」指不配置给其他服务/客户端），通过 systemd encrypted credential 注入：`LoadCredentialEncrypted=iris-infer-api-key:/var/lib/iris/credstore/iris-infer-api-key`，并设 `Environment=IRIS_API_KEY_FILE=%d/iris-infer-api-key`。密文放 `/var/lib/iris/credstore/`（0600 root:root；`/var` 不随 rollback 回滚）。`irish`、`khala`、`skill`、`boxes` 都不持有 provider key；它们之间的本机 A2A 也不需要任何 token（见上一条）。
 - **默认 shell**：`iris` 与 `root` 的登录 shell 都是 `/usr/bin/irish`（含串口登录），且 `/etc/shells` 包含它；break-glass 管理员 `iris-admin` 保留 `/bin/bash` 作为退路。按决策，`irish` 必须自身 shell 化并兼容登录 shell，**不使用 bash 分发包装器**。
 - **人类用户不进镜像**：`iris` 与 `iris-admin` 由首次启动 `provision.sh` 创建（避免 `/etc/passwd` 合并/UID 漂移）；系统用户 `iris-infer` 用 `sysusers.d`（静态系统用户，便于稳定 UID 与 `/var/lib/iris-infer` 持久状态，未用 `DynamicUser=`）；`iris-infer.service` 的 `StateDirectory=/var/lib/iris-infer`、`RuntimeDirectory=/run/iris-infer` 由 systemd 管理。
 - **bootc 约定**：镜像构建期只 `systemctl enable iris-infer.service`（以及 `sshd.service`），不 `start`；用户单元在 provisioning 中启用；最后执行 `bootc container lint`；不在构建期 `chcon`（SELinux 标签由 bootc 按策略生成）。不设 `iris-kargs.service` oneshot 服务，也不再用内核启动参数传配置（配置来自 `irisos.toml`）。
@@ -76,7 +76,7 @@ cp irisos.example.toml irisos.toml
 ```
 
 - 构建镜像时，`.agents/skills/irisos-build`（或手动 `irisos/render-config.py --config irisos.toml --strip-secrets irisos/dist/irisos.toml`）会校验它并生成**不含 `api_key`** 的副本，Containerfile 把这个副本装进 `/usr/libexec/irisos/irisos.toml`。
-- 本地测试 VM：`irisos/dist/vm/boot.sh` 读取 `provider.api_key` 写成 `vm-api-key.txt`，同时把剥离 `api_key` 的 `vm-config.toml` 送进 VM；VM 里的 `provision.sh --config-file /root/irisos.toml` 先安装无密钥副本，再渲染所有 systemd drop-in，并用 `systemd-creds encrypt` 注入 key。
+- 本地测试 VM：本地脚本（`irisos/dist/vm/boot.sh`，不入库）读取 `provider.api_key` 写成 `vm-api-key.txt`，同时把剥离 `api_key` 的 `vm-config.toml` 送进 VM；VM 里的 `provision.sh --config-file /root/irisos.toml` 先安装无密钥副本，再渲染所有 systemd drop-in，并用 `systemd-creds encrypt` 注入 key。
 - 没有 `irisos.toml` 时 `provision.sh` 退回单元内置默认配置；镜像构建则在 `COPY dist/irisos.toml` 这一步要求先由构建 skill 生成。密钥不进 git、镜像、staging 包或二进制。
 
 **glibc/架构风险**：nix devShell 产出的动态链接二进制使用 nix 的 glibc/动态库，可能无法在 Fedora bootc 45 上运行。`Containerfile` 安装 `patchelf`，按构建容器架构（`uname -m`）把五个二进制的解释器与 RPATH 改回系统路径：x86_64 用 `/lib64/ld-linux-x86-64.so.2`，aarch64 用 `/lib64/ld-linux-aarch64.so.1`，其他架构构建直接报错；RPATH 统一 `/lib64:/usr/lib64`（2026-12-16 在 Fedora 45 容器里验证 x86_64 可运行）。
@@ -129,7 +129,7 @@ sudo /usr/libexec/irisos/provision.sh
 4. 创建/修正 break-glass 管理员 `iris-admin`（shell `/bin/bash`，加入 `wheel` 组，作为退路）；root 的登录 shell 也设为 `/usr/bin/irish`。
 5. 可选安装 SSH 公钥（`--ssh-key-file`）。
 6. 删掉旧版（bearer token 接线）留下的文件：`/etc/iris/a2a-token`、`/etc/iris/a2a.env`、`/etc/iris/boxes.env`、`/etc/profile.d/iris-a2a.sh`、`/var/lib/iris/credstore/iris-infer-client-iris`（存在才删，幂等）。
-7. 如果有 `irisos.toml`：把无密钥副本保存到 `/etc/irisos/irisos.toml`，用 `/usr/libexec/irisos/render-config.py` 按本机实际 uid 渲染 `/etc/systemd/system/iris-infer.service.d/10-config.conf`、`/etc/systemd/user/iris-{boxes,skill,khala}.service.d/10-config.conf` 与 `/etc/profile.d/60-iris-irish.sh`；同时写 `10-user-manager.conf`（依赖 `user@<uid>.service`）。
+7. 如果有 `irisos.toml`：把无密钥副本保存到 `/etc/irisos/irisos.toml`，用 `/usr/libexec/irisos/render-config.py` 按本机实际 uid 渲染 `/etc/systemd/system/iris-infer.service.d/10-config.conf`、`/etc/systemd/user/iris-{boxes,skill,khala}.service.d/10-config.conf` 与 `/etc/profile.d/60-iris-irish.sh`；同时写 `10-user-manager.conf`（依赖 `user@<uid>.service`）；如果源配置里填了 `provider.api_key`，用它写 systemd 加密凭证（不落明文、不打印）。
 8. 在 `systemctl --user enable --now` 之前完成用户 drop-in（若使用 `irisos.toml` 则第 7 步已写 `10-config.conf`，详见 §4.1）。
 9. 开启 `loginctl enable-linger iris`，启动 `user@<uid>.service`，以 `iris` 执行 `systemctl --user daemon-reload`（读到第 7/8 步的 drop-in），然后启用 `podman.socket`、`iris-skill.service`、`iris-khala.service`、`iris-boxes.service` 并立即启动。
 10. 注入 API key：如果 `--api-key-file` 未提供且 credstore 已有密文则保留并重启 `iris-infer.service`；否则在交互终端提示输入（不回显）或提示手动命令；成功写入后 `chmod 0600` 并重启 `iris-infer.service`（此时第 7 步的 drop-in 已 reload）。
@@ -178,10 +178,8 @@ sudo /usr/libexec/irisos/provision.sh
 | 项 | 值 |
 | --- | --- |
 | 共享组 | `iris-services`（`irisos/sysusers/iris.conf` 创建；`provision.sh` 把 `iris` 与 `iris-infer` 都加入） |
-| 共享目录 | `/run/iris/sockets`（`tmpfiles.d` 与 `provision.sh` 创建为 2775 setgid root:iris-services；组可写才允许组内服务自己在里面创建套接字，setgid 让新建套接字继承属组 `iris-services`） |
+| 共享目录 | `/run/iris/sockets`（`tmpfiles.d` 与 `provision.sh` 创建为 3775 setgid root:iris-services；组可写才允许组内服务自己在里面创建套接字，setgid 让新建套接字继承属组 `iris-services`） |
 | 套接字权限 | 固定 `0660`；属组由共享目录 `/run/iris/sockets` 的 setgid 继承 `iris-services`。没有 mode/group 配置项 |
-| 共享组 | `iris-services`（`irisos/sysusers/iris.conf` 创建；`provision.sh` 把 `iris` 与 `iris-infer` 都加入） |
-| 共享目录 | `/run/iris/sockets`（`tmpfiles.d` 与 `provision.sh` 创建为 2775 setgid root:iris-services） |
 
 各单元里现在只保留路径类配置：
 
@@ -192,28 +190,28 @@ sudo /usr/libexec/irisos/provision.sh
   `IRIS_KHALA__NODE_SOCKET_DIR=/run/iris/sockets/khala-nodes`、`IRIS_KHALA__A2A__SOCKET=/run/iris/sockets/infer.sock`。
 
 跨 UID 的连接权限靠目录/套接字权限：`iris-infer` 直接连 `boxes` / `skill` / `khala` 的 UDS；
-`khala-nodes` 目录 `0710` 组内可穿过但不可列目录。`boxes` 租户授权仍由 `IRIS_BOXES__TENANTS`
+`khala-nodes` 目录 `2710` 组内可穿过但不可列目录。`boxes` 租户授权仍由 `IRIS_BOXES__TENANTS`
 （`irisos.toml` 的 `[boxes.tenants.<名>]`）渲染，旧的 `10-tenants.conf` 仅在无配置时兜底。
 
 ## 5. 改配置
 
 部署配置的唯一来源是 `irisos.toml`（字段全集示例见 `irisos.example.toml`）。没有启动参数，也不从 `/proc/cmdline` 读取配置。
 
-- **改配置**：编辑 `irisos.toml`，然后重跑：
+- **改配置**：编辑 `irisos.toml`（`provider.api_key` 可直接写在里面，provision 会读入内存写入加密凭证，不会落盘或打印），然后重跑：
 
   ```sh
   sudo /usr/libexec/irisos/provision.sh --config-file /path/to/irisos.toml
   ```
 
-  脚本会重新安装无密钥副本、渲染 `10-config.conf` 与 `60-iris-irish.sh`，并重载/重启服务。要永久固化在镜像里，重新用 `.agents/skills/irisos-build` 构建镜像。
-- **uid 授权**：在 `irisos.toml` 的 `[[infer.clients]].uids` 与 `[boxes.tenants.<名>].uids` 里写数字或符号 uid，重跑 provision 即可；不要手改 `10-config.conf`（下次 provision 会覆盖）。
+  脚本会重新安装无密钥副本、渲染 `10-config.conf` 与 `60-iris-irish.sh`，并重载/重启 `iris-infer` 与 `iris-boxes/skill/khala` 用户服务。没有 `irisos.toml` 时，旧的 `10-tenants.conf` 仍可兜底 boxes 授权；`20-local-client.conf` 不再生成并会被删除。要永久固化在镜像里，重新用 `.agents/skills/irisos-build` 构建镜像。
+- **uid 授权**：在 `irisos.toml` 的 `[boxes.tenants.<名>].uids` 里写数字或符号 uid，重跑 provision 即可；不要手改 `10-config.conf`（下次 provision 会覆盖）。infer 的 UDS 不做鉴权。
 - **`irish` 没有单元**：其配置由 `[irish]` 渲染到 `/etc/profile.d/60-iris-irish.sh`；新登录 shell 生效，或手动 `source` 该文件。
 - **不要**把密钥写进单元或生成的 drop-in（见 §6）；`irisos.toml` 里的 `provider.api_key` 只在本地测试 VM 脚本和 provision 加密凭证时使用。
 - 变量表见 [`docs/design/config.md`](../docs/design/config.md)。
 ## 6. 密钥注入与轮换
 
 原则：provider API key 只给 `iris-infer.service`；不进镜像、不进 `Environment=`、不进日志。
-这是现在唯一的 token：本机客户端之间的 A2A 走 UDS 按 uid 认证（见 §4.1），既不生成也不落盘。
+这是现在唯一的密钥：infer 只监听本机 UDS、免鉴权（见 §4.1），客户端没有任何 token。
 
 密文位置：`/var/lib/iris/credstore/iris-infer-api-key`（`root:root`，`0600`；目录 `0700`）。放 `/var` 是因为 `bootc rollback` 不回滚 `/var`。
 
@@ -252,7 +250,7 @@ sudo systemctl restart iris-infer.service
 - `systemd-creds encrypt` 默认 `--with-key=auto`：有 TPM2 且 `/var/lib/systemd` 在持久介质时同时绑定 TPM2 与 host key；无 TPM2 但有持久 `/var` 时使用 `/var/lib/systemd/credential.secret` 的 host key；两者都不可用（例如某些容器/临时 root 环境）会失败。重装系统或更换硬件后需要重新注入密钥。
 - `iris-infer.service` 通过 `LoadCredentialEncrypted=` 把密文解密为 `$CREDENTIALS_DIRECTORY/iris-infer-api-key`，并设 `Environment=IRIS_API_KEY_FILE=%d/iris-infer-api-key`。应用应读取 `IRIS_API_KEY_FILE` 或 `$CREDENTIALS_DIRECTORY/iris-infer-api-key`。
 - 密钥不走配置：`Provider::api_key` 的查找顺序是 `api_key_file` → `IRIS_API_KEY_FILE` → `$CREDENTIALS_DIRECTORY/iris-infer-api-key` → `api_key_env` 指名的环境变量（保留给本地开发）。
-- 当前只有一个 credential `iris-infer-api-key`（客户端已经没有任何 token 或凭证；本机 A2A 走 UDS 按 uid 认证，见 §4.1）。多个命名 provider 各自需要独立密钥的部署方案尚未实现（需要与 infer worker 对齐 credential 名称与配置字段）。
+- 当前只有一个 credential `iris-infer-api-key`（客户端已经没有任何 token 或凭证；infer 只监听本机 UDS、免鉴权，见 §4.1）。多个命名 provider 各自需要独立密钥的部署方案尚未实现（需要与 infer worker 对齐 credential 名称与配置字段）。
 - 不要把密钥放到 `SetCredential=`、`Environment=` 或镜像层。
 
 ## 7. 升级与回滚
@@ -293,7 +291,7 @@ sudo systemctl restart iris-infer.service
 | scp/sftp | `scp <本地文件> iris@<主机>:~/ && ssh iris@<主机> 'ls ~'`、`sftp iris@<主机>` | 文件传输正常，sftp 非交互模式可用 |
 | break-glass | `ssh iris-admin@<主机>`（或控制台登录）、`sudo -i` | `iris-admin` 得到 bash；`sudo` 正常；`sudo -i` 进入 root 的登录 shell `/usr/bin/irish` |
 | su/sudo | `su - iris -c 'echo $SHELL'`、`sudo -i` | 走对应账户的 passwd shell：`iris` 与 `root` 为 `/usr/bin/irish`，`iris-admin` 为 `/bin/bash` |
-| 配置 | `systemctl cat iris-infer.service`、`systemctl --user cat iris-khala.service iris-skill.service iris-boxes.service`、`cat /etc/systemd/user/iris-boxes.service.d/10-tenants.conf` | 各单元里能看到自己的 `Environment=`（`IRIS_*__*`）；infer 的 `systemctl cat` 里看得到 `10-user-manager.conf` 与 `20-local-client.conf`（`CLIENTS` 带 `uids`）；用户 drop-in 里有 `IRIS_BOXES__TENANTS`；没有 `/etc/iris/*.toml` 之类配置文件 |
+| 配置 | `systemctl cat iris-infer.service`、`systemctl --user cat iris-khala.service iris-skill.service iris-boxes.service` | 各单元里能看到自己的 `Environment=`（`IRIS_*__*`）与 irisos.toml 渲染的 `10-config.conf`；infer 的 `systemctl cat` 里看得到 `10-user-manager.conf`；没有 `/etc/iris/*.toml` 之类配置文件 |
 | 旧版文件已清 | `ls /etc/iris /etc/profile.d/iris-a2a.sh /var/lib/iris/credstore/iris-infer-client-iris` | 均不存在（重跑 provision 后）；`systemctl --user show iris-boxes.service -p Environment` 里有 `IRIS_BOXES__TENANTS` |
 
 说明：
@@ -308,7 +306,7 @@ sudo systemctl restart iris-infer.service
 ### 配置契约
 
 - 每个 crate 一个进程，只从自己的环境变量读配置：`IRIS_<CRATE>__<键>`，层级用双下划线，列表/映射用 JSON 文本。部署配置的唯一来源是仓库根 `irisos.toml`（镜像内是剥离 `api_key` 的副本 `/usr/libexec/irisos/irisos.toml`）；`provision.sh` 用 `render-config.py` 把它渲染成各服务的 `/etc/systemd/.../10-config.conf` 与 irish 的 `/etc/profile.d/60-iris-irish.sh`。没有 cmdline，crate 没有 `--config`。完整变量表见 [`docs/design/config.md`](../docs/design/config.md)。
-- 单元里的 `Environment=` 只是模块默认值，`irisos.toml` 渲染的 `10-config.conf` 覆盖它；没有 `irisos.toml` 时 `provision.sh` 退回旧的内置 drop-in（`20-local-client.conf`、`10-tenants.conf`）。
+- 单元里的 `Environment=` 只是模块默认值，`irisos.toml` 渲染的 `10-config.conf` 覆盖它；没有 `irisos.toml` 时只保留 boxes 的兜底 `10-tenants.conf`；`20-local-client.conf` 已删除。
 - `Provider::api_key` 顺序：`IRIS_INFER__PROVIDER__API_KEY_FILE` → `IRIS_API_KEY_FILE` → `$CREDENTIALS_DIRECTORY/iris-infer-api-key` → `IRIS_INFER__PROVIDER__API_KEY_ENV` 指名的环境变量。`infer` 单元用 `Environment=IRIS_API_KEY_FILE=%d/iris-infer-api-key`。
 - `core::tool::McpServer` 支持 stdio 与 streamable HTTP；`boxes`、`skill`、`khala` 都提供 stdio 代理（`boxes mcp --tenant <id>`、`skill mcp`、`khala mcp`/`khala node-mcp`）。infer 不设 MCP 白名单或入口形状限制：调用者按请求在 A2A metadata 的 `iris.mcp` 里给任意 stdio/HTTP MCP；也可用 `IRIS_INFER__DEFAULT_MCP` 配所有智能体默认加载的 MCP。
 
@@ -335,7 +333,7 @@ sudo systemctl restart iris-infer.service
 
 - CLI：`khala serve`（单元里给出）、`khala mcp [--endpoint read|write] [--socket <path>]`、`khala node-mcp --socket <path>`。
 - 配置变量：`IRIS_KHALA__SOCKET`、`DB_DIR`、`SOCKET_DIR`、`NODE_SOCKET_DIR`、`RETRIES`、`A2A__SOCKET`（infer 的本机 UDS，默认 `/run/iris/sockets/infer.sock`）。khala 只走 UDS，没有 card_url/bearer 配置。
-- 套接字权限固定：控制端点 `0660`，节点目录 `0710`、节点套接字 `0660`；没有 mode/group 配置项。
+- 套接字权限固定：控制端点 `0660`，节点目录 `2710`、节点套接字 `0660`；没有 mode/group 配置项。
 
 ### `boxes`
 
@@ -364,7 +362,7 @@ sudo systemctl restart iris-infer.service
 | `irish` 登录 shell 场景未在 bootc 主机验证 | getty/sshd、scp/sftp、脚本、非 TTY 需上机实测 | 已 shell 化（brush）：普通命令直接执行，行首 `:`/`::` 走 A2A 聊天；libvirt VM 验证过 `irish -c` 与 `irish -p '你好'` |
 | 凭证读取已实现 | `Provider::api_key` 按 `api_key_file` → `IRIS_API_KEY_FILE` → `$CREDENTIALS_DIRECTORY/iris-infer-api-key` → `api_key_env` 顺序找密钥 | 已实现并有单测；infer 从 `IRIS_API_KEY_FILE` / `$CREDENTIALS_DIRECTORY/iris-infer-api-key` 读密钥 |
 | `khala` 已改为 A2A 交给 infer | 图存储改 SQLite 三库；只需 `IRIS_KHALA__A2A__SOCKET` 走 UDS（无 token） | 已实现并有单测；libvirt VM 用真实模型端点跑过 A2A 链路 |
-| `iris-infer` 系统服务与用户级 MCP 端点互通 | `ProtectHome=yes` 隐藏 `/home`、`/root`、`/run/user`，infer 读不到用户家目录与 `$XDG_RUNTIME_DIR` 下的 socket | 已建跨 UID 通道：共享组 `iris-services` + `/run/iris/sockets`（2775 setgid），各服务单元配 `SOCKET_DIR` 等路径（套接字权限固定 0660、属组由 setgid 目录继承，见 §4.2）；infer 的本机 A2A 入口 `infer.sock` 也在同一目录；工具由调用者在请求 metadata 的 `iris.mcp` 里按请求提供（irish 每轮按引导符给 `boxes` 或当前 shell MCP），智能体配置不挂固定 MCP |
+| `iris-infer` 系统服务与用户级 MCP 端点互通 | `ProtectHome=yes` 隐藏 `/home`、`/root`、`/run/user`，infer 读不到用户家目录与 `$XDG_RUNTIME_DIR` 下的 socket | 已建跨 UID 通道：共享组 `iris-services` + `/run/iris/sockets`（3775 setgid），各服务单元配 `SOCKET_DIR` 等路径（套接字权限固定 0660、属组由 setgid 目录继承，见 §4.2）；infer 的本机 A2A 入口 `infer.sock` 也在同一目录；工具由调用者在请求 metadata 的 `iris.mcp` 里按请求提供（irish 每轮按引导符给 `boxes` 或当前 shell MCP），智能体配置不挂固定 MCP |
 | `/etc/passwd` 与 rollback | 人类用户在 provisioning 创建于 `/etc/passwd`；rollback 可能回退 `/etc` 改动（shell、用户、`/etc/shells`、两个 drop-in 目录 `/etc/systemd/system/iris-infer.service.d/` 与 `/etc/systemd/user/iris-boxes.service.d/`） | `/var` 中的密钥和 linger 不受影响；升级/回滚后重跑 `provision.sh` 并核对。不要在镜像里创建人类用户 |
 | 单元配置与升级覆盖 | bootc 升级会原子更新 `/usr` 里的单元文件，直接改过的 `Environment=` 会被新镜像的默认值覆盖 | 机器本地改配置用 `systemctl edit` / `systemctl --user edit` 写 drop-in（在 `/etc` 下，不受 `/usr` 更新覆盖）；升级后核对 `systemctl cat` |
 | 二进制 glibc/架构不匹配 | nix devShell 产物在 Fedora bootc 45 上可能无法启动 | `Containerfile` 安装 `patchelf`，按构建容器架构（x86_64 或 aarch64）把五个二进制的解释器与 RPATH 改回系统路径，其他架构构建报错；2026-12-16 在 Fedora 45 容器里验证 x86_64 可运行；aarch64 与 bootc 主机未验证 |
@@ -382,11 +380,11 @@ sudo systemctl restart iris-infer.service
 静态校验记录（标「本次重跑」的是文档修订时重新执行过的）：
 
 - 配置来源：仓库根 `irisos.toml`（gitignore）由 `irisos/render-config.py` 校验并渲染为 `/etc/systemd/.../10-config.conf` 与 `/etc/profile.d/60-iris-irish.sh`；镜像里烘焙的是剥离 `api_key` 的副本；没有内核启动参数。
-- 单元变量对表（本次重跑）：单元与 drop-in 里的 `IRIS_*__*` 以 `docs/design/config.md` 为变量表；infer 已收窄到只监听本机 UDS、免鉴权，不再有 `LISTEN`/`CLIENTS`/`MCP_COMMANDS`/`MCP_URLS`/`TASK_MCP_COMMANDS`/`NODE_SOCKET_DIR` 配置，也不再有 `SOCKET_MODE`/`SOCKET_GROUP` 这类可调项。
+- 单元变量对表（本次重跑）：单元与 drop-in 里的 `IRIS_*__*` 以 `docs/design/config.md` 为变量表；infer 已收窄到只监听本机 UDS、免鉴权，不再有 `LISTEN`/`CLIENTS`/`MCP_COMMANDS`/`MCP_URLS`/`TASK_MCP_COMMANDS` 配置；各模块不再有 `SOCKET_MODE`/`SOCKET_GROUP`/`NODE_SOCKET_MODE`/`NODE_SOCKET_GROUP` 这类可调项。
 - shell（本次重跑）：`bash -n irisos/provision.sh` 通过。渲染器单元测试见 `python3 -m unittest discover -s irisos/tests`。
 - systemd unit：四单元里的 JSON（`IRIS_INFER__AGENTS`）与渲染出的 `10-config.conf` 由渲染器测试覆盖。
 - sysusers（本次重跑）：在临时 root 中用 `systemd-sysusers --root=<temp>` 应用 `irisos/sysusers/iris.conf`，退出码 0，创建 `iris-services` 组（验证环境 GID 999）与 `iris-infer` 用户/组（UID/GID 998，home `/var/lib/iris-infer`，`iris-services` 成员包含 `iris-infer`）。
-- tmpfiles：之前记录过 `irisos/tmpfiles/iris.conf` 能被 `systemd-tmpfiles` 解析并创建 `/var/lib/iris`（0755）与 `/var/lib/iris/credstore`（0700）；后来新增的 `/run/iris/sockets` 行本次环境没有 `systemd-tmpfiles`，未复核。本次把它改成 2775 setgid（root:iris-services，`d /run/iris/sockets 2775 root iris-services -`），与 `provision.sh` 对齐：套接字由 `iris` / `iris-infer` 在该目录里自己创建，0755 时绑不上，setgid 让 `irish` 在本机 socket 上创建的套接字属组为 `iris-services`。仍待上机用 `ls -ld /run/iris/sockets` 复核。
+- tmpfiles：之前记录过 `irisos/tmpfiles/iris.conf` 能被 `systemd-tmpfiles` 解析并创建 `/var/lib/iris`（0755）与 `/var/lib/iris/credstore`（0700）；后来新增的 `/run/iris/sockets` 行本次环境没有 `systemd-tmpfiles`，未复核。本次把它改成 3775 setgid（root:iris-services，`d /run/iris/sockets 3775 root iris-services -`），与 `provision.sh` 对齐：套接字由 `iris` / `iris-infer` 在该目录里自己创建，0755 时绑不上，setgid 让 `irish` 在本机 socket 上创建的套接字属组为 `iris-services`。仍待上机用 `ls -ld /run/iris/sockets` 复核。
 - Containerfile：人工核对指令序列、COPY 源路径、enable 与 lint 顺序；没有用容器构建器解析或执行。本次删掉了 `config/irisos.toml` 与 `kargs/10-iris.toml` 的 COPY/安装，剩下的 COPY 源（`dist/*`、`render-config.py`、`dist/irisos.toml`、四个单元、`sysusers/iris.conf`、`tmpfiles/iris.conf`、`provision.sh`）都由构建 skill 或仓库提供（`dist/irisos.toml` 需先运行 skill 生成）。没有新增 YAML 文件。
 
 明确未验证（不能声称已验证）：

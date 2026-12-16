@@ -31,7 +31,7 @@
 | 证据与验证 | `experience_verifications` 表（追加式），`corroboration_count`/`refutation_count`；`refute` 把状态置 `disputed` | 只追加不删除；检索按相关性、置信度、时效与反驳数综合排序。 |
 | 入站脱敏 | 未做 | 服务端还不对入站文本做脱敏；写入前由调用方自己负责。 |
 | 角色与权限 | `Actor`（外部写端点等同 `system`，节点作用域凭据绑定 `(agent, node, attempt)`，带 agent 的发起者永远拿不到 system 权限） | 已有“哪些写入由谁发起”的边界；图内智能体只有 `id`/`role`/`card_url`。 |
-| MCP 服务 | 读端点（只注册查询工具）、写端点（图编辑/运行控制/经验与方法写入）、节点作用域端点（`submit`/`fail`/`cancel`）；`khala serve` 持守护进程，`khala mcp [--endpoint read\|write]` 做 stdio 代理 | 读写工具已经分端点；套接字默认权限 `0660`，跨 UID 可配 `socket_dir`/`socket_group`。 |
+| MCP 服务 | 读端点（只注册查询工具）、写端点（图编辑/运行控制/经验与方法写入）、节点作用域端点（`submit`/`fail`/`cancel`）；`khala serve` 持守护进程，`khala mcp [--endpoint read\|write]` 做 stdio 代理 | 读写工具已经分端点；套接字默认权限 `0660`，跨 UID 可配 `socket_dir`（权限固定 0660）。 |
 | 存储 | `[khala].db_dir` 下的三个独立 SQLite 库：`graphs.db`、`experiences.db`、`methods.db`（`rusqlite` / `tokio_rusqlite`） | 数据库是唯一真源（不再有 `graph.toml`/`log.jsonl`/`nodes/*.jsonl`）；经验库用 FTS5 加中文 bigram 展开做全文检索。 |
 | 方法图 | `crates/khala/src/store/method.rs`（`methods.db`）；`create_method`/`add_method_node`/`link_method_nodes`/`update_method_status`，读端点 `list_methods`/`get_method`/`search_methods` | 可复用的方法图模板：待定项之外新增的模块，与运行图分开存放。 |
 

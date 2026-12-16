@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use serde::Deserialize;
 use thiserror::Error;
 
-pub use core::config::{expand_home, parse_octal_mode};
+pub use core::config::expand_home;
 
 /// 环境变量前缀。
 const PREFIX: &str = "IRIS_SKILL__";
@@ -212,11 +212,13 @@ impl Config {
 
     /// 生效的套接字路径：`socket_dir` 非空时替换目录，保留 `socket` 的文件名。
     pub fn socket_path(&self) -> PathBuf {
-        core::config::socket_path(
-            &self.socket.to_string_lossy(),
-            &self.socket_dir,
-            "skill.sock",
-        )
+        let socket = self.socket.to_string_lossy();
+        let base = if socket.trim().is_empty() {
+            DEFAULT_SOCKET
+        } else {
+            socket.as_ref()
+        };
+        core::config::socket_path(base, &self.socket_dir, "skill.sock")
     }
 
     /// 第一个可写根（按配置顺序）。
@@ -232,9 +234,7 @@ impl Config {
 #[serde(default)]
 struct RawConfig {
     socket: Option<String>,
-    #[serde(default, deserialize_with = "core::config::deserialize_opt_mode")]
     socket_dir: Option<String>,
-    #[serde(default, deserialize_with = "core::config::deserialize_opt_text")]
     db: Option<String>,
     include_nested: Option<bool>,
     cache_ttl_ms: Option<u64>,
@@ -263,9 +263,7 @@ mod tests {
     /// 每个测试可能设置的变量；测试开始与结束都清掉。
     const KEYS: &[&str] = &[
         "IRIS_SKILL__SOCKET",
-        "IRIS_SKILL__SOCKET_MODE",
         "IRIS_SKILL__SOCKET_DIR",
-        "IRIS_SKILL__SOCKET_GROUP",
         "IRIS_SKILL__DB",
         "IRIS_SKILL__ROOTS",
         "IRIS_SKILL__INCLUDE_NESTED",
@@ -430,10 +428,7 @@ mod tests {
 
         // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
         unsafe {
-            std::env::set_var("IRIS_SKILL__SOCKET_PATH", "~/.agents/skill.sock");
-            if "IRIS_SKILL__" == "IRIS_SKILL__" {
-                std::env::set_var("IRIS_SKILL__SOCKET", "~/.agents/skill.sock");
-            }
+            std::env::set_var("IRIS_SKILL__SOCKET", "~/.agents/skill.sock");
             std::env::set_var("IRIS_SKILL__SOCKET_DIR", "/run/iris/sockets");
         }
         let config = Config::load().unwrap();

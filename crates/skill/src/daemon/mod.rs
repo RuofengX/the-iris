@@ -6,8 +6,8 @@
 //! dangerous：MCP 客户端 --stdio--> skill mcp --endpoint dangerous --Unix 套接字--> skill serve
 //! ```
 //!
-//! - `serve` 监听 Unix 域套接字（默认权限 0660，可用 `socket_mode`/
-//!   `socket_dir`/`socket_group` 配置）：读端点路径就是 `socket`，写端点与
+//! - `serve` 监听 Unix 域套接字（权限固定 0660，可用 `socket_dir`
+//!   换目录）：读端点路径就是 `socket`，写端点与
 //!   dangerous 端点分别追加 `.write` 与 `.dangerous`（同 khala）。读端点只
 //!   注册读工具；写端点加创建/改写工具；`skill_delete` 只在 dangerous 端点
 //!   （默认不绑定，见配置 `dangerous`）。每个连接起一个 rmcp 会话任务，

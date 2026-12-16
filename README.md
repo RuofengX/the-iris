@@ -44,7 +44,7 @@ crates/
 | `boxes` | `IRIS_BOXES__` | `IRIS_BOXES__SOCKET_PATH`、`IRIS_BOXES__TENANTS` |
 
 - 层级用双下划线连接；列表/映射用一个环境变量装 JSON 文本。
-- 密钥不是配置：环境变量里只放 `api_key_env` / `token_env` 之类变量名或凭证名。
+- 密钥不是配置：环境变量里只放 `api_key_env` / `api_key_file` 之类变量名或凭证名。
 - `core` 不再有共享的大配置结构；各 crate 自己定义自己的配置。
 
 ## 构建与测试

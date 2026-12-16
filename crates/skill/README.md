@@ -65,8 +65,6 @@ skill mcp [--endpoint read|write|dangerous] [--socket <path>]
 | --- | --- | --- |
 | `IRIS_SKILL__SOCKET` | 读端点套接字；写端点是它加 `.write`，dangerous 端点是加 `.dangerous` | `~/.agents/skill.sock` |
 | `IRIS_SKILL__SOCKET_DIR` | 非空时只替换套接字目录、保留原文件名 | 空 |
-| `IRIS_SKILL__SOCKET_MODE` | 套接字权限（八进制） | `0660` |
-| `IRIS_SKILL__SOCKET_GROUP` | 套接字属组（组名或 gid） | 空 |
 | `IRIS_SKILL__DB` | SQLite 索引库 | `~/.agents/skill.db` |
 | `IRIS_SKILL__ROOTS` | 扫描根，JSON 数组（见下） | 内置常见根 |
 | `IRIS_SKILL__INCLUDE_NESTED` | 默认是否列出嵌套技能 | `false` |

@@ -22,7 +22,7 @@
   `api_key_env`；环境变量里只放名字，不放密钥值。infer 只监听本机 UDS、
   不做鉴权，其它本机客户端不需要 token。
 - **套接字权限不配置**：套接字固定 `0660`，属组继承父目录的 setgid 组；
-  irish 本机 MCP 的共享专用目录是 `0710+setgid`、回退目录 `0700`、回退套接字
+  irish 本机 MCP 的共享专用目录是 `2710+setgid`、回退目录 `0700`、回退套接字
   `0600`。不存在 `socket_mode` / `socket_group` 之类配置。
 
 ## 各进程的环境变量
@@ -62,6 +62,12 @@ infer 只提供本机 Unix 域套接字入口（`http://localhost` 卡片路由�
 - **不设白名单、不做入口形状限制**：调用者可以提供任意 stdio 或 HTTP MCP
   服务（`command`/`args`/`env`/`cwd`/`url`/`headers`/`authorization`/`timeout_secs`
   都按 `McpConfig` 传给 `core::McpServer`）。infer 是对本机开放的推理进程。
+  唯一的例外是凭据边界：`McpConfig.env` 仍拒绝 `LD_*`、`IRIS_API_KEY_FILE`、
+  `CREDENTIALS_DIRECTORY`、`IRIS_INFER__*` 这类键，避免子进程直接继承 infer 的密钥环境。
+- **信任模型**：infer 的 UDS 免鉴权，能连上它的本机用户（irisOS 里是 `iris-services`
+  组成员）可以让 infer 以 `iris-infer` 身份启动任意 stdio MCP 命令；这些子进程与
+  infer 同 uid，能看到 `$CREDENTIALS_DIRECTORY` 里的 provider key。因此「provider key
+  只给 infer 独占」指不给其它服务和客户端配置，不等于对能连 infer 的本机用户保密。
 - 有效工具 = 智能体默认 MCP 工具 + 自调用工具（`allow_self` 时）+ 本次请求提供的
   `iris.mcp` 工具，直接合并。
 - 自调用子任务使用新的 `contextId`；父任务 id 必须存在，否则报 `invalid_params`。
@@ -97,7 +103,7 @@ infer 只提供本机 Unix 域套接字入口（`http://localhost` 卡片路由�
   `irish mcp --socket <socket>` 的 stdio MCP 配置；命令输出与模型文字按时间顺序
   印在同一个终端。
 - 本机 MCP 每次启动在 `HOST__SOCKET_DIR` 下建随机专用子目录与随机套接字名
-  （`<dir>/irish-<随机>/<随机>.sock`）：专用目录 `0710+setgid`、套接字 `0660`；
+  （`<dir>/irish-<随机>/<随机>.sock`）：专用目录 `2710+setgid`、套接字 `0660`；
   回退目录 `$XDG_RUNTIME_DIR/iris` 或临时目录收紧为 `0700` / `0600`。drop 时删除
   套接字与本次专用目录。
 

@@ -20,7 +20,7 @@ MCP 客户端 --stdio--> boxes mcp --tenant <id>
 ```
 
 - `boxes serve`：守护进程，监听 Unix 域套接字（默认权限 `0660`，可用
-  `IRIS_BOXES__SOCKET_MODE`/`IRIS_BOXES__SOCKET_DIR`/`IRIS_BOXES__SOCKET_GROUP` 配置），按租户懒创建
+  `IRIS_BOXES__SOCKET_DIR` 配置（权限固定 0660）），按租户懒创建
   容器，定时回收空闲容器，启动时按标签对账清理孤儿容器。
 - `boxes mcp --tenant <id>`：stdio 代理。连接先向守护进程发送租户前言，守护
   进程校验租户 id、并按连接方的 Unix peer credentials（`SO_PEERCRED`）校验它
@@ -75,8 +75,6 @@ boxes）还要在 `IRIS_BOXES__TENANTS` 里写出对端 uid，否则连接会被
 | --- | --- | --- |
 | `IRIS_BOXES__SOCKET_PATH` | 套接字路径（`~` 展开） | `~/.agents/boxes.sock` |
 | `IRIS_BOXES__SOCKET_DIR` | 非空时只替换套接字目录、保留原文件名 | 空 |
-| `IRIS_BOXES__SOCKET_MODE` | 套接字权限（八进制） | `0660` |
-| `IRIS_BOXES__SOCKET_GROUP` | 套接字属组（组名或 gid） | 空 |
 | `IRIS_BOXES__PODMAN_SOCKET` | Podman 的 Docker 兼容 API 地址（`unix://...` 或绝对路径） | 由 `XDG_RUNTIME_DIR` / uid 推导 |
 | `IRIS_BOXES__PODMAN_TIMEOUT_SECS` | bollard 请求（含连接）超时，秒；`0` 表示不限 | `0` |
 | `IRIS_BOXES__IMAGE` | 租户容器镜像 | `docker.io/library/debian:12-slim` |
@@ -311,8 +309,8 @@ cargo test -p boxes --test podman -- --nocapture
    清理容器，内存中的会话表丢失。
 10. **Podman API 兼容性**：默认单测只用 mock；真实 Podman 的 exec 流、`userns=keep-id`
     与网络模式需在目标 Podman/bootc 上跑 `#[ignore]` 集成测试确认。
-11. **传输与鉴权**：只提供本地 Unix 套接字（默认 0660，可配 `IRIS_BOXES__SOCKET_MODE`/
-    `IRIS_BOXES__SOCKET_DIR`/`IRIS_BOXES__SOCKET_GROUP` 用于跨 UID 接入）+ stdio 代理，没有 Streamable
+11. **传输与鉴权**：只提供本地 Unix 套接字（固定 0660，可配 `IRIS_BOXES__SOCKET_DIR`
+    用于跨 UID 接入）+ stdio 代理，没有 Streamable
     HTTP、多用户鉴权或 OAuth；连接前言的租户绑定是内部协议，不是外部公开协议。
     跨 UID 接入还要在 `IRIS_BOXES__TENANTS` 里显式授权对方的 uid，套接字权限
     本身不放宽租户访问。

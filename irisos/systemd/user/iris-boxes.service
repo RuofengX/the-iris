@@ -1,5 +1,21 @@
 # irisOS boxes 沙盒 MCP 服务（用户级）。
+#
+# 运行在 iris 用户的 systemd --user 下，需要 loginctl enable-linger iris。
+# 镜像构建期无法 systemctl --user enable，由首次启动 provisioning 执行。
+#
+# 依赖 iris 用户的 rootless podman.socket（/usr/lib/systemd/user/podman.socket，
+# socket 路径 $XDG_RUNTIME_DIR/podman/podman.sock）；provisioning 另外执行
+# systemctl --user enable --now podman.socket。
+#
+# 注意：boxes 需要 user namespace、newuidmap/newgidmap 与 rootless Podman，
+# 不要为它套用 NoNewPrivileges=yes、严格 ProtectSystem= 等会阻断 rootless podman
+# 的沙箱选项。
+#
 # 配置来自 irisos.toml 渲染的 10-config.conf；下面的 Environment= 是默认值。
+# 只读自己的 IRIS_BOXES__*，不读配置文件、没有 --config；变量表见
+# docs/design/config.md。跨 UID 通道是 /run/iris/sockets 与共享组
+# iris-services（套接字固定 0660、属组继承 setgid）；租户授权
+# IRIS_BOXES__TENANTS 由 provision 在 enable --now 之前落盘。
 [Unit]
 Description=irisOS boxes 沙盒 MCP 服务（用户级）
 After=podman.socket

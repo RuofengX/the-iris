@@ -8,8 +8,7 @@
 //! - 环境变量解析的辅助（[`from_env`] / [`env_json`]）与 [`expand_home`]；
 //! - 凭据解析（[`read_credential_spec`] / [`env_non_empty`] /
 //!   [`resolve_credential`]）；
-//! - 套接字相关字段的解析（[`deserialize_mode`] / [`deserialize_text`] /
-//!   [`parse_octal_mode`] / [`resolve_group`] / [`socket_path`]）。
+//! - 套接字目录的解析（[`socket_path`]）。
 //!
 //! 没有配置文件、没有 `--config`、不读内核命令行，也不生成默认配置。没设的
 //! 环境变量用结构体里的默认值，不认识的变量忽略；列表与映射这类结构化值用
@@ -69,7 +68,7 @@ pub fn from_env<T: DeserializeOwned>(prefix: &str, json_keys: &[&str]) -> Result
         .map_err(|error| ConfigError::Figment(error.to_string()))
 }
 
-/// 读一个装 JSON 文本的环境变量（例如 `IRIS_INFER__CLIENTS`）。
+/// 读一个装 JSON 文本的环境变量（例如 `IRIS_INFER__AGENTS`）。
 ///
 /// 没设或只有空白时返回 `None`，调用方用默认值；设了但不是合法 JSON 时报错。
 pub fn env_json<T: DeserializeOwned>(name: &str) -> Result<Option<T>, ConfigError> {
@@ -385,111 +384,6 @@ fn timed_http(timeout: Duration) -> Option<rig_reqwest::ReqwestClient> {
 /// 展开交给 `shellexpand::tilde`，不自己拆字符串。
 pub fn expand_home(path: &str) -> PathBuf {
     PathBuf::from(shellexpand::tilde(path).into_owned())
-}
-
-/// figment 会把环境变量里的 `0660` 解析成整数 660；按十进制文本还原成字符串，
-/// 后面 [`parse_octal_mode`] 再把它当八进制数字解析。
-pub fn deserialize_mode<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Value {
-        Text(String),
-        Number(u64),
-    }
-    match Value::deserialize(deserializer)? {
-        Value::Text(text) => Ok(text),
-        Value::Number(number) => Ok(number.to_string()),
-    }
-}
-
-/// [`deserialize_mode`] 的可空版本。
-pub fn deserialize_opt_mode<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Value {
-        Text(String),
-        Number(u64),
-    }
-    Ok(
-        Option::<Value>::deserialize(deserializer)?.map(|value| match value {
-            Value::Text(text) => text,
-            Value::Number(number) => number.to_string(),
-        }),
-    )
-}
-
-/// 纯数字（例如数字 gid）与 `true`/`false` 会被 figment 解析成对应类型；
-/// 这里按原文本还原成字符串，避免这些合法字符串值解析失败。
-pub fn deserialize_text<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Value {
-        Text(String),
-        Number(u64),
-        Bool(bool),
-    }
-    Ok(match Value::deserialize(deserializer)? {
-        Value::Text(text) => text,
-        Value::Number(number) => number.to_string(),
-        Value::Bool(flag) => flag.to_string(),
-    })
-}
-
-/// [`deserialize_text`] 的可空版本。
-pub fn deserialize_opt_text<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Value {
-        Text(String),
-        Number(u64),
-        Bool(bool),
-    }
-    Ok(
-        Option::<Value>::deserialize(deserializer)?.map(|value| match value {
-            Value::Text(text) => text,
-            Value::Number(number) => number.to_string(),
-            Value::Bool(flag) => flag.to_string(),
-        }),
-    )
-}
-
-/// 解析八进制权限字符串（`"0660"`、`"0o660"`、`"660"`）；非法返回 `None`。
-pub fn parse_octal_mode(raw: &str) -> Option<u32> {
-    let text = raw.trim();
-    let digits = text
-        .strip_prefix("0o")
-        .or_else(|| text.strip_prefix("0O"))
-        .unwrap_or(text);
-    if digits.is_empty() || !digits.bytes().all(|byte| (b'0'..=b'7').contains(&byte)) {
-        return None;
-    }
-    u32::from_str_radix(digits, 8)
-        .ok()
-        .filter(|mode| *mode <= 0o7777)
-}
-
-/// 解析组名或数字 gid；空名字或找不到组时返回 `None`。
-pub fn resolve_group(name: &str) -> Option<u32> {
-    let name = name.trim();
-    if name.is_empty() {
-        return None;
-    }
-    if let Ok(gid) = name.parse::<u32>() {
-        return Some(gid);
-    }
-    uzers::get_group_by_name(name).map(|group| group.gid())
 }
 
 /// 生效的 Unix 套接字路径：`directory` 非空时替换目录、保留 `base` 的文件名；

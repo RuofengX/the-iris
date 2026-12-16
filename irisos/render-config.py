@@ -285,7 +285,6 @@ def render_env(data, uid_map, primary_user):
     return envs
 
 
-SYSTEMD_QUOTE = str.maketrans({})
 DROPINS = {
     "infer": "etc/systemd/system/iris-infer.service.d/10-config.conf",
     "boxes": "etc/systemd/user/iris-boxes.service.d/10-config.conf",
@@ -295,7 +294,8 @@ DROPINS = {
 
 
 def _systemd_quote(value):
-    value = str(value)
+    # systemd 会对 Environment= 做说明符展开（%d、%i 等），字面 % 要写成 %%。
+    value = str(value).replace("%", "%%")
     if "'" not in value and "\n" not in value:
         return f"'{value}'"
     escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")

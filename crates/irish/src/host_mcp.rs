@@ -282,7 +282,15 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     builder.recursive(true).mode(0o700);
     match builder.create(dir) {
         Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let meta = std::fs::symlink_metadata(dir)?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("回退目录已存在但不是普通目录: {}", dir.display()),
+                ));
+            }
+        }
         Err(error) => return Err(error),
     }
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))

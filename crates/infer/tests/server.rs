@@ -246,9 +246,9 @@ async fn 任务_history_不返回敏感_mcp_metadata() {
         "history 不应带凭据: {encoded}"
     );
     assert!(
-        task.history.as_ref().is_some_and(|history| history
-            .iter()
-            .any(|message| message.text() == Some("你好".to_string()))),
+        task.history
+            .as_ref()
+            .is_some_and(|history| history.iter().any(|message| message.text() == Some("你好"))),
         "用户消息仍应保留"
     );
 }

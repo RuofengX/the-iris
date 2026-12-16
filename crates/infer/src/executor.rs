@@ -295,8 +295,18 @@ async fn run_task(
     context.push(RigMessage::user(prompt)).await;
 
     // 本次任务的有效工具：智能体默认 MCP 与自调用工具，加上调用者按请求提供的
-    // 任意 stdio / HTTP MCP 工具。
-    let tools = effective_tools(&ctx, &base_tools).await?;
+    // 任意 stdio / HTTP MCP 工具。建连/列工具阶段也受取消控制，避免调用者提供
+    // 不响应的 MCP 时任务卡住且占用会话键。
+    let tools = tokio::select! {
+        tools = effective_tools(&ctx, &base_tools) => tools?,
+        _ = cancel.cancelled() => {
+            send(
+                &sender,
+                status_update(&task_id, &context_id, TaskState::Canceled, None, None),
+            );
+            return Ok(());
+        }
+    };
 
     let mut scope = TaskScope::new()
         .task_id(task_id.clone())
@@ -597,7 +607,15 @@ fn task_snapshot(ctx: &ExecutorContext) -> StreamResponse {
 }
 
 /// 不随任务记录返回给客户端的 metadata 键：按任务 MCP 配置与凭据相关字段。
-const SENSITIVE_METADATA_KEYS: &[&str] = &[META_MCP, "authorization", "headers", "secret", "token"];
+const SENSITIVE_METADATA_KEYS: &[&str] = &[
+    META_MCP,
+    "authorization",
+    "headers",
+    "secret",
+    "token",
+    "khala.node_mcp",
+    "khala.graph_token",
+];
 
 /// 清掉任务记录里的敏感 metadata：顶层、history 每条消息与状态消息。
 pub(crate) fn sanitize_task(task: &mut Task) {

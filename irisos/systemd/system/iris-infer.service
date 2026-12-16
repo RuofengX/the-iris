@@ -33,6 +33,7 @@ LoadCredentialEncrypted=iris-infer-api-key:/var/lib/iris/credstore/iris-infer-ap
 Environment=IRIS_API_KEY_FILE=%d/iris-infer-api-key
 
 # 本机 UDS 入口：A2A 只走这里；套接字固定 0660，属组继承共享目录 setgid。
+# ProtectSystem=strict 下 /run 默认只读，必须显式放行套接字目录。
 Environment=IRIS_INFER__SOCKET=/run/iris/sockets/infer.sock
 Environment=IRIS_INFER__DB=/var/lib/iris-infer/infer.db
 Environment=IRIS_INFER__PROVIDER__MODEL=deepseek-chat
@@ -50,6 +51,7 @@ TimeoutStopSec=15
 # RestrictAddressFamilies=，避免 glibc DNS 解析依赖的 AF_NETLINK 被误伤。
 NoNewPrivileges=yes
 ProtectSystem=strict
+ReadWritePaths=/run/iris/sockets
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes

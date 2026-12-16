@@ -25,7 +25,7 @@ use rig_core::completion::message::ToolName;
 use rig_core::tool::{DynamicTool, ToolContext, ToolExecutionError, ToolOutput};
 use rig_rmcp::{McpCallToolResult, McpConnection, McpMeta, mcp_result_output};
 use rmcp::model::{CallToolRequestParams, CallToolResponse};
-use rmcp::service::{RunningService, ServerSink, Service};
+use rmcp::service::{RunningService, Service};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
 use rmcp::{RoleClient, ServiceExt};
@@ -242,13 +242,13 @@ impl McpServer {
                 server: self.name.clone(),
                 message: error.to_string(),
             })?;
-        let peer = self.connection.peer().clone();
+        let connection = self.connection.clone();
 
         tools
             .into_iter()
             .map(|tool| {
                 let definition = tool.definition().clone();
-                self.dynamic_tool(definition, prefix, peer.clone())
+                self.dynamic_tool(definition, prefix, connection.clone())
             })
             .collect()
     }
@@ -262,7 +262,7 @@ impl McpServer {
         &self,
         definition: rmcp::model::Tool,
         prefix: bool,
-        peer: ServerSink,
+        connection: McpConnection,
     ) -> Result<DynamicTool, McpError> {
         let local = if prefix {
             format!("{}__{}", self.name, definition.name)
@@ -280,13 +280,13 @@ impl McpServer {
         let output_schema = definition.output_schema.is_some();
         let tool_name = definition.name.to_string();
         let timeout = self.timeout;
-        let liveness_peer = peer.clone();
+        let liveness_connection = connection.clone();
         Ok(DynamicTool::new_with_context(
             name,
             description,
             parameters,
             move |context: &mut ToolContext, args: Value| {
-                let peer = peer.clone();
+                let connection = connection.clone();
                 let tool_name = tool_name.clone();
                 Box::pin(async move {
                     let arguments = match args {
@@ -302,6 +302,7 @@ impl McpServer {
                     let mut params = CallToolRequestParams::new(tool_name.clone());
                     params.arguments = arguments;
                     params.meta = meta;
+                    let peer = connection.peer();
                     let response = match timeout {
                         Some(limit) => {
                             match tokio::time::timeout(limit, peer.call_tool_once(params)).await {
@@ -350,7 +351,7 @@ impl McpServer {
             },
         )
         .with_annotations(annotations)
-        .with_liveness(move || !liveness_peer.is_transport_closed()))
+        .with_liveness(move || !liveness_connection.is_closed()))
     }
 
     /// 关闭连接。
@@ -755,6 +756,21 @@ mod tests {
 
         mcp.shutdown().await;
         let _ = server.cancel().await;
+    }
+
+    #[tokio::test]
+    async fn 丢弃服务器句柄后工具仍可调用() {
+        let (_server, client) = pair().await;
+        let tools = {
+            let mcp = McpServer::attach(client, "fixture");
+            mcp.tools(false).await.unwrap()
+        };
+        let echo = tools
+            .iter()
+            .find(|tool| tool.name().as_str() == "echo")
+            .expect("要有 echo 工具");
+        let output = echo.run(json!({"text": "仍活着"})).await.unwrap();
+        assert_eq!(output.as_text(), Some("回声: 仍活着"));
     }
 
     #[tokio::test]

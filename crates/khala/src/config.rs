@@ -106,7 +106,12 @@ impl KhalaConfig {
     /// 生效的控制端点套接字路径：`socket_dir` 非空时替换目录，保留 `socket`
     /// 的文件名；否则沿用 `socket`；都展开 `~`。
     pub fn control_socket_path(&self) -> PathBuf {
-        core::config::socket_path(&self.socket, &self.socket_dir, "khala.sock")
+        let base = if self.socket.trim().is_empty() {
+            "~/.agents/khala.sock"
+        } else {
+            self.socket.as_str()
+        };
+        core::config::socket_path(base, &self.socket_dir, "khala.sock")
     }
 }
 

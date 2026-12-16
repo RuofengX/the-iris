@@ -100,7 +100,7 @@ IRIS_KHALA__SOCKET_DIR=/run/iris/sockets
 IRIS_KHALA__NODE_SOCKET_DIR=/run/iris/sockets/khala-nodes
 ```
 
-控制端点套接字固定 `0660`，节点套接字固定 `0660`、目录固定 `0710`（组内可穿过但不可列目录），属组继承共享目录的 setgid 组；没有 mode/group 配置项。
+控制端点套接字固定 `0660`，节点套接字固定 `0660`、目录固定 `2710`（组内可穿过但不可列目录），属组继承共享目录的 setgid 组；没有 mode/group 配置项。
 
 注意 Unix 套接字路径总长要小于约 108 字节（节点套接字的文件名是 32 个十六进制字符的
 随机 token 加 `.sock`），目录不要太深。
@@ -384,7 +384,7 @@ khala 不设规模或并发上限：图数量、节点数、上下文条目数�
 ### 准备
 
 ```sh
-# 1) 配置：用环境变量给出 card_url 与凭据来源
+# 1) 配置：用环境变量给出 infer 的本机 UDS
 export IRIS_KHALA__A2A__SOCKET=/run/iris/sockets/infer.sock
 
 # 2) 启动守护进程
@@ -499,10 +499,10 @@ khala serve
 
 以下步骤描述真实模型跑图的方式（本节不发起真实模型请求）：
 
-1. 配置好 `IRIS_KHALA__A2A__*`（infer 卡片地址与 bearer token）与 infer 的 `IRIS_INFER__AGENTS`；启动 `infer serve` 与 `khala serve`。
+1. 配置好 `IRIS_KHALA__A2A__SOCKET`（infer 的本机 UDS）与 infer 的 `IRIS_INFER__AGENTS`；启动 `infer serve` 与 `khala serve`。
 2. 写端点 `create_graph` 建图；返回的 `<id>` 只交给需要编辑图的客户端。
 3. 启动推进：`run_graph`，或 `step_graph` 先只跑 `goal` 节点。`goal` 绑定 `planner`，输入就是目标文本；planner 的模型与可用工具由 `infer` 侧该智能体的配置决定。
-4. 节点尝试期间，infer 会按任务 metadata 起 `khala node-mcp --socket <path>`，把 `submit`/`fail`/`cancel` 三个工具给模型。模型提交后节点转 `done`，下游才会解锁。planner 也可以通过写端点的 MCP 工具（如果 infer 给它配了 `khala-write`）加节点、连边、写条目。
+4. 节点尝试期间，infer 会按任务 metadata 起 `khala node-mcp --socket <path>`，把 `submit`/`fail`/`cancel` 三个工具给模型。模型提交后节点转 `done`，下游才会解锁。planner 也可以通过写端点的 MCP 工具（如果请求 metadata 的 `iris.mcp` 或 `IRIS_INFER__DEFAULT_MCP` 里配了 `khala-write`）加节点、连边、写条目。
 5. 用 `graph_ready`、`graph_stats`、`graph_tree`、`graph_log` 观察进度与节点关系。
 6. 所有节点完成后由外部写端点走 `accept_graph` → `finish_graph`。
 
@@ -522,7 +522,7 @@ khala serve
 - **`配置不合法: ...`**：环境变量解析失败（布尔/数字格式错，或 JSON 字段不合法）；修复后重启。
 - **`khala 配置不合法：...`**：配置解析失败（如 `IRIS_KHALA__RETRIES` 不是数字）。
 - **A2A 连接失败**：确认 `IRIS_KHALA__A2A__SOCKET` 指向 infer 的 UDS 且文件存在。
-- **获取 AgentCard 失败**：infer 没启动、地址写错，或 bearer token 不对。`khala serve` 自身仍能启动，只是节点尝试会失败（节点标 `failed`，`note` 含原因；显式配了 `IRIS_KHALA__RETRIES` 时会重试）。
+- **获取 AgentCard 失败**：infer 没启动，或 `IRIS_KHALA__A2A__SOCKET` 指向的 UDS 不存在。`khala serve` 自身仍能启动，只是节点尝试会失败（节点标 `failed`，`note` 含原因；显式配了 `IRIS_KHALA__RETRIES` 时会重试）。
 - **A2A 任务未完成**：infer 返回了非 `completed` 终态，`note` 里有 state 与说明；取消时节点标 `cancelled`。
 - **环境变量覆盖不生效**：确认前缀是 `IRIS_KHALA__`、层级用双下划线 `__`、名称为大写。
 
