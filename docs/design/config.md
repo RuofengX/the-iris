@@ -60,30 +60,40 @@
 | `IRIS_INFER__DB` | 会话库（SQLite） | `~/.local/share/iris/infer.db` |
 | `IRIS_INFER__CLIENTS` | 客户端凭据，JSON 数组：`[{"name":"iris","token_file":"iris-infer-client-iris","uids":[1000]}]`；`token_file`/`token_env` 与 `uids` 至少有一个，带 `uids` 的客户端可用 UDS 连接，peer uid（`SO_PEERCRED`）命中即视为该客户端主体 | `[]` |
 | `IRIS_INFER__AGENTS` | 智能体，JSON 数组（见下） | `[]` |
-| `IRIS_INFER__MCP_COMMANDS` | 允许调用者从 metadata 的 `iris.mcp` 按请求启动的 stdio MCP 程序（程序名或绝对路径），JSON 数组；命中的命令按调用者给的 `args`、`env`、`cwd`、`prefix_tools`、`timeout_secs` 启动；空数组禁用 stdio 调用者 MCP | `["boxes","/usr/bin/boxes","irish","/usr/bin/irish"]` |
-| `IRIS_INFER__MCP_URLS` | 允许调用者从 metadata 的 `iris.mcp` 连接的 HTTP MCP 地址前缀（如 `http://127.0.0.1:9000`），JSON 数组；`headers`、`authorization`、`timeout_secs` 由调用者定；空数组禁用 HTTP 调用者 MCP | `[]` |
-| `IRIS_INFER__TASK_MCP_COMMANDS` | 允许以 khala 节点代理形状启动的程序（程序名或绝对路径），JSON 数组；只接受 `node-mcp --socket <节点套接字目录>/<名字>.sock`，不收额外参数、`env`、`cwd`、单次调用超时与 HTTP | `["khala","/usr/bin/khala"]` |
+| `IRIS_INFER__MCP_COMMANDS` | 允许调用者从 metadata 的 `iris.mcp` 按请求启动的 stdio MCP 程序（程序名或绝对路径），JSON 数组；只支持固定入口形状：`boxes` 只能是 `mcp --tenant <租户>`（env 只允许 `IRIS_BOXES__SOCKET_PATH` 指向 `HOST_SOCKET_DIR/boxes.sock`），`irish` 只能是 `mcp --socket` 指向 `HOST_SOCKET_DIR` 下 `irish-*` 子目录里的 `*.sock`（允许后代路径，不收 env）；不收 `cwd`、`timeout_secs` 与其它参数；空数组禁用 stdio 调用者 MCP | `["boxes","/usr/bin/boxes","irish","/usr/bin/irish"]` |
+| `IRIS_INFER__MCP_URLS` | 允许调用者从 metadata 的 `iris.mcp` 连接的 HTTP MCP 地址白名单（JSON），按 `url::Url` 解析规范化后的 scheme/host/port 与路径段前缀匹配（如 `http://127.0.0.1:9000/mcp`）；拒绝 `..`、编码斜杠/点段、用户信息与非 http/https；客户端不跟随重定向；`headers`、`authorization`、`timeout_secs` 由调用者定；空数组禁用 HTTP 调用者 MCP | `[]` |
+| `IRIS_INFER__HOST_SOCKET_DIR` | 允许一般调用者 stdio MCP 使用的本机套接字目录（boxes 的 `boxes.sock` 与 irish 在 `irish-*` 子目录里的本机 MCP `*.sock`，`~` 展开）；留空则不接受一般调用者 stdio MCP | `/run/iris/sockets` |
+| `IRIS_INFER__TERMINAL_TASK_LIMIT` | 每个（主体, 智能体）任务存储保留的终态任务条数；`0` 表示不回收（只是任务记录保留策略，不是推理步数/上下文上限） | `256` |
+| `IRIS_INFER__TASK_MCP_COMMANDS` | 允许以 khala 节点代理形状启动的程序（程序名或绝对路径），JSON 数组；只接受 `node-mcp --socket <节点套接字目录>/<名字>.sock`，不收额外参数、`env`、`cwd`、单次调用超时与 HTTP；子任务（带 `iris.parent_task_id`）不能使用 | `["khala","/usr/bin/khala"]` |
 | `IRIS_INFER__NODE_SOCKET_DIR` | khala 节点代理允许连接的节点套接字目录（khala 的 `node_socket_dir`，`~` 展开）；留空则不接受节点作用域 MCP | 空 |
 
 `agents` 里每个元素：`id`、`name`、`description`、`version`、`model`、`system_prompt`、
 `temperature`、`allow_self`、`default`。智能体配置不挂固定 MCP（没有 `mcp` 字段）：
-infer 是纯推理服务，工具由调用者按请求提供。
+infer 是纯推理服务，工具由调用者按请求提供。`allow_self` 需要每个主体都有 bearer
+token：只有 `uids` 的主体构造不出自调用工具，开启 `allow_self` 时启动会明确报错
+（不再静默少工具）。
 
 按任务 MCP（请求 metadata 的 `iris.mcp`，值是 `McpConfig` JSON 数组）的总体规则：
 
-- 两路校验：一般调用者 MCP（stdio 命令在 `IRIS_INFER__MCP_COMMANDS` 里，`args`/`env`/
-  `cwd`/`prefix_tools`/`timeout_secs` 由调用者定；HTTP 的 `url` 前缀在
-  `IRIS_INFER__MCP_URLS` 里，`headers`/`authorization`/`timeout_secs` 由调用者定）
-  与 khala 节点代理形状（命令在 `IRIS_INFER__TASK_MCP_COMMANDS` 里，且只能是
+- 两路校验：一般调用者 MCP（stdio 命令在 `IRIS_INFER__MCP_COMMANDS` 里，只接受
+  `boxes` 与 `irish` 的固定入口形状；HTTP 的 `url` 必须命中
+  `IRIS_INFER__MCP_URLS` 的 scheme/host/port 与路径段前缀）与 khala 节点代理形状
+  （命令在 `IRIS_INFER__TASK_MCP_COMMANDS` 里，且只能是
   `node-mcp --socket <节点套接字目录>/<名字>.sock`，`env` 为空，不收 `cwd`、超时与
-  HTTP）。命令不在白名单或 URL 不在白名单时明确报错。凭据不进消息、
-  `Task.history`、`Task.metadata` 与日志。
-- 请求带 `iris.mcp` 时，任务只拿这些 MCP 的工具，不继承智能体基础工具。
-- 自调用子任务（`iris.parent_task_id` 非空）只能拿父任务有的工具；父任务是带
-  `iris.mcp` 的任务时子任务同样拿不到节点工具。父任务必须存在且属于当前主体，否则
-  报 `invalid_params`。
+  HTTP）。stdio 两路都拒绝 `cwd` 与单次调用超时。命令不在白名单或 URL 不在白名单
+  时明确报错。凭据不进消息、`Task.history`、`Task.metadata` 与日志：infer 交付与
+  存储任务时清除 `iris.mcp` 以及 `authorization`/`headers`/`secret`/`token` 这类
+  敏感 metadata（顶层与 `history` 每条消息）。
+- 请求带 `iris.mcp` 时，任务只拿这些 MCP 的工具，不继承智能体基础工具；节点作用域
+  MCP 套接字绑定到首个认领它的活动任务，其它任务不能同时借用。
+- 自调用子任务（`iris.parent_task_id` 非空）只能拿父任务有的工具，子任务自带
+  `iris.mcp` 会直接报 `invalid_params`；父任务必须仍在服务端登记且属于当前主体
+  （任务结束后登记即清理，不能再用作父任务），否则报 `invalid_params`。
 - 其余普通任务拿智能体基础工具（配置里没有固定工具，通常为空）与它自己的自调用
   工具（`allow_self` 时按主体各一个，带那个主体自己的 token）。
+- stdio MCP 子进程不继承 infer 的环境变量：`env_clear` 后只保留 `PATH`/`HOME` 与
+  配置里显式允许的 MCP 环境变量，拒绝 `LD_*`、`IRIS_API_KEY_FILE`、
+  `CREDENTIALS_DIRECTORY`、`IRIS_INFER__*`。HTTP MCP 客户端不跟随重定向。
 
 ### khala（`crates/khala`）
 
@@ -97,7 +107,7 @@ infer 是纯推理服务，工具由调用者按请求提供。
 | `IRIS_KHALA__NODE_SOCKET_DIR` | 节点作用域套接字目录，空则 `<db_dir>/node-sockets` | 空 |
 | `IRIS_KHALA__NODE_SOCKET_MODE` | 节点套接字权限 | `0660` |
 | `IRIS_KHALA__NODE_SOCKET_GROUP` | 节点套接字属组 | 空 |
-| `IRIS_KHALA__NODE_SOCKET_DIR_MODE` | 节点套接字目录权限 | `0700` |
+| `IRIS_KHALA__NODE_SOCKET_DIR_MODE` | 节点套接字目录权限；跨 UID 用 `0710`：组内只能按已知具体路径穿过、不可列目录，避免枚举 attempt token | `0700` |
 | `IRIS_KHALA__A2A__CARD_URL` | infer 的 AgentCard 地址（可写 `http://localhost/agents/<id>`） | 空 |
 | `IRIS_KHALA__A2A__SOCKET` | infer 的 Unix 套接字路径；非空时 A2A 调用走 UDS、不需要 bearer token，`card_url` 仍用于取卡片（host 被忽略） | 空 |
 | `IRIS_KHALA__A2A__BEARER_TOKEN_ENV` | 从哪个环境变量读凭据 | 空 |

@@ -35,6 +35,10 @@ rmcp = { version = "3.12", default-features = false, features = [
     "transport-streamable-http-client-reqwest",
 ] }
 http = "1"
+# HTTP MCP 的 URL 按标准解析并规范化后再比白名单，不靠字符串前缀。
+url = "2"
+# infer 的任务存储包装器实现官方 TaskStore 的 async trait。
+async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 toml = "0.9"
 serde_json = "1"

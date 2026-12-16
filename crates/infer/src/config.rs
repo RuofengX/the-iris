@@ -60,13 +60,23 @@ pub struct Config {
     /// 允许调用者从请求 metadata 的 `iris.mcp` 启动的 MCP 程序（程序名或
     /// 绝对路径）。
     ///
-    /// 命中的命令按调用者给的 `args`、`env`、`prefix_tools` 以 stdio 启动，
-    /// 见 [`core::protocol::META_MCP`]；空列表表示不允许调用者提供 MCP。
+    /// 只支持固定入口形状：`boxes` 只接受 `mcp --tenant <租户>`（环境变量只允许
+    /// `IRIS_BOXES__SOCKET_PATH` 指向 [`Config::host_socket_dir`] 下的
+    /// `boxes.sock`），`irish` 只接受 `<host_socket_dir>` 下 `irish-*` 子目录里的
+    /// `mcp --socket <*.sock>` 且不收 env；不收 `cwd`、超时与其它参数。空列表
+    /// 表示不允许调用者 stdio MCP。
     pub mcp_commands: Vec<String>,
-    /// 允许调用者从请求 metadata 的 `iris.mcp` 连接的 HTTP MCP 地址
-    /// （URL 前缀，如 `http://127.0.0.1:9000`）；空列表表示不允许
-    /// HTTP MCP。
+    /// 允许调用者从请求 metadata 的 `iris.mcp` 连接的 HTTP MCP 地址白名单
+    /// （按解析规范化后的 scheme/host/port 与路径段前缀匹配，如
+    /// `http://127.0.0.1:9000/mcp`）；空列表表示不允许 HTTP MCP。
     pub mcp_urls: Vec<String>,
+    /// 允许一般调用者 stdio MCP 使用的本机套接字目录（boxes 的 `boxes.sock`
+    /// 与 irish 在 `irish-*` 子目录里的本机 MCP `*.sock`）；`~` 展开。留空表示
+    /// 不接受一般调用者 stdio MCP。默认适配 irisOS 的 `/run/iris/sockets`。
+    pub host_socket_dir: String,
+    /// 每个（主体, 智能体）任务存储保留多少条终态任务；`0` 表示不回收（默认
+    /// `256`）。只是任务记录保留策略，不是推理步数/上下文上限。
+    pub terminal_task_limit: usize,
     /// 允许以 khala 节点代理形状启动的程序（程序名或绝对路径）。
     ///
     /// 只允许它以 `node-mcp --socket <节点套接字目录>/<名字>.sock` 的形状
@@ -97,6 +107,8 @@ impl Default for Config {
                 "/usr/bin/irish".to_string(),
             ],
             mcp_urls: Vec::new(),
+            host_socket_dir: "/run/iris/sockets".to_string(),
+            terminal_task_limit: 256,
             task_mcp_commands: vec!["khala".to_string(), "/usr/bin/khala".to_string()],
             node_socket_dir: String::new(),
         }
@@ -231,6 +243,8 @@ mod tests {
         "IRIS_INFER__AGENTS",
         "IRIS_INFER__MCP_COMMANDS",
         "IRIS_INFER__MCP_URLS",
+        "IRIS_INFER__HOST_SOCKET_DIR",
+        "IRIS_INFER__TERMINAL_TASK_LIMIT",
         "IRIS_INFER__TASK_MCP_COMMANDS",
         "IRIS_INFER__NODE_SOCKET_DIR",
     ];
@@ -269,6 +283,8 @@ mod tests {
             ]
         );
         assert!(config.mcp_urls.is_empty(), "默认不接受的 HTTP MCP");
+        assert_eq!(config.host_socket_dir, "/run/iris/sockets");
+        assert_eq!(config.terminal_task_limit, 256);
         assert_eq!(
             config.task_mcp_commands,
             ["khala".to_string(), "/usr/bin/khala".to_string()]
@@ -305,6 +321,8 @@ mod tests {
             );
             std::env::set_var("IRIS_INFER__MCP_COMMANDS", r#"["boxes","/usr/bin/irish"]"#);
             std::env::set_var("IRIS_INFER__MCP_URLS", r#"["http://127.0.0.1:9000"]"#);
+            std::env::set_var("IRIS_INFER__HOST_SOCKET_DIR", "/tmp/sockets");
+            std::env::set_var("IRIS_INFER__TERMINAL_TASK_LIMIT", "7");
             std::env::set_var("IRIS_INFER__TASK_MCP_COMMANDS", r#"["khala"]"#);
             std::env::set_var("IRIS_INFER__NODE_SOCKET_DIR", "/run/iris/node-sockets");
         }
@@ -337,6 +355,8 @@ mod tests {
             ["boxes".to_string(), "/usr/bin/irish".to_string()]
         );
         assert_eq!(config.mcp_urls, ["http://127.0.0.1:9000".to_string()]);
+        assert_eq!(config.host_socket_dir, "/tmp/sockets");
+        assert_eq!(config.terminal_task_limit, 7);
         assert_eq!(config.task_mcp_commands, ["khala".to_string()]);
         assert_eq!(config.node_socket_dir, "/run/iris/node-sockets");
     }

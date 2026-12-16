@@ -2,7 +2,9 @@
 //!
 //! 每次节点尝试都会在 `node_socket_dir/<token>.sock` 上起一个只属于
 //! 本次尝试的 MCP 端点（socket 与目录权限默认 0660/0700，可配置；路径里带
-//! 随机 token）。端点只注册 `submit` / `fail` / `cancel` 三个工具，不接受
+//! 随机 token）。跨 UID 时目录用 `0710`：组内进程（如 iris-infer）可以按
+//! 已知的具体路径穿过并连接，但不能列目录枚举 attempt token。端点只注册
+//! `submit` / `fail` / `cancel` 三个工具，不接受
 //! graph、node 或 attempt 参数：服务端从连接上的 token 解析出作用域，并用
 //! `Actor::node(agent, role, node)` 写图。因此子代理或模型无法通过改参数把
 //! 结果写到父节点、别的节点、别的尝试或别的图。

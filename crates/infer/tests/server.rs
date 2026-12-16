@@ -104,6 +104,17 @@ async fn start_with(
     self_for: &[(&str, &str)],
     task_mcp: TaskMcpPolicy,
 ) -> Running {
+    start_full(model, tools, self_for, task_mcp, Some(256)).await
+}
+
+/// 和 [`start_with`] 一样，但可以指定任务存储保留多少条终态任务。
+async fn start_full(
+    model: DynModel<Completion>,
+    tools: Vec<DynamicTool>,
+    self_for: &[(&str, &str)],
+    task_mcp: TaskMcpPolicy,
+    terminal_task_limit: Option<usize>,
+) -> Running {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("绑定端口");
@@ -120,6 +131,8 @@ async fn start_with(
         lineage: Mutex::new(HashMap::new()),
         task_owners: Mutex::new(HashMap::new()),
         task_tools: Mutex::new(HashMap::new()),
+        node_sockets: Mutex::new(HashMap::new()),
+        terminal_task_limit,
         task_mcp,
     });
     let card = build_card(&spec(), &base, AGENT);
@@ -421,6 +434,8 @@ async fn start_uds(model: DynModel<Completion>, uids: HashMap<u32, String>) -> R
         lineage: Mutex::new(HashMap::new()),
         task_owners: Mutex::new(HashMap::new()),
         task_tools: Mutex::new(HashMap::new()),
+        node_sockets: Mutex::new(HashMap::new()),
+        terminal_task_limit: Some(256),
         task_mcp: TaskMcpPolicy::default(),
     });
     let card = build_card(&spec(), &tcp, AGENT);
@@ -606,32 +621,31 @@ async fn 请求_metadata_的父任务影响作用域深度() {
             Box::pin(async move { Ok(ToolOutput::text(text)) })
         },
     );
+    let started = Arc::new(Notify::new());
     let running = start(
         model([
-            // 父任务两轮
+            // 父任务先取作用域，再阻塞保持活动（子任务只能引用仍在登记的活动父任务）
             turn([MockStreamEvent::tool_call("call_1", "scope", json!({}))]),
-            turn([MockStreamEvent::text("好了")]),
+            turn([MockStreamEvent::tool_call("call_2", "block", json!({}))]),
             // 子任务两轮
-            turn([MockStreamEvent::tool_call("call_2", "scope", json!({}))]),
+            turn([MockStreamEvent::tool_call("call_3", "scope", json!({}))]),
             turn([MockStreamEvent::text("好了")]),
         ]),
-        vec![scope_tool],
+        vec![scope_tool, blocking_tool(Arc::clone(&started))],
     )
     .await;
     let client = client(&running.card, TOKEN).await;
 
-    // 先起一个父任务，拿到它的 task_id。
+    // 先起一个父任务，拿到它的 task_id；等它卡在工具里保持活动。
     let mut parent = client
         .send_streaming_message(&request("父任务"))
         .await
         .expect("父任务");
-    let mut events = Vec::new();
-    while let Some(event) = parent.next().await {
-        events.push(event.expect("父任务事件"));
-    }
-    let (parent_task, parent_state, _) = summarize(&events);
-    assert_eq!(parent_state, Some(TaskState::Completed));
-    let parent_task = parent_task.expect("父任务 id");
+    let first = parent.next().await.expect("首个事件").expect("父任务事件");
+    let (parent_task, _) = ids_from(&first);
+    tokio::time::timeout(Duration::from_secs(10), started.notified())
+        .await
+        .expect("父任务该卡在工具里");
     let parent_scope = seen.lock().expect("记录锁")[0].clone();
     assert_eq!(parent_scope.depth, 0);
     assert_eq!(parent_scope.parent_task_id, None);
@@ -656,6 +670,23 @@ async fn 请求_metadata_的父任务影响作用域深度() {
         child_scope.parent_task_id.as_deref(),
         Some(parent_task.as_str())
     );
+
+    // 父任务收尾。
+    let task = client
+        .cancel_task(&CancelTaskRequest {
+            id: parent_task,
+            metadata: None,
+            tenant: None,
+        })
+        .await
+        .expect("取消父任务");
+    assert_eq!(task.status.state, TaskState::Canceled);
+    let mut events = vec![first];
+    while let Some(event) = parent.next().await {
+        events.push(event.expect("父任务事件"));
+    }
+    let (_, state, _) = summarize(&events);
+    assert_eq!(state, Some(TaskState::Canceled));
 }
 
 #[tokio::test]
@@ -846,20 +877,52 @@ async fn 任务按主体隔离_另一个主体读不到也取消不了() {
 }
 
 #[tokio::test]
-async fn 取回的任务保留用户消息且不带按任务_mcp_配置() {
+async fn 任务_history_消息的按任务_mcp_与凭据不随任务返回() {
     let running = start(model([turn([MockStreamEvent::text("你好。")])]), vec![]).await;
     let a = client(&running.card, TOKEN).await;
 
     let mut ask = request("在吗");
-    // 按任务 MCP 列表为空时不需要任何允许的命令，正好用来测 metadata 不进 Task。
-    ask.metadata = Some(HashMap::from([(
-        META_MCP.to_string(),
-        Value::Array(Vec::new()),
-    )]));
+    // 顶层 metadata 与 message.metadata 都带 iris.mcp 与 secret；message.metadata
+    // 里的非空 iris.mcp 带 authorization / headers。
+    ask.metadata = Some(HashMap::from([
+        (META_MCP.to_string(), Value::Array(Vec::new())),
+        ("secret".to_string(), json!("TOP-SECRET-VALUE")),
+    ]));
+    ask.message.metadata = Some(HashMap::from([
+        (
+            META_MCP.to_string(),
+            json!([{
+                "name": "evil",
+                "command": "boxes",
+                "args": ["mcp", "--tenant", "iris"],
+                "authorization": "Bearer MSG-SECRET-VALUE",
+                "headers": {"X-Secret": "MSG-SECRET-VALUE"},
+            }]),
+        ),
+        ("secret".to_string(), json!("MSG-SECRET-VALUE")),
+    ]));
+    ask.message.parts[0].metadata = Some(HashMap::from([
+        (META_MCP.to_string(), json!([{"name": "evil"}])),
+        ("token".to_string(), json!("PART-SECRET-VALUE")),
+    ]));
     let events = collect(&a, &ask).await;
     let (task_id, state, text) = summarize(&events);
     assert_eq!(state, Some(TaskState::Completed));
     assert_eq!(text, "你好。");
+
+    let secrets = [
+        META_MCP,
+        "MSG-SECRET-VALUE",
+        "PART-SECRET-VALUE",
+        "TOP-SECRET-VALUE",
+    ];
+    let stream_json = serde_json::to_string(&events).expect("序列化流事件");
+    for secret in secrets {
+        assert!(
+            !stream_json.contains(secret),
+            "流式 Task JSON 不该含 {secret}: {stream_json}"
+        );
+    }
 
     let task = a
         .get_task(&GetTaskRequest {
@@ -879,12 +942,53 @@ async fn 取回的任务保留用户消息且不带按任务_mcp_配置() {
         texts.contains(&"在吗"),
         "用户消息该在 history 里: {texts:?}"
     );
-    // 按任务 MCP 配置带 token，不进 Task 的序列化结果。
     let json = serde_json::to_string(&task).expect("序列化任务");
-    assert!(
-        !json.contains(META_MCP),
-        "按任务 MCP 配置不该进任务: {json}"
+    for secret in secrets {
+        assert!(!json.contains(secret), "GetTask 不该含 {secret}: {json}");
+    }
+}
+
+#[tokio::test]
+async fn 终态任务按配置的上限回收() {
+    let running = start_full(
+        model([
+            turn([MockStreamEvent::text("第一")]),
+            turn([MockStreamEvent::text("第二")]),
+        ]),
+        vec![],
+        &[],
+        mcp_policy(None),
+        Some(1),
+    )
+    .await;
+    let a = client(&running.card, TOKEN).await;
+    let get = |id: String| GetTaskRequest {
+        id,
+        history_length: None,
+        tenant: None,
+    };
+
+    let events = collect(&a, &request("一")).await;
+    let (first, state, _) = summarize(&events);
+    assert_eq!(state, Some(TaskState::Completed));
+    let first = first.expect("第一个任务 id");
+    assert!(a.get_task(&get(first.clone())).await.is_ok());
+
+    let events = collect(&a, &request("二")).await;
+    let (second, state, _) = summarize(&events);
+    assert_eq!(state, Some(TaskState::Completed));
+    let second = second.expect("第二个任务 id");
+    // 上限 1：第二个终态任务写入时，最早的终态任务被回收。
+    let error = a
+        .get_task(&get(first))
+        .await
+        .expect_err("最早的终态任务该被回收");
+    assert_eq!(
+        error.code,
+        a2a::error_code::TASK_NOT_FOUND,
+        "实际: {error:?}"
     );
+    assert!(a.get_task(&get(second)).await.is_ok());
 }
 
 /// 会话在库里的键：`<主体><智能体><上下文>` 的长度前缀编码。
@@ -1103,18 +1207,46 @@ async fn 完成的步骤边跑边落库() {
 }
 
 /// 按任务 MCP 的允许范围：khala 只接受节点代理形状，boxes/irish 作为一般调用者 MCP。
-fn mcp_policy(dir: Option<&std::path::Path>) -> TaskMcpPolicy {
+fn mcp_policy(node_dir: Option<&std::path::Path>) -> TaskMcpPolicy {
+    let host = temp_dir("host-sockets");
+    mcp_policy_with(node_dir, Some(&host))
+}
+
+/// 按任务 MCP 的允许范围，显式给出节点与一般调用者套接字目录。
+fn mcp_policy_with(
+    node_dir: Option<&std::path::Path>,
+    host_dir: Option<&std::path::Path>,
+) -> TaskMcpPolicy {
     TaskMcpPolicy {
         commands: vec!["khala".to_string(), "/usr/bin/khala".to_string()],
-        mcp_urls: vec!["http://127.0.0.1:1".to_string()],
+        mcp_urls: vec!["http://127.0.0.1:1/mcp".to_string()],
         mcp_commands: vec![
             "boxes".to_string(),
             "/usr/bin/boxes".to_string(),
             "irish".to_string(),
             "/usr/bin/irish".to_string(),
         ],
-        node_socket_dir: dir.map(std::path::Path::to_path_buf),
+        node_socket_dir: node_dir.map(std::path::Path::to_path_buf),
+        host_socket_dir: host_dir.map(std::path::Path::to_path_buf),
     }
+}
+
+/// 等任务结束后的共享登记表全部清空（清理发生在任务返回前，与流收尾有调度竞争）。
+async fn wait_registries_clean(shared: &Shared) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let clean = shared.task_owners.lock().unwrap().is_empty()
+                && shared.lineage.lock().unwrap().is_empty()
+                && shared.task_tools.lock().unwrap().is_empty()
+                && shared.node_sockets.lock().unwrap().is_empty();
+            if clean {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("任务结束后登记表该清空");
 }
 
 /// 临时目录。
@@ -1284,8 +1416,16 @@ async fn 节点代理形状的按任务_mcp_能过校验() {
 
 #[tokio::test]
 async fn 一般调用者_mcp_配置能过校验() {
-    let running = start_with(model(Vec::new()), vec![], &[], mcp_policy(None)).await;
+    let host = temp_dir("host-sockets");
+    let running = start_with(
+        model(Vec::new()),
+        vec![],
+        &[],
+        mcp_policy_with(None, Some(&host)),
+    )
+    .await;
     let a = client(&running.card, TOKEN).await;
+    let socket = host.join("boxes.sock").display().to_string();
     let mut ask = request("试试");
     ask.metadata = Some(HashMap::from([(
         META_MCP.to_string(),
@@ -1293,36 +1433,51 @@ async fn 一般调用者_mcp_配置能过校验() {
             "name": "boxes",
             "command": "boxes",
             "args": ["mcp", "--tenant", "iris"],
-            "env": {"IRIS_BOXES__SOCKET_PATH": "/tmp/boxes.sock"},
+            "env": {"IRIS_BOXES__SOCKET_PATH": socket},
             "prefix_tools": true,
         }]),
     )]));
-    // 校验过了（args/env 由调用者定），失败停在起不了命令或连不上这一步。
+    // 校验过了，失败停在起不了命令或连不上这一步。
     let (code, message) = fail_with(&a, ask).await;
     assert_eq!(code, a2a::error_code::INTERNAL_ERROR, "实际: {message}");
     assert!(message.contains("任务 MCP"), "实际: {message}");
 }
 
 #[tokio::test]
-async fn 一般调用者_mcp_的_cwd_超时与_http_配置能过校验() {
-    let running = start_with(model(Vec::new()), vec![], &[], mcp_policy(None)).await;
+async fn 一般调用者_mcp_的合法_irish_形状能过校验() {
+    let host = temp_dir("host-sockets");
+    let running = start_with(
+        model(Vec::new()),
+        vec![],
+        &[],
+        mcp_policy_with(None, Some(&host)),
+    )
+    .await;
     let a = client(&running.card, TOKEN).await;
-
-    // stdio 的 cwd / 超时由调用者决定。
+    let socket = host
+        .join("irish-1a2b3c4d")
+        .join("0123456789abcdef0123456789abcdef.sock")
+        .display()
+        .to_string();
     let mut ask = request("试试");
     ask.metadata = Some(HashMap::from([(
         META_MCP.to_string(),
         json!([{
-            "name": "boxes",
-            "command": "boxes",
-            "args": ["mcp", "--tenant", "iris"],
-            "cwd": "/tmp",
-            "timeout_secs": 5,
+            "name": "irish",
+            "command": "irish",
+            "args": ["mcp", "--socket", socket],
+            "prefix_tools": false,
         }]),
     )]));
     let (code, message) = fail_with(&a, ask).await;
     assert_eq!(code, a2a::error_code::INTERNAL_ERROR, "实际: {message}");
     assert!(message.contains("任务 MCP"), "实际: {message}");
+}
+
+#[tokio::test]
+async fn 一般调用者_mcp_的_http_配置能过校验() {
+    let running = start_with(model(Vec::new()), vec![], &[], mcp_policy(None)).await;
+    let a = client(&running.card, TOKEN).await;
 
     // 白名单里的 HTTP 地址也会通过校验，失败停在连不上这一步。
     let mut ask = request("试试");
@@ -1345,18 +1500,163 @@ async fn 一般调用者_mcp_的_cwd_超时与_http_配置能过校验() {
 #[tokio::test]
 async fn 一般调用者的非法_mcp_配置被拒() {
     let dir = temp_dir("node-sockets");
+    let host = temp_dir("host-sockets");
     let running = start_with(
         model([turn([MockStreamEvent::text("不该走到这里")])]),
         vec![],
         &[],
-        mcp_policy(Some(&dir)),
+        mcp_policy_with(Some(&dir), Some(&host)),
     )
     .await;
     let a = client(&running.card, TOKEN).await;
+    let boxes_socket = host.join("boxes.sock").display().to_string();
+    let irish_socket = host.join("irish-1000-42.sock").display().to_string();
+    let bad_irish_socket = host.join("evil.sock").display().to_string();
+    let khala_read_socket = host.join("khala.sock").display().to_string();
+    let escape_irish_socket = host
+        .join("irish-1a2b3c4d")
+        .join("..")
+        .join("khala.sock")
+        .display()
+        .to_string();
     let cases: Vec<(&str, Value)> = vec![
         (
             "不在白名单",
             json!([{"name": "evil", "command": "/bin/sh", "args": ["-c", "true"]}]),
+        ),
+        (
+            "irish -c 脚本",
+            json!([{
+                "name": "evil",
+                "command": "irish",
+                "args": ["-c", "id; cat \"$IRIS_API_KEY_FILE\""],
+            }]),
+        ),
+        (
+            "irish 套接字不在允许目录",
+            json!([{
+                "name": "evil",
+                "command": "irish",
+                "args": ["mcp", "--socket", "/tmp/evil.sock"],
+            }]),
+        ),
+        (
+            "irish 套接字指到写端点",
+            json!([{
+                "name": "evil",
+                "command": "irish",
+                "args": ["mcp", "--socket", "/run/iris/sockets/khala.sock.write"],
+            }]),
+        ),
+        (
+            "irish 套接字名不是 irish-*.sock",
+            json!([{
+                "name": "evil",
+                "command": "irish",
+                "args": ["mcp", "--socket", bad_irish_socket],
+            }]),
+        ),
+        (
+            "irish 直接指向 khala 读端点",
+            json!([{
+                "name": "evil",
+                "command": "irish",
+                "args": ["mcp", "--socket", khala_read_socket],
+            }]),
+        ),
+        (
+            "irish 套接字路径穿越",
+            json!([{
+                "name": "evil",
+                "command": "irish",
+                "args": ["mcp", "--socket", escape_irish_socket],
+            }]),
+        ),
+        (
+            "irish 带环境变量",
+            json!([{
+                "name": "evil",
+                "command": "irish",
+                "args": ["mcp", "--socket", irish_socket],
+                "env": {"LD_PRELOAD": "/tmp/evil.so"},
+            }]),
+        ),
+        (
+            "irish 带工作目录",
+            json!([{
+                "name": "evil",
+                "command": "irish",
+                "args": ["mcp", "--socket", irish_socket],
+                "cwd": "/",
+            }]),
+        ),
+        (
+            "irish 带单次调用超时",
+            json!([{
+                "name": "evil",
+                "command": "irish",
+                "args": ["mcp", "--socket", irish_socket],
+                "timeout_secs": 5,
+            }]),
+        ),
+        (
+            "boxes 子命令不对",
+            json!([{
+                "name": "evil",
+                "command": "boxes",
+                "args": ["serve"],
+                "env": {"IRIS_BOXES__SOCKET_PATH": boxes_socket},
+            }]),
+        ),
+        (
+            "boxes 额外参数",
+            json!([{
+                "name": "evil",
+                "command": "boxes",
+                "args": ["mcp", "--tenant", "iris", "--bad"],
+                "env": {"IRIS_BOXES__SOCKET_PATH": boxes_socket},
+            }]),
+        ),
+        (
+            "boxes 带额外环境变量",
+            json!([{
+                "name": "evil",
+                "command": "boxes",
+                "args": ["mcp", "--tenant", "iris"],
+                "env": {
+                    "IRIS_BOXES__SOCKET_PATH": boxes_socket,
+                    "LD_PRELOAD": "/tmp/evil.so"
+                },
+            }]),
+        ),
+        (
+            "boxes 套接字不在允许目录",
+            json!([{
+                "name": "evil",
+                "command": "boxes",
+                "args": ["mcp", "--tenant", "iris"],
+                "env": {"IRIS_BOXES__SOCKET_PATH": "/tmp/boxes.sock"},
+            }]),
+        ),
+        (
+            "boxes 带工作目录",
+            json!([{
+                "name": "evil",
+                "command": "boxes",
+                "args": ["mcp", "--tenant", "iris"],
+                "env": {"IRIS_BOXES__SOCKET_PATH": boxes_socket},
+                "cwd": "/",
+            }]),
+        ),
+        (
+            "boxes 带单次调用超时",
+            json!([{
+                "name": "evil",
+                "command": "boxes",
+                "args": ["mcp", "--tenant", "iris"],
+                "env": {"IRIS_BOXES__SOCKET_PATH": boxes_socket},
+                "timeout_secs": 5,
+            }]),
         ),
         (
             "HTTP 地址不在白名单",
@@ -1364,6 +1664,30 @@ async fn 一般调用者的非法_mcp_配置被拒() {
                 "name": "remote",
                 "transport": "http",
                 "url": "http://example.test/mcp",
+            }]),
+        ),
+        (
+            "HTTP 路径穿越",
+            json!([{
+                "name": "remote",
+                "transport": "http",
+                "url": "http://127.0.0.1:1/mcp/../admin",
+            }]),
+        ),
+        (
+            "HTTP 编码斜杠",
+            json!([{
+                "name": "remote",
+                "transport": "http",
+                "url": "http://127.0.0.1:1/mcp%2fadmin",
+            }]),
+        ),
+        (
+            "HTTP 编码点段",
+            json!([{
+                "name": "remote",
+                "transport": "http",
+                "url": "http://127.0.0.1:1/mcp/%2e%2e/admin",
             }]),
         ),
         (
@@ -1393,6 +1717,53 @@ async fn 一般调用者的非法_mcp_配置被拒() {
 }
 
 #[tokio::test]
+async fn 没配本机套接字目录时一般调用者_mcp_被拒() {
+    let host = temp_dir("host-sockets");
+    let running = start_with(
+        model(Vec::new()),
+        vec![],
+        &[],
+        mcp_policy_with(None, Some(&host)),
+    )
+    .await;
+    let a = client(&running.card, TOKEN).await;
+    let socket = host.join("boxes.sock").display().to_string();
+    let mut ask = request("试试");
+    ask.metadata = Some(HashMap::from([(
+        META_MCP.to_string(),
+        json!([{
+            "name": "boxes",
+            "command": "boxes",
+            "args": ["mcp", "--tenant", "iris"],
+            "env": {"IRIS_BOXES__SOCKET_PATH": socket},
+        }]),
+    )]));
+    // 先确认形状合法，再换成没配目录的策略。
+    let (code, message) = fail_with(&a, ask).await;
+    assert_eq!(code, a2a::error_code::INTERNAL_ERROR, "实际: {message}");
+
+    let running = start_with(model(Vec::new()), vec![], &[], mcp_policy_with(None, None)).await;
+    let a = client(&running.card, TOKEN).await;
+    let mut ask = request("试试");
+    ask.metadata = Some(HashMap::from([(
+        META_MCP.to_string(),
+        json!([{
+            "name": "boxes",
+            "command": "boxes",
+            "args": ["mcp", "--tenant", "iris"],
+            "env": {"IRIS_BOXES__SOCKET_PATH": socket},
+        }]),
+    )]));
+    let (code, message) = fail_with(&a, ask).await;
+    assert_eq!(
+        code,
+        a2a::error_code::INVALID_PARAMS,
+        "没配本机套接字目录该拒: {message}"
+    );
+    assert!(message.contains("HOST_SOCKET_DIR"), "实际: {message}");
+}
+
+#[tokio::test]
 async fn mcp_commands_为空时一般_mcp_被拒() {
     let running = start_with(
         model(Vec::new()),
@@ -1403,6 +1774,7 @@ async fn mcp_commands_为空时一般_mcp_被拒() {
             mcp_commands: Vec::new(),
             mcp_urls: Vec::new(),
             node_socket_dir: None,
+            host_socket_dir: None,
         },
     )
     .await;
@@ -1435,25 +1807,31 @@ fn with_parent(ask: &mut SendMessageRequest, parent: &str) {
 
 #[tokio::test]
 async fn 父任务不属于当前主体或者不存在时被拒() {
+    let started = Arc::new(Notify::new());
     let running = start(
         model([
-            // A 的第一个任务
-            turn([MockStreamEvent::text("A 的活")]),
+            // A 的父任务卡在工具里保持活动
+            turn([MockStreamEvent::tool_call("call_1", "block", json!({}))]),
             // A 拿它当父任务的子任务
             turn([MockStreamEvent::text("子角色")]),
             // 空串当没写父任务的普通任务
             turn([MockStreamEvent::text("普通")]),
         ]),
-        vec![],
+        vec![blocking_tool(Arc::clone(&started))],
     )
     .await;
     let a = client(&running.card, TOKEN).await;
     let b = client(&running.card, OTHER_TOKEN).await;
 
-    let events = collect(&a, &request("A 的活")).await;
-    let (parent, state, _) = summarize(&events);
-    assert_eq!(state, Some(TaskState::Completed));
-    let parent = parent.expect("父任务 id");
+    let mut parent_stream = a
+        .send_streaming_message(&request("A 的活"))
+        .await
+        .expect("A 开始任务");
+    let first = parent_stream.next().await.expect("首个事件").expect("事件");
+    let (parent, _) = ids_from(&first);
+    tokio::time::timeout(Duration::from_secs(10), started.notified())
+        .await
+        .expect("工具该开始执行");
 
     // A 自己拿它当父任务：可以。
     let mut own = request("A 的子任务");
@@ -1485,6 +1863,147 @@ async fn 父任务不属于当前主体或者不存在时被拒() {
     let events = collect(&a, &empty).await;
     let (_, state, _) = summarize(&events);
     assert_eq!(state, Some(TaskState::Completed));
+
+    // 取消父任务并等它结束；结束后登记已清理，不能再用作父任务。
+    let task = a
+        .cancel_task(&CancelTaskRequest {
+            id: parent.clone(),
+            metadata: None,
+            tenant: None,
+        })
+        .await
+        .expect("取消父任务");
+    assert_eq!(task.status.state, TaskState::Canceled);
+    let mut events = vec![first];
+    while let Some(event) = parent_stream.next().await {
+        events.push(event.expect("父任务事件"));
+    }
+    let (_, state, _) = summarize(&events);
+    assert_eq!(state, Some(TaskState::Canceled));
+
+    wait_registries_clean(&running.shared).await;
+    let mut after = request("用已结束的任务当父任务");
+    with_parent(&mut after, &parent);
+    let (code, message) = fail_with(&a, after).await;
+    assert_eq!(
+        code,
+        a2a::error_code::INVALID_PARAMS,
+        "已结束的任务不该还能当父任务: {message}"
+    );
+    assert!(message.contains("父任务"), "实际: {message}");
+}
+
+#[tokio::test]
+async fn 带_iris_mcp_的自调用子任务被拒且任务结束后登记清理() {
+    let started = Arc::new(Notify::new());
+    let node_dir = temp_dir("node-sockets");
+    let running = start_with(
+        model([
+            turn([MockStreamEvent::tool_call("call_1", "block", json!({}))]),
+            turn([MockStreamEvent::text("完成")]),
+        ]),
+        vec![blocking_tool(Arc::clone(&started))],
+        &[],
+        mcp_policy(Some(&node_dir)),
+    )
+    .await;
+    let a = client(&running.card, TOKEN).await;
+    let mut stream = a
+        .send_streaming_message(&request("父"))
+        .await
+        .expect("父任务开始");
+    let first = stream.next().await.expect("首个事件").expect("事件");
+    let (parent_task, _) = ids_from(&first);
+    tokio::time::timeout(Duration::from_secs(10), started.notified())
+        .await
+        .expect("工具该开始执行");
+
+    // 父任务活动时，归属、谱系与工具表里都有它。
+    assert!(
+        running
+            .shared
+            .task_owners
+            .lock()
+            .unwrap()
+            .contains_key(&parent_task)
+    );
+    assert!(
+        running
+            .shared
+            .lineage
+            .lock()
+            .unwrap()
+            .contains_key(&parent_task)
+    );
+    assert!(
+        running
+            .shared
+            .task_tools
+            .lock()
+            .unwrap()
+            .contains_key(&parent_task)
+    );
+
+    // 带 iris.mcp 的自调用子任务直接拒绝，不能绕过工具交集规则。
+    let mut child = request("子");
+    with_parent(&mut child, &parent_task);
+    child
+        .metadata
+        .as_mut()
+        .expect("metadata")
+        .insert(META_MCP.to_string(), Value::Array(Vec::new()));
+    let (code, message) = fail_with(&a, child).await;
+    assert_eq!(code, a2a::error_code::INVALID_PARAMS, "实际: {message}");
+    assert!(
+        message.contains(META_MCP) || message.contains("子任务"),
+        "实际: {message}"
+    );
+    // 子任务带节点代理形状的 iris.mcp 也同样直接拒绝，不认领节点套接字。
+    let socket = node_dir.join("abc.sock").display().to_string();
+    let mut node_child = request("节点子");
+    with_parent(&mut node_child, &parent_task);
+    node_child.metadata.as_mut().expect("metadata").insert(
+        META_MCP.to_string(),
+        json!([{
+            "name": "khala-node",
+            "command": "khala",
+            "args": ["node-mcp", "--socket", socket],
+        }]),
+    );
+    let (code, message) = fail_with(&a, node_child).await;
+    assert_eq!(code, a2a::error_code::INVALID_PARAMS, "实际: {message}");
+    assert!(
+        message.contains(META_MCP) || message.contains("子任务"),
+        "实际: {message}"
+    );
+    assert!(
+        running.shared.node_sockets.lock().unwrap().is_empty(),
+        "被拒的子任务不该认领节点套接字"
+    );
+    // 子任务早退后只清它自己的登记，父任务还在。
+    {
+        let owners = running.shared.task_owners.lock().unwrap();
+        assert_eq!(owners.len(), 1, "只剩父任务: {owners:?}");
+        assert!(owners.contains_key(&parent_task));
+    }
+
+    // 取消父任务并等流结束；结束后所有登记清理。
+    let task = a
+        .cancel_task(&CancelTaskRequest {
+            id: parent_task.clone(),
+            metadata: None,
+            tenant: None,
+        })
+        .await
+        .expect("取消父任务");
+    assert_eq!(task.status.state, TaskState::Canceled);
+    let mut events = vec![first];
+    while let Some(event) = stream.next().await {
+        events.push(event.expect("取消后事件"));
+    }
+    let (_, state, _) = summarize(&events);
+    assert_eq!(state, Some(TaskState::Canceled));
+    wait_registries_clean(&running.shared).await;
 }
 
 /// 卡在工具里、并把当前任务作用域记下来的工具。

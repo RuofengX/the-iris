@@ -46,7 +46,8 @@ pub struct KhalaConfig {
     /// 可选的节点作用域套接字所属组。
     #[serde(deserialize_with = "deserialize_text")]
     pub node_socket_group: String,
-    /// 节点作用域套接字目录权限（八进制，默认 `0700`；跨 UID 时可设 `0750`）。
+    /// 节点作用域套接字目录权限（八进制，默认 `0700`；跨 UID 时用 `0710`：
+    /// 组内只可穿过不可列目录，避免枚举 attempt token）。
     #[serde(deserialize_with = "deserialize_mode")]
     pub node_socket_dir_mode: String,
     /// A2A（infer）连接配置。
@@ -247,7 +248,7 @@ mod tests {
             std::env::set_var("IRIS_KHALA__SOCKET", "/tmp/khala-test.sock");
             std::env::set_var("IRIS_KHALA__DB_DIR", "/tmp/khala-db");
             std::env::set_var("IRIS_KHALA__SOCKET_MODE", "0640");
-            std::env::set_var("IRIS_KHALA__NODE_SOCKET_DIR_MODE", "0750");
+            std::env::set_var("IRIS_KHALA__NODE_SOCKET_DIR_MODE", "0710");
             std::env::set_var("IRIS_KHALA__A2A__CARD_URL", "http://127.0.0.1:9000");
             std::env::set_var("IRIS_KHALA__A2A__SOCKET", "/run/iris/sockets/infer.sock");
             std::env::set_var("IRIS_KHALA__A2A__BEARER_TOKEN_ENV", "IRIS_TEST_KHALA_TOKEN");
@@ -260,7 +261,7 @@ mod tests {
         assert_eq!(config.socket, "/tmp/khala-test.sock");
         assert_eq!(config.db_dir, "/tmp/khala-db");
         assert_eq!(config.socket_mode_bits(), 0o640);
-        assert_eq!(config.node_socket_dir_mode_bits(), 0o750);
+        assert_eq!(config.node_socket_dir_mode_bits(), 0o710);
         assert_eq!(config.a2a.card_url, "http://127.0.0.1:9000");
         assert_eq!(
             config.a2a.socket_path(),

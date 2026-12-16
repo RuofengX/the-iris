@@ -1580,3 +1580,80 @@ async fn 经验检索不传_limit_不截断且_limit_0_返回空() {
     assert_eq!(five.len(), 5);
     app.shutdown_all().await;
 }
+
+#[tokio::test]
+async fn 节点套接字目录_0710_组内不可列目录且已知路径可连() {
+    let dir = TempDir::new("nodedirmode");
+    let mut config = base_config(&dir.0);
+    config.node_socket_dir_mode = "0710".to_string();
+    let captured: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let seen = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let dispatcher: NodeDispatcher = {
+        let captured = captured.clone();
+        let seen = seen.clone();
+        let release = release.clone();
+        Arc::new(move |task| {
+            let captured = captured.clone();
+            let seen = seen.clone();
+            let release = release.clone();
+            Box::pin(async move {
+                let socket = task.endpoint["socket"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                *captured.lock().await = Some(socket);
+                seen.notify_one();
+                release.notified().await;
+                DispatchOutcome::Done {
+                    result: "ok".to_string(),
+                    usage: Usage::default(),
+                }
+            })
+        })
+    };
+    let app = Arc::new(App::new(config, dispatcher).await.expect("构造 App 失败"));
+    let created = wr(&app, "create_graph", json!({"goal": "目录权限"})).await;
+    let graph = created["graph"].as_str().unwrap().to_string();
+    wr(&app, "run_graph", json!({"graph": graph})).await;
+    tokio::time::timeout(Duration::from_secs(10), seen.notified())
+        .await
+        .expect("节点任务该开始");
+    let socket = captured.lock().await.clone().expect("节点套接字路径");
+    let path = Path::new(&socket);
+    let dir_path = path.parent().expect("套接字目录");
+    let mode = std::fs::metadata(dir_path)
+        .expect("读节点套接字目录")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o710, "节点套接字目录应为 0710（组内可穿不可列）");
+    assert_eq!(mode & 0o040, 0, "组内不该能列目录枚举 attempt token");
+
+    // infer 依然可以按已知具体路径连接并拿到节点工具。
+    let client = connect_unix(path).await;
+    let tools = client.peer().list_tools(None).await.unwrap();
+    let mut names: Vec<&str> = tools.tools.iter().map(|tool| tool.name.as_ref()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["cancel", "fail", "submit"]);
+    client.cancel().await.unwrap();
+
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let got = rd(&app, "get_graph", json!({"graph": graph})).await;
+            let goal = got["nodes"]
+                .as_array()
+                .and_then(|nodes| nodes.iter().find(|node| node["id"] == "goal"))
+                .cloned()
+                .expect("图里要有 goal 节点");
+            if goal["status"] == "done" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("等节点做完超时");
+    app.shutdown_all().await;
+}

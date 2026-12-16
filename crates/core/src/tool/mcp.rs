@@ -5,16 +5,27 @@
 //! 读配置、按配置选传输（stdio 子进程或 streamable HTTP）、把
 //! `RunningService` 交给 `McpConnection`。
 //!
-//! 沙箱与系统调用边界不在这里做。MCP 服务器所在的环境就是智能体运行的环境。
+//! 沙箱与系统调用边界不在这里做。MCP 服务器所在的环境就是智能体运行的环境；
+//! stdio 子进程不继承本进程的环境变量，只拿 `PATH`/`HOME` 与配置里显式允许的
+//! 变量，凭据与加载器变量（`LD_*`、`IRIS_API_KEY_FILE`、`CREDENTIALS_DIRECTORY`、
+//! `IRIS_INFER__*`）一律拒绝。HTTP 客户端不跟随重定向，避免跨 origin 与绕过
+//! URL 白名单。
+//!
+//! 取消：`rig-rmcp` 0.47.2 的 `McpTool` 在调用 future 被 drop 时只丢掉响应句柄，
+//! 不发 `notifications/cancelled`；这里改用 `rmcp` 现成的
+//! `ServerSink::call_tool_once`（它带 abandon-on-drop 守卫，会发取消通知），
+//! 输出转换仍复用 `rig_rmcp::mcp_result_output` 与 `McpCallToolResult`。
 
 use std::collections::HashMap;
 use std::time::Duration;
 
 use http::{HeaderName, HeaderValue};
+use rig_core::completion::ToolAnnotations;
 use rig_core::completion::message::ToolName;
-use rig_core::tool::DynamicTool;
-use rig_rmcp::McpConnection;
-use rmcp::service::{RunningService, Service};
+use rig_core::tool::{DynamicTool, ToolContext, ToolExecutionError, ToolOutput};
+use rig_rmcp::{McpCallToolResult, McpConnection, McpMeta, mcp_result_output};
+use rmcp::model::{CallToolRequestParams, CallToolResponse};
+use rmcp::service::{RunningService, ServerSink, Service};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
 use rmcp::{RoleClient, ServiceExt};
@@ -143,10 +154,15 @@ pub enum McpError {
     ToolName(String),
 
     /// 工具与工具箱里已有的工具重名。
+    /// 工具重名。
     ///
     /// 工具名是模型调用时的唯一标识，重名不静默保留其中一份。
     #[error("工具重名: {0}")]
     Duplicate(String),
+
+    /// HTTP 客户端建不起来。
+    #[error("构造 HTTP MCP 客户端失败: {0}")]
+    HttpClient(String),
 }
 
 /// 连上的一个 MCP 服务器。
@@ -178,7 +194,10 @@ impl McpServer {
                     })?
             }
             Transport::Http => {
-                let transport = StreamableHttpClientTransport::from_config(http_config(&config)?);
+                let transport = StreamableHttpClientTransport::with_client(
+                    http_client()?,
+                    http_config(&config)?,
+                );
                 client
                     .serve(transport)
                     .await
@@ -223,27 +242,134 @@ impl McpServer {
                 server: self.name.clone(),
                 message: error.to_string(),
             })?;
+        let peer = self.connection.peer().clone();
 
         tools
             .into_iter()
             .map(|tool| {
-                let tool = tool.with_timeout(self.timeout);
-                let tool = if prefix {
-                    let local = format!("{}__{}", self.name, tool.definition().name);
-                    let name = ToolName::new(local.clone())
-                        .map_err(|_| McpError::ToolName(local.clone()))?;
-                    tool.with_name(name)
-                } else {
-                    tool
-                };
-                DynamicTool::try_from(tool).map_err(|error| McpError::ToolName(error.to_string()))
+                let definition = tool.definition().clone();
+                self.dynamic_tool(definition, prefix, peer.clone())
             })
             .collect()
+    }
+
+    /// 把一个 MCP 工具定义包成 `DynamicTool`。
+    ///
+    /// 调用用 `call_tool_once`：future 被 drop（超时或推理取消）时 rmcp 的
+    /// abandon-on-drop 守卫会发 `notifications/cancelled`，服务端的请求取消
+    /// 令牌立即收到取消，不用等连接关闭后的 drain。
+    fn dynamic_tool(
+        &self,
+        definition: rmcp::model::Tool,
+        prefix: bool,
+        peer: ServerSink,
+    ) -> Result<DynamicTool, McpError> {
+        let local = if prefix {
+            format!("{}__{}", self.name, definition.name)
+        } else {
+            definition.name.to_string()
+        };
+        let name = ToolName::new(local.clone()).map_err(|_| McpError::ToolName(local))?;
+        let description = definition
+            .description
+            .as_deref()
+            .unwrap_or_default()
+            .to_string();
+        let parameters = definition.schema_as_json_value();
+        let annotations = tool_annotations(&definition);
+        let output_schema = definition.output_schema.is_some();
+        let tool_name = definition.name.to_string();
+        let timeout = self.timeout;
+        let liveness_peer = peer.clone();
+        Ok(DynamicTool::new_with_context(
+            name,
+            description,
+            parameters,
+            move |context: &mut ToolContext, args: Value| {
+                let peer = peer.clone();
+                let tool_name = tool_name.clone();
+                Box::pin(async move {
+                    let arguments = match args {
+                        Value::Null => None,
+                        Value::Object(arguments) => Some(arguments),
+                        other => {
+                            return Err(ToolExecutionError::invalid_args(format!(
+                                "MCP 工具 '{tool_name}' 的参数必须是 JSON 对象或 null，实得 {other}"
+                            )));
+                        }
+                    };
+                    let meta = context.get::<McpMeta>()?.map(|meta| meta.0);
+                    let mut params = CallToolRequestParams::new(tool_name.clone());
+                    params.arguments = arguments;
+                    params.meta = meta;
+                    let response = match timeout {
+                        Some(limit) => {
+                            match tokio::time::timeout(limit, peer.call_tool_once(params)).await {
+                                Ok(response) => response,
+                                Err(_) => {
+                                    return Err(ToolExecutionError::timeout(format!(
+                                        "MCP 工具 '{tool_name}' 超过 {limit:?} 未返回"
+                                    )));
+                                }
+                            }
+                        }
+                        None => peer.call_tool_once(params).await,
+                    };
+                    let result = match response {
+                        Ok(CallToolResponse::Complete(result)) => result,
+                        Ok(other) => {
+                            return Err(ToolExecutionError::provider(format!(
+                                "MCP 工具 '{tool_name}' 返回了未支持的响应：{other:?}"
+                            )));
+                        }
+                        Err(error) => {
+                            return Err(ToolExecutionError::provider(format!(
+                                "MCP 工具 '{tool_name}' 请求失败：{error}"
+                            ))
+                            .with_source(error));
+                        }
+                    };
+                    let is_error = result.is_error == Some(true);
+                    let output = match &result.structured_content {
+                        Some(structured) if output_schema && !is_error => {
+                            Ok(ToolOutput::json(structured.clone()))
+                        }
+                        _ => mcp_result_output(&result),
+                    };
+                    context.insert_result(McpCallToolResult(result))?;
+                    let output = output?;
+                    if is_error {
+                        Err(ToolExecutionError::other(format!(
+                            "MCP 工具 '{tool_name}' 报告了执行错误"
+                        ))
+                        .with_model_output(output))
+                    } else {
+                        Ok(output)
+                    }
+                })
+            },
+        )
+        .with_annotations(annotations)
+        .with_liveness(move || !liveness_peer.is_transport_closed()))
     }
 
     /// 关闭连接。
     pub async fn shutdown(self) {
         self.connection.close().await;
+    }
+}
+
+/// 把 MCP 工具注解换成 rig 的提示字段（只是 hints，不参与执行约束）。
+fn tool_annotations(definition: &rmcp::model::Tool) -> ToolAnnotations {
+    let Some(hints) = &definition.annotations else {
+        return ToolAnnotations::default();
+    };
+    ToolAnnotations {
+        title: hints.title.clone(),
+        read_only_hint: hints.read_only_hint,
+        destructive_hint: hints.destructive_hint,
+        idempotent_hint: hints.idempotent_hint,
+        open_world_hint: hints.open_world_hint,
     }
 }
 
@@ -258,10 +384,29 @@ fn server_name(config: &McpConfig) -> String {
     config.command.clone()
 }
 
-/// stdio：起子进程当传输。
-fn stdio_transport(config: &McpConfig, name: &str) -> Result<TokioChildProcess, McpError> {
+/// stdio 子进程允许继承的最小环境变量白名单。
+const MINIMAL_CHILD_ENV: &[&str] = &["PATH", "HOME"];
+
+/// 绝不能传给 stdio 子进程的环境变量：加载器注入、infer 凭据与 infer 配置。
+fn forbidden_child_env(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    upper.starts_with("LD_")
+        || upper == "IRIS_API_KEY_FILE"
+        || upper == "CREDENTIALS_DIRECTORY"
+        || upper.starts_with("IRIS_INFER__")
+}
+
+/// 拼 stdio 子进程命令：`env_clear` 后只放最小白名单与显式允许的 MCP 环境变量。
+fn stdio_command(config: &McpConfig) -> Result<tokio::process::Command, McpError> {
     if config.command.trim().is_empty() {
         return Err(McpError::Config("stdio 模式需要 command".to_string()));
+    }
+    for key in config.env.keys() {
+        if forbidden_child_env(key) {
+            return Err(McpError::Config(format!(
+                "stdio MCP 子进程不接受环境变量 {key}（凭据与加载器变量不传给子进程）"
+            )));
+        }
     }
 
     let mut command = tokio::process::Command::new(&config.command);
@@ -269,14 +414,37 @@ fn stdio_transport(config: &McpConfig, name: &str) -> Result<TokioChildProcess, 
     if let Some(cwd) = &config.cwd {
         command.current_dir(cwd);
     }
+    // 不继承 infer 的环境：provider 凭据目录与 IRIS_INFER__* 都不能漏给子进程。
+    command.env_clear();
+    for key in MINIMAL_CHILD_ENV {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
     for (key, value) in &config.env {
         command.env(key, value);
     }
+    Ok(command)
+}
 
+/// stdio：起子进程当传输。
+fn stdio_transport(config: &McpConfig, name: &str) -> Result<TokioChildProcess, McpError> {
+    let command = stdio_command(config)?;
     TokioChildProcess::new(command).map_err(|error| McpError::Spawn {
         server: name.to_string(),
         message: error.to_string(),
     })
+}
+
+/// HTTP 客户端：不跟随重定向。
+///
+/// 跨 origin 重定向会把 Authorization 等敏感头带到别的主机；同 origin 重定向也
+/// 可能跳出调用方（infer）的 URL 白名单。直接拿原响应，让上层按失败处理。
+fn http_client() -> Result<reqwest::Client, McpError> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|error| McpError::HttpClient(error.to_string()))
 }
 
 /// HTTP：拼好传输配置。
@@ -318,6 +486,112 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[tokio::test]
+    async fn stdio_子进程不继承凭据与加载器环境() {
+        // 找一个父进程里有、但不在白名单里的环境变量，证明子进程确实拿不到它。
+        let sentinel = std::env::vars_os().find_map(|(key, _)| {
+            let key = key.into_string().ok()?;
+            if key == "PATH" || key == "HOME" {
+                return None;
+            }
+            let valid = !key.is_empty()
+                && key
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+            valid.then_some(key)
+        });
+        let script = match &sentinel {
+            Some(key) => format!(
+                "printf '%s' \"${{{key}-unset}}|${{ALLOWED-unset}}|${{PATH:+has-path}}|${{CREDENTIALS_DIRECTORY-unset}}\""
+            ),
+            None => {
+                "printf '%s' \"${ALLOWED-unset}|${PATH:+has-path}|${CREDENTIALS_DIRECTORY-unset}\""
+                    .to_string()
+            }
+        };
+        let config = McpConfig {
+            command: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), script],
+            env: HashMap::from([("ALLOWED".to_string(), "from-config".to_string())]),
+            ..McpConfig::default()
+        };
+        let output = stdio_command(&config)
+            .expect("构造命令")
+            .output()
+            .await
+            .expect("跑子进程");
+        assert!(output.status.success(), "子进程退出异常: {output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let prefix = if sentinel.is_some() { "unset|" } else { "" };
+        assert_eq!(
+            stdout,
+            format!("{prefix}from-config|has-path|unset"),
+            "子进程只该看到白名单与显式允许的环境变量"
+        );
+    }
+
+    #[test]
+    fn 拒绝把凭据与加载器变量传给_stdio_子进程() {
+        for key in [
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "IRIS_API_KEY_FILE",
+            "CREDENTIALS_DIRECTORY",
+            "IRIS_INFER__LISTEN",
+        ] {
+            let config = McpConfig {
+                command: "/bin/sh".to_string(),
+                env: HashMap::from([(key.to_string(), "x".to_string())]),
+                ..McpConfig::default()
+            };
+            let error = stdio_command(&config).expect_err("应拒绝敏感环境变量");
+            let message = error.to_string();
+            assert!(message.contains(key), "错误要指出变量名: {message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn http_客户端不跟随重定向也不把鉴权头带给跳转目标() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+
+        let origin_task = tokio::spawn(async move {
+            let (mut stream, _) = origin.accept().await.unwrap();
+            let mut request = vec![0u8; 4096];
+            let read = stream.read(&mut request).await.unwrap();
+            let request = String::from_utf8_lossy(&request[..read]).to_string();
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/mcp\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            request
+        });
+
+        let response = http_client()
+            .unwrap()
+            .get(format!("http://{origin_addr}/mcp"))
+            .header("authorization", "Bearer test-secret")
+            .send()
+            .await
+            .expect("请求起点");
+        assert_eq!(response.status().as_u16(), 302, "重定向应原样返回，不跟随");
+        let request = origin_task.await.unwrap();
+        assert!(
+            request.to_ascii_lowercase().contains("bearer test-secret"),
+            "起点应正常收到鉴权头: {request}"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), target.accept())
+                .await
+                .is_err(),
+            "不应连接重定向目标"
+        );
+    }
 
     /// 测试服务器：echo 回显，fail 报错。
     #[derive(Clone)]
@@ -375,6 +649,49 @@ mod tests {
         }
     }
 
+    /// 测试服务器：block 工具阻塞到收到请求取消通知（ctx.ct 被取消）。
+    #[derive(Clone)]
+    struct SlowFixture {
+        started: Arc<tokio::sync::Notify>,
+        cancelled: Arc<tokio::sync::Notify>,
+    }
+
+    impl ServerHandler for SlowFixture {
+        fn get_info(&self) -> ServerConfig {
+            ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        }
+
+        fn list_tools(
+            &self,
+            _request: Option<PaginatedRequestParams>,
+            _context: RequestContext<RoleServer>,
+        ) -> impl Future<Output = Result<ListToolsResult, rmcp::ErrorData>> + Send + '_ {
+            std::future::ready(Ok(ListToolsResult::with_all_items(vec![McpTool::new(
+                "block",
+                "阻塞直到收到取消通知",
+                schema(json!({"type": "object", "properties": {}})),
+            )])))
+        }
+
+        fn call_tool(
+            &self,
+            _request: CallToolRequestParams,
+            context: RequestContext<RoleServer>,
+        ) -> impl Future<Output = Result<CallToolResponse, rmcp::ErrorData>> + Send + '_ {
+            let started = Arc::clone(&self.started);
+            let cancelled = Arc::clone(&self.cancelled);
+            let ct = context.ct.clone();
+            async move {
+                started.notify_one();
+                ct.cancelled().await;
+                cancelled.notify_one();
+                Ok(CallToolResponse::Complete(CallToolResult::error(vec![
+                    ContentBlock::text("已取消"),
+                ])))
+            }
+        }
+    }
+
     /// 在内存管道上起一对服务端与客户端。
     async fn pair() -> (
         RunningService<RoleServer, Fixture>,
@@ -396,6 +713,48 @@ mod tests {
             server.expect("服务器握手失败"),
             client.expect("客户端握手失败"),
         )
+    }
+
+    #[tokio::test]
+    async fn 调用_future_被丢弃时发_notifications_cancelled() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let cancelled = Arc::new(tokio::sync::Notify::new());
+        let fixture = SlowFixture {
+            started: Arc::clone(&started),
+            cancelled: Arc::clone(&cancelled),
+        };
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (client_read, client_write) = tokio::io::split(client_io);
+        let (server_read, server_write) = tokio::io::split(server_io);
+        let client_transport = AsyncRwTransport::<RoleClient, _, _>::new(client_read, client_write);
+        let server_transport = AsyncRwTransport::<RoleServer, _, _>::new(server_read, server_write);
+        let client = rig_rmcp::client_config("the-iris-test", "0.1.0");
+        let (server, client) = tokio::join!(
+            fixture.serve(server_transport),
+            client.serve(client_transport)
+        );
+        let server = server.expect("服务端握手失败");
+        let client = client.expect("客户端握手失败");
+
+        let mcp = McpServer::attach(client, "slow");
+        let tools = mcp.tools(false).await.unwrap();
+        let block = tools
+            .into_iter()
+            .find(|tool| tool.name().as_str() == "block")
+            .expect("要有 block 工具");
+        let call = tokio::spawn(async move { block.run(json!({})).await });
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .expect("block 工具该开始执行");
+        // 丢弃调用 future（推理取消就是这个形状），不用等连接关闭。
+        call.abort();
+        let _ = call.await;
+        tokio::time::timeout(Duration::from_secs(2), cancelled.notified())
+            .await
+            .expect("服务端请求取消令牌该收到 notifications/cancelled");
+
+        mcp.shutdown().await;
+        let _ = server.cancel().await;
     }
 
     #[tokio::test]
