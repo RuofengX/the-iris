@@ -46,7 +46,7 @@
 **`Inference` 工具执行**【核实】：
 - `Inference` 持有静态 `Vec<DynamicTool>`；`run_streaming_with_tools` 在模型回复后按顺序执行工具，把 `ToolResult` 写回 `Context`，再调用 `on_tool`（`infer.rs:346-473`）。
 - 工具按名称执行，`run_tool` 用 `find` 取第一个同名工具。`with_tools` 注释写“同名工具以后注册的为准”，与实现不一致；接入多张 A2A 卡片时需要保证工具名唯一（`infer.rs:273-277,489-506`）。
-- 推理循环当前是 `loop {}`，没有 `max_steps`；文档注释仍写“步数上限一定存在”（`infer.rs:24,379-470`；`docs/audit/wheel-audit.md:70`）。自调用或 A2A 递归前应补上。
+- 【历史结论，已被新决策取代】原书指出推理循环是 `loop {}` 且建议自调用前补 `max_steps`；现行决策明确不设步数/深度/预算硬上限（见 `overview.md` 决策 3、4），只保留取消与检查点（当前 `Inference` 已在工具执行期间响应取消）。不再建议补步数上限。
 
 **系统提示**【核实】：
 - `build_prompt` 写死“运行在 iris 里的编码助手，负责查看文件、执行命令、修改代码”，并列出所有工具的第一行摘要（最多 200 字符）；有 `shell` 工具时才追加 shell 使用规则（`prompt.rs:8-44,47-58`）。
@@ -196,8 +196,8 @@ enabled = false
 
 **自调用的两种情况**：远程 infer 卡片（普通 A2A 客户端 → HTTP/SSE；若 infer 又暴露“调用 irish”的卡片，需要调用链/深度控制）；irish 自己的 AgentCard（需要可执行的 A2A 服务端，可用 `a2a-server-lf 0.6.0` 暴露 loopback HTTP/JSON-RPC+SSE，或为本地自调用实现进程内 executor，绕过 HTTP，但仍使用同一套 `AgentCard` 类型和 `DynamicTool` 适配）。
 
-**必须加的防护**：
-1. **深度与步数限制**：嵌套调用需要 `max_depth`（例如默认 1 或 2）和恢复 `Inference` 的 `max_steps`；当前 `Inference` 没有步数上限，自调用可能无限递归。
+**必须加的防护**（原草案里的 `max_steps`/`max_depth` 建议已被现行决策取代：不设步数/深度/预算硬上限，自调用默认关闭）：
+1. **取消与默认关闭**：不设 `max_steps`/`max_depth` 硬上限；自调用卡片默认关闭（`allow_self=false`），需要时按智能体配置显式开启，依靠取消传播与显式 `CancelTask` 收手。
 2. **工具集收敛**：嵌套的子推理默认不暴露 A2A/self 卡片工具，或只允许明确白名单；至少禁止同一调用链再次调用自己。
 3. **调用链标识**：在工具参数/metadata 中携带 trace/parent 标识，拒绝同一 `task_id`/调用链的递归。
 4. **独立上下文**：自调用应使用全新 `Context`（不把父对话整段带入），只接收任务描述；续接通过 `context_id`/`task_id` 显式返回。
@@ -338,12 +338,14 @@ Relative paths in this skill (e.g., scripts/, references/) are relative to this 
 
 【建议】`docs/research/irisos.md` 的方案比较结论与当前代码核实一致：直接把 `/usr/bin/irish` 设为登录 shell 当前不可行（`sshd` 对 `ssh host cmd` 会调用用户 shell 的 `-c`，`scp/sftp/rsync`、`su`、脚本都经过登录 shell；root 管理员改坏会被锁死）。
 
+【历史草案，已被新决策取代】当前实现是 `irish` 直接 shell 化（brush），不做 bash 分发器；`/etc/passwd` 的 shell 直接指向 `/usr/bin/irish`。以下方案 B 仅作历史对照：
+
 推荐方案 B：`/etc/passwd` 的 shell 指向 `irish`（或包装器），但 `irish` 做分发：
 - 交互 TTY、无参数、`TERM != dumb` → 进入 irish TUI；
 - 有参数 / `-c` / 非 TTY / `TERM=dumb` → `exec` 回退到真实 shell（`/bin/bash` 或 `/bin/sh`）并原样转发参数，保留退出码；
 - `--print/-p` 作为显式 AI 非交互入口，不参与 shell `-c` 语义；
 - `argv[0]` 可能以 `-` 开头（login shell），需要识别并正常处理；
-- 保留 root 的 `/bin/bash`，`/etc/shells` 同时保留 `/bin/bash`、`/bin/sh` 并加入 irish；否则 `su/chsh/pam_shells` 会把它当 restricted shell。
+- 现行部署：`iris` 与 `root` 的登录 shell 都是 `/usr/bin/irish`，break-glass 管理员 `iris-admin` 保留 `/bin/bash`；`/etc/shells` 同时保留 `/bin/bash`、`/bin/sh` 并加入 `/usr/bin/irish`；否则 `su/chsh/pam_shells` 会把它当 restricted shell。
 - 回退 shell 选择：`IRIS_FALLBACK_SHELL` > 用户原 shell（如果 `$SHELL` 不指向 irish）> `/bin/bash` > `/bin/sh`；避免 `$SHELL` 指向 irish 导致递归。
 - TUI 初始化失败、无 TTY、无配置/密钥时，回退到真实 shell，至少不能让用户无法登录；AI 不可用时显示简短提示即可。
 
@@ -407,12 +409,12 @@ irish --shell               # 显式退出 AI 外壳，exec 真实 shell（救�
 | **P0** | 中性系统提示 + 动态 cwd | `prompt.rs`、`main.rs` | 去掉“编码助手”硬编码；注入 cwd/shell；保留工具列表；处理 `agent.system_prompt` 覆盖 |
 | **P0** | `core` A2A 卡片工具 MVP | 新 `crates/core/src/a2a/` | 使用 `a2a-lf`/`a2a-client-lf`；`AgentCard -> DynamicTool`；发现/认证/命名/结果/错误/超时；不暴露通用 `a2a` 工具 |
 | **P0** | irish 接入 infer 默认卡片 | `main.rs`、`config.rs` | 新增 `[a2a]` 配置；启动/异步发现；失败不阻塞；与 MCP/shell 一起放入 `Toolbox`；用 `Config::build_model` 替代重复模型构造 |
-| **P0** | Shell 命令执行 MVP | `crates/irish/src/` | 默认 `$` 模式；`?`/显式前缀进 AI；普通命令挂起 TUI 后交给回退 shell；宿主内建 `cd/export/exit`；管道/重定向由真实 shell 处理；`$SHELL` 排除自身 |
+| **P0** | Shell 命令执行 MVP | `crates/irish/src/` | 默认执行普通命令；行首 `:`/`::` 显式进 AI（早期草案写作 `$`/`?`，已废弃）；宿主内建 `cd/export/exit`；管道/重定向由真实 shell 处理；`$SHELL` 排除自身 |
 | **P0** | 会话/存储分离 | `main.rs`、`core` | 普通 shell 命令不创建 chat 文件；chat 文件名用唯一 ID；XDG state 存历史；`--print` 不落聊天（或显式开启） |
 | **P0** | 技能接入（先一期） | skill MCP / `core`/`irish` | skill MCP 提供 `skills_list`/`skill_load`/`skill_read`；irish 系统提示说明；或内置只读扫描作为临时开关；不列嵌套全部 |
 | **P0** | khala 默认配置/懒连接 | `config.rs`、`main.rs` | `[[mcp.servers]]` 默认/示例条目；MCP 连接异步或有超时；连不上只提示；`prefix_tools` 统一策略 |
 | **P1** | A2A 进度流与取消 | `core`/`irish` TUI | `ToolContext::with_scope` 传 `Cancel`/进度 sink；`Inference::run_tool` 改用 `run_with`；TUI 增加 `ToolProgress`；Ctrl-C 发 `CancelTask` |
-| **P1** | 自调用卡片与递归防护 | `core`/`irish` | 本地 executor 或 loopback A2A server；`max_depth`/`max_steps`；嵌套去掉 self/A2A 工具；调用链防环；UI 嵌套进度 |
+| **P1** | 自调用卡片与递归防护 | `core`/`irish` | 本地 executor 或 loopback A2A server；自调用默认关闭（`allow_self=false`），不设 `max_steps`/`max_depth` 硬上限；嵌套去掉 self/A2A 工具；调用链防环；取消传播；UI 嵌套进度 |
 | **P1** | TUI 输入/终端补齐 | `crates/irish/src/tui/` | 历史（Up/Down/Ctrl-R）、Tab 命令/路径补全、bracketed paste、Resize、TUI suspend/resume、修 Esc/Ctrl-D/exit 语义 |
 | **P1** | skill 原生 SEP-2640 二期 | `core` MCP 客户端 / skill 服务 | 暴露 `McpConnection::peer()`；`list_all_skills`/`get_skill`/`read_resource`；元数据注入系统提示、digest/审批/来源；预算控制 |
 | **P1** | `--print` 完善 | `irish/src/main.rs` | 支持 stdin；stdout/stderr 分离；可选 JSON；错误退出码；不依赖 MCP 阻塞 |
@@ -441,7 +443,7 @@ fn card_tool(
 - JSON schema：见 2.3 的 `message` + 可选 `context_id`/`task_id`。
 - 工具描述：第一行简短，附 `description` 与 skills 摘要，总长受控。
 - 工具执行：读取 `ToolContext` 的 `Cancel`/进度 scope；流式消费 `StreamResponse`；超时/取消调用 `CancelTask`；返回 JSON 文本结果。
-- `Inference` 侧改动最小：`run_tool` 构造带 scope 的 `ToolContext` 并调用 `DynamicTool::run_with`；加 `max_steps`/`max_depth` 安全边界。
+- `Inference` 侧改动最小：`run_tool` 构造带 scope 的 `ToolContext` 并调用 `DynamicTool::run_with`；工具执行期间响应取消（`select!` / `Cancel`），不设 `max_steps`/`max_depth` 硬上限。
 
 **2）skill 工具**：内置/宿主 `skill { name }`；返回 `<skill_content>` + base dir + 文件清单。skill MCP 一期：`skills_list { query?, source? }`、`skill_load { uri? | name? }`、`skill_read { uri, path }`；写/验证工具不暴露给模型。二期：SEP-2640 `skills/list`、`skills/get`、`resources/read`、可选 `resources/directory/read`。
 
@@ -464,16 +466,16 @@ let tools = toolbox.into_tools();
 
 1. **infer 的边界**：`infer` 是独立系统服务还是 irish 内模块？若 infer 独占 API key，irish 的主对话模型走什么接口（OpenAI 兼容 endpoint 还是 A2A）？A2A 卡片是“子代理工具”还是主推理通道？当前仓库没有 infer 代码。
 2. **infer AgentCard 细节**：基地址/端口或 Unix socket、`supportedInterfaces`（JSONRPC 还是 HTTP+JSON，大写）、认证方式/token 来源、`streaming` 能力、`SendMessage` 返回 `Message` 还是 `Task`、`INPUT_REQUIRED`/多轮续接语义、事件形状。
-3. **自调用的定义**：要暴露 irish 自己的 AgentCard 给谁？只给 irish 自己当子代理，还是给其他 A2A 对端？前者可进程内 executor，后者需要 `a2a-server-lf` HTTP 服务；默认递归深度/步数多少？
+3. **自调用的定义**：要暴露 irish 自己的 AgentCard 给谁？只给 irish 自己当子代理，还是给其他 A2A 对端？前者可进程内 executor，后者需要 `a2a-server-lf` HTTP 服务。现行决策是自调用默认关闭（`allow_self=false`）、不设递归深度/步数硬上限，需要时按智能体配置开启。
 4. **A2A 模型可见面**：MVP 是否只暴露单卡片 `message`（含 `context_id`/`task_id`）；`GetTask`/`CancelTask`/`SubscribeToTask` 是否永远由宿主控制，还是后续加 `a2a_tasks` 工具？卡片数量上限与命名规则？
 5. **A2A 网络/鉴权**：infer 监听 loopback TCP 还是 Unix socket？`a2a-client-lf` 基于 HTTP 客户端，Unix socket 需要额外代理或自定义 transport；多用户/系统服务与用户 irish 之间的权限如何做？
 6. **skill 的服务形态**：独立 `iris-skill` MCP 服务（推荐，符合 `rmcp` SEP-2640）还是 irish 内置扫描？是否允许读取 `~/.pi/agent/skills` / `~/.codex/skills`？项目级技能的 trust 规则？是否执行 skill 里的 `scripts/`？
 7. **skill 预算/安全**：系统提示最多列多少技能、description 截断多少、单次 SKILL.md 上限多少？是否逐 skill 用户批准？`allowed-tools`/hooks 是否完全忽略？
-8. **shell 模式交互**：默认 shell 下 AI 触发用 `?`、其他前缀还是快捷键？未知命令是否提示“询问 AI”？是否支持 `exit 1`、`$?`、后台作业；MVP 能接受“宿主内建 + 回退 shell 执行”还是要求持久 shell？
-9. **登录 shell 细节**：`/etc/passwd` 指向 irish 还是包装器？是否读取 `/etc/profile`/`~/.profile`？`IRIS_FALLBACK_SHELL` 命名与 `/etc/shells` 内容；root/管理员保留 bash 的运维策略。
+8. **shell 模式交互**：默认 shell 下 AI 触发用行首 `:`/`::`（已实现）还是快捷键？未知命令是否提示“询问 AI”？是否支持 `exit 1`、`$?`、后台作业；MVP 能接受“宿主内建 + 真实 shell 执行”还是要求持久 shell？
+9. **登录 shell 细节**：`/etc/passwd` 直接指向 `/usr/bin/irish`（已实现，不用包装器）；是否读取 `/etc/profile`/`~/.profile`？`/etc/shells` 的内容；现行部署为 `iris` 与 `root` 都是 irish、`iris-admin` 保留 `/bin/bash` 作为 break-glass。
 10. **khala 生命周期**：irisOS 是否默认启动 `khala serve` 用户服务？irish 默认配置是否包含 khala 条目；MCP 连接失败是否静默/懒重连；`prefix_tools` 默认值。
 11. **存储与配置兼容**：新增 `[a2a]`/skill 配置字段；聊天目录是否从 `~/.agents/chats` 迁移到 XDG state/data；历史文件路径；是否保留 `~/.agents/chats` 兼容；`--print` 是否落会话。
-12. **安全边界**：模型发起 shell/A2A 调用的审批与沙箱；远程 AgentCard/skill 内容的提示注入防护；`max_steps`/`max_depth`；A2A token 不进配置文件；自调用失败/取消后的上下文一致性。
+12. **安全边界**：模型发起 shell/A2A 调用的审批与沙箱；远程 AgentCard/skill 内容的提示注入防护；取消传播与自调用默认关闭（不设 `max_steps`/`max_depth` 硬上限）；A2A token 不进配置文件；自调用失败/取消后的上下文一致性。
 
 ---
 

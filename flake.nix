@@ -7,7 +7,8 @@
 
     # 26.11 快照只用来取两样 26.05 缺少或不新的东西：
     # 一是 kache（~/.cargo/config.toml 把 rustc-wrapper 设成它，缺了就每次 cargo 都失败）；
-    # 二是 rustc 1.99（26.05 只带 1.95，比系统 rustc 1.96 还旧，达不到 rig 0.46 的 1.97.1 底线）。
+    # 二是 rustc 1.99（26.05 只带 1.95，比系统 rustc 1.96 还旧，达不到 rig 0.47.2 与
+    # 工作区 rust-version = "1.97.1" 的底线）。
     nixpkgs-tools.url =
       "https://releases.nixos.org/nixpkgs/nixpkgs-26.11pre1126808.619c39f6eac5/nixexprs.tar.zst";
   };
@@ -40,7 +41,8 @@
         {
           default = pkgs.mkShell {
             # Rust 工具链整组取自 26.11 快照，保证四个包版本一致。
-            # rig 0.46 要求 rustc 1.97.1 以上；26.05 的 1.95 不满足。
+            # 工作区 Cargo.toml 的 rust-version = "1.97.1"（rig 0.47.2 的下限）；
+            # 26.05 的 1.95 不满足。
             packages = [
               toolsPkgs.cargo
               toolsPkgs.rustc

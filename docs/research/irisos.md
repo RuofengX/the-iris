@@ -1,6 +1,10 @@
 # irisOS 调研报告（只读）
 
 > 历史调研：本书记录当时的调研结论；当前实现与决策以代码和 [`overview.md`](overview.md) 为准。
+> 注：下文部分建议已与现行部署不同：`irish` 已直接 shell 化（不用 bash 分发器）；
+> `iris` 与 `root` 的登录 shell 都是 `/usr/bin/irish`，`iris-admin` 保留 `/bin/bash`
+> 作为 break-glass；不再使用 kargs/配置文件，配置只在 systemd 单元的 `Environment=`；
+> `toolbox` 已改名 `boxes`。以 `irisos/README.md` 与 `docs/design/config.md` 为准。
 
 基线：the-iris `master 8efb8c3`。本次只读取代码、官方文档、本机参考目录和 Delta 历史线程，未修改任何文件。以下用 **【核实】** 表示有官方文档或本机代码/文件依据，用 **【建议/推测】** 表示设计建议或尚未实测的推断。
 
@@ -9,7 +13,7 @@
 1. **bootc 可行，建议从 Fedora bootc 起步**：服务二进制直接放进 `/usr/bin`，随 OS 镜像原子升级/回滚；`toolbox` 用 rootless Podman 用户服务加 linger。不要在 Containerfile 构建阶段 `podman pull` 嵌套镜像。
 2. **启动参数可以放非敏感模型配置，绝不能放 API key**：`/proc/cmdline` 默认所有本地用户可读（本机实测权限 `0444`），并持久化在 `/boot/loader/entries`、可能进入启动日志。只放 `provider/model/base_url/api_key_env 名称` 等短值；密钥用 systemd credentials，绑定 TPM/host key，且只交给 `infer` 服务。
 3. **`infer` 建议做成系统服务并独占密钥**；`skill`、`khala`、`toolbox` 建议作为主用户的 `systemd --user` 服务（配合 linger）；`irish` 不是常驻服务，而是登录 shell，由 getty/sshd 按会话启动。
-4. **当前 irish 不能直接设为登录 shell**：它没有 POSIX `-c` 语义、非 TTY 下会直接 `enable_raw_mode()`、启动即要求模型配置和密钥。直接改 `/etc/passwd` 会破坏 `ssh host cmd`、`scp/sftp`、`sudo`、脚本等。最低可行方案是增加 shell 分发入口（`-c`/非 TTY 转发给 `/bin/bash`），root 和管理员保留 bash。
+4. **当前 irish 不能直接设为登录 shell【历史结论，后续已实现 shell 化】**：它没有 POSIX `-c` 语义、非 TTY 下会直接 `enable_raw_mode()`、启动即要求模型配置和密钥。当时最低可行方案是增加 shell 分发入口（`-c`/非 TTY 转发给 `/bin/bash`），root 和管理员保留 bash；现行部署已改为 irish 直接 shell 化，`iris` 与 `root` 登录 shell 均为 `/usr/bin/irish`，仅 `iris-admin` 保留 `/bin/bash`（见文首注）。
 5. **当前代码与目标架构还有明显缺口**：`infer`、`skill`、`toolbox` 尚未实现；`irish` 和 `khala` 目前仍直接调用模型并从环境变量读密钥；`irish` 还忽略命名 provider。部署前需要先补配置源、credential 读取和 A2A 解耦。
 
 ---
@@ -253,10 +257,10 @@ exec /usr/bin/irish-tui
 
 若要求 passwd shell 必须字面是 `/usr/bin/irish`，让这个 `/usr/bin/irish` 作为分发器，TUI 放在 `/usr/libexec/irish-tui`。无论哪种方式，都要确保：
 
-- **root 和管理员保留 `/bin/bash`**：不要把 root 的 passwd shell 改成 irish；建议创建 `wheel` 组管理员账户作为 break-glass，或在 tty2 保留 bash 登录。
+- **历史建议已被现行部署取代**：现在是 `iris` 与 `root` 的登录 shell 均为 `/usr/bin/irish`（`irish` 自身 shell 化），另建 `wheel` 组 break-glass 管理员 `iris-admin` 保留 `/bin/bash`；见 `irisos/README.md` 与 `provision.sh`。
 - **`/etc/shells` 同时保留 `/bin/bash`、`/bin/sh`，并加入 `/usr/bin/irish`（或包装器路径）**，避免 PAM/chsh/su 把 irish 当 restricted shell。
 - **`sshd` 非交互测试必须通过**：`ssh user@host true`、`ssh user@host 'printf ok'`、`scp`、`sftp`、`rsync`；依赖分发器把 `-c` 交给 bash。
-- **sudo/su**：`sudo -i` 用 root 的 bash；`sudo -u iris -s` 会走 iris 的 shell；不要全局改 `/etc/default/useradd` 的 `SHELL=`，只对指定主用户设置 `-s`。
+- **sudo/su**：`sudo -i` 走 root 的 passwd shell（现行部署为 `/usr/bin/irish`）；`sudo -u iris -s` 会走 iris 的 shell；不要全局改 `/etc/default/useradd` 的 `SHELL=`，只对指定主用户设置 `-s`。
 - **TTY 与失败回退**：irish 应在 `stdin/stdout` 不是 TTY、`TERM=dumb`、配置/密钥缺失或内联视口初始化失败时回退到 bash（或明确提示后退出）。
 - **`--print` 保留为显式 CLI**，不等于 shell `-c`；在 shell 分发器方案下，需要 `--print` 可直接调用 `/usr/bin/irish` 的 TUI 路径（或单独保留 `irish-cli`）。
 - **退出码**：`-c` 交给 bash 时用 `exec` 保留原退出码；交互 TUI 退出返回 0；`--print` 失败返回非零。
@@ -274,7 +278,7 @@ exec /usr/bin/irish-tui
      # 若 /home 在 Fedora bootc 上是 /var/home 的符号链接，home 实际落在 /var/home/iris
      loginctl enable-linger iris
      ```
-  3. root 不动；需要管理员时创建另一个 `-s /bin/bash` 的 `wheel` 用户；
+  3. root 登录 shell 也设为 `/usr/bin/irish`；另建一个 `-s /bin/bash` 的 `wheel` 用户 `iris-admin` 作为 break-glass（现行 `provision.sh` 如此）；
   4. 已有用户用 `usermod -s /usr/bin/irish iris`，并确认 `/etc/shells` 有对应项。
 - `/etc/shells` 可在镜像构建时追加（`grep -qx ... || echo ... >> /etc/shells`），但它是 `/etc` 机器本地状态；如果机器已本地修改过该文件，升级可能不覆盖，应在 provisioning 时幂等检查。
 - `/etc/passwd` 如果在镜像构建时创建固定用户，必须接受 `/etc` 合并语义和 UID 固定风险；更干净的是首次启动 provisioning。
@@ -333,17 +337,17 @@ RUN bootc container lint
 
 ### 5.2 首次启动 provisioning 草案【建议】
 
-1. 创建主用户并设置默认 shell：`useradd -m -s /usr/bin/irish iris`；`loginctl enable-linger iris`；创建 break-glass 管理员用户（`-s /bin/bash -G wheel`），root 保持 bash。
+1. 创建主用户并设置默认 shell：`useradd -m -s /usr/bin/irish iris`；`loginctl enable-linger iris`；创建 break-glass 管理员用户（`-s /bin/bash -G wheel`）；现行还通过 `usermod -s /usr/bin/irish root` 把 root 登录 shell 也改为 irish。
 2. 启用用户服务：`systemctl --user enable --now iris-skill.service iris-khala.service iris-toolbox.service`；若使用用户级 Quadlet，确认 `podman.socket` 已启用。
 3. 注入 API key 到 `/var/lib/iris/credstore/iris-infer-api-key`（`systemd-creds encrypt`），`systemctl restart iris-infer.service`。
-4. 选择模型/端点：镜像固定值写 `/usr/lib/bootc/kargs.d/10-iris.toml`；安装时机器覆盖 `bootc install to-disk --karg=irisos.provider.model=... --karg=irisos.provider.base_url=... /dev/...`；安装后覆盖 `bootc loader-entries set-options-for-source --source iris --options "..."`（需版本支持），或按 bootc 文档编辑 BLS 条目并重启。
+4. 【历史草案，已废弃】原计划用 kargs 选模型/端点；现行实现取消 cmdline 与配置文件，配置写在各 systemd 单元的 `Environment=`（见 `irisos/README.md` 与 `docs/design/config.md`）。
 5. 验证：`bootc status`、`bootc container lint`、`systemctl status iris-infer iris-kargs`、`journalctl -u iris-infer -b`、`systemctl --user status iris-khala iris-skill`、`loginctl show-user iris -p Linger`、`getent passwd iris`、`ls -Z /usr/bin/irish /etc/shells`，以及 `ssh iris@host true`、`ssh -t iris@host`、`scp` 回归测试。
 
 ### 5.3 主要风险
 
 | 风险 | 影响 | 应对 |
 | --- | --- | --- |
-| 直接把当前 irish 设为 shell | SSH 非交互、scp/sftp、su、sudo、脚本全面失败；配置缺失时无法登录 | 先加分发器/wrapper；root 和 break-glass 保留 bash；配置失败回退 bash |
+| 直接把当前 irish 设为 shell（历史风险） | SSH 非交互、scp/sftp、su、sudo、脚本全面失败；配置缺失时无法登录 | 当时建议先加分发器/wrapper；现行实现已 shell 化（brush）并支持 `-c`/脚本/非 TTY，`iris` 与 `root` 都是 irish，`iris-admin` 保留 `/bin/bash` 作为 break-glass |
 | API key 写入 kernel cmdline | 本机任意用户可读、进入 BLS/日志/镜像层，长期泄露 | 禁止；只走 systemd credentials 或密钥服务；只给 infer |
 | 当前代码直接调用模型 | irish/khala 各自需要 API key，无法做密钥隔离 | 目标改造：infer 持密钥，khala/irish 走 A2A/MCP |
 | `/etc` 与 `/etc/passwd` 合并 | 构建期创建的 iris 用户可能无法随镜像更新、UID 漂移；rollback 可能回退 `/etc` 改动 | 人类用户在 provisioning 创建；系统用户用 sysusers/DynamicUser；密钥放 `/var` |

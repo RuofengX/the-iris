@@ -10,7 +10,9 @@
 //!   读端点。收到 Ctrl-C 或 SIGTERM 时停止接受新连接并删除套接字文件后退出。
 //! - `skill mcp [--endpoint read|write|dangerous] [--socket <path>]` 把标准
 //!   输入输出桥接到守护进程的某个端点，默认读端点（只读），客户端只需会说
-//!   stdio。infer 的默认智能体用 `skill mcp` 就是只读的。
+//!   stdio。infer 没有固定挂载的 MCP，调用者在 A2A 请求的 `iris.mcp` 里按需
+//!   启动它（需要把 `skill` 加进 infer 的 `IRIS_INFER__MCP_COMMANDS` 白名单）；
+//!   不指定 `--endpoint` 时只读。
 //!
 //! 配置只从 `IRIS_SKILL__*` 环境变量读（变量表见 `docs/design/config.md`）：
 //! 标量按 `__` 分层，`IRIS_SKILL__ROOTS` 是装 JSON 的根列表。没有配置文件、
