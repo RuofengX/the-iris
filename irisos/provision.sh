@@ -17,8 +17,8 @@
 # 本脚本做的事：
 #   1. 应用 sysusers，确认 iris-infer 系统用户、iris-services 组与
 #      /var/lib/iris/credstore；
-#   2. 创建/修正主用户 iris（登录 shell /usr/bin/irish）与 break-glass 管理员
-#      iris-admin（shell /bin/bash，wheel 组）；root 保持 /bin/bash 不改；
+#   2. 创建/修正主用户 iris 与 root 的登录 shell 为 /usr/bin/irish；break-glass
+#      管理员 iris-admin 保留 /bin/bash（wheel 组），作为 irish 出问题时的退路；
 #   3. 确认 /etc/shells 含 /usr/bin/irish；
 #   4. 删掉旧版留下的 A2A token/环境文件（幂等，见 LEGACY_A2A_FILES）；
 #   5. 写 systemd drop-in：iris-infer 依赖用户管理器（10-user-manager.conf）与
@@ -245,13 +245,14 @@ ensure_breakglass_user() {
     fi
 }
 
-check_root_shell() {
+ensure_root_shell() {
     local shell
     shell=$(getent passwd root | cut -d: -f7)
-    if [ "$shell" = "/bin/bash" ]; then
-        log "root 登录 shell 为 /bin/bash（保持不变）"
+    if [ "$shell" != "$IRISH_BIN" ]; then
+        usermod -s "$IRISH_BIN" root || die "修改 root 的登录 shell 失败"
+        log "已把 root 的登录 shell 改为 $IRISH_BIN（原为 ${shell:-空}）"
     else
-        warn "root 登录 shell 当前为 ${shell:-空}，不是 /bin/bash；本脚本不会修改 root"
+        log "root 登录 shell 为 $IRISH_BIN"
     fi
 }
 
@@ -554,7 +555,7 @@ main() {
     ensure_sysusers_and_dirs
     ensure_primary_user
     ensure_breakglass_user
-    check_root_shell
+    ensure_root_shell
 
     if [ -n "$SSH_KEY_FILE" ]; then
         install_ssh_key_for "$PRIMARY_USER"
