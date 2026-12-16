@@ -334,13 +334,16 @@ cleanup_legacy_a2a_files() {
 #   iris-infer.service 的 ExecStartPre 等。
 # - 20-local-client.conf：IRIS_INFER__CLIENTS 的 uids 白名单。infer 的 UDS 入口
 #   /run/iris/sockets/infer.sock 按连接方 SO_PEERCRED uid 认证本机客户端；这里
-#   允许主用户与 iris-infer 自身以客户端 iris 身份连接，不需要 token。
+#   允许 root、主用户、break-glass 用户与 iris-infer 自身以客户端 iris 身份连接，
+#   不需要 token。
 #
-# uid 从系统解析，不写死数字。要在 inject_api_key 重启 infer 之前落盘并 reload。
+# uid 从系统解析，不写死数字（root 恒为 0）。要在 inject_api_key 重启 infer
+# 之前落盘并 reload。
 write_infer_dropins() {
-    local primary_uid infer_uid
+    local primary_uid infer_uid breakglass_uid
     primary_uid=$(id -u "$PRIMARY_USER") || die "取 $PRIMARY_USER 的 uid 失败"
     infer_uid=$(id -u "$IRIS_INFER_USER") || die "取 $IRIS_INFER_USER 的 uid 失败"
+    breakglass_uid=$(id -u "$BREAKGLASS_USER") || die "取 $BREAKGLASS_USER 的 uid 失败"
 
     install -d -m 0755 "$INFER_DROPIN_DIR" || die "创建 $INFER_DROPIN_DIR 失败"
 
@@ -355,15 +358,17 @@ EOF
     log "已写 $user_manager_dropin：$INFER_UNIT 依赖 user@${primary_uid}.service"
 
     local local_client_dropin="$INFER_DROPIN_DIR/20-local-client.conf"
+    local uids="0,${primary_uid},${breakglass_uid},${infer_uid}"
     cat > "$local_client_dropin" <<EOF || die "写 $local_client_dropin 失败"
 # 由 provision.sh 生成：本机 UDS 客户端 iris 的 uid 白名单。
-# infer 按连接方 SO_PEERCRED uid 认证本机客户端；这里允许 $PRIMARY_USER（${primary_uid}）
-# 与 $IRIS_INFER_USER（${infer_uid}）以客户端 iris 身份连接，不需要 token。
+# infer 按连接方 SO_PEERCRED uid 认证本机客户端；这里允许 root（0）、$PRIMARY_USER
+# （${primary_uid}）、$BREAKGLASS_USER（${breakglass_uid}）与 $IRIS_INFER_USER
+# （${infer_uid}）以客户端 iris 身份连接，不需要 token。
 [Service]
-Environment='IRIS_INFER__CLIENTS=[{"name":"iris","uids":[${primary_uid},${infer_uid}]}]'
+Environment='IRIS_INFER__CLIENTS=[{"name":"iris","uids":[${uids}]}]'
 EOF
     chmod 0644 "$local_client_dropin"
-    log "已写 $local_client_dropin：iris 客户端 uid 白名单 [${primary_uid},${infer_uid}]"
+    log "已写 $local_client_dropin：iris 客户端 uid 白名单 [${uids}]"
 
     if ! systemctl daemon-reload; then
         die "systemctl daemon-reload 失败"

@@ -135,7 +135,7 @@ sudo /usr/libexec/irisos/provision.sh
 | 位置 | 内容 | 谁读 |
 | --- | --- | --- |
 | `/etc/systemd/system/iris-infer.service.d/10-user-manager.conf` | `After=`/`Wants=` `user@<uid>.service`，让 infer 依赖主用户的用户管理器（启动顺序） | systemd PID 1 |
-| `/etc/systemd/system/iris-infer.service.d/20-local-client.conf` | `Environment='IRIS_INFER__CLIENTS=[{"name":"iris","uids":[<主用户 uid>,<iris-infer uid>]}]'` | `iris-infer.service`（覆盖单元里的默认值 `[{"name":"iris"}]`） |
+| `/etc/systemd/system/iris-infer.service.d/20-local-client.conf` | `Environment='IRIS_INFER__CLIENTS=[{"name":"iris","uids":[0,<主用户 uid>,<iris-admin uid>,<iris-infer uid>]}]'` | `iris-infer.service`（覆盖单元里的默认值 `[{"name":"iris"}]`） |
 | `/etc/systemd/user/iris-boxes.service.d/10-tenants.conf` | `Environment='IRIS_BOXES__TENANTS={"<主用户名>":{"uids":[<主用户 uid>,<iris-infer uid>]}}'` | `iris-boxes.service` |
 
 没有 `irisos.toml`，也没有 `/etc/iris/*.env` 或 `/etc/profile.d` 钩子：`/etc/iris/`
@@ -149,7 +149,7 @@ sudo /usr/libexec/irisos/provision.sh
 - 只有 provider API key 是密钥（见 §6，`LoadCredentialEncrypted` 注入 `iris-infer.service`）；
   本机客户端没有 token，也不落任何明文文件。`IRIS_INFER__CLIENTS` 的 `token_file`/`token_env`
   只留给 TCP HTTP 客户端，默认不用。
-- 本机客户端必须命中 `uids`（或带 token）：不在 `CLIENTS` 里、也没有 token 的连接会被拒。
+- 本机客户端必须命中 `uids`（或带 token）：不在 `CLIENTS` 里、也没有 token 的连接会被拒。provision 的 `uids` 包含 root、主用户、`iris-admin` 与 `iris-infer`，所以这几个账户下跑 `irish` 或 `curl --unix-socket` 都能连。
   换了主用户或 `iris-infer` 的 uid 变了，重跑 `provision.sh` 重新生成 drop-in。
 - `20-local-client.conf` 覆盖单元里的 `IRIS_INFER__CLIENTS`：要加带 token 的其他客户端，
   用 `systemctl edit` 写更高序号的 drop-in（如 `30-*.conf`），否则会被它覆盖。
