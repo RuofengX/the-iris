@@ -1,5 +1,7 @@
 # openai/codex TUI 终端界面源码调研
 
+> 历史调研：本书记录当时的调研结论；当前实现与决策以代码和 [`overview.md`](overview.md) 为准。
+
 状态：已完成。日期：2026-04-18。作者：subpi 会话 subpi-mxn2ef8q-6。
 
 源码位置：`/tmp/research/codex`。命令：

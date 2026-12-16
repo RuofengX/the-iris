@@ -1,5 +1,7 @@
 # khala 解耦与 A2A 推理托管调研报告
 
+> 历史调研：本书记录当时的调研结论；当前实现与决策以代码和 [`overview.md`](overview.md) 为准。
+
 调研基线：`the-iris` master `8efb8c3`；外部 Python khala：`~/.local/share/delta/worktrees/mvc1t27vpnwb/khala`（MIT）。本次只读，未修改任何文件，未运行构建或测试；代码事实来自当前工作区，旧方案事实来自 Delta 线程记录，外部 crate 事实来自 crates.io API / docs.rs / GitHub（查询时间 2026-12-15）。
 
 ## 0. 结论摘要

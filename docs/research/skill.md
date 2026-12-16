@@ -1,5 +1,7 @@
 # the-iris skill 技能库调研报告（只读）
 
+> 历史调研：本书记录当时的调研结论；当前实现与决策以代码和 [`overview.md`](overview.md) 为准。
+
 结论先行：**不要自造技能格式，也不要自造 MCP 协议层。** 上游 `rmcp` 3.12/3.13 已内置 SEP-2640 Skills 扩展（`skills/list`、`skills/get`、`resources/directory/read` 与 `Skill` 类型、客户端方法）；Agent Skills 的 `SKILL.md` 规范已稳定。真正需要自研的只有「多根目录聚合、symlink、大技能、写回、文件监视」这层胶水，因为 `rmcp` 自带的 `SkillCatalog` 是单根、拒 symlink、512 文件/16 MiB 硬限、全量字节快照、不可写，和本机真实语料冲突。
 
 本报告已核实：项目当前 `Cargo.toml` 请求 `rmcp = "3.12"`，`Cargo.lock` 实际解析为 **rmcp 3.13.0**；本地缓存同时有 3.12.0/3.13.0，两者 `model/skill.rs` 与 `handler/server/skill_catalog.rs` 内容完全一致（diff 无输出）。项目当前未启用 `skills-fs` 特性，`Cargo.lock` 里没有 `yaml_serde`、`cap-std`、`cap-fs-ext`。

@@ -2,7 +2,21 @@
 
 日期 2026-12-15。范围：把老的单图设计改成常驻守护进程。对内跑多张图，对外只开一个 MCP 接口。
 
-实现说明：原 `irisd` 已更名为 `khala`，代码拆为三个 crate：`crates/core`（公用抽象）、`crates/irish`（人机对话）、`crates/khala`（图推理框架，`khala serve` / `khala mcp`）。irish 不启动 khala，由用户在 irish 配置里用 `[[mcp.servers]]` 以 stdio 接入；最终集成留给 the-iris OS 项目。共享经验库概念见 `docs/design/khala-concepts.md`。
+本文是当时的草案，下文描述的设计已经被后续实现超出；当前行为以代码与 [`docs/guide/khala.md`](../guide/khala.md) 为准。与下文不同的事实：
+
+- 工作区现在是六个 crate：`core`、`infer`、`irish`、`khala`、`skill`、`boxes`（原 `agentbox`）。`irish` 与 `khala` 互不依赖，都只依赖 `core`。
+- `khala` 子命令：`khala serve`、`khala mcp [--endpoint read|write] [--socket <path>]`、`khala node-mcp --socket <path>`；读/写端点是两个不同的 Unix 套接字（写端点路径是读端点加 `.write`），默认权限 `0660` 而不是 `0600`。
+- 对外工具不再是一个 `graph` 工具的 `op`/`args` 形式，而是平铺的工具名：读端点的 `list_graphs`、`get_graph`、`graph_tree`、`graph_stats`、`search_experiences`、`list_methods` 等；写端点的 `create_graph`、`add_node`、`link_nodes`、`write_entry`、`claim_node`、`submit_node`、`run_graph`…；另有按节点尝试生成的节点作用域端点（只注册 `submit`/`fail`/`cancel`）。
+- 图 id 不再由客户端指定：`create_graph` 由操作系统随机数生成不可枚举的秘密图 id，持有即可在写端点编辑。
+- 存储改成 SQLite 三库：`[khala].db_dir` 下的 `graphs.db`、`experiences.db`、`methods.db`；不再有 `graph.toml`、`nodes/*.jsonl`、`log.jsonl`，也不再扫描 `graphs_dir`。
+- 节点推理不在 khala 里调用模型：每次尝试是一个 A2A 任务，经 A2A 交给 `infer` 的智能体；`infer` 按请求 metadata 的 `iris.mcp` 用 `khala node-mcp --socket <path>` 挂回节点作用域工具。khala 不持有模型密钥。
+- 角色制保留（`planner`/`scout`/`worker`/`deliverer`/`system`），但图内智能体只有 `id`/`role`/`card_url`：模型与工具策略归 `infer`，没有 `Agent.model` 与 `Agent.tools` 白名单。`system` 不能做图内智能体；外部写端点等同 `system`，节点作用域凭据只能写自己这个节点的结果。
+- 节点输入不设 token 上限也不截断；没有步数/深度/上下文窗口/单任务超时硬上限。单图上限保留：节点 256、条目 512、日志滚动 2048（均为代码常量）。
+- 配置：[daemon].socket_path 与 [khala]（db_dir、socket_*、node_socket_*）、[khala.a2a]（card_url、bearer_token*）；不吃 cmdline，`khala` 也不再生成默认配置文件。
+- 接入方式：`irish` 是 brush 交互 shell，AI 聊天走 A2A 调 `infer`；不再把 `[[mcp.servers]]` 写在 irish 配置里，智能体的 MCP 写在 `[[infer.agents.mcp]]`。
+- 草案末尾的待定项已定：保留角色制；上下文继承只取直接上游，更远的用 `joins` 显式引用；先用 Unix 套接字 + stdio 代理，不做 HTTP。
+
+共享经验库概念见 [`docs/design/khala-concepts.md`](../design/khala-concepts.md)；决策与评审修订见 [`docs/research/overview.md`](../research/overview.md)。
 
 ## 老设计
 

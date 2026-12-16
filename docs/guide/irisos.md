@@ -11,8 +11,12 @@ irisOS 基于 Fedora bootc 45：服务二进制放 `/usr/bin`，由 systemd 部�
 - 系统用户/目录：`irisos/sysusers/iris.conf`、`irisos/tmpfiles/iris.conf`
 - 首次启动 provisioning：`irisos/provision.sh`
 
-完整的构建/安装步骤、kargs 覆盖、密钥注入与轮换、升级回滚、验收检查清单、对其他 worker 实现的假设清单与已知风险，见 [`irisos/README.md`](../../irisos/README.md)。
+完整的构建/安装步骤、A2A 接线、kargs 覆盖、密钥注入与轮换、升级回滚、验收检查清单、对其他 worker 实现的假设清单与已知风险，见 [`irisos/README.md`](../../irisos/README.md)。
 
 决策与风险背景见 [`docs/research/overview.md`](../research/overview.md) 与 [`docs/research/irisos.md`](../research/irisos.md)。
 
-当前状态：部署文件已准备并做过静态校验，**镜像尚未实际构建或在 bootc 主机上验证**；`infer`/`skill`/`boxes` 仍是空桩，`irish` 尚未 shell 化，`core` 的 cmdline 配置源与凭证文件读取由其他 worker 实现。在这些实现完成前，不能把本部署当作可登录、可用的成品系统。
+当前状态：
+
+- 工作区的六个 crate（`core`、`infer`、`irish`、`khala`、`skill`、`boxes`）已实现，不是空桩；`core` 的 cmdline 配置源与凭证文件读取已落地。
+- 部署文件做过静态校验；用 Fedora Cloud 45 镜像在 libvirt VM 里跑过 `provision.sh`，`iris-infer` 与三个用户服务 active，`irish -c` 可用；用本地 mock 模型端点跑通过真实 A2A 推理链路。
+- **bootc 镜像本身尚未实际启动验证**（构建与 lint 已在容器里做过，bootc-image-builder 在当前环境跑不了）。详见 [`irisos/README.md`](../../irisos/README.md) 的「校验与未验证项」。

@@ -27,29 +27,24 @@
 
 | 概念 | 现有落点 | 说明 |
 | --- | --- | --- |
-| 共享经验 | `Graph.lessons`、`WriteOp::Lesson`、MCP `lesson` 操作、节点 `graph` 工具 | 目前是自由文本列表，v1 结束门槛不要求经验；是结构化经验的自然入口。 |
-| 证据与材料 | `Graph.contexts`（`Entry`，不可变、同文按 SHA-256 去重）与节点上下文继承 | 条目可承载证据与适用范围；节点通过 `needs` / `joins` 取材料。 |
-| 角色与权限 | `Actor`（外部 MCP 客户端等同 `system`，节点按图内 `Agent.role` 过滤） | 已有“哪些写入由谁发起”的边界，可直接用来区分经验写入与验证者。 |
-| MCP 服务 | `graphs`（图管理）与 `graph`（单图读写与运行）两个工具；`khala serve` 持守护进程，`khala mcp` 做 stdio 代理 | 对外接口已经是 MCP；本地 Unix 套接字权限 0600。 |
-| 存储 | `graphs_dir/<id>/` 下的 `graph.toml`、`log.jsonl` 与 `nodes/` | 人可读、可 diff、原子写；当前不引入 SQLite。 |
+| 共享经验 | `crates/khala/src/store/experience.rs`（`experiences.db`）；MCP 写端点的 `write_experience`/`verify_experience`，读端点的 `search_experiences`/`get_experience`/`related_experiences` | 结构化经验：`question` + `answer` + `evidence` + `scope` + `tags` + `confidence` + `ttl_days`；无证据自动降级为 `rumor`。图里的自由文本 `lessons` 已由它取代。 |
+| 证据与验证 | `experience_verifications` 表（追加式），`corroboration_count`/`refutation_count`；`refute` 把状态置 `disputed` | 只追加不删除；检索按相关性、置信度、时效与反驳数综合排序。 |
+| 入站脱敏 | 未做 | 服务端还不对入站文本做脱敏；写入前由调用方自己负责。 |
+| 角色与权限 | `Actor`（外部写端点等同 `system`，节点作用域凭据绑定 `(agent, node, attempt)`，带 agent 的发起者永远拿不到 system 权限） | 已有“哪些写入由谁发起”的边界；图内智能体只有 `id`/`role`/`card_url`。 |
+| MCP 服务 | 读端点（只注册查询工具）、写端点（图编辑/运行控制/经验与方法写入）、节点作用域端点（`submit`/`fail`/`cancel`）；`khala serve` 持守护进程，`khala mcp [--endpoint read\|write]` 做 stdio 代理 | 读写工具已经分端点；套接字默认权限 `0660`，跨 UID 可配 `socket_dir`/`socket_group`。 |
+| 存储 | `[khala].db_dir` 下的三个独立 SQLite 库：`graphs.db`、`experiences.db`、`methods.db`（`rusqlite` / `tokio_rusqlite`） | 数据库是唯一真源（不再有 `graph.toml`/`log.jsonl`/`nodes/*.jsonl`）；经验库用 FTS5 加中文 bigram 展开做全文检索。 |
+| 方法图 | `crates/khala/src/store/method.rs`（`methods.db`）；`create_method`/`add_method_node`/`link_method_nodes`/`update_method_status`，读端点 `list_methods`/`get_method`/`search_methods` | 可复用的方法图模板：待定项之外新增的模块，与运行图分开存放。 |
 
-## 下一步可以怎么落地
+## 概念落地的进度
 
-以下均为待办方向，当前代码还未实现：
-
-1. **结构化经验**：在保留现有 `lessons` 兼容的前提下，为经验增加问题、答案、
-   证据、范围、标签与置信度；`lesson` 操作与图文档 TOML 同步演进。
-2. **入站脱敏**：对 `add_context`、`lesson`、`submit` 等入站文本做服务端脱敏
-   （密钥、家目录、内网地址、邮箱等）并把脱敏报告返回给调用方。
-3. **证据与验证**：无证据的经验标为 `rumor` 降权；佐证/反驳采用追加式记录，
-   不删除已有经验。
-4. **按问题检索**：对外提供按问题检索经验的 MCP 操作或工具，先做结构化过滤与
-   简单排序，不引入 embedding；若需要全文检索再评估现成方案。
-5. **读写分离**：给只读客户端不暴露写工具（或拆分读/写工具组/端点），默认
-   只在本机或私有网络提供服务。
+1. **结构化经验**：已落地（`experiences.db` 与 `write_experience`/`verify_experience`/`search_experiences`）。
+2. **入站脱敏**：未做，仍是待办。
+3. **证据与验证**：已落地（无证据降 `rumor`，佐证/反驳追加式记录并影响排序）。
+4. **按问题检索**：已落地（FTS5 全文检索、`tags`/`scope` 过滤、按相关性/置信度/时效/反驳数排序）；未引入 embedding。
+5. **读写分离**：已落地（读/写/节点三套 MCP 端点，只读端点看不到写工具）。
 
 ## 非目标
 
 - 不复制原项目的 Python 代码、SQLite schema 或 FastMCP 服务。
-- 不为了“统一”把图文档塞进对话上下文流式存储；图仍需原子替换与日志镜像。
-- 不提前引入向量检索或外部数据库；先保持文件存储的可读与可 diff。
+- 不为了“统一”把图塞进对话上下文流式存储；运行图、经验与方法各用独立的 SQLite 库，不混库混表。
+- 不引入向量检索或外部数据库服务。
