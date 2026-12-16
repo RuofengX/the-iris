@@ -8,12 +8,7 @@
 //!
 //! - 所有写操作走 [`Graph::apply`]，带发起者 [`Actor`] 与期望版本 `rev`。
 //!   版本不符直接拒绝（[`GraphError::RevConflict`]）。
-//! - 每次成功写入追加一条日志，并递增 `rev` 与 `seq`。日志最多保留最近
-//!   [`MAX_LOG`] 条：达到上限后追加会丢弃最旧条目，保留条目的 `seq`/`rev`
-//!   不变，`seq`/`rev` 继续递增，所以日志满不会让图变成只读。
-//! - 单图规模上限在核心写入口统一检查：节点数（`add_node` 与 `revise` 的
-//!   替代节点）不超过 [`MAX_NODES`]，上下文条目数（`add_context` 新建条目）
-//!   不超过 [`MAX_CONTEXTS`]，超限返回 [`GraphError::LimitExceeded`]。
+//! - 每次成功写入追加一条日志，并递增 `rev` 与 `seq`。
 //! - 改图只追加：节点不删除，修订用取代标记（[`WriteOp::Supersede`] /
 //!   [`WriteOp::Revise`]），旧节点标成 `superseded` 并保留。
 //! - `revise` 追加替代节点，并把下游指向旧节点的 `needs` 边与 `node.needs`
@@ -26,16 +21,14 @@
 //!   智能体的凭据绑定到具体的 `(agent, node)`，只能 `claim` / `submit` / `fail`
 //!   / `cancel` 自己这个节点；改图结构、验收与结束走写端点（system）。带
 //!   `agent` 的发起者以图内该智能体的角色为准，调用方填的 [`Actor::role`] 不
-//!   生效；带 `agent` 的发起者永远拿不到 system 权限。
-//! - 图 id 与节点 id 必须满足 [`valid_id`]（非空、最多 [`MAX_ID_LEN`] 字节、
-//!   只含 `[A-Za-z0-9._-]`、不是 `.` 或 `..`），避免拼文件路径时穿越目录。
+//!   生效；带 `agent` 的发起者拿不到 system 权限。
+//! - 节点 id 与图内其他标识是非空字符串，图内唯一。
 //!
 //! # 版本与日志不变量
 //!
 //! 每次成功写入同时递增 `rev` 与 `seq`，所以 `rev == seq`。日志条目的 `seq`
 //! 与 `rev` 严格递增且彼此相等；日志不为空时最后一条的 `seq`/`rev` 等于图的
-//! `seq`/`rev`。`rev = seq = 0` 的初始图日志为空。滚动丢弃旧日志后这些关系
-//! 仍然成立（只是第一条日志的 `seq` 不再从 1 开始）。
+//! `seq`/`rev`。`rev = seq = 0` 的初始图日志为空。
 //!
 //! # 验收与结束
 //!
@@ -44,13 +37,16 @@
 //! `running` 节点）且验收通过；验收未通过时只有 system 能越过，并在日志里
 //! 记一条「system 越过验收」。
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashSet;
 use std::fmt;
 
 use rig_core::completion::Usage;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+
+use super::topo_sort;
+use crate::util::hex;
 
 /// 图状态。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +57,31 @@ pub enum GraphStatus {
     Open,
     /// 已通过结束门槛。
     Finished,
+}
+
+impl GraphStatus {
+    /// 状态名。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Finished => "finished",
+        }
+    }
+
+    /// 从字符串解析。
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "open" => Some(Self::Open),
+            "finished" => Some(Self::Finished),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for GraphStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// 智能体角色。保留老设计的角色制（待定项 1 采纳建议）。
@@ -91,6 +112,18 @@ impl Role {
             Self::Worker => "worker",
             Self::Deliverer => "deliverer",
             Self::System => "system",
+        }
+    }
+
+    /// 从字符串解析。
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "planner" => Some(Self::Planner),
+            "scout" => Some(Self::Scout),
+            "worker" => Some(Self::Worker),
+            "deliverer" => Some(Self::Deliverer),
+            "system" => Some(Self::System),
+            _ => None,
         }
     }
 }
@@ -138,6 +171,20 @@ impl NodeStatus {
             Self::Interrupted => "interrupted",
         }
     }
+
+    /// 从字符串解析。
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "pending" => Some(Self::Pending),
+            "running" => Some(Self::Running),
+            "done" => Some(Self::Done),
+            "failed" => Some(Self::Failed),
+            "cancelled" => Some(Self::Cancelled),
+            "superseded" => Some(Self::Superseded),
+            "interrupted" => Some(Self::Interrupted),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for NodeStatus {
@@ -147,21 +194,31 @@ impl fmt::Display for NodeStatus {
 }
 
 /// 边类型。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EdgeKind {
     /// 决定顺序，上游完成才解锁下游。
+    #[default]
     Needs,
     /// 只并入输入，不阻塞；也可以用来显式引用更远的节点。
     Joins,
 }
 
 impl EdgeKind {
-    /// 边类型名，与 TOML 里的写法一致。
+    /// 边类型名。
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Needs => "needs",
             Self::Joins => "joins",
+        }
+    }
+
+    /// 从字符串解析。
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "needs" => Some(Self::Needs),
+            "joins" => Some(Self::Joins),
+            _ => None,
         }
     }
 }
@@ -297,20 +354,11 @@ impl Entry {
 
     /// 一段文本的 SHA-256 摘要，十六进制小写。
     pub fn sha_of(text: &str) -> String {
-        let digest = Sha256::digest(text.as_bytes());
-        let mut out = String::with_capacity(digest.len() * 2);
-        for byte in digest {
-            use std::fmt::Write as _;
-            let _ = write!(out, "{byte:02x}");
-        }
-        out
+        hex(&Sha256::digest(text.as_bytes()))
     }
 }
 
 /// 写日志的一条记录。每次成功写入追加一条。
-///
-/// 日志只保留最近 [`MAX_LOG`] 条；旧条目被滚动丢弃后，保留条目的 `seq`/`rev`
-/// 保持写入时的原值，不会重新编号。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogEntry {
     /// 日志序号，与写入前的 `Graph::seq` 加一相同；与写入后的 `Graph::rev`
@@ -330,10 +378,8 @@ pub struct LogEntry {
 /// 一张图。
 ///
 /// `rev` 是乐观并发版本，每次成功写入加一；`seq` 是日志序号，每次成功写入
-/// 加一。两者同步递增，所以始终 `rev == seq`。`log` 只保留最近 [`MAX_LOG`] 条：
-/// 超过上限时丢弃最旧条目，保留条目的 `seq`/`rev` 原值不变，最后一条日志的
-/// `seq` 与 `rev` 等于图的 `seq` 与 `rev`（日志非空时）。因此 `log.len()` 不再
-/// 等于 `seq`。
+/// 加一。两者同步递增，所以始终 `rev == seq`。`log` 保留全部写入历史，
+/// 最后一条日志的 `seq` 与 `rev` 等于图的 `seq` 与 `rev`（日志非空时）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Graph {
     /// 图 id。
@@ -609,9 +655,6 @@ pub enum GraphError {
     /// 上下文条目 id 重复。
     #[error("上下文条目已存在：{0}")]
     DuplicateEntry(String),
-    /// 超过单图规模上限（节点数或上下文条目数）。
-    #[error("超过单图上限：{0}")]
-    LimitExceeded(String),
     /// 同一对节点之间已经有边。
     #[error("边已存在：{from} -> {to}")]
     DuplicateEdge {
@@ -666,10 +709,6 @@ pub enum GraphError {
     /// 内容不合法。
     #[error("内容不合法：{0}")]
     Invalid(String),
-    /// 标识不合法；只允许非空、最多 [`MAX_ID_LEN`] 字节、`[A-Za-z0-9._-]+`，
-    /// 且不是 `.` 或 `..`。
-    #[error("标识不合法：{0}")]
-    InvalidId(String),
     /// 领取节点时依赖尚未完成（system 可以越级领取）。
     #[error("节点依赖尚未完成，不能领取：{0}")]
     NotReady(String),
@@ -683,53 +722,8 @@ fn usage_is_empty(usage: &Usage) -> bool {
     !usage.is_reported()
 }
 
-/// 图 id 与节点 id 的最大长度（字节）。
-///
-/// 节点 id 会进入 SQLite 主键与 MCP 参数，限制长度避免超长标识。
-pub const MAX_ID_LEN: usize = 64;
-
-/// 单图节点数上限（含已取代的历史节点）。
-///
-/// 在 [`Graph::apply`] 里统一检查：`add_node` 与 `revise` 追加替代节点超限时
-/// 返回 [`GraphError::LimitExceeded`]。
-pub const MAX_NODES: usize = 256;
-
-/// 单图上下文条目数上限（同文去重不新增条目的不算）。
-///
-/// 在 [`Graph::apply`] 里统一检查：`add_context` 新建条目超限时返回
-/// [`GraphError::LimitExceeded`]。
-pub const MAX_CONTEXTS: usize = 512;
-
-/// 单图日志保留条数上限（`Graph::log` 与 `log.jsonl` 的行数）。
-///
-/// 日志是滚动窗口：追加后超过上限就丢弃最旧条目，保留条目的 `seq`/`rev`
-/// 不变，`seq`/`rev` 继续递增。因此日志达到上限不会拒绝写。
-pub const MAX_LOG: usize = 2048;
-
-/// 判断标识是否合法：非空、最多 [`MAX_ID_LEN`] 字节，只含 ASCII 字母、数字、
-/// `_`、`-`、`.`，且不是 `.` 或 `..`。
-///
-/// 图 id 与节点 id 用它校验，避免拼文件路径时穿越目录、避免文件名过长。
-pub fn valid_id(id: &str) -> bool {
-    if id.is_empty() || id.len() > MAX_ID_LEN || id == "." || id == ".." {
-        return false;
-    }
-    id.bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
-}
-
-fn check_id(id: &str, what: &str) -> Result<(), GraphError> {
-    if valid_id(id) {
-        Ok(())
-    } else {
-        Err(GraphError::InvalidId(format!("{what} {id:?}")))
-    }
-}
-
 impl Graph {
     /// 新建一张空图，版本与日志序号从 0 开始。
-    ///
-    /// 图 id 应当满足 [`valid_id`]；[`Graph::validate`] 会检查。
     pub fn new(
         id: impl Into<String>,
         goal: impl Into<String>,
@@ -780,7 +774,7 @@ impl Graph {
     ///
     /// 只在启动扫描时调用，不走外部写操作的版本检查；仍然遵守 append-only 与
     /// rev/seq 规则：每个被改写的节点使 `rev` 与 `seq` 各加一，并追加一条
-    /// `op = "interrupt"` 的日志（日志满时同样滚动）。返回改写的节点数。
+    /// `op = "interrupt"` 的日志。返回改写的节点数。
     pub fn recover_interrupted(&mut self, note: &str) -> usize {
         let running: Vec<String> = self
             .nodes
@@ -823,14 +817,13 @@ impl Graph {
 
     // -- 校验 --------------------------------------------------------------
 
-    /// 校验图的一致性：id 合法、图内智能体不是 system、引用存在、无重名、
+    /// 校验图的一致性：图内智能体不是 system、引用存在、无重名、
     /// 上下文摘要正确、边与 `needs` 字段一致、依赖无环，以及版本与日志满足
     /// 不变量（`rev == seq`、日志 `seq`/`rev` 严格递增且相等、最后一条日志的
     /// `seq`/`rev` 等于图的 `seq`/`rev`）。
     ///
     /// 初始图 `rev = seq = 0` 且日志为空是合法的。
     pub fn validate(&self) -> Result<(), GraphError> {
-        check_id(&self.id, "图 id")?;
         let mut agent_ids = HashSet::new();
         for agent in &self.agents {
             if agent.role == Role::System {
@@ -846,7 +839,6 @@ impl Graph {
 
         let mut node_ids = HashSet::new();
         for node in &self.nodes {
-            check_id(&node.id, "节点 id")?;
             if !node_ids.insert(node.id.as_str()) {
                 return Err(GraphError::DuplicateNode(node.id.clone()));
             }
@@ -955,8 +947,7 @@ impl Graph {
             return Err(GraphError::Cycle("图中有环".to_string()));
         }
 
-        // 版本与日志一致性。滚动日志只影响保留哪段条目：保留条目的 seq/rev
-        // 仍是写入时的原值，因此递增、彼此相等、最后一条等于图版本这些关系不变。
+        // 版本与日志一致性：递增、彼此相等、最后一条等于图版本。
         if self.rev != self.seq {
             return Err(GraphError::Invalid(format!(
                 "图版本 rev {} 与日志序号 seq {} 不一致",
@@ -1002,13 +993,9 @@ impl Graph {
     /// 执行一次写操作。
     ///
     /// 先检查 `rev` 是否等于当前版本，再检查图状态、角色与领取人，全部通过后
-    /// 才改图，并递增 `rev`/`seq`、追加日志。任何检查失败都不改图。单图规模
-    /// 上限（节点数与上下文条目数）也在这里统一检查，超限返回
-    /// [`GraphError::LimitExceeded`]；日志长度是滚动上限，不会拒绝写。
+    /// 才改图，并递增 `rev`/`seq`、追加日志。任何检查失败都不改图。
     ///
-    /// 发起者带 `agent` 时，先按图内该智能体的角色覆盖 [`Actor::role`]；
-    /// 图内智能体不能是 system，带 agent 的发起者也不会得到 system 权限。
-    ///
+    /// 发起者带 `agent` 时，先按图内该智能体的角色覆盖 [`Actor::role`]。
     /// 权限：写端点（system，不带 agent）全部允许；节点作用域发起者只能
     /// `claim` / `submit` / `fail` / `cancel` 自己绑定的那个节点，不能操作
     /// 别的节点、别的图或修改图结构。
@@ -1030,9 +1017,7 @@ impl Graph {
         Ok(Applied { rev: self.rev, id })
     }
 
-    /// 递增 `rev`/`seq`，追加一条日志并滚动到最多 [`MAX_LOG`] 条。
-    ///
-    /// 丢弃最旧条目时保留其余条目的 `seq`/`rev` 原值，`seq`/`rev` 继续递增。
+    /// 递增 `rev`/`seq`，追加一条日志。
     fn append_log(&mut self, role: Role, op: String, detail: String) {
         self.rev += 1;
         self.seq += 1;
@@ -1043,16 +1028,11 @@ impl Graph {
             op,
             detail,
         });
-        if self.log.len() > MAX_LOG {
-            let excess = self.log.len() - MAX_LOG;
-            self.log.drain(..excess);
-        }
     }
 
     /// 追加一条不改变图状态的日志，用于执行器跳过外部已取消或取代的节点等。
     ///
-    /// 同样检查 `rev` 与是否已结束，成功后递增 `rev`/`seq` 并追加日志（日志
-    /// 满时滚动）。
+    /// 同样检查 `rev` 与是否已结束，成功后递增 `rev`/`seq` 并追加日志。
     pub(crate) fn record(
         &mut self,
         actor: &Actor,
@@ -1077,20 +1057,12 @@ impl Graph {
     }
 
     /// 带 agent id 的发起者以图内该智能体的角色为准，避免调用方伪造角色越权。
-    ///
-    /// 防御性检查：即使图绕过 [`Graph::validate`] 带上了 system 智能体，绑定到
-    /// 节点的发起者（`agent.is_some()`）也不会被解析成 system 权限。
     fn resolve_actor(&self, actor: &Actor) -> Result<Actor, GraphError> {
         match &actor.agent {
             Some(id) => {
                 let agent = self
                     .agent(id)
                     .ok_or_else(|| GraphError::UnknownAgent(id.clone()))?;
-                if agent.role == Role::System {
-                    return Err(GraphError::Invalid(format!(
-                        "智能体 {id} 不能使用 system 角色：节点智能体不能获得 system 权限"
-                    )));
-                }
                 Ok(Actor {
                     role: agent.role,
                     agent: Some(id.clone()),
@@ -1159,11 +1131,6 @@ impl Graph {
             WriteOp::AddNode { node } => {
                 let node = *node;
                 self.check_new_node(&node)?;
-                if self.nodes.len() >= MAX_NODES {
-                    return Err(GraphError::LimitExceeded(format!(
-                        "节点数已达上限 {MAX_NODES}"
-                    )));
-                }
                 let id = node.id.clone();
                 for need in &node.needs {
                     self.edges.push(Edge {
@@ -1227,11 +1194,6 @@ impl Graph {
 
                 if self.contexts.iter().any(|context| context.id == entry.id) {
                     return Err(GraphError::DuplicateEntry(entry.id.clone()));
-                }
-                if self.contexts.len() >= MAX_CONTEXTS {
-                    return Err(GraphError::LimitExceeded(format!(
-                        "上下文条目数已达上限 {MAX_CONTEXTS}"
-                    )));
                 }
                 let id = entry.id.clone();
                 let owner = entry.owner.clone();
@@ -1328,16 +1290,7 @@ impl Graph {
                 expected_attempt,
             } => {
                 let index = self.node_index(&node)?;
-                if let Some(expected) = expected_attempt {
-                    let actual = self.nodes[index].attempt;
-                    if actual != expected {
-                        return Err(GraphError::AttemptMismatch {
-                            node,
-                            expected,
-                            actual,
-                        });
-                    }
-                }
+                self.check_attempt(&node, index, expected_attempt)?;
                 let status = self.nodes[index].status;
                 if status != NodeStatus::Running {
                     return Err(GraphError::InvalidTransition {
@@ -1360,16 +1313,7 @@ impl Graph {
                 expected_attempt,
             } => {
                 let index = self.node_index(&node)?;
-                if let Some(expected) = expected_attempt {
-                    let actual = self.nodes[index].attempt;
-                    if actual != expected {
-                        return Err(GraphError::AttemptMismatch {
-                            node,
-                            expected,
-                            actual,
-                        });
-                    }
-                }
+                self.check_attempt(&node, index, expected_attempt)?;
                 let status = self.nodes[index].status;
                 if status != NodeStatus::Running {
                     return Err(GraphError::InvalidTransition {
@@ -1392,16 +1336,7 @@ impl Graph {
                 expected_attempt,
             } => {
                 let index = self.node_index(&node)?;
-                if let Some(expected) = expected_attempt {
-                    let actual = self.nodes[index].attempt;
-                    if actual != expected {
-                        return Err(GraphError::AttemptMismatch {
-                            node,
-                            expected,
-                            actual,
-                        });
-                    }
-                }
+                self.check_attempt(&node, index, expected_attempt)?;
                 let status = self.nodes[index].status;
                 if !matches!(
                     status,
@@ -1465,11 +1400,6 @@ impl Graph {
                 }
                 let replacement = *replacement;
                 self.check_new_node(&replacement)?;
-                if self.nodes.len() >= MAX_NODES {
-                    return Err(GraphError::LimitExceeded(format!(
-                        "节点数已达上限 {MAX_NODES}"
-                    )));
-                }
                 let new_id = replacement.id.clone();
                 if replacement.needs.contains(&node) {
                     return Err(GraphError::Invalid(format!(
@@ -1552,7 +1482,6 @@ impl Graph {
 
     /// 校验准备追加的节点。
     fn check_new_node(&self, node: &Node) -> Result<(), GraphError> {
-        check_id(&node.id, "节点 id")?;
         if self.node(&node.id).is_some() {
             return Err(GraphError::DuplicateNode(node.id.clone()));
         }
@@ -1626,6 +1555,28 @@ impl Graph {
         Ok(())
     }
 
+    /// 节点作用域写入要求携带的尝试序号等于当前尝试。
+    fn check_attempt(
+        &self,
+        node: &str,
+        index: usize,
+        expected: Option<u64>,
+    ) -> Result<(), GraphError> {
+        let Some(expected) = expected else {
+            return Ok(());
+        };
+        let actual = self.nodes[index].attempt;
+        if actual == expected {
+            Ok(())
+        } else {
+            Err(GraphError::AttemptMismatch {
+                node: node.to_string(),
+                expected,
+                actual,
+            })
+        }
+    }
+
     fn node_index(&self, id: &str) -> Result<usize, GraphError> {
         self.nodes
             .iter()
@@ -1655,35 +1606,12 @@ impl Graph {
 
     /// Kahn 拓扑排序判环。`needs` 与 `joins` 一起算。
     fn has_cycle(&self) -> bool {
-        let index: HashMap<&str, usize> = self
-            .nodes
-            .iter()
-            .enumerate()
-            .map(|(position, node)| (node.id.as_str(), position))
-            .collect();
-        let mut indegree = vec![0usize; self.nodes.len()];
-        let mut out = vec![Vec::new(); self.nodes.len()];
-        for edge in &self.edges {
-            if let (Some(&from), Some(&to)) =
-                (index.get(edge.from.as_str()), index.get(edge.to.as_str()))
-            {
-                out[from].push(to);
-                indegree[to] += 1;
-            }
-        }
-        let mut queue: VecDeque<usize> = (0..self.nodes.len())
-            .filter(|&position| indegree[position] == 0)
-            .collect();
-        let mut visited = 0;
-        while let Some(position) = queue.pop_front() {
-            visited += 1;
-            for &next in &out[position] {
-                indegree[next] -= 1;
-                if indegree[next] == 0 {
-                    queue.push_back(next);
-                }
-            }
-        }
-        visited != self.nodes.len()
+        let visited = topo_sort(
+            self.nodes.iter().map(|node| node.id.as_str()),
+            self.edges
+                .iter()
+                .map(|edge| (edge.from.as_str(), edge.to.as_str())),
+        );
+        visited.len() != self.nodes.len()
     }
 }

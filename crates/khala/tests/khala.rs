@@ -58,9 +58,6 @@ fn base_config(dir: &Path) -> KhalaConfig {
         socket: dir.join("khala.sock").display().to_string(),
         db_dir: dir.join("db").display().to_string(),
         node_socket_dir: dir.join("node-sockets").display().to_string(),
-        max_graphs: 16,
-        max_parallel_nodes: 4,
-        model_concurrency: 4,
         retries: 0,
         a2a: A2aConfig::default(),
         ..KhalaConfig::default()
@@ -384,7 +381,6 @@ async fn 节点作用域凭据只能写本次尝试() {
         })
     };
     let mut config = base_khala(&dir.0);
-    config.max_parallel_nodes = 2;
     config.retries = 1;
     let app = App::new(config, dispatch).await.expect("构造 App 失败");
 
@@ -1240,7 +1236,6 @@ async fn 旧尝试的迟到写入在新尝试开始后被拒绝() {
         })
     };
     let mut config = base_khala(&dir.0);
-    config.max_parallel_nodes = 1;
     config.retries = 1;
     let app = App::new(config, dispatch).await.expect("构造 App 失败");
     let created = wr(&app, "create_graph", json!({"goal": "屏障测试"})).await;

@@ -18,7 +18,7 @@ khala 是 the-iris 项目里的可查询推理图库：一张图包含目标、�
 
 | 子命令 | 作用 |
 | --- | --- |
-| `khala serve` | 守护进程。绑定读端点与写端点两个 Unix 域套接字，持有图注册表、三套 SQLite 存储与全局 A2A 并发信号量。 |
+| `khala serve` | 守护进程。绑定读端点与写端点两个 Unix 域套接字，持有图注册表与三套 SQLite 存储。 |
 | `khala mcp [--endpoint read\|write] [--socket <path>]` | stdio 代理。把标准输入输出桥接到守护进程的读端点（默认）或写端点。 |
 | `khala node-mcp --socket <path>` | 把标准输入输出桥接到节点作用域端点；`<path>` 就是本次尝试的凭据。它由 khala 放进 A2A metadata 交给 infer，一般不需要手敲。 |
 
@@ -92,13 +92,10 @@ JSON 文本）。没有配置文件，没有 `--config`，也不读内核命令�
 | `IRIS_KHALA__NODE_SOCKET_MODE` | 节点套接字权限，默认 `0660`。 |
 | `IRIS_KHALA__NODE_SOCKET_GROUP` | 可选；节点套接字所属组。 |
 | `IRIS_KHALA__NODE_SOCKET_DIR_MODE` | 节点套接字目录权限，默认 `0700`；跨 UID 访问时可设 `0750`。 |
-| `IRIS_KHALA__MAX_GRAPHS` | 注册表里同时保留的图数量上限，默认 `16`；只限制新建图，启动时 SQLite 里已有的图会全部读回。 |
-| `IRIS_KHALA__MAX_PARALLEL_NODES` | 每张图同时运行的节点数上限（机器资源管理，不是推理预算），默认 `4`。 |
-| `IRIS_KHALA__MODEL_CONCURRENCY` | 全局同时进行的节点 A2A 请求数上限，跨图共享一个信号量，默认 `8`。 |
 | `IRIS_KHALA__RETRIES` | 节点失败后的重试次数，默认 `3`，总尝试次数为 `retries + 1`。每次尝试是新的 A2A 任务。 |
-| `IRIS_KHALA__A2A__CARD_URL` | infer 的 AgentCard 地址：base URL（会拼 `/.well-known/agent-card.json`）或完整卡片 URL。 |
+| `IRIS_KHALA__A2A__CARD_URL` | infer 的 AgentCard 地址：base URL（会拼 `/.well-known/agent-card.json`）或完整卡片 URL；默认空。 |
 | `IRIS_KHALA__A2A__BEARER_TOKEN` | 直接写凭据明文（不推荐；优先用环境变量名或文件）。 |
-| `IRIS_KHALA__A2A__BEARER_TOKEN_ENV` | 从哪个环境变量读 Bearer 凭据，默认 `IRIS_KHALA_A2A_TOKEN`；留空表示不读。 |
+| `IRIS_KHALA__A2A__BEARER_TOKEN_ENV` | 从哪个环境变量读 Bearer 凭据；默认空表示不读。 |
 | `IRIS_KHALA__A2A__BEARER_TOKEN_FILE` | 凭据文件路径或 systemd 凭证名（裸名字在 `$CREDENTIALS_DIRECTORY` 下找）。 |
 
 `[provider]` 与 `[providers.<name>]` 属于 `infer`（`IRIS_INFER__PROVIDER__*` /
@@ -125,9 +122,9 @@ khala 作为 A2A 客户端连 infer 的配置：
 
 | 字段 | 默认值 | 说明 |
 | --- | --- | --- |
-| `card_url` | `"http://127.0.0.1:8080"` | infer 的 AgentCard 地址：base URL（会拼 `/.well-known/agent-card.json`）或完整卡片 URL。 |
+| `card_url` | `""` | infer 的 AgentCard 地址：base URL（会拼 `/.well-known/agent-card.json`）或完整卡片 URL。 |
 | `bearer_token` | `""` | 直接写在配置里的 Bearer 凭据（不推荐；优先用环境变量或文件）。 |
-| `bearer_token_env` | `"IRIS_KHALA_A2A_TOKEN"` | 从哪个环境变量读 Bearer 凭据；留空或用空变量名表示不读。 |
+| `bearer_token_env` | `""` | 从哪个环境变量读 Bearer 凭据；留空或用空变量名表示不读。 |
 | `bearer_token_file` | `""` | 从哪个文件读 Bearer 凭据（支持 `~` 展开）；留空不读。 |
 
 生效凭据的优先级：文件 > 环境变量 > 配置里的明文字段；都为空时不发 `Authorization` 头。
@@ -138,7 +135,6 @@ khala 作为 A2A 客户端连 infer 的配置：
 
 ```sh
 IRIS_DAEMON__SOCKET_PATH=/run/iris/sockets/khala.sock
-IRIS_DAEMON__MAX_GRAPHS=8
 IRIS_AGENT__RETRIES=1
 IRIS_KHALA__DB_DIR=/var/lib/iris-khala
 IRIS_KHALA__SOCKET_DIR=/run/iris/sockets
@@ -237,10 +233,10 @@ export IRIS_INFER__AGENTS='[
 
 | 工具 | 参数 | 作用与限制 |
 | --- | --- | --- |
-| `create_graph` | `goal` 必填；`criteria`、`card_url`、`method_id`、`method_version` 可选 | 生成随机秘密图 id，并创建默认 `planner` 智能体与 `goal` 节点（`goal` 绑定 `planner`、`pending`、`payload` 是目标文本）。返回 `{"graph", "rev", "method_id", "method_version"}`，初始 `rev` 为 2。`card_url` 留空用 `IRIS_KHALA__A2A__CARD_URL`；`method_id` 必须在 `methods.db` 里存在。注册表数量达到 `IRIS_KHALA__MAX_GRAPHS` 返回 `limit_exceeded`。 |
+| `create_graph` | `goal` 必填；`criteria`、`card_url`、`method_id`、`method_version` 可选 | 生成随机秘密图 id，并创建默认 `planner` 智能体与 `goal` 节点（`goal` 绑定 `planner`、`pending`、`payload` 是目标文本）。返回 `{"graph", "rev", "method_id", "method_version"}`，初始 `rev` 为 2。`card_url` 留空用 `IRIS_KHALA__A2A__CARD_URL`；`method_id` 必须在 `methods.db` 里存在。 |
 | `delete_graph` | `graph` | 停掉该图会话并删除 SQLite 里的图数据。返回 `{"graph", "deleted": true}`。 |
 | `add_agent` | `graph`、`rev`、`id`、`role` 必填；`card_url` 可选 | `role` 取 `planner`、`scout`、`worker`、`deliverer`；`system` 被拒。`id` 重复返回 `duplicate_agent`。`card_url` 是 A2A 卡片地址，空串用默认地址。 |
-| `add_node` | `graph`、`rev`、`id`、`agent` 必填；`title`、`payload`、`needs`、`context` 可选 | 新节点必须是干净初始状态（`pending`、无 result/note/用量/尝试）；`agent`、`needs`、`context` 引用必须存在。`needs` 会同时添加 `needs` 边。节点 id 只允许 ASCII 字母、数字、`.`、`_`、`-`，最长 64 字节。 |
+| `add_node` | `graph`、`rev`、`id`、`agent` 必填；`title`、`payload`、`needs`、`context` 可选 | 新节点必须是干净初始状态（`pending`、无 result/note/用量/尝试）；`agent`、`needs`、`context` 引用必须存在。`needs` 会同时添加 `needs` 边。 |
 | `link_nodes` | `graph`、`rev`、`from`、`to` 必填；`kind` 可选（默认 `needs`） | 两种边都检查无环；同一对 `from`/`to` 已有边返回 `duplicate_edge`；`needs` 边会把 `from` 加进下游节点的 `needs`。 |
 | `write_entry` | `graph`、`rev`、`id`、`owner`、`text` 必填；`kind` 可选 | 条目不可变，按文本 SHA-256 去重；已有同 `sha` 条目时复用已有 id 并把它加入 `owner` 节点的 `context`（不新建条目）；否则用给定 `id` 新建并挂到 `owner`。`owner` 必须是已有节点。 |
 | `claim_node` | `graph`、`rev`、`node` | `pending`/`interrupted` → `running`，清空备注。非 system 要求 `needs` 全部 `done`（否则 `not_ready`）；system 可以越级领取。 |
@@ -252,7 +248,7 @@ export IRIS_INFER__AGENTS='[
 | `revise_node` | `graph`、`rev`、`node`、`replacement` 必填 | `replacement` 是完整的新节点对象 `{id, agent, title?, payload?, needs?, context?}`；旧节点标 `superseded`（备注「被 <新 id> 取代」），下游指向旧节点的 `needs` 边与 `needs` 字段改指替代节点；`joins` 边不重连，旧节点的上游与上下文不自动继承。旧节点不能是 `running` 或 `superseded`。 |
 | `accept_graph` | `graph`、`rev` | 标记验收通过，`criteria.by` 记录发起者。已通过时返回 `already_accepted`。 |
 | `finish_graph` | `graph`、`rev` | 要求图静止（无 `running` 节点，否则 `not_quiescent`）；验收未通过时只有 system 能越过并在日志记「system 越过验收」。成功把图状态置 `finished` 并停止自动推进；之后写入返回 `already_finished`，读操作仍可用。 |
-| `run_graph` | `graph` | 立刻返回 `{"graph", "running": true}`，开始自动推进：清掉暂停、打开自动调度，尽量填满每图并行槽位。没有前沿且在飞为 0 时自动停下；之后新增节点需再次 `run_graph`/`step_graph`。`step` 正在进行时返回 `busy`。 |
+| `run_graph` | `graph` | 立刻返回 `{"graph", "running": true}`，开始自动推进：清掉暂停、打开自动调度，启动前沿上所有可启动节点。没有前沿且在飞为 0 时自动停下；之后新增节点需再次 `run_graph`/`step_graph`。`step` 正在进行时返回 `busy`。 |
 | `pause_graph` | `graph` | 立刻返回 `{"graph", "paused": true}`。只停调度，在飞节点自然结束。暂停后 `step_graph` 返回 `paused`；`run_graph` 恢复调度。 |
 | `step_graph` | `graph` | 跑一轮前沿并等到在飞节点为 0，返回 `{"graph", "started", "done", "failed", "cancelled", "usage", "rev"}`。这一轮新解锁的节点不连锁执行，留给下一次 `step`/`run`。图正在 `run` 或已有 `step` 在进行返回 `busy`；图已暂停返回 `paused`。 |
 | `write_experience` | `question`、`answer` 必填；`evidence`、`scope`、`tags`、`confidence`、`ttl_days`、`author`、`links` 可选 | 写入结构化经验。无 `evidence` 时自动降级为 `rumor`；同一 `question` 与 `scope` 已存在时更新它而不重复插入；返回完整经验。 |
@@ -284,7 +280,7 @@ export IRIS_INFER__AGENTS='[
 - 写操作先比较 `rev`：不一致直接返回 `rev_conflict`，错误 JSON 带当前 `rev`。
 - 顺序：`rev` 检查在「图已结束」检查之前；陈旧 `rev` 对已结束图的写入先得到 `rev_conflict`。
 - 除客户端写操作外，节点运行（`claim`、`begin_attempt`、结果写回）、启动恢复（`interrupt`）、跳过写回（`skip`）也会推进 `rev`。
-- 日志最多保留 2048 条，达到上限时丢弃最旧条目，保留条目的 `seq`/`rev` 原值不变。
+- 日志只追加，不滚动丢弃：`log` 保留全部写入历史。
 
 ### 错误码
 
@@ -306,17 +302,12 @@ export IRIS_INFER__AGENTS='[
 | `not_quiescent` | `finish_graph` 时仍有 `running` 节点。 |
 | `not_accepted` | 非 system 角色在验收未通过时 `finish_graph`。 |
 | `not_ready` | 非 system 领取节点时，`needs` 上游尚未全部 `done`。 |
-| `invalid_id` | 标识不合法（节点 id）。 |
 | `already_accepted` | `accept_graph` 时验收已经通过。 |
 | `bad_hash` | 条目 `sha` 与文本不符（通常来自损坏的图数据）。 |
 | `invalid` | 其他内容不合法（新节点不干净、重复 needs/context、`supersede_node` 有下游 needs、替代节点依赖旧节点、智能体用 system 角色等）。 |
 | `store` | SQLite 读写失败。 |
-| `limit_exceeded` | 图数量达到 `max_graphs`，或单图节点数达到 256、上下文条目数达到 512。 |
 | `graph_not_found` | 图 id 不存在，或已被删除。 |
-| `graph_exists` | 保留错误码；图 id 由服务端随机生成，当前不会返回。 |
 | `not_found` | 经验或方法 id 不存在。 |
-| `bad_graph_id` | 保留错误码；图 id 由服务端随机生成，当前不会返回。 |
-| `unknown_op` | 保留错误码；工具按名字分发，当前不会返回。 |
 | `unknown_tool` | 工具名不在该端点的工具表里。 |
 | `bad_args` | 缺少必需字段、字段类型不对、未知角色/边类型、非法 `usage`/`since` 等。 |
 | `busy` | 图正忙：`run_graph` 时已有 `step` 在进行；`step_graph` 时图正在 `run` 或已有 `step` 在进行。 |
@@ -337,7 +328,7 @@ export IRIS_INFER__AGENTS='[
 
 ### 节点执行流程
 
-1. 会话按前沿调度：`pending` 且 `needs` 全部 `done` 的节点（按声明顺序），受 `max_parallel_nodes` 与全局 A2A 并发槽限制。
+1. 会话按前沿调度：`pending` 且 `needs` 全部 `done` 的节点（按声明顺序），前沿上的节点同时启动。
 2. 启动节点：先写 `claim`（`pending`/`interrupted` → `running`），再为本次尝试写 `begin_attempt`（递增的尝试序号 + 随机会话 id），并在节点作用域目录里起一个只属于本次尝试的 MCP 端点（`<node_socket_dir>/<token>.sock`）。
 3. 组装节点输入材料（见下），以 A2A `SendMessage`（流式或非流式）发给 `Agent.card_url` 对应的卡片；卡片地址留空时用 `IRIS_KHALA__A2A__CARD_URL`。Bearer 凭据取 `IRIS_KHALA__A2A__*` 的生效值。
 4. 请求 metadata 带 `khala.node_id`、`khala.attempt`、`khala.agent_id`、`khala.role`（非敏感谱系），以及 `khala.node_mcp`、`khala.graph_token` 与服务端据此生成的 `iris.mcp`（一个名为 `khala-node` 的 stdio 服务器，命令即 `khala node-mcp --socket <path>`）。消息 metadata 只放非敏感谱系，凭据不进消息与 `Task.history`。A2A `contextId` 用本次尝试的随机 `attempt_session`，不含图 id。
@@ -345,7 +336,7 @@ export IRIS_INFER__AGENTS='[
 6. 用量：`infer` 在终态 status update、任务快照与答案 artifact 的 metadata 里写 `iris.usage`（rig `Usage` 的 JSON）；khala 读回填进节点 `usage`。缺键或解析失败当作未上报（空用量），不把成功调用变失败。
 7. 取消：外部 `cancel_node` 或关闭图时，执行器向远端发 `CancelTask`（管理 RPC 最多等 2 秒，不是任务执行超时），被取消的节点标 `cancelled`。
 
-不设步数、深度、上下文窗口、token 预算或单任务超时；并发限制（每图并行数、全局 A2A 槽）属于机器资源管理。
+不设步数、深度、上下文窗口、token 预算、并发上限或单任务超时。
 
 ### 节点输入材料
 
@@ -379,17 +370,9 @@ export IRIS_INFER__AGENTS='[
 
 节点作用域套接字放在 `node_socket_dir`（默认 `<db_dir>/node-sockets`），每个活动尝试一个 `<token>.sock`，尝试结束即删除；启动时会清掉遗留的 `*.sock`。
 
-### 上限与常量
+### 没有人为上限
 
-| 常量 | 值 | 说明 |
-| --- | --- | --- |
-| `MAX_NODES` | `256` | 单图节点数上限（含已取代的历史节点）；`add_node` 与 `revise_node` 检查。 |
-| `MAX_CONTEXTS` | `512` | 单图上下文条目数上限；同文去重复用条目不新增、不触发上限。 |
-| `MAX_LOG` | `2048` | 单图日志滚动窗口；超过时丢弃最旧条目，不拒绝写。 |
-| `MAX_ID_LEN` | `64` | 图 id 与节点 id 最大字节数。 |
-| `IRIS_KHALA__MAX_GRAPHS` | 默认 `16` | 注册表内图数量上限；只限制新建，已有的图启动时全部读回。 |
-
-这些单图上限目前是代码常量，不能通过配置修改。
+khala 不设规模或并发上限：图数量、节点数、上下文条目数、日志条数与在飞节点数都不截断、不拒绝写，也没有并发信号量与任务超时。跑飞时按范式（图的拆分、`infer` 侧的模型与工具策略）调整，不靠 khala 拦。
 
 ### 启动恢复与重启后的处理
 
@@ -573,7 +556,6 @@ khala serve
 - **`graph_not_found`**：图 id 写错，或图已 `delete_graph`，或启动时因校验失败被跳过（看 `serve` 的 stderr 警告）。
 - **节点没有执行 / `step_graph` 返回空数组**：看 `graph_ready` 是否为空。`pending` 且 `needs` 全部 `done` 才进入前沿；`failed`、`cancelled`、`superseded`、`interrupted` 都不在前沿。失败节点用 `revise_node`，中断节点用 `retry_node` 或 `revise_node`。
 - **`failed` 节点用 `retry_node` 报 `invalid_transition`**：`retry_node` 只接受 `interrupted`；失败节点请用 `revise_node`。
-- **`limit_exceeded`**：图数量达到 `max_graphs`，或单图节点达到 256、上下文条目达到 512。单图上限当前是代码常量，满了需要清理/新建图。
 - **启动时跳过损坏的图**：`serve` 的 stderr 会打印 `khala：跳过损坏的图 <id>：...`；修复或清理对应数据后重启。
 
 ## 10. 已知边界与待办

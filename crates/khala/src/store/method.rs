@@ -620,8 +620,6 @@ impl MethodStore {
         let mut id = input.id.trim().to_string();
         if id.is_empty() {
             id = format!("method_{}", random_hex(8));
-        } else if !crate::graph::valid_id(&id) {
-            return Err(StoreError::Data(format!("方法 id 不合法：{id}")));
         }
         let now = now_secs();
         let mut method = Method {

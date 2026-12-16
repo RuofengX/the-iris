@@ -6,18 +6,11 @@
 
 use super::model::{EdgeKind, Graph, GraphError, NodeStatus};
 
-/// 交给节点模型的输入材料。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NodeInput {
-    /// 完整文本：目标、验收、节点指令、自身条目与继承结果。
-    pub text: String,
-}
-
 /// 为节点拼一份输入材料。
 ///
 /// 顺序：目标与验收、节点指令、自身条目、直接上游结果、显式引用结果。
 /// 完整保留，不做任何截断。
-pub fn build(graph: &Graph, node_id: &str) -> Result<NodeInput, GraphError> {
+pub fn build(graph: &Graph, node_id: &str) -> Result<String, GraphError> {
     let node = graph
         .node(node_id)
         .ok_or_else(|| GraphError::UnknownNode(node_id.to_string()))?;
@@ -59,9 +52,7 @@ pub fn build(graph: &Graph, node_id: &str) -> Result<NodeInput, GraphError> {
         sections.push(format!("## 显式引用结果\n{}", explicit.join("\n")));
     }
 
-    Ok(NodeInput {
-        text: sections.join("\n\n"),
-    })
+    Ok(sections.join("\n\n"))
 }
 
 /// 收集指向本节点的某一类边的上游结果。只取已经 `done` 且有结果的上游。
@@ -168,18 +159,18 @@ mod tests {
         graph.validate().unwrap();
 
         let b = build(&graph, "b").unwrap();
-        assert!(b.text.contains("根结果"));
-        assert!(!b.text.contains("末端结果"));
+        assert!(b.contains("根结果"));
+        assert!(!b.contains("末端结果"));
 
         let c = build(&graph, "c").unwrap();
-        assert!(c.text.contains("中间结果"), "直接上游");
-        assert!(c.text.contains("根结果"), "显式引用的更远节点");
-        assert!(!c.text.contains("下游结果"));
+        assert!(c.contains("中间结果"), "直接上游");
+        assert!(c.contains("根结果"), "显式引用的更远节点");
+        assert!(!c.contains("下游结果"));
 
         let d = build(&graph, "d").unwrap();
-        assert!(d.text.contains("末端结果"));
-        assert!(!d.text.contains("根结果"), "不做全祖先闭包");
-        assert!(!d.text.contains("中间结果"), "不做全祖先闭包");
+        assert!(d.contains("末端结果"));
+        assert!(!d.contains("根结果"), "不做全祖先闭包");
+        assert!(!d.contains("中间结果"), "不做全祖先闭包");
     }
 
     #[test]
@@ -193,9 +184,9 @@ mod tests {
         graph.validate().unwrap();
 
         let built = build(&graph, "c").unwrap();
-        assert!(built.text.starts_with("目标："));
-        assert!(built.text.contains("短条目内容"));
-        assert!(built.text.contains("上游结尾标记"), "长上游不被截断");
-        assert!(built.text.contains(&long));
+        assert!(built.starts_with("目标："));
+        assert!(built.contains("短条目内容"));
+        assert!(built.contains("上游结尾标记"), "长上游不被截断");
+        assert!(built.contains(&long));
     }
 }

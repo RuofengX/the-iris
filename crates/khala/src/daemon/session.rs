@@ -2,7 +2,7 @@
 //!
 //! 每张图一个 tokio 任务，独占 `Graph` / `Executor`；外部请求、节点工具写图与节点
 //! 结果都通过消息通道交给它串行处理。节点在飞时图任务仍能在 `select!` 里响应
-//! 外部读写，不会被 `run`/`step` 的长等待阻塞。
+//! 外部读写，不会被节点调度阻塞。
 //!
 //! 外部 MCP 写端点等同 `Actor::system()`；节点作用域工具拿 [`GraphHandle`] 发命令，
 //! 走同一套版本检查、权限检查与 SQLite 保存。
@@ -13,9 +13,10 @@ use rig_core::completion::Usage;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::graph::{
-    Actor, Applied, AttemptBinder, Executor, ExecutorConfig, Graph, NodeDispatcher, NodeOutcome,
-    Report, SaveFn, WriteOp, add_usage,
+    Actor, Applied, AttemptBinder, Executor, Graph, NodeDispatcher, NodeOutcome, Report, WriteOp,
+    add_usage,
 };
+use crate::store::GraphStore;
 
 use super::error::OpError;
 
@@ -89,54 +90,47 @@ impl GraphHandle {
         &self.id
     }
 
-    /// 发一次写操作（带 `rev` 版本检查；单图上限与滚动日志由图核心统一检查）。
-    pub async fn write(&self, actor: &Actor, rev: u64, op: WriteOp) -> Result<Applied, OpError> {
+    /// 向会话任务发一条带回复的请求。
+    async fn ask<T>(
+        &self,
+        request: impl FnOnce(oneshot::Sender<Result<T, OpError>>) -> GraphRequest,
+    ) -> Result<T, OpError> {
         let (reply, rx) = oneshot::channel();
         self.tx
-            .send(GraphRequest::Write {
-                actor: actor.clone(),
-                rev,
-                op: Box::new(op),
-                reply,
-            })
+            .send(request(reply))
             .map_err(|_| OpError::Closed(self.id.clone()))?;
         rx.await.map_err(|_| OpError::Closed(self.id.clone()))?
+    }
+
+    /// 发一次写操作（带 `rev` 版本检查）。
+    pub async fn write(&self, actor: &Actor, rev: u64, op: WriteOp) -> Result<Applied, OpError> {
+        self.ask(|reply| GraphRequest::Write {
+            actor: actor.clone(),
+            rev,
+            op: Box::new(op),
+            reply,
+        })
+        .await
     }
 
     /// 读一张图与调度状态的快照。
     pub async fn snapshot(&self) -> Result<GraphView, OpError> {
-        let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(GraphRequest::Snapshot { reply })
-            .map_err(|_| OpError::Closed(self.id.clone()))?;
-        rx.await.map_err(|_| OpError::Closed(self.id.clone()))?
+        self.ask(|reply| GraphRequest::Snapshot { reply }).await
     }
 
     /// 开始自动推进，立刻返回。
     pub async fn run(&self) -> Result<(), OpError> {
-        let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(GraphRequest::Run { reply })
-            .map_err(|_| OpError::Closed(self.id.clone()))?;
-        rx.await.map_err(|_| OpError::Closed(self.id.clone()))?
+        self.ask(|reply| GraphRequest::Run { reply }).await
     }
 
     /// 暂停调度，在飞节点自然结束；立刻返回。
     pub async fn pause(&self) -> Result<(), OpError> {
-        let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(GraphRequest::Pause { reply })
-            .map_err(|_| OpError::Closed(self.id.clone()))?;
-        rx.await.map_err(|_| OpError::Closed(self.id.clone()))?
+        self.ask(|reply| GraphRequest::Pause { reply }).await
     }
 
     /// 跑一轮前沿并等到图静止，再返回本轮结果。
     pub async fn step(&self) -> Result<StepReport, OpError> {
-        let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(GraphRequest::Step { reply })
-            .map_err(|_| OpError::Closed(self.id.clone()))?;
-        rx.await.map_err(|_| OpError::Closed(self.id.clone()))?
+        self.ask(|reply| GraphRequest::Step { reply }).await
     }
 
     /// 停掉会话任务并等它收尾。关闭/删除图时用。
@@ -162,9 +156,9 @@ impl GraphHandle {
 /// `make_binder` 在句柄建好后被调用，用来创建绑定到该图的节点作用域绑定器。
 pub(crate) fn spawn_session(
     graph: Graph,
-    mut config: ExecutorConfig,
     dispatch: NodeDispatcher,
-    save: SaveFn,
+    store: GraphStore,
+    retries: usize,
     make_binder: Box<dyn FnOnce(GraphHandle) -> Arc<dyn AttemptBinder> + Send>,
 ) -> GraphHandle {
     let (req_tx, req_rx) = mpsc::unbounded_channel::<GraphRequest>();
@@ -173,8 +167,8 @@ pub(crate) fn spawn_session(
         id: graph.id.clone(),
         tx: req_tx,
     };
-    config.attempts = make_binder(handle.clone());
-    let executor = Executor::new(graph, config, dispatch, save);
+    let attempts = make_binder(handle.clone());
+    let executor = Executor::new(graph, store, dispatch, retries, attempts);
     tokio::spawn(session_loop(executor, req_rx, outcome_tx, outcome_rx));
     handle
 }
@@ -192,24 +186,13 @@ enum SessionEvent {
 }
 
 /// 会话的调度状态。
+#[derive(Default)]
 struct SessionState {
     auto: bool,
     paused: bool,
     in_flight: usize,
     step: Option<StepState>,
     last_error: Option<String>,
-}
-
-impl SessionState {
-    fn new() -> Self {
-        Self {
-            auto: false,
-            paused: false,
-            in_flight: 0,
-            step: None,
-            last_error: None,
-        }
-    }
 }
 
 /// 每图任务的主循环。
@@ -219,19 +202,16 @@ async fn session_loop(
     outcome_tx: mpsc::UnboundedSender<NodeOutcome>,
     mut outcomes: mpsc::UnboundedReceiver<NodeOutcome>,
 ) {
-    let mut state = SessionState::new();
+    let mut state = SessionState::default();
     let mut closed = false;
     loop {
         if state.auto && !state.paused {
-            let slots = executor.max_parallel().saturating_sub(state.in_flight);
-            if slots > 0 {
-                let (started, error) = executor.start_frontier(slots, &outcome_tx).await;
-                state.in_flight += started.len();
-                if let Some(error) = error {
-                    eprintln!("khala：启动节点失败：{error}");
-                    state.last_error = Some(error.to_string());
-                    state.auto = false;
-                }
+            let (started, error) = executor.start_frontier(&outcome_tx).await;
+            state.in_flight += started.len();
+            if let Some(error) = error {
+                eprintln!("khala：启动节点失败：{error}");
+                state.last_error = Some(error.to_string());
+                state.auto = false;
             }
             if state.auto && state.in_flight == 0 && executor.graph().frontier().is_empty() {
                 state.auto = false;
@@ -321,7 +301,10 @@ async fn handle_request(
                 WriteOp::Cancel { node, .. } => Some(node.clone()),
                 _ => None,
             };
-            let result = check_and_write(executor, &actor, rev, *op).await;
+            let result = executor
+                .write(&actor, rev, *op)
+                .await
+                .map_err(OpError::from);
             if result.is_ok() {
                 if is_finish {
                     state.auto = false;
@@ -351,7 +334,6 @@ async fn handle_request(
                 state.paused = false;
                 state.auto = true;
                 state.last_error = None;
-                executor.resume();
                 let _ = reply.send(Ok(()));
             }
             false
@@ -379,9 +361,8 @@ async fn handle_request(
                 )));
                 return false;
             }
-            let slots = executor.max_parallel().saturating_sub(state.in_flight);
             state.last_error = None;
-            let (started, error) = executor.start_frontier(slots, outcome_tx).await;
+            let (started, error) = executor.start_frontier(outcome_tx).await;
             state.in_flight += started.len();
             if let Some(error) = error {
                 state.last_error = Some(error.to_string());
@@ -417,13 +398,4 @@ async fn handle_request(
             true
         }
     }
-}
-
-async fn check_and_write(
-    executor: &mut Executor,
-    actor: &Actor,
-    rev: u64,
-    op: WriteOp,
-) -> Result<Applied, OpError> {
-    executor.write(actor, rev, op).await.map_err(OpError::from)
 }

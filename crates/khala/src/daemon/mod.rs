@@ -10,7 +10,7 @@
 //! - `session`：每图会话任务，消息通道串行处理读写与节点结果。[`GraphHandle`]
 //! - `a2a`：A2A 节点派发器（khala 作为 infer 的客户端）。
 //! - `attempts`：`(graph, node, attempt)` 作用域注册表、节点 MCP 端与 `NodeScoper`。
-//! - `mcp`：读端点与写端点处理器与工具定义。
+//! - `mcp`：读/写端点处理器 [`Handler`] 与工具定义。
 //! - `ops`：读/写工具分发与结果格式。
 //! - `args`：工具参数解析。
 //! - [`serve_unix`]：每个连接起一个 rmcp 会话任务，用 `AsyncRwTransport`
@@ -43,7 +43,7 @@ mod session;
 
 pub use attempts::{AttemptRegistry, NodeScopedHandler, NodeScoper};
 pub use error::{AppError, OpError};
-pub use mcp::{ReadHandler, WriteHandler, read_tool_definitions, write_tool_definitions};
+pub use mcp::{Handler, Surface, read_tool_definitions, write_tool_definitions};
 pub use ops::*;
 pub use registry::{App, Registry};
 pub use session::{GraphHandle, GraphView, StepReport};

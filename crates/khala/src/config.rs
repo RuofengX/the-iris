@@ -1,6 +1,6 @@
 //! khala 的配置：只从 `IRIS_KHALA__*` 环境变量读。
 //!
-//! 标量与子表（`SOCKET`、`DB_DIR`、`MAX_GRAPHS`、`A2A__CARD_URL` 等）交给
+//! 标量与子表（`SOCKET`、`DB_DIR`、`RETRIES`、`A2A__CARD_URL` 等）交给
 //! `core::config::from_env` 按 `__` 分层解析；没设的键用本文件里的默认值，
 //! 不认识的变量忽略。没有配置文件、没有 `--config`，也不生成默认配置。
 //! 变量表见 `docs/design/config.md`。
@@ -50,12 +50,6 @@ pub struct KhalaConfig {
     pub node_socket_dir_mode: String,
     /// A2A（infer）连接配置。
     pub a2a: A2aConfig,
-    /// 同时保留的图数量上限。
-    pub max_graphs: usize,
-    /// 每张图同时运行的节点数上限。
-    pub max_parallel_nodes: usize,
-    /// 全局同时进行的模型调用数上限。
-    pub model_concurrency: usize,
     /// 节点失败重试次数（总尝试次数 `retries + 1`）。
     pub retries: usize,
 }
@@ -73,9 +67,6 @@ impl Default for KhalaConfig {
             node_socket_group: String::new(),
             node_socket_dir_mode: "0700".to_string(),
             a2a: A2aConfig::default(),
-            max_graphs: 16,
-            max_parallel_nodes: 4,
-            model_concurrency: 8,
             retries: 3,
         }
     }
@@ -145,26 +136,6 @@ impl KhalaConfig {
                 return Err(ConfigError(format!(
                     "{name} 不是合法的八进制权限（如 0660）: {value:?}"
                 )));
-            }
-        }
-        for (name, value) in [
-            ("socket_dir", &self.socket_dir),
-            ("node_socket_dir", &self.node_socket_dir),
-        ] {
-            if value.contains('\0') {
-                return Err(ConfigError(format!("{name} 不能包含 NUL 字符")));
-            }
-        }
-        for (name, value) in [
-            ("socket_group", &self.socket_group),
-            ("node_socket_group", &self.node_socket_group),
-        ] {
-            if value
-                .trim()
-                .chars()
-                .any(|c| c.is_control() || c.is_whitespace())
-            {
-                return Err(ConfigError(format!("{name} 不能包含空白或控制字符")));
             }
         }
         Ok(())
@@ -330,9 +301,6 @@ mod tests {
         "IRIS_KHALA__NODE_SOCKET_DIR_MODE",
         "IRIS_KHALA__A2A__CARD_URL",
         "IRIS_KHALA__A2A__BEARER_TOKEN_ENV",
-        "IRIS_KHALA__MAX_GRAPHS",
-        "IRIS_KHALA__MAX_PARALLEL_NODES",
-        "IRIS_KHALA__MODEL_CONCURRENCY",
         "IRIS_KHALA__RETRIES",
     ];
 
@@ -356,9 +324,6 @@ mod tests {
         assert_eq!(config.node_socket_dir_mode, "0700");
         assert_eq!(config.socket_mode_bits(), 0o660);
         assert_eq!(config.node_socket_mode_bits(), 0o660);
-        assert_eq!(config.max_graphs, 16);
-        assert_eq!(config.max_parallel_nodes, 4);
-        assert_eq!(config.model_concurrency, 8);
         assert_eq!(config.retries, 3);
         assert_eq!(
             config.control_socket_path(),
@@ -387,9 +352,6 @@ mod tests {
             std::env::set_var("IRIS_KHALA__NODE_SOCKET_DIR_MODE", "0750");
             std::env::set_var("IRIS_KHALA__A2A__CARD_URL", "http://127.0.0.1:9000");
             std::env::set_var("IRIS_KHALA__A2A__BEARER_TOKEN_ENV", "IRIS_TEST_KHALA_TOKEN");
-            std::env::set_var("IRIS_KHALA__MAX_GRAPHS", "4");
-            std::env::set_var("IRIS_KHALA__MAX_PARALLEL_NODES", "2");
-            std::env::set_var("IRIS_KHALA__MODEL_CONCURRENCY", "3");
             std::env::set_var("IRIS_KHALA__RETRIES", "1");
             std::env::set_var("IRIS_KHALA__NOPE", "1");
         }
@@ -402,9 +364,6 @@ mod tests {
         assert_eq!(config.node_socket_dir_mode_bits(), 0o750);
         assert_eq!(config.a2a.card_url, "http://127.0.0.1:9000");
         assert_eq!(config.a2a.bearer_token_env, "IRIS_TEST_KHALA_TOKEN");
-        assert_eq!(config.max_graphs, 4);
-        assert_eq!(config.max_parallel_nodes, 2);
-        assert_eq!(config.model_concurrency, 3);
         assert_eq!(config.retries, 1);
         assert_eq!(
             config.control_socket_path(),

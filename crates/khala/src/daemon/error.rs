@@ -6,6 +6,7 @@
 use serde_json::{Value, json};
 use thiserror::Error;
 
+use crate::config::ConfigError;
 use crate::graph::GraphError;
 use crate::store::StoreError;
 
@@ -15,9 +16,9 @@ pub enum AppError {
     /// 打开或扫描存储失败。
     #[error("打开存储失败：{0}")]
     Store(#[from] StoreError),
-    /// 图数据不合法。
-    #[error("图数据不合法：{0}")]
-    InvalidGraph(String),
+    /// khala 配置不合法。
+    #[error("khala 配置不合法：{0}")]
+    Config(#[from] ConfigError),
 }
 
 /// MCP 工具层错误。
@@ -29,24 +30,12 @@ pub enum OpError {
     /// 存储层错误。
     #[error("存储失败：{0}")]
     Store(String),
-    /// 单图规模超限。
-    #[error("{0}")]
-    LimitExceeded(String),
     /// 图不存在。
     #[error("图不存在：{0}")]
     GraphNotFound(String),
-    /// 图 id 已存在。
-    #[error("图已存在：{0}")]
-    GraphExists(String),
     /// 对象不存在。
     #[error("不存在：{0}")]
     NotFound(String),
-    /// 图 id 不合法。
-    #[error("图 id 不合法：{0}")]
-    BadGraphId(String),
-    /// 未知操作。
-    #[error("未知操作：{0}")]
-    UnknownOp(String),
     /// 未知工具。
     #[error("未知工具：{0}")]
     UnknownTool(String),
@@ -90,7 +79,6 @@ impl OpError {
                 GraphError::DuplicateNode(_) => "duplicate_node",
                 GraphError::DuplicateAgent(_) => "duplicate_agent",
                 GraphError::DuplicateEntry(_) => "duplicate_entry",
-                GraphError::LimitExceeded(_) => "limit_exceeded",
                 GraphError::DuplicateEdge { .. } => "duplicate_edge",
                 GraphError::Cycle(_) => "cycle",
                 GraphError::InvalidTransition { .. } => "invalid_transition",
@@ -99,19 +87,14 @@ impl OpError {
                 GraphError::NotQuiescent => "not_quiescent",
                 GraphError::NotAccepted => "not_accepted",
                 GraphError::NotReady(_) => "not_ready",
-                GraphError::InvalidId(_) => "invalid_id",
                 GraphError::AlreadyAccepted => "already_accepted",
                 GraphError::BadHash(_) => "bad_hash",
                 GraphError::Invalid(_) => "invalid",
                 GraphError::Store(_) => "store",
             },
             Self::Store(_) => "store",
-            Self::LimitExceeded(_) => "limit_exceeded",
             Self::GraphNotFound(_) => "graph_not_found",
-            Self::GraphExists(_) => "graph_exists",
             Self::NotFound(_) => "not_found",
-            Self::BadGraphId(_) => "bad_graph_id",
-            Self::UnknownOp(_) => "unknown_op",
             Self::UnknownTool(_) => "unknown_tool",
             Self::BadArgs(_) => "bad_args",
             Self::AttemptInvalid(_) => "attempt_invalid",

@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use khala::config::KhalaConfig;
-use khala::daemon::{self, App, ReadHandler, WriteHandler};
+use khala::daemon::{self, App, Handler, Surface};
 
 /// 命令行参数。
 #[derive(Parser)]
@@ -90,8 +90,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 read_socket.display(),
                 write_socket.display()
             );
-            let read_serve = daemon::serve_unix(read_listener, ReadHandler::new(app.clone()));
-            let write_serve = daemon::serve_unix(write_listener, WriteHandler::new(app.clone()));
+            let read_serve =
+                daemon::serve_unix(read_listener, Handler::new(app.clone(), Surface::Read));
+            let write_serve =
+                daemon::serve_unix(write_listener, Handler::new(app.clone(), Surface::Write));
             tokio::pin!(read_serve);
             tokio::pin!(write_serve);
             let mut result: Result<(), Box<dyn std::error::Error>> = Ok(());

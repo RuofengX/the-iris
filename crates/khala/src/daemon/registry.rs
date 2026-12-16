@@ -9,12 +9,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use rig_core::completion::Usage;
-use tokio::sync::Semaphore;
 
-use crate::config::KhalaConfig;
+use crate::config::{KhalaConfig, resolve_group};
 use crate::graph::{
-    Actor, Agent, AttemptBinder, ExecutorConfig, Graph, GraphError, Node, NodeDispatcher,
-    NodeStatus, Role, SaveFn, WriteOp, a2a_semaphore,
+    Actor, Agent, AttemptBinder, Graph, Node, NodeDispatcher, NodeStatus, Role, WriteOp,
 };
 use crate::store::Stores;
 use crate::util::secret_graph_id;
@@ -44,16 +42,6 @@ impl Registry {
     /// 图是否在注册表里。
     pub fn contains(&self, id: &str) -> bool {
         self.lock().contains_key(id)
-    }
-
-    /// 已注册的图数。
-    pub fn len(&self) -> usize {
-        self.lock().len()
-    }
-
-    /// 注册表是否为空。
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 
     /// 已注册的图 id，按字典序。
@@ -99,9 +87,6 @@ pub struct App {
     registry: Registry,
     attempts: Arc<AttemptRegistry>,
     dispatch: NodeDispatcher,
-    a2a_slots: Arc<Semaphore>,
-    max_graphs: usize,
-    create_lock: tokio::sync::Mutex<()>,
     node_socket_group: Option<u32>,
 }
 
@@ -111,15 +96,10 @@ impl App {
     /// 测试可注入假的 [`NodeDispatcher`]；真实入口用 [`App::from_config`]。
     pub async fn new(khala: KhalaConfig, dispatch: NodeDispatcher) -> Result<Self, AppError> {
         let stores = Stores::open(&khala.db_dir()).await?;
-        let slots = khala.model_concurrency.max(1);
-        let max_graphs = khala.max_graphs.max(1);
         let node_socket_group = if khala.node_socket_group.trim().is_empty() {
             None
         } else {
-            Some(
-                crate::config::resolve_group(&khala.node_socket_group)
-                    .map_err(|error| AppError::InvalidGraph(error.to_string()))?,
-            )
+            Some(resolve_group(&khala.node_socket_group)?)
         };
         let app = Self {
             khala: Arc::new(khala),
@@ -127,9 +107,6 @@ impl App {
             registry: Registry::new(),
             attempts: Arc::new(AttemptRegistry::new()),
             dispatch,
-            a2a_slots: a2a_semaphore(slots),
-            max_graphs,
-            create_lock: tokio::sync::Mutex::new(()),
             node_socket_group,
         };
         app.scan().await?;
@@ -144,11 +121,6 @@ impl App {
             Box::pin(async move { dispatcher.dispatch(task).await })
         });
         Self::new(khala, dispatch).await
-    }
-
-    /// khala 自己的配置。
-    pub fn khala_config(&self) -> &Arc<KhalaConfig> {
-        &self.khala
     }
 
     /// 三个模块的独立存储。
@@ -194,18 +166,8 @@ impl App {
         method_id: &str,
         method_version: &str,
     ) -> Result<Graph, OpError> {
-        let _guard = self.create_lock.lock().await;
-        if self.registry.len() >= self.max_graphs {
-            return Err(OpError::LimitExceeded(format!(
-                "图数量已达上限 {}",
-                self.max_graphs
-            )));
-        }
         let mut id = secret_graph_id();
-        for _ in 0..8 {
-            if !self.registry.contains(&id) && self.stores.graphs.load(&id).await?.is_none() {
-                break;
-            }
+        while self.registry.contains(&id) || self.stores.graphs.load(&id).await?.is_some() {
             id = secret_graph_id();
         }
 
@@ -262,17 +224,6 @@ impl App {
         Ok(result)
     }
 
-    /// 关闭一张图：停止会话任务并移出注册表，数据保留在 SQLite 中。
-    pub async fn close_graph(&self, id: &str) -> Result<(), OpError> {
-        let handle = self
-            .registry
-            .remove(id)
-            .ok_or_else(|| OpError::GraphNotFound(id.to_string()))?;
-        handle.shutdown().await;
-        self.attempts.finish_graph(id);
-        Ok(())
-    }
-
     /// 删除一张图：先等会话 shutdown 完成，再删 SQLite 里的图数据。
     pub async fn delete_graph(&self, id: &str) -> Result<(), OpError> {
         let handle = self
@@ -316,22 +267,6 @@ impl App {
     }
 
     fn spawn_for(&self, graph: Graph) -> GraphHandle {
-        let mut config = ExecutorConfig::new();
-        config.max_parallel = self.khala.max_parallel_nodes.max(1);
-        config.a2a_slots = self.a2a_slots.clone();
-        config.retries = self.khala.retries;
-        let save: SaveFn = {
-            let store = self.stores.graphs.clone();
-            Arc::new(move |graph: Graph| {
-                let store = store.clone();
-                Box::pin(async move {
-                    store
-                        .save(&graph)
-                        .await
-                        .map_err(|error| GraphError::Store(error.to_string()))
-                })
-            })
-        };
         let attempts = self.attempts.clone();
         let socket_dir = self.khala.node_socket_dir();
         let socket_mode = self.khala.node_socket_mode_bits();
@@ -347,7 +282,13 @@ impl App {
                 dir_mode,
             ))
         });
-        spawn_session(graph, config, self.dispatch.clone(), save, make_binder)
+        spawn_session(
+            graph,
+            self.dispatch.clone(),
+            self.stores.graphs.clone(),
+            self.khala.retries,
+            make_binder,
+        )
     }
 
     async fn scan(&self) -> Result<(), AppError> {

@@ -6,7 +6,6 @@
 //! 工具调用失败返回 `CallToolResult::error`（工具结果里的文本与错误码），
 //! 不抛 JSON-RPC 协议错误；客户端能直接读到错误码与说明。
 
-use std::future::Future;
 use std::sync::Arc;
 
 use rmcp::model::{
@@ -15,8 +14,9 @@ use rmcp::model::{
 };
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData, RoleServer, ServerHandler};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
+use super::error::OpError;
 use super::ops::*;
 use super::registry::App;
 
@@ -208,7 +208,7 @@ pub fn write_tool_definitions() -> Vec<Tool> {
             json!({
                 "graph": graph,
                 "rev": rev,
-                "id": {"type": "string", "description": "节点 id，图内唯一，只能包含字母、数字、.、_、-，最长 64 字节"},
+                "id": {"type": "string", "description": "节点 id，图内唯一"},
                 "agent": {"type": "string", "description": "绑定的智能体 id"},
                 "title": {"type": "string", "description": "可选：标题"},
                 "payload": {"type": "string", "description": "可选：给节点的指令"},
@@ -462,101 +462,76 @@ pub fn write_tool_definitions() -> Vec<Tool> {
     ]
 }
 
-/// 读端点处理器：只注册查询工具。
+/// MCP 端点种类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Surface {
+    /// 读端点：只注册查询工具。
+    Read,
+    /// 写端点：只注册图编辑/运行控制/经验与方法写入工具，凭秘密图 id 开放，
+    /// 不做鉴权。
+    Write,
+}
+
+/// 读/写端点共用的 MCP 处理器：两端只差工具面。
 #[derive(Clone)]
-pub struct ReadHandler {
+pub struct Handler {
     app: Arc<App>,
+    surface: Surface,
 }
 
-impl ReadHandler {
-    /// 用共享应用状态建读端点。
-    pub fn new(app: Arc<App>) -> Self {
-        Self { app }
-    }
-}
-
-impl ServerHandler for ReadHandler {
-    fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("khala", env!("CARGO_PKG_VERSION")))
+impl Handler {
+    /// 用共享应用状态建端点。
+    pub fn new(app: Arc<App>, surface: Surface) -> Self {
+        Self { app, surface }
     }
 
-    fn list_tools(
-        &self,
-        _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
-    ) -> impl Future<Output = Result<ListToolsResult, ErrorData>> + Send + '_ {
-        std::future::ready(Ok(ListToolsResult::with_all_items(read_tool_definitions())))
-    }
-
-    fn call_tool(
-        &self,
-        request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
-    ) -> impl Future<Output = Result<CallToolResponse, ErrorData>> + Send + '_ {
-        let app = self.app.clone();
-        async move {
-            let arguments = request.arguments.unwrap_or_default();
-            let result = match call_read(&app, request.name.as_ref(), &arguments).await {
-                Ok(value) => {
-                    CallToolResult::success(vec![ContentBlock::text(format_value(&value))])
-                }
-                Err(error) => {
-                    CallToolResult::error(vec![ContentBlock::text(format_value(&error.to_json()))])
-                }
-            };
-            Ok(CallToolResponse::Complete(result))
+    async fn call(&self, name: &str, arguments: &Map<String, Value>) -> Result<Value, OpError> {
+        match self.surface {
+            Surface::Read => call_read(&self.app, name, arguments).await,
+            Surface::Write => call_write(&self.app, name, arguments).await,
         }
     }
 }
 
-/// 写端点处理器：只注册写工具（凭秘密图 id 开放，不做鉴权）。
-#[derive(Clone)]
-pub struct WriteHandler {
-    app: Arc<App>,
-}
-
-impl WriteHandler {
-    /// 用共享应用状态建写端点。
-    pub fn new(app: Arc<App>) -> Self {
-        Self { app }
-    }
-}
-
-impl ServerHandler for WriteHandler {
+impl ServerHandler for Handler {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(
-            Implementation::new("khala-write", env!("CARGO_PKG_VERSION")),
-        )
+        let name = match self.surface {
+            Surface::Read => "khala",
+            Surface::Write => "khala-write",
+        };
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new(name, env!("CARGO_PKG_VERSION")))
     }
 
-    fn list_tools(
+    async fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
-    ) -> impl Future<Output = Result<ListToolsResult, ErrorData>> + Send + '_ {
-        std::future::ready(Ok(
-            ListToolsResult::with_all_items(write_tool_definitions()),
-        ))
+    ) -> Result<ListToolsResult, ErrorData> {
+        let tools = match self.surface {
+            Surface::Read => read_tool_definitions(),
+            Surface::Write => write_tool_definitions(),
+        };
+        Ok(ListToolsResult::with_all_items(tools))
     }
 
-    fn call_tool(
+    async fn call_tool(
         &self,
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
-    ) -> impl Future<Output = Result<CallToolResponse, ErrorData>> + Send + '_ {
-        let app = self.app.clone();
-        async move {
-            let arguments = request.arguments.unwrap_or_default();
-            let result = match call_write(&app, request.name.as_ref(), &arguments).await {
-                Ok(value) => {
-                    CallToolResult::success(vec![ContentBlock::text(format_value(&value))])
-                }
-                Err(error) => {
-                    CallToolResult::error(vec![ContentBlock::text(format_value(&error.to_json()))])
-                }
-            };
-            Ok(CallToolResponse::Complete(result))
+    ) -> Result<CallToolResponse, ErrorData> {
+        let arguments = request.arguments.unwrap_or_default();
+        let result = self.call(request.name.as_ref(), &arguments).await;
+        Ok(CallToolResponse::Complete(tool_result(result)))
+    }
+}
+
+/// 把一个工具调用结果包成 MCP 工具结果：成功是格式化 JSON，失败是错误码与说明。
+pub(crate) fn tool_result(result: Result<Value, OpError>) -> CallToolResult {
+    match result {
+        Ok(value) => CallToolResult::success(vec![ContentBlock::text(format_value(&value))]),
+        Err(error) => {
+            CallToolResult::error(vec![ContentBlock::text(format_value(&error.to_json()))])
         }
     }
 }
