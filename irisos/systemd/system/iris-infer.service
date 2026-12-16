@@ -3,18 +3,19 @@
 # 密钥隔离：只有本服务拿到 provider API key。密钥用 systemd encrypted credential
 # 注入，密文在 /var/lib/iris/credstore/iris-infer-api-key（root:root 0600）；
 # 明文只出现在服务的 $CREDENTIALS_DIRECTORY 内。
-# /proc/cmdline 的 irisos.* 只放非敏感模型配置，绝不放密钥。
 #
-# infer 已实现：`infer serve --config /etc/iris/infer.toml`。infer 读自己的配置
-# 文件（irisOS 从 /etc/iris/irisos.toml 分发），叠加 cmdline 的 irisos.* 与
-# IRIS_* 环境变量（IRIS_INFER__* 覆盖 [infer] 段）。
+# 配置只在环境变量里：infer 只读自己的 IRIS_INFER__*（不读配置文件、不读内核
+# 命令行、没有 --config）；变量表见 docs/design/config.md。
 # - 模型密钥：infer 从 IRIS_API_KEY_FILE（即 %d/iris-infer-api-key）或
-#   $CREDENTIALS_DIRECTORY/iris-infer-api-key 读取。
-# - 客户端 token：config 里 [[infer.clients]] 的 token_file 写凭证名，
-#   infer 在 $CREDENTIALS_DIRECTORY 下找；需要时为每个客户端加下面这种行：
-#   LoadCredentialEncrypted=iris-infer-client-irish:/var/lib/iris/credstore/iris-infer-client-irish
-# - [infer] 段（clients/agents）由 provision.sh 从 /etc/iris/irisos.toml 生成到
-#   /etc/iris/infer.toml；至少要有一个 client 与一个 agent 才能启动。
+#   $CREDENTIALS_DIRECTORY/iris-infer-api-key 读取；单元里只写环境变量名，不落密钥。
+# - 客户端 token：IRIS_INFER__CLIENTS 的 token_file 写凭证名，infer 在
+#   $CREDENTIALS_DIRECTORY 下找；为每个客户端加下面这种行：
+#   LoadCredentialEncrypted=iris-infer-client-iris:/var/lib/iris/credstore/iris-infer-client-iris
+# - 至少要有一个 client 与一个 agent 才能启动。
+# - 智能体默认不挂 MCP 工具：infer 启动时连不上某个 MCP 服务会直接失败（不静默
+#   降级），而用户级 MCP 服务（iris 用户）与系统级 iris-infer 的启动顺序没有保证；
+#   确认 boxes/skill/khala 都在跑后再在 IRIS_INFER__AGENTS 里加 mcp 项（见
+#   irisos/README.md §4.2）。
 
 [Unit]
 Description=irisOS infer 推理服务
@@ -35,13 +36,24 @@ RuntimeDirectoryMode=0750
 
 # 系统凭证：由 PID 1 以 root 读取密文并解密，明文只挂给本服务。
 LoadCredentialEncrypted=iris-infer-api-key:/var/lib/iris/credstore/iris-infer-api-key
-# A2A 客户端 token（[infer.clients] 的 token_file = "iris-infer-client-iris"）。
+# A2A 客户端 token（IRIS_INFER__CLIENTS 的 token_file = "iris-infer-client-iris"）。
 LoadCredentialEncrypted=iris-infer-client-iris:/var/lib/iris/credstore/iris-infer-client-iris
 Environment=IRIS_API_KEY_FILE=%d/iris-infer-api-key
+
+# 配置就是这里的 Environment=（变量表见 docs/design/config.md）。
+Environment=IRIS_INFER__LISTEN=127.0.0.1:8787
 # 会话数据库放在 StateDirectory 下。
 Environment=IRIS_INFER__DB=/var/lib/iris-infer/infer.db
+# 默认模型提供方。api_key_env 只是环境变量名，不是密钥值。
+Environment=IRIS_INFER__PROVIDER__MODEL=deepseek-chat
+Environment=IRIS_INFER__PROVIDER__BASE_URL=https://api.deepseek.com/v1
+Environment=IRIS_INFER__PROVIDER__API_KEY_ENV=OPENAI_API_KEY
+# 客户端凭据（JSON）：token_file 写凭证名，infer 在 $CREDENTIALS_DIRECTORY 下找。
+Environment='IRIS_INFER__CLIENTS=[{"name":"iris","token_file":"iris-infer-client-iris"}]'
+# 智能体（JSON）：sandbox 是根卡片（default），host 是本机智能体；都不挂 MCP 工具。
+Environment='IRIS_INFER__AGENTS=[{"id":"sandbox","name":"iris 沙盒助手","description":"在 boxes 沙盒里执行命令与文件操作","version":"1.0","default":true},{"id":"host","name":"iris 本机助手","description":"直接在本机工作的智能体（高风险）","version":"1.0","default":false}]'
 
-ExecStart=/usr/bin/infer serve --config /etc/iris/infer.toml
+ExecStart=/usr/bin/infer serve
 Restart=on-failure
 RestartSec=2
 TimeoutStopSec=15

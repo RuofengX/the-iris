@@ -10,15 +10,16 @@
 #   install -Dm0755 target/release/infer    irisos/dist/infer
 #   install -Dm0755 target/release/skill    irisos/dist/skill
 #   install -Dm0755 target/release/boxes irisos/dist/boxes
-# 其中 irish/khala 已有实现，infer/skill/boxes 由其他 crate/worker 提供；
-# 对应 crate 尚未实现时二进制只是空桩，服务不会正常工作，详见 README。
+# 五个二进制都由工作区各 crate 提供，详见 README §3.1。
 #
 # bootc 注意事项：
 # - 不要在构建期执行 podman pull/build（嵌套 OCI 层与 whiteout 问题）；
 #   boxes 的沙箱镜像由运行时管理。
 # - 镜像里不放入任何密钥；密钥只通过首次启动 provision.sh 用 systemd-creds
 #   加密写入 /var/lib/iris/credstore/。
-# - /etc 是机器本地持久状态；人类用户与 /etc/iris/irisos.toml 不烤进镜像。
+# - /etc 是机器本地持久状态；人类用户与 /etc/iris/ 下的 token、凭证、
+#   boxes.env 都不烤进镜像（由 provision.sh 在首次启动时生成）；服务的配置
+#   在各自 systemd 单元的 Environment= 里。
 # - SELinux 标签由 bootc 按策略动态生成，不要在这里 chcon。
 
 # 固定 digest 才能保证可复现；下面 tag 只是可替换占位。正式构建请先查询 digest：
@@ -63,14 +64,9 @@ RUN for b in irish khala infer skill boxes; do \
                  --set-rpath /lib64:/usr/lib64 /usr/bin/$b; \
     done
 
-# irisOS 集成配置的镜像默认副本：安装到 /usr/share，首次 provision 时复制为
-# 机器本地可改的 /etc/iris/irisos.toml（各模块配置再从它分发）。
-# 配置分发与字段说明见 config/irisos.toml 顶部注释与 README。
-RUN install -d -m 0755 /usr/share/iris
-COPY config/irisos.toml /usr/share/iris/irisos.toml
-RUN chmod 0644 /usr/share/iris/irisos.toml
-
 # systemd 单元：系统级 1 个，用户级 3 个。
+# 服务的配置就是各单元里的 Environment=（变量表见 docs/design/config.md）；
+# 镜像里没有配置文件，也没有内核启动参数。
 # 用户单元在构建期不能 systemctl --user enable，由 provision.sh 在首次启动时启用。
 COPY systemd/system/iris-infer.service /usr/lib/systemd/system/iris-infer.service
 COPY systemd/user/iris-skill.service /usr/lib/systemd/user/iris-skill.service
@@ -80,11 +76,6 @@ COPY systemd/user/iris-boxes.service /usr/lib/systemd/user/iris-boxes.service
 # 系统用户与目录：iris-infer 是系统用户（sysusers）；人类主用户由 provisioning 创建。
 COPY sysusers/iris.conf /usr/lib/sysusers.d/iris.conf
 COPY tmpfiles/iris.conf /usr/lib/tmpfiles.d/iris.conf
-
-# 内核启动参数：只含非敏感 irisos.* 模型配置示例，绝不含密钥。
-RUN install -d -m 0755 /usr/lib/bootc/kargs.d
-COPY kargs/10-iris.toml /usr/lib/bootc/kargs.d/10-iris.toml
-RUN chmod 0644 /usr/lib/bootc/kargs.d/10-iris.toml
 
 # 首次启动 provisioning 脚本：装进镜像但不自动执行，由管理员手动运行。
 RUN install -d -m 0755 /usr/libexec/irisos
@@ -100,5 +91,5 @@ RUN grep -qxF '/usr/bin/irish' /etc/shells 2>/dev/null || echo '/usr/bin/irish' 
 # sshd 供远程登录；若只需要本地控制台，可去掉 sshd.service。
 RUN systemctl enable iris-infer.service sshd.service
 
-# 镜像自检。注意：本文件尚未实际构建验证，见 README 的未验证项。
+# 镜像自检。
 RUN bootc container lint

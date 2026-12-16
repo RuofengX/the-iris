@@ -3,21 +3,31 @@
 # 运行在 iris 用户的 systemd --user 下，需要 loginctl enable-linger iris。
 # 镜像构建期无法 systemctl --user enable，由首次启动 provisioning 执行。
 #
-# 当前 crates/khala 已实现 `khala serve` 与 `khala mcp`（stdio 代理到
-# ~/.agents/khala.sock，0600）；读自己的配置文件 khala.toml
-# （缺省 XDG 为 ~/.config/iris/khala.toml，这里的 --config 指向
-# irisOS 从 /etc/iris/irisos.toml 分发的那份），叠加 /etc/iris/khala.toml、
-# cmdline 的 irisos.* 与 IRIS_* 环境变量。
+# 配置只在环境变量里：khala 只读自己的 IRIS_KHALA__*（不读配置文件、不读内核
+# 命令行、没有 --config）；变量表见 docs/design/config.md。
+# 跨 UID 通道：系统服务 iris-infer 要连得到，套接字放在共享目录 /run/iris/sockets
+# 与共享组 iris-services（provision.sh 创建，见 irisos/README.md §4.2）。
 
 [Unit]
 Description=irisOS khala 图推理 MCP 服务（用户级）
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/khala serve --config /etc/iris/khala.toml
+ExecStart=/usr/bin/khala serve
 # infer 客户端的 bearer token（provision.sh 生成）。
 EnvironmentFile=-/etc/iris/a2a.env
-# socket 的组由 khala 配置的 socket_group 设置；用户单元不能
+# 配置就是这里的 Environment=（变量表见 docs/design/config.md）。
+Environment=IRIS_KHALA__DB_DIR=~/.agents/khala
+Environment=IRIS_KHALA__SOCKET_DIR=/run/iris/sockets
+Environment=IRIS_KHALA__SOCKET_MODE=0660
+Environment=IRIS_KHALA__SOCKET_GROUP=iris-services
+Environment=IRIS_KHALA__NODE_SOCKET_DIR=/run/iris/sockets/khala-nodes
+Environment=IRIS_KHALA__NODE_SOCKET_GROUP=iris-services
+Environment=IRIS_KHALA__NODE_SOCKET_DIR_MODE=0750
+# infer 的 AgentCard 地址；token 只写环境变量名（值在 /etc/iris/a2a.env）。
+Environment=IRIS_KHALA__A2A__CARD_URL=http://127.0.0.1:8787/agents/sandbox
+Environment=IRIS_KHALA__A2A__BEARER_TOKEN_ENV=IRIS_KHALA_A2A_TOKEN
+# socket 的组由 Environment= 里的 SOCKET_GROUP 设置；用户单元不能
 # SupplementaryGroups。
 Restart=on-failure
 RestartSec=2
