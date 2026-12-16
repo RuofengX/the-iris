@@ -3,8 +3,8 @@
 //! - 标量与子表（`IRIS_INFER__LISTEN`、`IRIS_INFER__PROVIDER__MODEL`、
 //!   `IRIS_INFER__PROVIDERS__<NAME>__MODEL` 等）由 `core::config::from_env`
 //!   交给 figment 按 `__` 分层解析；
-//! - 列表类（`CLIENTS`、`AGENTS`、`TASK_MCP_COMMANDS`）是一个装 JSON 文本的
-//!   环境变量，自己解析。
+//! - 列表类（`CLIENTS`、`AGENTS`、`TASK_MCP_COMMANDS`、`MCP_COMMANDS`）是一个
+//!   装 JSON 文本的环境变量，自己解析。
 //!
 //! 没设的键用本文件里的默认值，不认识的变量忽略；没有配置文件，也没有默认
 //! 配置文件生成。变量表见 `docs/design/config.md`。
@@ -13,7 +13,6 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use core::config::{ModelError, Provider, ResolvedModel};
-use core::tool::McpConfig;
 use rig_core::DynModel;
 use rig_core::operation::Completion;
 use serde::Deserialize;
@@ -21,7 +20,7 @@ use serde::Deserialize;
 /// 环境变量前缀。
 const PREFIX: &str = "IRIS_INFER__";
 /// 装 JSON 文本的键（前缀后的名字），不交给 figment。
-const JSON_KEYS: &[&str] = &["CLIENTS", "AGENTS", "TASK_MCP_COMMANDS"];
+const JSON_KEYS: &[&str] = &["CLIENTS", "AGENTS", "TASK_MCP_COMMANDS", "MCP_COMMANDS"];
 
 /// infer 的配置。
 ///
@@ -52,13 +51,19 @@ pub struct Config {
     pub clients: Vec<InferClient>,
     /// 智能体列表。
     pub agents: Vec<InferAgent>,
-    /// 允许从请求 metadata 的 `iris.mcp` 启动的节点代理程序（程序名或绝对路径）。
+    /// 允许调用者从请求 metadata 的 `iris.mcp` 启动的 MCP 程序（程序名或
+    /// 绝对路径）。
     ///
-    /// 只允许它以 `node-mcp --socket <路径>` 的形状启动，见
-    /// [`core::protocol::META_MCP`]；空列表表示不允许按任务 MCP。
+    /// 命中的命令按调用者给的 `args`、`env`、`prefix_tools` 以 stdio 启动，
+    /// 见 [`core::protocol::META_MCP`]；空列表表示不允许调用者提供 MCP。
+    pub mcp_commands: Vec<String>,
+    /// 允许以 khala 节点代理形状启动的程序（程序名或绝对路径）。
+    ///
+    /// 只允许它以 `node-mcp --socket <节点套接字目录>/<名字>.sock` 的形状
+    /// 启动，不收额外参数与 `env`；空列表表示不允许节点作用域 MCP。
     pub task_mcp_commands: Vec<String>,
-    /// 按任务 MCP 允许连接的节点套接字目录（khala 的 `node_socket_dir`，
-    /// `~` 展开成家目录）。留空时不接受任何按任务 MCP。
+    /// khala 节点代理允许连接的套接字目录（khala 的 `node_socket_dir`，
+    /// `~` 展开成家目录）。留空时不接受任何节点作用域 MCP。
     pub node_socket_dir: String,
 }
 
@@ -75,6 +80,12 @@ impl Default for Config {
             db: "~/.local/share/iris/infer.db".to_string(),
             clients: Vec::new(),
             agents: Vec::new(),
+            mcp_commands: vec![
+                "boxes".to_string(),
+                "/usr/bin/boxes".to_string(),
+                "irish".to_string(),
+                "/usr/bin/irish".to_string(),
+            ],
             task_mcp_commands: vec!["khala".to_string(), "/usr/bin/khala".to_string()],
             node_socket_dir: String::new(),
         }
@@ -118,14 +129,12 @@ pub struct InferAgent {
     pub version: String,
     /// 模型引用，规则同 [`Config::resolve_model`]。空则用默认 provider 的模型。
     pub model: String,
-    /// 系统提示词；空则按工具自动生成。
+    /// 系统提示词；空则按自调用工具自动生成。
     pub system_prompt: String,
     /// 采样温度。
     pub temperature: Option<f64>,
     /// 允许这个智能体通过 A2A 调自己。默认关闭。
     pub allow_self: bool,
-    /// 这个智能体的工具：要连的 MCP 服务器。
-    pub mcp: Vec<McpConfig>,
     /// 根路径 `/.well-known/agent-card.json` 指向这张卡片。
     pub default: bool,
 }
@@ -139,6 +148,9 @@ impl Config {
         }
         if let Some(agents) = core::config::env_json("IRIS_INFER__AGENTS")? {
             config.agents = agents;
+        }
+        if let Some(commands) = core::config::env_json("IRIS_INFER__MCP_COMMANDS")? {
+            config.mcp_commands = commands;
         }
         if let Some(commands) = core::config::env_json("IRIS_INFER__TASK_MCP_COMMANDS")? {
             config.task_mcp_commands = commands;
@@ -203,6 +215,7 @@ mod tests {
         "IRIS_INFER__DB",
         "IRIS_INFER__CLIENTS",
         "IRIS_INFER__AGENTS",
+        "IRIS_INFER__MCP_COMMANDS",
         "IRIS_INFER__TASK_MCP_COMMANDS",
         "IRIS_INFER__NODE_SOCKET_DIR",
     ];
@@ -232,10 +245,22 @@ mod tests {
         assert!(config.clients.is_empty());
         assert!(config.agents.is_empty());
         assert_eq!(
+            config.mcp_commands,
+            [
+                "boxes".to_string(),
+                "/usr/bin/boxes".to_string(),
+                "irish".to_string(),
+                "/usr/bin/irish".to_string(),
+            ]
+        );
+        assert_eq!(
             config.task_mcp_commands,
             ["khala".to_string(), "/usr/bin/khala".to_string()]
         );
-        assert!(config.node_socket_dir.is_empty(), "默认不接受按任务 MCP");
+        assert!(
+            config.node_socket_dir.is_empty(),
+            "默认不接受节点作用域 MCP"
+        );
         assert_eq!(config.provider.timeout_secs, 0);
     }
 
@@ -262,6 +287,7 @@ mod tests {
                 "IRIS_INFER__AGENTS",
                 r#"[{"id":"sandbox","name":"沙盒","model":"fast/chat","default":true,"allow_self":true}]"#,
             );
+            std::env::set_var("IRIS_INFER__MCP_COMMANDS", r#"["boxes","/usr/bin/irish"]"#);
             std::env::set_var("IRIS_INFER__TASK_MCP_COMMANDS", r#"["khala"]"#);
             std::env::set_var("IRIS_INFER__NODE_SOCKET_DIR", "/run/iris/node-sockets");
         }
@@ -289,8 +315,28 @@ mod tests {
         assert_eq!(config.agents[0].model, "fast/chat");
         assert!(config.agents[0].default);
         assert!(config.agents[0].allow_self);
+        assert_eq!(
+            config.mcp_commands,
+            ["boxes".to_string(), "/usr/bin/irish".to_string()]
+        );
         assert_eq!(config.task_mcp_commands, ["khala".to_string()]);
         assert_eq!(config.node_socket_dir, "/run/iris/node-sockets");
+    }
+
+    #[test]
+    fn mcp_commands_可配成空数组禁用() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        clear();
+        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+        unsafe {
+            std::env::set_var("IRIS_INFER__MCP_COMMANDS", "[]");
+        }
+        let config = Config::load().unwrap();
+        clear();
+        assert!(
+            config.mcp_commands.is_empty(),
+            "空数组表示禁用一般调用者 MCP"
+        );
     }
 
     #[test]

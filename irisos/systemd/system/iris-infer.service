@@ -15,10 +15,10 @@
 # - token（CLIENTS 的 token_file / token_env）只用于 TCP HTTP 客户端；默认配置
 #   里没有任何客户端 token，也没有对应的 LoadCredentialEncrypted 行。
 # - 至少要有一个 client 与一个 agent 才能启动。
-# - sandbox 智能体挂了用户级 MCP 工具（boxes/skill/khala 的 stdio 代理）。infer
-#   启动时连不上某个 MCP 服务会直接失败（不静默降级），所以启动顺序由 systemd
-#   保证：provision.sh 写 drop-in 让本单元 After=/Wants= user@<uid>.service（用户
-#   管理器），下面的 ExecStartPre 再等这三个套接字出现（见 irisos/README.md §4.2）。
+# - infer 是纯推理服务：不在智能体配置里挂固定 MCP，也不在启动时连任何 MCP。
+#   工具由调用者在 A2A 请求 metadata 的 iris.mcp 里按请求提供（irisOS 里 sandbox
+#   卡片用 boxes，host 卡片用 irish 自己的本机 shell MCP），能启动哪些 MCP 命令
+#   由 IRIS_INFER__MCP_COMMANDS 白名单决定。
 
 [Unit]
 Description=irisOS infer 推理服务
@@ -59,19 +59,16 @@ Environment=IRIS_INFER__PROVIDER__API_KEY_ENV=OPENAI_API_KEY
 # 认证；uids 由 provision.sh 写 drop-in（20-local-client.conf）补上。
 # token_file / token_env 只用于 TCP HTTP 客户端。
 Environment='IRIS_INFER__CLIENTS=[{"name":"iris"}]'
-# 智能体（JSON）：sandbox 是根卡片（default），挂 boxes/skill/khala 三个只读 MCP
-# 代理；host 是本机智能体，不挂工具。
-Environment='IRIS_INFER__AGENTS=[{"id":"sandbox","name":"iris 沙盒助手","description":"在 boxes 沙盒里执行命令与文件操作","version":"1.0","default":true,"mcp":[{"name":"boxes","command":"/usr/bin/boxes","args":["mcp","--tenant","iris"],"env":{"IRIS_BOXES__SOCKET_DIR":"/run/iris/sockets"},"prefix_tools":true},{"name":"skill","command":"/usr/bin/skill","args":["mcp"],"env":{"IRIS_SKILL__SOCKET_DIR":"/run/iris/sockets"},"prefix_tools":true},{"name":"khala","command":"/usr/bin/khala","args":["mcp"],"env":{"IRIS_KHALA__SOCKET_DIR":"/run/iris/sockets"},"prefix_tools":true}]},{"id":"host","name":"iris 本机助手","description":"直接在本机工作的智能体（高风险）","version":"1.0","default":false}]'
-
+# 智能体（JSON）：两张卡片都只做推理，工具由调用者按请求提供（iris.mcp）。
+# sandbox 是根卡片（default），运行环境由调用者提供 boxes；host 不提供沙盒，
+# 权限靠调用者自己的进程/uid。
+Environment='IRIS_INFER__AGENTS=[{"id":"sandbox","name":"iris 沙盒助手","description":"在调用者提供的 boxes 沙盒里执行命令与文件操作","version":"1.0","default":true},{"id":"host","name":"iris 本机助手","description":"用调用者提供的本机 shell 直接在本机工作（高风险）","version":"1.0","default":false}]'
+# 允许调用者按请求启动的 MCP 命令白名单（JSON）：sandbox 用 boxes，
+# host 用 irish 自己的本机 shell MCP。
+Environment='IRIS_INFER__MCP_COMMANDS=["/usr/bin/boxes","/usr/bin/irish"]'
 # 按任务 MCP：khala 的节点作用域端点在 A2A metadata 的 iris.mcp 里交给 infer；
-# 只接受 `khala node-mcp --socket <该目录下的 *.sock>`，目录留空则拒绝按任务 MCP。
+# 节点代理只接受 `khala node-mcp --socket <该目录下的 *.sock>`，目录留空则拒绝。
 Environment=IRIS_INFER__NODE_SOCKET_DIR=/run/iris/sockets/khala-nodes
-# 启动顺序。systemd 的 system 与 user 是两套单元图，系统单元不能 After= 用户单元；
-# 所以 provision.sh 写 drop-in 让本单元 After=/Wants= user@<uid>.service（依赖用户
-# 管理器），这里再等 AGENTS 里那三个 MCP 套接字出现。等的套接字与 AGENTS 的 mcp
-# 项一一对应，改 AGENTS 时一并改这行。超时由 TimeoutStartSec 兜底，Restart= 重试。
-Environment="IRISOS_MCP_SOCKETS=/run/iris/sockets/boxes.sock /run/iris/sockets/skill.sock /run/iris/sockets/khala.sock"
-ExecStartPre=/bin/sh -c 'for s in $IRISOS_MCP_SOCKETS; do while [ ! -S "$s" ]; do sleep 0.2; done; done'
 
 ExecStart=/usr/bin/infer serve
 Restart=on-failure

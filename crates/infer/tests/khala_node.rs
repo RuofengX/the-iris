@@ -138,6 +138,7 @@ async fn 节点任务的子代理不能_submit_fail_cancel_父节点() {
         task_tools: Mutex::new(HashMap::new()),
         task_mcp: TaskMcpPolicy {
             commands: vec!["khala".to_string()],
+            mcp_commands: Vec::new(),
             node_socket_dir: Some(node_sockets.clone()),
         },
     });

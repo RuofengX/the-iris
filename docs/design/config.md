@@ -54,21 +54,27 @@
 | `IRIS_INFER__DB` | 会话库（SQLite） | `~/.local/share/iris/infer.db` |
 | `IRIS_INFER__CLIENTS` | 客户端凭据，JSON 数组：`[{"name":"iris","token_file":"iris-infer-client-iris","uids":[1000]}]`；`token_file`/`token_env` 与 `uids` 至少有一个，带 `uids` 的客户端可用 UDS 连接，peer uid（`SO_PEERCRED`）命中即视为该客户端主体 | `[]` |
 | `IRIS_INFER__AGENTS` | 智能体，JSON 数组（见下） | `[]` |
-| `IRIS_INFER__TASK_MCP_COMMANDS` | 允许按任务从 metadata 的 `iris.mcp` 启动的节点代理程序（程序名或绝对路径），JSON 数组；只允许 `node-mcp --socket <节点套接字目录>/<名字>.sock` 这一种形状，不收额外参数、`env`、`cwd` 与 HTTP | `["khala","/usr/bin/khala"]` |
-| `IRIS_INFER__NODE_SOCKET_DIR` | 按任务 MCP 允许连接的节点套接字目录（khala 的 `node_socket_dir`，`~` 展开）；留空则不接受任何按任务 MCP | 空 |
+| `IRIS_INFER__MCP_COMMANDS` | 允许调用者从 metadata 的 `iris.mcp` 按请求启动的 MCP 程序（程序名或绝对路径），JSON 数组；命中的命令按调用者给的 `args`、`env`、`prefix_tools` 以 stdio 启动（仍不收 HTTP、`cwd` 与单次调用超时）；空数组禁用一般调用者 MCP | `["boxes","/usr/bin/boxes","irish","/usr/bin/irish"]` |
+| `IRIS_INFER__TASK_MCP_COMMANDS` | 允许以 khala 节点代理形状启动的程序（程序名或绝对路径），JSON 数组；只接受 `node-mcp --socket <节点套接字目录>/<名字>.sock`，不收额外参数、`env`、`cwd` 与 HTTP | `["khala","/usr/bin/khala"]` |
+| `IRIS_INFER__NODE_SOCKET_DIR` | khala 节点代理允许连接的节点套接字目录（khala 的 `node_socket_dir`，`~` 展开）；留空则不接受节点作用域 MCP | 空 |
 
 `agents` 里每个元素：`id`、`name`、`description`、`version`、`model`、`system_prompt`、
-`temperature`、`allow_self`、`default`、`mcp`（数组，每项 `name`、`command`、`args`、`env`、
-`prefix_tools` 等）。
+`temperature`、`allow_self`、`default`。智能体配置不挂固定 MCP（没有 `mcp` 字段）：
+infer 是纯推理服务，工具由调用者按请求提供。
 
-任务的有效工具取交集而不是相加：
+按任务 MCP（请求 metadata 的 `iris.mcp`，值是 `McpConfig` JSON 数组）的总体规则：
 
-- 带节点态（请求 metadata 里有 `iris.mcp`）的任务只拿节点授权工具（例如 khala 的
-  `submit` / `fail` / `cancel`），不继承智能体的固定工具。
-- 自调用子任务（`iris.parent_task_id` 非空）只能拿父任务有的工具；父任务是节点任务时
-  子任务拿不到节点工具。父任务必须存在且属于当前主体，否则报 `invalid_params`。
-- 其余普通任务拿智能体的固定工具与它自己的自调用工具（`allow_self` 时按主体各一个，
-  带那个主体自己的 token）。
+- 两路校验：一般调用者 MCP（命令在 `IRIS_INFER__MCP_COMMANDS` 里，stdio，`args`/`env`/
+  `prefix_tools` 由调用者定）与 khala 节点代理形状（命令在 `IRIS_INFER__TASK_MCP_COMMANDS`
+  里，且只能是 `node-mcp --socket <节点套接字目录>/<名字>.sock`，`env` 为空）。两路都
+  拒绝 HTTP、`cwd` 与单次调用超时；命令不在白名单时明确报错。凭据不进消息、
+  `Task.history`、`Task.metadata` 与日志。
+- 请求带 `iris.mcp` 时，任务只拿这些 MCP 的工具，不继承智能体基础工具。
+- 自调用子任务（`iris.parent_task_id` 非空）只能拿父任务有的工具；父任务是带
+  `iris.mcp` 的任务时子任务同样拿不到节点工具。父任务必须存在且属于当前主体，否则
+  报 `invalid_params`。
+- 其余普通任务拿智能体基础工具（配置里没有固定工具，通常为空）与它自己的自调用
+  工具（`allow_self` 时按主体各一个，带那个主体自己的 token）。
 
 ### khala（`crates/khala`）
 

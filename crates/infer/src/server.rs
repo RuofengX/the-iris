@@ -41,7 +41,7 @@ use tower::ServiceExt;
 
 use crate::config::{Config, InferAgent};
 use core::daemon::{SocketOptions, bind_unix_with, shutdown_signal};
-use core::{A2aCardBuilder, A2aToolError, McpError, SessionStore, Toolbox};
+use core::{A2aCardBuilder, A2aToolError, SessionStore};
 
 use crate::executor::{AgentRuntime, InferExecutor, Shared, TaskMcpPolicy};
 
@@ -59,10 +59,6 @@ pub enum InferError {
     /// 会话数据库打不开。
     #[error("打开会话数据库失败: {0}")]
     Store(#[from] core::StoreError),
-
-    /// 连不上智能体要用的 MCP 服务器。
-    #[error("连接 MCP 服务器失败: {0}")]
-    Mcp(#[from] McpError),
 
     /// 自调用卡片工具构造失败。
     #[error("构造自调用卡片工具失败: {0}")]
@@ -297,11 +293,12 @@ fn socket_config(config: &Config) -> Result<Option<SocketConfig>, InferError> {
 /// 按配置里的命令名单与节点套接字目录得出按任务 MCP 的允许范围。
 ///
 /// 套接字目录展开 `~` 并去掉结尾斜杠，跟 khala 放进 `iris.mcp` 的路径对得上；
-/// 没配目录时保持 `None`，不接受任何按任务 MCP。
+/// 没配目录时保持 `None`，不接受节点作用域 MCP。
 fn task_mcp_policy(config: &Config) -> TaskMcpPolicy {
     let dir = config.node_socket_dir.trim().trim_end_matches('/');
     TaskMcpPolicy {
         commands: config.task_mcp_commands.clone(),
+        mcp_commands: config.mcp_commands.clone(),
         node_socket_dir: (!dir.is_empty()).then(|| core::config::expand_home(dir)),
     }
 }
@@ -410,6 +407,9 @@ fn validate_agent_id(id: &str) -> Result<(), InferError> {
 }
 
 /// 构造一个智能体的固定运行部件。
+///
+/// 智能体不挂固定 MCP：工具由调用者按请求在 `iris.mcp` 里提供（见
+/// [`crate::executor`]）。
 async fn build_runtime(
     config: &Config,
     spec: &InferAgent,
@@ -420,21 +420,12 @@ async fn build_runtime(
     let model = config.build_model(&spec.model)?;
     let card = build_card(spec, base, &id);
 
-    let mut toolbox = Toolbox::new();
-    for mcp in &spec.mcp {
-        toolbox = toolbox.mcp(mcp.clone()).await?;
-    }
-
     // 自调用：卡片指向本智能体自己，按主体各建一个，带那个主体自己的
     // token，子任务就以它的身份执行。默认关闭。
     let mut self_tools = HashMap::new();
     if spec.allow_self {
         let self_base = format!("{base}/agents/{id}");
-        let taken: HashSet<String> = toolbox
-            .tools()
-            .iter()
-            .map(|tool| tool.name().as_str().to_string())
-            .collect();
+        let taken: HashSet<String> = HashSet::new();
         let name = A2aCardBuilder::new(card.clone())
             .allow_self(true)
             .self_url(self_base.clone())
@@ -451,7 +442,7 @@ async fn build_runtime(
         }
     }
 
-    let tools = toolbox.into_tools();
+    let tools = Vec::new();
     let system_prompt = if spec.system_prompt.trim().is_empty() {
         let mut listed = tools.clone();
         listed.extend(self_tools.values().next().cloned());
@@ -553,7 +544,7 @@ fn default_prompt(spec: &InferAgent, id: &str, tools: &[DynamicTool]) -> String 
     };
     let mut text = format!("你是 {name}。{}\n", spec.description.trim());
     if tools.is_empty() {
-        text.push_str("\n这次没有可用工具。你只能依据已有信息回答。\n");
+        text.push_str("\n工具由调用方按请求提供。本次请求没有可用工具时只依据已有信息回答。\n");
         return text;
     }
     text.push_str("\n可用工具：\n");

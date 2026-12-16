@@ -13,7 +13,7 @@
 - 角色制保留（`planner`/`scout`/`worker`/`deliverer`/`system`），但图内智能体只有 `id`/`role`/`card_url`：模型与工具策略归 `infer`，没有 `Agent.model` 与 `Agent.tools` 白名单。`system` 不能做图内智能体；外部写端点等同 `system`，节点作用域凭据只能写自己这个节点的结果。
 - 节点输入不设 token 上限也不截断；没有步数/深度/上下文窗口/单任务超时硬上限。单图上限保留：节点 256、条目 512、日志滚动 2048（均为代码常量）。
 - 配置：[daemon].socket_path 与 [khala]（db_dir、socket_*、node_socket_*）、[khala.a2a]（card_url、bearer_token*）；不吃 cmdline，`khala` 也不再生成默认配置文件。
-- 接入方式：`irish` 是 brush 交互 shell，AI 聊天走 A2A 调 `infer`；不再把 `[[mcp.servers]]` 写在 irish 配置里，智能体的 MCP 写在 `[[infer.agents.mcp]]`。
+- 接入方式：`irish` 是 brush 交互 shell，AI 聊天走 A2A 调 `infer`；`infer` 是纯推理服务，智能体配置不挂固定 MCP（没有 `[[infer.agents.mcp]]`），工具由调用者按 A2A 请求 metadata 的 `iris.mcp` 提供（`irish` 按会话传 `boxes` 或自己的本机 shell MCP）。
 - 草案末尾的待定项已定：保留角色制；上下文继承只取直接上游，更远的用 `joins` 显式引用；先用 Unix 套接字 + stdio 代理，不做 HTTP。
 
 共享经验库概念见 [`docs/design/khala-concepts.md`](../design/khala-concepts.md)；决策与评审修订见 [`docs/research/overview.md`](../research/overview.md)。

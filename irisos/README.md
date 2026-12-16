@@ -34,7 +34,7 @@ irisOS 用 systemd 把各进程编排在一起：每个 crate 一个进程、一
 | `irisos/systemd/user/iris-khala.service` | `/usr/lib/systemd/user/iris-khala.service` | 用户服务（`systemd --user`） |
 | `irisos/systemd/user/iris-boxes.service` | `/usr/lib/systemd/user/iris-boxes.service` | 用户服务；依赖用户级 rootless `podman.socket` |
 | `irisos/sysusers/iris.conf` | `/usr/lib/sysusers.d/iris.conf` | 系统用户 `iris-infer` 与共享组 `iris-services`（不创建人类用户） |
-| `irisos/tmpfiles/iris.conf` | `/usr/lib/tmpfiles.d/iris.conf` | `/var/lib/iris`、`/var/lib/iris/credstore` 与跨 UID 共享目录 `/run/iris/sockets`（0775 root:iris-services，组要可写） |
+| `irisos/tmpfiles/iris.conf` | `/usr/lib/tmpfiles.d/iris.conf` | `/var/lib/iris`、`/var/lib/iris/credstore` 与跨 UID 共享目录 `/run/iris/sockets`（2775 setgid root:iris-services，组要可写） |
 | `irisos/provision.sh` | `/usr/libexec/irisos/provision.sh` | 首次启动 provisioning（不自动执行，手动以 root 运行） |
 
 ## 2. 关键设计决定
@@ -143,7 +143,7 @@ sudo /usr/libexec/irisos/provision.sh
 
 | 位置 | 内容 | 谁读 |
 | --- | --- | --- |
-| `/etc/systemd/system/iris-infer.service.d/10-user-manager.conf` | `After=`/`Wants=` `user@<uid>.service`，让 infer 依赖主用户的用户管理器（启动顺序） | systemd PID 1 |
+| `/etc/systemd/system/iris-infer.service.d/10-user-manager.conf` | `After=`/`Wants=` `user@<uid>.service`，让 infer 依赖主用户的用户管理器（infer 启动时不连任何 MCP，不再等用户服务套接字） | systemd PID 1 |
 | `/etc/systemd/system/iris-infer.service.d/20-local-client.conf` | `Environment='IRIS_INFER__CLIENTS=[{"name":"iris","uids":[0,<主用户 uid>,<iris-admin uid>,<iris-infer uid>]}]'` | `iris-infer.service`（覆盖单元里的默认值 `[{"name":"iris"}]`） |
 | `/etc/systemd/user/iris-boxes.service.d/10-tenants.conf` | `Environment='IRIS_BOXES__TENANTS={"<主用户名>":{"uids":[<主用户 uid>,<iris-infer uid>]}}'` | `iris-boxes.service` |
 
@@ -174,7 +174,7 @@ sudo /usr/libexec/irisos/provision.sh
 | 项 | 值 |
 | --- | --- |
 | 共享组 | `iris-services`（`irisos/sysusers/iris.conf` 创建；`provision.sh` 把 `iris` 与 `iris-infer` 都加入） |
-| 共享目录 | `/run/iris/sockets`（`tmpfiles.d` 与 `provision.sh` 创建为 0775 root:iris-services；0775 才允许组内服务自己在里面创建套接字） |
+| 共享目录 | `/run/iris/sockets`（`tmpfiles.d` 与 `provision.sh` 创建为 2775 setgid root:iris-services；组可写才允许组内服务自己在里面创建套接字，setgid 让新建套接字继承属组 `iris-services`） |
 | 套接字权限 | 各服务单元里的 `IRIS_*__SOCKET_MODE=0660` 与 `IRIS_*__SOCKET_GROUP=iris-services`；节点套接字同理，目录权限需可穿过时 `IRIS_KHALA__NODE_SOCKET_DIR_MODE=0750` |
 
 单元里的对应变量：
@@ -200,18 +200,18 @@ A2A 不需要 token；`infer` 按连接方 uid 认证（`uids` 由 `20-local-cli
 
 - `/run` 下的目录在重启后由 `tmpfiles.d` 重建，不要手工持久化修改权限。
 - `ProtectHome=yes` 也隐藏 `/run/user`，所以把用户服务 socket 放 `$XDG_RUNTIME_DIR` 下对 infer 无效，必须放 `/run/iris/sockets`。
-- 把 MCP 挂给 infer 智能体：`iris-infer.service` 的 `IRIS_INFER__AGENTS`（JSON）里
-  `sandbox` 智能体已挂了三个只读 MCP 代理（`boxes mcp --tenant iris`、`skill mcp`、
-  `khala mcp`，各自带 `IRIS_*__SOCKET_DIR=/run/iris/sockets`）；要挂写端点用
-  `args = ["mcp", "--endpoint", "write"]`，改完同步改同一单元里的
-  `IRISOS_MCP_SOCKETS`（`ExecStartPre` 等的套接字列表）。
-- **启动顺序**：infer 连不上任何一个 MCP 服务会直接启动失败（不静默降级）。
-  systemd 的 system 与 user 是两套单元图，系统单元不能 `After=` 用户单元，所以：
-  - `provision.sh` 写 drop-in `/etc/systemd/system/iris-infer.service.d/10-user-manager.conf`，
-    内容是 `After=user@<uid>.service` 与 `Wants=user@<uid>.service`（uid 从系统解析）；
-    同目录的 `20-local-client.conf` 写 `IRIS_INFER__CLIENTS` 的 uid 白名单（§4.1）；
-  - `iris-infer.service` 的 `ExecStartPre` 再等 `IRISOS_MCP_SOCKETS` 里三个套接字文件
-    出现（Unix socket）；等不到则启动超时失败，由 `Restart=on-failure` 重试。
+- 把 MCP 交给 infer：infer 是纯推理服务，智能体配置里不挂固定 MCP，也不在启动
+  时连任何 MCP；工具由调用者在 A2A 请求 metadata 的 `iris.mcp`（`McpConfig`
+  JSON 数组）里按请求提供。irisOS 里 `irish` 按会话模式传：沙盒会话给 `boxes`
+  （`boxes mcp --tenant iris`），本机会话给 `irish` 自己的本机 shell MCP。
+  `iris-infer.service` 的 `IRIS_INFER__MCP_COMMANDS` 白名单限定能启动哪些 MCP
+  命令（默认只允许 `/usr/bin/boxes` 与 `/usr/bin/irish`）。
+- **启动顺序**：infer 启动时不连任何 MCP（连不上某个 MCP 只在该请求上报错），
+  不再需要等用户服务的套接字。
+  - `provision.sh` 仍写 drop-in `/etc/systemd/system/iris-infer.service.d/10-user-
+    manager.conf`，内容是 `After=user@<uid>.service` 与 `Wants=user@<uid>.service`
+    （uid 从系统解析）；同目录的 `20-local-client.conf` 写 `IRIS_INFER__CLIENTS` 的
+    uid 白名单（§4.1）。
 
 ## 5. 改配置
 
@@ -334,14 +334,14 @@ sudo systemctl restart iris-infer.service
 - 每个 crate 一个进程，只从自己的环境变量读配置：`IRIS_<CRATE>__<键>`，层级用双下划线，列表/映射用 JSON 文本。没有配置文件，没有 cmdline，没有 `--config`。完整变量表见 [`docs/design/config.md`](../docs/design/config.md)。
 - irisOS 里配置就是单元里的 `Environment=`；`provision.sh` 只写 provider API key 密文与两处带数字 uid 的 drop-in（`IRIS_INFER__CLIENTS` 的 `uids`、`IRIS_BOXES__TENANTS`）。
 - `Provider::api_key` 顺序：`IRIS_INFER__PROVIDER__API_KEY_FILE` → `IRIS_API_KEY_FILE` → `$CREDENTIALS_DIRECTORY/iris-infer-api-key` → `IRIS_INFER__PROVIDER__API_KEY_ENV` 指名的环境变量。`infer` 单元用 `Environment=IRIS_API_KEY_FILE=%d/iris-infer-api-key`。
-- `core::tool::McpServer` 支持 stdio 与 streamable HTTP，没有 Unix socket 传输；`boxes`、`skill`、`khala` 都提供 stdio 代理（`boxes mcp --tenant <id>`、`skill mcp`、`khala mcp`/`khala node-mcp`），直接用 stdio 条目即可。智能体的 MCP 写在 `IRIS_INFER__AGENTS` 的 `mcp` 项里。
+- `core::tool::McpServer` 支持 stdio 与 streamable HTTP，没有 Unix socket 传输；`boxes`、`skill`、`khala` 都提供 stdio 代理（`boxes mcp --tenant <id>`、`skill mcp`、`khala mcp`/`khala node-mcp`）。MCP 不写在 `IRIS_INFER__AGENTS` 里：调用者按请求在 A2A metadata 的 `iris.mcp` 里给；能启动的命令由 `IRIS_INFER__MCP_COMMANDS` 白名单限定，khala 节点代理单独由 `IRIS_INFER__TASK_MCP_COMMANDS` 限制形状。
 
 ### `infer`
 
 - CLI：`infer serve` 常驻；不生成默认配置。
 - 运行身份/目录：作为系统用户 `iris-infer` 运行，可写 `/var/lib/iris-infer`（`StateDirectory=`）与 `/run/iris-infer`（`RuntimeDirectory=`）；`HOME=/var/lib/iris-infer`（来自 passwd 记录）；`ProtectHome=yes` 隐藏 `/home`、`/root`、`/run/user`（用户级 socket 必须经 `/run/iris/sockets` 跨 UID 通道）。
 - 密钥读取：`IRIS_API_KEY_FILE` 或 `$CREDENTIALS_DIRECTORY/iris-infer-api-key`；单进程独占密钥。
-- 配置变量：`IRIS_INFER__LISTEN`（默认 `127.0.0.1:8787`）、`SOCKET`（本机 UDS 入口，默认空）、`SOCKET_MODE`、`SOCKET_GROUP`、`PUBLIC_URL`、`DB`、`CLIENTS`（JSON：`name` 与 `uids`（本机 UDS 按 `SO_PEERCRED` uid 匹配，可以只有 `uids`、不需要 token）、`token_file`/`token_env`（只给 TCP HTTP 客户端））、`AGENTS`（JSON：`id`/`name`/`description`/`version`/`model`/`system_prompt`/`temperature`/`allow_self`/`mcp`/`default`）、`TASK_MCP_COMMANDS`（默认 `khala`、`/usr/bin/khala`，只接受 `node-mcp --socket <路径>` 形状）、`NODE_SOCKET_DIR`（按任务 MCP 允许的节点套接字目录，默认空即不接受按任务 MCP；`iris-infer.service` 设为 `/run/iris/sockets/khala-nodes`）；模型提供方在 `IRIS_INFER__PROVIDER__*` 与 `IRIS_INFER__PROVIDERS__<NAME>__*`。至少一个 client 与一个 agent 才能启动。
+- 配置变量：`IRIS_INFER__LISTEN`（默认 `127.0.0.1:8787`）、`SOCKET`（本机 UDS 入口，默认空）、`SOCKET_MODE`、`SOCKET_GROUP`、`PUBLIC_URL`、`DB`、`CLIENTS`（JSON：`name` 与 `uids`（本机 UDS 按 `SO_PEERCRED` uid 匹配，可以只有 `uids`、不需要 token）、`token_file`/`token_env`（只给 TCP HTTP 客户端））、`AGENTS`（JSON：`id`/`name`/`description`/`version`/`model`/`system_prompt`/`temperature`/`allow_self`/`default`，不再有 `mcp`）、`MCP_COMMANDS`（JSON，允许调用者按请求启动的 MCP 命令，默认 `boxes`、`/usr/bin/boxes`、`irish`、`/usr/bin/irish`；`iris-infer.service` 设为 `/usr/bin/boxes` 与 `/usr/bin/irish`）、`TASK_MCP_COMMANDS`（默认 `khala`、`/usr/bin/khala`，只接受 `node-mcp --socket <路径>` 形状）、`NODE_SOCKET_DIR`（节点代理套接字目录，默认空即不接受节点作用域 MCP；`iris-infer.service` 设为 `/run/iris/sockets/khala-nodes`）；模型提供方在 `IRIS_INFER__PROVIDER__*` 与 `IRIS_INFER__PROVIDERS__<NAME>__*`。至少一个 client 与一个 agent 才能启动。
 - 监听与路由：loopback HTTP（`/healthz`、`/agents/<id>/.well-known/agent-card.json`、`/agents/<id>/jsonrpc`、根卡片 `/.well-known/agent-card.json`，指向 `default` 智能体）**加上** 公开的本机 UDS 入口 `IRIS_INFER__SOCKET=/run/iris/sockets/infer.sock`（0660、组 `iris-services`）；本机 A2A 都走 UDS，连接方按 `SO_PEERCRED` uid 认证为 `CLIENTS` 里的客户端，不需要 bearer token。`iris-infer.service` 里 `CLIENTS` 默认是 `[{"name":"iris"}]`，`uids` 由 provision 的 drop-in 补。
 - 不设步数/回合数/深度/上下文窗口/单任务超时硬上限；自调用默认关闭（`allow_self = false`）；取消走 `CancelTask`。
 - 日志写 stderr 由 journald 收集；收到 SIGTERM 优雅关闭（`TimeoutStopSec=15`）。
@@ -388,7 +388,7 @@ sudo systemctl restart iris-infer.service
 | `irish` 登录 shell 场景未在 bootc 主机验证 | getty/sshd、scp/sftp、脚本、非 TTY 需上机实测 | 已 shell 化（brush）：普通命令直接执行，`!`/`^`/`?` 走 A2A 聊天；libvirt VM 验证过 `irish -c` 与 `irish -p "! ..."` |
 | 凭证读取已实现 | `Provider::api_key` 按 `api_key_file` → `IRIS_API_KEY_FILE` → `$CREDENTIALS_DIRECTORY/iris-infer-api-key` → `api_key_env` 顺序找密钥 | 已实现并有单测；infer 从 `IRIS_API_KEY_FILE` / `$CREDENTIALS_DIRECTORY/iris-infer-api-key` 读密钥 |
 | `khala` 已改为 A2A 交给 infer | 图存储改 SQLite 三库、节点作用域凭据进 A2A 请求 metadata；需在 `iris-khala.service` 里配 `IRIS_KHALA__A2A__SOCKET` 与 `CARD_URL`（UDS，无 token） | 已实现并有单测；libvirt VM 的 mock 模型端点下跑过 A2A 链路，真实模型未跑；UDS 链路待上机复核 |
-| `iris-infer` 系统服务与用户级 MCP 端点互通 | `ProtectHome=yes` 隐藏 `/home`、`/root`、`/run/user`，infer 读不到用户家目录与 `$XDG_RUNTIME_DIR` 下的 socket | 已建跨 UID 通道：共享组 `iris-services` + `/run/iris/sockets`，各服务单元配 `SOCKET_DIR`/`SOCKET_MODE`/`SOCKET_GROUP`（见 §4.2）；infer 的本机 A2A 入口 `infer.sock` 也在同一目录，`iris-infer.service` 的 `IRIS_INFER__AGENTS` 里 sandbox 智能体已挂三个只读 MCP 代理 |
+| `iris-infer` 系统服务与用户级 MCP 端点互通 | `ProtectHome=yes` 隐藏 `/home`、`/root`、`/run/user`，infer 读不到用户家目录与 `$XDG_RUNTIME_DIR` 下的 socket | 已建跨 UID 通道：共享组 `iris-services` + `/run/iris/sockets`（2775 setgid），各服务单元配 `SOCKET_DIR`/`SOCKET_MODE`/`SOCKET_GROUP`（见 §4.2）；infer 的本机 A2A 入口 `infer.sock` 也在同一目录；工具由调用者在请求 metadata 的 `iris.mcp` 里按请求提供（sandbox 用 `boxes`，host 用 `irish` 本机 shell MCP），智能体配置不挂固定 MCP |
 | `/etc/passwd` 与 rollback | 人类用户在 provisioning 创建于 `/etc/passwd`；rollback 可能回退 `/etc` 改动（shell、用户、`/etc/shells`、两个 drop-in 目录 `/etc/systemd/system/iris-infer.service.d/` 与 `/etc/systemd/user/iris-boxes.service.d/`） | `/var` 中的密钥和 linger 不受影响；升级/回滚后重跑 `provision.sh` 并核对。不要在镜像里创建人类用户 |
 | 单元配置与升级覆盖 | bootc 升级会原子更新 `/usr` 里的单元文件，直接改过的 `Environment=` 会被新镜像的默认值覆盖 | 机器本地改配置用 `systemctl edit` / `systemctl --user edit` 写 drop-in（在 `/etc` 下，不受 `/usr` 更新覆盖）；升级后核对 `systemctl cat` |
 | 二进制 glibc/架构不匹配 | nix devShell 产物在 Fedora bootc 45 上可能无法启动 | `Containerfile` 安装 `patchelf` 并把五个二进制的解释器与 RPATH 改回 `/lib64:/usr/lib64`；2026-12-16 在 Fedora 45 容器里验证可运行；bootc 主机未验证 |
@@ -410,7 +410,7 @@ sudo systemctl restart iris-infer.service
 - shell（本次重跑）：`bash -n irisos/provision.sh` 通过；`shellcheck -s bash irisos/provision.sh`（经 `nix shell nixpkgs#shellcheck`）退出码 0。`provision.sh` 里两个 `Environment=` 的 heredoc 用同一份文本在 bash 里展开验证过（uid 拼接与单引号引出来如 `'IRIS_INFER__CLIENTS=[{"name":"iris","uids":[1000,998]}]'`）。
 - systemd unit（本次重跑）：`systemd-analyze verify --man=no`（经 `nix shell nixpkgs#systemd`）检查四个单元，退出码 1，只有 `ExecStart` 的 `/usr/bin/{infer,khala,boxes}` 在宿主上不存在的预期错误；带 `10-user-manager.conf` / `20-local-client.conf` / `10-tenants.conf` 副本重跑同样只有这三条，drop-in 语法与环境赋值无告警。单元与 drop-in 里的 JSON（`IRIS_INFER__CLIENTS`、`IRIS_INFER__AGENTS`）用 python `json.loads` 解过。
 - sysusers（本次重跑）：在临时 root 中用 `systemd-sysusers --root=<temp>` 应用 `irisos/sysusers/iris.conf`，退出码 0，创建 `iris-services` 组（验证环境 GID 999）与 `iris-infer` 用户/组（UID/GID 998，home `/var/lib/iris-infer`，`iris-services` 成员包含 `iris-infer`）。
-- tmpfiles：之前记录过 `irisos/tmpfiles/iris.conf` 能被 `systemd-tmpfiles` 解析并创建 `/var/lib/iris`（0755）与 `/var/lib/iris/credstore`（0700）；后来新增的 `/run/iris/sockets` 行本次环境没有 `systemd-tmpfiles`，未复核。本次把它从 0755 改成 0775（root:iris-services），与 `provision.sh` 对齐：套接字由 `iris` / `iris-infer` 在该目录里自己创建，0755 时绑不上（上一版靠 provision 跑一次修权限，重启后 tmpfiles 重建又变回 0755）。仍待上机用 `ls -ld /run/iris/sockets` 复核。
+- tmpfiles：之前记录过 `irisos/tmpfiles/iris.conf` 能被 `systemd-tmpfiles` 解析并创建 `/var/lib/iris`（0755）与 `/var/lib/iris/credstore`（0700）；后来新增的 `/run/iris/sockets` 行本次环境没有 `systemd-tmpfiles`，未复核。本次把它改成 2775 setgid（root:iris-services，`d /run/iris/sockets 2775 root iris-services -`），与 `provision.sh` 对齐：套接字由 `iris` / `iris-infer` 在该目录里自己创建，0755 时绑不上，setgid 让 `irish` 在本机 socket 上创建的套接字属组为 `iris-services`。仍待上机用 `ls -ld /run/iris/sockets` 复核。
 - Containerfile：人工核对指令序列、COPY 源路径、enable 与 lint 顺序；没有用容器构建器解析或执行。本次删掉了 `config/irisos.toml` 与 `kargs/10-iris.toml` 的 COPY/安装，剩下的 COPY 源（`dist/*`、四个单元、`sysusers/iris.conf`、`tmpfiles/iris.conf`、`provision.sh`）都存在。没有新增 YAML 文件。
 
 明确未验证（不能声称已验证）：

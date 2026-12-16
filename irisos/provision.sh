@@ -166,8 +166,10 @@ ensure_sysusers_and_dirs() {
         usermod -aG iris-services "$IRIS_INFER_USER" || die "把 $IRIS_INFER_USER 加入 iris-services 失败"
     fi
     usermod -aG iris-services "$PRIMARY_USER" || die "把 $PRIMARY_USER 加入 iris-services 失败"
-    install -d -m 0775 -o root -g iris-services /run/iris/sockets
-    log "跨服务 socket 目录 /run/iris/sockets 已就绪（组 iris-services）"
+    install -d -m 2775 -o root -g iris-services /run/iris/sockets
+    # install -d 对已存在的目录不改权限，稳妥起见再 chmod 一次（setgid + 组可写）。
+    chmod 2775 /run/iris/sockets
+    log "跨服务 socket 目录 /run/iris/sockets 已就绪（组 iris-services，2775）"
 
     install -d -m 0755 -o root -g root /var/lib/iris
     chown root:root /var/lib/iris
@@ -331,8 +333,8 @@ cleanup_legacy_a2a_files() {
 #
 # - 10-user-manager.conf：把 iris-infer 挂到 iris 用户的 systemd 用户管理器上。
 #   systemd 的 system 与 user 是两套单元图，系统单元不能 After= 用户单元；所以
-#   写 drop-in 让它依赖系统单元 user@<uid>.service，套接字是否已就绪由
-#   iris-infer.service 的 ExecStartPre 等。
+#   写 drop-in 让它依赖系统单元 user@<uid>.service。infer 启动时不连任何 MCP，
+#   不再需要等用户服务的 MCP 套接字。
 # - 20-local-client.conf：IRIS_INFER__CLIENTS 的 uids 白名单。infer 的 UDS 入口
 #   /run/iris/sockets/infer.sock 按连接方 SO_PEERCRED uid 认证本机客户端；这里
 #   允许 root、主用户、break-glass 用户与 iris-infer 自身以客户端 iris 身份连接，

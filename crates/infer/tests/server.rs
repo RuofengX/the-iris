@@ -1102,10 +1102,16 @@ async fn 完成的步骤边跑边落库() {
     assert_eq!(state, Some(TaskState::Canceled));
 }
 
-/// 按任务 MCP 的允许范围：只允许 khala，套接字目录按需给。
+/// 按任务 MCP 的允许范围：khala 只接受节点代理形状，boxes/irish 作为一般调用者 MCP。
 fn mcp_policy(dir: Option<&std::path::Path>) -> TaskMcpPolicy {
     TaskMcpPolicy {
         commands: vec!["khala".to_string(), "/usr/bin/khala".to_string()],
+        mcp_commands: vec![
+            "boxes".to_string(),
+            "/usr/bin/boxes".to_string(),
+            "irish".to_string(),
+            "/usr/bin/irish".to_string(),
+        ],
         node_socket_dir: dir.map(std::path::Path::to_path_buf),
     }
 }
@@ -1277,6 +1283,137 @@ async fn 节点代理形状的按任务_mcp_能过校验() {
     let (code, message) = fail_with(&a, ask).await;
     assert_eq!(code, a2a::error_code::INTERNAL_ERROR, "实际: {message}");
     assert!(message.contains("连接任务 MCP 失败"), "实际: {message}");
+}
+
+#[tokio::test]
+async fn 一般调用者_mcp_配置能过校验() {
+    let running = start_with(model(Vec::new()), vec![], &[], mcp_policy(None)).await;
+    let a = client(&running.card, TOKEN).await;
+    let mut ask = request("试试");
+    ask.metadata = Some(HashMap::from([(
+        META_MCP.to_string(),
+        json!([{
+            "name": "boxes",
+            "command": "boxes",
+            "args": ["mcp", "--tenant", "iris"],
+            "env": {"IRIS_BOXES__SOCKET_PATH": "/tmp/boxes.sock"},
+            "prefix_tools": true,
+        }]),
+    )]));
+    // 校验过了（args/env 由调用者定），失败停在起不了命令或连不上这一步。
+    let (code, message) = fail_with(&a, ask).await;
+    assert_eq!(code, a2a::error_code::INTERNAL_ERROR, "实际: {message}");
+    assert!(message.contains("任务 MCP"), "实际: {message}");
+}
+
+#[tokio::test]
+async fn 一般调用者的非法_mcp_配置被拒() {
+    let dir = temp_dir("node-sockets");
+    let running = start_with(
+        model([turn([MockStreamEvent::text("不该走到这里")])]),
+        vec![],
+        &[],
+        mcp_policy(Some(&dir)),
+    )
+    .await;
+    let a = client(&running.card, TOKEN).await;
+    let cases: Vec<(&str, Value)> = vec![
+        (
+            "不在白名单",
+            json!([{"name": "evil", "command": "/bin/sh", "args": ["-c", "true"]}]),
+        ),
+        (
+            "HTTP 传输",
+            json!([{
+                "name": "boxes",
+                "command": "boxes",
+                "transport": "http",
+                "url": "http://127.0.0.1:1",
+            }]),
+        ),
+        (
+            "不收 url",
+            json!([{
+                "name": "boxes",
+                "command": "boxes",
+                "url": "http://127.0.0.1:1",
+            }]),
+        ),
+        (
+            "不收请求头",
+            json!([{
+                "name": "boxes",
+                "command": "boxes",
+                "headers": {"x-iris": "1"},
+            }]),
+        ),
+        (
+            "不收 authorization",
+            json!([{
+                "name": "boxes",
+                "command": "boxes",
+                "authorization": "Bearer x",
+            }]),
+        ),
+        (
+            "不收工作目录",
+            json!([{"name": "boxes", "command": "boxes", "cwd": "/"}]),
+        ),
+        (
+            "不收单次调用超时",
+            json!([{"name": "boxes", "command": "boxes", "timeout_secs": 5}]),
+        ),
+        (
+            "khala 写端点仍被拒",
+            json!([{
+                "name": "evil",
+                "command": "khala",
+                "args": ["mcp", "--endpoint", "write", "--socket", "/run/iris/sockets/khala.sock.write"],
+            }]),
+        ),
+    ];
+    for (label, configs) in cases {
+        let mut ask = request("试试");
+        ask.metadata = Some(HashMap::from([(META_MCP.to_string(), configs)]));
+        let (code, message) = fail_with(&a, ask).await;
+        assert_eq!(
+            code,
+            a2a::error_code::INVALID_PARAMS,
+            "{label} 该被拒: {message}"
+        );
+        assert!(message.contains("不允许"), "{label}: {message}");
+    }
+}
+
+#[tokio::test]
+async fn mcp_commands_为空时一般_mcp_被拒() {
+    let running = start_with(
+        model(Vec::new()),
+        vec![],
+        &[],
+        TaskMcpPolicy {
+            commands: vec!["khala".to_string()],
+            mcp_commands: Vec::new(),
+            node_socket_dir: None,
+        },
+    )
+    .await;
+    let a = client(&running.card, TOKEN).await;
+    let mut ask = request("试试");
+    ask.metadata = Some(HashMap::from([(
+        META_MCP.to_string(),
+        json!([{"name": "boxes", "command": "boxes", "args": ["mcp"]}]),
+    )]));
+    let (code, message) = fail_with(&a, ask).await;
+    assert_eq!(
+        code,
+        a2a::error_code::INVALID_PARAMS,
+        "白名单为空该拒: {message}"
+    );
+    assert!(
+        message.contains("IRIS_INFER__MCP_COMMANDS"),
+        "错误要提示白名单: {message}"
+    );
 }
 
 /// 把父任务 id 放进请求 metadata。

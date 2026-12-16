@@ -17,9 +17,11 @@ crates/
 - `infer`、`irish`、`khala` 共同依赖 `core`；`skill` 与 `boxes` 独立，直接用 `rmcp`。
   `irish` 与 `khala` 互不依赖。
 - `irish` 是交互 shell，AI 聊天经 A2A 调 `infer`，不持有模型密钥；节点推理也由
-  `khala` 经 A2A 交给 `infer`。智能体可用的工具（`boxes`/`skill`/`khala` 的 MCP
-  端点）由 `infer` 的 `IRIS_INFER__AGENTS` 里各智能体的 `mcp` 项配置（JSON）：
-  `IRIS_INFER__AGENTS='[{"id":"sandbox","mcp":[{"name":"boxes","command":"/usr/bin/boxes","args":["mcp","--tenant","iris"]}]}]'`；
+  `khala` 经 A2A 交给 `infer`。`infer` 是纯推理服务：智能体配置不挂固定 MCP，
+  工具由调用者在 A2A 请求 metadata 的 `iris.mcp`（`McpConfig` JSON 数组）里按
+  请求提供（例如 `{"name":"boxes","command":"boxes","args":["mcp","--tenant","iris"]}`）；
+  `infer` 的 `IRIS_INFER__MCP_COMMANDS` 白名单限定能启动哪些 MCP 命令（默认含
+  `boxes` 与 `irish`），khala 节点代理另有严格形状校验（`IRIS_INFER__TASK_MCP_COMMANDS`）。
   `khala mcp`（可加 `--endpoint read` 或 `--endpoint write`）是 khala 的 stdio 代理。
 - 不设步数、回合数、深度、上下文窗口、token 预算、单任务超时之类硬上限，只做取消
   （`CancelTask`）。

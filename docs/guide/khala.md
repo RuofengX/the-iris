@@ -155,35 +155,34 @@ IRIS_KHALA__A2A__CARD_URL=http://localhost/agents/sandbox
 写配置时不要按未实现的能力理解：
 
 - khala 只读自己的 `IRIS_KHALA__*`（含 `A2A__*`）；`IRIS_INFER__*` 属于 `infer`，`IRIS_IRISH__*` 属于 `irish`。
-- 智能体的 MCP 服务器写在 `IRIS_INFER__AGENTS` 的 `mcp` 字段里。
+- MCP 不写在 `IRIS_INFER__AGENTS` 里（智能体配置没有 `mcp` 字段）：infer 是纯推理
+  服务，工具由调用者在 A2A 请求 metadata 的 `iris.mcp` 里按请求提供。
 
-## 4. 把 khala 的端点挂给 infer 智能体
+## 4. 把 khala 的端点交给 infer
 
-khala 不是 irish 的默认工具，也不由 irish 启动。要让模型能看到图，把 MCP 服务器写进某个 `infer` 智能体的配置：
+khala 不是 irish 的默认工具，也不由 irish 启动。infer 是纯推理服务：智能体配置
+没有 `mcp` 字段，也不在启动时连任何 MCP；工具由调用者在 A2A 请求 metadata 的
+`iris.mcp`（`McpConfig` JSON 数组）里按请求提供。要让模型能看到图，在请求
+metadata 里带上类似：
 
-```sh
-# infer 的智能体配置是一个 JSON 数组，放在 IRIS_INFER__AGENTS 里。
-export IRIS_INFER__AGENTS='[
-  {
-    "id": "sandbox",
-    "name": "iris 沙盒助手",
-    "version": "1.0",
-    "default": true,
-    "mcp": [
-      {"name": "khala", "command": "/usr/bin/khala", "args": ["mcp"], "prefix_tools": true},
-      {"name": "khala-write", "command": "/usr/bin/khala",
-       "args": ["mcp", "--endpoint", "write"], "prefix_tools": true}
-    ]
-  }
-]'
+```json
+"iris.mcp": [
+  {"name": "khala", "command": "/usr/bin/khala", "args": ["mcp"], "prefix_tools": true},
+  {"name": "khala-write", "command": "/usr/bin/khala",
+   "args": ["mcp", "--endpoint", "write"], "prefix_tools": true}
+]
 ```
 
 要点：
 
-- `khala serve` 要先启动；`khala mcp` 连不上守护进程时非零退出，infer 连接该 MCP 服务器时会失败。
+- infer 只启动白名单里的命令：一般调用者 MCP 由 `IRIS_INFER__MCP_COMMANDS` 控制
+  （默认 `boxes`、`/usr/bin/boxes`、`irish`、`/usr/bin/irish`，不含 `khala`）。要按
+  请求调 `khala mcp`（可加 `--endpoint read|write`），就在 infer 的配置里把 `khala`
+  加进 `IRIS_INFER__MCP_COMMANDS`。
+- `khala serve` 要先启动；`khala mcp` 连不上守护进程时非零退出，该请求的推理会报错。
 - `prefix_tools = true` 时模型看到的工具名带 `<服务器名>__` 前缀（例如 `khala__list_graphs`、`khala-write__create_graph`）；写端点工具和读端点工具同名不同端点，用两个名字区分较清楚。
 - 读端点会列出图 id，而图 id 在写端点是编辑凭据：**不要把读端点给不该改图的模型或人**（见「图 id 是写凭据」）。
-- 节点作用域的 MCP 端点不要写在这里：它由 khala 按每次节点尝试生成，通过 A2A 请求 metadata 的 `iris.mcp` 以 `khala node-mcp --socket <path>` 交给 infer。infer 只接受节点代理的精确形状：`IRIS_INFER__TASK_MCP_COMMANDS` 里的程序（默认 `khala` 与 `/usr/bin/khala`）加参数 `node-mcp --socket <路径>`，不接受额外参数、`env`、`cwd` 与 HTTP；`<路径>` 必须直接落在 `IRIS_INFER__NODE_SOCKET_DIR` 下且以 `.sock` 结尾，该变量留空时不接受任何按任务 MCP。
+- 节点作用域的 MCP 端点不要写进一般调用者 MCP 列表：它由 khala 按每次节点尝试生成，通过 A2A 请求 metadata 的 `iris.mcp` 以 `khala node-mcp --socket <path>` 交给 infer。infer 对它走单独的节点代理校验：`IRIS_INFER__TASK_MCP_COMMANDS` 里的程序（默认 `khala` 与 `/usr/bin/khala`）加参数 `node-mcp --socket <路径>`，不接受额外参数、`env`、`cwd` 与 HTTP；`<路径>` 必须直接落在 `IRIS_INFER__NODE_SOCKET_DIR` 下且以 `.sock` 结尾，该变量留空时不接受节点作用域 MCP。
 
 ## 5. MCP 接口参考
 
@@ -325,9 +324,9 @@ export IRIS_INFER__AGENTS='[
 - 外部写端点一律按 `Actor::system()` 写入，能执行全部写操作（包括越级领取、越过验收结束图）。
 - 节点作用域写操作以图内智能体的角色与绑定为准，只能 `submit`/`fail`/`cancel` 自己绑定的那个节点；写别的节点或改图结构返回 `denied`。带 `agent` 的发起者永远拿不到 system 权限。
 - 读操作对所有角色开放。
-- infer 侧的工具面：带节点凭据（请求 metadata 有 `iris.mcp`）的任务只拿节点授权工具
-  （`submit`/`fail`/`cancel`），不继承智能体在 `IRIS_INFER__AGENTS` 里挂的固定 MCP
-  工具（例如 `boxes`/`skill`）；把节点任务当父任务的子任务只能拿父任务有的工具。
+- infer 侧的工具面：请求 metadata 带 `iris.mcp` 的任务只拿这些 MCP 的工具
+  （节点任务就是 `submit`/`fail`/`cancel`），不继承智能体基础工具；把节点任务
+  当父任务的子任务只能拿父任务有的工具。
 
 ### 节点执行流程
 
@@ -550,7 +549,7 @@ khala serve
 - **工具调用返回 `error` JSON 而不是协议异常**：这是预期设计。读 `error` 错误码与 `message`；`rev_conflict` 带当前 `rev`，据此重试。
 - **`unknown_tool`**：读端点只注册查询工具，写端点只注册写工具；调用错端点会得到这个错误。
 - **`attempt_invalid`**：节点尝试已结束或被撤销，旧 token 的调用被拒绝。
-- **infer 没挂上 khala 节点工具**：检查 infer 的 `IRIS_INFER__TASK_MCP_COMMANDS` 是否包含 `khala` 或 `/usr/bin/khala`（默认包含），以及 `IRIS_INFER__NODE_SOCKET_DIR` 是否指向 khala 的节点套接字目录（默认空则拒绝按任务 MCP）；模型没调用 `submit` 时，A2A 任务终态仍会由执行器写回。
+- **infer 没挂上 khala 节点工具**：检查 infer 的 `IRIS_INFER__TASK_MCP_COMMANDS` 是否包含 `khala` 或 `/usr/bin/khala`（默认包含），以及 `IRIS_INFER__NODE_SOCKET_DIR` 是否指向 khala 的节点套接字目录（默认空则拒绝节点作用域 MCP）；模型没调用 `submit` 时，A2A 任务终态仍会由执行器写回。
 
 ### 图与节点
 

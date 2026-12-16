@@ -8,11 +8,12 @@
 //! - 子任务用新的 `contextId`；调用深度由服务端从请求 metadata 里的父
 //!   任务 id 算，不信任调用方给的值，也不因为深度拒绝请求。父任务 id 必须
 //!   存在且属于当前主体，否则报 `invalid_params`。
-//! - 请求 metadata 里的 `iris.mcp` 是本次任务专有的节点作用域 MCP 服务器
-//!   列表（khala 的节点尝试凭据）。它们只在这个任务里当工具用，token 不进
-//!   消息、不进 `Task.history`、不进 `Task.metadata`、不进日志。
-//! - 有效工具取交集而不是相加：带节点凭据的任务只拿节点授权工具，不继承
-//!   智能体固定的高权限工具；自调用子任务只能拿父任务有的工具。
+//! - 请求 metadata 里的 `iris.mcp` 是本次任务专有的 MCP 服务器列表：调用方
+//!   按请求给出工具（irish 的沙盒/本机 shell、khala 的节点尝试等），智能体配置
+//!   里不挂固定工具。`env` 可以带套接字路径等，但凭据（token）不进消息、不进
+//!   `Task.history`、不进 `Task.metadata`、不进日志。
+//! - 有效工具取交集而不是相加：带 `iris.mcp` 的任务只拿列表里这些 MCP 的工具，
+//!   不继承智能体基础工具；自调用子任务只能拿父任务有的工具。
 //! - 自调用工具按主体各建一个，带那个主体自己的 token：子任务以请求方的
 //!   身份执行（会话键、任务归属与取消权限都归它）。
 //! - 任务归属：`taskId -> 主体` 记在 [`Shared::task_owners`]，服务端的
@@ -69,7 +70,9 @@ pub struct AgentRuntime {
     pub card: AgentCard,
     /// 模型句柄。
     pub model: DynModel<Completion>,
-    /// 固定工具，普通任务都带上（节点作用域任务与自调用子任务受交集约束）。
+    /// 基础工具，普通任务都带上（节点作用域任务与自调用子任务受交集约束）。
+    /// 智能体配置不挂固定 MCP，从配置构建时为空；工具由调用者在 `iris.mcp`
+    /// 里按请求提供。测试可以直接构造它。
     pub tools: Vec<DynamicTool>,
     /// 自调用工具：按主体（客户端名）各一个，带那个主体自己的 bearer token。
     /// `allow_self` 关闭时为空。
@@ -82,15 +85,22 @@ pub struct AgentRuntime {
 
 /// 按任务 MCP 的允许范围。
 ///
-/// 按任务 MCP 只用来把 khala 的节点作用域端点接进本次任务：只接受
-/// `<允许的程序> node-mcp --socket <节点套接字目录>/<名字>.sock` 这一种形状，
-/// 不接受额外参数、`env` 与 `cwd`。程序与目录都在配置里定；目录没配时不接受
-/// 任何按任务 MCP。
+/// 从请求 metadata 的 `iris.mcp` 启动的 MCP 分两路校验：
+///
+/// - khala 节点代理：命令在 [`TaskMcpPolicy::commands`] 里，只接受
+///   `<程序> node-mcp --socket <节点套接字目录>/<名字>.sock` 这一种形状，不收
+///   `env`、额外参数与节点套接字目录外的路径。
+/// - 一般调用者 MCP：命令在 [`TaskMcpPolicy::mcp_commands`] 里，`args`、`env`、
+///   `prefix_tools` 由调用者按请求决定（stdio）。
+///
+/// 两路都先拒绝 HTTP、`cwd` 与单次调用超时。
 #[derive(Debug, Clone, Default)]
 pub struct TaskMcpPolicy {
     /// 允许以节点代理形状启动的程序（程序名或绝对路径）。
     pub commands: Vec<String>,
-    /// 允许连接的节点套接字目录；`None` 表示不接受按任务 MCP。
+    /// 允许调用者按请求启动的 MCP 程序（程序名或绝对路径）；空表示不允许。
+    pub mcp_commands: Vec<String>,
+    /// 允许节点代理连接的节点套接字目录；`None` 表示不接受节点作用域 MCP。
     pub node_socket_dir: Option<PathBuf>,
 }
 
@@ -567,12 +577,10 @@ fn prompt_text(message: &Message) -> Option<String> {
 ///
 /// 规则是取交集而不是相加：
 ///
-/// - 请求带 `iris.mcp`（khala 的节点尝试）时，任务只拿节点授权工具，不继承
-///   智能体的固定工具。否则同一个智能体配了 khala 写端点，节点任务就能直接
-///   调 `submit_node` / `cancel_node` 绕过节点 attempt 屏障。
-/// - 自调用子任务只能拿父亲任务有的工具：父亲是节点尝试时，子任务同样拿不到
-///   智能体的固定工具。
-/// - 其余普通任务拿智能体固定工具与它自己的自调用工具。
+/// - 请求带 `iris.mcp` 时，任务只拿这些按任务 MCP 的工具，不继承智能体基础
+///   工具（智能体配置本身不再挂固定 MCP）。
+/// - 自调用子任务只能拿父亲任务有的工具。
+/// - 其余普通任务拿智能体基础工具与它自己的自调用工具。
 async fn effective_tools(
     ctx: &ExecutorContext,
     shared: &Shared,
@@ -615,7 +623,7 @@ async fn effective_tools(
 
 /// 请求 metadata 里的按任务 MCP 服务器；`None` 表示请求没带这个键（普通任务）。
 ///
-/// 带了就逐个校验：只接受节点代理的精确形状，见 [`check_task_mcp`]。
+/// 带了就逐个校验：节点代理形状或调用者白名单，见 [`check_task_mcp`]。
 fn task_mcp(ctx: &ExecutorContext, shared: &Shared) -> Result<Option<Vec<McpConfig>>, A2AError> {
     let Some(value) = ctx
         .metadata
@@ -635,24 +643,23 @@ fn task_mcp(ctx: &ExecutorContext, shared: &Shared) -> Result<Option<Vec<McpConf
     Ok(Some(configs))
 }
 
-/// 校验一条按任务 MCP 配置是不是节点代理的精确形状。
+/// 校验一条按任务 MCP 配置。
 ///
-/// 只接受「允许的程序 node-mcp --socket <节点套接字目录>/<名字>.sock」：程序在
-/// [`TaskMcpPolicy::commands`] 里，套接字直接落在配置的节点套接字目录下，没有
-/// 额外参数，也不收 HTTP、`env`、`cwd`、请求头与单次调用超时。
+/// 所有配置都先拒绝 HTTP 传输/选项、`cwd` 与单次调用超时。然后分两路：
 ///
-/// 否则没有写端点权限的节点任务可以把 `khala mcp --endpoint write --socket
-/// <写套接字>` 当按任务 MCP 起起来，以 iris-infer 的身份拿到 `Actor::system()`
-/// 级写端点，绕过节点 attempt 屏障。
+/// - 一般调用者 MCP：命令（trim 后精确匹配）在 [`TaskMcpPolicy::mcp_commands`]
+///   里就接受，`args`、`env` 与 `prefix_tools` 由调用者按请求决定。
+/// - khala 节点代理：命令在 [`TaskMcpPolicy::commands`] 里，只接受
+///   `<程序> node-mcp --socket <节点套接字目录>/<名字>.sock`，且 `env` 必须为空。
+///   否则没有写端点权限的节点任务可以把 `khala mcp --endpoint write --socket
+///   <写套接字>` 当按任务 MCP 起起来，以 iris-infer 的身份拿到 `Actor::system()`
+///   级写端点，绕过节点 attempt 屏障。
 fn check_task_mcp(config: &McpConfig, policy: &TaskMcpPolicy) -> Result<(), String> {
     if config.is_http() {
-        return Err("只接受 stdio 的节点代理".to_string());
+        return Err("只接受 stdio 的 MCP".to_string());
     }
     if config.url.is_some() || !config.headers.is_empty() || config.authorization.is_some() {
         return Err("不收 HTTP 选项".to_string());
-    }
-    if !config.env.is_empty() {
-        return Err("不收环境变量".to_string());
     }
     if config.cwd.is_some() {
         return Err("不收工作目录".to_string());
@@ -661,14 +668,24 @@ fn check_task_mcp(config: &McpConfig, policy: &TaskMcpPolicy) -> Result<(), Stri
         return Err("不收单次调用超时".to_string());
     }
     let command = config.command.trim();
+    if policy
+        .mcp_commands
+        .iter()
+        .any(|allowed| allowed.trim() == command)
+    {
+        return Ok(());
+    }
     if !policy
         .commands
         .iter()
         .any(|allowed| allowed.trim() == command)
     {
         return Err(format!(
-            "命令不在 IRIS_INFER__TASK_MCP_COMMANDS 里: {command}"
+            "命令不在 IRIS_INFER__MCP_COMMANDS 或 IRIS_INFER__TASK_MCP_COMMANDS 里: {command}"
         ));
+    }
+    if !config.env.is_empty() {
+        return Err("节点代理不收环境变量".to_string());
     }
     let dir = policy
         .node_socket_dir
@@ -683,7 +700,7 @@ fn check_task_mcp(config: &McpConfig, policy: &TaskMcpPolicy) -> Result<(), Stri
                 .unwrap_or_default();
             if socket.parent() != Some(dir) || !name.ends_with(".sock") {
                 return Err(format!(
-                    "套接字要落在节点套接字目录 {} 下的 *.sock: {}",
+                    "节点代理套接字要落在节点套接字目录 {} 下的 *.sock: {}",
                     dir.display(),
                     socket.display()
                 ));
@@ -691,7 +708,7 @@ fn check_task_mcp(config: &McpConfig, policy: &TaskMcpPolicy) -> Result<(), Stri
             Ok(())
         }
         args => Err(format!(
-            "参数只接受 node-mcp --socket <路径>，实得 {args:?}"
+            "节点代理参数只接受 node-mcp --socket <路径>，实得 {args:?}"
         )),
     }
 }
