@@ -172,7 +172,7 @@ impl Chat {
         let client = Arc::clone(&session.client);
         let streaming = session.streaming;
         let request_metadata = metadata_for(mcps);
-        let call = Call::new(build_message(session, text, mcps))
+        let call = Call::new(build_message(session, text))
             .metadata(request_metadata)
             .streaming(streaming)
             .cancel(cancel.clone());
@@ -245,13 +245,12 @@ async fn connect(guide: Guide, cfg: &A2a, cancel: &Cancel) -> Result<Session, Ch
     })
 }
 
-fn build_message(session: &Session, text: &str, mcps: &[McpConfig]) -> Message {
+fn build_message(session: &Session, text: &str) -> Message {
     let mut message = Message::new(Role::User, vec![Part::text(text.to_string())]);
     message.context_id = session.context_id.clone();
     message.task_id = session.task_id.clone();
-    if let Some(metadata) = metadata_for(mcps) {
-        message.metadata = Some(metadata);
-    }
+    // `iris.mcp` 只放在本轮请求顶层 metadata；不写进 Message.metadata，
+    // 否则会随 Task.history 回传给调用方（可能含本机套接字路径等本地配置）。
     message
 }
 
@@ -1160,7 +1159,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn 单冒号请求把_boxes_mcp_写进_metadata() {
+    async fn 单冒号请求只在请求顶层带_boxes_mcp_metadata() {
         let (base, state, handle) = spawn_server(MockExecutor::new(), true).await;
         let mut chat = chat_for(&base);
         let dir = std::env::temp_dir().join(format!(
@@ -1182,13 +1181,16 @@ mod tests {
             .await
             .unwrap();
 
-        let message_metadata = state
-            .message_metadata
-            .lock()
-            .unwrap()
-            .pop()
-            .expect("收到请求")
-            .expect("Message.metadata 应带 iris.mcp");
+        assert!(
+            state
+                .message_metadata
+                .lock()
+                .unwrap()
+                .pop()
+                .expect("收到请求")
+                .is_none(),
+            "iris.mcp 不应写进 Message.metadata，避免随 Task.history 回传"
+        );
         let request_metadata = state
             .request_metadata
             .lock()
@@ -1196,32 +1198,30 @@ mod tests {
             .pop()
             .expect("收到请求")
             .expect("请求 metadata 应带 iris.mcp");
-        for metadata in [&message_metadata, &request_metadata] {
-            let servers = metadata
-                .get(META_MCP)
-                .and_then(serde_json::Value::as_array)
-                .expect("iris.mcp 应是 JSON 数组");
-            assert_eq!(servers.len(), 1, "实际: {servers:?}");
-            let server = &servers[0];
-            assert_eq!(server["name"], "boxes");
-            assert_eq!(server["command"], "/usr/bin/boxes");
-            assert_eq!(
-                server["args"],
-                serde_json::json!(["mcp", "--tenant", "iris"])
-            );
-            assert_eq!(
-                server["env"]["IRIS_BOXES__SOCKET_PATH"],
-                socket.to_string_lossy().as_ref()
-            );
-            assert_eq!(server["prefix_tools"], false);
-            assert!(server["transport"].as_str().is_some());
-        }
+        let servers = request_metadata
+            .get(META_MCP)
+            .and_then(serde_json::Value::as_array)
+            .expect("iris.mcp 应是 JSON 数组");
+        assert_eq!(servers.len(), 1, "实际: {servers:?}");
+        let server = &servers[0];
+        assert_eq!(server["name"], "boxes");
+        assert_eq!(server["command"], "/usr/bin/boxes");
+        assert_eq!(
+            server["args"],
+            serde_json::json!(["mcp", "--tenant", "iris"])
+        );
+        assert_eq!(
+            server["env"]["IRIS_BOXES__SOCKET_PATH"],
+            socket.to_string_lossy().as_ref()
+        );
+        assert_eq!(server["prefix_tools"], false);
+        assert!(server["transport"].as_str().is_some());
         handle.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn 双冒号请求把_irish_本机_mcp_写进_metadata() {
+    async fn 双冒号请求只在请求顶层带_irish_本机_mcp_metadata() {
         let (base, state, handle) = spawn_server(MockExecutor::new(), true).await;
         let mut chat = Chat::new(A2a {
             socket: String::new(),
@@ -1236,20 +1236,30 @@ mod tests {
             command: "/usr/bin/irish".to_string(),
             socket_group: String::new(),
         };
-        let socket = Path::new("/run/iris/sockets/irish-1000-42.sock");
+        let socket = Path::new("/run/iris/sockets/irish-4f2a9c0d/2b8e71a3.sock");
         let mcp = local_mcp(&host, socket).unwrap();
         chat.ask_with_mcp(Guide::Local, "你好", &[mcp], &Cancel::new(), |_| {})
             .await
             .unwrap();
 
-        let metadata = state
-            .message_metadata
+        assert!(
+            state
+                .message_metadata
+                .lock()
+                .unwrap()
+                .pop()
+                .expect("收到请求")
+                .is_none(),
+            "iris.mcp 不应写进 Message.metadata，避免随 Task.history 回传"
+        );
+        let request_metadata = state
+            .request_metadata
             .lock()
             .unwrap()
             .pop()
             .expect("收到请求")
-            .expect("Message.metadata 应带 iris.mcp");
-        let servers = metadata
+            .expect("请求 metadata 应带 iris.mcp");
+        let servers = request_metadata
             .get(META_MCP)
             .and_then(serde_json::Value::as_array)
             .expect("iris.mcp 应是 JSON 数组");
@@ -1259,19 +1269,14 @@ mod tests {
         assert_eq!(server["command"], "/usr/bin/irish");
         assert_eq!(
             server["args"],
-            serde_json::json!(["mcp", "--socket", "/run/iris/sockets/irish-1000-42.sock"])
+            serde_json::json!([
+                "mcp",
+                "--socket",
+                "/run/iris/sockets/irish-4f2a9c0d/2b8e71a3.sock"
+            ])
         );
         assert_eq!(server["env"], serde_json::json!({}));
         assert_eq!(server["prefix_tools"], false);
-
-        let request_metadata = state
-            .request_metadata
-            .lock()
-            .unwrap()
-            .pop()
-            .expect("收到请求")
-            .expect("请求 metadata 应带 iris.mcp");
-        assert!(request_metadata.contains_key(META_MCP));
         handle.abort();
     }
 

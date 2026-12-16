@@ -263,16 +263,29 @@ fn exec_request(cmd: Vec<String>, stdin: bool) -> ExecRequest {
     }
 }
 
-/// 执行 shell 工具调用。
+/// 执行 shell 工具调用（不传取消令牌的便捷入口）。
 pub async fn execute(
     service: &Service,
     state: &Arc<TenantState>,
     args: ShellArgs,
 ) -> Result<String, String> {
+    execute_cancellable(service, state, args, &core::Cancel::new()).await
+}
+
+/// 执行 shell 工具调用；取消令牌置位时尽快结束正在等的前台命令。
+pub async fn execute_cancellable(
+    service: &Service,
+    state: &Arc<TenantState>,
+    args: ShellArgs,
+    cancel: &core::Cancel,
+) -> Result<String, String> {
+    if cancel.is_cancelled() {
+        return Err("命令已取消".to_string());
+    }
     match args.action {
         ShellAction::Run => match args.mode {
             ShellMode::Background => run_background(service, state, &args).await,
-            ShellMode::Foreground => run_foreground(service, state, &args).await,
+            ShellMode::Foreground => run_foreground(service, state, &args, cancel).await,
         },
         ShellAction::Output => output(state, &args),
         ShellAction::Send => send(state, &args),
@@ -477,6 +490,7 @@ async fn run_foreground(
     service: &Service,
     state: &Arc<TenantState>,
     args: &ShellArgs,
+    cancel: &core::Cancel,
 ) -> Result<String, String> {
     let script = require_command(args)?;
     let timeout_secs = args
@@ -519,12 +533,19 @@ async fn run_foreground(
     };
 
     let timed_out = if timeout_secs == 0 {
-        drain.await;
-        false
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return cancel_foreground(backend.as_ref(), &container, &pid_file, &mut kill_guard).await,
+            _ = drain => false,
+        }
     } else {
-        tokio::time::timeout(Duration::from_secs(timeout_secs), drain)
-            .await
-            .is_err()
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return cancel_foreground(backend.as_ref(), &container, &pid_file, &mut kill_guard).await,
+            result = tokio::time::timeout(Duration::from_secs(timeout_secs), drain) => {
+                result.is_err()
+            }
+        }
     };
     if timed_out {
         if let Err(error) = backend.kill_process_group(&container, &pid_file).await {
@@ -536,6 +557,20 @@ async fn run_foreground(
     kill_guard.disarm();
     let code = inspect_exit(backend.as_ref(), &exec_id).await;
     Ok(report_foreground(code, &stdout_buf, &stderr_buf))
+}
+
+/// 取消前台命令：尽力终止容器内进程组并返回明确的已取消错误。
+async fn cancel_foreground(
+    backend: &dyn ContainerBackend,
+    container: &str,
+    pid_file: &str,
+    kill_guard: &mut KillGuard,
+) -> Result<String, String> {
+    if let Err(error) = backend.kill_process_group(container, pid_file).await {
+        eprintln!("boxes：取消后结束进程组失败：{error}");
+    }
+    kill_guard.disarm();
+    Err("命令已取消".to_string())
 }
 
 /// 轮询 exec 直到明确终态；只在后端确认终态或报错时返回，不设轮询次数。
@@ -870,6 +905,36 @@ mod tests {
         assert_eq!(kills.len(), 1);
         assert_eq!(kills[0].0, "boxes-alice");
         assert!(kills[0].1.starts_with("/tmp/boxes-") && kills[0].1.ends_with("/pid"));
+        assert_eq!(backend.running_execs(), 0);
+    }
+
+    #[tokio::test]
+    async fn 取消前台命令会杀掉容器内进程组() {
+        let (_dir, backend, service, state) = setup().await;
+        backend.add_plan("sleep 100", MockPlan::hang());
+
+        let mut request = args(ShellAction::Run);
+        request.command = Some("sleep 100".to_string());
+        request.mode = ShellMode::Foreground;
+        let cancel = core::Cancel::new();
+        let trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            trigger.cancel();
+        });
+        let started = std::time::Instant::now();
+        let error = execute_cancellable(&service, &state, request, &cancel)
+            .await
+            .unwrap_err();
+        assert!(error.contains("取消"), "实际: {error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "取消应尽快返回，耗时 {:?}",
+            started.elapsed()
+        );
+        let kills = backend.kill_calls();
+        assert_eq!(kills.len(), 1);
+        assert_eq!(kills[0].0, "boxes-alice");
         assert_eq!(backend.running_execs(), 0);
     }
 

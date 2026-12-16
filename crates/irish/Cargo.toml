@@ -16,6 +16,7 @@ thiserror.workspace = true
 schemars.workspace = true
 rmcp = { workspace = true, features = ["macros", "server", "transport-async-rw", "transport-io"] }
 libc.workspace = true
+getrandom.workspace = true
 a2a-lf.workspace = true
 a2a-client-lf.workspace = true
 brush-core.workspace = true
