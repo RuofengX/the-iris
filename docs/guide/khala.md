@@ -141,7 +141,7 @@ IRIS_KHALA__SOCKET_MODE=0660
 IRIS_KHALA__SOCKET_GROUP=iris-services
 IRIS_KHALA__NODE_SOCKET_DIR=/run/iris/sockets/khala-nodes
 IRIS_KHALA__A2A__SOCKET=/run/iris/sockets/infer.sock
-IRIS_KHALA__A2A__CARD_URL=http://localhost/agents/sandbox
+IRIS_KHALA__A2A__CARD_URL=http://localhost
 ```
 
 - 嵌套键用 `__` 连接：`IRIS_KHALA__A2A__CARD_URL` 就是 `a2a.card_url`。
@@ -402,7 +402,7 @@ khala 不设规模或并发上限：图数量、节点数、上下文条目数�
 
 ```sh
 # 1) 配置：用环境变量给出 card_url 与凭据来源
-export IRIS_KHALA__A2A__CARD_URL=http://127.0.0.1:8787/agents/sandbox
+export IRIS_KHALA__A2A__CARD_URL=http://127.0.0.1:8787
 export IRIS_KHALA_A2A_TOKEN=...
 
 # 2) 启动守护进程

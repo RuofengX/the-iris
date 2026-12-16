@@ -14,7 +14,7 @@
 - **命名**：`IRIS_<CRATE>__<KEY>`。`<KEY>` 是配置键路径的大写，层级用 `__` 连接。
   - 布尔写 `true` / `false`，数字写十进制文本。
   - 列表、映射这类结构化值用一个环境变量装 **JSON 文本**（例如
-    `IRIS_INFER__AGENTS='[{"id":"sandbox",...}]'`）。
+    `IRIS_INFER__AGENTS='[{"id":"iris",...}]'`）。
   - 没设的变量用代码里的默认值；不认识的变量忽略。
 - **密钥不是配置**：模型密钥、A2A token 这些仍按名字去环境变量或文件里取
   （`api_key_env` / `api_key_file` / `token_env` / `token_file`，`token_file` 的裸名字

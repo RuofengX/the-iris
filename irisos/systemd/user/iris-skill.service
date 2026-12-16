@@ -8,7 +8,8 @@
 # 命令行、没有 --config）；变量表见 docs/design/config.md。
 # 跨 UID 通道：系统服务 iris-infer 要连得到，套接字放在共享目录 /run/iris/sockets
 # 与共享组 iris-services（provision.sh 创建，见 irisos/README.md §4.2）。
-# 若后续要提供 stdio 代理，约定 `skill mcp`（供 infer 的 IRIS_INFER__AGENTS 里各智能体的 mcp 项使用）。
+# 若后续要提供 stdio 代理，约定 `skill mcp`（供调用者在 A2A 请求的 `iris.mcp` 里按请求启动，
+# 且 `IRIS_INFER__MCP_COMMANDS` 白名单包含它）。
 
 [Unit]
 Description=irisOS skill MCP 技能服务（用户级）

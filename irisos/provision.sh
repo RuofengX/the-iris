@@ -538,7 +538,7 @@ print_verification() {
   systemctl cat $INFER_UNIT --no-pager
   curl -s http://127.0.0.1:8787/healthz
   curl -s http://127.0.0.1:8787/.well-known/agent-card.json
-  curl -s --unix-socket /run/iris/sockets/infer.sock http://localhost/agents/sandbox/.well-known/agent-card.json
+  curl -s --unix-socket /run/iris/sockets/infer.sock http://localhost/.well-known/agent-card.json
   runuser -u $PRIMARY_USER -- $IRISH_BIN -p '你好'
   runuser -u $PRIMARY_USER -- env XDG_RUNTIME_DIR=/run/user/$PRIMARY_UID systemctl --user status $PODMAN_SOCKET ${USER_UNITS[*]} --no-pager
   runuser -u $PRIMARY_USER -- env XDG_RUNTIME_DIR=/run/user/$PRIMARY_UID systemctl --user cat ${USER_UNITS[*]} --no-pager

@@ -16,7 +16,7 @@ irisOS 用 systemd 把各进程编排在一起：每个 crate 一个进程、一
   所以改用 Fedora Cloud 45 镜像在 libvirt（`qemu:///session`，user 网络）起 VM，
   cloud-init 拉取二进制与配置、跑 `provision.sh`：provision 返回 0，
   `iris-infer` 与 `iris-skill`/`iris-khala`/`iris-boxes` 四个服务 active，
-  `/agents/sandbox/.well-known/agent-card.json` 返回正常，`iris` 的登录 shell 是
+  `/.well-known/agent-card.json`（默认卡片 `iris`）返回正常，`iris` 的登录 shell 是
   `/usr/bin/irish` 且 `irish -c` 可用。bootc 镜像本身的启动未验证。
 - 2026-12-16 再验证：用本地 mock 模型端点（OpenAI 兼容 + SSE）跑通真实推理链路——
   JSON-RPC `SendMessage` 与 `irish -p "! 你好"` 都返回了模型回答。跨 UID 通道
@@ -202,8 +202,9 @@ A2A 不需要 token；`infer` 按连接方 uid 认证（`uids` 由 `20-local-cli
 - `ProtectHome=yes` 也隐藏 `/run/user`，所以把用户服务 socket 放 `$XDG_RUNTIME_DIR` 下对 infer 无效，必须放 `/run/iris/sockets`。
 - 把 MCP 交给 infer：infer 是纯推理服务，智能体配置里不挂固定 MCP，也不在启动
   时连任何 MCP；工具由调用者在 A2A 请求 metadata 的 `iris.mcp`（`McpConfig`
-  JSON 数组）里按请求提供。irisOS 里 `irish` 按会话模式传：沙盒会话给 `boxes`
-  （`boxes mcp --tenant iris`），本机会话给 `irish` 自己的本机 shell MCP。
+  JSON 数组）里按请求提供。irisOS 只有一张默认卡片（id `iris`），运行环境由 `irish`
+  每轮请求按引导符提供：`:` 给 `boxes` 沙盒 MCP（`boxes mcp --tenant iris`），`::`
+  给 `irish` 自己的当前 shell MCP。
   `iris-infer.service` 的 `IRIS_INFER__MCP_COMMANDS` 白名单限定能启动哪些 MCP
   命令（默认只允许 `/usr/bin/boxes` 与 `/usr/bin/irish`）。
 - **启动顺序**：infer 启动时不连任何 MCP（连不上某个 MCP 只在该请求上报错），
@@ -359,7 +360,7 @@ sudo systemctl restart iris-infer.service
 - 配置变量：`IRIS_KHALA__SOCKET`、`DB_DIR`、`SOCKET_MODE`、`SOCKET_DIR`、`SOCKET_GROUP`、`NODE_SOCKET_*`、`RETRIES`，以及 `IRIS_KHALA__A2A__CARD_URL` / `A2A__SOCKET`（非空时走 UDS、不需要 bearer token）/ `BEARER_TOKEN_ENV` / `BEARER_TOKEN_FILE`。
 - 存储：`IRIS_KHALA__DB_DIR` 下的 `graphs.db`、`experiences.db`、`methods.db`。
 - 套接字：读端点 = `IRIS_KHALA__SOCKET`（`SOCKET_DIR` 非空时只换目录），写端点 = 读端点加 `.write`；跨 UID 配 `IRIS_KHALA__SOCKET_DIR=/run/iris/sockets` + `SOCKET_GROUP=iris-services`，节点套接字用 `IRIS_KHALA__NODE_SOCKET_DIR=/run/iris/sockets/khala-nodes`、`NODE_SOCKET_GROUP=iris-services`、`NODE_SOCKET_DIR_MODE=0750`。
-- 不持 provider key：节点推理经 A2A 交 `infer`；`iris-khala.service` 把 `IRIS_KHALA__A2A__SOCKET` 指到 `/run/iris/sockets/infer.sock`（非空时走 UDS、不需要 bearer token），`IRIS_KHALA__A2A__CARD_URL=http://localhost/agents/sandbox` 只用来拼 A2A 路径。
+- 不持 provider key：节点推理经 A2A 交 `infer`；`iris-khala.service` 把 `IRIS_KHALA__A2A__SOCKET` 指到 `/run/iris/sockets/infer.sock`（非空时走 UDS、不需要 bearer token），`IRIS_KHALA__A2A__CARD_URL=http://localhost`（根卡片地址，走 UDS 取卡片）。
 
 ### `boxes`
 
@@ -388,7 +389,7 @@ sudo systemctl restart iris-infer.service
 | `irish` 登录 shell 场景未在 bootc 主机验证 | getty/sshd、scp/sftp、脚本、非 TTY 需上机实测 | 已 shell 化（brush）：普通命令直接执行，`!`/`^`/`?` 走 A2A 聊天；libvirt VM 验证过 `irish -c` 与 `irish -p "! ..."` |
 | 凭证读取已实现 | `Provider::api_key` 按 `api_key_file` → `IRIS_API_KEY_FILE` → `$CREDENTIALS_DIRECTORY/iris-infer-api-key` → `api_key_env` 顺序找密钥 | 已实现并有单测；infer 从 `IRIS_API_KEY_FILE` / `$CREDENTIALS_DIRECTORY/iris-infer-api-key` 读密钥 |
 | `khala` 已改为 A2A 交给 infer | 图存储改 SQLite 三库、节点作用域凭据进 A2A 请求 metadata；需在 `iris-khala.service` 里配 `IRIS_KHALA__A2A__SOCKET` 与 `CARD_URL`（UDS，无 token） | 已实现并有单测；libvirt VM 的 mock 模型端点下跑过 A2A 链路，真实模型未跑；UDS 链路待上机复核 |
-| `iris-infer` 系统服务与用户级 MCP 端点互通 | `ProtectHome=yes` 隐藏 `/home`、`/root`、`/run/user`，infer 读不到用户家目录与 `$XDG_RUNTIME_DIR` 下的 socket | 已建跨 UID 通道：共享组 `iris-services` + `/run/iris/sockets`（2775 setgid），各服务单元配 `SOCKET_DIR`/`SOCKET_MODE`/`SOCKET_GROUP`（见 §4.2）；infer 的本机 A2A 入口 `infer.sock` 也在同一目录；工具由调用者在请求 metadata 的 `iris.mcp` 里按请求提供（sandbox 用 `boxes`，host 用 `irish` 本机 shell MCP），智能体配置不挂固定 MCP |
+| `iris-infer` 系统服务与用户级 MCP 端点互通 | `ProtectHome=yes` 隐藏 `/home`、`/root`、`/run/user`，infer 读不到用户家目录与 `$XDG_RUNTIME_DIR` 下的 socket | 已建跨 UID 通道：共享组 `iris-services` + `/run/iris/sockets`（2775 setgid），各服务单元配 `SOCKET_DIR`/`SOCKET_MODE`/`SOCKET_GROUP`（见 §4.2）；infer 的本机 A2A 入口 `infer.sock` 也在同一目录；工具由调用者在请求 metadata 的 `iris.mcp` 里按请求提供（irish 每轮按引导符给 `boxes` 或当前 shell MCP），智能体配置不挂固定 MCP |
 | `/etc/passwd` 与 rollback | 人类用户在 provisioning 创建于 `/etc/passwd`；rollback 可能回退 `/etc` 改动（shell、用户、`/etc/shells`、两个 drop-in 目录 `/etc/systemd/system/iris-infer.service.d/` 与 `/etc/systemd/user/iris-boxes.service.d/`） | `/var` 中的密钥和 linger 不受影响；升级/回滚后重跑 `provision.sh` 并核对。不要在镜像里创建人类用户 |
 | 单元配置与升级覆盖 | bootc 升级会原子更新 `/usr` 里的单元文件，直接改过的 `Environment=` 会被新镜像的默认值覆盖 | 机器本地改配置用 `systemctl edit` / `systemctl --user edit` 写 drop-in（在 `/etc` 下，不受 `/usr` 更新覆盖）；升级后核对 `systemctl cat` |
 | 二进制 glibc/架构不匹配 | nix devShell 产物在 Fedora bootc 45 上可能无法启动 | `Containerfile` 安装 `patchelf` 并把五个二进制的解释器与 RPATH 改回 `/lib64:/usr/lib64`；2026-12-16 在 Fedora 45 容器里验证可运行；bootc 主机未验证 |

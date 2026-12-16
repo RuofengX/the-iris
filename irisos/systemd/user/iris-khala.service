@@ -24,10 +24,10 @@ Environment=IRIS_KHALA__SOCKET_GROUP=iris-services
 Environment=IRIS_KHALA__NODE_SOCKET_DIR=/run/iris/sockets/khala-nodes
 Environment=IRIS_KHALA__NODE_SOCKET_GROUP=iris-services
 Environment=IRIS_KHALA__NODE_SOCKET_DIR_MODE=0750
-# infer 的本机 UDS 入口：非空时走 UDS、不用 bearer token；CARD_URL 里的主机名
-# 只用来拼 A2A 路径（实际连接走 SOCKET 指向的 Unix socket）。
+# infer 的本机 UDS 入口：非空时走 UDS、不用 bearer token；CARD_URL 用根卡片
+# 地址（主机名只用来拼路径，实际连接走 SOCKET 指向的 Unix socket）。
 Environment=IRIS_KHALA__A2A__SOCKET=/run/iris/sockets/infer.sock
-Environment=IRIS_KHALA__A2A__CARD_URL=http://localhost/agents/sandbox
+Environment=IRIS_KHALA__A2A__CARD_URL=http://localhost
 # socket 的组由 Environment= 里的 SOCKET_GROUP 设置；用户单元不能
 # SupplementaryGroups。
 Restart=on-failure
