@@ -11,8 +11,6 @@ use std::fmt;
 
 use crate::config::TenantConfig;
 
-/// 租户 id 最大长度。
-pub const MAX_TENANT_LEN: usize = 48;
 /// 容器名前缀。
 pub const CONTAINER_PREFIX: &str = "boxes-";
 
@@ -52,18 +50,10 @@ impl fmt::Display for TenantId {
 
 /// 校验租户 id。
 ///
-/// 规则：非空、不超过 [`MAX_TENANT_LEN`]；首字符是 ASCII 字母或数字；其余
-/// 只允许 ASCII 字母、数字、下划线和连字符。不允许 `.`、`/`、空白或 `..`，
-/// 因此可直接用作单个路径分量、容器名后缀和标签值。
+/// 规则：非空；首字符是 ASCII 字母或数字；其余只允许 ASCII 字母、数字、下划线
+/// 和连字符。不允许 `.`、`/`、空白或 `..`，因此可直接用作单个路径分量、容器名
+/// 后缀和标签值。
 pub fn validate_tenant(value: &str) -> Result<(), String> {
-    if value.is_empty() {
-        return Err("租户 id 不能为空".to_string());
-    }
-    if value.len() > MAX_TENANT_LEN {
-        return Err(format!(
-            "租户 id 过长（最多 {MAX_TENANT_LEN} 个 ASCII 字符）"
-        ));
-    }
     let mut chars = value.chars();
     let Some(first) = chars.next() else {
         return Err("租户 id 不能为空".to_string());
@@ -138,8 +128,6 @@ mod tests {
             let id = TenantId::parse(value).unwrap();
             assert_eq!(id.as_str(), value);
         }
-        let max = "a".repeat(MAX_TENANT_LEN);
-        assert!(validate_tenant(&max).is_ok());
     }
 
     #[test]
@@ -164,8 +152,6 @@ mod tests {
         for value in bad {
             assert!(validate_tenant(value).is_err(), "应拒绝 {value:?}");
         }
-        let too_long = "a".repeat(MAX_TENANT_LEN + 1);
-        assert!(validate_tenant(&too_long).is_err());
     }
 
     #[test]

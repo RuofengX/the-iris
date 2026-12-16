@@ -54,7 +54,7 @@ fn root(alias: &str, path: impl Into<PathBuf>, writable: bool, include_hidden: b
     }
 }
 
-fn config(roots: Vec<Root>, max_read_bytes: u64, page_size: usize) -> Config {
+fn config(roots: Vec<Root>, page_size: usize) -> Config {
     Config {
         socket: PathBuf::from("/tmp/the-iris-skill-unused.sock"),
         socket_mode: "0660".to_string(),
@@ -64,9 +64,6 @@ fn config(roots: Vec<Root>, max_read_bytes: u64, page_size: usize) -> Config {
         include_nested: false,
         cache_ttl_ms: 5_000,
         page_size,
-        max_read_bytes,
-        max_response_bytes: 8 * 1024 * 1024,
-        max_scan_depth: 8,
         read_only: false,
         dangerous: false,
         roots,
@@ -195,7 +192,6 @@ async fn 多根聚合_来源可见_嵌套默认隐藏_去重与诊断() {
             root("codex", &codex, false, true),
             root("missing", tmp.0.join("nope"), false, false),
         ],
-        4 * 1024,
         50,
     );
     let lib = make_library(cfg).await;
@@ -286,7 +282,7 @@ async fn 宽松_frontmatter_扩展字段_禁用技能与坏文件() {
         "broken",
         "---\nname: [oops\ndescription: x\n---\n坏文件正文\n",
     );
-    let lib = make_library(config(vec![root("agents", &agents, true, false)], 4096, 50)).await;
+    let lib = make_library(config(vec![root("agents", &agents, true, false)], 50)).await;
 
     let listed = call_value(&lib, "skills_list", json!({})).await;
     let names: Vec<&str> = listed["skills"]
@@ -371,7 +367,6 @@ async fn 重名技能按名加载返回候选_按_uri_可读() {
             root("agents", &agents, true, false),
             root("claude", &claude, false, false),
         ],
-        4096,
         50,
     ))
     .await;
@@ -413,7 +408,7 @@ async fn 重名技能按名加载返回候选_按_uri_可读() {
 }
 
 #[tokio::test]
-async fn skill_read_文本_二进制_安全与大小限制() {
+async fn skill_read_文本_二进制_与路径安全() {
     let tmp = TempDir::new("read");
     let agents = tmp.0.join("agents");
     let skill_dir = agents.join("reader");
@@ -432,7 +427,7 @@ async fn skill_read_文本_二进制_安全与大小限制() {
     fs::write(&secret, "secret").unwrap();
     std::os::unix::fs::symlink(&secret, skill_dir.join("leak.txt")).unwrap();
 
-    let lib = make_library(config(vec![root("agents", &agents, true, false)], 128, 50)).await;
+    let lib = make_library(config(vec![root("agents", &agents, true, false)], 50)).await;
     let uri = "skill://agents/reader/SKILL.md";
 
     let text = call_value(
@@ -470,9 +465,9 @@ async fn skill_read_文本_二进制_安全与大小限制() {
     }
     let escape = call_error(&lib, "skill_read", json!({"uri": uri, "path": "leak.txt"})).await;
     assert_eq!(escape.code, "path_escape");
-    let too_large = call_error(&lib, "skill_read", json!({"uri": uri, "path": "big.bin"})).await;
-    assert_eq!(too_large.code, "too_large");
-    assert_eq!(too_large.details.as_ref().unwrap()["limit"], 128);
+    // 没有大小上限：200 字节的文件完整读出。
+    let full = call_value(&lib, "skill_read", json!({"uri": uri, "path": "big.bin"})).await;
+    assert_eq!(full["size"], 200);
     let missing = call_error(&lib, "skill_read", json!({"uri": uri, "path": "nope.md"})).await;
     assert_eq!(missing.code, "not_found");
 
@@ -501,7 +496,6 @@ async fn 写入流程_create_write_patch_file_delete() {
             root("agents", &agents, true, false),
             root("claude", &claude, false, false),
         ],
-        4096,
         50,
     ))
     .await;
@@ -866,48 +860,11 @@ async fn 写入流程_create_write_patch_file_delete() {
 }
 
 #[tokio::test]
-async fn 写入大小限制() {
-    let tmp = TempDir::new("writelimit");
-    let agents = tmp.0.join("agents");
-    write_simple_skill(&agents, "small", "small", "小技能");
-    let lib = make_library(config(vec![root("agents", &agents, true, false)], 256, 50)).await;
-
-    let big_body = "x".repeat(400);
-    let error = call_error(
-        &lib,
-        "skill_create",
-        json!({"name": "too-big", "description": "大", "body": big_body}),
-    )
-    .await;
-    assert_eq!(error.code, "too_large");
-    assert!(!agents.join("too-big").exists());
-
-    let loaded = call_value(&lib, "skill_load", json!({"name": "small"})).await;
-    let digest = loaded["digest"].as_str().unwrap();
-    let error = call_error(
-        &lib,
-        "skill_write",
-        json!({"uri": loaded["uri"], "body": big_body, "expected_digest": digest}),
-    )
-    .await;
-    assert_eq!(error.code, "too_large");
-
-    let error = call_error(
-        &lib,
-        "skill_write_file",
-        json!({"uri": loaded["uri"], "path": "big.bin", "content": big_body}),
-    )
-    .await;
-    assert_eq!(error.code, "too_large");
-    assert!(!agents.join("small/big.bin").exists());
-}
-
-#[tokio::test]
 async fn 外部修改通过_mtime_刷新索引() {
     let tmp = TempDir::new("refresh");
     let agents = tmp.0.join("agents");
     write_simple_skill(&agents, "fresh", "fresh", "旧描述");
-    let lib = make_library(config(vec![root("agents", &agents, true, false)], 4096, 50)).await;
+    let lib = make_library(config(vec![root("agents", &agents, true, false)], 50)).await;
     let loaded = call_value(&lib, "skill_load", json!({"name": "fresh"})).await;
     assert_eq!(loaded["description"], "旧描述");
 
@@ -962,8 +919,7 @@ async fn mcp_duplex_技能扩展与工具面() {
     fs::create_dir_all(skill_dir.join("bin")).unwrap();
     let binary = vec![0u8, 255, 1];
     fs::write(skill_dir.join("bin/blob.bin"), &binary).unwrap();
-    let lib =
-        Arc::new(make_library(config(vec![root("agents", &agents, true, false)], 4096, 50)).await);
+    let lib = Arc::new(make_library(config(vec![root("agents", &agents, true, false)], 50)).await);
     let (client, server) = connect_mcp(lib.clone()).await;
 
     let info = client.peer().peer_info().expect("缺少握手信息");
@@ -1189,7 +1145,7 @@ async fn 工具面按端点裁剪_读_写_dangerous() {
     let tmp = TempDir::new("surface");
     let agents = tmp.0.join("agents");
     write_simple_skill(&agents, "alpha", "alpha", "技能");
-    let cfg = config(vec![root("agents", &agents, true, false)], 4096, 50);
+    let cfg = config(vec![root("agents", &agents, true, false)], 50);
     let lib = Arc::new(make_library(cfg).await);
 
     async fn tool_names(client: &RunningService<RoleClient, ClientConfig>) -> Vec<String> {
@@ -1278,8 +1234,7 @@ async fn mcp_duplex_分页() {
     let agents = tmp.0.join("agents");
     write_simple_skill(&agents, "one", "one", "一");
     write_simple_skill(&agents, "two", "two", "二");
-    let lib =
-        Arc::new(make_library(config(vec![root("agents", &agents, true, false)], 4096, 1)).await);
+    let lib = Arc::new(make_library(config(vec![root("agents", &agents, true, false)], 1)).await);
     let (client, server) = connect_mcp(lib).await;
 
     let first = client.peer().list_skills(None).await.unwrap();
@@ -1338,7 +1293,7 @@ async fn 配置_include_nested_列出嵌套技能() {
     let agents = tmp.0.join("agents");
     write_simple_skill(&agents, "parent", "parent", "父");
     write_simple_skill(&agents, "parent/child", "child", "子");
-    let mut cfg = config(vec![root("agents", &agents, true, false)], 4096, 50);
+    let mut cfg = config(vec![root("agents", &agents, true, false)], 50);
     cfg.include_nested = true;
     let lib = Arc::new(make_library(cfg).await);
 
@@ -1370,8 +1325,7 @@ async fn 写入后发送_list_changed_通知() {
     let tmp = TempDir::new("notify");
     let agents = tmp.0.join("agents");
     fs::create_dir_all(&agents).unwrap();
-    let lib =
-        Arc::new(make_library(config(vec![root("agents", &agents, true, false)], 4096, 50)).await);
+    let lib = Arc::new(make_library(config(vec![root("agents", &agents, true, false)], 50)).await);
     let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
     let (server_read, server_write) = tokio::io::split(server_io);
     let transport = AsyncRwTransport::<RoleServer, _, _>::new(server_read, server_write);

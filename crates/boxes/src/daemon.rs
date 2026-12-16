@@ -31,9 +31,6 @@ use crate::mcp::BoxesHandler;
 use crate::service::Service;
 use crate::tenant::{TenantAccess, validate_tenant};
 
-/// 连接前言最大字节数。
-const MAX_HELLO_BYTES: usize = 1024;
-
 /// 连接前言。
 #[derive(Debug, Serialize, Deserialize)]
 struct Hello {
@@ -119,18 +116,6 @@ impl Default for SocketOptions {
             group: None,
         }
     }
-}
-
-/// 绑定 Unix 域套接字（旧接口，保持 0600 兼容）。
-pub async fn bind_unix(path: impl AsRef<Path>) -> Result<UnixListener, DaemonError> {
-    bind_unix_with(
-        path,
-        SocketOptions {
-            mode: 0o600,
-            group: None,
-        },
-    )
-    .await
 }
 
 /// 绑定 Unix 域套接字：建父目录，清理遗留套接字，按选项设置权限与组。
@@ -271,11 +256,6 @@ async fn read_hello(stream: &mut UnixStream) -> Result<(String, Vec<u8>), Daemon
         if let Some(position) = buffer.iter().position(|byte| *byte == b'\n') {
             break position;
         }
-        if buffer.len() > MAX_HELLO_BYTES {
-            return Err(DaemonError::Protocol(format!(
-                "连接前言超过 {MAX_HELLO_BYTES} 字节"
-            )));
-        }
         let read = stream.read(&mut chunk).await?;
         if read == 0 {
             return Err(DaemonError::Protocol(
@@ -284,11 +264,6 @@ async fn read_hello(stream: &mut UnixStream) -> Result<(String, Vec<u8>), Daemon
         }
         buffer.extend_from_slice(&chunk[..read]);
     };
-    if newline > MAX_HELLO_BYTES {
-        return Err(DaemonError::Protocol(format!(
-            "连接前言超过 {MAX_HELLO_BYTES} 字节"
-        )));
-    }
     let hello: Hello = serde_json::from_slice(&buffer[..newline])
         .map_err(|error| DaemonError::Protocol(format!("前言不是合法 JSON: {error}")))?;
     validate_tenant(&hello.tenant).map_err(DaemonError::InvalidTenant)?;
@@ -452,27 +427,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 套接字文件权限是_0600_且不覆盖普通文件() {
+    async fn 套接字默认权限_清理遗留套接字_不覆盖普通文件() {
         let dir = TempDir::new("daemon-perm");
         let socket = dir.0.join("boxes.sock");
-        let listener = bind_unix(&socket).await.unwrap();
+        let options = SocketOptions::default();
+        let listener = bind_unix_with(&socket, options).await.unwrap();
         let mode = std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        assert_eq!(mode, 0o660);
 
         // 活着的监听不能同时绑两次。
-        let error = bind_unix(&socket).await.unwrap_err();
+        let error = bind_unix_with(&socket, options).await.unwrap_err();
         assert!(matches!(error, DaemonError::AlreadyRunning { .. }));
         drop(listener);
 
         // 遗留套接字文件会被清理后重新绑定。
         assert!(socket.exists());
-        let listener = bind_unix(&socket).await.unwrap();
+        let listener = bind_unix_with(&socket, options).await.unwrap();
         drop(listener);
 
         // 普通文件不删。
         let file = dir.0.join("not-a-socket");
         std::fs::write(&file, "keep").unwrap();
-        let error = bind_unix(&file).await.unwrap_err();
+        let error = bind_unix_with(&file, options).await.unwrap_err();
         assert!(matches!(error, DaemonError::NotASocket { .. }));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep");
     }
@@ -482,7 +458,9 @@ mod tests {
         let (dir, backend, service, access) = setup().await;
         backend.add_plan("echo", MockPlan::stdout("ok\n", 0));
         let socket = dir.0.join("boxes.sock");
-        let listener = bind_unix(&socket).await.unwrap();
+        let listener = bind_unix_with(&socket, SocketOptions::default())
+            .await
+            .unwrap();
         let server = tokio::spawn(serve_unix(listener, service, access));
 
         let alice = connect_bound(&socket, "alice").await;
@@ -531,7 +509,9 @@ mod tests {
     async fn 非法连接前言被拒绝并关闭连接() {
         let (dir, _backend, service, access) = setup().await;
         let socket = dir.0.join("boxes.sock");
-        let listener = bind_unix(&socket).await.unwrap();
+        let listener = bind_unix_with(&socket, SocketOptions::default())
+            .await
+            .unwrap();
         let server = tokio::spawn(serve_unix(listener, service, access));
 
         for hello in ["{\"tenant\":\"../bad\"}\n", "not-json\n", "\n"] {
@@ -551,7 +531,9 @@ mod tests {
     async fn 代理桥接把_duplex_上的_mcp_绑定租户() {
         let (dir, backend, service, access) = setup().await;
         let socket = dir.0.join("boxes.sock");
-        let listener = bind_unix(&socket).await.unwrap();
+        let listener = bind_unix_with(&socket, SocketOptions::default())
+            .await
+            .unwrap();
         let server = tokio::spawn(serve_unix(listener, service, access));
 
         let (client_io, proxy_io) = tokio::io::duplex(256 * 1024);
@@ -594,7 +576,9 @@ mod tests {
     async fn 连接方_uid_由_so_peercred_给出() {
         let dir = TempDir::new("peercred");
         let socket = dir.0.join("boxes.sock");
-        let listener = bind_unix(&socket).await.unwrap();
+        let listener = bind_unix_with(&socket, SocketOptions::default())
+            .await
+            .unwrap();
         let client = UnixStream::connect(&socket).await.unwrap();
         let (server_side, _peer) = listener.accept().await.unwrap();
         assert_eq!(peer_uid(&server_side).unwrap(), my_uid());
@@ -614,7 +598,9 @@ mod tests {
         })
         .await;
         let socket = dir.0.join("boxes.sock");
-        let listener = bind_unix(&socket).await.unwrap();
+        let listener = bind_unix_with(&socket, SocketOptions::default())
+            .await
+            .unwrap();
         let server = tokio::spawn(serve_unix(listener, service, access));
 
         let mut stream = UnixStream::connect(&socket).await.unwrap();
@@ -645,7 +631,9 @@ mod tests {
         })
         .await;
         let socket = dir.0.join("boxes.sock");
-        let listener = bind_unix(&socket).await.unwrap();
+        let listener = bind_unix_with(&socket, SocketOptions::default())
+            .await
+            .unwrap();
         let server = tokio::spawn(serve_unix(listener, service, access));
 
         let alice = connect_bound(&socket, "alice").await;
@@ -695,23 +683,5 @@ mod tests {
             io::ErrorKind::PermissionDenied,
             "x"
         )));
-    }
-
-    #[tokio::test]
-    async fn bind_unix_with_支持自定义权限() {
-        let dir = TempDir::new("daemon-mode");
-        let socket = dir.0.join("boxes.sock");
-        let listener = bind_unix_with(
-            &socket,
-            SocketOptions {
-                mode: 0o660,
-                group: None,
-            },
-        )
-        .await
-        .unwrap();
-        let mode = std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o660);
-        drop(listener);
     }
 }

@@ -23,7 +23,7 @@ use sha2::{Digest, Sha256};
 
 use crate::config::Root;
 use crate::frontmatter::parse_skill_md;
-use crate::model::{Diagnostic, RootRow, Severity, SkillFile};
+use crate::model::{Diagnostic, RootRow, SkillFile};
 use crate::safe_fs::{self, EntryKind, SafeError};
 use crate::uri::{build_base_uri, skill_md_uri};
 
@@ -78,12 +78,12 @@ pub fn root_priority_rank(root: &Root, index: usize, total: usize) -> usize {
 }
 
 /// 扫描所有配置根并完成去重。
-pub fn scan_all_roots(roots: &[Root], max_depth: usize) -> ScanOutput {
+pub fn scan_all_roots(roots: &[Root]) -> ScanOutput {
     let mut cache: DigestCache = HashMap::new();
     let mut scans = Vec::with_capacity(roots.len());
     for (index, root) in roots.iter().enumerate() {
         let rank = root_priority_rank(root, index, roots.len());
-        scans.push(scan_root(root, index, rank, max_depth, &mut cache));
+        scans.push(scan_root(root, index, rank, &mut cache));
     }
     finalize(scans)
 }
@@ -137,13 +137,7 @@ fn open_skill_dir(root_fd: &OwnedFd, dir_rel: &str) -> Result<OwnedFd, String> {
     Ok(current)
 }
 
-fn scan_root(
-    root: &Root,
-    root_index: usize,
-    rank: usize,
-    max_depth: usize,
-    cache: &mut DigestCache,
-) -> RootScan {
+fn scan_root(root: &Root, root_index: usize, rank: usize, cache: &mut DigestCache) -> RootScan {
     let mut diagnostics = Vec::new();
     let mut row = RootRow {
         alias: root.alias.clone(),
@@ -233,7 +227,6 @@ fn scan_root(
         root,
         root_index,
         rank,
-        max_depth,
         include_hidden: root.include_hidden,
         canonical_root,
         cache,
@@ -242,7 +235,7 @@ fn scan_root(
         visited: HashSet::new(),
     };
     ctx.visited.insert((meta.dev, meta.ino));
-    ctx.visit_dir(&root_fd, "", 0, false, None);
+    ctx.visit_dir(&root_fd, "", false, None);
     RootScan {
         row,
         skills,
@@ -254,7 +247,6 @@ struct WalkCtx<'a> {
     root: &'a Root,
     root_index: usize,
     rank: usize,
-    max_depth: usize,
     include_hidden: bool,
     /// 根的规范真实路径，给读不到 FD 路径时拼回退路径用。
     canonical_root: PathBuf,
@@ -275,7 +267,6 @@ impl WalkCtx<'_> {
         &mut self,
         dir: &OwnedFd,
         dir_rel: &str,
-        depth: usize,
         inside_skill: bool,
         containment: Option<(&OwnedFd, &str)>,
     ) {
@@ -375,7 +366,7 @@ impl WalkCtx<'_> {
                 }
                 // 根级别的 symlink：允许指向别处（别的根或仓库）。
                 (EntryKind::Symlink, None) => safe_fs::open_child_dir_follow(dir, name_str),
-                // 根下的普通文件与特殊文件不参与技能发现；支持文件在 build_skill 里扫描。
+                // 根下的普通文件与特殊文件不参与技能发现；支持文件在 build_skill_at 里扫描。
                 _ => continue,
             };
             let child = match opened {
@@ -428,17 +419,6 @@ impl WalkCtx<'_> {
                     continue;
                 }
             };
-            if depth + 1 > self.max_depth {
-                self.diagnostics.push(
-                    Diagnostic::warning(
-                        "too_deep",
-                        format!("目录 {rel} 超过最大扫描深度 {}", self.max_depth),
-                    )
-                    .with_root(&self.root.alias)
-                    .with_path(&rel),
-                );
-                continue;
-            }
             if !self.visited.insert((meta.dev, meta.ino)) {
                 self.diagnostics.push(
                     Diagnostic::info(
@@ -453,7 +433,7 @@ impl WalkCtx<'_> {
             let child_prefix = next_containment.map(|(_, prefix)| join_rel(prefix, name_str));
             let child_containment = next_containment
                 .map(|(skill_dir, _)| (skill_dir, child_prefix.as_deref().unwrap_or("")));
-            self.visit_dir(&child, &rel, depth + 1, next_inside, child_containment);
+            self.visit_dir(&child, &rel, next_inside, child_containment);
         }
     }
 }
@@ -472,34 +452,6 @@ fn has_skill_md(dir: &OwnedFd) -> bool {
         },
         _ => false,
     }
-}
-
-/// 兼容旧接口：按技能目录的规范路径打开目录 FD 后扫描。
-///
-/// 内部路径（[`scan_all_roots`]、[`scan_single`]）都从根 FD 解析，不再按
-/// 路径重开；这个入口只给外部调用方与测试保留。
-pub fn build_skill(
-    root: &Root,
-    root_index: usize,
-    root_priority: usize,
-    dir_rel: &str,
-    canonical_dir: &Path,
-    nested: bool,
-    cache: &mut DigestCache,
-) -> Result<ScannedSkill, String> {
-    let dir_fd = safe_fs::open_root(canonical_dir)
-        .map_err(|error| format!("无法打开技能目录 {}：{error}", canonical_dir.display()))?;
-    let dir_path = safe_fs::fd_path(&dir_fd).unwrap_or_else(|| canonical_dir.to_path_buf());
-    build_skill_at(
-        root,
-        root_index,
-        root_priority,
-        dir_rel,
-        &dir_fd,
-        dir_path,
-        nested,
-        cache,
-    )
 }
 
 /// 从已打开的技能目录 FD 读取并完整扫描一个技能。
@@ -947,13 +899,6 @@ fn finalize(scans: Vec<RootScan>) -> ScanOutput {
     }
 }
 
-/// 诊断列表里是否包含错误级别项。
-pub fn has_errors(diagnostics: &[Diagnostic]) -> bool {
-    diagnostics
-        .iter()
-        .any(|diagnostic| diagnostic.severity == Severity::Error)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1027,7 +972,7 @@ mod tests {
             root("claude", claude.clone(), false, false),
             root("missing", tmp.0.join("nope"), false, false),
         ];
-        let output = scan_all_roots(&roots, 8);
+        let output = scan_all_roots(&roots);
         let names: Vec<&str> = output.skills.iter().map(|s| s.name.as_str()).collect();
         assert!(names.contains(&"alpha"));
         assert!(names.contains(&"nested-parent"));
@@ -1058,7 +1003,7 @@ mod tests {
 
         // 打开 include_hidden 后 .system 下的技能被发现，且不在技能内时视为顶层。
         let roots = vec![root("claude", claude.clone(), false, true)];
-        let output = scan_all_roots(&roots, 8);
+        let output = scan_all_roots(&roots);
         let hidden = output
             .skills
             .iter()
@@ -1086,7 +1031,7 @@ mod tests {
         )
         .unwrap();
         let roots = vec![root("r", root_dir, true, false)];
-        let output = scan_all_roots(&roots, 8);
+        let output = scan_all_roots(&roots);
         let bad = output.skills.iter().find(|s| s.dir_rel == "bad").unwrap();
         assert_eq!(bad.name, "bad");
         assert_eq!(bad.description, "");
@@ -1125,7 +1070,7 @@ mod tests {
         let outside = tmp.0.join("secret.txt");
         fs::write(&outside, "secret").unwrap();
         std::os::unix::fs::symlink(&outside, skill_dir.join("leak.txt")).unwrap();
-        let output = scan_all_roots(&[root("r", root_dir, true, false)], 8);
+        let output = scan_all_roots(&[root("r", root_dir, true, false)]);
         let skill = &output.skills[0];
         assert!(!skill.files.iter().any(|f| f.path == "leak.txt"));
         assert!(skill.diagnostics.iter().any(|d| d.code == "symlink_escape"));
@@ -1153,7 +1098,7 @@ mod tests {
         fs::write(outside.join("secret.txt"), "secret").unwrap();
         std::os::unix::fs::symlink(&outside, skill_dir.join("escape")).unwrap();
 
-        let output = scan_all_roots(&[root("r", root_dir, true, false)], 8);
+        let output = scan_all_roots(&[root("r", root_dir, true, false)]);
         assert_eq!(output.skills.len(), 1, "不应该扫出外面的技能");
         let skill = &output.skills[0];
         assert_eq!(skill.name, "demo");
@@ -1179,7 +1124,7 @@ mod tests {
         fs::write(&outside, "---\nname: demo\ndescription: d\n---\nsecret").unwrap();
         std::os::unix::fs::symlink(&outside, demo.join("SKILL.md")).unwrap();
 
-        let output = scan_all_roots(&[root("r", root_dir, true, false)], 8);
+        let output = scan_all_roots(&[root("r", root_dir, true, false)]);
         assert!(output.skills.is_empty(), "逃逸的 SKILL.md 不应被读进来");
         let codes: Vec<&str> = output.diagnostics.iter().map(|d| d.code.as_str()).collect();
         assert!(codes.contains(&"unreadable_skill_md"), "{codes:?}");
@@ -1196,7 +1141,7 @@ mod tests {
         std::os::unix::fs::symlink(elsewhere.join("linked"), root_dir.join("linked")).unwrap();
 
         let root_cfg = root("r", root_dir, true, false);
-        let output = scan_all_roots(std::slice::from_ref(&root_cfg), 8);
+        let output = scan_all_roots(std::slice::from_ref(&root_cfg));
         let linked = output
             .skills
             .iter()

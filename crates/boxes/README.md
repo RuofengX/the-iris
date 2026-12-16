@@ -84,20 +84,7 @@ boxes）还要在 `IRIS_BOXES__TENANTS` 里写出对端 uid，否则连接会被
 | `IRIS_BOXES__READ_ONLY_ROOT` | 容器根文件系统只读 | `true` |
 | `IRIS_BOXES__NETWORK_MODE` | 容器网络模式（禁止 `host`） | `none` |
 | `IRIS_BOXES__SELINUX_RELABEL` | 挂载工作目录时加 SELinux `:Z` | `true` |
-| `IRIS_BOXES__TMPFS_SIZE_MB` | 容器内 `/tmp`、`/run` 的 tmpfs 大小（MB） | `64` |
-| `IRIS_BOXES__LIMITS__MEMORY_MB` | 内存上限（MB） | `512` |
-| `IRIS_BOXES__LIMITS__CPUS` | CPU 核数上限 | `1.0` |
-| `IRIS_BOXES__LIMITS__PIDS_LIMIT` | 最大进程数 | `128` |
-| `IRIS_BOXES__LIMITS__NOFILE` | 单进程打开文件数上限 | `1024` |
-| `IRIS_BOXES__SHELL__DEFAULT_TIMEOUT_SECS` | 前台默认超时（秒） | `120` |
-| `IRIS_BOXES__SHELL__MAX_TIMEOUT_SECS` | 前台最大超时（秒） | `600` |
-| `IRIS_BOXES__SHELL__MAX_OUTPUT_BYTES` | 单路输出字节上限 | `32768` |
-| `IRIS_BOXES__SHELL__MAX_SESSION_BUFFER_BYTES` | 后台会话环形缓冲上限 | `65536` |
-| `IRIS_BOXES__SHELL__MAX_SESSIONS` | 每租户后台会话数上限 | `16` |
-| `IRIS_BOXES__FS__MAX_READ_BYTES` | 单次读取字节上限 | `262144` |
-| `IRIS_BOXES__FS__MAX_WRITE_BYTES` | 单次写入/编辑字节上限 | `1048576` |
-| `IRIS_BOXES__FS__MAX_LIST_ENTRIES` | 单次列举条目上限 | `1000` |
-| `IRIS_BOXES__FS__MAX_READ_LINES` | 文本一次最多返回行数 | `2000` |
+| `IRIS_BOXES__SHELL__DEFAULT_TIMEOUT_SECS` | 前台默认超时（秒），调用方可用 `timeout_secs` 覆盖 | `120` |
 | `IRIS_BOXES__TENANTS` | 租户授权，JSON 映射（见下） | `{}` |
 
 租户授权默认不需要配置（只有守护进程自身的 uid 能用任何租户）；跨 UID 接入时用
@@ -114,7 +101,7 @@ IRIS_BOXES__TENANTS='{"iris":{"uids":[1000,999]}}'
 IRIS_BOXES__PODMAN_SOCKET=unix:///run/user/1000/podman/podman.sock \
 IRIS_BOXES__IMAGE=docker.io/library/almalinux:10-minimal \
 IRIS_BOXES__NETWORK_MODE=none \
-IRIS_BOXES__LIMITS__MEMORY_MB=1024 \
+IRIS_BOXES__SHELL__DEFAULT_TIMEOUT_SECS=300 \
 boxes serve
 ```
 
@@ -142,9 +129,9 @@ boxes serve
   seccomp profile）；
 - 默认 `IRIS_BOXES__NETWORK_MODE=none`。可配置为受控网络名（字母、数字、下划线、连字符、
   点），但拒绝 `host` 与 `container:` 等共享用法；模型无法指定网络；
-- `/tmp` 与 `/run` 是受限 tmpfs：`/tmp` 使用 `noexec,nosuid,nodev`；
-- `memory_mb`、`cpus`、`pids_limit`、`nofile` 来自配置，分别映射到内存、
-  nano_cpus、pids 限制与 ulimit；
+- `/tmp` 与 `/run` 是 tmpfs：`/tmp` 使用 `noexec,nosuid,nodev`，不设大小上限；
+- 不给容器设资源配额：沙盒容器共享系统内存与 CPU，不写 `memory`、`nano_cpus`、
+  `pids_limit` 或 `ulimits`；
 - 容器带标签 `iris.boxes.managed=true`、`iris.boxes.tenant=<id>`、
   `iris.boxes.spec=<规格指纹>`；
 - 绝不把 `podman.socket`、宿主根目录或家目录挂进租户容器，也不提供 `--privileged`
@@ -165,7 +152,7 @@ boxes serve
   也是授权边界」。
 - **一租户一容器**：每租户宿主持久工作目录
   `<workspace_root>/<tenant>`（权限 `0700`）挂到容器 `/workspace`；容器是易失
-  资源，工作目录是持久数据。配置变化（镜像、限制、网络、挂载等）会改变规格指纹，
+  资源，工作目录是持久数据。配置变化（镜像、网络、挂载等）会改变规格指纹，
   下次使用时重建容器，工作目录保留。
 - **懒创建**：第一次工具调用时才确保容器存在；同一租户并发请求由生命周期锁
   串行化，不会重复创建。
@@ -190,10 +177,11 @@ boxes serve
 在租户容器内通过 `podman exec`（bollard exec API）执行命令，工作目录 `/workspace`。
 
 - `action=run` 且默认 `mode=background`：立即返回会话名与提示。
-- `mode=foreground`（`timeout_secs`，默认 120，上限 600）：等待结束，返回退出码、
-  `标准输出:`、`标准错误:`。超时会在容器内按进程组杀掉命令并返回超时提示。
-- `action=output`：读会话输出尾部（默认最后 200 行，环形缓冲，默认 64 KiB）；
-  会话结束后附带退出码状态行。
+- `mode=foreground`（`timeout_secs`，默认 120，没有上限）：等待结束，返回退出码、
+  `标准输出:`、`标准错误:`（全量输出，不截断）。超时会在容器内按进程组杀掉命令并
+  返回超时提示。
+- `action=output`：读会话输出尾部（默认最后 200 行，`lines` 可调）；输出缓冲不丢弃
+  内容；会话结束后附带退出码状态行。
 - `action=send`：写标准输入；默认自动补换行，`raw=true` 按原样写入。
 - `action=kill`：按 pid 文件杀掉容器内进程组并移除会话。
 - `action=list`：列出会话、类型与状态（`running` / `exited(code)`）。
@@ -210,15 +198,15 @@ boxes serve
 绝对路径出界、`..`、NUL 会被拒绝。
 
 - `fs_read`：`path`、可选 `offset`/`limit`、`encoding=auto|text|base64`。文本按行
-  切片（`offset` 行偏移，默认 0；`limit` 行数，默认 200）；二进制自动或显式按
-  base64 返回（`offset`/`limit` 为字节）。单次最多读取 `max_read_bytes`。
+  分页（`offset` 行偏移，默认 0；`limit` 行数，默认 200）；二进制自动或显式按
+  base64 返回（`offset`/`limit` 为字节，不给 `limit` 读到文件末尾）。没有字节上限；
+  `truncated` 表示还有更多内容可分页读取。
 - `fs_write`：`path`、`content`、可选 `encoding=utf8|base64`。自动创建父目录；
-  默认编码 UTF-8；拒绝写入符号链接或目录；单次上限 `max_write_bytes`。
+  默认编码 UTF-8；拒绝写入符号链接或目录；没有字节上限。
 - `fs_edit`：`path`、`old_string`、`new_string`、可选 `replace_all`。默认要求
   `old_string` 唯一匹配，否则报错；只编辑 UTF-8 文本。
 - `fs_list`：`path`（默认 `.`）、`recursive`（默认 false）、`max_depth`（默认
-  1/递归 3，最大 16）。不跟随符号链接；结果受 `max_list_entries` 限制并标记
-  `truncated`。
+  递归 3，没有上限）。不跟随符号链接；全量返回，不截断。
 - `fs_stat`：返回 `kind`、`size`、`symlink`；符号链接会校验目标不逃逸工作目录。
 - `fs_mkdir`：自动建父目录；已存在的目录返回 `created=false`。
 - `fs_remove`：删除文件/目录；非空目录必须显式 `recursive=true`；不能删除工作
@@ -230,8 +218,13 @@ fs 工具直接操作该宿主目录，而不是走 Podman archive API（避免 
 先拒绝 `..`、出界绝对路径与 NUL；再从可信工作目录 FD 出发，用 `openat2`
 （`RESOLVE_BENEATH` / `NO_SYMLINKS` / `O_NOFOLLOW`）逐段打开，所有实际 I/O 都基于
 已打开的 FD，不在路径检查后再按路径重开。写入/创建拒绝符号链接；删除符号链接只
-删除链接本身。`fs_read` 的文本按流式跳过行再取 `limit`，二进制按字节 seek；
-跨 `max_read_bytes` 首块之后的偏移也能读到。
+删除链接本身。
+
+为什么路径解析不用 `tokio::fs`：`openat2` 是目录 FD 相对的，`tokio::fs` 只有按路径
+的 API，做不到 `RESOLVE_BENEATH`/`O_NOFOLLOW` 的边界，也做不到「先按 FD 打开、再在
+同一 FD 上读写」的防竞态做法。因此路径解析用 `rustix` 的 `openat2` 同步完成，文件
+内容读写用 `tokio::fs::File::from_std`（它内部也是 `spawn_blocking`）；目录遍历与
+递归删除同样是 FD 相对的系统调用，放进 `spawn_blocking` 跑。
 
 ## 测试
 
@@ -245,7 +238,7 @@ cargo test -p boxes
 覆盖：租户校验、配置解析与环境变量覆盖、容器规格安全默认（纯函数检查创建
 body）、容器生命周期（懒创建、复用、TTL 回收、活跃 exec 保护、孤儿对账、非管理
 容器保护、退出停止）、shell 参数校验与前后台会话管理（mock exec 输出/输入/kill、
-超时 kill、取消守卫）、fs 拒绝穿越与符号链接逃逸、大小限制、base64 往返、MCP 工具
+超时 kill、取消守卫）、fs 拒绝穿越与符号链接逃逸、分页读写、base64 往返、MCP 工具
 调用与错误文本、租户隔离（处理器绑定、文件与会话互不可见、拒绝 tenant 参数）、
 Unix 套接字权限与连接前言校验、SO_PEERCRED 取对端 uid、租户授权（默认只允许
 守护进程自身 uid、允许列表校验、无权连接被关闭）、stdio 代理桥接。
@@ -289,24 +282,21 @@ cargo test -p boxes -- --ignored --nocapture
    `/bin/sh`、`sleep infinity` 与 `setsid` 是否可用。镜像更新时需预载或允许拉取。
 4. **网络策略**：默认完全断网；可配置单个受控网络名，但没有 per-tenant 网络
   allowlist/代理，也没有密钥注入机制。默认断网与受控出网策略待确认。
-5. **cgroups 委托**：rootless 默认通常只委托 `memory`/`pids`；要让 `cpus`、IO
-  限制生效，需要在宿主机为用户 systemd 配置 `Delegate=`，上线前用 `podman info`
-   验证。
+5. **cgroups 委托**：容器不设资源配额（不写 `memory`/`nano_cpus`/`pids_limit`/
+   `ulimits`），沙盒容器共享系统内存与 CPU。
 6. **SELinux `:Z`**：默认开启以适配 Fedora bootc；非 SELinux 主机或宿主目录不
    希望被重标记时设 `IRIS_BOXES__SELINUX_RELABEL=false`。
 7. **fs 并发与 TOCTOU**：已改用 `openat2` + 目录 FD 逐段打开，I/O 基于已打开
    的 FD（不再检查路径后再按路径打开），显著缩小了同一用户下的符号链接竞态窗口。
    残留风险主要是服务端配置的宿主根路径本身；容器进程若能重命名/替换整个工作
    目录仍需宿主层权限保护。
-8. **大文件读取**：`fs_read` 已支持跨 `max_read_bytes` 的 offset/limit 分页
-   （文本流式跳行、二进制 seek）；单次输出仍受 `max_read_bytes` 与 `max_read_lines`
-   限制。
+8. **大文件读取**：`fs_read` 用 `offset`/`limit` 分页（文本按行、二进制按字节），
+   一次读整份文件内容再切片；没有人为字节上限，`truncated` 表示还能继续分页。
 9. **守护进程重启**：优雅退出会停止已知租户容器（保留容器与工作目录，下次启动
    对账接管）；异常崩溃时容器和其中后台进程可能继续运行，下次启动对账会接管或
    清理容器，内存中的会话表丢失。
-10. **Podman API 兼容性**：默认单测只用 mock；真实 Podman 的 exec 流、archive
-    之外的路径、资源限制、`userns=keep-id` 与网络模式需在目标 Podman/bootc 上
-    跑 `#[ignore]` 集成测试确认。
+10. **Podman API 兼容性**：默认单测只用 mock；真实 Podman 的 exec 流、`userns=keep-id`
+    与网络模式需在目标 Podman/bootc 上跑 `#[ignore]` 集成测试确认。
 11. **传输与鉴权**：只提供本地 Unix 套接字（默认 0660，可配 `IRIS_BOXES__SOCKET_MODE`/
     `IRIS_BOXES__SOCKET_DIR`/`IRIS_BOXES__SOCKET_GROUP` 用于跨 UID 接入）+ stdio 代理，没有 Streamable
     HTTP、多用户鉴权或 OAuth；连接前言的租户绑定是内部协议，不是外部公开协议。

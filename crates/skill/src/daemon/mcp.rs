@@ -159,39 +159,16 @@ fn parse_cursor(cursor: Option<&str>) -> Result<usize, ErrorData> {
     }
 }
 
+/// 按偏移游标切一页；`next_cursor` 非空表示还有更多。
 fn paginate<T: Clone>(
-    items: Vec<T>,
+    items: &[T],
     cursor: Option<&str>,
     page_size: usize,
-    max_bytes: usize,
-    measure: impl Fn(&T) -> usize,
 ) -> Result<(Vec<T>, Option<String>), ErrorData> {
-    let offset = parse_cursor(cursor)?;
-    let total = items.len();
-    let mut out = Vec::new();
-    let mut bytes = 0usize;
-    let mut index = offset.min(total);
-    while index < total && out.len() < page_size {
-        let size = measure(&items[index]) + 1;
-        if !out.is_empty() && bytes + size > max_bytes {
-            break;
-        }
-        bytes += size;
-        out.push(items[index].clone());
-        index += 1;
-    }
-    let next_cursor = if index < total {
-        Some(index.to_string())
-    } else {
-        None
-    };
-    Ok((out, next_cursor))
-}
-
-fn measure_json<T: serde::Serialize>(item: &T) -> usize {
-    serde_json::to_vec(item)
-        .map(|bytes| bytes.len())
-        .unwrap_or(0)
+    let start = parse_cursor(cursor)?.min(items.len());
+    let end = start.saturating_add(page_size).min(items.len());
+    let next_cursor = (end < items.len()).then(|| end.to_string());
+    Ok((items[start..end].to_vec(), next_cursor))
 }
 
 fn internal(error: ToolError) -> ErrorData {
@@ -203,7 +180,6 @@ fn read_error(error: ToolError) -> ErrorData {
         "not_found" => ErrorData::resource_not_found(error.message, error.details),
         "invalid_path"
         | "path_escape"
-        | "too_large"
         | "invalid_arguments"
         | "not_directory"
         | "not_regular_file"
@@ -280,13 +256,7 @@ impl ServerHandler for SkillHandler {
                 .map(|(skill, files)| mcp_skill(skill, files))
                 .collect();
             let cursor = request.and_then(|params| params.cursor);
-            let (page, next) = paginate(
-                skills,
-                cursor.as_deref(),
-                lib.config().page_size,
-                lib.config().max_response_bytes,
-                measure_json,
-            )?;
+            let (page, next) = paginate(&skills, cursor.as_deref(), lib.config().page_size)?;
             let mut result = ListSkillsResult::with_all_items(page);
             result.next_cursor = next;
             Ok(result
@@ -333,13 +303,7 @@ impl ServerHandler for SkillHandler {
                 .map_err(internal)?;
             let resources: Vec<Resource> = skills.iter().map(resource_for_skill).collect();
             let cursor = request.and_then(|params| params.cursor);
-            let (page, next) = paginate(
-                resources,
-                cursor.as_deref(),
-                lib.config().page_size,
-                lib.config().max_response_bytes,
-                measure_json,
-            )?;
+            let (page, next) = paginate(&resources, cursor.as_deref(), lib.config().page_size)?;
             let mut result = ListResourcesResult::with_all_items(page);
             result.next_cursor = next;
             Ok(result
@@ -426,11 +390,9 @@ impl ServerHandler for SkillHandler {
                 .map(|entry| resource_for_entry(&skill, entry))
                 .collect();
             let (page, next) = paginate(
-                resources,
+                &resources,
                 request.cursor.as_deref(),
                 lib.config().page_size,
-                lib.config().max_response_bytes,
-                measure_json,
             )?;
             let mut result = ReadResourceDirectoryResult::with_all_items(page);
             result.next_cursor = next;

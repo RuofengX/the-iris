@@ -1,25 +1,22 @@
-//! 容器后端抽象与共享的宿主工作目录文件操作。
+//! 容器后端抽象：只负责容器与 exec。
 //!
 //! 生产实现是 [`podman::PodmanBackend`]（bollard 连接 rootless Podman 的
 //! Docker 兼容 API）；单测用内存 mock。
 //!
-//! 文件操作直接作用于宿主上每租户的持久工作目录（该目录以 bind 方式挂到
-//! 容器 `/workspace`），容器与宿主看到同一份文件；路径安全校验在
-//! `crate::fs` 层完成，后端只接受已经解析到工作目录内的宿主路径。这样避免了
+//! 文件操作不走后端：它直接作用于宿主上每租户的持久工作目录（该目录以 bind
+//! 方式挂到容器 `/workspace`），容器与宿主看到同一份文件；路径安全由
+//! `crate::fs_safe` 的目录 FD + `openat2` 保证（见 `crate::fs`）。这样避免了
 //! Podman archive API 的 tar 历史问题与整目录传输开销，也与
 //! `docs/research/toolbox.md` 推荐的 v1 主路径一致。
 
 use std::collections::HashMap;
-use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::pin::Pin;
 
 use async_trait::async_trait;
 use futures::Stream;
 use thiserror::Error;
 use tokio::io::AsyncWrite;
-
-use crate::config::Limits;
 
 pub mod podman;
 
@@ -59,10 +56,6 @@ pub enum BackendError {
     /// 其他运行时错误。
     #[error("容器后端错误: {0}")]
     Runtime(String),
-
-    /// 宿主文件错误。
-    #[error("文件操作失败: {0}")]
-    Io(#[from] io::Error),
 }
 
 impl BackendError {
@@ -94,10 +87,6 @@ pub struct ContainerSpec {
     pub network_mode: String,
     /// 工作目录挂载是否加 SELinux `:Z`。
     pub selinux_relabel: bool,
-    /// tmpfs 大小，MB。
-    pub tmpfs_size_mb: u64,
-    /// 资源限制。
-    pub limits: Limits,
     /// 容器运行用户（宿主 uid:gid，配合 `userns=keep-id`）。
     pub user: String,
     /// 容器保活命令。
@@ -214,37 +203,6 @@ impl FileKind {
     }
 }
 
-/// 文件读取结果。
-#[derive(Debug, Clone)]
-pub struct FileRead {
-    /// 读到的内容（最多 max_bytes）。
-    pub data: Vec<u8>,
-    /// 文件实际大小。
-    pub size: u64,
-    /// 是否因大小上限被截断。
-    pub truncated: bool,
-}
-
-/// 目录项。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DirEntry {
-    /// 名字。
-    pub name: String,
-    /// 类型（不跟随符号链接）。
-    pub kind: FileKind,
-    /// 大小。
-    pub size: u64,
-}
-
-/// 路径元数据。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FileStat {
-    /// 类型（不跟随符号链接）。
-    pub kind: FileKind,
-    /// 大小。
-    pub size: u64,
-}
-
 /// 容器后端。
 ///
 /// 只暴露白名单操作；不提供任意镜像、挂载、特权参数入口。
@@ -271,167 +229,4 @@ pub trait ContainerBackend: Send + Sync + 'static {
     /// 根据容器内 pid 文件尽力杀掉进程组（wrapper 记录的 pid/pgid）。
     async fn kill_process_group(&self, container: &str, pid_file: &str)
     -> Result<(), BackendError>;
-    /// 读文件（最多 max_bytes）。
-    async fn read_file(&self, path: &Path, max_bytes: usize) -> Result<FileRead, BackendError>;
-    /// 写文件（目标路径已由 fs 层解析并校验）。
-    async fn write_file(&self, path: &Path, data: &[u8]) -> Result<(), BackendError>;
-    /// 列一层目录。
-    async fn list_dir(&self, path: &Path) -> Result<Vec<DirEntry>, BackendError>;
-    /// 查元数据（不跟随符号链接）。
-    async fn stat_path(&self, path: &Path) -> Result<FileStat, BackendError>;
-    /// 递归建目录。
-    async fn create_dir_all(&self, path: &Path) -> Result<(), BackendError>;
-    /// 删除文件或目录；目录需显式 recursive。
-    async fn remove_path(&self, path: &Path, recursive: bool) -> Result<(), BackendError>;
-}
-
-// -- 共享的宿主工作目录文件操作 ------------------------------------------------
-
-fn file_kind(meta: &std::fs::Metadata) -> FileKind {
-    let file_type = meta.file_type();
-    if file_type.is_symlink() {
-        FileKind::Symlink
-    } else if file_type.is_dir() {
-        FileKind::Dir
-    } else if file_type.is_file() {
-        FileKind::File
-    } else {
-        FileKind::Other
-    }
-}
-
-/// 从宿主路径读文件，最多 `max_bytes` 字节。
-pub async fn host_read_file(path: &Path, max_bytes: usize) -> Result<FileRead, BackendError> {
-    let meta = tokio::fs::metadata(path).await?;
-    if meta.is_dir() {
-        return Err(BackendError::Runtime(format!(
-            "目标是目录，不能当文件读取: {}",
-            path.display()
-        )));
-    }
-    let size = meta.len();
-    let limit = max_bytes as u64;
-    let file = tokio::fs::File::open(path).await?;
-    let mut limited = file.take(limit.saturating_add(1));
-    let mut data = Vec::new();
-    use tokio::io::AsyncReadExt;
-    limited.read_to_end(&mut data).await?;
-    let truncated = data.len() as u64 > limit;
-    if truncated {
-        data.truncate(max_bytes);
-    }
-    Ok(FileRead {
-        data,
-        size,
-        truncated,
-    })
-}
-
-/// 写宿主文件（拒绝写符号链接和目录）。
-pub async fn host_write_file(path: &Path, data: &[u8]) -> Result<(), BackendError> {
-    match tokio::fs::symlink_metadata(path).await {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(BackendError::Runtime(format!(
-                "不允许通过符号链接写入: {}",
-                path.display()
-            )));
-        }
-        Ok(meta) if meta.is_dir() => {
-            return Err(BackendError::Runtime(format!(
-                "目标是目录，不能写入: {}",
-                path.display()
-            )));
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    tokio::fs::write(path, data).await?;
-    Ok(())
-}
-
-/// 列一层宿主目录（不跟随符号链接）。
-pub async fn host_list_dir(path: &Path) -> Result<Vec<DirEntry>, BackendError> {
-    let mut reader = tokio::fs::read_dir(path).await?;
-    let mut entries = Vec::new();
-    while let Some(entry) = reader.next_entry().await? {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let meta = tokio::fs::symlink_metadata(entry.path()).await?;
-        entries.push(DirEntry {
-            name,
-            kind: file_kind(&meta),
-            size: meta.len(),
-        });
-    }
-    entries.sort_by(|left, right| left.name.cmp(&right.name));
-    Ok(entries)
-}
-
-/// 查宿主路径元数据（不跟随符号链接）。
-pub async fn host_stat_path(path: &Path) -> Result<FileStat, BackendError> {
-    let meta = tokio::fs::symlink_metadata(path).await?;
-    Ok(FileStat {
-        kind: file_kind(&meta),
-        size: meta.len(),
-    })
-}
-
-/// 递归建目录。
-pub async fn host_create_dir_all(path: &Path) -> Result<(), BackendError> {
-    tokio::fs::create_dir_all(path).await?;
-    Ok(())
-}
-
-/// 删除宿主路径。
-pub async fn host_remove_path(path: &Path, recursive: bool) -> Result<(), BackendError> {
-    let meta = tokio::fs::symlink_metadata(path).await?;
-    if meta.is_dir() && !meta.file_type().is_symlink() {
-        if recursive {
-            tokio::fs::remove_dir_all(path).await?;
-        } else {
-            tokio::fs::remove_dir(path).await.map_err(|error| {
-                if error.kind() == io::ErrorKind::DirectoryNotEmpty {
-                    BackendError::Runtime(format!(
-                        "目录非空，需要 recursive=true 才能删除: {}",
-                        path.display()
-                    ))
-                } else {
-                    error.into()
-                }
-            })?;
-        }
-    } else {
-        tokio::fs::remove_file(path).await?;
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::test_util::TempDir;
-
-    #[tokio::test]
-    async fn 宿主文件操作基本行为() {
-        let dir = TempDir::new("host-fs");
-        let file = dir.0.join("a.txt");
-        host_write_file(&file, b"hello world").await.unwrap();
-        let read = host_read_file(&file, 5).await.unwrap();
-        assert_eq!(read.data, b"hello");
-        assert_eq!(read.size, 11);
-        assert!(read.truncated);
-
-        let entries = host_list_dir(&dir.0).await.unwrap();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].name, "a.txt");
-        assert_eq!(entries[0].kind, FileKind::File);
-
-        let sub = dir.0.join("sub");
-        host_create_dir_all(&sub).await.unwrap();
-        host_write_file(&sub.join("b.txt"), b"x").await.unwrap();
-        let error = host_remove_path(&sub, false).await.unwrap_err();
-        assert!(error.to_string().contains("recursive=true"));
-        host_remove_path(&sub, true).await.unwrap();
-        assert!(!sub.exists());
-    }
 }

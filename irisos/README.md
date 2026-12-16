@@ -321,7 +321,7 @@ sudo systemctl restart iris-infer.service
 ### `boxes`
 
 - CLI：`boxes serve` 常驻、`boxes mcp --tenant <id>` stdio 代理。
-- 配置变量：`IRIS_BOXES__SOCKET_PATH`、`SOCKET_MODE`、`SOCKET_DIR`、`SOCKET_GROUP`、`PODMAN_SOCKET`、`IMAGE`、`LIMITS__*`、`SHELL__*`、`FS__*`、`TENANTS` 等；`TENANTS` 是 JSON（`{"iris":{"uids":[1000,999]}}`），由 provision 写进 `/etc/iris/boxes.env`。
+- 配置变量：`IRIS_BOXES__SOCKET_PATH`、`SOCKET_MODE`、`SOCKET_DIR`、`SOCKET_GROUP`、`PODMAN_SOCKET`、`IMAGE`、`SHELL__DEFAULT_TIMEOUT_SECS`、`TENANTS` 等；容器不设资源配额。`TENANTS` 是 JSON（`{"iris":{"uids":[1000,999]}}`），由 provision 写进 `/etc/iris/boxes.env`。
 - 套接字：默认 `~/.agents/boxes.sock`；跨 UID 配 `IRIS_BOXES__SOCKET_DIR=/run/iris/sockets`、`SOCKET_MODE=0660`、`SOCKET_GROUP=iris-services`（文件名仍取 `SOCKET_PATH` 的文件名）；`PODMAN_SOCKET` 缺省由 `XDG_RUNTIME_DIR`/uid 推导。
 - 租户授权：`boxes serve` 按连接方的 `SO_PEERCRED` uid 判定能不能访问前言的租户，默认只允许运行它的 `iris` 用户；系统级 `infer`（`iris-infer` uid）能访问 `boxes mcp --tenant iris`，要把 `iris-infer` 的 uid 写进 `IRIS_BOXES__TENANTS`（列表非空时完全按列表校验，`iris` 自己要显式写上）。
 - 依赖用户级 rootless `podman.socket`（`$XDG_RUNTIME_DIR/podman/podman.sock`）；`iris-boxes.service` 用 `Wants=podman.socket`、`After=podman.socket` 声明依赖（没有单独 drop-in），provisioning 另外 `systemctl --user enable --now podman.socket`。

@@ -13,8 +13,8 @@ use std::time::Instant;
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex as AsyncMutex;
 
-use crate::backend::{ContainerBackend, ContainerInfo, ContainerSpec, WORKSPACE_MOUNT};
-use crate::config::{Config, ConfigError, Limits, current_uid_gid};
+use crate::backend::{ContainerBackend, ContainerInfo, ContainerSpec};
+use crate::config::{Config, ConfigError, current_uid_gid};
 use crate::shell::ShellSessions;
 use crate::tenant::{
     LABEL_MANAGED, LABEL_SPEC, LABEL_TENANT, MANAGED_VALUE, container_name, validate_tenant,
@@ -212,8 +212,6 @@ impl Service {
             read_only_root: self.config.read_only_root,
             network_mode: self.config.network_mode.clone(),
             selinux_relabel: self.config.selinux_relabel,
-            tmpfs_size_mb: self.config.tmpfs_size_mb,
-            limits: self.config.limits.clone(),
             user,
             keepalive_cmd: KEEPALIVE_CMD.iter().map(|part| part.to_string()).collect(),
             fingerprint,
@@ -222,7 +220,6 @@ impl Service {
     }
 
     fn spec_fingerprint(&self, tenant: &str, workspace: &Path, user: &str) -> String {
-        let limits: &Limits = &self.config.limits;
         let mut hasher = Sha256::new();
         hasher.update(b"boxes-spec-v1");
         for part in [
@@ -232,11 +229,6 @@ impl Service {
             self.config.read_only_root.to_string(),
             self.config.network_mode.clone(),
             self.config.selinux_relabel.to_string(),
-            self.config.tmpfs_size_mb.to_string(),
-            limits.memory_mb.to_string(),
-            format!("{:.6}", limits.cpus),
-            limits.pids_limit.to_string(),
-            limits.nofile.to_string(),
             user.to_string(),
             KEEPALIVE_CMD.join(" "),
         ] {
@@ -461,15 +453,6 @@ impl Service {
             }
             state.clear_sessions();
             state.set_container(None);
-        }
-    }
-
-    /// 把宿主工作目录路径转换成容器内路径（仅用于展示/日志）。
-    pub fn container_path(relative: &Path) -> String {
-        if relative.as_os_str().is_empty() {
-            WORKSPACE_MOUNT.to_string()
-        } else {
-            format!("{WORKSPACE_MOUNT}/{}", relative.display())
         }
     }
 }
@@ -778,8 +761,5 @@ mod tests {
         assert_eq!(state.workspace().file_name().unwrap(), "alice");
         let expected = service.config.workspace_root().join("alice");
         assert_eq!(state.workspace(), expected.as_path());
-        assert_eq!(Service::container_path(Path::new("a/b")), "/workspace/a/b");
-        assert_eq!(Service::container_path(Path::new("")), "/workspace");
-        assert_eq!(WORKSPACE_MOUNT, "/workspace");
     }
 }

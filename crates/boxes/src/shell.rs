@@ -17,8 +17,10 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
 
 use crate::backend::{ContainerBackend, ExecChunk, ExecHandle, ExecRequest, WORKSPACE_MOUNT};
-use crate::config::Config;
 use crate::service::{ActiveExecGuard, Service, TenantState};
+
+/// `action=output` 默认取尾部多少行。
+const DEFAULT_OUTPUT_LINES: usize = 200;
 
 /// shell 动作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -85,46 +87,11 @@ pub enum SessionStatus {
     Exited(Option<i32>),
 }
 
-/// 环形输出缓冲。
-struct OutputBuffer {
-    data: Vec<u8>,
-    capacity: usize,
-    truncated: bool,
-}
-
-impl OutputBuffer {
-    fn new(capacity: usize) -> Self {
-        Self {
-            data: Vec::new(),
-            capacity: capacity.max(1),
-            truncated: false,
-        }
-    }
-
-    fn append(&mut self, chunk: &[u8]) {
-        self.data.extend_from_slice(chunk);
-        if self.data.len() > self.capacity {
-            let excess = self.data.len() - self.capacity;
-            self.data.drain(0..excess);
-            self.truncated = true;
-        }
-    }
-
-    fn render(&self, lines: usize, max_bytes: usize) -> String {
-        let text = String::from_utf8_lossy(&self.data);
-        let mut selected: Vec<&str> = text.lines().rev().take(lines.max(1)).collect();
-        selected.reverse();
-        let mut joined = selected.join("\n");
-        if joined.len() > max_bytes {
-            let start = joined.floor_char_boundary(joined.len() - max_bytes);
-            joined = format!("…（输出过长，只保留尾部）\n{}", &joined[start..]);
-        }
-        if self.truncated {
-            format!("…（更早的输出已丢弃）\n{joined}")
-        } else {
-            joined
-        }
-    }
+/// 取输出尾部 `lines` 行。
+fn render_tail(data: &[u8], lines: usize) -> String {
+    let text = String::from_utf8_lossy(data);
+    let selected: Vec<&str> = text.lines().rev().take(lines).collect();
+    selected.into_iter().rev().collect::<Vec<_>>().join("\n")
 }
 
 /// 一个后台会话。
@@ -132,7 +99,7 @@ struct Session {
     name: String,
     container: String,
     pid_file: String,
-    output: Mutex<OutputBuffer>,
+    output: Mutex<Vec<u8>>,
     status: Mutex<SessionStatus>,
     stdin_tx: Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>,
     finished_tx: watch::Sender<bool>,
@@ -143,7 +110,6 @@ impl Session {
         name: String,
         container: String,
         pid_file: String,
-        capacity: usize,
         stdin_tx: mpsc::UnboundedSender<Vec<u8>>,
         finished_tx: watch::Sender<bool>,
     ) -> Self {
@@ -151,7 +117,7 @@ impl Session {
             name,
             container,
             pid_file,
-            output: Mutex::new(OutputBuffer::new(capacity)),
+            output: Mutex::new(Vec::new()),
             status: Mutex::new(SessionStatus::Running),
             stdin_tx: Mutex::new(Some(stdin_tx)),
             finished_tx,
@@ -208,13 +174,6 @@ impl ShellSessions {
             .unwrap_or_else(|error| error.into_inner())
             .get(name)
             .cloned()
-    }
-
-    fn len(&self) -> usize {
-        self.inner
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .len()
     }
 
     fn insert_if_idle(&self, name: String, session: Arc<Session>) -> Result<(), String> {
@@ -311,7 +270,7 @@ pub async fn execute(
             ShellMode::Background => run_background(service, state, &args).await,
             ShellMode::Foreground => run_foreground(service, state, &args).await,
         },
-        ShellAction::Output => output(state, &args, service.config()),
+        ShellAction::Output => output(state, &args),
         ShellAction::Send => send(state, &args),
         ShellAction::Kill => kill(service, state, &args).await,
         ShellAction::List => list(state),
@@ -330,9 +289,6 @@ pub fn validate_session_name(name: &str) -> Result<String, String> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
         return Ok("default".to_string());
-    }
-    if trimmed.len() > 64 {
-        return Err("会话名过长（最多 64 个字符）".to_string());
     }
     if !trimmed
         .chars()
@@ -354,7 +310,6 @@ async fn run_background(
 ) -> Result<String, String> {
     let script = require_command(args)?;
     let name = session_name(args)?;
-    let config = service.config();
 
     if let Some(existing) = state.sessions.get(&name) {
         if existing.is_running() {
@@ -363,12 +318,6 @@ async fn run_background(
             ));
         }
         state.sessions.remove(&name);
-    }
-    if state.sessions.len() >= config.shell.max_sessions {
-        return Err(format!(
-            "后台会话数量已达上限 {}，请先 kill 旧会话或等待其结束",
-            config.shell.max_sessions
-        ));
     }
 
     let dir = next_session_dir();
@@ -396,7 +345,6 @@ async fn run_background(
         name.clone(),
         container.clone(),
         pid_file.clone(),
-        config.shell.max_session_buffer_bytes,
         stdin_tx,
         finished_tx,
     ));
@@ -424,15 +372,19 @@ async fn run_background(
         while let Some(item) = output.next().await {
             match item {
                 Ok(ExecChunk::Stdout(bytes)) | Ok(ExecChunk::Stderr(bytes)) => {
-                    if let Ok(mut buffer) = reader_session.output.lock() {
-                        buffer.append(&bytes);
-                    }
+                    reader_session
+                        .output
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .extend_from_slice(&bytes);
                 }
                 Err(error) => {
                     let note = format!("\n[读取输出失败: {error}]\n");
-                    if let Ok(mut buffer) = reader_session.output.lock() {
-                        buffer.append(note.as_bytes());
-                    }
+                    reader_session
+                        .output
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .extend_from_slice(note.as_bytes());
                     break;
                 }
             }
@@ -512,18 +464,11 @@ async fn run_foreground(
     args: &ShellArgs,
 ) -> Result<String, String> {
     let script = require_command(args)?;
-    let config = service.config();
     let timeout_secs = args
         .timeout_secs
-        .unwrap_or(config.shell.default_timeout_secs);
+        .unwrap_or(service.config().shell.default_timeout_secs);
     if timeout_secs == 0 {
         return Err("timeout_secs 必须大于 0".to_string());
-    }
-    if timeout_secs > config.shell.max_timeout_secs {
-        return Err(format!(
-            "timeout_secs 不能超过最大上限 {} 秒",
-            config.shell.max_timeout_secs
-        ));
     }
 
     let dir = next_session_dir();
@@ -544,30 +489,17 @@ async fn run_foreground(
     };
 
     let exec_id = handle.exec_id.clone();
-    let max_bytes = config.shell.max_output_bytes;
     let mut stdout_buf = Vec::new();
     let mut stderr_buf = Vec::new();
-    let mut stdout_truncated = false;
-    let mut stderr_truncated = false;
 
     let mut output = handle.output;
     let drain = async {
         while let Some(item) = output.next().await {
             match item {
-                Ok(ExecChunk::Stdout(bytes)) => {
-                    append_capped(&mut stdout_buf, &bytes, max_bytes, &mut stdout_truncated)
-                }
-                Ok(ExecChunk::Stderr(bytes)) => {
-                    append_capped(&mut stderr_buf, &bytes, max_bytes, &mut stderr_truncated)
-                }
+                Ok(ExecChunk::Stdout(bytes)) => stdout_buf.extend_from_slice(&bytes),
+                Ok(ExecChunk::Stderr(bytes)) => stderr_buf.extend_from_slice(&bytes),
                 Err(error) => {
-                    let note = format!("读取输出失败: {error}");
-                    append_capped(
-                        &mut stderr_buf,
-                        note.as_bytes(),
-                        max_bytes,
-                        &mut stderr_truncated,
-                    );
+                    stderr_buf.extend_from_slice(format!("读取输出失败: {error}").as_bytes());
                     break;
                 }
             }
@@ -578,34 +510,15 @@ async fn run_foreground(
         Ok(()) => {
             kill_guard.disarm();
             let code = inspect_exit(backend.as_ref(), &exec_id).await;
-            Ok(report_foreground(
-                code,
-                &stdout_buf,
-                &stderr_buf,
-                stdout_truncated || stderr_truncated,
-            ))
+            Ok(report_foreground(code, &stdout_buf, &stderr_buf))
         }
         Err(_) => {
             if let Err(error) = backend.kill_process_group(&container, &pid_file).await {
                 eprintln!("boxes：前台超时后结束进程组失败：{error}");
             }
             kill_guard.disarm();
-            Ok(format_timeout(
-                timeout_secs,
-                &stdout_buf,
-                &stderr_buf,
-                stdout_truncated || stderr_truncated,
-            ))
+            Ok(format_timeout(timeout_secs, &stdout_buf, &stderr_buf))
         }
-    }
-}
-
-fn append_capped(buffer: &mut Vec<u8>, bytes: &[u8], cap: usize, truncated: &mut bool) {
-    buffer.extend_from_slice(bytes);
-    if buffer.len() > cap {
-        let excess = buffer.len() - cap;
-        buffer.drain(0..excess);
-        *truncated = true;
     }
 }
 
@@ -620,10 +533,7 @@ async fn inspect_exit(backend: &dyn ContainerBackend, exec_id: &str) -> Option<i
     None
 }
 
-fn append_stream_sections(text: &mut String, stdout: &[u8], stderr: &[u8], truncated: bool) {
-    if truncated {
-        text.push_str("…（输出过长，只保留尾部）\n");
-    }
+fn append_stream_sections(text: &mut String, stdout: &[u8], stderr: &[u8]) {
     let out = String::from_utf8_lossy(stdout);
     let err = String::from_utf8_lossy(stderr);
     let out = out.trim_end();
@@ -644,49 +554,42 @@ fn append_stream_sections(text: &mut String, stdout: &[u8], stderr: &[u8], trunc
     }
 }
 
-fn report_foreground(code: Option<i32>, stdout: &[u8], stderr: &[u8], truncated: bool) -> String {
+fn report_foreground(code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> String {
     let mut text = format!(
         "退出码: {}\n",
         code.map_or_else(|| "未知".to_string(), |code| code.to_string())
     );
     if stdout.is_empty() && stderr.is_empty() {
-        if truncated {
-            text.push_str("…（输出过长，只保留尾部）\n");
-        }
         text.push_str("没有输出\n");
     } else {
-        append_stream_sections(&mut text, stdout, stderr, truncated);
+        append_stream_sections(&mut text, stdout, stderr);
     }
     text
 }
 
-fn format_timeout(timeout_secs: u64, stdout: &[u8], stderr: &[u8], truncated: bool) -> String {
+fn format_timeout(timeout_secs: u64, stdout: &[u8], stderr: &[u8]) -> String {
     let mut text =
         format!("命令超过 {timeout_secs} 秒未结束，已终止。可以改用 mode=background。\n");
     if !stdout.is_empty() || !stderr.is_empty() {
-        append_stream_sections(&mut text, stdout, stderr, truncated);
+        append_stream_sections(&mut text, stdout, stderr);
     }
     text
 }
 
-fn output(state: &Arc<TenantState>, args: &ShellArgs, config: &Config) -> Result<String, String> {
+fn output(state: &Arc<TenantState>, args: &ShellArgs) -> Result<String, String> {
     let name = session_name(args)?;
     let session = state
         .sessions
         .get(&name)
         .ok_or_else(|| format!("没有名为 {name} 的会话"))?;
-    let lines = args.lines.unwrap_or(200);
-    if lines == 0 {
-        return Err("lines 必须大于 0".to_string());
-    }
-    let lines = lines.min(2000);
+    let lines = args.lines.unwrap_or(DEFAULT_OUTPUT_LINES);
     let status = session.status();
     let mut text = {
-        let buffer = session
+        let data = session
             .output
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        buffer.render(lines, config.shell.max_output_bytes)
+        render_tail(&data, lines)
     };
     if text.trim().is_empty() {
         text = match status {
@@ -868,13 +771,6 @@ mod tests {
         let error = execute(&service, &state, request).await.unwrap_err();
         assert!(error.contains("timeout_secs"), "实际: {error}");
 
-        let mut request = args(ShellAction::Run);
-        request.command = Some("echo x".to_string());
-        request.mode = ShellMode::Foreground;
-        request.timeout_secs = Some(99_999);
-        let error = execute(&service, &state, request).await.unwrap_err();
-        assert!(error.contains("上限"), "实际: {error}");
-
         let request = args(ShellAction::List);
         assert_eq!(
             execute(&service, &state, request).await.unwrap(),
@@ -888,7 +784,6 @@ mod tests {
         assert_eq!(validate_session_name(" s1 ").unwrap(), "s1");
         assert_eq!(validate_session_name("a_b-c.1").unwrap(), "a_b-c.1");
         assert!(validate_session_name("a/b").is_err());
-        assert!(validate_session_name(&"a".repeat(65)).is_err());
     }
 
     #[test]
@@ -1035,18 +930,14 @@ mod tests {
         assert_eq!(backend.running_execs(), 1);
     }
 
-    #[tokio::test]
-    async fn 输出缓冲只保留尾部() {
-        let mut buffer = OutputBuffer::new(16);
-        buffer.append(b"0123456789abcdefghij");
-        assert!(buffer.truncated);
-        let rendered = buffer.render(10, 1024);
-        assert!(rendered.contains("更早的输出已丢弃"), "实际: {rendered}");
-        assert!(rendered.ends_with("cdefghij"), "实际: {rendered}");
-
-        let mut buffer = OutputBuffer::new(1024);
-        buffer.append(b"a\nb\nc\nd\n");
-        assert_eq!(buffer.render(2, 1024), "c\nd");
+    #[test]
+    fn 输出取尾部若干行() {
+        assert_eq!(render_tail(b"a\nb\nc\nd\n", 2), "c\nd");
+        assert_eq!(
+            render_tail(b"0123456789abcdefghij", 10),
+            "0123456789abcdefghij"
+        );
+        assert_eq!(render_tail(b"", 5), "");
     }
 
     #[tokio::test]
