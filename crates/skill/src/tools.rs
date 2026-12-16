@@ -1,5 +1,7 @@
 //! 兼容性工具面：所有只接工具的 MCP 客户端（例如当前 irish）都能用。
 //!
+//! 工具按端点分成三个工具面（[`ToolSurface`]）：读端点只注册读工具；
+//! 写端点额外注册创建/改写工具；`skill_delete` 只在 dangerous 端点注册。
 //! 工具失败返回结构化错误 JSON（经 `CallToolResult::error` 文本），
 //! 不抛 JSON-RPC 协议错误；写入工具只允许可写根。
 
@@ -34,12 +36,52 @@ pub struct ToolOutput {
     pub mutated: bool,
 }
 
+/// 工具面：一个 MCP 端点注册并允许哪些工具。
+///
+/// 默认的 `skill mcp` 接读端点；写工具要显式走写端点，`skill_delete` 只在
+/// dangerous 端点。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolSurface {
+    /// 只读：`skills_list`/`skill_load`/`skill_read`/`skill_validate`。
+    Read,
+    /// 读写：只读工具加 `skill_create`/`skill_write`/`skill_write_file`，不含 `skill_delete`。
+    Write,
+    /// 全部：读写工具加 `skill_delete`。
+    Dangerous,
+}
+
+impl ToolSurface {
+    /// 工具名是否属于这个工具面。
+    pub fn allows(self, name: &str) -> bool {
+        match name {
+            TOOL_SKILLS_LIST | TOOL_SKILL_LOAD | TOOL_SKILL_READ | TOOL_SKILL_VALIDATE => true,
+            TOOL_SKILL_CREATE | TOOL_SKILL_WRITE | TOOL_SKILL_WRITE_FILE => {
+                matches!(self, Self::Write | Self::Dangerous)
+            }
+            TOOL_SKILL_DELETE => self == Self::Dangerous,
+            _ => false,
+        }
+    }
+}
+
 fn schema(value: Value) -> Arc<Map<String, Value>> {
     Arc::new(value.as_object().cloned().unwrap_or_default())
 }
 
-/// 所有工具的定义。
+/// 所有工具的定义（全部工具面）。
 pub fn tool_definitions() -> Vec<Tool> {
+    all_tool_definitions()
+}
+
+/// 某个工具面注册的工具定义。
+pub fn tool_definitions_for(surface: ToolSurface) -> Vec<Tool> {
+    all_tool_definitions()
+        .into_iter()
+        .filter(|tool| surface.allows(tool.name.as_ref()))
+        .collect()
+}
+
+fn all_tool_definitions() -> Vec<Tool> {
     vec![
         Tool::new(
             TOOL_SKILLS_LIST,
@@ -207,12 +249,25 @@ fn optional_object(
     }
 }
 
-/// 分发一次工具调用。
+/// 分发一次工具调用（全部工具面）。
 pub async fn call(
     lib: &Library,
     name: &str,
     args: &Map<String, Value>,
 ) -> Result<ToolOutput, ToolError> {
+    call_for(ToolSurface::Dangerous, lib, name, args).await
+}
+
+/// 在指定工具面上分发一次工具调用；不在面上的工具当作未知工具拒绝。
+pub async fn call_for(
+    surface: ToolSurface,
+    lib: &Library,
+    name: &str,
+    args: &Map<String, Value>,
+) -> Result<ToolOutput, ToolError> {
+    if !surface.allows(name) {
+        return Err(ToolError::new("unknown_tool", format!("未知工具 {name}")));
+    }
     match name {
         TOOL_SKILLS_LIST => skills_list(lib, args).await,
         TOOL_SKILL_LOAD => skill_load(lib, args).await,

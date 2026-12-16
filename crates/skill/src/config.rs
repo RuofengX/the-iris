@@ -71,6 +71,11 @@ pub struct Config {
     pub max_response_bytes: usize,
     /// 根扫描最大递归深度。
     pub max_scan_depth: usize,
+    /// 只读模式：只注册读工具（`skills_list`/`skill_load`/`skill_read`/
+    /// `skill_validate`），守护进程只绑定读端点。
+    pub read_only: bool,
+    /// 是否开放 dangerous 端点：只有打开它才注册 `skill_delete`。
+    pub dangerous: bool,
     /// 扫描根，按配置顺序排列。
     pub roots: Vec<Root>,
 }
@@ -98,6 +103,8 @@ impl Default for Config {
             max_read_bytes: DEFAULT_MAX_READ_BYTES,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             max_scan_depth: DEFAULT_MAX_SCAN_DEPTH,
+            read_only: false,
+            dangerous: false,
             roots: default_roots(&base),
         }
     }
@@ -212,6 +219,8 @@ impl Config {
             max_read_bytes: raw.max_read_bytes.unwrap_or(DEFAULT_MAX_READ_BYTES),
             max_response_bytes: raw.max_response_bytes.unwrap_or(DEFAULT_MAX_RESPONSE_BYTES),
             max_scan_depth: raw.max_scan_depth.unwrap_or(DEFAULT_MAX_SCAN_DEPTH),
+            read_only: raw.read_only.unwrap_or(false),
+            dangerous: raw.dangerous.unwrap_or(false),
             roots,
         };
         config.validate()?;
@@ -230,6 +239,11 @@ impl Config {
         }
         if self.max_scan_depth == 0 {
             return Err(ConfigError::Invalid("max_scan_depth 不能为 0".into()));
+        }
+        if self.read_only && self.dangerous {
+            return Err(ConfigError::Invalid(
+                "read_only 与 dangerous 不能同时为 true".into(),
+            ));
         }
         if parse_octal_mode(&self.socket_mode).is_none() {
             return Err(ConfigError::Invalid(format!(
@@ -329,6 +343,8 @@ struct RawConfig {
     max_read_bytes: Option<u64>,
     max_response_bytes: Option<usize>,
     max_scan_depth: Option<usize>,
+    read_only: Option<bool>,
+    dangerous: Option<bool>,
     roots: Option<Vec<RawRoot>>,
 }
 
@@ -370,6 +386,14 @@ max_read_bytes = 1048576
 max_response_bytes = 8388608
 # 根扫描最大递归深度。
 max_scan_depth = 8
+
+# 只读模式：true 时只注册读工具（skills_list / skill_load / skill_read /
+# skill_validate），守护进程只绑定读端点，不绑定写端点。
+# 默认 false；默认的 `skill mcp` 本身就接读端点，所以智能体不改配置也是只读。
+read_only = false
+# 是否绑定 dangerous 端点（`<socket>.dangerous`）：只有打开它才注册 skill_delete。
+# 普通写端点（`skill mcp --endpoint write`）仍然不含 skill_delete。默认 false。
+dangerous = false
 
 # 可写根优先，其余按配置顺序决定去重与重名优先级。
 [[roots]]
@@ -595,6 +619,30 @@ path = "/x"
                 None => std::env::remove_var("XDG_CONFIG_HOME"),
             }
         }
+    }
+
+    #[test]
+    fn 只读模式与_dangerous_开关默认关闭且互斥() {
+        let config = Config::default();
+        assert!(!config.read_only);
+        assert!(!config.dangerous);
+        let text = r#"
+read_only = true
+dangerous = true
+"#;
+        assert!(Config::from_toml(text, Path::new("/tmp/skill.toml")).is_err());
+        let text = r#"
+read_only = true
+"#;
+        let config = Config::from_toml(text, Path::new("/tmp/skill.toml")).unwrap();
+        assert!(config.read_only);
+        assert!(!config.dangerous);
+        let text = r#"
+dangerous = true
+"#;
+        let config = Config::from_toml(text, Path::new("/tmp/skill.toml")).unwrap();
+        assert!(!config.read_only);
+        assert!(config.dangerous);
     }
 
     #[test]

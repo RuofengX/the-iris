@@ -20,7 +20,7 @@ use skill::Library;
 use skill::config::{Config, Root};
 use skill::daemon::SkillHandler;
 use skill::model::ToolError;
-use skill::tools;
+use skill::tools::{self, ToolSurface};
 
 static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
 
@@ -67,6 +67,8 @@ fn config(roots: Vec<Root>, max_read_bytes: u64, page_size: usize) -> Config {
         max_read_bytes,
         max_response_bytes: 8 * 1024 * 1024,
         max_scan_depth: 8,
+        read_only: false,
+        dangerous: false,
         roots,
     }
 }
@@ -117,10 +119,18 @@ async fn connect_mcp(
     RunningService<RoleClient, ClientConfig>,
     tokio::task::JoinHandle<()>,
 ) {
+    connect_mcp_handler(SkillHandler::new(lib)).await
+}
+
+async fn connect_mcp_handler(
+    handler: SkillHandler,
+) -> (
+    RunningService<RoleClient, ClientConfig>,
+    tokio::task::JoinHandle<()>,
+) {
     let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
     let (server_read, server_write) = tokio::io::split(server_io);
     let transport = AsyncRwTransport::<RoleServer, _, _>::new(server_read, server_write);
-    let handler = SkillHandler::new(lib);
     let server = tokio::spawn(async move {
         let running = handler.serve(transport).await.expect("服务端握手失败");
         let _ = running.waiting().await;
@@ -1170,6 +1180,94 @@ async fn mcp_duplex_技能扩展与工具面() {
             .any(|skill| skill.frontmatter.name == "mcp-created")
     );
 
+    client.cancel().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn 工具面按端点裁剪_读_写_dangerous() {
+    let tmp = TempDir::new("surface");
+    let agents = tmp.0.join("agents");
+    write_simple_skill(&agents, "alpha", "alpha", "技能");
+    let cfg = config(vec![root("agents", &agents, true, false)], 4096, 50);
+    let lib = Arc::new(make_library(cfg).await);
+
+    async fn tool_names(client: &RunningService<RoleClient, ClientConfig>) -> Vec<String> {
+        client
+            .peer()
+            .list_tools(None)
+            .await
+            .unwrap()
+            .tools
+            .iter()
+            .map(|tool| tool.name.to_string())
+            .collect()
+    }
+
+    // 读端点：只注册读工具，写工具当作未知工具拒绝。
+    let (client, server) = connect_mcp_handler(SkillHandler::with_surface(
+        Arc::clone(&lib),
+        ToolSurface::Read,
+    ))
+    .await;
+    let names = tool_names(&client).await;
+    assert_eq!(names.len(), 4, "读端点应只有四个读工具：{names:?}");
+    for expected in ["skills_list", "skill_load", "skill_read", "skill_validate"] {
+        assert!(names.iter().any(|name| name == expected), "{names:?}");
+    }
+    let args = json!({"name": "beta", "description": "x"})
+        .as_object()
+        .unwrap()
+        .clone();
+    let result = client
+        .peer()
+        .call_tool(CallToolRequestParams::new("skill_create").with_arguments(args.clone()))
+        .await
+        .unwrap();
+    assert_eq!(result.is_error, Some(true));
+    assert_eq!(tool_result_value(&result)["error"]["code"], "unknown_tool");
+    client.cancel().await.unwrap();
+    server.abort();
+
+    // 写端点：加创建/改写工具，但 skill_delete 不在列表里。
+    let (client, server) = connect_mcp_handler(SkillHandler::with_surface(
+        Arc::clone(&lib),
+        ToolSurface::Write,
+    ))
+    .await;
+    let names = tool_names(&client).await;
+    assert!(names.iter().any(|name| name == "skill_create"), "{names:?}");
+    assert!(names.iter().any(|name| name == "skill_write"), "{names:?}");
+    assert!(
+        names.iter().any(|name| name == "skill_write_file"),
+        "{names:?}"
+    );
+    assert!(
+        !names.iter().any(|name| name == "skill_delete"),
+        "写端点不能注册 skill_delete：{names:?}"
+    );
+    let delete_args = json!({"name": "alpha", "expected_digest": "sha256:0"})
+        .as_object()
+        .unwrap()
+        .clone();
+    let result = client
+        .peer()
+        .call_tool(CallToolRequestParams::new("skill_delete").with_arguments(delete_args))
+        .await
+        .unwrap();
+    assert_eq!(result.is_error, Some(true));
+    assert_eq!(tool_result_value(&result)["error"]["code"], "unknown_tool");
+    client.cancel().await.unwrap();
+    server.abort();
+
+    // dangerous 端点：才有 skill_delete。
+    let (client, server) = connect_mcp_handler(SkillHandler::with_surface(
+        Arc::clone(&lib),
+        ToolSurface::Dangerous,
+    ))
+    .await;
+    let names = tool_names(&client).await;
+    assert!(names.iter().any(|name| name == "skill_delete"), "{names:?}");
     client.cancel().await.unwrap();
     server.abort();
 }

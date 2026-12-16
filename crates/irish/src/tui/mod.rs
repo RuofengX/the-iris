@@ -96,6 +96,8 @@ struct App {
     live: Live,
     /// 服务端正在干活的状态说明。
     progress: Option<String>,
+    /// 服务端正在输出的思考文本（与回答分开，不拼进答案）。
+    reasoning: String,
     /// 已定稿、等待写进终端历史的块，按落定顺序。
     flushed: Vec<Vec<Line<'static>>>,
     busy: bool,
@@ -111,6 +113,7 @@ impl App {
             label: label.to_string(),
             live: Live::Idle,
             progress: None,
+            reasoning: String::new(),
             flushed: Vec::new(),
             busy: false,
             tick: 0,
@@ -128,6 +131,7 @@ impl App {
                 _ => self.live = Live::Text(delta),
             },
             Update::Replace(text) => self.live = Live::Text(text),
+            Update::Reasoning(text) => self.reasoning = text,
             Update::Progress(text) => self.progress = Some(text),
         }
     }
@@ -166,6 +170,7 @@ impl App {
     /// 一轮结束：落掉剩下的活跃块。
     fn finish_turn(&mut self) {
         self.flush();
+        self.reasoning.clear();
         self.busy = false;
         self.dirty = true;
     }
@@ -229,14 +234,17 @@ impl App {
         lines
     }
 
-    /// 等远端回答的那一行。有进度就显示进度，取消已请求时改成中断提示。
+    /// 等远端回答的那一行。有进度就显示进度，有思考就显示思考末行，取消已请求时改成中断提示。
     fn waiting_line(&self) -> Line<'static> {
         if self.stopping {
             return self.stopping_line();
         }
         let text = match &self.progress {
             Some(progress) => format!("{} {progress}", self.spinner()),
-            None => format!("{} 等待{}回答", self.spinner(), self.label),
+            None => match tail_line(&self.reasoning) {
+                Some(line) => format!("{} 思考：{line}", self.spinner()),
+                None => format!("{} 等待{}回答", self.spinner(), self.label),
+            },
         };
         Line::from(Span::styled(text, Style::default().fg(Color::DarkGray)))
     }
@@ -258,6 +266,16 @@ fn progress_line(progress: &str, spinner: &str) -> Line<'static> {
         format!("{spinner} {clipped}"),
         Style::default().fg(Color::DarkGray),
     ))
+}
+
+/// 多行文本的最后一行（压掉空白，最多 120 字符），用作思考的预览。
+fn tail_line(text: &str) -> Option<String> {
+    let line = text
+        .lines()
+        .rev()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .find(|line| !line.is_empty())?;
+    Some(line.chars().take(120).collect())
 }
 
 /// 持有终端原始模式，离开作用域就还原。
@@ -604,6 +622,26 @@ mod tests {
     }
 
     #[test]
+    fn 思考显示在等待行不拼进回答() {
+        let mut app = busy_app("沙盒");
+        app.tick = 0;
+        app.apply(Update::Reasoning("先看磁盘\n再算空间".into()));
+        let canvas = draw_text(&app);
+        assert!(canvas.contains("思考：再算空间"), "实际: {canvas}");
+
+        // 回答开始后，思考不掺进回答文本。
+        app.apply(Update::Text("磁盘够用".into()));
+        assert_eq!(app.live, Live::Text("磁盘够用".into()));
+        let lines = plain(&app.canvas());
+        assert!(lines[0].contains("磁盘够用"), "实际: {lines:?}");
+        assert!(!lines.concat().contains("思考"), "实际: {lines:?}");
+
+        // 收尾后清掉思考预览。
+        app.finish_turn();
+        assert!(app.reasoning.is_empty());
+    }
+
+    #[test]
     fn 服务端进度显示成一行() {
         let mut app = busy_app("沙盒");
         app.tick = 0;
@@ -702,6 +740,7 @@ mod tests {
         app.apply(Update::Text("好了".into()));
         let turn = Turn {
             text: "好了".into(),
+            reasoning: String::new(),
             state: Some(TaskState::Completed),
             context_id: Some("ctx".into()),
             task_id: Some("task".into()),

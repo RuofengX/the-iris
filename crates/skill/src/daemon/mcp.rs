@@ -21,24 +21,39 @@ use serde_json::{Map, Value};
 
 use crate::library::{DirEntry, FileData, Library};
 use crate::model::{SkillFile, SkillRecord, ToolError};
-use crate::tools;
+use crate::tools::{self, ToolSurface};
 use crate::uri;
 
 /// 技能库 MCP 服务端，持有共享的技能库。
+///
+/// `surface` 决定这个端点注册并允许哪些工具：守护进程按端点（读/写/
+/// dangerous）给不同的 surface；[`SkillHandler::new`] 保留全部工具供嵌入与
+/// 测试使用，限制工具面请用 [`SkillHandler::with_surface`]。
 #[derive(Clone)]
 pub struct SkillHandler {
     lib: Arc<Library>,
+    surface: ToolSurface,
 }
 
 impl SkillHandler {
-    /// 用共享技能库建服务端；每个连接会克隆一份。
+    /// 用共享技能库建服务端（全部工具，含 `skill_delete`）；每个连接会克隆一份。
     pub fn new(lib: Arc<Library>) -> Self {
-        Self { lib }
+        Self::with_surface(lib, ToolSurface::Dangerous)
+    }
+
+    /// 用共享技能库建服务端，并限定端点暴露的工具面。
+    pub fn with_surface(lib: Arc<Library>, surface: ToolSurface) -> Self {
+        Self { lib, surface }
     }
 
     /// 共享的技能库。
     pub fn library(&self) -> &Arc<Library> {
         &self.lib
+    }
+
+    /// 这个端点的工具面。
+    pub fn surface(&self) -> ToolSurface {
+        self.surface
     }
 }
 
@@ -216,7 +231,7 @@ impl ServerHandler for SkillHandler {
         _context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<ListToolsResult, ErrorData>> + Send + '_ {
         std::future::ready(Ok(ListToolsResult::with_all_items(
-            tools::tool_definitions(),
+            tools::tool_definitions_for(self.surface),
         )))
     }
 
@@ -226,9 +241,12 @@ impl ServerHandler for SkillHandler {
         context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<CallToolResponse, ErrorData>> + Send + '_ {
         let lib = self.lib.clone();
+        let surface = self.surface;
         async move {
             let arguments = request.arguments.unwrap_or_default();
-            let result = match tools::call(&lib, request.name.as_ref(), &arguments).await {
+            let result = match tools::call_for(surface, &lib, request.name.as_ref(), &arguments)
+                .await
+            {
                 Ok(output) => {
                     if output.mutated
                         && let Err(error) = context.peer.notify_resource_list_changed().await
