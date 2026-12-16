@@ -68,14 +68,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             );
 
             let socket = config.socket_path();
-            let group = if config.socket_group.trim().is_empty() {
-                None
-            } else {
-                Some(boxes::config::resolve_group(&config.socket_group)?)
-            };
             let options = daemon::SocketOptions {
-                mode: config.socket_mode_bits(),
-                group,
+                mode: 0o660,
+                group: None,
             };
             let listener = daemon::bind_unix_with(&socket, options).await?;
 

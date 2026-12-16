@@ -46,9 +46,6 @@ pub const TOOL_SHELL: &str = "shell";
 /// 本机 MCP 服务启动失败。
 #[derive(Debug, Error, Clone)]
 pub enum HostMcpError {
-    /// 配置的属组找不到。
-    #[error("解析套接字属组失败：{0}")]
-    Group(String),
     /// 生成随机路径名失败。
     #[error("生成随机套接字路径失败：{0}")]
     Random(String),
@@ -102,13 +99,15 @@ impl HostMcp {
         line: LineWriter,
     ) -> Result<Self, HostMcpError> {
         let uid = current_euid();
-        let group = host.socket_group_gid().map_err(HostMcpError::Group)?;
         let mut attempts = Vec::new();
         if let Some(dir) = host.socket_dir_path() {
             attempts.push(Attempt {
                 root: dir,
                 dir_mode: SHARED_DIR_MODE,
-                options: core::daemon::SocketOptions { mode: 0o660, group },
+                options: core::daemon::SocketOptions {
+                    mode: 0o660,
+                    group: None,
+                },
                 private_root: false,
             });
         }
@@ -141,14 +140,13 @@ impl HostMcp {
                 failures.push(format!("{}: {error}", attempt.root.display()));
                 continue;
             }
-            let dir =
-                match create_launch_dir(&attempt.root, attempt.dir_mode, attempt.options.group) {
-                    Ok(dir) => dir,
-                    Err(error) => {
-                        failures.push(format!("{}: {error}", attempt.root.display()));
-                        continue;
-                    }
-                };
+            let dir = match create_launch_dir(&attempt.root, attempt.dir_mode) {
+                Ok(dir) => dir,
+                Err(error) => {
+                    failures.push(format!("{}: {error}", attempt.root.display()));
+                    continue;
+                }
+            };
             let path = match random_name(&dir, ".sock") {
                 Ok(path) => path,
                 Err(error) => {
@@ -232,10 +230,10 @@ fn random_token(bytes: usize) -> Result<String, HostMcpError> {
 
 /// 在 `root` 下建本次启动的专用随机目录并设定权限/属组。
 ///
-/// 共享目录下 `dir_mode` 是 `0710+setgid`，属组只能穿过不能列目录；配了
-/// `socket_group` 时目录也归该组，否则继承共享目录的 setgid 组。随机目录名
-/// 碰撞时重试几次，避免因极小概率撞名直接回退。
-fn create_launch_dir(root: &Path, dir_mode: u32, group: Option<u32>) -> std::io::Result<PathBuf> {
+/// 共享目录下 `dir_mode` 是 `0710+setgid`，属组只能穿过不能列目录，
+/// 继承共享目录的 setgid 组。随机目录名碰撞时重试几次，避免因极小概率撞名
+/// 直接回退。
+fn create_launch_dir(root: &Path, dir_mode: u32) -> std::io::Result<PathBuf> {
     let mut last_error = None;
     for _ in 0..4 {
         let token = random_token(DIR_TOKEN_BYTES).map_err(std::io::Error::other)?;
@@ -249,12 +247,6 @@ fn create_launch_dir(root: &Path, dir_mode: u32, group: Option<u32>) -> std::io:
                 continue;
             }
             Err(error) => return Err(error),
-        }
-        if let Some(gid) = group
-            && let Err(error) = std::os::unix::fs::chown(&dir, None, Some(gid))
-        {
-            let _ = std::fs::remove_dir(&dir);
-            return Err(error);
         }
         if let Err(error) =
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(dir_mode))
@@ -730,8 +722,6 @@ mod tests {
         let shell = test_shell().await;
         let host = Host {
             socket_dir: dir.0.to_string_lossy().into_owned(),
-            command: String::new(),
-            socket_group: String::new(),
         };
         let mcp = HostMcp::start(Arc::clone(&shell), &host, quiet_line())
             .await
@@ -908,8 +898,6 @@ mod tests {
         let dir = TempDir::new("perm");
         let host = Host {
             socket_dir: dir.0.to_string_lossy().into_owned(),
-            command: String::new(),
-            socket_group: String::new(),
         };
         let mcp1 = HostMcp::start(test_shell().await, &host, quiet_line())
             .await
@@ -1022,8 +1010,6 @@ mod tests {
         let missing = dir.0.join("missing");
         let host = Host {
             socket_dir: missing.to_string_lossy().into_owned(),
-            command: String::new(),
-            socket_group: String::new(),
         };
         let mcp = HostMcp::start(test_shell().await, &host, quiet_line())
             .await

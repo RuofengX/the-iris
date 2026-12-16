@@ -61,18 +61,9 @@ pub struct Config {
     pub allow_image_pull: bool,
     /// 对外监听的 Unix 域套接字路径（`boxes serve` 与 `boxes mcp`）。
     pub socket_path: String,
-    /// 套接字权限（八进制，默认 `0660`）。
-    ///
-    /// 为了让系统服务 infer（不同 UID）能连接，推荐配到共享组可访问的
-    /// 目录（如 `/run/iris/boxes/`）并设 `0660` + `socket_group`。
-    #[serde(deserialize_with = "core::config::deserialize_mode")]
-    pub socket_mode: String,
     /// 可选的套接字目录；非空时套接字文件放在该目录下，文件名仍取
     /// `socket_path` 的文件名。
     pub socket_dir: String,
-    /// 可选的套接字所属组（组名或数字 gid）；留空表示不改组。
-    #[serde(deserialize_with = "core::config::deserialize_text")]
-    pub socket_group: String,
     /// 每租户持久工作目录的根目录（挂到容器 `/workspace`）。
     pub workspace_root: String,
     /// 空闲多久后回收容器，秒。
@@ -115,9 +106,7 @@ impl Default for Config {
             image: "docker.io/library/debian:12-slim".to_string(),
             allow_image_pull: false,
             socket_path: "~/.agents/boxes.sock".to_string(),
-            socket_mode: "0660".to_string(),
             socket_dir: String::new(),
-            socket_group: String::new(),
             workspace_root: "~/.agents/boxes/workspaces".to_string(),
             idle_ttl_secs: 1800,
             reaper_interval_secs: 60,
@@ -183,18 +172,8 @@ impl Config {
         if self.socket_path.trim().is_empty() {
             return invalid("socket_path 不能为空".to_string());
         }
-        if parse_octal_mode(&self.socket_mode).is_none() {
-            return invalid(format!(
-                "socket_mode 不是合法的八进制权限（如 0660）: {:?}",
-                self.socket_mode
-            ));
-        }
         if self.socket_dir.contains('\0') {
             return invalid("socket_dir 不能包含 NUL 字符".to_string());
-        }
-        let group = self.socket_group.trim();
-        if group.chars().any(|c| c.is_control() || c.is_whitespace()) {
-            return invalid("socket_group 不能包含空白或控制字符".to_string());
         }
         if self.workspace_root.trim().is_empty() {
             return invalid("workspace_root 不能为空".to_string());
@@ -249,11 +228,6 @@ impl Config {
         core::config::socket_path(&self.socket_path, &self.socket_dir, "boxes.sock")
     }
 
-    /// 解析后的套接字权限位。
-    pub fn socket_mode_bits(&self) -> u32 {
-        parse_octal_mode(&self.socket_mode).unwrap_or(0o660)
-    }
-
     /// 工作目录根目录，展开 `~`。
     pub fn workspace_root(&self) -> PathBuf {
         expand_home(&self.workspace_root)
@@ -268,19 +242,6 @@ impl Config {
     pub fn reaper_interval(&self) -> Duration {
         Duration::from_secs(self.reaper_interval_secs)
     }
-}
-
-/// 解析组名或数字 gid，返回 gid。
-pub fn resolve_group(name: &str) -> Result<u32, ConfigError> {
-    let name = name.trim();
-    if name.is_empty() {
-        return Err(ConfigError::Invalid("socket_group 不能为空".to_string()));
-    }
-    if name.contains('\0') {
-        return Err(ConfigError::Invalid("socket_group 含 NUL 字符".to_string()));
-    }
-    core::config::resolve_group(name)
-        .ok_or_else(|| ConfigError::Invalid(format!("socket_group 不存在: {name}")))
 }
 
 ///
@@ -499,34 +460,26 @@ mod tests {
     }
 
     #[test]
-    fn 套接字默认权限与目录配置() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    fn 套接字目录配置() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         clear();
         let config = Config::default();
-        assert_eq!(config.socket_mode, "0660");
-        assert_eq!(config.socket_mode_bits(), 0o660);
-        assert_eq!(config.socket_path(), expand_home("~/.agents/boxes.sock"));
+        assert!(config.socket_path().ends_with("boxes.sock"));
 
         // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
         unsafe {
             std::env::set_var("IRIS_BOXES__SOCKET_PATH", "~/.agents/boxes.sock");
-            std::env::set_var("IRIS_BOXES__SOCKET_MODE", "0660");
-            std::env::set_var("IRIS_BOXES__SOCKET_DIR", "/run/iris/boxes");
-            std::env::set_var("IRIS_BOXES__SOCKET_GROUP", "1234");
+            if "IRIS_BOXES__" == "IRIS_SKILL__" {
+                std::env::set_var("IRIS_BOXES__SOCKET", "~/.agents/boxes.sock");
+            }
+            std::env::set_var("IRIS_BOXES__SOCKET_DIR", "/run/iris/sockets");
         }
         let config = Config::load().unwrap();
         clear();
-        assert_eq!(config.socket_mode_bits(), 0o660);
-        assert_eq!(
-            config.socket_path(),
-            PathBuf::from("/run/iris/boxes/boxes.sock")
+        assert!(
+            config
+                .socket_path()
+                .ends_with("/run/iris/sockets/boxes.sock")
         );
-        assert_eq!(resolve_group("1234").unwrap(), 1234);
-
-        let bad = Config {
-            socket_mode: "999".to_string(),
-            ..Config::default()
-        };
-        assert!(bad.validate().is_err());
     }
 }

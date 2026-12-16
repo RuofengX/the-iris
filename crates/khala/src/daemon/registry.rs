@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use rig_core::completion::Usage;
 
-use crate::config::{KhalaConfig, resolve_group};
+use crate::config::KhalaConfig;
 use crate::graph::{
     Actor, Agent, AttemptBinder, Graph, Node, NodeDispatcher, NodeStatus, Role, WriteOp,
 };
@@ -87,7 +87,6 @@ pub struct App {
     registry: Registry,
     attempts: Arc<AttemptRegistry>,
     dispatch: NodeDispatcher,
-    node_socket_group: Option<u32>,
 }
 
 impl App {
@@ -96,18 +95,12 @@ impl App {
     /// 测试可注入假的 [`NodeDispatcher`]；真实入口用 [`App::from_config`]。
     pub async fn new(khala: KhalaConfig, dispatch: NodeDispatcher) -> Result<Self, AppError> {
         let stores = Stores::open(&khala.db_dir()).await?;
-        let node_socket_group = if khala.node_socket_group.trim().is_empty() {
-            None
-        } else {
-            Some(resolve_group(&khala.node_socket_group)?)
-        };
         let app = Self {
             khala: Arc::new(khala),
             stores,
             registry: Registry::new(),
             attempts: Arc::new(AttemptRegistry::new()),
             dispatch,
-            node_socket_group,
         };
         app.scan().await?;
         Ok(app)
@@ -269,17 +262,9 @@ impl App {
     fn spawn_for(&self, graph: Graph) -> GraphHandle {
         let attempts = self.attempts.clone();
         let socket_dir = self.khala.node_socket_dir();
-        let socket_mode = self.khala.node_socket_mode_bits();
-        let dir_mode = self.khala.node_socket_dir_mode_bits();
-        let socket_group = self.node_socket_group;
         let make_binder = Box::new(move |handle: GraphHandle| -> Arc<dyn AttemptBinder> {
             Arc::new(NodeScoper::with_socket_options(
-                handle,
-                attempts,
-                socket_dir,
-                socket_mode,
-                socket_group,
-                dir_mode,
+                handle, attempts, socket_dir, 0o660, None, 0o710,
             ))
         });
         spawn_session(

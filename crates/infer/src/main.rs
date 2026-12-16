@@ -1,8 +1,8 @@
 //! infer 的入口：A2A 推理服务器。
 //!
 //! 配置只从 `IRIS_INFER__*` 环境变量读（变量表见 `docs/design/config.md`）：
-//! 标量与子表按 `__` 分层，`CLIENTS`/`AGENTS`/`TASK_MCP_COMMANDS`/`MCP_COMMANDS`
-//! 是装 JSON 文本的单个环境变量。没有配置文件、没有 `--config`，也不生成默认配置。
+//! 标量与子表按 `__` 分层，`AGENTS`/`DEFAULT_MCP` 是装 JSON 文本的单个环境变量。
+//! 没有配置文件、没有 `--config`，也不生成默认配置。
 
 use clap::{Parser, Subcommand};
 use infer::config::Config;
@@ -37,10 +37,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     match args.command {
         Command::Serve => {
             let server = infer::server::build(&config).await?;
-            eprintln!("infer 正在监听 {}", server.listen());
-            if let Some(socket) = server.socket_path() {
-                eprintln!("infer 正在监听套接字 {}", socket.display());
-            }
+            eprintln!("infer 正在监听套接字 {}", server.socket_path().display());
             server.run().await?;
         }
     }

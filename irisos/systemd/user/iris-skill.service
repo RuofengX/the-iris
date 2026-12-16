@@ -1,31 +1,15 @@
-# irisOS skill 用户服务（MCP 技能服务）。
-#
-# 运行在 iris 用户的 systemd --user 下，需要 loginctl enable-linger iris 才能
-# 在开机后（未登录时）运行。镜像构建期无法 systemctl --user enable，
-# 由首次启动 provisioning 执行 enable --now。
-#
-# 配置只在环境变量里：skill 只读自己的 IRIS_SKILL__*（不读配置文件、不读内核
-# 命令行、没有 --config）；变量表见 docs/design/config.md。
-# 跨 UID 通道：系统服务 iris-infer 要连得到，套接字放在共享目录 /run/iris/sockets
-# 与共享组 iris-services（provision.sh 创建，见 irisos/README.md §4.2）。
-# 已提供 stdio 代理 `skill mcp`（默认读端点，只读）：调用者在 A2A 请求的
-# `iris.mcp` 里按请求启动它；要让 infer 能启动，需要把 `skill` 放进
-# `IRIS_INFER__MCP_COMMANDS` 白名单（当前 iris-infer.service 白名单只有 boxes 与 irish）。
-
+# irisOS skill 技能库 MCP 服务（用户级）。
+# 配置来自 irisos.toml 渲染的 10-config.conf；下面的 Environment= 是默认值。
+# 调用者可在 A2A 请求 metadata 的 iris.mcp 里用 `skill mcp` 启动它。
 [Unit]
-Description=irisOS skill MCP 技能服务（用户级）
+Description=irisOS skill 技能库 MCP 服务（用户级）
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/skill serve
-# 配置就是这里的 Environment=（变量表见 docs/design/config.md）。
-# SOCKET_DIR 非空时只换目录，套接字文件名仍取 SOCKET 的文件名（skill.sock）。
+Environment=IRIS_SKILL__SOCKET=~/.agents/skill.sock
 Environment=IRIS_SKILL__SOCKET_DIR=/run/iris/sockets
-Environment=IRIS_SKILL__SOCKET_MODE=0660
-Environment=IRIS_SKILL__SOCKET_GROUP=iris-services
 Environment=IRIS_SKILL__DB=~/.agents/skill.db
-# socket 的组由 Environment= 里的 SOCKET_GROUP 设置；用户单元不能
-# SupplementaryGroups（用户 systemd 不改组）。
+ExecStart=/usr/bin/skill serve
 Restart=on-failure
 RestartSec=2
 TimeoutStopSec=15

@@ -37,7 +37,7 @@ class RenderConfigTests(unittest.TestCase):
             infer_conf = root / "etc/systemd/system/iris-infer.service.d/10-config.conf"
             self.assertIn("IRIS_INFER__PROVIDER__MODEL=deepseek-chat", infer_conf.read_text())
             self.assertIn("IRIS_INFER__PROVIDER__BASE_URL=https://api.deepseek.com/v1", infer_conf.read_text())
-            self.assertIn('"uids":[0,1001,1002,990]', infer_conf.read_text())
+            self.assertIn("IRIS_INFER__DEFAULT_MCP=[]", infer_conf.read_text())
             self.assertIn('"allow_self":false', infer_conf.read_text())
             boxes_conf = root / "etc/systemd/user/iris-boxes.service.d/10-config.conf"
             self.assertIn('IRIS_BOXES__TENANTS={"iris":{"uids":[1001,990]}}', boxes_conf.read_text())
@@ -45,7 +45,7 @@ class RenderConfigTests(unittest.TestCase):
             skill_conf = root / "etc/systemd/user/iris-skill.service.d/10-config.conf"
             self.assertIn('"alias":"agents"', skill_conf.read_text())
             khala_conf = root / "etc/systemd/user/iris-khala.service.d/10-config.conf"
-            self.assertIn("IRIS_KHALA__A2A__CARD_URL=http://localhost", khala_conf.read_text())
+            self.assertIn("IRIS_KHALA__A2A__SOCKET=/run/iris/sockets/infer.sock", khala_conf.read_text())
             irish_profile = root / "etc/profile.d/60-iris-irish.sh"
             self.assertIn("export IRIS_IRISH__A2A__SOCKET=/run/iris/sockets/infer.sock", irish_profile.read_text())
             # 密钥绝不进入生成的任何文件。
@@ -53,12 +53,9 @@ class RenderConfigTests(unittest.TestCase):
                 if path.is_file():
                     self.assertNotIn("sk-请替换", path.read_text())
 
-    def test_缺省_clients_与_tenants_按本机_uid_补默认(self) -> None:
-        envs = RENDER.render_env({"infer": {"listen": "127.0.0.1:8787"}}, self.uids, "iris")
-        self.assertEqual(
-            envs["infer"]["IRIS_INFER__CLIENTS"],
-            [{"name": "iris", "uids": [0, 1001, 1002, 990]}],
-        )
+    def test_缺省_tenants_按本机_uid_补默认(self) -> None:
+        envs = RENDER.render_env({"infer": {"socket": "/tmp/infer.sock"}}, self.uids, "iris")
+        self.assertNotIn("IRIS_INFER__CLIENTS", envs["infer"])
         self.assertEqual(
             envs["boxes"]["IRIS_BOXES__TENANTS"],
             {"iris": {"uids": [1001, 990]}},

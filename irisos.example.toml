@@ -1,29 +1,15 @@
-# irisOS 本地测试/部署配置示例（字段全集）。
+# irisOS 部署配置示例（字段全集）。
 #
-# 用法：复制为仓库根的 irisos.toml（已被 .gitignore 忽略），再填入真实 key：
-#   cp irisos.example.toml irisos.toml
-#
-# 注意：
+# 用法：cp irisos.example.toml irisos.toml（已 gitignore），填入真实值。
 # - 这是部署配置的唯一来源：irisos/render-config.py 把它渲染成各服务的
 #   systemd drop-in（/etc/systemd/.../10-config.conf）与 irish 的
 #   /etc/profile.d/60-iris-irish.sh；provision.sh 在首次启动时执行。
-#   irisos/dist/vm/boot.sh 还会读取 [provider].api_key 注入测试 VM。
-# - 密钥不要提交进仓库。正式部署用 provision.sh --api-key-file <文件>，
-#   经 systemd-creds 加密后放进 /var/lib/iris/credstore/iris-infer-api-key。
+# - [provider].api_key 只给本地测试 VM 脚本与 provision 写 systemd 加密凭证；
+#   不会进入生成的 drop-in、无密钥副本或镜像。
 
 # ============================================================================
-# infer（IRIS_INFER__*）
+# infer（IRIS_INFER__*）：只监听本机 UDS、不做鉴权、不对网络开放
 # ============================================================================
-
-# 默认模型提供方 [provider]：
-#   model          -> IRIS_INFER__PROVIDER__MODEL
-#   base_url       -> IRIS_INFER__PROVIDER__BASE_URL（OpenAI 兼容地址写到 /v1）
-#   api_key_env    -> IRIS_INFER__PROVIDER__API_KEY_ENV
-#   api_key_file   -> IRIS_INFER__PROVIDER__API_KEY_FILE（裸名在 systemd
-#                     $CREDENTIALS_DIRECTORY 下找）
-#   timeout_secs   -> IRIS_INFER__PROVIDER__TIMEOUT_SECS（0 表示不限；
-#                     只约束连接与两次数据之间的无响应，不截断流式输出）
-#   api_key        -> 只给本地测试 VM 脚本读取，不是运行时变量
 [provider]
 model = "deepseek-chat"
 base_url = "https://api.deepseek.com/v1"
@@ -39,42 +25,17 @@ timeout_secs = 0
 # api_key_env = "OPENAI_API_KEY"
 # timeout_secs = 0
 
-# 服务本身 [infer]（默认值；irisOS 单元里会覆盖为 /run/iris/... 与
-# /var/lib/iris-infer/infer.db）：
 [infer]
-# IRIS_INFER__LISTEN
-listen = "127.0.0.1:8787"
-# IRIS_INFER__SOCKET：A2A 的 Unix 套接字路径；空字符串表示不监听 UDS
+# IRIS_INFER__SOCKET：唯一的 A2A 入口（本机 Unix 域套接字）；套接字固定 0660，
+# 属组继承共享目录的 setgid。
 socket = "/run/iris/sockets/infer.sock"
-# IRIS_INFER__SOCKET_MODE
-socket_mode = "0660"
-# IRIS_INFER__SOCKET_GROUP
-socket_group = "iris-services"
-# IRIS_INFER__PUBLIC_URL：空字符串表示按 listen 推导
-public_url = ""
 # IRIS_INFER__DB：会话 SQLite 库
 db = "/var/lib/iris-infer/infer.db"
-# IRIS_INFER__MCP_COMMANDS：调用者可通过 iris.mcp 请求的 stdio MCP 程序
-mcp_commands = ["/usr/bin/boxes", "/usr/bin/irish"]
-# IRIS_INFER__MCP_URLS：调用者可通过 iris.mcp 请求的 HTTP MCP 地址前缀；
-# 空数组表示不允许 HTTP MCP
-mcp_urls = []
-# IRIS_INFER__TASK_MCP_COMMANDS：允许 khala 节点代理形状的程序
-task_mcp_commands = ["khala", "/usr/bin/khala"]
-# IRIS_INFER__NODE_SOCKET_DIR：khala 节点套接字目录；空字符串表示不接受
-node_socket_dir = "/run/iris/sockets/khala-nodes"
+# IRIS_INFER__DEFAULT_MCP：所有智能体默认加载的 MCP 服务器数组（McpConfig JSON）；
+# 调用者还可按请求在 A2A metadata 的 iris.mcp 里提供任意 stdio / HTTP MCP。
+default_mcp = []
 
-# IRIS_INFER__CLIENTS：能访问 infer 的客户端。带 uids 的客户端可用 UDS 的
-# SO_PEERCRED 按 peer uid 认证；token_file/token_env 用于 TCP HTTP 客户端。
-# uids 里可以写数字，也可以写符号 "root"/"primary"/"breakglass"/"infer"，
-# provision.sh 渲染时会按本机实际 uid 替换。
-[[infer.clients]]
-name = "iris"
-# token_file = "iris-infer-client-iris"   # 裸名在 $CREDENTIALS_DIRECTORY 下找
-# token_env = "IRIS_A2A_TOKEN"
-uids = ["root", "primary", "breakglass", "infer"]
-
-# IRIS_INFER__AGENTS：智能体卡片。infer 不挂固定 MCP，工具由每轮请求提供。
+# IRIS_INFER__AGENTS：智能体卡片。
 [[infer.agents]]
 id = "iris"
 name = "iris 推理助手"
@@ -87,69 +48,43 @@ allow_self = false
 default = true
 
 # ============================================================================
-# irish（IRIS_IRISH__*）：登录 shell 的 AI 路由；默认走 infer 的 UDS 根卡片
+# irish（IRIS_IRISH__*）：登录 shell 的 AI 路由；只有一份 infer UDS 配置
 # ============================================================================
-[irish]
-# [irish.a2a]
-# IRIS_IRISH__A2A__SOCKET：文件存在时走 UDS，不需要 URL/token；
-# URL 留空时默认使用根卡片 http://localhost
 [irish.a2a]
 socket = "/run/iris/sockets/infer.sock"
-# IRIS_IRISH__A2A__SANDBOX__URL：单冒号 `:` 的 A2A 地址；空字符串走默认 UDS 根卡片
-[irish.a2a.sandbox]
-url = ""
-token_env = ""
-# IRIS_IRISH__A2A__LOCAL__URL：双冒号 `::` 的 A2A 地址；空字符串走默认 UDS 根卡片
-[irish.a2a.local]
-url = ""
-token_env = ""
 
-# IRIS_IRISH__BOXES__*：单冒号 `:` 把 boxes 作为按请求 MCP 交给 infer
+# 单冒号 `:` 把 boxes 作为按请求 MCP 交给 infer
 [irish.boxes]
 command = "/usr/bin/boxes"
 socket = "/run/iris/sockets/boxes.sock"
 tenant = "iris"
 
-# IRIS_IRISH__HOST__*：双冒号 `::` 把当前交互 shell 包装成本机 MCP
+# 双冒号 `::` 把当前交互 shell 包装成本机 MCP
 [irish.host]
 socket_dir = "/run/iris/sockets"
-command = ""
-socket_group = "iris-services"
 
 # ============================================================================
 # boxes（IRIS_BOXES__*）：rootless Podman 沙盒 MCP 服务（主用户 systemd --user）
 # ============================================================================
 [boxes]
-# IRIS_BOXES__SOCKET_PATH（文件路径；irisOS 用 SOCKET_DIR 固定到共享目录）
 socket_path = "~/.agents/boxes.sock"
 socket_dir = "/run/iris/sockets"
-socket_mode = "0660"
-socket_group = "iris-services"
-# IRIS_BOXES__PODMAN_SOCKET：rootless Podman Docker 兼容 API；
-# ${primary_uid} 会在渲染时替换成主用户实际 uid
+# ${primary_uid} 在渲染时替换成主用户实际 uid
 podman_socket = "unix:///run/user/${primary_uid}/podman/podman.sock"
-# IRIS_BOXES__PODMAN_TIMEOUT_SECS：0 表示不限
 podman_timeout_secs = 0
-# IRIS_BOXES__IMAGE
 image = "docker.io/library/debian:12-slim"
-# IRIS_BOXES__ALLOW_IMAGE_PULL
 allow_image_pull = false
-# IRIS_BOXES__WORKSPACE_ROOT
 workspace_root = "~/.agents/boxes/workspaces"
-# IRIS_BOXES__IDLE_TTL_SECS / IRIS_BOXES__REAPER_INTERVAL_SECS
 idle_ttl_secs = 1800
 reaper_interval_secs = 60
-# IRIS_BOXES__READ_ONLY_ROOT / NETWORK_MODE / SELINUX_RELABEL
 read_only_root = true
 network_mode = "none"
 selinux_relabel = true
 
-# IRIS_BOXES__SHELL__DEFAULT_TIMEOUT_SECS：0 表示不限
 [boxes.shell]
 default_timeout_secs = 0
 
-# IRIS_BOXES__TENANTS：租户及允许连接它的 uid 列表；同样支持符号 uid，
-# 由 provision.sh 渲染进 /etc/systemd/user/iris-boxes.service.d/10-config.conf。
+# 租户授权：uids 支持符号 "root"/"primary"/"breakglass"/"infer"
 [boxes.tenants.iris]
 uids = ["primary", "infer"]
 
@@ -157,13 +92,8 @@ uids = ["primary", "infer"]
 # skill（IRIS_SKILL__*）：技能库 MCP 服务（主用户 systemd --user）
 # ============================================================================
 [skill]
-# IRIS_SKILL__SOCKET：读端点；写端点是 .write，危险端点是 .dangerous
 socket = "~/.agents/skill.sock"
-# IRIS_SKILL__SOCKET_DIR：非空时只替换目录、保留原名
 socket_dir = "/run/iris/sockets"
-socket_mode = "0660"
-socket_group = "iris-services"
-# IRIS_SKILL__DB
 db = "~/.agents/skill.db"
 include_nested = false
 cache_ttl_ms = 5000
@@ -171,7 +101,6 @@ page_size = 50
 read_only = false
 dangerous = false
 
-# IRIS_SKILL__ROOTS：技能扫描根；alias 是 skill://<alias>/... 的命名空间
 [[skill.roots]]
 alias = "agents"
 path = "~/.agents/skills"
@@ -200,26 +129,12 @@ include_hidden = true
 # khala（IRIS_KHALA__*）：图谱 MCP 服务（主用户 systemd --user）
 # ============================================================================
 [khala]
-# IRIS_KHALA__SOCKET：控制端点（读）；写端点是它加 .write
 socket = "~/.agents/khala.sock"
-# IRIS_KHALA__DB_DIR：graphs.db / experiences.db / methods.db 三库目录
 db_dir = "~/.agents/khala"
 socket_dir = "/run/iris/sockets"
-socket_mode = "0660"
-socket_group = "iris-services"
-# IRIS_KHALA__NODE_SOCKET_DIR：节点作用域 MCP 套接字目录
 node_socket_dir = "/run/iris/sockets/khala-nodes"
-node_socket_mode = "0660"
-node_socket_group = "iris-services"
-node_socket_dir_mode = "0750"
-# IRIS_KHALA__RETRIES：节点失败重试次数（总尝试 retries + 1）；默认 0 不自动重试
 retries = 0
 
-# IRIS_KHALA__A2A__*：khala 节点调用 infer
 [khala.a2a]
-# card_url 可写 base URL（http://localhost）或完整 agent-card.json 地址
-card_url = "http://localhost"
-# socket 非空时走 UDS，不需要 bearer token；host 仍按 card_url 取卡片
+# infer 只走本机 UDS
 socket = "/run/iris/sockets/infer.sock"
-bearer_token_env = ""
-bearer_token_file = ""

@@ -5,8 +5,8 @@
 //! MCP），把问题与 MCP 配置发过去，并把流里的增量交给界面；Ctrl-C 时向远端发
 //! `CancelTask`。
 //!
-//! 协议客户端、传输协商、SSE 与鉴权全部复用官方 SDK：`AgentCardResolver` 取卡片，
-//! 鉴权与接口协商走 [`core::a2a::client_from_card`]，流式/非流式收敛与取消守护复用
+//! 协议客户端、传输协商与 SSE 全部复用官方 SDK：卡片从 infer 的本机 UDS 取，
+//! 流式/非流式收敛与取消守护复用
 //! [`core::a2a::call`]，事件累积（artifact 合并、答案取舍、思考分离）复用
 //! [`core::a2a::Assembly`]；这里只把事件折成界面的增量与最终回答。
 //!
@@ -19,28 +19,25 @@ use std::path::Path;
 use std::sync::Arc;
 
 use ::a2a::{A2AError, AgentCard, Message, Part, Role, StreamResponse, TaskState, TaskStatus};
-use a2a_client::agent_card::AgentCardResolver;
 use a2a_client::{A2AClient, Transport};
 use core::Cancel;
-use core::a2a::{Assembly, Call, client_from_card, client_from_card_over_socket, parts_text};
+use core::a2a::{Assembly, Call, client_from_card_over_socket, parts_text};
 use core::protocol::META_MCP;
 use core::tool::McpConfig;
 use thiserror::Error;
 
-use crate::config::{A2a, Boxes, Host};
+use crate::config::{A2a, Boxes};
 use crate::route::Guide;
 
 /// 聊天出错。
 #[derive(Debug, Error)]
 pub enum ChatError {
-    /// 这一侧没有可用的套接字，也没配地址。
+    /// 找不到 infer 的本机 UDS 套接字。
     #[error(
-        "还没有配置{}智能体的地址：请设置环境变量 IRIS_IRISH__A2A__SOCKET（或 {}）",
-        .guide.label(),
-        .guide.url_env()
+        "找不到 infer 套接字：请检查 IRIS_IRISH__A2A__SOCKET（默认 /run/iris/sockets/infer.sock）"
     )]
-    MissingUrl {
-        /// 缺配置的那一侧。
+    MissingSocket {
+        /// 调用方引导符（仅用于界面提示定位）。
         guide: Guide,
     },
     /// 远端或传输层出错。
@@ -125,13 +122,12 @@ impl Chat {
         }
     }
 
-    /// 这一侧有没有可用配置（套接字文件存在，或配了地址）。给界面提前报错用，
-    /// 不联网。
+    /// 套接字文件是否存在。给界面提前报错用，不联网。
     pub fn check(&self, guide: Guide) -> Result<(), ChatError> {
-        if self.cfg.active_socket().is_some() || self.cfg.endpoint(guide).url().is_some() {
+        if self.cfg.socket_path().exists() {
             Ok(())
         } else {
-            Err(ChatError::MissingUrl { guide })
+            Err(ChatError::MissingSocket { guide })
         }
     }
 
@@ -200,43 +196,24 @@ impl Chat {
     }
 }
 
-/// 取卡片、协商接口、加鉴权。套接字文件存在就直接走 UDS（不需要 URL 与 token），
-/// 否则退回 URL/token。两边都没有时返回明确错误。
+/// 从 infer 的本机 UDS 取卡片并建立客户端；infer 不做鉴权、不监听网络。
 async fn connect(guide: Guide, cfg: &A2a, cancel: &Cancel) -> Result<Session, ChatError> {
-    let endpoint = cfg.endpoint(guide);
-    let socket = cfg.active_socket();
-    let base = cfg
-        .effective_url(guide)
-        .ok_or(ChatError::MissingUrl { guide })?;
-    let (streaming, client) = if let Some(socket) = socket {
-        let card: AgentCard = cancel
-            .run_until_cancelled(core::a2a::resolve_card_over_socket(&base, &socket))
-            .await
-            .ok_or(ChatError::Cancelled)?
-            .map_err(remote)?;
-        let streaming = card.capabilities.streaming == Some(true);
-        let client = cancel
-            .run_until_cancelled(client_from_card_over_socket(&card, &socket))
-            .await
-            .ok_or(ChatError::Cancelled)?
-            .map_err(remote)?;
-        (streaming, client)
-    } else {
-        let resolver = AgentCardResolver::new(None);
-        let card: AgentCard = cancel
-            .run_until_cancelled(resolver.resolve(&base))
-            .await
-            .ok_or(ChatError::Cancelled)?
-            .map_err(remote)?;
-        let streaming = card.capabilities.streaming == Some(true);
-        let token = endpoint.token();
-        let client = cancel
-            .run_until_cancelled(client_from_card(&card, token.as_deref()))
-            .await
-            .ok_or(ChatError::Cancelled)?
-            .map_err(remote)?;
-        (streaming, client)
-    };
+    let socket = cfg.socket_path();
+    if !socket.exists() {
+        return Err(ChatError::MissingSocket { guide });
+    }
+    let base = "http://localhost";
+    let card: AgentCard = cancel
+        .run_until_cancelled(core::a2a::resolve_card_over_socket(base, &socket))
+        .await
+        .ok_or(ChatError::Cancelled)?
+        .map_err(remote)?;
+    let streaming = card.capabilities.streaming == Some(true);
+    let client = cancel
+        .run_until_cancelled(client_from_card_over_socket(&card, &socket))
+        .await
+        .ok_or(ChatError::Cancelled)?
+        .map_err(remote)?;
     Ok(Session {
         client: Arc::new(client),
         streaming,
@@ -295,10 +272,11 @@ pub fn sandbox_mcp(boxes: &Boxes) -> Result<McpConfig, ChatError> {
 }
 
 /// 双冒号本机的 irish MCP 配置：通过 `irish mcp --socket <路径>` 代理到本机服务。
-pub fn local_mcp(host: &Host, socket: &Path) -> Result<McpConfig, ChatError> {
-    let command = host
-        .command()
-        .map_err(|error| ChatError::McpSetup(format!("找不到 irish 可执行文件：{error}")))?;
+pub fn local_mcp(socket: &Path) -> Result<McpConfig, ChatError> {
+    let command = std::env::current_exe()
+        .map_err(|error| ChatError::McpSetup(format!("找不到 irish 可执行文件：{error}")))?
+        .to_string_lossy()
+        .into_owned();
     Ok(McpConfig {
         name: "irish".to_string(),
         transport: core::tool::mcp::Transport::Stdio,
@@ -432,7 +410,6 @@ mod tests {
     use tokio::task::JoinHandle;
 
     use super::*;
-    use crate::config::Endpoint;
 
     /// 服务端收到的消息：context_id、父任务 id 与文本。
     type Received = Vec<(Option<String>, Option<String>, String)>;
@@ -776,48 +753,16 @@ mod tests {
         }
     }
 
-    /// 启动一个真实的 a2a-server-lf 服务，返回基地址与可观测状态。
+    /// 启动一个真实的 a2a-server-lf 服务（本机 UDS），返回套接字路径与可观测状态。
     async fn spawn_server(
         executor: MockExecutor,
         streaming: bool,
     ) -> (String, Arc<MockState>, JoinHandle<()>) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let base = format!("http://{addr}");
-        let card = test_card(&base, streaming);
-        let handler = DefaultRequestHandler::new(executor.clone(), InMemoryTaskStore::new())
-            .with_capabilities(card.capabilities.clone());
-        let handler = Arc::new(handler);
-        let app = axum::Router::new()
-            .nest("/jsonrpc", jsonrpc_router(Arc::clone(&handler)))
-            .merge(agent_card_router(Arc::new(StaticAgentCard::new(card))));
-        let handle = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-        (base, Arc::clone(&executor.state), handle)
-    }
-
-    /// 沙盒一侧指向给定的测试服务。
-    fn chat_for(url: &str) -> Chat {
-        Chat::new(A2a {
-            socket: String::new(),
-            sandbox: Endpoint {
-                url: url.to_string(),
-                token_env: String::new(),
-            },
-            local: Endpoint::default(),
-        })
-    }
-
-    /// 启动一个只监听 Unix 套接字的 mock 服务，卡片放在根路径下。
-    async fn spawn_uds_server(
-        executor: MockExecutor,
-        streaming: bool,
-    ) -> (PathBuf, Arc<MockState>, JoinHandle<()>) {
         let dir = std::env::temp_dir().join(format!(
-            "irish-uds-{}-{:?}",
+            "irish-uds-{}-{:?}-{}",
             std::process::id(),
-            std::thread::current().id()
+            std::thread::current().id(),
+            NEXT_TEST.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -828,14 +773,34 @@ mod tests {
         let handler = DefaultRequestHandler::new(executor.clone(), InMemoryTaskStore::new())
             .with_capabilities(card.capabilities.clone());
         let handler = Arc::new(handler);
-        let agent = axum::Router::new()
+        let app = axum::Router::new()
             .nest("/jsonrpc", jsonrpc_router(Arc::clone(&handler)))
             .merge(agent_card_router(Arc::new(StaticAgentCard::new(card))));
-        let app = agent;
         let handle = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        (path, Arc::clone(&executor.state), handle)
+        (
+            path.to_string_lossy().into_owned(),
+            Arc::clone(&executor.state),
+            handle,
+        )
+    }
+
+    static NEXT_TEST: AtomicUsize = AtomicUsize::new(0);
+
+    /// 会话指向给定的测试套接字。
+    fn chat_for(socket: &str) -> Chat {
+        Chat::new(A2a {
+            socket: socket.to_string(),
+        })
+    }
+
+    async fn spawn_uds_server(
+        executor: MockExecutor,
+        streaming: bool,
+    ) -> (PathBuf, Arc<MockState>, JoinHandle<()>) {
+        let (socket, state, handle) = spawn_server(executor, streaming).await;
+        (PathBuf::from(socket), state, handle)
     }
 
     fn texts(updates: &[Update]) -> Vec<String> {
@@ -1088,11 +1053,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn 套接字存在时直接走_uds_问答() {
         let (socket, state, handle) = spawn_uds_server(MockExecutor::new(), true).await;
-        let mut chat = Chat::new(A2a {
-            socket: socket.to_string_lossy().into_owned(),
-            sandbox: Endpoint::default(),
-            local: Endpoint::default(),
-        });
+        let mut chat = chat_for(&socket.to_string_lossy());
         let mut updates = Vec::new();
         let turn = chat
             .ask(Guide::Sandbox, "你好", &Cancel::new(), |update| {
@@ -1113,17 +1074,19 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn 没配地址时给出明确错误() {
-        let mut chat = Chat::new(A2a::default());
+    async fn 套接字不存在时给出明确错误() {
+        let mut chat = Chat::new(A2a {
+            socket: "/tmp/irish-no-such-infer.sock".to_string(),
+        });
         let error = chat.check(Guide::Local).unwrap_err();
         assert!(matches!(
             error,
-            ChatError::MissingUrl {
+            ChatError::MissingSocket {
                 guide: Guide::Local
             }
         ));
         assert!(
-            error.to_string().contains("IRIS_IRISH__A2A__LOCAL__URL"),
+            error.to_string().contains("IRIS_IRISH__A2A__SOCKET"),
             "实际: {error}"
         );
 
@@ -1133,29 +1096,26 @@ mod tests {
             .unwrap_err();
         assert!(matches!(
             error,
-            ChatError::MissingUrl {
+            ChatError::MissingSocket {
                 guide: Guide::Sandbox
             }
         ));
-        assert!(
-            error.to_string().contains("IRIS_IRISH__A2A__SANDBOX__URL"),
-            "实际: {error}"
-        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn 连不上的服务给出远端错误() {
-        // 拿一个刚释放的端口，连接会被拒绝。
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
-
-        let mut chat = chat_for(&format!("http://{addr}"));
+    async fn 远端断开时给出远端错误() {
+        let (socket, _state, handle) = spawn_server(MockExecutor::new(), true).await;
+        handle.abort();
+        let _ = std::fs::remove_file(&socket);
+        let mut chat = chat_for(&socket);
         let error = chat
-            .ask(Guide::Sandbox, "你好", &Cancel::new(), |_| {})
+            .ask(Guide::Sandbox, "问", &Cancel::new(), |_| {})
             .await
             .unwrap_err();
-        assert!(matches!(error, ChatError::Remote(_)), "实际: {error:?}");
+        assert!(
+            matches!(error, ChatError::MissingSocket { .. }),
+            "实际: {error}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1223,21 +1183,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn 双冒号请求只在请求顶层带_irish_本机_mcp_metadata() {
         let (base, state, handle) = spawn_server(MockExecutor::new(), true).await;
-        let mut chat = Chat::new(A2a {
-            socket: String::new(),
-            sandbox: Endpoint::default(),
-            local: Endpoint {
-                url: base.clone(),
-                token_env: String::new(),
-            },
-        });
-        let host = Host {
-            socket_dir: "/run/iris/sockets".to_string(),
-            command: "/usr/bin/irish".to_string(),
-            socket_group: String::new(),
-        };
+        let mut chat = chat_for(&base);
         let socket = Path::new("/run/iris/sockets/irish-4f2a9c0d/2b8e71a3.sock");
-        let mcp = local_mcp(&host, socket).unwrap();
+        let mcp = local_mcp(socket).unwrap();
         chat.ask_with_mcp(Guide::Local, "你好", &[mcp], &Cancel::new(), |_| {})
             .await
             .unwrap();
@@ -1266,7 +1214,12 @@ mod tests {
         assert_eq!(servers.len(), 1, "实际: {servers:?}");
         let server = &servers[0];
         assert_eq!(server["name"], "irish");
-        assert_eq!(server["command"], "/usr/bin/irish");
+        assert!(
+            server["command"]
+                .as_str()
+                .is_some_and(|path| path.contains("irish")),
+            "command 应是当前 irish 可执行文件: {server}"
+        );
         assert_eq!(
             server["args"],
             serde_json::json!([

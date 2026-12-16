@@ -24,7 +24,7 @@ khala 是 the-iris 项目里的可查询推理图库：一张图包含目标、�
 
 - 三个子命令读同一组环境变量（`IRIS_KHALA__*`）；`--config` 已取消。
 - 读端点默认用 `IRIS_KHALA__SOCKET`（默认 `~/.agents/khala.sock`），写端点是它的文件名加 `.write` 后缀。
-- 套接字权限默认 `0660`，可用 `IRIS_KHALA__SOCKET_MODE`、`SOCKET_DIR`、`SOCKET_GROUP` 调整；`serve` 会创建父目录并清理上次崩溃留下的旧套接字。
+- 套接字权限固定 `0660`（组继承共享目录 setgid），只可用 `SOCKET_DIR` 换目录；`serve` 会创建父目录并清理上次崩溃留下的旧套接字。
 - `khala mcp` 连不上守护进程时以非零码退出，并提示先运行 `khala serve`。
 - 标准输出是 MCP 协议通道（尤其是 `mcp`/`node-mcp`）；日志、警告与错误都写到标准错误。
 
@@ -85,48 +85,35 @@ JSON 文本）。没有配置文件，没有 `--config`，也不读内核命令�
 | --- | --- |
 | `IRIS_KHALA__SOCKET` | 控制端点（读）套接字路径，`~` 展开成家目录；写端点是它加 `.write`。 |
 | `IRIS_KHALA__DB_DIR` | 三个独立 SQLite 库所在目录：`graphs.db`、`experiences.db`、`methods.db`。 |
-| `IRIS_KHALA__SOCKET_MODE` | 控制端点（读/写）套接字权限，八进制文本，默认 `0660`。 |
 | `IRIS_KHALA__SOCKET_DIR` | 可选；非空时替换控制端点套接字目录，文件名仍取 `SOCKET` 的文件名。 |
-| `IRIS_KHALA__SOCKET_GROUP` | 可选；控制端点套接字所属组（组名或数字 gid）。 |
 | `IRIS_KHALA__NODE_SOCKET_DIR` | 节点作用域套接字目录；留空用 `<db_dir>/node-sockets`。 |
-| `IRIS_KHALA__NODE_SOCKET_MODE` | 节点套接字权限，默认 `0660`。 |
-| `IRIS_KHALA__NODE_SOCKET_GROUP` | 可选；节点套接字所属组。 |
-| `IRIS_KHALA__NODE_SOCKET_DIR_MODE` | 节点套接字目录权限，默认 `0700`；跨 UID 访问时可设 `0750`。 |
 | `IRIS_KHALA__RETRIES` | 节点失败后的重试次数，默认 `0`（不自动重试），总尝试次数为 `retries + 1`。每次尝试是新的 A2A 任务。 |
-| `IRIS_KHALA__A2A__CARD_URL` | infer 的 AgentCard 地址：base URL（会拼 `/.well-known/agent-card.json`）或完整卡片 URL；默认空。 |
-| `IRIS_KHALA__A2A__SOCKET` | infer 的 Unix 套接字路径；非空时取卡片与 A2A 调用都走 UDS、不需要 bearer token，`card_url` 仍用于卡片路径（host 被忽略）。 |
-| `IRIS_KHALA__A2A__BEARER_TOKEN_ENV` | 从哪个环境变量读 Bearer 凭据；默认空表示不读（只用于 TCP）。 |
-| `IRIS_KHALA__A2A__BEARER_TOKEN_FILE` | 凭据文件路径或 systemd 凭证名（带分隔符的按路径读并展开 `~`，裸名字在 `$CREDENTIALS_DIRECTORY` 下找）。 |
+| `IRIS_KHALA__A2A__SOCKET` | infer 的 Unix 套接字路径（只走 UDS，默认 `/run/iris/sockets/infer.sock`）；卡片 base 固定 `http://localhost`。 |
 
 `[provider]` 与 `[providers.<name>]` 属于 `infer`（`IRIS_INFER__PROVIDER__*` /
 `IRIS_INFER__PROVIDERS__<NAME>__*`），khala 不读模型密钥，也不读这两组变量。
 
-跨 UID 接入（例如系统服务 `iris-infer` 要连节点端点）时，把套接字放到共享目录并配上
-共享组，例如 irisOS 部署用 `/run/iris/sockets` 与 `iris-services` 组：
+跨 UID 接入（例如系统服务 `iris-infer` 要连节点端点）时，把套接字放到共享目录即可，例如
 
 ```sh
 IRIS_KHALA__SOCKET_DIR=/run/iris/sockets
-IRIS_KHALA__SOCKET_MODE=0660
-IRIS_KHALA__SOCKET_GROUP=iris-services
 IRIS_KHALA__NODE_SOCKET_DIR=/run/iris/sockets/khala-nodes
-IRIS_KHALA__NODE_SOCKET_GROUP=iris-services
-IRIS_KHALA__NODE_SOCKET_DIR_MODE=0750
 ```
+
+控制端点套接字固定 `0660`，节点套接字固定 `0660`、目录固定 `0710`（组内可穿过但不可列目录），属组继承共享目录的 setgid 组；没有 mode/group 配置项。
 
 注意 Unix 套接字路径总长要小于约 108 字节（节点套接字的文件名是 32 个十六进制字符的
 随机 token 加 `.sock`），目录不要太深。
 
 ### A2A 配置（`IRIS_KHALA__A2A__*`）
 
-khala 作为 A2A 客户端连 infer 的配置：
+khala 作为 A2A 客户端只通过本机 UDS 连 infer：
 
 | 字段 | 默认值 | 说明 |
 | --- | --- | --- |
-| `card_url` | `""` | infer 的 AgentCard 地址：base URL（会拼 `/.well-known/agent-card.json`）或完整卡片 URL。 |
-| `bearer_token_env` | `""` | 从哪个环境变量读 Bearer 凭据；留空或用空变量名表示不读。 |
-| `bearer_token_file` | `""` | 凭据文件路径或 systemd 凭证名（带分隔符的按路径读并展开 `~`，裸名字在 `$CREDENTIALS_DIRECTORY` 下找）；留空不读。 |
+| `socket` | `/run/iris/sockets/infer.sock` | infer 的 Unix 套接字路径。 |
 
-生效凭据的优先级：文件/凭证 > 环境变量；都为空时不发 `Authorization` 头。凭据只允许写名字或文件，不能把明文写进配置。
+不再有 `card_url` / `bearer_token_*` 配置：infer 只监听本机 UDS、不做鉴权。
 
 ### 环境变量覆盖
 
@@ -137,17 +124,14 @@ IRIS_KHALA__SOCKET=khala.sock
 IRIS_KHALA__RETRIES=1
 IRIS_KHALA__DB_DIR=/var/lib/iris-khala
 IRIS_KHALA__SOCKET_DIR=/run/iris/sockets
-IRIS_KHALA__SOCKET_MODE=0660
-IRIS_KHALA__SOCKET_GROUP=iris-services
 IRIS_KHALA__NODE_SOCKET_DIR=/run/iris/sockets/khala-nodes
 IRIS_KHALA__A2A__SOCKET=/run/iris/sockets/infer.sock
-IRIS_KHALA__A2A__CARD_URL=http://localhost
 ```
 
-- 嵌套键用 `__` 连接：`IRIS_KHALA__A2A__CARD_URL` 就是 `a2a.card_url`。
+- 嵌套键用 `__` 连接：`IRIS_KHALA__A2A__SOCKET` 就是 `a2a.socket`。
 - 前缀固定是 `IRIS_<CRATE>__`：`IRIS_INFER__*` 属于 `infer`，`IRIS_KHALA__*` 属于 `khala`，`IRIS_IRISH__*` 属于 `irish`。
-- 本机 A2A 用 `IRIS_KHALA__A2A__SOCKET` 走 UDS（按 peer uid 认证，不需要 token）；只有连 TCP 远端才用 `BEARER_TOKEN_ENV` 或 `BEARER_TOKEN_FILE`（裸名字在 `$CREDENTIALS_DIRECTORY` 下找），不要用环境变量传凭据明文。
-- 数组/映射类配置（如 `IRIS_INFER__CLIENTS`）写成一个环境变量里的 JSON 文本。
+- 本机 A2A 只走 `IRIS_KHALA__A2A__SOCKET` 的 UDS；infer 不做鉴权。
+- 数组/映射类配置写成一个环境变量里的 JSON 文本。
 - `khala serve` 与 `khala mcp` 要看到一致的套接字来源：改了 `IRIS_KHALA__SOCKET` 或 `SOCKET_DIR`，启动 `mcp` 的进程也要有同一个环境变量。
 
 ### 当前实现范围
@@ -175,14 +159,13 @@ metadata 里带上类似：
 
 要点：
 
-- infer 只启动白名单里的命令：一般调用者 MCP 由 `IRIS_INFER__MCP_COMMANDS` 控制
-  （默认 `boxes`、`/usr/bin/boxes`、`irish`、`/usr/bin/irish`，不含 `khala`）。要按
-  请求调 `khala mcp`（可加 `--endpoint read|write`），就在 infer 的配置里把 `khala`
-  加进 `IRIS_INFER__MCP_COMMANDS`。
+- infer 不设 MCP 白名单或入口形状限制：调用者按请求提供任意 stdio/HTTP MCP；
+  `khala mcp` 不需要在 infer 里登记，也可用 `IRIS_INFER__DEFAULT_MCP` 让所有
+  智能体默认加载它。
 - `khala serve` 要先启动；`khala mcp` 连不上守护进程时非零退出，该请求的推理会报错。
 - `prefix_tools = true` 时模型看到的工具名带 `<服务器名>__` 前缀（例如 `khala__list_graphs`、`khala-write__create_graph`）；写端点工具和读端点工具同名不同端点，用两个名字区分较清楚。
 - 读端点会列出图 id，而图 id 在写端点是编辑凭据：**不要把读端点给不该改图的模型或人**（见「图 id 是写凭据」）。
-- 节点作用域的 MCP 端点不要写进一般调用者 MCP 列表：它由 khala 按每次节点尝试生成，通过 A2A 请求 metadata 的 `iris.mcp` 以 `khala node-mcp --socket <path>` 交给 infer。infer 对它走单独的节点代理校验：`IRIS_INFER__TASK_MCP_COMMANDS` 里的程序（默认 `khala` 与 `/usr/bin/khala`）加参数 `node-mcp --socket <路径>`，不接受额外参数、`env`、`cwd` 与 HTTP；`<路径>` 必须直接落在 `IRIS_INFER__NODE_SOCKET_DIR` 下且以 `.sock` 结尾，该变量留空时不接受节点作用域 MCP。
+- 节点作用域端点由 khala 按每次节点尝试生成，通过 A2A 请求 metadata 的 `iris.mcp` 以普通 stdio MCP 形状（`khala node-mcp --socket <path>`）交给 infer；infer 不检查路径目录或额外限制。
 
 ## 5. MCP 接口参考
 
@@ -232,7 +215,7 @@ metadata 里带上类似：
 
 | 工具 | 参数 | 作用与限制 |
 | --- | --- | --- |
-| `create_graph` | `goal` 必填；`criteria`、`card_url`、`method_id`、`method_version` 可选 | 生成随机秘密图 id，并创建默认 `planner` 智能体与 `goal` 节点（`goal` 绑定 `planner`、`pending`、`payload` 是目标文本）。返回 `{"graph", "rev", "method_id", "method_version"}`，初始 `rev` 为 2。`card_url` 留空用 `IRIS_KHALA__A2A__CARD_URL`；`method_id` 必须在 `methods.db` 里存在。 |
+| `create_graph` | `goal` 必填；`criteria`、`card_url`、`method_id`、`method_version` 可选 | 生成随机秘密图 id，并创建默认 `planner` 智能体与 `goal` 节点（`goal` 绑定 `planner`、`pending`、`payload` 是目标文本）。返回 `{"graph", "rev", "method_id", "method_version"}`，初始 `rev` 为 2。`card_url` 留空用默认卡片地址 `http://localhost`；`method_id` 必须在 `methods.db` 里存在。 |
 | `delete_graph` | `graph` | 停掉该图会话并删除 SQLite 里的图数据。返回 `{"graph", "deleted": true}`。 |
 | `add_agent` | `graph`、`rev`、`id`、`role` 必填；`card_url` 可选 | `role` 取 `planner`、`scout`、`worker`、`deliverer`；`system` 被拒。`id` 重复返回 `duplicate_agent`。`card_url` 是 A2A 卡片地址，空串用默认地址。 |
 | `add_node` | `graph`、`rev`、`id`、`agent` 必填；`title`、`payload`、`needs`、`context` 可选 | 新节点必须是干净初始状态（`pending`、无 result/note/用量/尝试）；`agent`、`needs`、`context` 引用必须存在。`needs` 会同时添加 `needs` 边。 |
@@ -332,7 +315,7 @@ metadata 里带上类似：
 
 1. 会话按前沿调度：`pending` 且 `needs` 全部 `done` 的节点（按声明顺序），前沿上的节点同时启动。
 2. 启动节点：先写 `claim`（`pending`/`interrupted` → `running`），再为本次尝试写 `begin_attempt`（递增的尝试序号 + 随机会话 id），并在节点作用域目录里起一个只属于本次尝试的 MCP 端点（`<node_socket_dir>/<token>.sock`）。
-3. 组装节点输入材料（见下），以 A2A `SendMessage`（流式或非流式）发给 `Agent.card_url` 对应的卡片；卡片地址留空时用 `IRIS_KHALA__A2A__CARD_URL`。Bearer 凭据取 `IRIS_KHALA__A2A__*` 的生效值。
+3. 组装节点输入材料（见下），以 A2A `SendMessage`（流式或非流式）发给 `Agent.card_url` 对应的卡片；卡片地址留空时用默认 `http://localhost`；A2A 只走 `IRIS_KHALA__A2A__SOCKET` 的 UDS，不做鉴权。
 4. 请求 metadata 带 `khala.node_id`、`khala.attempt`、`khala.agent_id`、`khala.role`（非敏感谱系），以及 `khala.node_mcp`、`khala.graph_token` 与服务端据此生成的 `iris.mcp`（一个名为 `khala-node` 的 stdio 服务器，命令即 `khala node-mcp --socket <path>`）。消息 metadata 只放非敏感谱系，凭据不进消息与 `Task.history`。A2A `contextId` 用本次尝试的随机 `attempt_session`，不含图 id。
 5. 结果写回有三条路径：模型经任务 MCP 调用 `submit`/`fail`/`cancel`；或 A2A 任务终态映射为 `done`/`failed`/`cancelled` 由执行器写回（带 `expected_attempt`）。写回遇到 `invalid_transition` 或 `attempt_mismatch`（外部已取消/取代，或节点已进入下一次尝试）时按幂等跳过，并追加一条 `op = "skip"` 的日志。
 6. 用量：`infer` 在终态 status update 与答案 artifact 的 metadata 里写 `iris.usage`（rig `Usage` 的 JSON），普通任务快照不带该键；khala 从这些事件、Task 快照与 artifact 的 metadata 读回填进节点 `usage`。缺键或解析失败当作未上报（空用量），不把成功调用变失败。
@@ -402,8 +385,7 @@ khala 不设规模或并发上限：图数量、节点数、上下文条目数�
 
 ```sh
 # 1) 配置：用环境变量给出 card_url 与凭据来源
-export IRIS_KHALA__A2A__CARD_URL=http://127.0.0.1:8787
-export IRIS_KHALA_A2A_TOKEN=...
+export IRIS_KHALA__A2A__SOCKET=/run/iris/sockets/infer.sock
 
 # 2) 启动守护进程
 khala serve
@@ -531,15 +513,15 @@ khala serve
 - **`已有服务正在监听 <路径>，请先停掉它或换一个套接字路径`**：同一路径已有活着的 `khala serve`。停掉旧进程，或改 `IRIS_KHALA__SOCKET`（并给 `mcp` 同样的环境变量）。
 - **`<路径> 已存在且不是套接字文件，拒绝覆盖`**：路径上是一个普通文件或目录，`serve` 不会删除它。换路径或手动处理该文件。
 - **上次崩溃留下的套接字文件**：`khala serve` 会发现它是套接字且连接被拒绝（或已消失），自动删掉后重新绑定。
-- **套接字权限**：绑定后按 `IRIS_KHALA__SOCKET_MODE` 设置（默认 `0660`），可用 `ls -l <socket>` 确认。其他用户连接失败属于预期；跨 UID 使用见上面的变量表。
+- **套接字权限**：固定 `0660`，组由共享目录 setgid 继承；可用 `ls -l <socket>` 确认。跨 UID 使用见上面的变量表。
 - **`khala mcp` 非零退出并提示 `连不上守护进程（...）: ...。请先启动服务。`**：先启动 `khala serve`；再确认 `serve` 与 `mcp` 看到同一个 `IRIS_KHALA__SOCKET` / `IRIS_KHALA__SOCKET_DIR`。
 - **节点套接字绑定失败**：`IRIS_KHALA__NODE_SOCKET_DIR` 路径太长（Unix 套接字上限约 108 字节）或目录不可写。缩深目录或改这个变量。
 
 ### 配置与 A2A
 
 - **`配置不合法: ...`**：环境变量解析失败（布尔/数字格式错，或 JSON 字段不合法）；修复后重启。
-- **`khala 配置不合法：...`**：配置校验失败（如 `IRIS_KHALA__SOCKET_MODE` 不是八进制、`IRIS_KHALA__SOCKET_GROUP` 含空白或组不存在）。
-- **没有配置 A2A 卡片地址**：`IRIS_KHALA__A2A__CARD_URL` 与 `Agent.card_url` 都为空。
+- **`khala 配置不合法：...`**：配置解析失败（如 `IRIS_KHALA__RETRIES` 不是数字）。
+- **A2A 连接失败**：确认 `IRIS_KHALA__A2A__SOCKET` 指向 infer 的 UDS 且文件存在。
 - **获取 AgentCard 失败**：infer 没启动、地址写错，或 bearer token 不对。`khala serve` 自身仍能启动，只是节点尝试会失败（节点标 `failed`，`note` 含原因；显式配了 `IRIS_KHALA__RETRIES` 时会重试）。
 - **A2A 任务未完成**：infer 返回了非 `completed` 终态，`note` 里有 state 与说明；取消时节点标 `cancelled`。
 - **环境变量覆盖不生效**：确认前缀是 `IRIS_KHALA__`、层级用双下划线 `__`、名称为大写。
@@ -549,7 +531,7 @@ khala serve
 - **工具调用返回 `error` JSON 而不是协议异常**：这是预期设计。读 `error` 错误码与 `message`；`rev_conflict` 带当前 `rev`，据此重试。
 - **`unknown_tool`**：读端点只注册查询工具，写端点只注册写工具；调用错端点会得到这个错误。
 - **`attempt_invalid`**：节点尝试已结束或被撤销，旧 token 的调用被拒绝。
-- **infer 没挂上 khala 节点工具**：检查 infer 的 `IRIS_INFER__TASK_MCP_COMMANDS` 是否包含 `khala` 或 `/usr/bin/khala`（默认包含），以及 `IRIS_INFER__NODE_SOCKET_DIR` 是否指向 khala 的节点套接字目录（默认空则拒绝节点作用域 MCP）；模型没调用 `submit` 时，A2A 任务终态仍会由执行器写回。
+- **infer 没挂上 khala 节点工具**：infer 不再有节点白名单限制；检查 A2A 请求 metadata 里的 `iris.mcp` 是否带了 `khala node-mcp --socket <路径>`，以及 khala 的节点套接字文件是否存在；模型没调用 `submit` 时，A2A 任务终态仍会由执行器写回。
 
 ### 图与节点
 

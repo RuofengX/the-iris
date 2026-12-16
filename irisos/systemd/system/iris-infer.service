@@ -4,28 +4,13 @@
 # 注入，密文在 /var/lib/iris/credstore/iris-infer-api-key（root:root 0600）；
 # 明文只出现在服务的 $CREDENTIALS_DIRECTORY 内。
 #
-# 配置只在环境变量里：infer 只读自己的 IRIS_INFER__*（不读配置文件、不读内核
-# 命令行、没有 --config）；变量表见 docs/design/config.md。
-# - 模型密钥：infer 从 IRIS_API_KEY_FILE（即 %d/iris-infer-api-key）或
-#   $CREDENTIALS_DIRECTORY/iris-infer-api-key 读取；单元里只写环境变量名，不落密钥。
-# - 本机客户端（irish、khala、任何本机程序）走 UDS 入口
-#   IRIS_INFER__SOCKET=/run/iris/sockets/infer.sock：连接方由 SO_PEERCRED 的
-#   uid 认证为 IRIS_INFER__CLIENTS 里的对应客户端，不需要 token；uids 由
-#   provision.sh 写 drop-in（20-local-client.conf）补上。
-# - token（CLIENTS 的 token_file / token_env）只用于 TCP HTTP 客户端；默认配置
-#   里没有任何客户端 token，也没有对应的 LoadCredentialEncrypted 行。
-# - 至少要有一个 client 与一个 agent 才能启动。
-# - infer 是纯推理服务：不在智能体配置里挂固定 MCP，也不在启动时连任何 MCP。
-#   只配一张默认卡片 iris；工具由调用者在 A2A 请求 metadata 的 iris.mcp 里
-#   按请求提供（irisOS 里 irish 每轮选运行环境：沙盒会话给 boxes MCP，本机会话
-#   给 irish 自己的本机 shell MCP）。能启动哪些 MCP 命令由
-#   IRIS_INFER__MCP_COMMANDS 白名单决定，且只接受固定入口形状（boxes 只能是
-#   mcp --tenant <租户> 加指向 HOST_SOCKET_DIR/boxes.sock 的
-#   IRIS_BOXES__SOCKET_PATH；irish 只能是 mcp --socket 指向 HOST_SOCKET_DIR 下
-#   irish-* 子目录里的 *.sock）；能连哪些 HTTP MCP 地址由
-#   IRIS_INFER__MCP_URLS 按解析规范化后的 scheme/host/port 与路径段前缀决定
-#   （默认空，不允许 HTTP；HTTP 客户端不跟随重定向）。stdio 子进程不继承 infer
-#   的凭据环境。
+# 配置来自 irisos.toml（首次启动由 provision.sh 渲染到 10-config.conf）；
+# 下面的 Environment= 只是默认值。
+# - infer 只提供本机 Unix 套接字入口 /run/iris/sockets/infer.sock，不做鉴权，
+#   不对网络开放（没有 TCP 监听）；SO_PEERCRED 也不用于认证。
+# - 工具由调用者在 A2A 请求 metadata 的 iris.mcp 里按请求提供任意 stdio /
+#   HTTP MCP；也可用 IRIS_INFER__DEFAULT_MCP 配置所有智能体默认加载的 MCP。
+# - 只配一张默认卡片 iris；至少要有一个智能体才能启动。
 
 [Unit]
 Description=irisOS infer 推理服务
@@ -37,9 +22,7 @@ Type=simple
 User=iris-infer
 Group=iris-infer
 
-# 持久状态 /var/lib/iris-infer，运行期目录 /run/iris-infer；ProtectSystem=strict
-# 只把 /usr、/boot、/etc 挂成只读，/run 不在其中：共享套接字目录
-# /run/iris/sockets 由组权限 iris-services 放行。
+# 持久状态 /var/lib/iris-infer，运行期目录 /run/iris-infer。
 StateDirectory=iris-infer
 StateDirectoryMode=0750
 RuntimeDirectory=iris-infer
@@ -49,51 +32,22 @@ RuntimeDirectoryMode=0750
 LoadCredentialEncrypted=iris-infer-api-key:/var/lib/iris/credstore/iris-infer-api-key
 Environment=IRIS_API_KEY_FILE=%d/iris-infer-api-key
 
-# 配置就是这里的 Environment=（变量表见 docs/design/config.md）。
-Environment=IRIS_INFER__LISTEN=127.0.0.1:8787
-# 公开的本机 Unix socket 入口：A2A 走这里，跨 UID 靠共享组 iris-services 的
-# 0660 权限（目录 /run/iris/sockets 见 irisos/README.md §4.2）。
+# 本机 UDS 入口：A2A 只走这里；套接字固定 0660，属组继承共享目录 setgid。
 Environment=IRIS_INFER__SOCKET=/run/iris/sockets/infer.sock
-Environment=IRIS_INFER__SOCKET_MODE=0660
-Environment=IRIS_INFER__SOCKET_GROUP=iris-services
-# 会话数据库放在 StateDirectory 下。
 Environment=IRIS_INFER__DB=/var/lib/iris-infer/infer.db
-# 默认模型提供方。api_key_env 只是环境变量名，不是密钥值。
 Environment=IRIS_INFER__PROVIDER__MODEL=deepseek-chat
 Environment=IRIS_INFER__PROVIDER__BASE_URL=https://api.deepseek.com/v1
 Environment=IRIS_INFER__PROVIDER__API_KEY_ENV=OPENAI_API_KEY
-# 客户端凭据（JSON）：本机客户端不带 token，按 UDS 连接方的 SO_PEERCRED uid
-# 认证；uids 由 provision.sh 写 drop-in（20-local-client.conf）补上。
-# token_file / token_env 只用于 TCP HTTP 客户端。
-Environment='IRIS_INFER__CLIENTS=[{"name":"iris"}]'
-# 智能体（JSON）：只一张默认卡片，名称与描述不写死运行环境；运行环境由
-# 调用者在每轮请求的 iris.mcp 里提供（boxes 沙盒或当前 shell），卡片本身只做推理。
+# 智能体（JSON）：只一张默认卡片。
 Environment='IRIS_INFER__AGENTS=[{"id":"iris","name":"iris 推理助手","description":"按调用者请求提供的工具回答问题","version":"1.0","default":true}]'
-# 允许调用者按请求启动的 MCP 命令白名单（JSON）：boxes 沙盒与 irish 自己的
-# 本机 shell MCP；args/env 只接受固定入口形状（见上方注释）。
-Environment='IRIS_INFER__MCP_COMMANDS=["/usr/bin/boxes","/usr/bin/irish"]'
-# 允许一般调用者 MCP 使用的本机套接字目录：boxes 的 boxes.sock 与 irish 在
-# irish-* 子目录里的本机 MCP 套接字都必须落在这个目录下。
-Environment=IRIS_INFER__HOST_SOCKET_DIR=/run/iris/sockets
-# 允许调用者按请求连接的 HTTP MCP 地址白名单（JSON）：按解析规范化后的
-# scheme/host/port 与路径段前缀匹配；默认空表示不允许。
-Environment='IRIS_INFER__MCP_URLS=[]'
-# 每个（主体, 智能体）任务存储保留的终态任务条数；0 表示不回收。只是任务记录
-# 保留策略，不是推理上限。
-Environment=IRIS_INFER__TERMINAL_TASK_LIMIT=256
-# 按任务 MCP：khala 的节点作用域端点在 A2A metadata 的 iris.mcp 里交给 infer；
-# 节点代理只接受 `khala node-mcp --socket <该目录下的 *.sock>`，目录留空则拒绝。
-# 目录是 0710：infer 可按已知具体路径连接，但不能列目录枚举 attempt token。
-Environment=IRIS_INFER__NODE_SOCKET_DIR=/run/iris/sockets/khala-nodes
 
 ExecStart=/usr/bin/infer serve
 Restart=on-failure
 RestartSec=2
 TimeoutStopSec=15
 
-# 加固。infer 仍需读写网络（访问上游模型网关与 loopback），故不设
-# PrivateNetwork=yes；也不设 RestrictAddressFamilies=，避免 glibc DNS 解析
-# 依赖的 AF_NETLINK 被误伤。
+# 加固。infer 需要访问上游模型网关，故不设 PrivateNetwork=yes；也不设
+# RestrictAddressFamilies=，避免 glibc DNS 解析依赖的 AF_NETLINK 被误伤。
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes

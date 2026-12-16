@@ -1584,8 +1584,7 @@ async fn 经验检索不传_limit_不截断且_limit_0_返回空() {
 #[tokio::test]
 async fn 节点套接字目录_0710_组内不可列目录且已知路径可连() {
     let dir = TempDir::new("nodedirmode");
-    let mut config = base_config(&dir.0);
-    config.node_socket_dir_mode = "0710".to_string();
+    let config = base_config(&dir.0);
     let captured: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let seen = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());

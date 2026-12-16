@@ -76,12 +76,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let read_socket = khala_config.control_socket_path();
             let write_socket = daemon::write_socket_path(&read_socket);
             let options = SocketOptions {
-                mode: khala_config.socket_mode_bits(),
-                group: if khala_config.socket_group.trim().is_empty() {
-                    None
-                } else {
-                    Some(khala::config::resolve_group(&khala_config.socket_group)?)
-                },
+                mode: 0o660,
+                group: None,
             };
             let read_listener = bind_unix_with(&read_socket, options).await?;
             let write_listener = bind_unix_with(&write_socket, options).await?;

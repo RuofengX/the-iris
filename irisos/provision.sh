@@ -21,8 +21,8 @@
 #      管理员 iris-admin 保留 /bin/bash（wheel 组），作为 irish 出问题时的退路；
 #   3. 确认 /etc/shells 含 /usr/bin/irish；
 #   4. 删掉旧版留下的 A2A token/环境文件（幂等，见 LEGACY_A2A_FILES）；
-#   5. 写 systemd drop-in：iris-infer 依赖用户管理器（10-user-manager.conf）与
-#      本机客户端 uid 白名单（20-local-client.conf），再 systemctl daemon-reload；
+#   5. 写 systemd drop-in：iris-infer 依赖用户管理器（10-user-manager.conf），
+#      再从 irisos.toml 渲染各服务配置并 systemctl daemon-reload；
 #   6. 从 irisos.toml 渲染各服务 /etc/systemd/.../10-config.conf 与 irish
 #      的 /etc/profile.d/60-iris-irish.sh（无 irisos.toml 时退回旧 uid drop-in）；
 #   7. 开启 iris 的 linger，并在用户管理器 daemon-reload 后启用用户级
@@ -416,28 +416,14 @@ EOF
     chmod 0644 "$user_manager_dropin"
     log "已写 $user_manager_dropin：$INFER_UNIT 依赖 user@${primary_uid}.service"
 
-    local local_client_dropin="$INFER_DROPIN_DIR/20-local-client.conf"
+    # 旧版按 uid 白名单的 drop-in 已废弃（infer 只监听 UDS、不做鉴权）。
+    rm -f "$INFER_DROPIN_DIR/20-local-client.conf"
     if [ -n "$CONFIG_FILE" ]; then
-        # 配置由 irisos.toml 渲染；先删掉旧的 uid 覆盖 drop-in，
-        # 避免它盖住 10-config.conf。
-        rm -f "$local_client_dropin"
         python3 "$RENDER_CONFIG" --config "$CONFIG_FILE" --root / \
             --primary-user "$PRIMARY_USER" --primary-uid "$primary_uid" \
             --breakglass-user "$BREAKGLASS_USER" --breakglass-uid "$breakglass_uid" \
             --infer-uid "$infer_uid" || die "渲染 irisos.toml 配置失败"
         log "已从 $CONFIG_FILE 渲染 systemd 配置 drop-in 与 irish profile 环境脚本"
-    else
-        local uids="0,${primary_uid},${breakglass_uid},${infer_uid}"
-        cat > "$local_client_dropin" <<EOF || die "写 $local_client_dropin 失败"
-# 由 provision.sh 生成：本机 UDS 客户端 iris 的 uid 白名单。
-# infer 按连接方 SO_PEERCRED uid 认证本机客户端；这里允许 root（0）、$PRIMARY_USER
-# （${primary_uid}）、$BREAKGLASS_USER（${breakglass_uid}）与 $IRIS_INFER_USER
-# （${infer_uid}）以客户端 iris 身份连接，不需要 token。
-[Service]
-Environment='IRIS_INFER__CLIENTS=[{"name":"iris","uids":[${uids}]}]'
-EOF
-        chmod 0644 "$local_client_dropin"
-        log "已写 $local_client_dropin：iris 客户端 uid 白名单 [${uids}]"
     fi
 
     if ! systemctl daemon-reload; then

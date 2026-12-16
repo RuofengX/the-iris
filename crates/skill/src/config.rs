@@ -56,12 +56,8 @@ pub struct Root {
 pub struct Config {
     /// 守护进程监听的 Unix 域套接字。
     pub socket: PathBuf,
-    /// 套接字权限（八进制，默认 `0660`）。
-    pub socket_mode: String,
     /// 可选的套接字目录；非空时套接字放在该目录下，文件名取 `socket` 的文件名。
     pub socket_dir: String,
-    /// 可选的套接字所属组（组名或数字 gid）；留空表示不改组。
-    pub socket_group: String,
     /// SQLite 索引库路径。
     pub db: PathBuf,
     /// 默认是否把嵌套技能列入列表。
@@ -88,9 +84,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             socket: expand_home(DEFAULT_SOCKET),
-            socket_mode: "0660".to_string(),
             socket_dir: String::new(),
-            socket_group: String::new(),
             db: expand_home(DEFAULT_DB),
             include_nested: false,
             cache_ttl_ms: DEFAULT_CACHE_TTL_MS,
@@ -151,9 +145,7 @@ impl Config {
         };
         let config = Self {
             socket,
-            socket_mode: raw.socket_mode.unwrap_or_else(|| "0660".to_string()),
             socket_dir: raw.socket_dir.unwrap_or_default(),
-            socket_group: raw.socket_group.unwrap_or_default(),
             db,
             include_nested: raw.include_nested.unwrap_or(false),
             cache_ttl_ms: raw.cache_ttl_ms.unwrap_or(DEFAULT_CACHE_TTL_MS),
@@ -175,20 +167,8 @@ impl Config {
                 "read_only 与 dangerous 不能同时为 true".into(),
             ));
         }
-        if parse_octal_mode(&self.socket_mode).is_none() {
-            return Err(ConfigError::Invalid(format!(
-                "socket_mode 不是合法的八进制权限（如 0660）: {:?}",
-                self.socket_mode
-            )));
-        }
         if self.socket_dir.contains('\0') {
             return Err(ConfigError::Invalid("socket_dir 不能包含 NUL 字符".into()));
-        }
-        let group = self.socket_group.trim();
-        if group.chars().any(|c| c.is_control() || c.is_whitespace()) {
-            return Err(ConfigError::Invalid(
-                "socket_group 不能包含空白或控制字符".into(),
-            ));
         }
         let mut seen = std::collections::HashSet::new();
         for root in &self.roots {
@@ -239,11 +219,6 @@ impl Config {
         )
     }
 
-    /// 解析后的套接字权限位。
-    pub fn socket_mode_bits(&self) -> u32 {
-        parse_octal_mode(&self.socket_mode).unwrap_or(0o660)
-    }
-
     /// 第一个可写根（按配置顺序）。
     pub fn first_writable_root(&self) -> Option<(usize, &Root)> {
         self.roots
@@ -258,10 +233,8 @@ impl Config {
 struct RawConfig {
     socket: Option<String>,
     #[serde(default, deserialize_with = "core::config::deserialize_opt_mode")]
-    socket_mode: Option<String>,
     socket_dir: Option<String>,
     #[serde(default, deserialize_with = "core::config::deserialize_opt_text")]
-    socket_group: Option<String>,
     db: Option<String>,
     include_nested: Option<bool>,
     cache_ttl_ms: Option<u64>,
@@ -278,19 +251,6 @@ struct RawRoot {
     writable: bool,
     #[serde(default)]
     include_hidden: bool,
-}
-
-/// 解析组名或数字 gid，返回 gid。
-pub fn resolve_group(name: &str) -> Result<u32, ConfigError> {
-    let name = name.trim();
-    if name.is_empty() {
-        return Err(ConfigError::Invalid("socket_group 不能为空".into()));
-    }
-    if name.contains('\0') {
-        return Err(ConfigError::Invalid("socket_group 含 NUL 字符".into()));
-    }
-    core::config::resolve_group(name)
-        .ok_or_else(|| ConfigError::Invalid(format!("socket_group 不存在: {name}")))
 }
 
 #[cfg(test)]
@@ -462,35 +422,26 @@ mod tests {
     }
 
     #[test]
-    fn 套接字默认权限与目录配置() {
+    fn 套接字目录配置() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         clear();
         let config = Config::default();
-        assert_eq!(config.socket_mode, "0660");
-        assert_eq!(config.socket_mode_bits(), 0o660);
+        assert!(config.socket_path().ends_with("skill.sock"));
 
         // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
         unsafe {
-            std::env::set_var("IRIS_SKILL__SOCKET", "/tmp/skill.sock");
-            std::env::set_var("IRIS_SKILL__SOCKET_MODE", "0660");
-            std::env::set_var("IRIS_SKILL__SOCKET_DIR", "/run/iris/skill");
-            std::env::set_var("IRIS_SKILL__SOCKET_GROUP", "1234");
+            std::env::set_var("IRIS_SKILL__SOCKET_PATH", "~/.agents/skill.sock");
+            if "IRIS_SKILL__" == "IRIS_SKILL__" {
+                std::env::set_var("IRIS_SKILL__SOCKET", "~/.agents/skill.sock");
+            }
+            std::env::set_var("IRIS_SKILL__SOCKET_DIR", "/run/iris/sockets");
         }
         let config = Config::load().unwrap();
         clear();
-        assert_eq!(config.socket_mode_bits(), 0o660);
-        assert_eq!(
-            config.socket_path(),
-            PathBuf::from("/run/iris/skill/skill.sock")
+        assert!(
+            config
+                .socket_path()
+                .ends_with("/run/iris/sockets/skill.sock")
         );
-        assert_eq!(resolve_group("1234").unwrap(), 1234);
-
-        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
-        unsafe {
-            std::env::set_var("IRIS_SKILL__SOCKET_MODE", "999");
-        }
-        let bad = Config::load();
-        clear();
-        assert!(bad.is_err());
     }
 }

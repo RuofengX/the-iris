@@ -357,16 +357,13 @@ fn 一次问_ai_没配地址时报错退出() {
     let out = irish(&home, &["-p", "看下磁盘"], None);
     assert_eq!(code(&out), 1);
     let text = stderr(&out);
-    assert!(
-        text.contains("IRIS_IRISH__A2A__SANDBOX__URL"),
-        "实际: {text}"
-    );
+    assert!(text.contains("IRIS_IRISH__A2A__SOCKET"), "实际: {text}");
     assert!(stdout(&out).is_empty(), "出错不应该往标准输出写东西");
 
     let out = irish(&home, &["--local", "-p", "本机的事"], None);
     assert_eq!(code(&out), 1);
     assert!(
-        stderr(&out).contains("IRIS_IRISH__A2A__LOCAL__URL"),
+        stderr(&out).contains("IRIS_IRISH__A2A__SOCKET"),
         "实际: {}",
         stderr(&out)
     );

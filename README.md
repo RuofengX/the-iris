@@ -20,8 +20,8 @@ crates/
   `khala` 经 A2A 交给 `infer`。`infer` 是纯推理服务：智能体配置不挂固定 MCP，
   工具由调用者在 A2A 请求 metadata 的 `iris.mcp`（`McpConfig` JSON 数组）里按
   请求提供（例如 `{"name":"boxes","command":"boxes","args":["mcp","--tenant","iris"]}`）；
-  `infer` 的 `IRIS_INFER__MCP_COMMANDS` 白名单限定能启动哪些 MCP 命令（默认含
-  `boxes` 与 `irish`），khala 节点代理另有严格形状校验（`IRIS_INFER__TASK_MCP_COMMANDS`）。
+  `infer` 不设 MCP 白名单或形状限制：调用者可按请求提供任意 stdio/HTTP MCP；
+  也可用 `IRIS_INFER__DEFAULT_MCP` 配所有智能体默认加载的 MCP。infer 只监听本机 UDS、免鉴权。
   `khala mcp`（可加 `--endpoint read` 或 `--endpoint write`）是 khala 的 stdio 代理。
 - 不设步数、回合数、深度、上下文窗口、token 预算、单任务超时之类硬上限，只做取消
   （`CancelTask`）。
@@ -37,9 +37,9 @@ crates/
 
 | 进程 | 变量前缀 | 例 |
 | --- | --- | --- |
-| `infer` | `IRIS_INFER__` | `IRIS_INFER__LISTEN`、`IRIS_INFER__PROVIDER__MODEL` |
-| `khala` | `IRIS_KHALA__` | `IRIS_KHALA__SOCKET`、`IRIS_KHALA__A2A__CARD_URL` |
-| `irish` | `IRIS_IRISH__` | `IRIS_IRISH__A2A__SANDBOX__URL` |
+| `infer` | `IRIS_INFER__` | `IRIS_INFER__SOCKET`、`IRIS_INFER__PROVIDER__MODEL` |
+| `khala` | `IRIS_KHALA__` | `IRIS_KHALA__SOCKET`、`IRIS_KHALA__A2A__SOCKET` |
+| `irish` | `IRIS_IRISH__` | `IRIS_IRISH__A2A__SOCKET` |
 | `skill` | `IRIS_SKILL__` | `IRIS_SKILL__SOCKET`、`IRIS_SKILL__ROOTS` |
 | `boxes` | `IRIS_BOXES__` | `IRIS_BOXES__SOCKET_PATH`、`IRIS_BOXES__TENANTS` |
 
@@ -75,22 +75,17 @@ cargo run -p boxes --bin boxes -- serve
 
 `boxes`、`skill`、`khala` 的默认套接字路径仍在 `~/.agents/`；缺省套接字权限为
 `0660`（同组可读写）。要让以不同 UID 运行的系统服务（如 `iris-infer`）连接，把
-套接字放到共享目录并配上共享组（irisOS 部署用 `/run/iris/sockets` 与
-`iris-services` 组，见 [`irisos/README.md`](irisos/README.md)）：
+套接字放到共享目录即可（irisOS 部署用 `/run/iris/sockets` 与 `iris-services` 组，见
+[`irisos/README.md`](irisos/README.md)）：
 
-- `boxes`：`IRIS_BOXES__SOCKET_MODE=0660`、`IRIS_BOXES__SOCKET_DIR=/run/iris/sockets`、
-  `IRIS_BOXES__SOCKET_GROUP=iris-services`；文件名仍取 `SOCKET_PATH` 的文件名。
-- `skill`：`IRIS_SKILL__SOCKET_MODE=0660`、`IRIS_SKILL__SOCKET_DIR=/run/iris/sockets`、
-  `IRIS_SKILL__SOCKET_GROUP=iris-services`；文件名仍取 `SOCKET` 的文件名。
+- `boxes`：`IRIS_BOXES__SOCKET_DIR=/run/iris/sockets`（文件名仍取 `SOCKET_PATH` 的文件名）。
+- `skill`：`IRIS_SKILL__SOCKET_DIR=/run/iris/sockets`（文件名仍取 `SOCKET` 的文件名）。
 - `khala`：控制端点由 `IRIS_KHALA__SOCKET` 指定，写端点是它加 `.write`；跨 UID 配
-  `IRIS_KHALA__SOCKET_MODE=0660`、`IRIS_KHALA__SOCKET_GROUP=iris-services`、
   `IRIS_KHALA__SOCKET_DIR=/run/iris/sockets`。节点作用域套接字：
-  `IRIS_KHALA__NODE_SOCKET_DIR=/run/iris/sockets/khala-nodes`、
-  `IRIS_KHALA__NODE_SOCKET_MODE=0660`、`IRIS_KHALA__NODE_SOCKET_GROUP=iris-services`，
-  跨 UID 需要目录可穿过时把 `IRIS_KHALA__NODE_SOCKET_DIR_MODE` 设为 `0750`。
+  `IRIS_KHALA__NODE_SOCKET_DIR=/run/iris/sockets/khala-nodes`。
 
-共享目录应由管理员或 systemd `tmpfiles.d` 预先创建为合适的组与权限；
-服务启动时会按配置设置套接字（及节点套接字）的权限与组。
+套接字权限固定 `0660`，属组继承共享目录的 setgid 组；没有 mode/group 配置项。
+共享目录应由管理员或 systemd `tmpfiles.d` 预先创建为合适的组与权限。
 
 ## 图 id 是写凭据（读即写）
 

@@ -157,7 +157,7 @@ async fn ask_once(prompt: String, guide: Guide) -> i32 {
                 .expect("刚启动本机 MCP")
                 .socket_path()
                 .to_path_buf();
-            match chat::local_mcp(&config.host, &socket) {
+            match chat::local_mcp(&socket) {
                 Ok(mcp) => vec![mcp],
                 Err(error) => {
                     eprintln!("✗ {error}");

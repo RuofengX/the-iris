@@ -1,38 +1,15 @@
-# irisOS khala 用户服务（图推理 MCP 服务端）。
-#
-# 运行在 iris 用户的 systemd --user 下，需要 loginctl enable-linger iris。
-# 镜像构建期无法 systemctl --user enable，由首次启动 provisioning 执行。
-#
-# 配置只在环境变量里：khala 只读自己的 IRIS_KHALA__*（不读配置文件、不读内核
-# 命令行、没有 --config）；变量表见 docs/design/config.md。
-# 跨 UID 通道：系统服务 iris-infer 要连得到，套接字放在共享目录 /run/iris/sockets
-# 与共享组 iris-services（provision.sh 创建，见 irisos/README.md §4.2）。
-# khala 调 infer 的 A2A 也走同一个共享目录里的 infer.sock（本机 UDS 入口），
-# 按连接方 uid 认证，不需要 bearer token。
-
+# irisOS khala 图谱 MCP 服务（用户级）。
+# 配置来自 irisos.toml 渲染的 10-config.conf；下面的 Environment= 是默认值。
 [Unit]
-Description=irisOS khala 图推理 MCP 服务（用户级）
+Description=irisOS khala 图谱 MCP 服务（用户级）
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/khala serve
-# 配置就是这里的 Environment=（变量表见 docs/design/config.md）。
 Environment=IRIS_KHALA__DB_DIR=~/.agents/khala
 Environment=IRIS_KHALA__SOCKET_DIR=/run/iris/sockets
-Environment=IRIS_KHALA__SOCKET_MODE=0660
-Environment=IRIS_KHALA__SOCKET_GROUP=iris-services
 Environment=IRIS_KHALA__NODE_SOCKET_DIR=/run/iris/sockets/khala-nodes
-Environment=IRIS_KHALA__NODE_SOCKET_GROUP=iris-services
-# 0710：组内（iris-infer 及其子进程）可穿过目录、按已知具体路径连接节点套接字，
-# 但不能列目录枚举文件名里的 attempt token；不要改成 0750。
-Environment=IRIS_KHALA__NODE_SOCKET_MODE=0660
-Environment=IRIS_KHALA__NODE_SOCKET_DIR_MODE=0710
-# infer 的本机 UDS 入口：非空时走 UDS、不用 bearer token；CARD_URL 用根卡片
-# 地址（主机名只用来拼路径，实际连接走 SOCKET 指向的 Unix socket）。
 Environment=IRIS_KHALA__A2A__SOCKET=/run/iris/sockets/infer.sock
-Environment=IRIS_KHALA__A2A__CARD_URL=http://localhost
-# socket 的组由 Environment= 里的 SOCKET_GROUP 设置；用户单元不能
-# SupplementaryGroups。
+ExecStart=/usr/bin/khala serve
 Restart=on-failure
 RestartSec=2
 TimeoutStopSec=15

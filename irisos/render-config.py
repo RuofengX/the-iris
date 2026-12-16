@@ -51,20 +51,10 @@ PROVIDER_KEYS = {
 PROVIDER_IGNORED = {"api_key"}
 
 INFER_KEYS = {
-    "listen": "LISTEN",
     "socket": "SOCKET",
-    "socket_mode": "SOCKET_MODE",
-    "socket_group": "SOCKET_GROUP",
-    "public_url": "PUBLIC_URL",
     "db": "DB",
-    "mcp_commands": "MCP_COMMANDS",
-    "mcp_urls": "MCP_URLS",
-    "task_mcp_commands": "TASK_MCP_COMMANDS",
-    "node_socket_dir": "NODE_SOCKET_DIR",
 }
-INFER_SPECIAL = {"clients", "agents"}
-
-CLIENT_KEYS = {"name", "token_file", "token_env", "uids"}
+INFER_SPECIAL = {"agents", "default_mcp"}
 AGENT_KEYS = {
     "id",
     "name",
@@ -80,8 +70,6 @@ AGENT_KEYS = {
 BOXES_KEYS = {
     "socket_path": "SOCKET_PATH",
     "socket_dir": "SOCKET_DIR",
-    "socket_mode": "SOCKET_MODE",
-    "socket_group": "SOCKET_GROUP",
     "podman_socket": "PODMAN_SOCKET",
     "podman_timeout_secs": "PODMAN_TIMEOUT_SECS",
     "image": "IMAGE",
@@ -97,8 +85,6 @@ BOXES_KEYS = {
 SKILL_KEYS = {
     "socket": "SOCKET",
     "socket_dir": "SOCKET_DIR",
-    "socket_mode": "SOCKET_MODE",
-    "socket_group": "SOCKET_GROUP",
     "db": "DB",
     "include_nested": "INCLUDE_NESTED",
     "cache_ttl_ms": "CACHE_TTL_MS",
@@ -112,12 +98,7 @@ KHALA_KEYS = {
     "socket": "SOCKET",
     "db_dir": "DB_DIR",
     "node_socket_dir": "NODE_SOCKET_DIR",
-    "socket_mode": "SOCKET_MODE",
     "socket_dir": "SOCKET_DIR",
-    "socket_group": "SOCKET_GROUP",
-    "node_socket_mode": "NODE_SOCKET_MODE",
-    "node_socket_group": "NODE_SOCKET_GROUP",
-    "node_socket_dir_mode": "NODE_SOCKET_DIR_MODE",
     "retries": "RETRIES",
 }
 KHALA_SPECIAL = {"a2a"}
@@ -199,20 +180,6 @@ def render_env(data, uid_map, primary_user):
         for key, env_key in INFER_KEYS.items():
             if key in infer:
                 envs["infer"][f"IRIS_INFER__{env_key}"] = infer[key]
-        if "clients" in infer:
-            clients = infer["clients"]
-            if not isinstance(clients, list):
-                raise ConfigError("infer.clients 必须是数组")
-            clean = []
-            for index, client in enumerate(clients):
-                path = f"infer.clients[{index}]"
-                _expect_table(client, path)
-                _check_unknown(client, CLIENT_KEYS, path)
-                item = dict(client)
-                if "uids" in item:
-                    item["uids"] = _resolve_uids(item["uids"], uid_map, f"{path}.uids")
-                clean.append(item)
-            envs["infer"]["IRIS_INFER__CLIENTS"] = clean
         if "agents" in infer:
             agents = infer["agents"]
             if not isinstance(agents, list):
@@ -224,31 +191,25 @@ def render_env(data, uid_map, primary_user):
                 _check_unknown(agent, AGENT_KEYS, path)
                 clean.append(dict(agent))
             envs["infer"]["IRIS_INFER__AGENTS"] = clean
-
-    # 没写 clients 时给本机默认客户端（root、主用户、break-glass、infer 都能走 UDS）。
-    if "clients" not in _expect_table(data.get("infer", {}), "infer"):
-        envs["infer"]["IRIS_INFER__CLIENTS"] = [
-            {
-                "name": "iris",
-                "uids": [0, uid_map["primary"], uid_map["breakglass"], uid_map["infer"]],
-            }
-        ]
+        if "default_mcp" in infer:
+            default_mcp = infer["default_mcp"]
+            if not isinstance(default_mcp, list):
+                raise ConfigError("infer.default_mcp 必须是 MCP 配置数组")
+            clean = []
+            for index, mcp in enumerate(default_mcp):
+                path = f"infer.default_mcp[{index}]"
+                _expect_table(mcp, path)
+                clean.append(dict(mcp))
+            envs["infer"]["IRIS_INFER__DEFAULT_MCP"] = clean
 
     if "irish" in data:
         irish = _expect_table(data["irish"], "irish")
         _check_unknown(irish, {"a2a", "boxes", "host"}, "irish")
         if "a2a" in irish:
             a2a = _expect_table(irish["a2a"], "irish.a2a")
-            _check_unknown(a2a, {"socket", "sandbox", "local"}, "irish.a2a")
+            _check_unknown(a2a, {"socket"}, "irish.a2a")
             if "socket" in a2a:
                 envs["irish"]["IRIS_IRISH__A2A__SOCKET"] = a2a["socket"]
-            for side in ("sandbox", "local"):
-                if side in a2a:
-                    endpoint = _expect_table(a2a[side], f"irish.a2a.{side}")
-                    _check_unknown(endpoint, {"url", "token_env"}, f"irish.a2a.{side}")
-                    for key in ("url", "token_env"):
-                        if key in endpoint:
-                            envs["irish"][f"IRIS_IRISH__A2A__{side.upper()}__{key.upper()}"] = endpoint[key]
         if "boxes" in irish:
             boxes = _expect_table(irish["boxes"], "irish.boxes")
             _check_unknown(boxes, {"command", "socket", "tenant"}, "irish.boxes")
@@ -257,10 +218,9 @@ def render_env(data, uid_map, primary_user):
                     envs["irish"][f"IRIS_IRISH__BOXES__{key.upper()}"] = boxes[key]
         if "host" in irish:
             host = _expect_table(irish["host"], "irish.host")
-            _check_unknown(host, {"socket_dir", "command", "socket_group"}, "irish.host")
-            for key in ("socket_dir", "command", "socket_group"):
-                if key in host:
-                    envs["irish"][f"IRIS_IRISH__HOST__{key.upper()}"] = host[key]
+            _check_unknown(host, {"socket_dir"}, "irish.host")
+            if "socket_dir" in host:
+                envs["irish"]["IRIS_IRISH__HOST__SOCKET_DIR"] = host["socket_dir"]
 
     boxes = _expect_table(data.get("boxes", {}), "boxes")
     _check_unknown(boxes, set(BOXES_KEYS) | {"shell", "tenants"}, "boxes")
@@ -318,14 +278,9 @@ def render_env(data, uid_map, primary_user):
                 envs["khala"][f"IRIS_KHALA__{env_key}"] = khala[key]
         if "a2a" in khala:
             a2a = _expect_table(khala["a2a"], "khala.a2a")
-            _check_unknown(
-                a2a,
-                {"card_url", "socket", "bearer_token_env", "bearer_token_file"},
-                "khala.a2a",
-            )
-            for key in ("card_url", "socket", "bearer_token_env", "bearer_token_file"):
-                if key in a2a:
-                    envs["khala"][f"IRIS_KHALA__A2A__{key.upper()}"] = a2a[key]
+            _check_unknown(a2a, {"socket"}, "khala.a2a")
+            if "socket" in a2a:
+                envs["khala"]["IRIS_KHALA__A2A__SOCKET"] = a2a["socket"]
 
     return envs
 

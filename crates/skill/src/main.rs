@@ -91,12 +91,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let write_socket = daemon::write_socket_path(&read_socket);
             let dangerous_socket = daemon::dangerous_socket_path(&read_socket);
             let options = daemon::SocketOptions {
-                mode: config.socket_mode_bits(),
-                group: if config.socket_group.trim().is_empty() {
-                    None
-                } else {
-                    Some(skill::config::resolve_group(&config.socket_group)?)
-                },
+                mode: 0o660,
+                group: None,
             };
             let read_only = config.read_only;
             let dangerous = config.dangerous;

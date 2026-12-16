@@ -85,7 +85,7 @@ impl IrisInput {
                     .expect("刚确认本机 MCP 已启动")
                     .socket_path()
                     .to_path_buf();
-                chat::local_mcp(&self.config.host, &socket)
+                chat::local_mcp(&socket)
                     .map(|mcp| vec![mcp])
                     .map_err(|error| error.to_string())
             }

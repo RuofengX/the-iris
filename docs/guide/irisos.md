@@ -16,6 +16,6 @@ irisOS 基于 Fedora bootc 45：服务二进制放 `/usr/bin`，由 systemd 把�
 
 当前状态：
 
-- 工作区的六个 crate（`core`、`infer`、`irish`、`khala`、`skill`、`boxes`）已实现，不是空桩；配置走环境变量。
+- 工作区的六个 crate（`core`、`infer`、`irish`、`khala`、`skill`、`boxes`）已实现，不是空桩；配置来自 `irisos.toml`，由 provision 渲染成 systemd drop-in；crate 仍只读环境变量。
 - 部署文件做过静态校验；用 Fedora Cloud 45 镜像在 libvirt VM 里跑过 `provision.sh`，`iris-infer` 与三个用户服务 active，`irish -c` 可用；用真实模型端点跑通本机 A2A 推理链路。
 - **bootc 镜像本身尚未实际启动验证**（构建与 lint 已在容器里做过，bootc-image-builder 在当前环境跑不了）；rootless Podman 的 boxes 沙箱、SELinux、SSH 交互与 scp/sftp 也尚未上机验证。详见 [`irisos/README.md`](../../irisos/README.md) 的「校验与未验证项」。

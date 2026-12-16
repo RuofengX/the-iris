@@ -48,6 +48,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use std::path::PathBuf;
+
 use ::a2a::{A2AError, Message, Part, PartContent, Role, TaskState};
 use a2a_client::{A2AClient, Transport};
 use base64::Engine;
@@ -63,7 +65,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::a2a::{self, Call, Reply, client_from_card, state_name};
+use crate::a2a::{self, Call, Reply, client_from_card, client_from_card_over_socket, state_name};
 use crate::infer::{Cancel, TaskScope};
 use crate::protocol::META_PARENT_TASK_ID;
 
@@ -99,6 +101,7 @@ pub struct A2aCardBuilder {
     bearer: Option<String>,
     allow_self: bool,
     self_url: Option<String>,
+    socket: Option<PathBuf>,
     cancel: Option<Cancel>,
 }
 
@@ -112,6 +115,7 @@ impl A2aCardBuilder {
             bearer: None,
             allow_self: false,
             self_url: None,
+            socket: None,
             cancel: None,
         }
     }
@@ -143,6 +147,12 @@ impl A2aCardBuilder {
     /// 当前服务自身的 base URL（如 `http://127.0.0.1:8080`），用来识别自调用卡片。
     pub fn self_url(mut self, url: impl Into<String>) -> Self {
         self.self_url = Some(url.into());
+        self
+    }
+
+    /// 通过本机 Unix 套接字调用卡片指向的服务（infer 只提供 UDS）。
+    pub fn unix_socket(mut self, path: impl Into<PathBuf>) -> Self {
+        self.socket = Some(path.into());
         self
     }
 
@@ -205,8 +215,10 @@ impl A2aCardBuilder {
 
         let name = ToolName::new(self.tool_name())
             .map_err(|_| A2aToolError::Client(A2AError::internal("empty tool name")))?;
-        let client: Arc<A2AClient<Box<dyn Transport>>> =
-            Arc::new(client_from_card(&self.card, self.bearer.as_deref()).await?);
+        let client: Arc<A2AClient<Box<dyn Transport>>> = Arc::new(match &self.socket {
+            Some(socket) => client_from_card_over_socket(&self.card, socket).await?,
+            None => client_from_card(&self.card, self.bearer.as_deref()).await?,
+        });
         let streams = self.card.capabilities.streaming == Some(true);
         let description = tool_description(&self.card, is_self);
         let parameters = args_schema::<Args>();

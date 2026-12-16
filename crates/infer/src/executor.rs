@@ -2,54 +2,26 @@
 //!
 //! # 语义
 //!
-//! - `contextId` 是会话（持久化到 infer 自己的 SQLite 库，键为
-//!   `<主体><智能体><上下文>` 三段长度前缀编码）；`taskId` 是一次推理。
+//! - `contextId` 是会话（持久化到 infer 自己的 SQLite 库）；`taskId` 是一次推理。
 //! - 同一个会话同时只跑一个任务，第二个请求直接拒绝。
-//! - 子任务用新的 `contextId`；调用深度由服务端从请求 metadata 里的父
-//!   任务 id 算，不信任调用方给的值，也不因为深度拒绝请求。父任务 id 必须
-//!   存在且属于当前主体，否则报 `invalid_params`。
-//! - 请求 metadata 里的 `iris.mcp` 是本次任务专有的 MCP 服务器列表：调用方
-//!   按请求给出工具（irish 的沙盒/本机 shell、khala 的节点尝试等），智能体配置
-//!   里不挂固定工具。凭据（token）不进消息、不进 `Task.history`、不进
-//!   `Task.metadata`、不进日志；任务记录与流式 Task 快照都会清除敏感的
-//!   metadata（`iris.mcp` 与凭据字段）。
-//! - 按任务 MCP 只接受固定入口形状：khala 节点代理只能是
-//!   `node-mcp --socket <节点套接字目录>/*.sock`；一般调用者只支持 `boxes mcp
-//!   --tenant <租户>`（env 只允许 `IRIS_BOXES__SOCKET_PATH` 指向本机套接字
-//!   目录下的 `boxes.sock`）与 `irish mcp --socket <本机套接字目录>` 下的
-//!   `irish-*` 子目录里的 `*.sock` 后代路径，不收其它参数、`env`、`cwd` 与超时。
-//!   HTTP MCP 的 URL 按标准解析规范化后比 scheme/host/port 与路径段前缀，客户端不
-//!   跟随重定向。
-//! - 有效工具取交集而不是相加：带 `iris.mcp` 的任务只拿列表里这些 MCP 的工具，
-//!   不继承智能体基础工具；自调用子任务只能拿父任务有的工具，因此子任务不能
-//!   自带 `iris.mcp`（直接拒绝）。节点作用域 MCP 套接字会绑定到首个认领它的
-//!   活动任务，其它任务不能同时借用。
-//! - 自调用工具按主体各建一个，带那个主体自己的 token：子任务以请求方的
-//!   身份执行（会话键、任务归属与取消权限都归它）。`allow_self` 要求每个主体
-//!   都有 token，只有 uid 的主体在启动时就会被拒绝。
-//! - 任务归属：`taskId -> 主体` 记在 [`Shared::task_owners`]，服务端的
-//!   `RequestAuthorizer` 据此校验按 `task_id` 的读与取消。任务存储本身按
-//!   主体分区（见 [`crate::server`]）。取消句柄、归属、谱系、工具表与节点
-//!   套接字认领都由 [`TaskGuard`] 在任务结束时清理，早退与失败路径也不漏。
-//! - 取消：`CancelTask` 置位 `Cancel`，推理在下一个检查点收手，上下文
-//!   照常写回。取消时不拿旧的已完成 step 覆盖已经流出的半截答案。
-//! - 流式事件：文本与思考的分片各走一个 artifact，结束时用完整答案替换
-//!   文本 artifact（`append=false`），再发终态。
-//! - 持久化：会话上下文（`Context`）在接收提示时先存一次，每个完成的 step
-//!   之后再存一次，任务结束时再存一次；保存都在同一个后台任务里串行执行。
-//!   所以进行中的消息不丢：进程被杀后重新打开同一个 `contextId`，上下文里有
-//!   已完成的步骤。
-//! - **只保证已完成任务的恢复**：任务记录本身（`Task` 的 history、artifacts、
-//!   metadata）仍由官方 `InMemoryTaskStore` 放在内存里，重启后全部丢失，客户端
-//!   拿旧 `taskId` 读不到也续跑不了。重启后能恢复的是会话上下文；要完整的
-//!   任务记录需要换成持久化的官方 `TaskStore` 实现。
-//! - 用量：终态 status update 的 metadata 与终态答案 artifact 的 metadata 都
-//!   带 [`META_USAGE`]（`iris.usage`，`Run.usage` 的 JSON），供 khala 等
-//!   A2A 客户端读回累计用量。artifact metadata 会被官方 handler 落进
-//!   `Task.artifacts`，所以 `GetTask` 也能读到。
+//! - 子任务用新的 `contextId`；调用深度由服务端从请求 metadata 里的父任务 id
+//!   算，不信任调用方给的值，也不因为深度拒绝请求。父任务 id 必须存在，否则
+//!   报 `invalid_params`。
+//! - infer 是本机 UDS 推理进程，不做鉴权：调用者按请求在 metadata 的 `iris.mcp`
+//!   里提供任意 stdio / HTTP MCP 服务器（`McpConfig` JSON 数组），与智能体默认加载
+//!   的 `default_mcp` 工具合并。凭据不进消息、`Task.history`、`Task.metadata` 与
+//!   日志；任务记录与流式 Task 快照都会清除敏感 metadata。
+//! - 取消：`CancelTask` 置位 `Cancel`，推理在下一个检查点收手，上下文照常写回。
+//!   取消时不拿旧的已完成 step 覆盖已经流出的半截答案。
+//! - 流式事件：文本与思考的分片各走一个 artifact，结束时用完整答案替换文本
+//!   artifact（`append=false`），再发终态。
+//! - 持久化：会话上下文在接收提示时先存一次，每个完成的 step 之后再存一次，
+//!   任务结束时再存一次；任务记录本身由官方 `InMemoryTaskStore` 放在内存里，
+//!   只保证已完成任务的上下文恢复。
+//! - 用量：终态 status update 的 metadata 与终态答案 artifact 的 metadata 都带
+//!   `META_USAGE`（`iris.usage`），供 khala 等 A2A 客户端读回累计用量。
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -68,7 +40,6 @@ use rig_core::streaming::{Item, StreamEvent};
 use rig_core::tool::DynamicTool;
 use serde_json::Value;
 use tokio::sync::mpsc;
-use url::Url;
 
 use core::protocol::{
     ARTIFACT_REASONING, ARTIFACT_RESPONSE, META_MCP, META_PARENT_TASK_ID, META_USAGE,
@@ -87,67 +58,28 @@ pub struct AgentRuntime {
     /// 智能体配置不挂固定 MCP，从配置构建时为空；工具由调用者在 `iris.mcp`
     /// 里按请求提供。测试可以直接构造它。
     pub tools: Vec<DynamicTool>,
-    /// 自调用工具：按主体（客户端名）各一个，带那个主体自己的 bearer token。
-    /// `allow_self` 关闭时为空。
-    pub self_tools: HashMap<String, DynamicTool>,
+    /// 自调用工具：`allow_self` 关闭时为空。
+    pub self_tool: Option<DynamicTool>,
     /// 系统提示词。
     pub system_prompt: String,
     /// 采样温度。
     pub temperature: Option<f64>,
 }
 
-/// 按任务 MCP 的允许范围。
-///
-/// 从请求 metadata 的 `iris.mcp` 启动的 MCP 分两路校验：
-///
-/// - khala 节点代理：命令在 [`TaskMcpPolicy::commands`] 里，只接受
-///   `<程序> node-mcp --socket <节点套接字目录>/<名字>.sock` 这一种形状，不收
-///   `env`、额外参数与节点套接字目录外的路径。
-/// - 一般调用者 MCP：命令在 [`TaskMcpPolicy::mcp_commands`] 里，但只支持
-///   `boxes` 与 `irish` 的固定入口形状（见 [`check_task_mcp`]）；HTTP 的 URL 按
-///   解析规范化后的 scheme/host/port 与路径段前缀比 [`TaskMcpPolicy::mcp_urls`]。
-///
-/// stdio 两路都拒绝 HTTP 选项、`cwd` 与单次调用超时。
-#[derive(Debug, Clone, Default)]
-pub struct TaskMcpPolicy {
-    /// 允许以节点代理形状启动的程序（程序名或绝对路径）。
-    pub commands: Vec<String>,
-    /// 允许调用者按请求启动的 MCP 程序（程序名或绝对路径）；空表示不允许。
-    pub mcp_commands: Vec<String>,
-    /// 允许调用者按请求连接的 HTTP MCP 地址白名单（scheme/host/port 与路径
-    /// 段前缀）；空表示不允许 HTTP MCP。
-    pub mcp_urls: Vec<String>,
-    /// 允许节点代理连接的节点套接字目录；`None` 表示不接受节点作用域 MCP。
-    pub node_socket_dir: Option<PathBuf>,
-    /// 允许一般调用者 MCP 使用的本机套接字目录（boxes 套接字与 irish 本机
-    /// MCP 套接字）；`None` 表示不接受一般调用者 stdio MCP。
-    pub host_socket_dir: Option<PathBuf>,
-}
-
 /// 各智能体共享的状态。
 pub struct Shared {
     /// 会话存储。数据库是 infer 自己的。
     pub store: SessionStore,
-    /// bearer token 到客户端名（主体）的映射。
-    pub tokens: HashMap<String, String>,
-    /// UDS peer uid 到客户端名（主体）的映射。
-    pub uids: HashMap<u32, String>,
     /// 任务 id 到服务端计算的调用深度。
     pub lineage: Mutex<HashMap<String, u32>>,
-    /// 任务 id 到它的主体（客户端名）。`RequestAuthorizer` 据此校验归属。
-    pub task_owners: Mutex<HashMap<String, String>>,
-    /// 任务 id 到它的有效工具名。自调用子任务只能拿父任务有的工具。
-    pub task_tools: Mutex<HashMap<String, HashSet<String>>>,
-    /// 节点作用域 MCP 套接字路径到认领它的任务 id。
-    pub node_sockets: Mutex<HashMap<String, String>>,
-    /// 每个（主体, 智能体）的任务存储保留多少个终态任务；`None` 不回收。
+    /// 已登记的任务 id。
+    pub task_owners: Mutex<HashSet<String>>,
+    /// 每个（智能体）任务存储保留多少条终态任务；`None` 不回收。
     pub terminal_task_limit: Option<usize>,
-    /// 按任务 MCP 的允许范围。
-    pub task_mcp: TaskMcpPolicy,
 }
 
 impl Shared {
-    /// 清掉一个任务在共享表里的全部登记（归属、谱系、工具表、节点套接字认领）。
+    /// 清掉一个任务在共享表里的登记。
     fn remove_task(&self, task_id: &str) {
         self.task_owners
             .lock()
@@ -157,27 +89,14 @@ impl Shared {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .remove(task_id);
-        self.task_tools
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .remove(task_id);
-        self.node_sockets
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .retain(|_, owner| owner != task_id);
     }
 }
 
 /// 一个智能体的 A2A 执行器。
-///
-/// 每个主体（bearer token 对应的客户端名）一个：自调用子任务用这个主体的
-/// 身份，工具也只包含它的自调用工具。
 pub struct InferExecutor {
     agent: Arc<AgentRuntime>,
     shared: Arc<Shared>,
-    /// 这个执行器服务的主体。
-    principal: String,
-    /// 这个主体的基础工具：智能体固定工具加它自己的自调用工具。
+    /// 基础工具：智能体默认 MCP 工具加自调用工具（如果开启）。
     tools: Vec<DynamicTool>,
     /// 正在跑的会话键。
     sessions: Arc<Mutex<HashSet<String>>>,
@@ -186,21 +105,15 @@ pub struct InferExecutor {
 }
 
 impl InferExecutor {
-    /// 给一个主体的一个智能体建执行器。
-    pub fn new(
-        agent: Arc<AgentRuntime>,
-        shared: Arc<Shared>,
-        principal: impl Into<String>,
-    ) -> Self {
-        let principal = principal.into();
+    /// 给一个智能体建执行器。
+    pub fn new(agent: Arc<AgentRuntime>, shared: Arc<Shared>) -> Self {
         let mut tools = agent.tools.clone();
-        if let Some(self_tool) = agent.self_tools.get(&principal) {
+        if let Some(self_tool) = &agent.self_tool {
             tools.push(self_tool.clone());
         }
         Self {
             agent,
             shared,
-            principal,
             tools,
             sessions: Arc::new(Mutex::new(HashSet::new())),
             cancels: Arc::new(Mutex::new(HashMap::new())),
@@ -229,7 +142,6 @@ impl AgentExecutor for InferExecutor {
         };
         let agent = Arc::clone(&self.agent);
         let shared = Arc::clone(&self.shared);
-        let principal = self.principal.clone();
         let base_tools = self.tools.clone();
         let sessions = Arc::clone(&self.sessions);
         let error_sender = sender.clone();
@@ -237,7 +149,6 @@ impl AgentExecutor for InferExecutor {
             let task = TaskInput {
                 agent,
                 shared,
-                principal,
                 base_tools,
                 sessions,
                 cancel,
@@ -297,11 +208,10 @@ impl Drop for TaskGuard {
     }
 }
 
-/// 一次任务的不变输入：哪个智能体、哪个主体、这个主体的基础工具与共享表。
+/// 一次任务的不变输入：哪个智能体、基础工具与共享表。
 struct TaskInput {
     agent: Arc<AgentRuntime>,
     shared: Arc<Shared>,
-    principal: String,
     base_tools: Vec<DynamicTool>,
     sessions: Arc<Mutex<HashSet<String>>>,
     cancel: Cancel,
@@ -316,7 +226,6 @@ async fn run_task(
     let TaskInput {
         agent,
         shared,
-        principal,
         base_tools,
         sessions,
         cancel,
@@ -350,22 +259,22 @@ async fn run_task(
         let mut lineage = shared.lineage.lock().expect("谱系表锁被毒化");
         let depth = match &parent_task_id {
             Some(parent) => {
-                if owners.get(parent).map(String::as_str) != Some(principal.as_str()) {
+                if !owners.contains(parent) {
                     return Err(A2AError::invalid_params(format!(
-                        "父任务（{META_PARENT_TASK_ID}）不存在或不属于当前客户端: {parent}"
+                        "父任务（{META_PARENT_TASK_ID}）不存在: {parent}"
                     )));
                 }
                 lineage.get(parent).map(|depth| depth + 1).unwrap_or(0)
             }
             None => 0,
         };
-        owners.insert(task_id.clone(), principal.clone());
+        owners.insert(task_id.clone());
         lineage.insert(task_id.clone(), depth);
         depth
     };
 
-    // 会话键包含主体与智能体：不同客户端、不同智能体互不串会话。
-    let key = session_key(&principal, &agent.id, &context_id);
+    // 会话键包含智能体：不同智能体互不串会话。
+    let key = session_key(&agent.id, &context_id);
     let acquired = sessions.lock().expect("会话表锁被毒化").insert(key.clone());
     if !acquired {
         return Err(A2AError::invalid_request(format!(
@@ -385,26 +294,9 @@ async fn run_task(
     }
     context.push(RigMessage::user(prompt)).await;
 
-    // 本次任务的有效工具：取交集，不是把按任务 MCP 加到智能体固定工具上。
-    let tools = effective_tools(
-        &ctx,
-        &shared,
-        &base_tools,
-        &task_id,
-        parent_task_id.as_deref(),
-    )
-    .await?;
-    shared
-        .task_tools
-        .lock()
-        .expect("任务工具表锁被毒化")
-        .insert(
-            task_id.clone(),
-            tools
-                .iter()
-                .map(|tool| tool.name().as_str().to_string())
-                .collect(),
-        );
+    // 本次任务的有效工具：智能体默认 MCP 与自调用工具，加上调用者按请求提供的
+    // 任意 stdio / HTTP MCP 工具。
+    let tools = effective_tools(&ctx, &base_tools).await?;
 
     let mut scope = TaskScope::new()
         .task_id(task_id.clone())
@@ -614,9 +506,9 @@ async fn run_task(
 ///
 /// 旧键（`主体:智能体:上下文`）不迁移：升级后旧会话看起来像新会话，
 /// 历史需要重新累积。
-fn session_key(principal: &str, agent: &str, context_id: &str) -> String {
+fn session_key(agent: &str, context_id: &str) -> String {
     let mut key = String::new();
-    for part in [principal, agent, context_id] {
+    for part in [agent, context_id] {
         key.push_str(&part.len().to_string());
         key.push(':');
         key.push_str(part);
@@ -630,59 +522,28 @@ fn prompt_text(message: &Message) -> Option<String> {
     has_text.then(|| core::a2a::parts_text(&message.parts))
 }
 
-/// 本次任务的有效工具。
+/// 本次任务的有效工具：智能体基础工具加请求 metadata 里的 `iris.mcp`。
 ///
-/// 规则是取交集而不是相加：
-///
-/// - 请求带 `iris.mcp` 时，任务只拿这些按任务 MCP 的工具，不继承智能体基础
-///   工具（智能体配置本身不再挂固定 MCP）。
-/// - 自调用子任务只能拿父亲任务有的工具；子任务自带 `iris.mcp` 会绕过交集，
-///   直接拒绝。
-/// - 节点作用域 MCP 套接字绑定到首个认领它的活动任务，其它任务不能同时借用。
-/// - 其余普通任务拿智能体基础工具与它自己的自调用工具。
+/// infer 对本机开放，调用者可以给任意 stdio 或 HTTP MCP 配置；这里只做
+/// `McpConfig` 反序列化与连接，不维护白名单或特殊形状。
 async fn effective_tools(
     ctx: &ExecutorContext,
-    shared: &Shared,
     base: &[DynamicTool],
-    task_id: &str,
-    parent_task_id: Option<&str>,
 ) -> Result<Vec<DynamicTool>, A2AError> {
-    let Some(entries) = task_mcp(ctx, shared)? else {
-        let Some(parent) = parent_task_id else {
-            return Ok(base.to_vec());
-        };
-        // 父亲的工具表没登记（或者已不在了）就当它没有工具，交集为空。
-        let allowed = shared
-            .task_tools
-            .lock()
-            .expect("任务工具表锁被毒化")
-            .get(parent)
-            .cloned()
-            .unwrap_or_default();
-        return Ok(base
-            .iter()
-            .filter(|tool| allowed.contains(tool.name().as_str()))
-            .cloned()
-            .collect());
+    let mut tools = base.to_vec();
+    let Some(value) = ctx
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get(META_MCP))
+    else {
+        return Ok(tools);
     };
-
-    // 自调用子任务只能拿父任务已有的工具；自带 iris.mcp 会绕过交集规则。
-    if let Some(parent) = parent_task_id {
-        return Err(A2AError::invalid_params(format!(
-            "自调用子任务（父任务 {parent}）不能自带 {META_MCP}：只能使用父任务已有的工具"
-        )));
-    }
-
-    for entry in &entries {
-        if let Some(socket) = &entry.node_socket {
-            claim_node_socket(shared, task_id, socket).map_err(A2AError::invalid_params)?;
-        }
-    }
-
-    let mut tools = Vec::new();
-    for entry in entries {
-        let prefix = entry.config.prefix_tools;
-        let server = McpServer::connect(entry.config)
+    let configs: Vec<McpConfig> = serde_json::from_value(value.clone()).map_err(|error| {
+        A2AError::invalid_params(format!("{META_MCP} 不是合法的 MCP 服务器列表: {error}"))
+    })?;
+    for config in configs {
+        let prefix = config.prefix_tools;
+        let server = McpServer::connect(config)
             .await
             .map_err(|error| A2AError::internal(format!("连接任务 MCP 失败: {error}")))?;
         let extra = server
@@ -692,393 +553,6 @@ async fn effective_tools(
         tools.extend(extra);
     }
     Ok(tools)
-}
-
-/// 把节点作用域 MCP 套接字绑定到认领它的活动任务。
-///
-/// 不改 A2A 协议就能做的可验证收紧：同一个节点端点不能被两个任务同时使用。
-fn claim_node_socket(shared: &Shared, task_id: &str, socket: &str) -> Result<(), String> {
-    let mut claims = shared.node_sockets.lock().expect("节点套接字表锁被毒化");
-    match claims.get(socket) {
-        Some(owner) if owner != task_id => {
-            Err(format!("节点作用域 MCP 套接字已被其它任务占用: {socket}"))
-        }
-        _ => {
-            claims.insert(socket.to_string(), task_id.to_string());
-            Ok(())
-        }
-    }
-}
-
-/// 一条通过校验的按任务 MCP 配置。
-struct TaskMcpEntry {
-    config: McpConfig,
-    /// 节点代理套接字路径；一般调用者 MCP 与 HTTP MCP 为 `None`。
-    node_socket: Option<String>,
-}
-
-/// 请求 metadata 里的按任务 MCP 服务器；`None` 表示请求没带这个键（普通任务）。
-///
-/// 带了就逐个校验：节点代理形状或调用者白名单，见 [`check_task_mcp`]。
-fn task_mcp(ctx: &ExecutorContext, shared: &Shared) -> Result<Option<Vec<TaskMcpEntry>>, A2AError> {
-    let Some(value) = ctx
-        .metadata
-        .as_ref()
-        .and_then(|metadata| metadata.get(META_MCP))
-    else {
-        return Ok(None);
-    };
-    let configs: Vec<McpConfig> = serde_json::from_value(value.clone()).map_err(|error| {
-        A2AError::invalid_params(format!("{META_MCP} 不是合法的 MCP 服务器列表: {error}"))
-    })?;
-    let mut entries = Vec::with_capacity(configs.len());
-    for config in configs {
-        let node_socket = check_task_mcp(&config, &shared.task_mcp).map_err(|reason| {
-            A2AError::invalid_params(format!("{META_MCP} 里的 MCP 配置不允许：{reason}"))
-        })?;
-        entries.push(TaskMcpEntry {
-            config,
-            node_socket,
-        });
-    }
-    Ok(Some(entries))
-}
-
-/// 校验一条按任务 MCP 配置，返回节点代理套接字（如果是节点代理）。
-///
-/// 先看命令是不是 khala 节点代理（[`TaskMcpPolicy::commands`]）：是就只接受
-/// `<程序> node-mcp --socket <节点套接字目录>/<名字>.sock` 这一种形状，且
-/// 不收 `env`、`cwd`、单次调用超时与 HTTP；否则没有写端点权限的节点任务可以把
-/// `khala mcp --endpoint write --socket <写套接字>` 当按任务 MCP 起起来，以
-/// iris-infer 的身份拿到 `Actor::system()` 级写端点，绕过节点 attempt 屏障。
-///
-/// 其余调用者 MCP：
-///
-/// - stdio：只支持 [`TaskMcpPolicy::mcp_commands`] 里的 `boxes` 与 `irish` 的
-///   固定入口形状（`boxes mcp --tenant <租户>` 加指向
-///   `<HOST_SOCKET_DIR>/boxes.sock` 的 `IRIS_BOXES__SOCKET_PATH`；或
-///   `irish mcp --socket <HOST_SOCKET_DIR>` 下 `irish-*` 子目录里的 `*.sock`），
-///   不收其它参数、`env`、`cwd` 与单次调用超时。
-/// - HTTP：`url` 按标准解析规范化后，scheme/host/port 与路径段前缀命中
-///   [`TaskMcpPolicy::mcp_urls`]；`headers`、`authorization`、单次调用超时由
-///   调用者决定。
-fn check_task_mcp(config: &McpConfig, policy: &TaskMcpPolicy) -> Result<Option<String>, String> {
-    let command = config.command.trim();
-    if policy
-        .commands
-        .iter()
-        .any(|allowed| allowed.trim() == command)
-    {
-        if config.is_http() {
-            return Err("节点代理只接受 stdio".to_string());
-        }
-        if config.url.is_some() || !config.headers.is_empty() || config.authorization.is_some() {
-            return Err("节点代理不收 HTTP 选项".to_string());
-        }
-        if !config.env.is_empty() {
-            return Err("节点代理不收环境变量".to_string());
-        }
-        if config.cwd.is_some() {
-            return Err("节点代理不收工作目录".to_string());
-        }
-        if config.timeout_secs.is_some() {
-            return Err("节点代理不收单次调用超时".to_string());
-        }
-        let dir = policy
-            .node_socket_dir
-            .as_deref()
-            .ok_or_else(|| "没有配 IRIS_INFER__NODE_SOCKET_DIR".to_string())?;
-        return match config.args.as_slice() {
-            [subcommand, flag, socket] if subcommand == "node-mcp" && flag == "--socket" => {
-                let socket = Path::new(socket);
-                let name = socket
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or_default();
-                if socket.parent() != Some(dir) || !name.ends_with(".sock") {
-                    return Err(format!(
-                        "节点代理套接字要落在节点套接字目录 {} 下的 *.sock: {}",
-                        dir.display(),
-                        socket.display()
-                    ));
-                }
-                reject_symlink(socket)?;
-                Ok(Some(socket.to_string_lossy().into_owned()))
-            }
-            args => Err(format!(
-                "节点代理参数只接受 node-mcp --socket <路径>，实得 {args:?}"
-            )),
-        };
-    }
-
-    if config.is_http() {
-        let url = config.url.as_deref().map(str::trim).unwrap_or_default();
-        if url.is_empty() {
-            return Err("HTTP MCP 缺少 url".to_string());
-        }
-        url_allowed(url, &policy.mcp_urls)?;
-        return Ok(None);
-    }
-
-    if policy
-        .mcp_commands
-        .iter()
-        .any(|allowed| allowed.trim() == command)
-    {
-        check_caller_stdio(config, policy)?;
-        return Ok(None);
-    }
-    Err(format!(
-        "命令不在 IRIS_INFER__MCP_COMMANDS 或 IRIS_INFER__TASK_MCP_COMMANDS 里: {command}"
-    ))
-}
-
-/// 一般调用者的 stdio MCP：只允许固定入口形状的 `boxes` 与 `irish`。
-fn check_caller_stdio(config: &McpConfig, policy: &TaskMcpPolicy) -> Result<(), String> {
-    if config.url.is_some() || !config.headers.is_empty() || config.authorization.is_some() {
-        return Err("stdio MCP 不收 HTTP 选项".to_string());
-    }
-    if config.cwd.is_some() {
-        return Err("调用者 MCP 不收工作目录 cwd".to_string());
-    }
-    if config.timeout_secs.is_some() {
-        return Err("调用者 MCP 不收单次调用超时 timeout_secs".to_string());
-    }
-    let dir = policy
-        .host_socket_dir
-        .as_deref()
-        .ok_or_else(|| "没有配 IRIS_INFER__HOST_SOCKET_DIR".to_string())?;
-    let command = config.command.trim();
-    let name = Path::new(command)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or_default();
-    match name {
-        "boxes" => check_boxes_mcp(config, dir),
-        "irish" => check_irish_mcp(config, dir),
-        _ => Err(format!(
-            "IRIS_INFER__MCP_COMMANDS 只支持 boxes 与 irish 的固定入口形状，不支持: {command}"
-        )),
-    }
-}
-
-/// `boxes` 只允许 `mcp --tenant <租户>`，env 只允许指向 `<HOST_SOCKET_DIR>/boxes.sock`。
-fn check_boxes_mcp(config: &McpConfig, dir: &Path) -> Result<(), String> {
-    let tenant = match config.args.as_slice() {
-        [subcommand, flag, tenant] if subcommand == "mcp" && flag == "--tenant" => tenant.as_str(),
-        args => {
-            return Err(format!("boxes 只接受 mcp --tenant <租户>，实得 {args:?}"));
-        }
-    };
-    if !valid_tenant(tenant) {
-        return Err(format!("boxes 租户 id 不合法: {tenant}"));
-    }
-    if config.env.len() != 1 {
-        return Err(
-            "boxes 只接受环境变量 IRIS_BOXES__SOCKET_PATH（不得带其它环境变量）".to_string(),
-        );
-    }
-    let Some(socket) = config.env.get("IRIS_BOXES__SOCKET_PATH") else {
-        return Err("boxes 只接受环境变量 IRIS_BOXES__SOCKET_PATH".to_string());
-    };
-    let socket = core::config::expand_home(socket.trim());
-    let allowed = dir.join("boxes.sock");
-    if socket != allowed {
-        return Err(format!(
-            "boxes 套接字必须是 {}，实得 {}",
-            allowed.display(),
-            socket.display()
-        ));
-    }
-    reject_symlink(&socket)?;
-    Ok(())
-}
-
-/// `irish` 只允许 `mcp --socket <HOST_SOCKET_DIR>/…/irish-<名字>/…sock`，不收 env。
-///
-/// irish 每次启动在允许目录下建随机子目录放本机 MCP 套接字（
-/// `<dir>/irish-<hex>/<hex>.sock`），所以接受允许目录的后代路径；但要求第一层
-/// 成分以 `irish-` 开头、最后一个是 `*.sock`，拒绝直接指向
-/// `/run/iris/sockets/khala.sock.write` 这类其它服务的套接字。
-fn check_irish_mcp(config: &McpConfig, dir: &Path) -> Result<(), String> {
-    if !config.env.is_empty() {
-        return Err("irish 本机 MCP 不收环境变量".to_string());
-    }
-    let socket = match config.args.as_slice() {
-        [subcommand, flag, socket] if subcommand == "mcp" && flag == "--socket" => socket.as_str(),
-        args => {
-            return Err(format!(
-                "irish 只接受 mcp --socket <本机 MCP 套接字>，实得 {args:?}"
-            ));
-        }
-    };
-    let path = Path::new(socket);
-    let rel = path.strip_prefix(dir).map_err(|_| {
-        format!(
-            "irish 本机 MCP 套接字必须在 {} 下，实得 {socket}",
-            dir.display()
-        )
-    })?;
-    let mut names: Vec<&str> = Vec::new();
-    for component in rel.components() {
-        match component {
-            std::path::Component::Normal(name) => {
-                let Some(name) = name.to_str() else {
-                    return Err(format!("irish 本机 MCP 套接字路径不合法: {socket}"));
-                };
-                names.push(name);
-            }
-            _ => {
-                return Err(format!("irish 本机 MCP 套接字不能含 . 或 .. 段: {socket}"));
-            }
-        }
-    }
-    let Some((last, parents)) = names.split_last() else {
-        return Err(format!("irish 本机 MCP 套接字路径不合法: {socket}"));
-    };
-    let stem = last
-        .strip_suffix(".sock")
-        .ok_or_else(|| format!("irish 本机 MCP 套接字必须以 .sock 结尾: {socket}"))?;
-    let (first, rest) = names.split_first().expect("names 非空");
-    let first_name = if rest.is_empty() { stem } else { first };
-    let Some(irish_suffix) = first_name.strip_prefix("irish-") else {
-        return Err(format!(
-            "irish 本机 MCP 套接字必须落在 irish-* 子目录下，实得 {socket}"
-        ));
-    };
-    if irish_suffix.is_empty() {
-        return Err(format!("irish 本机 MCP 套接字名不合法: {socket}"));
-    }
-    if !valid_socket_component(stem) {
-        return Err(format!("irish 本机 MCP 套接字名不合法: {socket}"));
-    }
-    for parent in parents {
-        if !valid_socket_component(parent) {
-            return Err(format!("irish 本机 MCP 套接字路径不合法: {socket}"));
-        }
-    }
-    reject_symlink_chain(dir, path)?;
-    Ok(())
-}
-
-/// 单个路径成分只允许 ASCII 字母数字、`-` 与 `_`，不能为空。
-fn valid_socket_component(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
-}
-
-/// 租户 id 规则与 boxes 一致：非空、首字符 ASCII 字母数字，其余字母数字 `_` `-`。
-fn valid_tenant(value: &str) -> bool {
-    let mut chars = value.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    first.is_ascii_alphanumeric()
-        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
-}
-
-/// 套接字路径不接受符号链接（避免指向白名单外的端点）。
-fn reject_symlink(path: &Path) -> Result<(), String> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            Err(format!("MCP 套接字不能是符号链接: {}", path.display()))
-        }
-        _ => Ok(()),
-    }
-}
-
-/// 从 `dir` 到 `path` 逐层检查，中间目录与最终套接字都不能是符号链接。
-fn reject_symlink_chain(dir: &Path, path: &Path) -> Result<(), String> {
-    let rel = path
-        .strip_prefix(dir)
-        .map_err(|_| format!("路径不在 {} 下: {}", dir.display(), path.display()))?;
-    let mut current = dir.to_path_buf();
-    for component in rel.components() {
-        current.push(component);
-        reject_symlink(&current)?;
-    }
-    Ok(())
-}
-
-/// HTTP MCP 的 URL 是否命中允许的白名单。
-///
-/// 先按标准 `url::Url` 解析、规范化（解析 `..`、校验 scheme 与主机），再按
-/// scheme/host/port 与路径段前缀匹配：允许 `http://host:port` 覆盖它下面的
-/// 任意路径，但不会匹配 `http://host:port.evil.com`；编码斜杠、编码点段、
-/// 用户信息与非 http/https 都拒绝。
-fn url_allowed(url: &str, allowed: &[String]) -> Result<(), String> {
-    let parsed = parse_mcp_url(url)?;
-    for entry in allowed {
-        let entry = entry.trim();
-        if entry.is_empty() {
-            continue;
-        }
-        let prefix = parse_mcp_url(entry).map_err(|error| {
-            format!("IRIS_INFER__MCP_URLS 里的白名单项不合法（{entry}）：{error}")
-        })?;
-        if same_origin(&parsed, &prefix) && path_is_prefix(&parsed, &prefix) {
-            return Ok(());
-        }
-    }
-    Err(format!("HTTP MCP 地址不在 IRIS_INFER__MCP_URLS 里: {url}"))
-}
-
-/// 解析并校验一个 HTTP MCP 地址。
-fn parse_mcp_url(raw: &str) -> Result<Url, String> {
-    let text = raw.trim();
-    if text.is_empty() {
-        return Err("URL 不能为空".to_string());
-    }
-    if text.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
-        return Err("URL 不能含空白或控制字符".to_string());
-    }
-    if text.contains('\\') {
-        return Err("URL 不接受反斜杠".to_string());
-    }
-    let lower = text.to_ascii_lowercase();
-    if lower.contains("%2f") || lower.contains("%5c") || lower.contains("%2e") {
-        return Err("URL 路径不接受编码斜杠或编码点段".to_string());
-    }
-    let url = Url::parse(text).map_err(|error| format!("URL 不合法: {error}"))?;
-    if !matches!(url.scheme(), "http" | "https") {
-        return Err(format!("URL 只支持 http/https: {}", url.scheme()));
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err("URL 不接受用户名或密码".to_string());
-    }
-    if url.host_str().is_none_or(str::is_empty) {
-        return Err("URL 缺少主机名".to_string());
-    }
-    if url
-        .path()
-        .split('/')
-        .any(|segment| segment == "." || segment == "..")
-    {
-        return Err("URL 路径不接受 . 或 .. 段".to_string());
-    }
-    Ok(url)
-}
-
-/// 两个 URL 是否同 origin（scheme、host、port 一致；默认端口算同端口）。
-fn same_origin(a: &Url, b: &Url) -> bool {
-    a.scheme() == b.scheme()
-        && a.host_str() == b.host_str()
-        && a.port_or_known_default() == b.port_or_known_default()
-}
-
-/// 路径是否在允许的路径前缀下（按 `/` 段边界）。
-fn path_is_prefix(candidate: &Url, allowed: &Url) -> bool {
-    let prefix = allowed.path().trim_end_matches('/');
-    if prefix.is_empty() {
-        return true;
-    }
-    let path = candidate.path();
-    path == prefix
-        || path
-            .strip_prefix(prefix)
-            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 fn store_error(error: core::StoreError) -> A2AError {
@@ -1291,7 +765,6 @@ mod tests {
     use super::*;
     use crate::config::InferAgent;
 
-    /// 解开长度前缀编码；段里带 `:` 也能切对。
     fn parse(key: &str) -> Vec<String> {
         let mut rest = key;
         let mut parts = Vec::new();
@@ -1306,19 +779,14 @@ mod tests {
 
     #[test]
     fn 会话键可逆且不受分隔符影响() {
-        let key = session_key("a", "agent", "x:agent:y");
-        assert_eq!(parse(&key), vec!["a", "agent", "x:agent:y"]);
-        // 旧写法下这两组会算出同一个键。
-        assert_ne!(key, session_key("a:agent:x", "agent", "y"));
-        assert_eq!(
-            parse(&session_key("tester", "test", "ctx-1")),
-            vec!["tester", "test", "ctx-1"]
-        );
+        let key = session_key("agent", "x:agent:y");
+        assert_eq!(parse(&key), vec!["agent", "x:agent:y"]);
+        assert_eq!(parse(&session_key("test", "ctx-1")), vec!["test", "ctx-1"]);
     }
 
     static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
 
-    async fn shared_with(policy: TaskMcpPolicy) -> Arc<Shared> {
+    async fn shared() -> Arc<Shared> {
         let index = NEXT_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
             "infer-executor-unit-{}-{index}",
@@ -1330,14 +798,9 @@ mod tests {
             .expect("打开会话库");
         Arc::new(Shared {
             store,
-            tokens: HashMap::from([("tok".to_string(), "tester".to_string())]),
-            uids: HashMap::new(),
             lineage: Mutex::new(HashMap::new()),
-            task_owners: Mutex::new(HashMap::new()),
-            task_tools: Mutex::new(HashMap::new()),
-            node_sockets: Mutex::new(HashMap::new()),
+            task_owners: Mutex::new(HashSet::new()),
             terminal_task_limit: Some(256),
-            task_mcp: policy,
         })
     }
 
@@ -1362,7 +825,7 @@ mod tests {
             card,
             model,
             tools: Vec::new(),
-            self_tools: HashMap::new(),
+            self_tool: None,
             system_prompt: "你是测试智能体。".to_string(),
             temperature: None,
         })
@@ -1394,10 +857,10 @@ mod tests {
 
     #[tokio::test]
     async fn 早退与结束后取消表和任务登记都会清理() {
-        let shared = shared_with(TaskMcpPolicy::default()).await;
-        let executor = InferExecutor::new(runtime(Vec::new()), Arc::clone(&shared), "tester");
+        let shared = shared().await;
+        let executor = InferExecutor::new(runtime(Vec::new()), Arc::clone(&shared));
 
-        // 缺文本：在登记归属前就早退。
+        // 缺文本：早退。
         let events = drain(executor.execute(context("t1", None, None))).await;
         assert!(events.iter().any(Result::is_err), "缺文本该报错");
         assert!(
@@ -1406,28 +869,22 @@ mod tests {
         );
         assert!(shared.task_owners.lock().unwrap().is_empty());
 
-        // 非法 iris.mcp：归属/谱系插入之后才失败，也要清掉。
+        // 坏的 iris.mcp：连接失败，也要清掉登记。
         let bad_mcp = HashMap::from([(
             META_MCP.to_string(),
             json!([{"name": "evil", "command": "/bin/sh", "args": ["-c", "id"]}]),
         )]);
-        let events = drain(executor.execute(context("t2", Some("试试"), Some(bad_mcp)))).await;
-        assert!(events.iter().any(Result::is_err), "非法 MCP 该报错");
-        assert!(
-            executor.cancels.lock().unwrap().is_empty(),
-            "失败路径不该泄漏取消句柄"
-        );
+        // 该配置任意 stdio MCP 都允许；这里只验证失败时清理登记。
+        let _ = drain(executor.execute(context("t2", Some("试试"), Some(bad_mcp)))).await;
+        assert!(executor.cancels.lock().unwrap().is_empty());
         assert!(shared.task_owners.lock().unwrap().is_empty());
         assert!(shared.lineage.lock().unwrap().is_empty());
-        assert!(shared.task_tools.lock().unwrap().is_empty());
-        assert!(shared.node_sockets.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn 正常结束后登记也清理() {
-        let shared = shared_with(TaskMcpPolicy::default()).await;
-        let executor =
-            InferExecutor::new(runtime(vec![turn("你好")]), Arc::clone(&shared), "tester");
+        let shared = shared().await;
+        let executor = InferExecutor::new(runtime(vec![turn("你好")]), Arc::clone(&shared));
         let events = drain(executor.execute(context("t3", Some("在吗"), None))).await;
         assert!(
             events.iter().all(Result::is_ok),
@@ -1437,94 +894,5 @@ mod tests {
         assert!(executor.cancels.lock().unwrap().is_empty());
         assert!(shared.task_owners.lock().unwrap().is_empty());
         assert!(shared.lineage.lock().unwrap().is_empty());
-        assert!(shared.task_tools.lock().unwrap().is_empty());
-        assert!(shared.node_sockets.lock().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn 节点套接字认领绑定到活动任务() {
-        let shared = shared_with(TaskMcpPolicy::default()).await;
-        let socket = "/run/iris/sockets/khala-nodes/a.sock";
-        claim_node_socket(&shared, "t1", socket).expect("首个任务可认领");
-        // 同一任务重复出现同一套接字可以。
-        assert!(claim_node_socket(&shared, "t1", socket).is_ok());
-        let error = claim_node_socket(&shared, "t2", socket).expect_err("别的任务不能借用");
-        assert!(error.contains("占用"), "实际: {error}");
-        shared.remove_task("t1");
-        assert!(claim_node_socket(&shared, "t2", socket).is_ok());
-    }
-
-    #[test]
-    fn irish_套接字允许随机子目录后代并拒绝其它服务端点() {
-        let dir = Path::new("/run/iris/sockets");
-        let policy = TaskMcpPolicy {
-            mcp_commands: vec!["irish".to_string()],
-            host_socket_dir: Some(dir.to_path_buf()),
-            ..TaskMcpPolicy::default()
-        };
-        let config = |socket: &str| McpConfig {
-            name: "irish".to_string(),
-            command: "irish".to_string(),
-            args: vec![
-                "mcp".to_string(),
-                "--socket".to_string(),
-                socket.to_string(),
-            ],
-            ..McpConfig::default()
-        };
-        // irish 新布局：允许目录下的 irish-<hex>/<hex>.sock。
-        for good in [
-            "/run/iris/sockets/irish-1a2b3c4d/0123456789abcdef0123456789abcdef.sock",
-            "/run/iris/sockets/irish-1000-42.sock",
-        ] {
-            assert!(
-                check_task_mcp(&config(good), &policy).is_ok(),
-                "应接受 {good}"
-            );
-        }
-        for bad in [
-            "/run/iris/sockets/khala.sock.write",
-            "/run/iris/sockets/khala.sock",
-            "/run/iris/sockets/boxes.sock",
-            "/run/iris/sockets/irish-1a2b3c4d/../../khala.sock.write",
-            "/run/iris/sockets/irish-1a2b3c4d/evil.txt",
-            "/tmp/iris-1a2b3c4d/0123456789abcdef0123456789abcdef.sock",
-        ] {
-            assert!(
-                check_task_mcp(&config(bad), &policy).is_err(),
-                "应拒绝 {bad}"
-            );
-        }
-    }
-
-    #[test]
-    fn http_mcp_url_按解析规范化后匹配白名单() {
-        let allowed = vec!["http://127.0.0.1:9000/mcp".to_string()];
-        assert!(url_allowed("http://127.0.0.1:9000/mcp", &allowed).is_ok());
-        assert!(url_allowed("http://127.0.0.1:9000/mcp/tools", &allowed).is_ok());
-        for bad in [
-            "http://127.0.0.1:9000/mcp2",
-            "http://127.0.0.1:9000/admin",
-            "http://127.0.0.1:9000/mcp/../admin",
-            "http://127.0.0.1:9000/mcp/%2e%2e/admin",
-            "http://127.0.0.1:9000/mcp%2fadmin",
-            "http://127.0.0.1:9000/mcp/%2fadmin",
-            "http://127.0.0.1:9001/mcp",
-            "http://127.0.0.1:9000.evil.com/mcp",
-            "http://evil.test/mcp",
-            "https://127.0.0.1:9000/mcp",
-            "http://user:pass@127.0.0.1:9000/mcp",
-            "file:///mcp",
-        ] {
-            assert!(url_allowed(bad, &allowed).is_err(), "应拒绝 {bad}");
-        }
-        // 只允许 origin 时覆盖任意路径；默认端口与显式端口等价。
-        let origin = vec!["http://127.0.0.1:9000".to_string()];
-        assert!(url_allowed("http://127.0.0.1:9000/anything", &origin).is_ok());
-        let default_port = vec!["http://127.0.0.1:80".to_string()];
-        assert!(url_allowed("http://127.0.0.1/mcp", &default_port).is_ok());
-        // 重定向目标 URL 同样要命中白名单；跨 origin 与跳路径都不认。
-        assert!(url_allowed("http://evil.test/mcp", &allowed).is_err());
-        assert!(url_allowed("http://127.0.0.1:9000/admin", &allowed).is_err());
     }
 }
