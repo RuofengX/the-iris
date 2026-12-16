@@ -14,14 +14,14 @@
 //! 环境变量层级用双下划线，例如：
 //! - `IRIS_PROVIDER__MODEL`
 //! - `IRIS_PROVIDERS__FAST__MODEL`
-//! - `IRIS_AGENT__MAX_STEPS`
+//! - `IRIS_AGENT__TEMPERATURE`
 //! - `IRIS_DAEMON__SOCKET_PATH`
 //! - `IRIS_STORAGE__CHATS_DIR`
 //!
 //! 内核启动参数用 `irisos.` 前缀，`.` 分隔配置路径，例如
 //! `irisos.provider.model=deepseek-chat` 映射到 `provider.model`；
 //! `irisos.providers.fast.model=...` 映射到 `providers.fast.model`。
-//! 只接受简单安全值字符；含 `key`/`secret`/`token` 等字样的段直接被拒绝，
+//! 只接受允许列表里的非敏感键（模型名、base_url、timeout_secs 等）；
 //! 密钥不得写进全员可读的启动参数。
 //!
 //! 模型密钥不写入配置或日志：支持 `api_key_file`、`IRIS_API_KEY_FILE`、
