@@ -7,7 +7,7 @@
 
 use std::path::PathBuf;
 
-use core::config::expand_home;
+use core::config::{expand_home, read_credential_spec};
 use serde::Deserialize;
 use thiserror::Error;
 
@@ -50,7 +50,7 @@ pub struct KhalaConfig {
     pub node_socket_dir_mode: String,
     /// A2A（infer）连接配置。
     pub a2a: A2aConfig,
-    /// 节点失败重试次数（总尝试次数 `retries + 1`）。
+    /// 节点失败重试次数（总尝试次数 `retries + 1`）；默认 0，不自动重试。
     pub retries: usize,
 }
 
@@ -67,7 +67,7 @@ impl Default for KhalaConfig {
             node_socket_group: String::new(),
             node_socket_dir_mode: "0700".to_string(),
             a2a: A2aConfig::default(),
-            retries: 3,
+            retries: 0,
         }
     }
 }
@@ -79,41 +79,27 @@ pub struct A2aConfig {
     /// infer 的 AgentCard 地址。可以写 base URL（如 `http://127.0.0.1:8080`），
     /// 也可以写完整的 `.../.well-known/agent-card.json`。
     pub card_url: String,
-    /// 直接写在配置里的 Bearer 凭据（不推荐；优先用环境变量或文件）。
-    #[serde(deserialize_with = "deserialize_text")]
-    pub bearer_token: String,
     /// Bearer 凭据所在的环境变量名；留空或变量名为空表示不读环境变量。
     pub bearer_token_env: String,
-    /// Bearer 凭据文件路径（支持 `~`）；留空表示不读文件。
+    /// Bearer 凭据文件路径或 systemd 凭证名（带分隔符的按路径读并展开 `~`，
+    /// 裸名字在 `$CREDENTIALS_DIRECTORY` 下找）；留空表示不读文件。
     pub bearer_token_file: String,
 }
 
 impl A2aConfig {
-    /// 生效的 Bearer 凭据。优先级：文件 > 环境变量 > 配置里的明文字段。
+    /// 生效的 Bearer 凭据。优先级：文件/凭证 > 环境变量。
     /// 空内容自动跳过；都为空时返回 `None`（不发 Authorization 头）。
     pub fn bearer(&self) -> Option<String> {
-        let file = self.bearer_token_file.trim();
-        if !file.is_empty() {
-            let path = expand_home(file);
-            if let Ok(text) = std::fs::read_to_string(path)
-                && !text.trim().is_empty()
-            {
-                return Some(text.trim().to_string());
+        read_credential_spec(&self.bearer_token_file).or_else(|| {
+            let name = self.bearer_token_env.trim();
+            if name.is_empty() {
+                return None;
             }
-        }
-        let env = self.bearer_token_env.trim();
-        if !env.is_empty()
-            && let Ok(value) = std::env::var(env)
-            && !value.trim().is_empty()
-        {
-            return Some(value.trim().to_string());
-        }
-        let direct = self.bearer_token.trim();
-        if direct.is_empty() {
-            None
-        } else {
-            Some(direct.to_string())
-        }
+            std::env::var(name).ok().and_then(|value| {
+                let value = value.trim();
+                (!value.is_empty()).then(|| value.to_string())
+            })
+        })
     }
 }
 
@@ -248,38 +234,9 @@ pub fn resolve_group(name: &str) -> Result<u32, ConfigError> {
     if let Ok(gid) = name.parse::<u32>() {
         return Ok(gid);
     }
-    let c_name = std::ffi::CString::new(name)
-        .map_err(|_| ConfigError("socket_group 含 NUL 字符".to_string()))?;
-    let mut buffer_size: usize = 16 * 1024;
-    loop {
-        let mut group: libc::group = unsafe { std::mem::zeroed() };
-        let mut buffer = vec![0u8; buffer_size];
-        let mut result: *mut libc::group = std::ptr::null_mut();
-        // SAFETY: 传入的缓冲区与 group 结构有效；getgrnam_r 写入它们。
-        let code = unsafe {
-            libc::getgrnam_r(
-                c_name.as_ptr(),
-                &mut group,
-                buffer.as_mut_ptr().cast(),
-                buffer.len(),
-                &mut result,
-            )
-        };
-        if code == libc::ERANGE && buffer_size < 1024 * 1024 {
-            buffer_size *= 2;
-            continue;
-        }
-        if code != 0 {
-            return Err(ConfigError(format!(
-                "解析 socket_group `{name}` 失败: {}",
-                std::io::Error::from_raw_os_error(code)
-            )));
-        }
-        if result.is_null() {
-            return Err(ConfigError(format!("socket_group 不存在: {name}")));
-        }
-        return Ok(group.gr_gid);
-    }
+    uzers::get_group_by_name(name)
+        .map(|group| group.gid())
+        .ok_or_else(|| ConfigError(format!("socket_group 不存在或无法解析: {name}")))
 }
 
 #[cfg(test)]
@@ -301,7 +258,10 @@ mod tests {
         "IRIS_KHALA__NODE_SOCKET_DIR_MODE",
         "IRIS_KHALA__A2A__CARD_URL",
         "IRIS_KHALA__A2A__BEARER_TOKEN_ENV",
+        "IRIS_KHALA__A2A__BEARER_TOKEN_FILE",
         "IRIS_KHALA__RETRIES",
+        "CREDENTIALS_DIRECTORY",
+        "IRIS_TEST_KHALA_TOKEN",
     ];
 
     fn clear() {
@@ -324,7 +284,7 @@ mod tests {
         assert_eq!(config.node_socket_dir_mode, "0700");
         assert_eq!(config.socket_mode_bits(), 0o660);
         assert_eq!(config.node_socket_mode_bits(), 0o660);
-        assert_eq!(config.retries, 3);
+        assert_eq!(config.retries, 0);
         assert_eq!(
             config.control_socket_path(),
             expand_home("~/.agents/khala.sock")
@@ -387,5 +347,40 @@ mod tests {
         let result = KhalaConfig::load();
         clear();
         assert!(result.is_err(), "非法权限应当报配置错");
+    }
+
+    #[test]
+    fn 凭据支持凭证目录裸名与文件优先() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        clear();
+        let dir = std::env::temp_dir().join(format!("khala-cred-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a2a-token"), "文件凭据\n").unwrap();
+        std::fs::write(dir.join("a2a-file"), "路径凭据\n").unwrap();
+        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+        unsafe {
+            std::env::set_var("CREDENTIALS_DIRECTORY", &dir);
+            std::env::set_var("IRIS_TEST_KHALA_TOKEN", "环境凭据");
+        }
+        let mut config = KhalaConfig::load().unwrap();
+        config.a2a.bearer_token_env = "IRIS_TEST_KHALA_TOKEN".to_string();
+        config.a2a.bearer_token_file = "a2a-file".to_string();
+        assert_eq!(config.a2a.bearer().as_deref(), Some("路径凭据"));
+        config.a2a.bearer_token_file = "a2a-token".to_string();
+        assert_eq!(config.a2a.bearer().as_deref(), Some("文件凭据"));
+        config.a2a.bearer_token_file = "missing".to_string();
+        assert_eq!(config.a2a.bearer().as_deref(), Some("环境凭据"));
+        config.a2a.bearer_token_env.clear();
+        assert_eq!(config.a2a.bearer(), None);
+        clear();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 组名解析支持数字与系统组() {
+        assert_eq!(resolve_group("1234").unwrap(), 1234);
+        assert_eq!(resolve_group("0").unwrap(), 0);
+        assert!(resolve_group("khala-不存在的组").is_err());
+        assert!(resolve_group("  ").is_err());
     }
 }

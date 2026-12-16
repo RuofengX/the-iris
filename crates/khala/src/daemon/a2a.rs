@@ -10,18 +10,18 @@
 //! - 把 `core::a2a::Reply` 的终态映射成 [`DispatchOutcome`]；
 //! - 从远端终态 metadata 的 `iris.usage` 读回用量。
 //!
-//! 用量：infer 在终态 status update、Task 与答案 artifact 的 metadata 都写
-//! `iris.usage`（rig `Usage` 的 JSON）；缺键或解析失败就当作用量未上报（默认值），
-//! 不把一次成功调用变成失败。
+//! 用量：khala 从终态 status update、Task 快照与 artifact 的 metadata 读
+//! `iris.usage`（rig `Usage` 的 JSON）；其中 infer 写在终态 status update 与答案
+//! artifact 的 metadata 里，普通任务快照没有这个键。缺键或解析失败就当作用量
+//! 未上报（默认值），不把一次成功调用变成失败。
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use ::a2a::{AgentCard, Message, Part, Role as A2aRole, StreamResponse, Task, TaskState};
 use a2a_client::agent_card::AgentCardResolver;
-use a2a_client::auth::AuthInterceptor;
-use a2a_client::{A2AClient, A2AClientFactory, Transport};
-use core::a2a::{Call, CallError, Reply};
+use a2a_client::{A2AClient, Transport};
+use core::a2a::{Call, CallError, Reply, client_from_card};
 use rig_core::completion::Usage;
 use serde_json::Value;
 use tokio::sync::Mutex;
@@ -76,14 +76,9 @@ impl A2aDispatcher {
             );
         }
         let card = self.card_for(&card_url).await?;
-        let mut factory = A2AClientFactory::builder();
-        if let Some(token) = self.inner.config.bearer() {
-            factory = factory.with_interceptor(Arc::new(AuthInterceptor::bearer(token)));
-        }
+        let token = self.inner.config.bearer();
         let client: Arc<A2AClient<Box<dyn Transport>>> = Arc::new(
-            factory
-                .build()
-                .create_from_card(&card)
+            client_from_card(&card, token.as_deref())
                 .await
                 .map_err(|error| format!("建立 A2A 客户端失败：{error}"))?,
         );

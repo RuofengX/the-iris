@@ -17,7 +17,7 @@ use khala::graph::{
     Actor, Agent, DispatchOutcome, Graph, GraphError, NodeDispatcher, NodeStatus, NodeTask, Role,
     WriteOp,
 };
-use khala::store::{ExperienceQuery, Scope};
+use khala::store::{ExperienceInput, ExperienceQuery, Scope};
 use rig_core::completion::Usage;
 use rmcp::RoleClient;
 use rmcp::ServiceExt;
@@ -1413,5 +1413,54 @@ async fn 尝试序号重启后继续递增且会话_id_不泄露图_id() {
         .find(|record| record.node == "b")
         .expect("b 应被派发");
     assert_eq!(b.attempt, 3, "重启后新尝试应为 3 而不是重计为 1");
+    app.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn 经验检索不传_limit_不截断且_limit_0_返回空() {
+    let dir = TempDir::new("explimit");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let app = App::new(base_khala(&dir.0), immediate_dispatcher(recorded))
+        .await
+        .expect("构造 App 失败");
+    for index in 0..25 {
+        app.stores()
+            .experiences
+            .write(ExperienceInput {
+                question: format!("问题 {index}"),
+                answer: format!("答案 {index}"),
+                evidence: vec![json!("tests")],
+                ..ExperienceInput::default()
+            })
+            .await
+            .unwrap();
+    }
+    let all = app
+        .stores()
+        .experiences
+        .search(ExperienceQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(all.len(), 25, "不传 limit 不截断");
+    let none = app
+        .stores()
+        .experiences
+        .search(ExperienceQuery {
+            limit: Some(0),
+            ..ExperienceQuery::default()
+        })
+        .await
+        .unwrap();
+    assert!(none.is_empty(), "limit=0 返回空列表");
+    let five = app
+        .stores()
+        .experiences
+        .search(ExperienceQuery {
+            limit: Some(5),
+            ..ExperienceQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(five.len(), 5);
     app.shutdown_all().await;
 }

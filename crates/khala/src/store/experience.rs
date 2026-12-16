@@ -184,7 +184,7 @@ pub struct ExperienceQuery {
     pub tags: Vec<String>,
     /// 适用范围过滤；空字段不限定。
     pub scope: Scope,
-    /// 返回条数上限；`None` 按 20。
+    /// 返回条数上限；`None` 不截断，`Some(0)` 返回空列表。
     pub limit: Option<usize>,
 }
 
@@ -586,7 +586,6 @@ impl ExperienceStore {
     /// 检索经验：问题/关键词 FTS + 标签 + scope 过滤 + 综合排序。
     pub async fn search(&self, query: ExperienceQuery) -> Result<Vec<Experience>, StoreError> {
         let match_expr = fts_match(&query.question);
-        let limit = query.limit.unwrap_or(20).max(1);
         let tags = query.tags.clone();
         let scope = query.scope.clone();
         let candidates = self
@@ -635,7 +634,9 @@ impl ExperienceStore {
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| right.1.updated_at.cmp(&left.1.updated_at))
         });
-        scored.truncate(limit);
+        if let Some(limit) = query.limit {
+            scored.truncate(limit);
+        }
         let ids: Vec<String> = scored
             .iter()
             .map(|(_, experience)| experience.id.clone())

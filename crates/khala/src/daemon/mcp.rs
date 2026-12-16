@@ -104,7 +104,7 @@ pub fn read_tool_definitions() -> Vec<Tool> {
         ),
         tool(
             TOOL_SEARCH_EXPERIENCES,
-            "检索经验：question 做全文检索（中文按 bigram 展开），tags 必须全部包含，scope 逐字段过滤（os/runtime/tool/version/note），按相关性、置信度、时效与反驳数综合排序。limit 默认 20。",
+            "检索经验：question 做全文检索（中文按 bigram 展开），tags 必须全部包含，scope 逐字段过滤（os/runtime/tool/version/note），按相关性、置信度、时效与反驳数综合排序。不传 limit 不截断，limit=0 返回空列表。",
             json!({
                 "question": {"type": "string", "description": "可选：问题或关键词；留空则不过滤关键词"},
                 "tags": {"type": "array", "items": {"type": "string"}, "description": "可选：必须全部包含的标签"},
@@ -119,7 +119,7 @@ pub fn read_tool_definitions() -> Vec<Tool> {
                         "note": {"type": "string"}
                     }
                 },
-                "limit": {"type": "integer", "description": "可选：最多返回条数，默认 20"}
+                "limit": {"type": "integer", "description": "可选：最多返回条数；不传不截断，0 返回空"}
             }),
             &[],
         ),

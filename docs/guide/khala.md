@@ -92,11 +92,10 @@ JSON 文本）。没有配置文件，没有 `--config`，也不读内核命令�
 | `IRIS_KHALA__NODE_SOCKET_MODE` | 节点套接字权限，默认 `0660`。 |
 | `IRIS_KHALA__NODE_SOCKET_GROUP` | 可选；节点套接字所属组。 |
 | `IRIS_KHALA__NODE_SOCKET_DIR_MODE` | 节点套接字目录权限，默认 `0700`；跨 UID 访问时可设 `0750`。 |
-| `IRIS_KHALA__RETRIES` | 节点失败后的重试次数，默认 `3`，总尝试次数为 `retries + 1`。每次尝试是新的 A2A 任务。 |
+| `IRIS_KHALA__RETRIES` | 节点失败后的重试次数，默认 `0`（不自动重试），总尝试次数为 `retries + 1`。每次尝试是新的 A2A 任务。 |
 | `IRIS_KHALA__A2A__CARD_URL` | infer 的 AgentCard 地址：base URL（会拼 `/.well-known/agent-card.json`）或完整卡片 URL；默认空。 |
-| `IRIS_KHALA__A2A__BEARER_TOKEN` | 直接写凭据明文（不推荐；优先用环境变量名或文件）。 |
 | `IRIS_KHALA__A2A__BEARER_TOKEN_ENV` | 从哪个环境变量读 Bearer 凭据；默认空表示不读。 |
-| `IRIS_KHALA__A2A__BEARER_TOKEN_FILE` | 凭据文件路径或 systemd 凭证名（裸名字在 `$CREDENTIALS_DIRECTORY` 下找）。 |
+| `IRIS_KHALA__A2A__BEARER_TOKEN_FILE` | 凭据文件路径或 systemd 凭证名（带分隔符的按路径读并展开 `~`，裸名字在 `$CREDENTIALS_DIRECTORY` 下找）。 |
 
 `[provider]` 与 `[providers.<name>]` 属于 `infer`（`IRIS_INFER__PROVIDER__*` /
 `IRIS_INFER__PROVIDERS__<NAME>__*`），khala 不读模型密钥，也不读这两组变量。
@@ -123,11 +122,10 @@ khala 作为 A2A 客户端连 infer 的配置：
 | 字段 | 默认值 | 说明 |
 | --- | --- | --- |
 | `card_url` | `""` | infer 的 AgentCard 地址：base URL（会拼 `/.well-known/agent-card.json`）或完整卡片 URL。 |
-| `bearer_token` | `""` | 直接写在配置里的 Bearer 凭据（不推荐；优先用环境变量或文件）。 |
 | `bearer_token_env` | `""` | 从哪个环境变量读 Bearer 凭据；留空或用空变量名表示不读。 |
-| `bearer_token_file` | `""` | 从哪个文件读 Bearer 凭据（支持 `~` 展开）；留空不读。 |
+| `bearer_token_file` | `""` | 凭据文件路径或 systemd 凭证名（带分隔符的按路径读并展开 `~`，裸名字在 `$CREDENTIALS_DIRECTORY` 下找）；留空不读。 |
 
-生效凭据的优先级：文件 > 环境变量 > 配置里的明文字段；都为空时不发 `Authorization` 头。
+生效凭据的优先级：文件/凭证 > 环境变量；都为空时不发 `Authorization` 头。凭据只允许写名字或文件，不能把明文写进配置。
 
 ### 环境变量覆盖
 
@@ -146,7 +144,7 @@ IRIS_KHALA__A2A__CARD_URL=http://127.0.0.1:8787/agents/sandbox
 
 - 嵌套键用 `__` 连接：`IRIS_KHALA__A2A__CARD_URL` 就是 `a2a.card_url`。
 - 前缀固定是 `IRIS_<CRATE>__`：`IRIS_INFER__*` 属于 `infer`，`IRIS_KHALA__*` 属于 `khala`，`IRIS_IRISH__*` 属于 `irish`。
-- 不要用环境变量传凭据明文（`IRIS_KHALA__A2A__BEARER_TOKEN` 会落到配置里明文位置）；用 `BEARER_TOKEN_ENV` 或 `BEARER_TOKEN_FILE`。
+- 不要用环境变量传凭据明文；用 `BEARER_TOKEN_ENV` 或 `BEARER_TOKEN_FILE`（裸名字在 `$CREDENTIALS_DIRECTORY` 下找）。
 - 数组/映射类配置（如 `IRIS_INFER__CLIENTS`）写成一个环境变量里的 JSON 文本。
 - `khala serve` 与 `khala mcp` 要看到一致的套接字来源：改了 `IRIS_KHALA__SOCKET` 或 `SOCKET_DIR`，启动 `mcp` 的进程也要有同一个环境变量。
 
@@ -220,7 +218,7 @@ export IRIS_INFER__AGENTS='[
 | `graph_ready` | `graph` | `{"graph", "rev", "ready", "running", "in_flight", "paused", "auto", "last_error"}`。`ready` 是 `pending` 且 `needs` 全部 `done` 的节点 id；`running` 是状态为 `running` 的节点 id；`auto` 才是自动推进（`run` 处于开启时 `list_graphs` summary 里叫 `running`）。 |
 | `graph_log` | `graph`，可选 `since` | `{"graph", "seq", "rev", "log"}`；只返回 `seq` 大于 `since` 的条目。 |
 | `graph_stats` | `graph` | `{"graph", "status", "rev", "seq", "nodes": {total,pending,running,done,failed,cancelled,superseded,interrupted}, "agents", "contexts", "criteria", "usage", "in_flight", "paused", "auto", "last_error"}`。 |
-| `search_experiences` | 可选 `question`、`tags`（数组，必须全部包含）、`scope`（`os`/`runtime`/`tool`/`version`/`note`）、`limit`（默认 20） | `{"experiences": [...]}`；`question` 做全文检索（中文按 bigram 展开），按相关性、置信度、时效与反驳数排序。 |
+| `search_experiences` | 可选 `question`、`tags`（数组，必须全部包含）、`scope`（`os`/`runtime`/`tool`/`version`/`note`）、`limit`（不传不截断，`0` 返回空） | `{"experiences": [...]}`；`question` 做全文检索（中文按 bigram 展开），按相关性、置信度、时效与反驳数排序。 |
 | `get_experience` | `id` | 一条经验的全部字段、证据、范围、验证计数与关联。 |
 | `related_experiences` | `id` | `{"id", "related": [{relation, experience}, ...]}`；包括出边与入边。 |
 | `list_methods` | 可选 `status`、`tag` | `{"methods": [summary, ...]}`；summary 含 `id`、`name`、`intent`、`version`、`status`、`tags`、`signature`、`nodes`、`edges`、`uses`、`success_rate`。 |
@@ -333,8 +331,8 @@ export IRIS_INFER__AGENTS='[
 3. 组装节点输入材料（见下），以 A2A `SendMessage`（流式或非流式）发给 `Agent.card_url` 对应的卡片；卡片地址留空时用 `IRIS_KHALA__A2A__CARD_URL`。Bearer 凭据取 `IRIS_KHALA__A2A__*` 的生效值。
 4. 请求 metadata 带 `khala.node_id`、`khala.attempt`、`khala.agent_id`、`khala.role`（非敏感谱系），以及 `khala.node_mcp`、`khala.graph_token` 与服务端据此生成的 `iris.mcp`（一个名为 `khala-node` 的 stdio 服务器，命令即 `khala node-mcp --socket <path>`）。消息 metadata 只放非敏感谱系，凭据不进消息与 `Task.history`。A2A `contextId` 用本次尝试的随机 `attempt_session`，不含图 id。
 5. 结果写回有三条路径：模型经任务 MCP 调用 `submit`/`fail`/`cancel`；或 A2A 任务终态映射为 `done`/`failed`/`cancelled` 由执行器写回（带 `expected_attempt`）。写回遇到 `invalid_transition` 或 `attempt_mismatch`（外部已取消/取代，或节点已进入下一次尝试）时按幂等跳过，并追加一条 `op = "skip"` 的日志。
-6. 用量：`infer` 在终态 status update、任务快照与答案 artifact 的 metadata 里写 `iris.usage`（rig `Usage` 的 JSON）；khala 读回填进节点 `usage`。缺键或解析失败当作未上报（空用量），不把成功调用变失败。
-7. 取消：外部 `cancel_node` 或关闭图时，执行器向远端发 `CancelTask`（管理 RPC 最多等 2 秒，不是任务执行超时），被取消的节点标 `cancelled`。
+6. 用量：`infer` 在终态 status update 与答案 artifact 的 metadata 里写 `iris.usage`（rig `Usage` 的 JSON），普通任务快照不带该键；khala 从这些事件、Task 快照与 artifact 的 metadata 读回填进节点 `usage`。缺键或解析失败当作未上报（空用量），不把成功调用变失败。
+7. 取消：外部 `cancel_node` 或关闭图时，取消句柄置位，`core::a2a` 向远端发 `CancelTask`（尽力发一次、忽略失败；调用 future 被 drop 时由取消守护补发，不设额外超时，也不是任务执行超时），被取消的节点标 `cancelled`。
 
 不设步数、深度、上下文窗口、token 预算、并发上限或单任务超时。
 
@@ -351,7 +349,7 @@ export IRIS_INFER__AGENTS='[
 
 ### 重试与失败恢复
 
-- 自动重试：`IRIS_KHALA__RETRIES` 控制节点失败后的重试次数（默认 3，总尝试次数 `retries + 1`）。一次尝试失败包括 A2A 任务返回失败终态、连接/协议错误等；每次尝试重新登记作用域（新 token、新 socket、新尝试序号），不等待间隔。仍失败时节点状态落为 `failed`，`note` 记录最后一次失败原因；其他独立节点继续执行，依赖它的下游不会解锁。
+- 自动重试：`IRIS_KHALA__RETRIES` 控制节点失败后的重试次数（默认 `0`，即不自动重试；只有显式配置时才重试，总尝试次数 `retries + 1`）。一次尝试失败包括 A2A 任务返回失败终态、连接/协议错误等；每次尝试重新登记作用域（新 token、新 socket、新尝试序号），不等待间隔。仍失败时节点状态落为 `failed`，`note` 记录最后一次失败原因；其他独立节点继续执行，依赖它的下游不会解锁。
 - `retry_node`（`interrupted` → `pending`）用于启动恢复后重跑被打断的节点。
 - `revise_node` 用于失败节点恢复：追加替代节点并把下游 `needs` 改指替代节点；旧节点可以是 `pending`、`done`、`failed`、`cancelled`、`interrupted`（不能是 `running` 或 `superseded`）。
 - `supersede_node` 只标记、不建替代节点；不能用于 `running` 或已 `superseded` 的节点，且不能有下游 `needs` 边。
@@ -538,7 +536,7 @@ khala serve
 - **`配置不合法: ...`**：环境变量解析失败（布尔/数字格式错，或 JSON 字段不合法）；修复后重启。
 - **`khala 配置不合法：...`**：配置校验失败（如 `IRIS_KHALA__SOCKET_MODE` 不是八进制、`IRIS_KHALA__SOCKET_GROUP` 含空白或组不存在）。
 - **没有配置 A2A 卡片地址**：`IRIS_KHALA__A2A__CARD_URL` 与 `Agent.card_url` 都为空。
-- **获取 AgentCard 失败**：infer 没启动、地址写错，或 bearer token 不对。`khala serve` 自身仍能启动，只是节点尝试会失败（节点重试后标 `failed`，`note` 含原因）。
+- **获取 AgentCard 失败**：infer 没启动、地址写错，或 bearer token 不对。`khala serve` 自身仍能启动，只是节点尝试会失败（节点标 `failed`，`note` 含原因；显式配了 `IRIS_KHALA__RETRIES` 时会重试）。
 - **A2A 任务未完成**：infer 返回了非 `completed` 终态，`note` 里有 state 与说明；取消时节点标 `cancelled`。
 - **环境变量覆盖不生效**：确认前缀是 `IRIS_KHALA__`、层级用双下划线 `__`、名称为大写。
 

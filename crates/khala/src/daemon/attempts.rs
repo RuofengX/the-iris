@@ -31,7 +31,7 @@ use super::args::{arg_str, opt_str, parse_usage};
 use super::error::OpError;
 use super::serve_unix;
 use super::session::GraphHandle;
-use crate::graph::{Actor, AttemptBinder, AttemptGrant, AttemptScope, GraphError, Role, WriteOp};
+use crate::graph::{Actor, AttemptBinder, AttemptGrant, AttemptScope, Role, WriteOp};
 use crate::util::attempt_token;
 use core::infer::Cancel;
 
@@ -193,23 +193,16 @@ impl AttemptBinder for NodeScoper {
                     handle.id()
                 ));
             }
-            for _ in 0..16 {
-                let view = handle.snapshot().await.map_err(|error| error.to_string())?;
-                let rev = view.graph.rev;
-                let op = WriteOp::BeginAttempt {
-                    node: node_id.clone(),
-                    attempt,
-                    context_id: context_id.clone(),
-                };
-                match handle.write(&Actor::system(), rev, op).await {
-                    Ok(_) => return Ok(()),
-                    Err(OpError::Graph(GraphError::RevConflict { .. })) => {
-                        tokio::task::yield_now().await;
-                    }
-                    Err(error) => return Err(error.to_string()),
-                }
-            }
-            Err("版本冲突重试过多".to_string())
+            let op = WriteOp::BeginAttempt {
+                node: node_id.clone(),
+                attempt,
+                context_id: context_id.clone(),
+            };
+            handle
+                .write_current(&Actor::system(), op)
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string())
         })
     }
 
@@ -453,26 +446,14 @@ pub async fn call_node_tool(
         other => return Err(OpError::UnknownTool(other.to_string())),
     };
     let actor = Actor::node(active.agent_id.clone(), active.role, active.node_id.clone());
-    for _ in 0..16 {
-        let view = active.handle.snapshot().await?;
-        let rev = view.graph.rev;
-        match active.handle.write(&actor, rev, op.clone()).await {
-            Ok(applied) => {
-                if tool == NODE_TOOL_CANCEL {
-                    active.cancel.cancel();
-                }
-                return Ok(json!({
-                    "node": active.node_id,
-                    "attempt": active.attempt,
-                    "status": status,
-                    "rev": applied.rev,
-                }));
-            }
-            Err(OpError::Graph(GraphError::RevConflict { .. })) => {
-                tokio::task::yield_now().await;
-            }
-            Err(error) => return Err(error),
-        }
+    let applied = active.handle.write_current(&actor, op).await?;
+    if tool == NODE_TOOL_CANCEL {
+        active.cancel.cancel();
     }
-    Err(OpError::Busy("版本冲突重试过多".to_string()))
+    Ok(json!({
+        "node": active.node_id,
+        "attempt": active.attempt,
+        "status": status,
+        "rev": applied.rev,
+    }))
 }

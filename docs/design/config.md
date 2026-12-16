@@ -70,10 +70,9 @@
 | `IRIS_KHALA__NODE_SOCKET_GROUP` | 节点套接字属组 | 空 |
 | `IRIS_KHALA__NODE_SOCKET_DIR_MODE` | 节点套接字目录权限 | `0700` |
 | `IRIS_KHALA__A2A__CARD_URL` | infer 的 AgentCard 地址 | 空 |
-| `IRIS_KHALA__A2A__BEARER_TOKEN` | 凭据明文（不推荐） | 空 |
 | `IRIS_KHALA__A2A__BEARER_TOKEN_ENV` | 从哪个环境变量读凭据 | 空 |
 | `IRIS_KHALA__A2A__BEARER_TOKEN_FILE` | 凭据文件路径或凭证名 | 空 |
-| `IRIS_KHALA__RETRIES` | 节点失败重试次数（总尝试 `retries + 1`） | `3` |
+| `IRIS_KHALA__RETRIES` | 节点失败重试次数（总尝试 `retries + 1`） | `0` |
 
 ### irish（`crates/irish`）
 

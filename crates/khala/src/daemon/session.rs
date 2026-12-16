@@ -60,6 +60,12 @@ enum GraphRequest {
         op: Box<WriteOp>,
         reply: oneshot::Sender<Result<Applied, OpError>>,
     },
+    /// 由会话取当前 `rev` 再写；节点内部写回用，不做调用方的乐观并发校验。
+    WriteCurrent {
+        actor: Actor,
+        op: Box<WriteOp>,
+        reply: oneshot::Sender<Result<Applied, OpError>>,
+    },
     Snapshot {
         reply: oneshot::Sender<Result<GraphView, OpError>>,
     },
@@ -107,6 +113,16 @@ impl GraphHandle {
         self.ask(|reply| GraphRequest::Write {
             actor: actor.clone(),
             rev,
+            op: Box::new(op),
+            reply,
+        })
+        .await
+    }
+
+    /// 发一次写操作，由会话取当前 `rev` 再写入（不做乐观并发校验）。
+    pub async fn write_current(&self, actor: &Actor, op: WriteOp) -> Result<Applied, OpError> {
+        self.ask(|reply| GraphRequest::WriteCurrent {
+            actor: actor.clone(),
             op: Box::new(op),
             reply,
         })
@@ -296,23 +312,13 @@ async fn handle_request(
             op,
             reply,
         } => {
-            let is_finish = matches!(op.as_ref(), WriteOp::Finish);
-            let cancel_node = match op.as_ref() {
-                WriteOp::Cancel { node, .. } => Some(node.clone()),
-                _ => None,
-            };
-            let result = executor
-                .write(&actor, rev, *op)
-                .await
-                .map_err(OpError::from);
-            if result.is_ok() {
-                if is_finish {
-                    state.auto = false;
-                }
-                if let Some(node) = cancel_node {
-                    executor.cancel_node(&node);
-                }
-            }
+            let result = apply_write(executor, state, &actor, rev, *op).await;
+            let _ = reply.send(result);
+            false
+        }
+        GraphRequest::WriteCurrent { actor, op, reply } => {
+            let rev = executor.graph().rev;
+            let result = apply_write(executor, state, &actor, rev, *op).await;
             let _ = reply.send(result);
             false
         }
@@ -398,4 +404,29 @@ async fn handle_request(
             true
         }
     }
+}
+
+/// 执行一次写操作（带 `rev` 版本检查），成功后同步调度状态。
+async fn apply_write(
+    executor: &mut Executor,
+    state: &mut SessionState,
+    actor: &Actor,
+    rev: u64,
+    op: WriteOp,
+) -> Result<Applied, OpError> {
+    let is_finish = matches!(op, WriteOp::Finish);
+    let cancel_node = match &op {
+        WriteOp::Cancel { node, .. } => Some(node.clone()),
+        _ => None,
+    };
+    let result = executor.write(actor, rev, op).await.map_err(OpError::from);
+    if result.is_ok() {
+        if is_finish {
+            state.auto = false;
+        }
+        if let Some(node) = cancel_node {
+            executor.cancel_node(&node);
+        }
+    }
+    result
 }
