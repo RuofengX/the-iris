@@ -595,12 +595,11 @@ async fn 节点作用域凭据只能写本次尝试() {
         view2.graph.node("c").unwrap().note.as_deref(),
         Some("节点自己取消")
     );
-    let notified = wait_for("取消通知到假 A2A 任务", || {
+    wait_for("取消通知到假 A2A 任务", || {
         let cancelled_count = cancelled_count.clone();
         async move { (cancelled_count.load(Ordering::SeqCst) >= 1).then_some(()) }
     })
     .await;
-    let _ = notified;
     c_client.cancel().await.unwrap();
 
     app.shutdown_all().await;

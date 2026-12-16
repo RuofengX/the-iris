@@ -24,6 +24,8 @@ After=podman.socket
 [Service]
 Type=simple
 ExecStart=/usr/bin/boxes serve
+# socket 的组由 boxes.toml 的 socket_group 设置；用户单元不能
+# SupplementaryGroups（用户 systemd 不改组）。
 Restart=on-failure
 RestartSec=2
 TimeoutStopSec=15

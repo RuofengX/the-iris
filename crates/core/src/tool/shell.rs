@@ -275,11 +275,19 @@ impl ShellTool {
                 Ok(self.run_foreground(script, timeout).await)
             }
             Mode::Background => {
+                // 先查同名会话：同名且旧会话还在跑就拒绝，不静默顶掉旧句柄；
+                // 旧会话已结束才能用同一个名字重开。
+                // 锁一直握在手里，避免两个 run 同时看到同一个空名字。
+                let mut sessions = self.sessions.lock().await;
+                if let Some(existing) = sessions.get_mut(&session)
+                    && running(existing)
+                {
+                    return Err(format!(
+                        "会话 {session} 还在运行；先 action=kill 结束它，或换一个会话名"
+                    ));
+                }
                 let (child, stdin, log) = self.spawn_background(script, &session).await?;
-                self.sessions
-                    .lock()
-                    .await
-                    .insert(session.clone(), Background { child, stdin, log });
+                sessions.insert(session.clone(), Background { child, stdin, log });
                 Ok(format!(
                     "已在后台启动，会话 {session}。用 action=output 读输出，action=send 写输入，action=kill 结束。"
                 ))
@@ -398,10 +406,7 @@ impl ShellTool {
         script: &str,
         session: &str,
     ) -> Result<(Child, Option<ChildStdin>, PathBuf), String> {
-        let dir = std::env::temp_dir().join("the-iris-shell");
-        tokio::fs::create_dir_all(&dir)
-            .await
-            .map_err(|error| format!("建日志目录失败: {error}"))?;
+        let dir = session_dir().await?;
         let log = dir.join(format!("{session}.log"));
 
         let stdout = std::fs::File::create(&log).map_err(|error| format!("建日志失败: {error}"))?;
@@ -421,6 +426,36 @@ impl ShellTool {
         let stdin = child.stdin.take();
         Ok((child, stdin, log))
     }
+}
+
+/// 后台会话是否还在跑。`try_wait` 只是非阻塞探测，`Ok(None)` 表示还没退出。
+fn running(background: &mut Background) -> bool {
+    matches!(background.child.try_wait(), Ok(None))
+}
+
+/// 会话日志目录。
+///
+/// 日志里有命令输出，只给当前用户读写执行：每次建完都把权限收紧到 0700，
+/// 连之前没收紧过的旧目录也一起补上。
+async fn session_dir() -> Result<PathBuf, String> {
+    let dir = std::env::temp_dir().join("the-iris-shell");
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|error| format!("建日志目录失败: {error}"))?;
+    tighten(&dir).map_err(|error| format!("收紧日志目录权限失败: {error}"))?;
+    Ok(dir)
+}
+
+/// 把目录权限收到 0700。非 Unix 平台没有这个机制，不做任何事。
+#[cfg(unix)]
+fn tighten(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+}
+
+#[cfg(not(unix))]
+fn tighten(_dir: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 /// 工具描述。
@@ -665,6 +700,61 @@ mod tests {
         let mut list = args(Action::List);
         list.action = Action::List;
         assert_eq!(tool.execute(list).await.unwrap().trim(), "没有会话");
+    }
+
+    /// 同名会话还在跑时拒绝，不静默顶掉旧句柄；先 kill 才能重开。
+    #[tokio::test]
+    async fn 同名会话在跑就拒绝() {
+        let tool = ShellTool::new();
+        let name = format!("iris-dup-bg-{}", std::process::id());
+
+        let mut first = args(Action::Run);
+        first.command = Some("sleep 30".to_string());
+        first.session = Some(name.clone());
+        tool.execute(first).await.unwrap();
+
+        let mut second = args(Action::Run);
+        second.command = Some("sleep 30".to_string());
+        second.session = Some(name.clone());
+        let error = tool.execute(second).await.unwrap_err();
+        assert!(error.contains("还在运行"), "实际: {error}");
+
+        // 旧会话的句柄没被顶掉，还能正常 kill。
+        let mut stop = args(Action::Kill);
+        stop.session = Some(name.clone());
+        tool.execute(stop).await.unwrap();
+
+        // 旧会话结束后，同一个名字可以重开。
+        let mut again = args(Action::Run);
+        again.command = Some("sleep 30".to_string());
+        again.session = Some(name.clone());
+        assert!(tool.execute(again).await.unwrap().contains("已在后台启动"));
+
+        let mut stop = args(Action::Kill);
+        stop.session = Some(name);
+        tool.execute(stop).await.unwrap();
+    }
+
+    /// 会话日志目录只给当前用户。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn 日志目录权限是_0700() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tool = ShellTool::new();
+        let name = format!("iris-perm-bg-{}", std::process::id());
+        let mut start = args(Action::Run);
+        start.command = Some("sleep 30".to_string());
+        start.session = Some(name.clone());
+        tool.execute(start).await.unwrap();
+
+        let dir = std::env::temp_dir().join("the-iris-shell");
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "目录权限应为 0700，实际 {mode:o}");
+
+        let mut stop = args(Action::Kill);
+        stop.session = Some(name);
+        tool.execute(stop).await.unwrap();
     }
 
     #[tokio::test]

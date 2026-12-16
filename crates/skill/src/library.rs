@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::Read as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -17,7 +16,6 @@ use crate::config::{Config, Root};
 use crate::frontmatter;
 use crate::index;
 use crate::model::{Diagnostic, ScanSummary, SkillFile, SkillRecord, ToolError};
-use crate::safe_fs::{self, EntryKind, SafeError};
 use crate::scanner;
 use crate::uri;
 
@@ -157,18 +155,6 @@ impl Library {
     /// 当前配置。
     pub fn config(&self) -> &Config {
         &self.inner.config
-    }
-
-    /// 技能所属根的配置与路径。
-    fn skill_root(&self, skill: &SkillRecord) -> Result<(Root, PathBuf), ToolError> {
-        let (_, root) = self
-            .inner
-            .config
-            .root(&skill.root_alias)
-            .ok_or_else(|| {
-                ToolError::new("unknown_root", format!("未知根 {:?}", skill.root_alias))
-            })?;
-        Ok((root.clone(), root.path.clone()))
     }
 
     /// 全量扫描所有根并替换索引。
@@ -507,39 +493,11 @@ impl Library {
 
     /// 读取 `SKILL.md` 正文（已去掉 frontmatter）；正文不存库，直接读磁盘。
     pub async fn load_skill_body(&self, skill: &SkillRecord) -> Result<String, ToolError> {
-        let (_root_cfg, root_path) = self.skill_root(skill)?;
-        let dir_rel = skill.dir_rel.clone();
-        let path_display = skill.dir_path.join("SKILL.md").display().to_string();
+        let path = skill.dir_path.join("SKILL.md");
         let limit = self.inner.config.max_read_bytes;
+        let path_display = path.display().to_string();
         let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ToolError> {
-            let root = safe_fs::open_root(&root_path).map_err(|error| {
-                ToolError::new(
-                    "not_found",
-                    format!("读取 {path_display} 失败：{error}"),
-                )
-            })?;
-            let dir = safe_fs::open_dir_under(&root, &dir_rel).map_err(|error| {
-                ToolError::new(
-                    "not_found",
-                    format!("读取 {path_display} 失败：{error}"),
-                )
-            })?;
-            let mut file = safe_fs::open_file_follow(&dir, "SKILL.md").map_err(|error| {
-                match error {
-                    SafeError::IsDir | SafeError::NotRegular => {
-                        ToolError::new("not_regular_file", "SKILL.md 不是普通文件")
-                    }
-                    SafeError::Escape => ToolError::new(
-                        "path_escape",
-                        format!("读取 {path_display} 失败：SKILL.md 指向技能目录外"),
-                    ),
-                    other => ToolError::new(
-                        "not_found",
-                        format!("读取 {path_display} 失败：{other}"),
-                    ),
-                }
-            })?;
-            let meta = file.metadata().map_err(|error| {
+            let meta = fs::metadata(&path).map_err(|error| {
                 ToolError::new("not_found", format!("读取 {path_display} 失败：{error}"))
             })?;
             if !meta.is_file() {
@@ -552,10 +510,7 @@ impl Library {
                 )
                 .with_details(json!({"limit": limit, "size": meta.len()})));
             }
-            let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes)
-                .map_err(|error| ToolError::new("io_error", error.to_string()))?;
-            Ok(bytes)
+            fs::read(&path).map_err(|error| ToolError::new("io_error", error.to_string()))
         })
         .await
         .map_err(|error| ToolError::new("internal_error", format!("读取任务失败：{error}")))??;
@@ -571,17 +526,13 @@ impl Library {
         rel_path: &str,
     ) -> Result<FileData, ToolError> {
         let rel = uri::validate_relative_path(rel_path)?;
-        let (_root_cfg, root_path) = self.skill_root(skill)?;
-        let dir_rel = skill.dir_rel.clone();
+        let dir = skill.dir_path.clone();
         let limit = self.inner.config.max_read_bytes;
         let rel_for_task = rel.clone();
-        tokio::task::spawn_blocking(move || {
-            read_file_blocking(&root_path, &dir_rel, &rel_for_task, limit)
-        })
-        .await
-        .map_err(|error| ToolError::new("internal_error", format!("读取任务失败：{error}")))?
+        tokio::task::spawn_blocking(move || read_file_blocking(&dir, &rel_for_task, limit))
+            .await
+            .map_err(|error| ToolError::new("internal_error", format!("读取任务失败：{error}")))?
     }
-
 
     /// 列出技能目录（或子目录）的直接子项。
     pub async fn list_directory(
@@ -591,9 +542,7 @@ impl Library {
         rel_dir: &str,
     ) -> Result<Vec<DirEntry>, ToolError> {
         let rel_dir = uri::validate_relative_dir(rel_dir)?;
-        let (_root_cfg, root_path) = self.skill_root(skill)?;
-        let dir_rel = skill.dir_rel.clone();
-        let skill_dir_display = skill.dir_path.display().to_string();
+        let skill_dir = skill.dir_path.clone();
         let base_uri = skill.base_uri.clone();
         let include_hidden = skill.include_hidden;
         let digest_map: HashMap<String, String> = files
@@ -601,50 +550,55 @@ impl Library {
             .map(|file| (file.path.clone(), file.digest.clone()))
             .collect();
         tokio::task::spawn_blocking(move || -> Result<Vec<DirEntry>, ToolError> {
-            let root = safe_fs::open_root(&root_path).map_err(|error| {
+            let root = fs::canonicalize(&skill_dir).map_err(|error| {
                 ToolError::new(
                     "not_found",
-                    format!("无法解析技能目录 {skill_dir_display}：{error}"),
+                    format!("无法解析技能目录 {}：{error}", skill_dir.display()),
                 )
             })?;
-            let skill_dir_fd = safe_fs::open_dir_under(&root, &dir_rel).map_err(|error| {
-                match error {
-                    SafeError::Escape => ToolError::new(
-                        "path_escape",
-                        format!("技能目录 {dir_rel} 超出根目录范围"),
-                    ),
-                    other => ToolError::new(
-                        "not_found",
-                        format!("无法解析技能目录 {skill_dir_display}：{other}"),
-                    ),
-                }
-            })?;
-            let dir_fd = if rel_dir.is_empty() {
-                skill_dir_fd
+            let dir_path = if rel_dir.is_empty() {
+                root.clone()
             } else {
-                safe_fs::open_dir_path(&skill_dir_fd, &rel_dir).map_err(|error| match error {
-                    SafeError::NotFound => {
-                        ToolError::new("not_found", format!("无法解析目录 {rel_dir}：不存在"))
-                    }
-                    SafeError::Escape | SafeError::Symlink => ToolError::new(
-                        "path_escape",
-                        format!("目录 {rel_dir} 超出技能目录范围"),
-                    ),
-                    SafeError::NotDir | SafeError::IsDir => {
-                        ToolError::new("not_directory", format!("{rel_dir} 不是目录"))
-                    }
-                    other => ToolError::new("io_error", other.to_string()),
-                })?
+                root.join(&rel_dir)
             };
-            let children = safe_fs::list_children(&dir_fd)
+            let canonical_dir = fs::canonicalize(&dir_path).map_err(|error| {
+                ToolError::new("not_found", format!("无法解析目录 {rel_dir}：{error}"))
+            })?;
+            if !canonical_dir.starts_with(&root) {
+                return Err(ToolError::new(
+                    "path_escape",
+                    format!("目录 {rel_dir} 超出技能目录范围"),
+                ));
+            }
+            let meta = fs::metadata(&canonical_dir)
+                .map_err(|error| ToolError::new("io_error", error.to_string()))?;
+            if !meta.is_dir() {
+                return Err(ToolError::new(
+                    "not_directory",
+                    format!("{rel_dir} 不是目录"),
+                ));
+            }
+            let read_dir = fs::read_dir(&canonical_dir)
                 .map_err(|error| ToolError::new("io_error", error.to_string()))?;
             let mut entries = Vec::new();
-            for child in children {
-                let name = child.name;
+            for entry in read_dir.flatten() {
+                let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                    continue;
+                };
                 if name == ".git"
                     || name == "node_modules"
                     || (name.starts_with('.') && !include_hidden)
                 {
+                    continue;
+                }
+                let entry_path = entry.path();
+                let Ok(child_meta) = fs::metadata(&entry_path) else {
+                    continue;
+                };
+                let Ok(canonical_child) = fs::canonicalize(&entry_path) else {
+                    continue;
+                };
+                if !canonical_child.starts_with(&root) {
                     continue;
                 }
                 let rel_path = if rel_dir.is_empty() {
@@ -653,8 +607,8 @@ impl Library {
                     format!("{rel_dir}/{name}")
                 };
                 let entry_uri = format!("{base_uri}/{}", uri::encode_rel_path(&rel_path));
-                match child.kind {
-                    EntryKind::Dir => entries.push(DirEntry {
+                if child_meta.is_dir() {
+                    entries.push(DirEntry {
                         name,
                         rel_path,
                         is_dir: true,
@@ -662,23 +616,21 @@ impl Library {
                         digest: None,
                         mime_type: Some(rmcp::model::DIRECTORY_MIME_TYPE.to_string()),
                         uri: entry_uri,
-                    }),
-                    EntryKind::File => {
-                        let mime = mime_guess::from_path(&name)
-                            .first_or_octet_stream()
-                            .essence_str()
-                            .to_string();
-                        entries.push(DirEntry {
-                            name,
-                            rel_path: rel_path.clone(),
-                            is_dir: false,
-                            size: child.size,
-                            digest: digest_map.get(&rel_path).cloned(),
-                            mime_type: Some(mime),
-                            uri: entry_uri,
-                        });
-                    }
-                    _ => {}
+                    });
+                } else if child_meta.is_file() {
+                    let mime = mime_guess::from_path(&canonical_child)
+                        .first_or_octet_stream()
+                        .essence_str()
+                        .to_string();
+                    entries.push(DirEntry {
+                        name,
+                        rel_path: rel_path.clone(),
+                        is_dir: false,
+                        size: child_meta.len(),
+                        digest: digest_map.get(&rel_path).cloned(),
+                        mime_type: Some(mime),
+                        uri: entry_uri,
+                    });
                 }
             }
             entries.sort_by(|a, b| a.name.cmp(&b.name));
@@ -720,7 +672,7 @@ impl Library {
 
     // ---------- 写入接口 ----------
 
-    /// 检查目标技能所在根可写且技能目录不在可写根之外（基于目录 FD 的安全检查）。
+    /// 检查目标技能所在根可写且技能目录不在可写根之外（防 symlink 逃逸）。
     async fn writable_target(
         &self,
         skill: &SkillRecord,
@@ -741,35 +693,36 @@ impl Library {
         }
         let root_path = root.path.clone();
         let skill_dir = skill.dir_path.clone();
-        let dir_rel = skill.dir_rel.clone();
-        let root_for_check = root_path.clone();
-        let skill_for_display = skill_dir.display().to_string();
-        let root_for_display = root_path.display().to_string();
-        tokio::task::spawn_blocking(move || -> Result<(), ToolError> {
-            let root_fd = safe_fs::open_root(&root_for_check).map_err(|error| {
-                ToolError::new(
-                    "io_error",
-                    format!("无法解析可写根 {root_for_display}：{error}"),
-                )
-            })?;
-            safe_fs::open_dir_under(&root_fd, &dir_rel).map_err(|error| match error {
-                SafeError::Escape | SafeError::Symlink => ToolError::new(
-                    "symlink_escape",
-                    format!(
-                        "技能目录 {skill_for_display} 不在可写根 {root_for_display} 内，拒绝写入"
-                    ),
-                ),
-                SafeError::NotFound | SafeError::NotDir => ToolError::new(
-                    "not_found",
-                    format!("无法解析技能目录 {skill_for_display}：{error}"),
-                ),
-                other => ToolError::new("io_error", other.to_string()),
-            })?;
-            Ok(())
-        })
+        let (canonical_root, canonical_skill) = tokio::task::spawn_blocking(
+            move || -> Result<(PathBuf, PathBuf), ToolError> {
+                let canonical_root = fs::canonicalize(&root_path).map_err(|error| {
+                    ToolError::new(
+                        "io_error",
+                        format!("无法解析可写根 {}：{error}", root_path.display()),
+                    )
+                })?;
+                let canonical_skill = fs::canonicalize(&skill_dir).map_err(|error| {
+                    ToolError::new(
+                        "not_found",
+                        format!("无法解析技能目录 {}：{error}", skill_dir.display()),
+                    )
+                })?;
+                if !canonical_skill.starts_with(&canonical_root) {
+                    return Err(ToolError::new(
+                        "symlink_escape",
+                        format!(
+                            "技能目录 {} 不在可写根 {} 内，拒绝写入",
+                            canonical_skill.display(),
+                            canonical_root.display()
+                        ),
+                    ));
+                }
+                Ok((canonical_root, canonical_skill))
+            },
+        )
         .await
         .map_err(|error| ToolError::new("internal_error", format!("路径检查失败：{error}")))??;
-        Ok((root, root_path, skill_dir))
+        Ok((root, canonical_root, canonical_skill))
     }
 
     async fn reindex_record(
@@ -888,49 +841,30 @@ impl Library {
                     format!("创建可写根 {} 失败：{error}", root_path.display()),
                 )
             })?;
-            let root_fd = safe_fs::open_root(&root_path).map_err(|error| {
-                ToolError::new(
-                    "io_error",
-                    format!("无法解析可写根 {}：{error}", root_path.display()),
-                )
-            })?;
-            match safe_fs::stat_named_nofollow(&root_fd, &name_for_dir) {
-                Ok(_) => {
-                    return Err(ToolError::new(
-                        "already_exists",
-                        format!("技能目录 {} 已存在", root_path.join(&name_for_dir).display()),
-                    ));
-                }
-                Err(SafeError::NotFound) => {}
-                Err(error) => return Err(ToolError::new("io_error", error.to_string())),
-            }
-            let dir_fd = safe_fs::create_dir_new(&root_fd, &name_for_dir).map_err(|error| {
-                match error {
-                    SafeError::Exists => ToolError::new(
-                        "already_exists",
-                        format!("技能目录 {} 已存在", root_path.join(&name_for_dir).display()),
-                    ),
-                    other => {
-                        ToolError::new("io_error", format!("创建技能目录失败：{other}"))
-                    }
-                }
-            })?;
-            if let Err(error) =
-                safe_fs::write_atomic_at(&dir_fd, "SKILL.md", content_for_write.as_bytes())
-            {
-                let _ = safe_fs::remove_dir_tree_under(&root_fd, &name_for_dir);
-                return Err(ToolError::new(
-                    "io_error",
-                    format!("写入 SKILL.md 失败：{error}"),
-                ));
-            }
             let canonical_root = fs::canonicalize(&root_path).map_err(|error| {
                 ToolError::new(
                     "io_error",
                     format!("无法解析可写根 {}：{error}", root_path.display()),
                 )
             })?;
-            Ok(canonical_root.join(&name_for_dir))
+            let target = canonical_root.join(&name_for_dir);
+            match fs::symlink_metadata(&target) {
+                Ok(_) => {
+                    return Err(ToolError::new(
+                        "already_exists",
+                        format!("技能目录 {} 已存在", target.display()),
+                    ));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(ToolError::new("io_error", error.to_string())),
+            }
+            fs::create_dir(&target)
+                .map_err(|error| ToolError::new("io_error", format!("创建技能目录失败：{error}")))?;
+            if let Err(error) = atomic_write(&target.join("SKILL.md"), content_for_write.as_bytes()) {
+                let _ = fs::remove_dir_all(&target);
+                return Err(ToolError::new("io_error", format!("写入 SKILL.md 失败：{error}")));
+            }
+            Ok(target)
         })
         .await
         .map_err(|error| ToolError::new("internal_error", format!("创建任务失败：{error}")))??;
@@ -986,9 +920,9 @@ impl Library {
         let skill = self
             .resolve_skill_locked(args.uri.as_deref(), args.name.as_deref())
             .await?;
-        let (_root, root_path, skill_dir_path) = self.writable_target(&skill).await?;
-        let dir_rel = skill.dir_rel.clone();
+        let (_root, _canonical_root, canonical_skill_dir) = self.writable_target(&skill).await?;
 
+        let file_path = canonical_skill_dir.join("SKILL.md");
         let expected = args.expected_digest.clone();
         let content_opt = args.content.clone();
         let body_opt = args.body.clone();
@@ -1005,49 +939,19 @@ impl Library {
         let limit = self.inner.config.max_read_bytes;
 
         tokio::task::spawn_blocking(move || -> Result<(), ToolError> {
-            let root_fd = safe_fs::open_root(&root_path).map_err(|error| {
-                ToolError::new(
-                    "io_error",
-                    format!("无法解析可写根 {}：{error}", root_path.display()),
-                )
+            let meta = fs::symlink_metadata(&file_path).map_err(|error| {
+                ToolError::new("not_found", format!("无法访问 SKILL.md：{error}"))
             })?;
-            let dir_fd = safe_fs::open_dir_under(&root_fd, &dir_rel).map_err(|error| match error {
-                SafeError::Escape => ToolError::new(
-                    "symlink_escape",
-                    format!("技能目录 {dir_rel} 超出可写根范围，拒绝写入"),
-                ),
-                other => ToolError::new("not_found", format!("无法解析技能目录：{other}")),
-            })?;
-            let mut file = safe_fs::open_named_nofollow(&dir_fd, "SKILL.md").map_err(|error| {
-                match error {
-                    SafeError::Symlink => ToolError::new(
-                        "symlink_not_allowed",
-                        "SKILL.md 是 symlink，拒绝写入",
-                    ),
-                    SafeError::NotFound => {
-                        ToolError::new("not_found", "无法访问 SKILL.md：文件不存在")
-                    }
-                    SafeError::IsDir | SafeError::NotRegular => {
-                        ToolError::new("not_regular_file", "SKILL.md 不是普通文件")
-                    }
-                    SafeError::Escape => ToolError::new(
-                        "symlink_not_allowed",
-                        "SKILL.md 指向技能目录外，拒绝写入",
-                    ),
-                    other => ToolError::new("io_error", other.to_string()),
-                }
-            })?;
-            let meta = file
-                .metadata()
-                .map_err(|error| ToolError::new("io_error", error.to_string()))?;
-            if !meta.is_file() {
+            if meta.file_type().is_symlink() {
                 return Err(ToolError::new(
-                    "not_regular_file",
-                    "SKILL.md 不是普通文件",
+                    "symlink_not_allowed",
+                    "SKILL.md 是 symlink，拒绝写入",
                 ));
             }
-            let mut current_bytes = Vec::new();
-            file.read_to_end(&mut current_bytes)
+            if !meta.is_file() {
+                return Err(ToolError::new("not_regular_file", "SKILL.md 不是普通文件"));
+            }
+            let current_bytes = fs::read(&file_path)
                 .map_err(|error| ToolError::new("io_error", error.to_string()))?;
             let current_digest = sha256_digest(&current_bytes);
             if current_digest != expected {
@@ -1104,9 +1008,8 @@ impl Library {
                 &current_name,
             )
             .map_err(|error| ToolError::new("invalid_skill_md", error))?;
-            safe_fs::write_atomic_at(&dir_fd, "SKILL.md", new_content.as_bytes()).map_err(
-                |error| ToolError::new("io_error", format!("写入 SKILL.md 失败：{error}")),
-            )?;
+            atomic_write(&file_path, new_content.as_bytes())
+                .map_err(|error| ToolError::new("io_error", format!("写入 SKILL.md 失败：{error}")))?;
             Ok(())
         })
         .await
@@ -1119,7 +1022,7 @@ impl Library {
             .map(|(index, root)| (index, root.clone()))
             .ok_or_else(|| ToolError::new("unknown_root", "根配置不存在"))?;
         let rank = scanner::root_priority_rank(&root, root_index, self.inner.config.roots.len());
-        self.reindex_record(root, root_index, rank, &skill, skill_dir_path)
+        self.reindex_record(root, root_index, rank, &skill, canonical_skill_dir)
             .await
     }
 
@@ -1155,79 +1058,50 @@ impl Library {
         let skill = self
             .resolve_skill_locked(args.uri.as_deref(), args.name.as_deref())
             .await?;
-        let (_root, root_path, skill_dir_path) = self.writable_target(&skill).await?;
-        let dir_rel = skill.dir_rel.clone();
+        let (_root, _canonical_root, canonical_skill_dir) = self.writable_target(&skill).await?;
 
         let rel_for_task = rel.clone();
         let content = args.content.clone();
         let size = content.len() as u64;
         let expected = args.expected_digest.clone();
+        let dir_for_write = canonical_skill_dir.clone();
         let new_digest = tokio::task::spawn_blocking(move || -> Result<String, ToolError> {
-            let root_fd = safe_fs::open_root(&root_path).map_err(|error| {
-                ToolError::new(
-                    "io_error",
-                    format!("无法解析可写根 {}：{error}", root_path.display()),
-                )
-            })?;
-            let dir_fd = safe_fs::open_dir_under(&root_fd, &dir_rel).map_err(|error| match error {
-                SafeError::Escape => ToolError::new(
-                    "symlink_escape",
-                    format!("技能目录 {dir_rel} 超出可写根范围，拒绝写入"),
-                ),
-                other => ToolError::new("not_found", format!("无法解析技能目录：{other}")),
-            })?;
+            let mut current = dir_for_write;
             let parts: Vec<&str> = rel_for_task.split('/').collect();
-            let mut current = dir_fd;
             for (index, part) in parts.iter().enumerate() {
+                current = current.join(part);
                 let is_last = index + 1 == parts.len();
-                if !is_last {
-                    current = safe_fs::open_child_dir_create(&current, part).map_err(|error| {
-                        match error {
-                            SafeError::Symlink | SafeError::Escape => ToolError::new(
-                                "symlink_not_allowed",
-                                format!("路径 {rel_for_task} 包含 symlink，拒绝写入"),
-                            ),
-                            SafeError::NotDir => ToolError::new(
-                                "invalid_path",
-                                format!("路径 {rel_for_task} 的父级不是目录"),
-                            ),
-                            other => ToolError::new(
-                                "io_error",
-                                format!("创建目录失败：{other}"),
-                            ),
-                        }
-                    })?;
-                } else {
-                    match safe_fs::stat_named_nofollow(&current, part) {
-                        Ok((EntryKind::Symlink, _)) => {
+                match fs::symlink_metadata(&current) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
                             return Err(ToolError::new(
                                 "symlink_not_allowed",
                                 format!("路径 {rel_for_task} 包含 symlink，拒绝写入"),
                             ));
                         }
-                        Ok((EntryKind::Dir, _)) => {
-                            return Err(ToolError::new(
-                                "invalid_path",
-                                format!("{rel_for_task} 是目录"),
-                            ));
-                        }
-                        Ok((EntryKind::Other, _)) => {
-                            return Err(ToolError::new(
-                                "not_regular_file",
-                                format!("{rel_for_task} 不是普通文件"),
-                            ));
-                        }
-                        Ok((EntryKind::File, _)) => {
+                        if !is_last {
+                            if !meta.is_dir() {
+                                return Err(ToolError::new(
+                                    "invalid_path",
+                                    format!("路径 {rel_for_task} 的父级不是目录"),
+                                ));
+                            }
+                        } else {
+                            if meta.is_dir() {
+                                return Err(ToolError::new(
+                                    "invalid_path",
+                                    format!("{rel_for_task} 是目录"),
+                                ));
+                            }
+                            if !meta.is_file() {
+                                return Err(ToolError::new(
+                                    "not_regular_file",
+                                    format!("{rel_for_task} 不是普通文件"),
+                                ));
+                            }
                             if let Some(expected_digest) = &expected {
-                                let mut file = safe_fs::open_named_nofollow(&current, part)
-                                    .map_err(|error| {
-                                        ToolError::new("io_error", error.to_string())
-                                    })?;
-                                let mut bytes = Vec::new();
-                                file.read_to_end(&mut bytes)
-                                    .map_err(|error| {
-                                        ToolError::new("io_error", error.to_string())
-                                    })?;
+                                let bytes = fs::read(&current)
+                                    .map_err(|error| ToolError::new("io_error", error.to_string()))?;
                                 let actual = sha256_digest(&bytes);
                                 if &actual != expected_digest {
                                     return Err(ToolError::new(
@@ -1241,7 +1115,9 @@ impl Library {
                                 }
                             }
                         }
-                        Err(SafeError::NotFound) => {
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        if is_last {
                             if let Some(expected_digest) = &expected {
                                 return Err(ToolError::new(
                                     "digest_mismatch",
@@ -1252,17 +1128,17 @@ impl Library {
                                     "actual": Value::Null,
                                 })));
                             }
-                        }
-                        Err(error) => {
-                            return Err(ToolError::new("io_error", error.to_string()));
+                        } else {
+                            fs::create_dir(&current).map_err(|error| {
+                                ToolError::new("io_error", format!("创建目录失败：{error}"))
+                            })?;
                         }
                     }
+                    Err(error) => return Err(ToolError::new("io_error", error.to_string())),
                 }
             }
-            let name = *parts.last().expect("non-empty path");
-            safe_fs::write_atomic_at(&current, name, &content).map_err(|error| {
-                ToolError::new("io_error", format!("写入文件失败：{error}"))
-            })?;
+            atomic_write(&current, &content)
+                .map_err(|error| ToolError::new("io_error", format!("写入文件失败：{error}")))?;
             Ok(sha256_digest(&content))
         })
         .await
@@ -1276,7 +1152,7 @@ impl Library {
             .ok_or_else(|| ToolError::new("unknown_root", "根配置不存在"))?;
         let rank = scanner::root_priority_rank(&root, root_index, self.inner.config.roots.len());
         let record = self
-            .reindex_record(root, root_index, rank, &skill, skill_dir_path)
+            .reindex_record(root, root_index, rank, &skill, canonical_skill_dir)
             .await?;
         Ok(FileWriteResult {
             skill_uri: record.uri.clone(),
@@ -1297,45 +1173,14 @@ impl Library {
         let skill = self
             .resolve_skill_locked(args.uri.as_deref(), args.name.as_deref())
             .await?;
-        let (_root, root_path, _skill_dir_path) = self.writable_target(&skill).await?;
+        let (_root, canonical_root, canonical_skill_dir) = self.writable_target(&skill).await?;
         let expected = args.expected_digest.clone();
         let dir_rel = skill.dir_rel.clone();
-        if dir_rel.trim().is_empty() {
-            return Err(ToolError::new("invalid_arguments", "拒绝删除根目录"));
-        }
-        let dir_rel_for_task = dir_rel.clone();
         tokio::task::spawn_blocking(move || -> Result<(), ToolError> {
-            let root_fd = safe_fs::open_root(&root_path).map_err(|error| {
-                ToolError::new(
-                    "io_error",
-                    format!("无法解析可写根 {}：{error}", root_path.display()),
-                )
+            let skill_md = canonical_skill_dir.join("SKILL.md");
+            let bytes = fs::read(&skill_md).map_err(|error| {
+                ToolError::new("not_found", format!("读取 SKILL.md 失败：{error}"))
             })?;
-            let dir_fd = safe_fs::open_dir_under(&root_fd, &dir_rel_for_task).map_err(|error| {
-                match error {
-                    SafeError::Escape => ToolError::new(
-                        "symlink_escape",
-                        format!("技能目录 {dir_rel_for_task} 超出可写根范围，拒绝删除"),
-                    ),
-                    other => ToolError::new("not_found", format!("无法解析技能目录：{other}")),
-                }
-            })?;
-            let mut file = safe_fs::open_file_follow(&dir_fd, "SKILL.md").map_err(|error| {
-                match error {
-                    SafeError::NotFound => {
-                        ToolError::new("not_found", format!("读取 SKILL.md 失败：{error}"))
-                    }
-                    SafeError::Escape => ToolError::new(
-                        "path_escape",
-                        format!("读取 SKILL.md 失败：{error}"),
-                    ),
-                    other => ToolError::new("io_error", other.to_string()),
-                }
-            })?;
-            let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes)
-                .map_err(|error| ToolError::new("io_error", error.to_string()))?;
-            drop(file);
             let actual = sha256_digest(&bytes);
             if actual != expected {
                 return Err(ToolError::new(
@@ -1344,25 +1189,26 @@ impl Library {
                 )
                 .with_details(json!({"expected": expected, "actual": actual})));
             }
-            drop(dir_fd);
-            safe_fs::remove_dir_tree_under(&root_fd, &dir_rel_for_task).map_err(|error| {
-                match error {
-                    SafeError::Symlink => ToolError::new(
+            if canonical_skill_dir == canonical_root {
+                return Err(ToolError::new("invalid_arguments", "拒绝删除根目录"));
+            }
+            let entry_path = canonical_root.join(&dir_rel);
+            match fs::symlink_metadata(&entry_path) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(ToolError::new(
                         "symlink_not_allowed",
                         "技能目录是 symlink，拒绝删除",
-                    ),
-                    SafeError::NotDir => {
-                        ToolError::new("not_directory", "技能路径不是目录")
-                    }
-                    SafeError::Escape => ToolError::new(
-                        "path_escape",
-                        format!("技能目录 {dir_rel_for_task} 超出可写根范围，拒绝删除"),
-                    ),
-                    other => ToolError::new(
-                        "io_error",
-                        format!("删除技能目录失败：{other}"),
-                    ),
+                    ));
                 }
+                Ok(meta) if !meta.is_dir() => {
+                    return Err(ToolError::new("not_directory", "技能路径不是目录"));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(ToolError::new("io_error", error.to_string())),
+            }
+            fs::remove_dir_all(&canonical_skill_dir).map_err(|error| {
+                ToolError::new("io_error", format!("删除技能目录失败：{error}"))
             })?;
             Ok(())
         })
@@ -1389,49 +1235,33 @@ fn mtime_ns(meta: &fs::Metadata) -> i64 {
         .unwrap_or(0)
 }
 
-fn read_file_blocking(
-    root_path: &Path,
-    dir_rel: &str,
-    rel: &str,
-    limit: u64,
-) -> Result<FileData, ToolError> {
-    let root = safe_fs::open_root(root_path).map_err(|error| {
+fn read_file_blocking(dir: &Path, rel: &str, limit: u64) -> Result<FileData, ToolError> {
+    let root = fs::canonicalize(dir).map_err(|error| {
         ToolError::new(
             "not_found",
-            format!("无法解析技能目录 {}：{error}", root_path.display()),
+            format!("无法解析技能目录 {}：{error}", dir.display()),
         )
     })?;
-    let dir = safe_fs::open_dir_under(&root, dir_rel).map_err(|error| match error {
-        SafeError::Escape => ToolError::new(
-            "path_escape",
-            format!("技能目录 {dir_rel} 超出根目录范围"),
-        ),
-        other => ToolError::new(
-            "not_found",
-            format!("无法解析技能目录 {}：{other}", root_path.display()),
-        ),
-    })?;
-    let mut file = safe_fs::open_file_follow(&dir, rel).map_err(|error| match error {
-        SafeError::NotFound => ToolError::new("not_found", format!("文件 {rel} 不存在")),
-        SafeError::IsDir => ToolError::new("not_regular_file", format!("{rel} 是目录")),
-        SafeError::NotRegular => ToolError::new(
-            "not_regular_file",
-            format!("{rel} 不是普通文件"),
-        ),
-        SafeError::Escape | SafeError::Symlink => ToolError::new(
+    let target = root.join(rel);
+    match fs::symlink_metadata(&target) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ToolError::new("not_found", format!("文件 {rel} 不存在")));
+        }
+        Err(error) => return Err(ToolError::new("io_error", error.to_string())),
+    }
+    let canonical = fs::canonicalize(&target)
+        .map_err(|error| ToolError::new("not_found", format!("无法解析文件 {rel}：{error}")))?;
+    if !canonical.starts_with(&root) {
+        return Err(ToolError::new(
             "path_escape",
             format!("文件 {rel} 指向技能目录外，拒绝读取"),
-        ),
-        other => ToolError::new("io_error", other.to_string()),
-    })?;
-    let meta = file
-        .metadata()
+        ));
+    }
+    let meta = fs::metadata(&canonical)
         .map_err(|error| ToolError::new("io_error", error.to_string()))?;
     if meta.is_dir() {
-        return Err(ToolError::new(
-            "not_regular_file",
-            format!("{rel} 是目录"),
-        ));
+        return Err(ToolError::new("not_regular_file", format!("{rel} 是目录")));
     }
     if !meta.is_file() {
         return Err(ToolError::new(
@@ -1446,11 +1276,10 @@ fn read_file_blocking(
         )
         .with_details(json!({"limit": limit, "size": meta.len()})));
     }
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
-        .map_err(|error| ToolError::new("io_error", error.to_string()))?;
+    let bytes =
+        fs::read(&canonical).map_err(|error| ToolError::new("io_error", error.to_string()))?;
     let digest = sha256_digest(&bytes);
-    let mime_type = mime_guess::from_path(rel)
+    let mime_type = mime_guess::from_path(&canonical)
         .first_or_octet_stream()
         .essence_str()
         .to_string();

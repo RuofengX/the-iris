@@ -423,8 +423,8 @@ pub fn build_skill(
     } else {
         skill_md_path.clone()
     };
-    let file_meta = fs::metadata(&canonical_skill_md)
-        .map_err(|error| format!("无法读取 SKILL.md：{error}"))?;
+    let file_meta =
+        fs::metadata(&canonical_skill_md).map_err(|error| format!("无法读取 SKILL.md：{error}"))?;
     if !file_meta.is_file() {
         return Err("SKILL.md 不是普通文件".into());
     }
@@ -653,11 +653,8 @@ fn walk_files(
                     digest,
                 }),
                 Err(error) => diagnostics.push(
-                    Diagnostic::warning(
-                        "unreadable_file",
-                        format!("无法读取文件 {rel}：{error}"),
-                    )
-                    .with_path(&rel),
+                    Diagnostic::warning("unreadable_file", format!("无法读取文件 {rel}：{error}"))
+                        .with_path(&rel),
                 ),
             }
         } else {
@@ -954,9 +951,7 @@ mod tests {
         let long = "x".repeat(1100);
         fs::write(
             root_dir.join("long/SKILL.md"),
-            format!(
-                "---\nname: long\ndescription: {long}\nallowed-tools: [Read]\n---\nbody"
-            ),
+            format!("---\nname: long\ndescription: {long}\nallowed-tools: [Read]\n---\nbody"),
         )
         .unwrap();
         let roots = vec![root("r", root_dir, true, false)];
@@ -964,24 +959,25 @@ mod tests {
         let bad = output.skills.iter().find(|s| s.dir_rel == "bad").unwrap();
         assert_eq!(bad.name, "bad");
         assert_eq!(bad.description, "");
-        assert!(bad
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "invalid_frontmatter"));
-        let long_skill = output
-            .skills
-            .iter()
-            .find(|s| s.dir_rel == "long")
-            .unwrap();
+        assert!(
+            bad.diagnostics
+                .iter()
+                .any(|d| d.code == "invalid_frontmatter")
+        );
+        let long_skill = output.skills.iter().find(|s| s.dir_rel == "long").unwrap();
         assert_eq!(long_skill.description.chars().count(), 1100);
-        assert!(long_skill
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "description_too_long"));
-        assert!(long_skill
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "allowed_tools_not_string"));
+        assert!(
+            long_skill
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "description_too_long")
+        );
+        assert!(
+            long_skill
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "allowed_tools_not_string")
+        );
     }
 
     #[test]
@@ -1001,9 +997,6 @@ mod tests {
         let output = scan_all_roots(&[root("r", root_dir, true, false)], 8);
         let skill = &output.skills[0];
         assert!(!skill.files.iter().any(|f| f.path == "leak.txt"));
-        assert!(skill
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "symlink_escape"));
+        assert!(skill.diagnostics.iter().any(|d| d.code == "symlink_escape"));
     }
 }

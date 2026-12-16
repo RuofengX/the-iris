@@ -7,9 +7,9 @@
 //! 启动普通 shell 时不读这里；只有交互壳需要默认模式、或者真要走 AI 时才
 //! 读配置，读不到就按默认值走，不影响登录与命令执行。
 
+use core::config::ConfigSources;
 use figment::Figment;
 use figment::providers::{Env, Format, Toml};
-use core::config::ConfigSources;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -117,7 +117,8 @@ mod tests {
 
     /// 把一段 TOML 写到临时文件，返回只含这个用户配置的来源。
     fn sources_with(toml: &str, name: &str) -> ConfigSources {
-        let path = std::env::temp_dir().join(format!("irish-config-{name}-{}.toml", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("irish-config-{name}-{}.toml", std::process::id()));
         std::fs::write(&path, toml).unwrap();
         ConfigSources {
             share: std::env::temp_dir().join("irish-nonexistent-share.toml"),
@@ -149,8 +150,14 @@ mod tests {
         assert_eq!(config.a2a.sandbox.url(), Some("http://127.0.0.1:8787"));
         assert_eq!(config.a2a.sandbox.token_env, "IRIS_A2A_SANDBOX_TOKEN");
         assert_eq!(config.a2a.local.url(), Some("http://127.0.0.1:8788"));
-        assert_eq!(config.a2a.endpoint(Guide::Sandbox).url(), Some("http://127.0.0.1:8787"));
-        assert_eq!(config.a2a.endpoint(Guide::Local).url(), Some("http://127.0.0.1:8788"));
+        assert_eq!(
+            config.a2a.endpoint(Guide::Sandbox).url(),
+            Some("http://127.0.0.1:8787")
+        );
+        assert_eq!(
+            config.a2a.endpoint(Guide::Local).url(),
+            Some("http://127.0.0.1:8788")
+        );
     }
 
     #[test]

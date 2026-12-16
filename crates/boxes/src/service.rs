@@ -532,10 +532,7 @@ mod tests {
         assert_eq!(backend.creates(), 2);
         assert_eq!(bob.workspace(), service.workspace_for("bob").as_path());
         assert_ne!(state.workspace(), bob.workspace());
-        assert_eq!(
-            backend.container_names(),
-            vec!["boxes-alice", "boxes-bob"]
-        );
+        assert_eq!(backend.container_names(), vec!["boxes-alice", "boxes-bob"]);
     }
 
     #[tokio::test]

@@ -75,10 +75,9 @@ async fn main() {
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
     let config_path = args.config.unwrap_or_else(Config::default_path);
-    let (config, created) = Config::load_or_create(&config_path)?;
-    if created {
-        eprintln!("已生成配置：{}", config_path.display());
-    }
+    // 不用 load_or_create：在 iris 用户家目录生成默认配置会盖掉
+    // /etc/iris/config.toml 里的 [daemon] socket_path（跨 UID 通道）。
+    let config = Config::load(&config_path)?;
     let khala_config = KhalaConfig::load(&config_path)?;
 
     match args.command {

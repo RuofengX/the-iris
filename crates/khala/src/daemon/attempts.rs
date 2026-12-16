@@ -134,11 +134,6 @@ impl AttemptRegistry {
         }
         tokens
     }
-
-    /// 当前活动尝试数。
-    pub fn len(&self) -> usize {
-        self.lock().len()
-    }
 }
 
 fn stop(attempt: ActiveAttempt) {

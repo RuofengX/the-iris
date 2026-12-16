@@ -687,7 +687,7 @@ impl ExperienceStore {
                     .collect::<rusqlite::Result<Vec<_>>>()?
                 };
                 let mut out = Vec::new();
-                for (relation, other) in outgoing.into_iter().chain(incoming.into_iter()) {
+                for (relation, other) in outgoing.into_iter().chain(incoming) {
                     let experience = db
                         .query_row(
                             &format!("SELECT {EXPERIENCE_COLUMNS} FROM experiences WHERE id = ?1"),

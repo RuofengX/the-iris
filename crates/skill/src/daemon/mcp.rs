@@ -8,12 +8,12 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use rmcp::model::{
-    CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
-    ErrorData, GetSkillRequestParams, GetSkillResult, Implementation,
-    ListResourcesResult, ListSkillsResult, ListToolsResult, MetaObject, PaginatedRequestParams,
-    ReadResourceDirectoryRequestParams, ReadResourceDirectoryResult, ReadResourceRequestParams,
-    ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ServerCapabilities,
-    ServerConfig, Skill, SkillResource, SkillResources,
+    CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorData,
+    GetSkillRequestParams, GetSkillResult, Implementation, ListResourcesResult, ListSkillsResult,
+    ListToolsResult, MetaObject, PaginatedRequestParams, ReadResourceDirectoryRequestParams,
+    ReadResourceDirectoryResult, ReadResourceRequestParams, ReadResourceResponse,
+    ReadResourceResult, Resource, ResourceContents, ServerCapabilities, ServerConfig, Skill,
+    SkillResource, SkillResources,
 };
 use rmcp::service::RequestContext;
 use rmcp::{RoleServer, ServerHandler};
@@ -174,7 +174,9 @@ fn paginate<T: Clone>(
 }
 
 fn measure_json<T: serde::Serialize>(item: &T) -> usize {
-    serde_json::to_vec(item).map(|bytes| bytes.len()).unwrap_or(0)
+    serde_json::to_vec(item)
+        .map(|bytes| bytes.len())
+        .unwrap_or(0)
 }
 
 fn internal(error: ToolError) -> ErrorData {
@@ -184,10 +186,13 @@ fn internal(error: ToolError) -> ErrorData {
 fn read_error(error: ToolError) -> ErrorData {
     match error.code.as_str() {
         "not_found" => ErrorData::resource_not_found(error.message, error.details),
-        "invalid_path" | "path_escape" | "too_large" | "invalid_arguments" | "not_directory"
-        | "not_regular_file" | "symlink_not_allowed" => {
-            ErrorData::invalid_params(error.message, error.details)
-        }
+        "invalid_path"
+        | "path_escape"
+        | "too_large"
+        | "invalid_arguments"
+        | "not_directory"
+        | "not_regular_file"
+        | "symlink_not_allowed" => ErrorData::invalid_params(error.message, error.details),
         _ => ErrorData::internal_error(error.message, error.details),
     }
 }
@@ -210,7 +215,9 @@ impl ServerHandler for SkillHandler {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<ListToolsResult, ErrorData>> + Send + '_ {
-        std::future::ready(Ok(ListToolsResult::with_all_items(tools::tool_definitions())))
+        std::future::ready(Ok(ListToolsResult::with_all_items(
+            tools::tool_definitions(),
+        )))
     }
 
     fn call_tool(
@@ -339,11 +346,9 @@ impl ServerHandler for SkillHandler {
             };
             let rel = if request.uri == skill.uri {
                 "SKILL.md".to_string()
-            } else if let Some(suffix) = request.uri.strip_prefix(&format!("{}/", skill.base_uri))
-            {
-                uri::decode_rel_path(suffix).map_err(|message| {
-                    ErrorData::invalid_params(message, None)
-                })?
+            } else if let Some(suffix) = request.uri.strip_prefix(&format!("{}/", skill.base_uri)) {
+                uri::decode_rel_path(suffix)
+                    .map_err(|message| ErrorData::invalid_params(message, None))?
             } else {
                 return Err(ErrorData::resource_not_found(request.uri.clone(), None));
             };
@@ -417,4 +422,3 @@ impl ServerHandler for SkillHandler {
         }
     }
 }
-

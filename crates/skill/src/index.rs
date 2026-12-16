@@ -96,7 +96,9 @@ pub fn save_scan(conn: &mut Connection, output: &ScanOutput) -> rusqlite::Result
             params![
                 root.alias,
                 root.path.to_string_lossy(),
-                root.canonical_path.as_ref().map(|path| path.to_string_lossy().into_owned()),
+                root.canonical_path
+                    .as_ref()
+                    .map(|path| path.to_string_lossy().into_owned()),
                 root.writable as i64,
                 root.include_hidden as i64,
                 root.root_index as i64,
@@ -170,10 +172,7 @@ fn insert_skill(conn: &Connection, skill: &ScannedSkill) -> rusqlite::Result<i64
 }
 
 /// 按 `(root_alias, dir_rel)` 替换一个技能及其文件清单，返回更新后的记录。
-pub fn replace_skill(
-    conn: &mut Connection,
-    skill: &ScannedSkill,
-) -> rusqlite::Result<SkillRecord> {
+pub fn replace_skill(conn: &mut Connection, skill: &ScannedSkill) -> rusqlite::Result<SkillRecord> {
     let tx = conn.transaction()?;
     let old_id: Option<i64> = tx
         .query_row(
@@ -188,8 +187,7 @@ pub fn replace_skill(
     }
     insert_skill(&tx, skill)?;
     tx.commit()?;
-    load_skill_by_uri(conn, &skill.uri)?
-        .ok_or(rusqlite::Error::QueryReturnedNoRows)
+    load_skill_by_uri(conn, &skill.uri)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
 }
 
 /// 删除一个技能（及其文件清单）。
@@ -200,7 +198,8 @@ pub fn delete_skill_by_location(
 ) -> rusqlite::Result<usize> {
     let tx = conn.transaction()?;
     let ids: Vec<i64> = {
-        let mut stmt = tx.prepare("SELECT id FROM skills WHERE root_alias = ?1 AND dir_rel = ?2")?;
+        let mut stmt =
+            tx.prepare("SELECT id FROM skills WHERE root_alias = ?1 AND dir_rel = ?2")?;
         let rows = stmt.query_map(params![root_alias, dir_rel], |row| row.get(0))?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
@@ -315,9 +314,7 @@ pub fn load_visible_skills_with_files(
 
 /// 读取所有技能（含禁用与嵌套），文件清单为空。
 pub fn load_all_skills(conn: &Connection) -> rusqlite::Result<Vec<SkillRecord>> {
-    let sql = format!(
-        "SELECT {SKILL_COLUMNS} FROM skills ORDER BY root_priority, dir_rel"
-    );
+    let sql = format!("SELECT {SKILL_COLUMNS} FROM skills ORDER BY root_priority, dir_rel");
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map([], row_to_skill)?;
     rows.collect()
@@ -382,9 +379,8 @@ pub fn load_roots(conn: &Connection) -> rusqlite::Result<Vec<RootRow>> {
 
 /// 读取全局扫描诊断。
 pub fn load_global_diagnostics(conn: &Connection) -> rusqlite::Result<Vec<Diagnostic>> {
-    let mut stmt = conn.prepare(
-        "SELECT root_alias, path, code, severity, message FROM diagnostics ORDER BY id",
-    )?;
+    let mut stmt = conn
+        .prepare("SELECT root_alias, path, code, severity, message FROM diagnostics ORDER BY id")?;
     let rows = stmt.query_map([], |row| {
         let root: Option<String> = row.get(0)?;
         let path: Option<String> = row.get(1)?;

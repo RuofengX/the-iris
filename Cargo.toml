@@ -11,6 +11,8 @@ rust-version = "1.97.1"
 [workspace.dependencies]
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 rig-core = { version = "0.47.2", default-features = false, features = ["reqwest", "rustls"] }
+# rig 自带的 reqwest 传输层。自己建 reqwest 客户端时用它包装成 rig 的 HTTP 客户端。
+rig-reqwest = "0.47.2"
 rig-memory = "0.47.2"
 rig-sqlite = { version = "0.47.2", features = ["memory"] }
 rig-a2a = "0.47.14"
@@ -49,4 +51,6 @@ axum = "0.8"
 # 用 openat2/RESOLVE_BENEATH 做文件操作，避免路径检查与打开之间的竞态。
 rustix = { version = "1", features = ["fs"] }
 libc = "0.2"
+# 按主体分发 A2A 请求时，把官方 jsonrpc 路由当 tower Service 调用。
+tower = { version = "0.5", default-features = false, features = ["util"] }
 base64 = "0.23"

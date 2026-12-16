@@ -3,25 +3,29 @@
 //! # 语义
 //!
 //! - `contextId` 是会话（持久化到 infer 自己的 SQLite 库，键为
-//!   `主体:智能体:上下文`）；`taskId` 是一次推理。
+//!   `<主体><智能体><上下文>` 三段长度前缀编码）；`taskId` 是一次推理。
 //! - 同一个会话同时只跑一个任务，第二个请求直接拒绝。
 //! - 子任务用新的 `contextId`；调用深度由服务端从请求 metadata 里的父
 //!   任务 id 算，不信任调用方给的值，也不因为深度拒绝请求。
 //! - 请求 metadata 里的 `iris.mcp` 是本次任务专有的 MCP 服务器列表
 //!   （例如 khala 的节点 grant）。它们只在这个任务里当工具用，token 不进
-//!   消息、不进 `Task.history`、不进日志。
+//!   消息、不进 `Task.history`、不进 `Task.metadata`、不进日志。
+//! - 任务归属：`taskId -> 主体` 记在 [`Shared::task_owners`]，服务端的
+//!   `RequestAuthorizer` 据此校验按 `task_id` 的读与取消。任务存储本身按
+//!   主体分区（见 [`crate::server`]）。
 //! - 取消：`CancelTask` 置位 `Cancel`，推理在下一个检查点收手，上下文
-//!   照常写回。
+//!   照常写回。取消时不拿旧的已完成 step 覆盖已经流出的半截答案。
 //! - 流式事件：文本与思考的分片各走一个 artifact，结束时用完整答案替换
 //!   文本 artifact（`append=false`），再发终态。队列满时丢弃分片，最终
 //!   答案总是完整发送。
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use a2a::{
-    A2AError, AgentCard, Artifact, Message, Part, StreamResponse, Task,
-    TaskArtifactUpdateEvent, TaskState, TaskStatus, TaskStatusUpdateEvent,
+    A2AError, AgentCard, Artifact, Message, Part, StreamResponse, Task, TaskArtifactUpdateEvent,
+    TaskState, TaskStatus, TaskStatusUpdateEvent,
 };
 use a2a_server::{AgentExecutor, ExecutorContext, ServiceParams};
 use futures::stream::BoxStream;
@@ -74,6 +78,8 @@ pub struct Shared {
     pub tokens: HashMap<String, String>,
     /// 任务 id 到服务端计算的调用深度。
     pub lineage: Mutex<HashMap<String, u32>>,
+    /// 任务 id 到它的主体（客户端名）。`RequestAuthorizer` 据此校验归属。
+    pub task_owners: Mutex<HashMap<String, String>>,
     /// 允许从请求 metadata 的 `iris.mcp` 起的 stdio 命令（空则一律不许）。
     pub task_mcp_commands: Vec<String>,
 }
@@ -118,9 +124,7 @@ impl AgentExecutor for InferExecutor {
         let cancels = Arc::clone(&self.cancels);
         let error_sender = sender.clone();
         tokio::spawn(async move {
-            if let Err(error) =
-                run_task(agent, shared, sessions, cancels, ctx, sender).await
-            {
+            if let Err(error) = run_task(agent, shared, sessions, cancels, ctx, sender).await {
                 let _ = error_sender.send(Err(error)).await;
             }
         });
@@ -128,10 +132,7 @@ impl AgentExecutor for InferExecutor {
         Box::pin(futures::stream::poll_fn(move |cx| receiver.poll_recv(cx)))
     }
 
-    fn cancel(
-        &self,
-        ctx: ExecutorContext,
-    ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+    fn cancel(&self, ctx: ExecutorContext) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
         let cancel = self
             .cancels
             .lock()
@@ -188,13 +189,16 @@ async fn run_task(
     let task_id = ctx.task_id.clone();
     let context_id = ctx.context_id.clone();
 
-    // 会话键包含主体与智能体：不同客户端、不同智能体互不串会话。
-    // 分隔符用 `:`：rig-memory 的日志名不允许含 `/`。
-    let key = format!("{principal}:{}:{context_id}", agent.id);
-    let acquired = sessions
+    // 任务归属：按 task_id 的读与取消都由服务端校验主体。
+    shared
+        .task_owners
         .lock()
-        .expect("会话表锁被毒化")
-        .insert(key.clone());
+        .expect("任务归属表锁被毒化")
+        .insert(task_id.clone(), principal.clone());
+
+    // 会话键包含主体与智能体：不同客户端、不同智能体互不串会话。
+    let key = session_key(&principal, &agent.id, &context_id);
+    let acquired = sessions.lock().expect("会话表锁被毒化").insert(key.clone());
     if !acquired {
         return Err(A2AError::invalid_request(format!(
             "会话 {context_id} 已有任务在运行"
@@ -278,7 +282,7 @@ async fn run_task(
         task_id: task_id.clone(),
     };
 
-    send(&sender, task_snapshot(&task_id, &context_id)).await;
+    send(&sender, task_snapshot(&ctx)).await;
 
     let mut inference = Inference::new(agent.model.clone(), context)
         .with_tools(tools)
@@ -290,6 +294,10 @@ async fn run_task(
 
     let mut text_started = false;
     let mut reasoning_started = false;
+    // 有没有文本真的流出去过。取消时据此决定要不要补发答案：已经流出去的
+    // 半截文本不能被旧的已完成 step 整段替换。
+    let streamed_text = Arc::new(AtomicBool::new(false));
+    let text_streamed = Arc::clone(&streamed_text);
     let event_sender = sender.clone();
     let event_task = task_id.clone();
     let event_context = context_id.clone();
@@ -301,6 +309,7 @@ async fn run_task(
             StreamEvent::Text { text, .. } if !text.is_empty() => {
                 let append = text_started;
                 text_started = true;
+                text_streamed.store(true, Ordering::Relaxed);
                 Some(artifact_update(
                     &event_task,
                     &event_context,
@@ -344,7 +353,11 @@ async fn run_task(
 
     let outcome = inference.run_streaming_with_tools(on_event, on_tool).await;
     let context = inference.into_context();
-    shared.store.save(&key, &context).await.map_err(store_error)?;
+    shared
+        .store
+        .save(&key, &context)
+        .await
+        .map_err(store_error)?;
 
     let run = match outcome {
         Ok(run) => run,
@@ -371,11 +384,7 @@ async fn run_task(
     match &run.end {
         End::Answer | End::AlreadyAnswered => {
             if !final_text.trim().is_empty() {
-                send(
-                    &sender,
-                    final_artifact(&task_id, &context_id, final_text),
-                )
-                .await;
+                send(&sender, final_artifact(&task_id, &context_id, final_text)).await;
             }
             send(
                 &sender,
@@ -384,12 +393,11 @@ async fn run_task(
             .await;
         }
         End::Cancelled => {
-            if !final_text.trim().is_empty() {
-                send(
-                    &sender,
-                    final_artifact(&task_id, &context_id, final_text),
-                )
-                .await;
+            // `run.answer()` 只包含已完成的 step（半截流式回复不入栈），拿它
+            // 整段替换会把用户已经看到的半截答案换成上一步的旧内容，所以文本
+            // 已经流出去时不再动文本 artifact；一个字都没流出去时才补发答案。
+            if !streamed_text.load(Ordering::Relaxed) && !final_text.trim().is_empty() {
+                send(&sender, final_artifact(&task_id, &context_id, final_text)).await;
             }
             send(
                 &sender,
@@ -435,13 +443,28 @@ fn principal_of(params: &ServiceParams, shared: &Shared) -> Option<String> {
     shared.tokens.get(token.trim()).cloned()
 }
 
+/// 会话键：`<主体><智能体><上下文>` 三段做长度前缀编码（每段 `<字节数>:<内容>`）。
+///
+/// 直接拿 `:` 拼三段有歧义：主体名或客户端给的 contextId 里带 `:` 时，
+/// 两组不同的（主体, 上下文）会算出同一个键（例如主体 `a` + 上下文 `x:agent:y`
+/// 与主体 `a:agent:x` + 上下文 `y`）。长度前缀让键自定界、可逆、无歧义，
+/// 同时不引入 `/`（rig-memory 的日志名不允许 `/`）。
+///
+/// 旧键（`主体:智能体:上下文`）不迁移：升级后旧会话看起来像新会话，
+/// 历史需要重新累积。
+fn session_key(principal: &str, agent: &str, context_id: &str) -> String {
+    let mut key = String::new();
+    for part in [principal, agent, context_id] {
+        key.push_str(&part.len().to_string());
+        key.push(':');
+        key.push_str(part);
+    }
+    key
+}
+
 /// 把一条 A2A 消息里的全部文本片段拼成提示词。
 fn prompt_text(message: &Message) -> Option<String> {
-    let texts: Vec<&str> = message
-        .parts
-        .iter()
-        .filter_map(Part::as_text)
-        .collect();
+    let texts: Vec<&str> = message.parts.iter().filter_map(Part::as_text).collect();
     if texts.is_empty() {
         return None;
     }
@@ -484,25 +507,42 @@ fn store_error(error: core::StoreError) -> A2AError {
     A2AError::internal(format!("会话存储失败: {error}"))
 }
 
-async fn send(
-    sender: &mpsc::Sender<Result<StreamResponse, A2AError>>,
-    event: StreamResponse,
-) {
+async fn send(sender: &mpsc::Sender<Result<StreamResponse, A2AError>>, event: StreamResponse) {
     let _ = sender.send(Ok(event)).await;
 }
 
-fn task_snapshot(task_id: &str, context_id: &str) -> StreamResponse {
+fn task_snapshot(ctx: &ExecutorContext) -> StreamResponse {
+    // 这个快照会被官方 handler 整条覆盖写回 TaskStore，少带字段就等于把
+    // handler 刚写进去的用户消息、已有 artifacts 与 metadata 清掉。所以保留
+    // `ctx.stored_task` 的内容；流式新任务官方不给 stored_task，就从本次
+    // 请求消息拼一条只含用户消息的 history。
+    let stored = ctx.stored_task.as_ref();
+    let mut history = stored
+        .and_then(|task| task.history.clone())
+        .unwrap_or_default();
+    if history.is_empty()
+        && let Some(message) = &ctx.message
+    {
+        history.push(message.clone());
+    }
+    // 请求 metadata 里的按任务 MCP 配置（可能带 token）不进 Task。
+    let metadata = stored
+        .and_then(|task| task.metadata.clone())
+        .map(|mut metadata| {
+            metadata.remove(METADATA_MCP);
+            metadata
+        });
     StreamResponse::Task(Task {
-        id: task_id.to_string(),
-        context_id: context_id.to_string(),
+        id: ctx.task_id.clone(),
+        context_id: ctx.context_id.clone(),
         status: TaskStatus {
             state: TaskState::Working,
             message: None,
             timestamp: None,
         },
-        artifacts: None,
-        history: None,
-        metadata: None,
+        artifacts: stored.and_then(|task| task.artifacts.clone()),
+        history: (!history.is_empty()).then_some(history),
+        metadata,
     })
 }
 
@@ -536,14 +576,7 @@ fn artifact_update(
 
 fn final_artifact(task_id: &str, context_id: &str, text: String) -> StreamResponse {
     // 完整答案替换流式分片拼出来的内容。
-    artifact_event(
-        task_id,
-        context_id,
-        TEXT_ARTIFACT,
-        false,
-        Some(true),
-        text,
-    )
+    artifact_event(task_id, context_id, TEXT_ARTIFACT, false, Some(true), text)
 }
 
 fn artifact_event(
@@ -579,5 +612,35 @@ fn stop_reason_text(stop: &StopReason) -> String {
         StopReason::Error(reason) => format!("模型调用失败: {reason}"),
         StopReason::Aborted(reason) => format!("模型调用被中断: {reason}"),
         other => format!("模型结束: {other:?}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::session_key;
+
+    /// 解开长度前缀编码；段里带 `:` 也能切对。
+    fn parse(key: &str) -> Vec<String> {
+        let mut rest = key;
+        let mut parts = Vec::new();
+        while !rest.is_empty() {
+            let (len, tail) = rest.split_once(':').expect("每段都有长度前缀");
+            let len: usize = len.parse().expect("长度是数字");
+            parts.push(tail[..len].to_string());
+            rest = &tail[len..];
+        }
+        parts
+    }
+
+    #[test]
+    fn 会话键可逆且不受分隔符影响() {
+        let key = session_key("a", "agent", "x:agent:y");
+        assert_eq!(parse(&key), vec!["a", "agent", "x:agent:y"]);
+        // 旧写法下这两组会算出同一个键。
+        assert_ne!(key, session_key("a:agent:x", "agent", "y"));
+        assert_eq!(
+            parse(&session_key("tester", "test", "ctx-1")),
+            vec!["tester", "test", "ctx-1"]
+        );
     }
 }

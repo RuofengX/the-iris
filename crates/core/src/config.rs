@@ -29,6 +29,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use figment::providers::{Env, Format, Toml};
 use figment::value::{Dict, Value as FigmentValue};
@@ -36,6 +37,7 @@ use figment::{Figment, Metadata, Profile, Provider as FigmentProvider};
 use rig_core::DynModel;
 use rig_core::operation::Completion;
 use rig_core::providers::openai::OpenAIConfig;
+use rig_core::providers::openai::wire::Route;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -101,7 +103,12 @@ pub struct Provider {
     /// 带路径分隔符时作为文件路径（支持 `~`）；裸名字在
     /// `$CREDENTIALS_DIRECTORY` 下查找。
     pub api_key_file: Option<String>,
-    /// 单次请求上限，秒。
+    /// 单次请求的连接与无响应等待上限，秒。0 表示不限。
+    ///
+    /// 接在模型请求的 HTTP 客户端上（见 [`Config::build_model`]）：连接不超过这么久，
+    /// 两次收到数据之间也不超过这么久。不用总时长上限，否则还在持续输出的
+    /// 流式回复会被从中截断。宿主加载不了系统 CA 证书时退回 rig 的共享客户端，
+    /// 此时超时不生效。
     pub timeout_secs: u64,
 }
 
@@ -200,8 +207,13 @@ pub struct Agent {
     /// 采样温度。
     pub temperature: Option<f64>,
     /// 模型调用失败后的重试次数。0 表示不重试。
+    ///
+    /// 当前由 khala 的图节点重试读取（总尝试次数 `retries + 1`）；其余调用路径不重试。
     pub retries: usize,
     /// 首次重试的等待秒数，之后每次翻倍，封顶一分钟。
+    ///
+    /// 当前没有消费者：唯一的重试循环（khala 图节点）不等就重试，irish 与 infer 不重试。
+    /// 字段与默认值保留给后续接上重试等待，现在改它不改变行为。
     pub backoff_secs: u64,
 }
 
@@ -211,6 +223,7 @@ impl Default for Agent {
             system_prompt: String::new(),
             temperature: None,
             retries: 3,
+            // 目前没有消费者，取值只为保留默认配置的形状。
             backoff_secs: 5,
         }
     }
@@ -537,6 +550,8 @@ impl Config {
     ///
     /// 所有 provider 都按 OpenAI 兼容协议连接，与 `irish` 的建法一致。
     /// 只构造客户端，不发网络请求；密钥按所选 provider 的 [`Provider::api_key`] 读。
+    /// `provider.timeout_secs` 接在 HTTP 客户端上：连接与无响应等待都不超过它。
+    /// 0 表示不限；建不出带超时的客户端时也沿用 rig 的共享客户端。
     pub fn build_model(&self, model: &str) -> Result<DynModel<Completion>, ModelError> {
         let resolved = self.resolve_model(model)?;
         let key = resolved
@@ -548,14 +563,26 @@ impl Config {
                 credential: DEFAULT_CREDENTIAL_NAME.to_string(),
             })?;
 
-        let mut openai = OpenAIConfig::new(key);
+        // 本项目连的都是 OpenAI 兼容网关（DeepSeek、自建网关等），走
+        // `/chat/completions`。rig 的 OpenAI 方言默认走 `/responses`，
+        // 那些网关没有那个端点，会 404。
+        let mut openai = OpenAIConfig::new(key).with_route(Route::Chat);
         if let Some(base_url) = resolved.config.base_url.as_deref() {
             let base_url = base_url.trim();
             if !base_url.is_empty() {
                 openai = openai.with_base_url(base_url.to_string());
             }
         }
-        let model: DynModel<Completion> = openai.client().completion(resolved.model).erase();
+        // 超时只卡连接与两次数据之间的间隔，不设总时长：推理走流式，
+        // 还在持续出块的回答不该被截断。
+        let timeout = Duration::from_secs(resolved.config.timeout_secs);
+        let client = match timed_http(timeout) {
+            Some(http) => openai.connect(http),
+            // 0 表示不限；系统 CA 证书加载不了时也退回 rig 的共享客户端：
+            // 共享客户端会退回内置根证书，宁可没有超时，也不要连不上模型。
+            None => openai.client(),
+        };
+        let model: DynModel<Completion> = client.completion(resolved.model).erase();
         Ok(model)
     }
 
@@ -599,6 +626,22 @@ impl Config {
     pub fn graphs_dir(&self) -> PathBuf {
         expand_home(&self.daemon.graphs_dir)
     }
+}
+
+/// 带超时的 HTTP 客户端：连接与两次收到数据之间的等待都不超过 `timeout`。
+///
+/// `timeout` 为 0 表示不限，返回 `None`；也返回 `None` 表示客户端建不出来
+/// （例如宿主没有可用的系统 CA 证书），调用方该退回 rig 的共享客户端。
+fn timed_http(timeout: Duration) -> Option<rig_reqwest::ReqwestClient> {
+    if timeout.is_zero() {
+        return None;
+    }
+    let client = rig_reqwest::reqwest::Client::builder()
+        .connect_timeout(timeout)
+        .read_timeout(timeout)
+        .build()
+        .ok()?;
+    Some(rig_reqwest::ReqwestClient::from(client))
 }
 
 /// 配置来源。优先级从低到高：`share` < `system` < `user` < `cmdline` < 环境变量。
@@ -1458,5 +1501,50 @@ model_concurrency = 3
         let _ = std::fs::remove_file(&explicit);
         let _ = std::fs::remove_file(&env_file);
         let _ = std::fs::remove_dir_all(&cred_dir);
+    }
+
+    /// `provider.timeout_secs` 接在模型请求的 HTTP 客户端上：
+    /// 端点接了连接却不回话时，推理应在 timeout_secs 内失败，而不是一直等。
+    #[tokio::test]
+    async fn timeout_secs_约束模型请求() {
+        use rig_core::completion::Message;
+
+        use crate::context::Context;
+        use crate::infer::Inference;
+
+        // 只接连接、从不回话的假端点。
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let silent = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+
+        let key_file = temp_config_path("timeout-key");
+        std::fs::write(&key_file, "test-key\n").unwrap();
+        let mut config = Config::default();
+        config.provider.model = "silent".to_string();
+        config.provider.base_url = Some(format!("http://{addr}/v1"));
+        config.provider.api_key_file = Some(key_file.display().to_string());
+        config.provider.api_key_env = "IRIS_TEST_KEY_ABSENT".to_string();
+        config.provider.timeout_secs = 1;
+
+        let model = config.build_model("").unwrap();
+        let mut inference =
+            Inference::new(model, Context::from_messages([Message::user("你好")]).await);
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(Duration::from_secs(10), inference.run()).await;
+        assert!(result.is_ok(), "应在 timeout_secs 内失败，而不是一直等");
+        assert!(result.unwrap().is_err(), "静默端点应报请求失败");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "应该很快失败，实际 {:?}",
+            started.elapsed()
+        );
+
+        silent.abort();
+        let _ = std::fs::remove_file(&key_file);
     }
 }

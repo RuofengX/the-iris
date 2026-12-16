@@ -13,9 +13,11 @@ Description=irisOS khala 图推理 MCP 服务（用户级）
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/khala serve
+ExecStart=/usr/bin/khala serve --config /etc/iris/config.toml
 # infer 客户端的 bearer token（provision.sh 生成）。
 EnvironmentFile=-/etc/iris/a2a.env
+# socket 的组由 khala 配置的 socket_group 设置；用户单元不能
+# SupplementaryGroups。
 Restart=on-failure
 RestartSec=2
 TimeoutStopSec=15

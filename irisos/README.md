@@ -16,6 +16,9 @@
   `iris-infer` 与 `iris-skill`/`iris-khala`/`iris-boxes` 四个服务 active，
   `/agents/sandbox/.well-known/agent-card.json` 返回正常，`iris` 的登录 shell 是
   `/usr/bin/irish` 且 `irish -c` 可用。bootc 镜像本身的启动未验证。
+- 2026-12-16 再验证：用本地 mock 模型端点（OpenAI 兼容 + SSE）跑通真实推理链路——
+  JSON-RPC `SendMessage` 与 `irish -p "! 你好"` 都返回了模型回答。跨 UID 通道
+  用 `/run/iris/sockets`（0660，`iris-services` 组）配置用户 MCP 服务的 socket。
 - 镜像、仓库、内核 cmdline 中都不包含任何密钥。密钥只通过 systemd credentials 交给 `iris-infer.service`。
 
 ## 1. 目录与安装位置
@@ -63,7 +66,7 @@ install -Dm0755 target/release/boxes irisos/dist/boxes
 
 `irisos/dist/` 已被 `irisos/.gitignore` 忽略，不入库。
 
-**glibc/架构风险**：nix devShell 产出的动态链接二进制使用 nix 的 glibc/动态库，可能无法在 Fedora bootc 45 上运行。上机前需用 `ldd` 检查，或在与本镜像 base 匹配的 Fedora 构建环境产出二进制（或采用受控静态链接方案）。当前 `Containerfile` 按要求从 `dist/` COPY，尚未解决/验证这一点。
+**glibc/架构风险**：nix devShell 产出的动态链接二进制使用 nix 的 glibc/动态库，可能无法在 Fedora bootc 45 上运行。`Containerfile` 现在安装 `patchelf` 并把五个二进制的解释器与 RPATH 改回 `/lib64:/usr/lib64`（2026-12-16 在 Fedora 45 容器里验证可运行）。
 
 ### 3.2 固定 base digest 并构建
 

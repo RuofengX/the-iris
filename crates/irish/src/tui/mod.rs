@@ -11,9 +11,9 @@ use std::io::{self, Stdout};
 use std::time::{Duration, Instant};
 
 use ::a2a::TaskState;
+use core::Cancel;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
-use core::Cancel;
 use ratatui::backend::CrosstermBackend;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
@@ -299,7 +299,9 @@ fn setup() -> io::Result<(Screen, Terminal<CrosstermBackend<Stdout>>)> {
         .map(|(_, row)| row)
         .unwrap_or(rows.saturating_sub(1));
     let max_height = rows.saturating_sub(1).max(MIN_HEIGHT);
-    let height = rows.saturating_sub(cursor_row).clamp(MIN_HEIGHT, max_height);
+    let height = rows
+        .saturating_sub(cursor_row)
+        .clamp(MIN_HEIGHT, max_height);
     let backend = CrosstermBackend::new(io::stdout());
     let options = TerminalOptions {
         viewport: Viewport::Inline(height),
@@ -664,7 +666,10 @@ mod tests {
             "实际: {needing:?}"
         );
         let rejected = plain(&[end_line(Some(&TaskState::Rejected)).unwrap()]);
-        assert!(rejected[0].contains("TASK_STATE_REJECTED"), "实际: {rejected:?}");
+        assert!(
+            rejected[0].contains("TASK_STATE_REJECTED"),
+            "实际: {rejected:?}"
+        );
     }
 
     #[test]

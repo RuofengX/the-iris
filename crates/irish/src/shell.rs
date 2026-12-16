@@ -84,10 +84,7 @@ pub async fn run_script(
 }
 
 /// 把一段文本当标准输入里的脚本跑。
-pub async fn run_stdin(
-    settings: Settings,
-    input: &str,
-) -> Result<i32, Box<dyn std::error::Error>> {
+pub async fn run_stdin(settings: Settings, input: &str) -> Result<i32, Box<dyn std::error::Error>> {
     let mut shell = build(settings).await?;
     let params = shell.default_exec_params();
     let source = brush_core::SourceInfo::from("stdin");

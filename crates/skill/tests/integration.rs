@@ -6,21 +6,21 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use base64::Engine as _;
+use rmcp::ClientHandler;
 use rmcp::model::{
     CallToolRequestParams, ClientCapabilities, ClientConfig, ContentBlock, GetSkillRequestParams,
     Implementation, PaginatedRequestParams, ReadResourceDirectoryRequestParams,
     ReadResourceRequestParams, ResourceContents, SkillResources,
 };
-use rmcp::ClientHandler;
 use rmcp::service::{NotificationContext, RunningService, ServiceExt};
 use rmcp::transport::async_rw::AsyncRwTransport;
 use rmcp::{RoleClient, RoleServer};
 use serde_json::{Value, json};
+use skill::Library;
 use skill::config::{Config, Root};
 use skill::daemon::SkillHandler;
 use skill::model::ToolError;
 use skill::tools;
-use skill::Library;
 
 static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
 
@@ -156,7 +156,9 @@ fn text_contents(result: &rmcp::model::ReadResourceResult) -> String {
 fn blob_contents(result: &rmcp::model::ReadResourceResult) -> Vec<u8> {
     match &result.contents[0] {
         ResourceContents::BlobResourceContents { blob, .. } => {
-            base64::engine::general_purpose::STANDARD.decode(blob).unwrap()
+            base64::engine::general_purpose::STANDARD
+                .decode(blob)
+                .unwrap()
         }
         other => panic!("期望二进制资源，实得 {other:?}"),
     }
@@ -202,7 +204,10 @@ async fn 多根聚合_来源可见_嵌套默认隐藏_去重与诊断() {
     assert!(!names.contains(&"child"), "默认不列嵌套子技能：{names:?}");
 
     let skills = listed["skills"].as_array().unwrap();
-    let alpha: Vec<&Value> = skills.iter().filter(|item| item["name"] == "alpha").collect();
+    let alpha: Vec<&Value> = skills
+        .iter()
+        .filter(|item| item["name"] == "alpha")
+        .collect();
     assert_eq!(alpha.len(), 1, "同一真实目录的 symlink 被去重");
     assert_eq!(alpha[0]["source"], "agents");
     assert_eq!(alpha[0]["uri"], "skill://agents/alpha/SKILL.md");
@@ -261,11 +266,10 @@ async fn 宽松_frontmatter_扩展字段_禁用技能与坏文件() {
     write_skill(
         &agents,
         "hidden",
-        &simple_skill_md("hidden", "隐藏技能", "# Hidden\n")
-            .replace(
-                "description: 隐藏技能\n",
-                "description: 隐藏技能\ndisable-model-invocation: true\n",
-            ),
+        &simple_skill_md("hidden", "隐藏技能", "# Hidden\n").replace(
+            "description: 隐藏技能\n",
+            "description: 隐藏技能\ndisable-model-invocation: true\n",
+        ),
     );
     write_skill(
         &agents,
@@ -283,10 +287,16 @@ async fn 宽松_frontmatter_扩展字段_禁用技能与坏文件() {
         .collect();
     assert!(names.contains(&"loose"));
     assert!(names.contains(&"broken"));
-    assert!(!names.contains(&"hidden"), "disable-model-invocation 应隐藏");
+    assert!(
+        !names.contains(&"hidden"),
+        "disable-model-invocation 应隐藏"
+    );
 
     let loaded = call_value(&lib, "skill_load", json!({"name": "loose"})).await;
-    assert_eq!(loaded["description"].as_str().unwrap().chars().count(), 1100);
+    assert_eq!(
+        loaded["description"].as_str().unwrap().chars().count(),
+        1100
+    );
     assert_eq!(loaded["frontmatter"]["custom-extra"], "keep");
     assert_eq!(
         loaded["frontmatter"]["allowed-tools"],
@@ -316,9 +326,15 @@ async fn 宽松_frontmatter_扩展字段_禁用技能与坏文件() {
         .iter()
         .map(|item| item["code"].as_str().unwrap())
         .collect();
-    assert!(broken_codes.contains(&"invalid_frontmatter"), "{broken_codes:?}");
+    assert!(
+        broken_codes.contains(&"invalid_frontmatter"),
+        "{broken_codes:?}"
+    );
     assert!(broken_codes.contains(&"missing_name"), "{broken_codes:?}");
-    assert!(broken_codes.contains(&"missing_description"), "{broken_codes:?}");
+    assert!(
+        broken_codes.contains(&"missing_description"),
+        "{broken_codes:?}"
+    );
 
     let validation = call_value(&lib, "skill_validate", json!({"name": "broken"})).await;
     assert_eq!(validation["ok"], false);
@@ -432,7 +448,13 @@ async fn skill_read_文本_二进制_安全与大小限制() {
         .unwrap();
     assert_eq!(decoded, binary);
 
-    for bad in ["../secret.txt", "/etc/passwd", "references/../../x", "a//b", ""] {
+    for bad in [
+        "../secret.txt",
+        "/etc/passwd",
+        "references/../../x",
+        "a//b",
+        "",
+    ] {
         let error = call_error(&lib, "skill_read", json!({"uri": uri, "path": bad})).await;
         assert_eq!(error.code, "invalid_path", "{bad:?}");
     }
@@ -499,11 +521,13 @@ async fn 写入流程_create_write_patch_file_delete() {
     assert!(disk_text.contains("allowed-tools:"));
 
     let listed = call_value(&lib, "skills_list", json!({})).await;
-    assert!(listed["skills"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|item| item["name"] == "created"));
+    assert!(
+        listed["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["name"] == "created")
+    );
 
     // 重复创建、非法名、只读根与未知根。
     let dup = call_error(
@@ -580,7 +604,10 @@ async fn 写入流程_create_write_patch_file_delete() {
     let text_after = fs::read_to_string(skill_dir.join("SKILL.md")).unwrap();
     assert!(text_after.contains("version: 2"), "{text_after:?}");
     assert!(!text_after.contains("license: MIT"), "{text_after:?}");
-    assert!(text_after.contains("description: 更新后的描述"), "{text_after:?}");
+    assert!(
+        text_after.contains("description: 更新后的描述"),
+        "{text_after:?}"
+    );
     assert!(text_after.contains("allowed-tools:"), "{text_after:?}");
     assert!(text_after.contains("# Updated\n"));
     let loaded = call_value(&lib, "skill_load", json!({"name": "created"})).await;
@@ -676,11 +703,13 @@ async fn 写入流程_create_write_patch_file_delete() {
     );
     let guide_digest = written["digest"].as_str().unwrap().to_string();
     let loaded = call_value(&lib, "skill_load", json!({"name": "created"})).await;
-    assert!(loaded["files"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|file| file["path"] == "references/guide.md"));
+    assert!(
+        loaded["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|file| file["path"] == "references/guide.md")
+    );
     let read = call_value(
         &lib,
         "skill_read",
@@ -750,7 +779,13 @@ async fn 写入流程_create_write_patch_file_delete() {
     fs::create_dir_all(&outside_dir).unwrap();
     std::os::unix::fs::symlink(&outside_dir, skill_dir.join("linkdir")).unwrap();
 
-    for bad in ["SKILL.md", "../escape.md", "/tmp/escape.md", "references", "a//b"] {
+    for bad in [
+        "SKILL.md",
+        "../escape.md",
+        "/tmp/escape.md",
+        "references",
+        "a//b",
+    ] {
         let error = call_error(
             &lib,
             "skill_write_file",
@@ -811,11 +846,13 @@ async fn 写入流程_create_write_patch_file_delete() {
     let gone = call_error(&lib, "skill_load", json!({"name": "created"})).await;
     assert_eq!(gone.code, "not_found");
     let listed = call_value(&lib, "skills_list", json!({})).await;
-    assert!(!listed["skills"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|item| item["name"] == "created"));
+    assert!(
+        !listed["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["name"] == "created")
+    );
 }
 
 #[tokio::test]
@@ -823,12 +860,7 @@ async fn 写入大小限制() {
     let tmp = TempDir::new("writelimit");
     let agents = tmp.0.join("agents");
     write_simple_skill(&agents, "small", "small", "小技能");
-    let lib = make_library(config(
-        vec![root("agents", &agents, true, false)],
-        256,
-        50,
-    ))
-    .await;
+    let lib = make_library(config(vec![root("agents", &agents, true, false)], 256, 50)).await;
 
     let big_body = "x".repeat(400);
     let error = call_error(
@@ -865,12 +897,7 @@ async fn 外部修改通过_mtime_刷新索引() {
     let tmp = TempDir::new("refresh");
     let agents = tmp.0.join("agents");
     write_simple_skill(&agents, "fresh", "fresh", "旧描述");
-    let lib = make_library(config(
-        vec![root("agents", &agents, true, false)],
-        4096,
-        50,
-    ))
-    .await;
+    let lib = make_library(config(vec![root("agents", &agents, true, false)], 4096, 50)).await;
     let loaded = call_value(&lib, "skill_load", json!({"name": "fresh"})).await;
     assert_eq!(loaded["description"], "旧描述");
 
@@ -889,21 +916,25 @@ async fn 外部修改通过_mtime_刷新索引() {
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     write_simple_skill(&agents, "added", "added", "新增");
     let listed = call_value(&lib, "skills_list", json!({})).await;
-    assert!(listed["skills"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|item| item["name"] == "added"));
+    assert!(
+        listed["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["name"] == "added")
+    );
 
     // 删除技能目录。
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     fs::remove_dir_all(agents.join("added")).unwrap();
     let listed = call_value(&lib, "skills_list", json!({})).await;
-    assert!(!listed["skills"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|item| item["name"] == "added"));
+    assert!(
+        !listed["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["name"] == "added")
+    );
 }
 
 #[tokio::test]
@@ -921,9 +952,8 @@ async fn mcp_duplex_技能扩展与工具面() {
     fs::create_dir_all(skill_dir.join("bin")).unwrap();
     let binary = vec![0u8, 255, 1];
     fs::write(skill_dir.join("bin/blob.bin"), &binary).unwrap();
-    let lib = Arc::new(
-        make_library(config(vec![root("agents", &agents, true, false)], 4096, 50)).await,
-    );
+    let lib =
+        Arc::new(make_library(config(vec![root("agents", &agents, true, false)], 4096, 50)).await);
     let (client, server) = connect_mcp(lib.clone()).await;
 
     let info = client.peer().peer_info().expect("缺少握手信息");
@@ -959,7 +989,10 @@ async fn mcp_duplex_技能扩展与工具面() {
     assert_ne!(result.is_error, Some(true));
     let value = tool_result_value(&result);
     assert_eq!(value["count"], 1);
-    assert_eq!(value["skills"][0]["uri"], "skill://agents/mcp-demo/SKILL.md");
+    assert_eq!(
+        value["skills"][0]["uri"],
+        "skill://agents/mcp-demo/SKILL.md"
+    );
 
     let args = json!({"name": "mcp-demo"}).as_object().unwrap().clone();
     let result = client
@@ -969,11 +1002,13 @@ async fn mcp_duplex_技能扩展与工具面() {
         .unwrap();
     let loaded = tool_result_value(&result);
     assert_eq!(loaded["body"], "# 正文\n");
-    assert!(loaded["files"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|file| file["path"] == "references/guide.md"));
+    assert!(
+        loaded["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|file| file["path"] == "references/guide.md")
+    );
 
     let args = json!({"uri": "skill://agents/mcp-demo/SKILL.md", "path": "../x"})
         .as_object()
@@ -1013,9 +1048,11 @@ async fn mcp_duplex_技能扩展与工具面() {
         skill_md.digest,
         rmcp::model::sha256_digest(fs::read(skill_dir.join("SKILL.md")).unwrap().as_slice())
     );
-    assert!(files
-        .iter()
-        .any(|file| file.uri == "skill://agents/mcp-demo/references/guide.md"));
+    assert!(
+        files
+            .iter()
+            .any(|file| file.uri == "skill://agents/mcp-demo/references/guide.md")
+    );
     assert_eq!(
         skill.meta.as_ref().unwrap().0.get("source"),
         Some(&Value::String("agents".into()))
@@ -1023,7 +1060,9 @@ async fn mcp_duplex_技能扩展与工具面() {
 
     let got = client
         .peer()
-        .get_skill(GetSkillRequestParams::new("skill://agents/mcp-demo/SKILL.md"))
+        .get_skill(GetSkillRequestParams::new(
+            "skill://agents/mcp-demo/SKILL.md",
+        ))
         .await
         .unwrap();
     assert_eq!(got.skill.uri, "skill://agents/mcp-demo/SKILL.md");
@@ -1124,10 +1163,12 @@ async fn mcp_duplex_技能扩展与工具面() {
     assert_ne!(result.is_error, Some(true));
     assert!(agents.join("mcp-created/SKILL.md").exists());
     let skills = client.peer().list_skills(None).await.unwrap();
-    assert!(skills
-        .skills
-        .iter()
-        .any(|skill| skill.frontmatter.name == "mcp-created"));
+    assert!(
+        skills
+            .skills
+            .iter()
+            .any(|skill| skill.frontmatter.name == "mcp-created")
+    );
 
     client.cancel().await.unwrap();
     server.abort();
@@ -1139,14 +1180,8 @@ async fn mcp_duplex_分页() {
     let agents = tmp.0.join("agents");
     write_simple_skill(&agents, "one", "one", "一");
     write_simple_skill(&agents, "two", "two", "二");
-    let lib = Arc::new(
-        make_library(config(
-            vec![root("agents", &agents, true, false)],
-            4096,
-            1,
-        ))
-        .await,
-    );
+    let lib =
+        Arc::new(make_library(config(vec![root("agents", &agents, true, false)], 4096, 1)).await);
     let (client, server) = connect_mcp(lib).await;
 
     let first = client.peer().list_skills(None).await.unwrap();
@@ -1154,7 +1189,9 @@ async fn mcp_duplex_分页() {
     let cursor = first.next_cursor.expect("应有下一页游标");
     let second = client
         .peer()
-        .list_skills(Some(PaginatedRequestParams::default().with_cursor(Some(cursor))))
+        .list_skills(Some(
+            PaginatedRequestParams::default().with_cursor(Some(cursor)),
+        ))
         .await
         .unwrap();
     assert_eq!(second.skills.len(), 1);
@@ -1165,7 +1202,9 @@ async fn mcp_duplex_分页() {
     let cursor = first.next_cursor.expect("资源列表也应分页");
     let second = client
         .peer()
-        .list_resources(Some(PaginatedRequestParams::default().with_cursor(Some(cursor))))
+        .list_resources(Some(
+            PaginatedRequestParams::default().with_cursor(Some(cursor)),
+        ))
         .await
         .unwrap();
     assert_eq!(second.resources.len(), 1);
@@ -1207,19 +1246,23 @@ async fn 配置_include_nested_列出嵌套技能() {
 
     let listed = call_value(&lib, "skills_list", json!({})).await;
     assert_eq!(listed["count"], 2);
-    assert!(listed["skills"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|item| item["name"] == "child" && item["nested"] == true));
+    assert!(
+        listed["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["name"] == "child" && item["nested"] == true)
+    );
 
     let (client, server) = connect_mcp(lib).await;
     let skills = client.peer().list_skills(None).await.unwrap();
     assert_eq!(skills.skills.len(), 2);
-    assert!(skills
-        .skills
-        .iter()
-        .any(|skill| skill.frontmatter.name == "child"));
+    assert!(
+        skills
+            .skills
+            .iter()
+            .any(|skill| skill.frontmatter.name == "child")
+    );
     client.cancel().await.unwrap();
     server.abort();
 }
@@ -1229,9 +1272,8 @@ async fn 写入后发送_list_changed_通知() {
     let tmp = TempDir::new("notify");
     let agents = tmp.0.join("agents");
     fs::create_dir_all(&agents).unwrap();
-    let lib = Arc::new(
-        make_library(config(vec![root("agents", &agents, true, false)], 4096, 50)).await,
-    );
+    let lib =
+        Arc::new(make_library(config(vec![root("agents", &agents, true, false)], 4096, 50)).await);
     let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
     let (server_read, server_write) = tokio::io::split(server_io);
     let transport = AsyncRwTransport::<RoleServer, _, _>::new(server_read, server_write);

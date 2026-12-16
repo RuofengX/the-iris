@@ -469,10 +469,7 @@ mod tests {
             "实际: {}",
             text(&result)
         );
-        assert_eq!(
-            backend.container_names(),
-            vec!["boxes-alice", "boxes-bob"]
-        );
+        assert_eq!(backend.container_names(), vec!["boxes-alice", "boxes-bob"]);
 
         alice.cancel().await.unwrap();
         bob.cancel().await.unwrap();

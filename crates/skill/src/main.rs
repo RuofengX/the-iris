@@ -13,9 +13,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
+use skill::Library;
 use skill::config::Config;
 use skill::daemon::{self, SkillHandler};
-use skill::Library;
 
 /// 命令行参数。
 #[derive(Parser)]

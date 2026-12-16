@@ -174,4 +174,3 @@ fn state_name(turn: &Turn) -> String {
         None => "未给出状态".to_string(),
     }
 }
-

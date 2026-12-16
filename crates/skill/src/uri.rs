@@ -92,10 +92,7 @@ pub fn validate_relative_path(path: &str) -> Result<String, ToolError> {
     if path.is_empty() {
         return Err(ToolError::new("invalid_path", "路径不能为空"));
     }
-    if path.starts_with('/')
-        || path.starts_with('\\')
-        || path.contains('\\')
-        || path.contains('\0')
+    if path.starts_with('/') || path.starts_with('\\') || path.contains('\\') || path.contains('\0')
     {
         return Err(ToolError::new(
             "invalid_path",
@@ -141,10 +138,7 @@ mod tests {
         assert_eq!(encode_segment("a b.md"), "a%20b.md");
         assert_eq!(encode_segment("说明.md"), "%E8%AF%B4%E6%98%8E.md");
         let encoded = encode_rel_path("references/说明 1.md");
-        assert_eq!(
-            decode_rel_path(&encoded).unwrap(),
-            "references/说明 1.md"
-        );
+        assert_eq!(decode_rel_path(&encoded).unwrap(), "references/说明 1.md");
     }
 
     #[test]
@@ -158,7 +152,10 @@ mod tests {
 
     #[test]
     fn 基础_uri_命名规则() {
-        assert_eq!(build_base_uri("agents", "archify", "archify"), "skill://agents/archify");
+        assert_eq!(
+            build_base_uri("agents", "archify", "archify"),
+            "skill://agents/archify"
+        );
         assert_eq!(
             build_base_uri("pi", "police-skills/sub", "sub"),
             "skill://pi/police-skills/sub"
@@ -179,8 +176,21 @@ mod tests {
 
     #[test]
     fn 相对路径校验拒绝穿越与绝对路径() {
-        assert_eq!(validate_relative_path("references/a.md").unwrap(), "references/a.md");
-        for bad in ["", "/etc/passwd", "../x", "a/../b", "a//b", "./a", "a/./b", "a\\b", "C:/x"] {
+        assert_eq!(
+            validate_relative_path("references/a.md").unwrap(),
+            "references/a.md"
+        );
+        for bad in [
+            "",
+            "/etc/passwd",
+            "../x",
+            "a/../b",
+            "a//b",
+            "./a",
+            "a/./b",
+            "a\\b",
+            "C:/x",
+        ] {
             let error = validate_relative_path(bad).unwrap_err();
             assert_eq!(error.code, "invalid_path", "{bad:?}");
         }

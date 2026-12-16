@@ -952,6 +952,7 @@ dependencies = [
  "http",
  "rig-core",
  "rig-memory",
+ "rig-reqwest",
  "rig-rmcp",
  "rig-sqlite",
  "rmcp",
@@ -2122,6 +2123,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tower",
 ]
 
 [[package]]

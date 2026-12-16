@@ -16,6 +16,8 @@ Description=irisOS skill MCP 技能服务（用户级）
 [Service]
 Type=simple
 ExecStart=/usr/bin/skill serve
+# socket 的组由 skill.toml 的 socket_group 设置；用户单元不能
+# SupplementaryGroups（用户 systemd 不改组）。
 Restart=on-failure
 RestartSec=2
 TimeoutStopSec=15

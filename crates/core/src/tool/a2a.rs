@@ -37,8 +37,17 @@
 //! 自调用：`allow_self` 为假时 [`A2aCardBuilder::build`] 直接拒绝；开启后就是
 //! 普通卡片工具走本机 loopback HTTP，不设客户端侧深度/超时预算（由服务端算深度、
 //! 子任务使用独立 Context）。
+//!
+//! 每次调用从 `ToolContext` 读推理注入的 [`TaskScope`]，把当前任务 id 放进请求
+//! metadata 的 `iris.parent_task_id` 键，远端据此算深度、接上任务链；子任务仍由远端
+//! 开独立的 `contextId`。
+//!
+//! # 思考与答案
+//!
+//! infer 侧把正文放在 artifact id `response`，思考放在 `reasoning`。合并时
+//! `reasoning` 的文本进独立的 `reasoning` 字段，不算进答案正文（`reply`）。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -62,12 +71,24 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::infer::Cancel;
+use crate::infer::{Cancel, TaskScope};
 
 pub use ::a2a::AgentCard;
 
 /// 默认工具名前缀，与 MCP 的 `<server>__` 习惯并存，避免和 shell/skill/graph 撞名。
 pub const DEFAULT_PREFIX: &str = "a2a_";
+
+/// 请求 metadata 里的父任务 id 键。
+///
+/// 与 `crates/infer` 的 `METADATA_PARENT` 同名：推理侧按这个键读出父任务 id，
+/// 据此算调用深度、接上任务链。
+const METADATA_PARENT: &str = "iris.parent_task_id";
+
+/// 推理侧放思考的 artifact id。
+///
+/// infer 把正文放在 `response`，思考放在 `reasoning`；后者是思考通道，
+/// 不能拼进答案正文。
+const REASONING_ARTIFACT_ID: &str = "reasoning";
 
 /// 大多数厂商接受的工具名长度上限。
 const MAX_TOOL_NAME: usize = 64;
@@ -254,8 +275,10 @@ impl A2aCardBuilder {
                     .scope::<Cancel>()
                     .map(|cancel| (*cancel).clone())
                     .or_else(|| fallback_cancel.clone());
+                // 父任务 id 来自推理注入的任务作用域：当前任务就是远端子任务的父任务。
+                let parent = current_task_id(context);
                 let client = Arc::clone(&client);
-                Box::pin(async move { run_call(client, streams, arguments, cancel).await })
+                Box::pin(async move { run_call(client, streams, arguments, cancel, parent).await })
             },
         ))
     }
@@ -437,12 +460,35 @@ fn truncate_chars(text: &str, max: usize) -> String {
     cut
 }
 
+/// 当前推理所属的任务 id，作为父任务 id 传给远端。
+///
+/// 推理通过 `ToolContext` 注入 [`TaskScope`]；没注入或还没分配任务 id 时为空，
+/// 请求不带父任务 id。
+fn current_task_id(context: &ToolContext) -> Option<String> {
+    let scope = context.get::<TaskScope>().ok().flatten()?;
+    scope.task_id
+}
+
+/// 发给远端的请求 metadata。
+///
+/// 只有父任务 id 时才有内容；子任务仍然由远端开独立的 contextId。
+fn request_metadata(parent_task_id: Option<&str>) -> Option<HashMap<String, Value>> {
+    let parent = parent_task_id?;
+    let mut metadata = HashMap::new();
+    metadata.insert(
+        METADATA_PARENT.to_string(),
+        Value::String(parent.to_string()),
+    );
+    Some(metadata)
+}
+
 /// 调用远端 A2A 智能体，处理流式/非流式与取消。
 async fn run_call(
     client: Arc<A2AClient<Box<dyn Transport>>>,
     streams: bool,
     arguments: Value,
     cancel: Option<Cancel>,
+    parent_task_id: Option<String>,
 ) -> Result<ToolOutput, ToolExecutionError> {
     let args: Args = serde_json::from_value(arguments)
         .map_err(|error| ToolExecutionError::invalid_args(format!("参数不合法: {error}")))?;
@@ -450,11 +496,12 @@ async fn run_call(
         return Err(ToolExecutionError::invalid_args("message 不能为空"));
     }
     let message = build_message(&args);
+    let metadata = request_metadata(parent_task_id.as_deref());
     let mut guard = CancelGuard::new(Arc::clone(&client));
     let outcome = if streams {
-        run_streaming(&client, message, &mut guard, cancel.as_ref()).await
+        run_streaming(&client, message, metadata, &mut guard, cancel.as_ref()).await
     } else {
-        run_blocking(&client, message, &mut guard, cancel.as_ref()).await
+        run_blocking(&client, message, metadata, &mut guard, cancel.as_ref()).await
     };
     match outcome {
         Ok(reply) => {
@@ -476,13 +523,14 @@ fn build_message(args: &Args) -> Message {
 async fn run_streaming(
     client: &Arc<A2AClient<Box<dyn Transport>>>,
     message: Message,
+    metadata: Option<HashMap<String, Value>>,
     guard: &mut CancelGuard,
     cancel: Option<&Cancel>,
 ) -> Result<CardReply, ToolExecutionError> {
     let request = SendMessageRequest {
         message,
         configuration: None,
-        metadata: None,
+        metadata,
         tenant: None,
     };
     let mut stream = match wait_or_cancel(client.send_streaming_message(&request), cancel).await {
@@ -497,7 +545,7 @@ async fn run_streaming(
     // guard 可变借用重叠。
     enum StreamStep {
         Cancelled,
-        Next(Option<Result<StreamResponse, A2AError>>),
+        Next(Box<Option<Result<StreamResponse, A2AError>>>),
     }
     let mut assembly = Assembly::default();
     loop {
@@ -506,17 +554,17 @@ async fn run_streaming(
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => StreamStep::Cancelled,
-                    next = stream.next() => StreamStep::Next(next),
+                    next = stream.next() => StreamStep::Next(Box::new(next)),
                 }
             }
-            None => StreamStep::Next(stream.next().await),
+            None => StreamStep::Next(Box::new(stream.next().await)),
         };
         let next = match step {
             StreamStep::Cancelled => {
                 cancel_remote(client, guard).await;
                 return Err(cancelled_error());
             }
-            StreamStep::Next(next) => next,
+            StreamStep::Next(next) => *next,
         };
         let Some(event) = next else {
             if !assembly.settled() {
@@ -545,6 +593,7 @@ async fn run_streaming(
 async fn run_blocking(
     client: &Arc<A2AClient<Box<dyn Transport>>>,
     message: Message,
+    metadata: Option<HashMap<String, Value>>,
     guard: &mut CancelGuard,
     cancel: Option<&Cancel>,
 ) -> Result<CardReply, ToolExecutionError> {
@@ -556,7 +605,7 @@ async fn run_blocking(
             history_length: None,
             return_immediately: Some(true),
         }),
-        metadata: None,
+        metadata,
         tenant: None,
     };
     let response = match wait_or_cancel(client.send_message(&request), cancel).await {
@@ -726,6 +775,8 @@ fn task_settled(state: &TaskState) -> bool {
 #[derive(Debug, Default)]
 struct CardReply {
     text: String,
+    /// 思考通道的文本：来自 `reasoning` artifact，不算答案正文。
+    reasoning: String,
     data: Vec<Value>,
     files: Vec<CardFile>,
     context_id: Option<String>,
@@ -829,15 +880,14 @@ impl Assembly {
             }
             return reply;
         }
-        let artifact_parts: Vec<&Part> = self
+        let has_parts = self
             .artifacts
             .iter()
-            .flat_map(|artifact| artifact.parts.iter())
-            .collect();
+            .any(|artifact| !artifact.parts.is_empty());
         let finished = self.state == Some(TaskState::Completed);
-        if (finished || self.status_message.is_none()) && !artifact_parts.is_empty() {
-            return reply_from_parts(
-                artifact_parts.into_iter(),
+        if (finished || self.status_message.is_none()) && has_parts {
+            return reply_from_artifacts(
+                &self.artifacts,
                 self.context_id.clone(),
                 self.task_id.clone(),
                 self.state.clone(),
@@ -904,19 +954,11 @@ fn reply_from_task(task: Task) -> CardReply {
     let context_id = Some(task.context_id.clone());
     let task_id = Some(task.id.clone());
     let state = Some(task.status.state.clone());
-    let artifact_parts: Vec<&Part> = task
-        .artifacts
-        .as_ref()
-        .map(|artifacts| {
-            artifacts
-                .iter()
-                .flat_map(|artifact| artifact.parts.iter())
-                .collect()
-        })
-        .unwrap_or_default();
+    let artifacts = task.artifacts.as_deref().unwrap_or_default();
+    let has_parts = artifacts.iter().any(|artifact| !artifact.parts.is_empty());
     let finished = task.status.state == TaskState::Completed;
-    if (finished || task.status.message.is_none()) && !artifact_parts.is_empty() {
-        return reply_from_parts(artifact_parts.into_iter(), context_id, task_id, state);
+    if (finished || task.status.message.is_none()) && has_parts {
+        return reply_from_artifacts(artifacts, context_id, task_id, state);
     }
     if let Some(message) = task.status.message {
         return reply_from_parts(message.parts.iter(), context_id, task_id, state);
@@ -927,6 +969,38 @@ fn reply_from_task(task: Task) -> CardReply {
         state,
         ..CardReply::default()
     }
+}
+
+/// 从 artifact 组出回答。
+///
+/// `reasoning` artifact 的文本进思考字段，不算答案正文；其余部件（含 `response`
+/// artifact 的正文、所有文件与结构化数据）照旧。
+fn reply_from_artifacts(
+    artifacts: &[Artifact],
+    context_id: Option<String>,
+    task_id: Option<String>,
+    state: Option<TaskState>,
+) -> CardReply {
+    let (reasoning, answer) = split_reasoning(artifacts);
+    let mut reply = reply_from_parts(answer.into_iter(), context_id, task_id, state);
+    reply.reasoning = reasoning.join("\n");
+    reply
+}
+
+/// 把 artifact 的部件分成思考文本与其余两部分，各自保持顺序。
+fn split_reasoning(artifacts: &[Artifact]) -> (Vec<&str>, Vec<&Part>) {
+    let mut reasoning = Vec::new();
+    let mut answer = Vec::new();
+    for artifact in artifacts {
+        let is_reasoning = artifact.artifact_id == REASONING_ARTIFACT_ID;
+        for part in &artifact.parts {
+            match (&part.content, is_reasoning) {
+                (PartContent::Text(text), true) => reasoning.push(text.as_str()),
+                _ => answer.push(part),
+            }
+        }
+    }
+    (reasoning, answer)
 }
 
 fn reply_from_parts<'a>(
@@ -963,21 +1037,21 @@ fn reply_from_parts<'a>(
 
 /// 失败、被拒或被取消的任务转成工具错误；其余状态返回 JSON + 图片内容块。
 fn reply_output(reply: &CardReply) -> Result<ToolOutput, ToolExecutionError> {
-    if let Some(state) = &reply.state {
-        if matches!(
+    if let Some(state) = &reply.state
+        && matches!(
             state,
             TaskState::Failed | TaskState::Rejected | TaskState::Canceled
-        ) {
-            let detail = if reply.text.trim().is_empty() {
-                "无状态说明".to_string()
-            } else {
-                truncate_chars(reply.text.trim(), 1000)
-            };
-            return Err(ToolExecutionError::other(format!(
-                "A2A 任务未完成: state={}, {detail}",
-                state_name(state)
-            )));
-        }
+        )
+    {
+        let detail = if reply.text.trim().is_empty() {
+            "无状态说明".to_string()
+        } else {
+            truncate_chars(reply.text.trim(), 1000)
+        };
+        return Err(ToolExecutionError::other(format!(
+            "A2A 任务未完成: state={}, {detail}",
+            state_name(state)
+        )));
     }
 
     let mut images = Vec::new();
@@ -988,6 +1062,7 @@ fn reply_output(reply: &CardReply) -> Result<ToolOutput, ToolExecutionError> {
         .collect();
     let mut summary = Map::new();
     summary.insert("reply".into(), json!(reply.text));
+    summary.insert("reasoning".into(), json!(reply.reasoning));
     summary.insert("context_id".into(), json!(reply.context_id));
     summary.insert("task_id".into(), json!(reply.task_id));
     summary.insert("state".into(), json!(reply.state.as_ref().map(state_name)));
@@ -1124,12 +1199,13 @@ mod tests {
         card
     }
 
-    /// 测试服务端状态：记录收到的 CancelTask 与 context_id。
+    /// 测试服务端状态：记录收到的 CancelTask、context_id 与请求里的父任务 id。
     struct MockState {
         cancel_calls: AtomicUsize,
         started: Notify,
         cancelled: watch::Sender<bool>,
         contexts: Mutex<Vec<String>>,
+        parents: Mutex<Vec<Option<String>>>,
     }
 
     #[derive(Clone)]
@@ -1146,15 +1222,17 @@ mod tests {
                     started: Notify::new(),
                     cancelled,
                     contexts: Mutex::new(Vec::new()),
+                    parents: Mutex::new(Vec::new()),
                 }),
             }
         }
     }
 
-    fn channel_stream() -> (
-        mpsc::UnboundedSender<Result<StreamResponse, A2AError>>,
-        BoxStream<'static, Result<StreamResponse, A2AError>>,
-    ) {
+    /// 测试服务端的流式响应：发送端与流端。
+    type EventSender = mpsc::UnboundedSender<Result<StreamResponse, A2AError>>;
+    type EventStream = BoxStream<'static, Result<StreamResponse, A2AError>>;
+
+    fn channel_stream() -> (EventSender, EventStream) {
         let (sender, receiver) = mpsc::unbounded_channel();
         let stream = futures::stream::unfold(receiver, |mut receiver| async move {
             receiver.recv().await.map(|item| (item, receiver))
@@ -1195,7 +1273,14 @@ mod tests {
             let continued = ctx.stored_task.is_some();
             let task_id = ctx.task_id;
             let context_id = ctx.context_id;
+            let parent = ctx
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get(METADATA_PARENT))
+                .and_then(|value| value.as_str())
+                .map(str::to_string);
             state.contexts.lock().unwrap().push(context_id.clone());
+            state.parents.lock().unwrap().push(parent);
             let (sender, stream) = channel_stream();
 
             tokio::spawn(async move {
@@ -1288,6 +1373,30 @@ mod tests {
                     huge.media_type = Some("image/png".into());
                     huge.filename = Some("huge.png".into());
                     parts.push(huge);
+                }
+                let artifacts = if text.contains("思考") {
+                    vec![Artifact {
+                        artifact_id: REASONING_ARTIFACT_ID.into(),
+                        name: None,
+                        description: None,
+                        parts: vec![Part::text("先想一步。")],
+                        metadata: None,
+                        extensions: None,
+                    }]
+                } else {
+                    Vec::new()
+                };
+                for artifact in artifacts {
+                    let _ = sender.send(Ok(StreamResponse::ArtifactUpdate(
+                        TaskArtifactUpdateEvent {
+                            task_id: task_id.clone(),
+                            context_id: context_id.clone(),
+                            artifact,
+                            append: Some(false),
+                            last_chunk: Some(true),
+                            metadata: None,
+                        },
+                    )));
                 }
                 let _ = sender.send(Ok(StreamResponse::ArtifactUpdate(
                     TaskArtifactUpdateEvent {
@@ -1494,6 +1603,70 @@ mod tests {
         assert_eq!(json["state"], "TASK_STATE_COMPLETED");
         assert_eq!(json["reply"], "续接完成");
         assert_eq!(json["task_id"], task_id);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn 调用带任务作用域时请求里有父任务_id() {
+        let (base, state, handle) = spawn_server(MockExecutor::new()).await;
+        let mut context = ToolContext::new();
+        context
+            .insert(
+                TaskScope::new()
+                    .task_id("parent-task")
+                    .context_id("parent-ctx"),
+            )
+            .unwrap();
+
+        // 流式与非流式两条路径都要带上父任务 id。
+        for streaming in [true, false] {
+            let tool = build_tool(&base, streaming).await;
+            let output = tool
+                .run_with(&mut context, json!({"message": "你好"}))
+                .await
+                .unwrap();
+            let json = output.as_content()[0].as_json().unwrap();
+            assert_ne!(
+                json["context_id"], "parent-ctx",
+                "子任务仍用独立 context_id"
+            );
+        }
+
+        assert_eq!(
+            state.parents.lock().unwrap().as_slice(),
+            &[
+                Some("parent-task".to_string()),
+                Some("parent-task".to_string())
+            ],
+            "两次请求的 metadata 都应带父任务 id"
+        );
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn 没有任务作用域时不带父任务_id() {
+        let (base, state, handle) = spawn_server(MockExecutor::new()).await;
+        let tool = build_tool(&base, true).await;
+        tool.run(json!({"message": "你好"})).await.unwrap();
+        assert_eq!(state.parents.lock().unwrap().as_slice(), &[None]);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn 思考_artifact_不进答案正文() {
+        let (base, _state, handle) = spawn_server(MockExecutor::new()).await;
+        let tool = build_tool(&base, true).await;
+
+        let output = tool.run(json!({"message": "带思考"})).await.unwrap();
+        let json = output.as_content()[0].as_json().unwrap();
+        assert_eq!(json["reply"], "回声: 带思考");
+        assert_eq!(json["reasoning"], "先想一步。");
+
+        // 没有思考时字段也在，只是空串；答案正文照旧。
+        let output = tool.run(json!({"message": "你好"})).await.unwrap();
+        let json = output.as_content()[0].as_json().unwrap();
+        assert_eq!(json["reply"], "回声: 你好");
+        assert_eq!(json["reasoning"], "");
         handle.abort();
     }
 

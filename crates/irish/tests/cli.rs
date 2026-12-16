@@ -52,7 +52,7 @@ fn irish(home: &Home, args: &[&str], stdin: Option<&str>) -> Output {
     command.env("PATH", std::env::var("PATH").unwrap_or_default());
     command.env("USER", "irish-test");
     command.env("TERM", "dumb");
-    if let Some(input) = stdin {
+    if stdin.is_some() {
         command.stdin(Stdio::piped());
     } else {
         command.stdin(Stdio::null());
@@ -109,7 +109,11 @@ fn 减_c_的位置参数是_0_与_1() {
     // 没给位置名字时 `$0` 是启动时的名字。
     let out = irish(&home, &["-c", "echo $0"], None);
     assert_eq!(code(&out), 0);
-    assert!(stdout(&out).trim().ends_with("irish"), "实际: {}", stdout(&out));
+    assert!(
+        stdout(&out).trim().ends_with("irish"),
+        "实际: {}",
+        stdout(&out)
+    );
 }
 
 #[test]
@@ -120,7 +124,11 @@ fn 减_c_下管道重定向与展开都工作() {
     assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
     assert_eq!(stdout(&out), "a\nb\n");
 
-    let out = irish(&home, &["-c", "echo 写进文件 > 输出.txt; cat 输出.txt"], None);
+    let out = irish(
+        &home,
+        &["-c", "echo 写进文件 > 输出.txt; cat 输出.txt"],
+        None,
+    );
     assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
     assert_eq!(stdout(&out), "写进文件\n");
     assert!(
@@ -252,7 +260,11 @@ fn 写错选项或没给值时报错() {
 
     let out = irish(&home, &["--nope"], None);
     assert_eq!(code(&out), 2);
-    assert!(stderr(&out).contains("不认识的选项"), "实际: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("不认识的选项"),
+        "实际: {}",
+        stderr(&out)
+    );
 
     let out = irish(&home, &["-c"], None);
     assert_eq!(code(&out), 2);
@@ -292,5 +304,9 @@ fn 一次问_ai_没配地址时报错退出() {
 
     let out = irish(&home, &["--local", "-p", "本机的事"], None);
     assert_eq!(code(&out), 1);
-    assert!(stderr(&out).contains("a2a.local.url"), "实际: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("a2a.local.url"),
+        "实际: {}",
+        stderr(&out)
+    );
 }

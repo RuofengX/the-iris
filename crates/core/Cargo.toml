@@ -7,6 +7,7 @@ rust-version.workspace = true
 [dependencies]
 tokio.workspace = true
 rig-core.workspace = true
+rig-reqwest.workspace = true
 rig-memory.workspace = true
 rig-sqlite.workspace = true
 rig-rmcp.workspace = true
