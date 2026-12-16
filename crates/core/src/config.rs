@@ -2,10 +2,14 @@
 //!
 //! 每个 crate 是独立进程，各自定义配置结构、各自解析自己的 `IRIS_<CRATE>__*`
 //! 环境变量（见 `docs/design/config.md`）。本模块不放跨 crate 的「大而全」配置，
-//! 只留两样各 crate 共用的东西：
+//! 只留各 crate 共用的东西：
 //! - 模型提供方结构（[`Provider`]）与模型构造（[`resolve_model`] /
 //!   [`build_model`]）；
-//! - 环境变量解析的辅助（[`from_env`] / [`env_json`]）与 [`expand_home`]。
+//! - 环境变量解析的辅助（[`from_env`] / [`env_json`]）与 [`expand_home`]；
+//! - 凭据解析（[`read_credential_spec`] / [`env_non_empty`] /
+//!   [`resolve_credential`]）；
+//! - 套接字相关字段的解析（[`deserialize_mode`] / [`deserialize_text`] /
+//!   [`parse_octal_mode`] / [`resolve_group`] / [`socket_path`]）。
 //!
 //! 没有配置文件、没有 `--config`、不读内核命令行，也不生成默认配置。没设的
 //! 环境变量用结构体里的默认值，不认识的变量忽略；列表与映射这类结构化值用
@@ -139,13 +143,7 @@ impl Provider {
                     .and_then(read_key_spec)
             })
             .or_else(read_default_credential)
-            .or_else(|| {
-                let name = self.api_key_env.trim();
-                if name.is_empty() {
-                    return None;
-                }
-                std::env::var(name).ok().and_then(non_empty)
-            })
+            .or_else(|| env_non_empty(&self.api_key_env))
     }
 }
 
@@ -153,6 +151,24 @@ impl Provider {
 /// `$CREDENTIALS_DIRECTORY` 下查找。空内容与读不到的文件返回 `None`。
 pub fn read_credential_spec(spec: &str) -> Option<String> {
     read_key_spec(spec)
+}
+
+/// 读环境变量里非空白的值；没设、变量名为空或只有空白返回 `None`。
+pub fn env_non_empty(name: &str) -> Option<String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    std::env::var(name).ok().and_then(non_empty)
+}
+
+/// 生效的凭据：`file` 的规格优先（[`read_credential_spec`]），其次环境变量
+/// `env`（[`env_non_empty`]）。
+///
+/// 两处都可以传 `None` 或空串表示没配置；空内容自动跳过，都为空返回 `None`。
+pub fn resolve_credential(file: Option<&str>, env: Option<&str>) -> Option<String> {
+    file.and_then(read_credential_spec)
+        .or_else(|| env.and_then(env_non_empty))
 }
 
 /// 按文件规格读密钥：带路径分隔符的当路径，裸名字在凭证目录下找。
@@ -369,6 +385,126 @@ fn timed_http(timeout: Duration) -> Option<rig_reqwest::ReqwestClient> {
 /// 展开交给 `shellexpand::tilde`，不自己拆字符串。
 pub fn expand_home(path: &str) -> PathBuf {
     PathBuf::from(shellexpand::tilde(path).into_owned())
+}
+
+/// figment 会把环境变量里的 `0660` 解析成整数 660；按十进制文本还原成字符串，
+/// 后面 [`parse_octal_mode`] 再把它当八进制数字解析。
+pub fn deserialize_mode<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Value {
+        Text(String),
+        Number(u64),
+    }
+    match Value::deserialize(deserializer)? {
+        Value::Text(text) => Ok(text),
+        Value::Number(number) => Ok(number.to_string()),
+    }
+}
+
+/// [`deserialize_mode`] 的可空版本。
+pub fn deserialize_opt_mode<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Value {
+        Text(String),
+        Number(u64),
+    }
+    Ok(
+        Option::<Value>::deserialize(deserializer)?.map(|value| match value {
+            Value::Text(text) => text,
+            Value::Number(number) => number.to_string(),
+        }),
+    )
+}
+
+/// 纯数字（例如数字 gid）与 `true`/`false` 会被 figment 解析成对应类型；
+/// 这里按原文本还原成字符串，避免这些合法字符串值解析失败。
+pub fn deserialize_text<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Value {
+        Text(String),
+        Number(u64),
+        Bool(bool),
+    }
+    Ok(match Value::deserialize(deserializer)? {
+        Value::Text(text) => text,
+        Value::Number(number) => number.to_string(),
+        Value::Bool(flag) => flag.to_string(),
+    })
+}
+
+/// [`deserialize_text`] 的可空版本。
+pub fn deserialize_opt_text<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Value {
+        Text(String),
+        Number(u64),
+        Bool(bool),
+    }
+    Ok(
+        Option::<Value>::deserialize(deserializer)?.map(|value| match value {
+            Value::Text(text) => text,
+            Value::Number(number) => number.to_string(),
+            Value::Bool(flag) => flag.to_string(),
+        }),
+    )
+}
+
+/// 解析八进制权限字符串（`"0660"`、`"0o660"`、`"660"`）；非法返回 `None`。
+pub fn parse_octal_mode(raw: &str) -> Option<u32> {
+    let text = raw.trim();
+    let digits = text
+        .strip_prefix("0o")
+        .or_else(|| text.strip_prefix("0O"))
+        .unwrap_or(text);
+    if digits.is_empty() || !digits.bytes().all(|byte| (b'0'..=b'7').contains(&byte)) {
+        return None;
+    }
+    u32::from_str_radix(digits, 8)
+        .ok()
+        .filter(|mode| *mode <= 0o7777)
+}
+
+/// 解析组名或数字 gid；空名字或找不到组时返回 `None`。
+pub fn resolve_group(name: &str) -> Option<u32> {
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    if let Ok(gid) = name.parse::<u32>() {
+        return Some(gid);
+    }
+    uzers::get_group_by_name(name).map(|group| group.gid())
+}
+
+/// 生效的 Unix 套接字路径：`directory` 非空时替换目录、保留 `base` 的文件名；
+/// 两边都展开 `~`。`base` 是配置里的套接字路径，调用方先判断它非空。
+pub fn socket_path(base: &str, directory: &str) -> PathBuf {
+    let base = expand_home(base.trim());
+    let directory = directory.trim();
+    if directory.is_empty() {
+        return base;
+    }
+    let file_name = base
+        .file_name()
+        .map(|name| name.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("iris.sock"));
+    expand_home(directory).join(file_name)
 }
 
 #[cfg(test)]
@@ -797,5 +933,52 @@ mod tests {
 
         silent.abort();
         let _ = std::fs::remove_file(&key_file);
+    }
+
+    #[test]
+    fn 套接字路径的目录覆盖() {
+        assert_eq!(
+            socket_path("/run/iris/infer.sock", ""),
+            PathBuf::from("/run/iris/infer.sock")
+        );
+        assert_eq!(
+            socket_path("/run/iris/infer.sock", "/tmp/iris"),
+            PathBuf::from("/tmp/iris/infer.sock")
+        );
+        // 两边都展开 ~。
+        let home = std::env::var("HOME").unwrap_or_default();
+        if !home.is_empty() {
+            assert_eq!(
+                socket_path("~/infer.sock", "~/run"),
+                PathBuf::from(&home).join("run/infer.sock")
+            );
+        }
+    }
+
+    #[test]
+    fn 环境变量与文件规格的凭据解析() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+        unsafe {
+            std::env::set_var("IRIS_TEST_CREDENTIAL_ENV", "  token  ");
+        }
+        assert_eq!(env_non_empty("  "), None);
+        assert_eq!(
+            env_non_empty("IRIS_TEST_CREDENTIAL_ENV"),
+            Some("token".to_string())
+        );
+        assert_eq!(
+            resolve_credential(None, Some("IRIS_TEST_CREDENTIAL_ENV")),
+            Some("token".to_string())
+        );
+        // 文件规格为空或读不到时退到环境变量。
+        assert_eq!(
+            resolve_credential(Some("  "), Some("IRIS_TEST_CREDENTIAL_ENV")),
+            Some("token".to_string())
+        );
+        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+        unsafe {
+            std::env::remove_var("IRIS_TEST_CREDENTIAL_ENV");
+        }
     }
 }

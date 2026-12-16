@@ -16,10 +16,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rig_core::completion::message::ToolName;
+use rig_core::schemars::JsonSchema;
+use rig_core::tool::args_schema;
 use rig_core::tool::{DynamicTool, ToolExecutionError, ToolOutput};
 use rig_core::wasm_compat::WasmBoxedFuture;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::Mutex;
@@ -28,7 +30,7 @@ use tokio::sync::Mutex;
 pub const NAME: &str = "shell";
 
 /// 一次调用要做的动作。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
     /// 执行命令。
@@ -44,7 +46,7 @@ pub enum Action {
 }
 
 /// 命令怎么跑。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
     /// 后台运行，启动后立刻返回，输出写日志文件。这是默认方式。
@@ -55,24 +57,26 @@ pub enum Mode {
 }
 
 /// 工具参数。
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 struct Args {
+    /// 要做的事。
     action: Action,
-    /// `run` 必填。
+    /// 要执行的命令，action=run 时必填。
     #[serde(default)]
     command: Option<String>,
+    /// 命令怎么跑，默认 background（启动后立刻返回）。
     #[serde(default)]
     mode: Mode,
-    /// 会话名，后台会话用，默认 `default`。
+    /// 后台会话名，默认 default。
     #[serde(default)]
     session: Option<String>,
-    /// 前台等待上限，秒；不填就一直等。
+    /// mode=foreground 时的等待上限，秒；不填就一直等。
     #[serde(default)]
     timeout_secs: Option<u64>,
-    /// `send` 要写入的内容。
+    /// action=send 要写入的内容。
     #[serde(default)]
     input: Option<String>,
-    /// `output` 取最后多少行；不填返回全部输出。
+    /// action=output 取最后多少行；不填返回全部。
     #[serde(default)]
     lines: Option<usize>,
 }
@@ -218,7 +222,7 @@ impl ShellTool {
         DynamicTool::new(
             ToolName::new(NAME).unwrap_or_else(|_| unreachable!("工具名不为空")),
             DESCRIPTION,
-            schema(),
+            args_schema::<Args>(),
             move |arguments: Value| -> WasmBoxedFuture<
                 'static,
                 Result<ToolOutput, ToolExecutionError>,
@@ -458,46 +462,6 @@ const DESCRIPTION: &str = "\
 action=run 默认在后台启动并立刻返回，用 action=output 读输出、action=send 写输入、\
 action=kill 结束会话、action=list 列出会话；需要等待命令结束时可显式指定 mode=foreground（可用 timeout_secs 指定等待上限）。";
 
-/// 参数模式。
-fn schema() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "action": {
-                "type": "string",
-                "enum": ["run", "output", "send", "kill", "list"],
-                "description": "要做的事"
-            },
-            "command": {
-                "type": "string",
-                "description": "要执行的命令，action=run 时必填"
-            },
-            "mode": {
-                "type": "string",
-                "enum": ["background", "foreground"],
-                "description": "命令怎么跑，默认 background（启动后立刻返回）"
-            },
-            "session": {
-                "type": "string",
-                "description": "后台会话名，默认 default"
-            },
-            "timeout_secs": {
-                "type": "integer",
-                "description": "mode=foreground 时的等待上限，秒；不填就一直等"
-            },
-            "input": {
-                "type": "string",
-                "description": "action=send 要写入的内容"
-            },
-            "lines": {
-                "type": "integer",
-                "description": "action=output 取最后多少行；不填返回全部"
-            }
-        },
-        "required": ["action"]
-    })
-}
-
 fn session_name(args: &Args) -> Result<String, String> {
     let name = args
         .session
@@ -579,6 +543,8 @@ fn find(names: &[&str]) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     fn args(action: Action) -> Args {
@@ -596,11 +562,17 @@ mod tests {
     #[test]
     fn 默认后台且描述不再提终端() {
         assert_eq!(Mode::default(), Mode::Background);
-        let parameters = schema();
-        let modes = parameters["properties"]["mode"]["enum"]
+        let parameters = args_schema::<Args>();
+        // 枚举取值由 schemars 生成为 oneOf 里的 const，与手写 enum 等价。
+        let modes: Vec<&str> = parameters["properties"]["mode"]["oneOf"]
             .as_array()
-            .expect("mode 枚举");
-        assert_eq!(modes, &[json!("background"), json!("foreground")]);
+            .expect("mode 取值")
+            .iter()
+            .filter_map(|item| item["const"].as_str())
+            .collect();
+        assert_eq!(modes, ["background", "foreground"]);
+        assert_eq!(parameters["additionalProperties"], json!(false));
+        assert_eq!(parameters["required"], json!(["action"]));
         assert!(!DESCRIPTION.contains("terminal"));
         assert!(!parameters.to_string().contains("terminal"));
     }

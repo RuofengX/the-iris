@@ -20,7 +20,7 @@ use ::a2a::{A2AError, AgentCard, Message, Part, Role, StreamResponse, TaskState,
 use a2a_client::agent_card::AgentCardResolver;
 use a2a_client::{A2AClient, Transport};
 use core::Cancel;
-use core::a2a::{Assembly, Call, client_from_card, client_from_card_over_socket};
+use core::a2a::{Assembly, Call, client_from_card, client_from_card_over_socket, parts_text};
 use thiserror::Error;
 
 use crate::config::A2a;
@@ -329,15 +329,6 @@ impl<F: FnMut(Update)> Emitter<'_, F> {
     }
 }
 
-/// 消息里的全部文本片段，多条之间换行。
-fn parts_text(parts: &[Part]) -> String {
-    parts
-        .iter()
-        .filter_map(Part::as_text)
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -423,7 +414,13 @@ mod tests {
     }
 
     fn artifact_event(task_id: &str, context_id: &str, text: &str, append: bool) -> StreamResponse {
-        artifact_event_with_id(task_id, context_id, "response", text, append)
+        artifact_event_with_id(
+            task_id,
+            context_id,
+            core::protocol::ARTIFACT_RESPONSE,
+            text,
+            append,
+        )
     }
 
     fn artifact_event_with_id(
@@ -467,7 +464,7 @@ mod tests {
             },
             artifacts: old_text.map(|text| {
                 vec![Artifact {
-                    artifact_id: "response".into(),
+                    artifact_id: core::protocol::ARTIFACT_RESPONSE.into(),
                     name: None,
                     description: None,
                     parts: vec![Part::text(text)],
@@ -584,14 +581,14 @@ mod tests {
                     let _ = sender.send(Ok(artifact_event_with_id(
                         &task_id,
                         &context_id,
-                        "reasoning",
+                        core::protocol::ARTIFACT_REASONING,
                         "先想一下",
                         false,
                     )));
                     let _ = sender.send(Ok(artifact_event_with_id(
                         &task_id,
                         &context_id,
-                        "reasoning",
+                        core::protocol::ARTIFACT_REASONING,
                         "，再想一下",
                         true,
                     )));

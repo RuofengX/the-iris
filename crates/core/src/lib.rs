@@ -17,14 +17,19 @@ pub use ::core::*;
 pub mod a2a;
 pub mod config;
 pub mod context;
+pub mod daemon;
 pub mod infer;
+pub mod protocol;
+pub mod safe_fs;
 pub mod store;
 pub mod tool;
 
 pub use config::ConfigError;
 pub use context::{Context, ContextError};
+pub use daemon::{DaemonError, SocketOptions};
 pub use infer::{Cancel, End, InferError, Inference, Run, Step, TaskScope};
 pub use rig_core::streaming::{Item, PartKind, StreamEvent};
+pub use safe_fs::SafeError;
 pub use store::{SessionStore, StoreError};
 pub use tool::{
     A2aCardBuilder, A2aToolError, McpConfig, McpError, McpServer, Shell, ShellTool, Toolbox,

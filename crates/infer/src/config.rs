@@ -39,10 +39,10 @@ pub struct Config {
     /// 监听的 Unix 域套接字路径。留空表示不监听套接字。
     pub socket: String,
     /// Unix 套接字文件权限（八进制，默认 `0660`）。
-    #[serde(deserialize_with = "deserialize_mode")]
+    #[serde(deserialize_with = "core::config::deserialize_mode")]
     pub socket_mode: String,
     /// Unix 套接字属组（组名或数字 gid）；留空不改组。
-    #[serde(deserialize_with = "deserialize_text")]
+    #[serde(deserialize_with = "core::config::deserialize_text")]
     pub socket_group: String,
     /// 对外可见的 base URL。留空时按 `listen` 推导。
     pub public_url: Option<String>,
@@ -55,7 +55,7 @@ pub struct Config {
     /// 允许从请求 metadata 的 `iris.mcp` 启动的节点代理程序（程序名或绝对路径）。
     ///
     /// 只允许它以 `node-mcp --socket <路径>` 的形状启动，见
-    /// [`crate::executor::METADATA_MCP`]；空列表表示不允许按任务 MCP。
+    /// [`core::protocol::META_MCP`]；空列表表示不允许按任务 MCP。
     pub task_mcp_commands: Vec<String>,
     /// 按任务 MCP 允许连接的节点套接字目录（khala 的 `node_socket_dir`，
     /// `~` 展开成家目录）。留空时不接受任何按任务 MCP。
@@ -100,19 +100,7 @@ pub struct InferClient {
 impl InferClient {
     /// 这个客户端生效的 token。文件规格优先，其次环境变量。
     pub fn token(&self) -> Option<String> {
-        self.token_file
-            .as_deref()
-            .and_then(core::config::read_credential_spec)
-            .or_else(|| {
-                let name = self.token_env.as_deref()?.trim();
-                if name.is_empty() {
-                    return None;
-                }
-                std::env::var(name).ok().and_then(|value| {
-                    let trimmed = value.trim();
-                    (!trimmed.is_empty()).then(|| trimmed.to_string())
-                })
-            })
+        core::config::resolve_credential(self.token_file.as_deref(), self.token_env.as_deref())
     }
 }
 
@@ -166,12 +154,12 @@ impl Config {
     /// Unix 套接字路径（展开 `~`）；留空表示不监听。
     pub fn socket_path(&self) -> Option<PathBuf> {
         let raw = self.socket.trim();
-        (!raw.is_empty()).then(|| core::config::expand_home(raw))
+        (!raw.is_empty()).then(|| core::config::socket_path(raw, ""))
     }
 
     /// Unix 套接字权限位。
     pub fn socket_mode_bits(&self) -> u32 {
-        parse_octal_mode(&self.socket_mode).unwrap_or(0o660)
+        core::config::parse_octal_mode(&self.socket_mode).unwrap_or(0o660)
     }
 
     /// 服务对外可见的 base URL，不带结尾斜杠。
@@ -192,70 +180,6 @@ impl Config {
     pub fn build_model(&self, model: &str) -> Result<DynModel<Completion>, ModelError> {
         core::config::build_model(&self.provider, &self.providers, model)
     }
-}
-
-fn deserialize_mode<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Value {
-        Text(String),
-        Number(u64),
-    }
-    match Value::deserialize(deserializer)? {
-        Value::Text(text) => Ok(text),
-        // figment 会把环境变量里的 `0660` 解析成整数 660；还原成文本再当八进制解析。
-        Value::Number(number) => Ok(number.to_string()),
-    }
-}
-
-/// 纯数字（例如数字 gid）与 `true`/`false` 会被 figment 解析成对应类型；
-/// 这里按原文本还原成字符串。
-fn deserialize_text<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Value {
-        Text(String),
-        Number(u64),
-        Bool(bool),
-    }
-    Ok(match Value::deserialize(deserializer)? {
-        Value::Text(text) => text,
-        Value::Number(number) => number.to_string(),
-        Value::Bool(flag) => flag.to_string(),
-    })
-}
-
-/// 解析八进制权限字符串（`"0660"`、`"0o660"`、`"660"`）；非法返回 `None`。
-pub fn parse_octal_mode(raw: &str) -> Option<u32> {
-    let text = raw.trim();
-    let digits = text
-        .strip_prefix("0o")
-        .or_else(|| text.strip_prefix("0O"))
-        .unwrap_or(text);
-    if digits.is_empty() || !digits.bytes().all(|byte| (b'0'..=b'7').contains(&byte)) {
-        return None;
-    }
-    u32::from_str_radix(digits, 8)
-        .ok()
-        .filter(|mode| *mode <= 0o7777)
-}
-
-/// 解析组名或数字 gid；空名字或找不到组时返回 `None`。
-pub fn resolve_group(name: &str) -> Option<u32> {
-    let name = name.trim();
-    if name.is_empty() {
-        return None;
-    }
-    if let Ok(gid) = name.parse::<u32>() {
-        return Some(gid);
-    }
-    uzers::get_group_by_name(name).map(|group| group.gid())
 }
 
 #[cfg(test)]
@@ -418,6 +342,8 @@ mod tests {
 
     #[test]
     fn 权限与组解析() {
+        use core::config::{parse_octal_mode, resolve_group};
+
         assert_eq!(parse_octal_mode("0750"), Some(0o750));
         assert_eq!(parse_octal_mode("0o660"), Some(0o660));
         assert_eq!(parse_octal_mode("999"), None);

@@ -30,8 +30,9 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
+use core::protocol::META_PARENT_TASK_ID;
 use infer::config::InferAgent;
-use infer::{AgentRuntime, METADATA_PARENT, Shared, TaskMcpPolicy, assemble, build_card};
+use infer::{AgentRuntime, Shared, TaskMcpPolicy, assemble, build_card};
 
 const AGENT: &str = "test";
 const TOKEN: &str = "t0k";
@@ -291,7 +292,7 @@ async fn 节点任务的子代理不能_submit_fail_cancel_父节点() {
         message: Message::new(Role::User, vec![Part::text("子任务".to_string())]),
         configuration: None,
         metadata: Some(HashMap::from([(
-            METADATA_PARENT.to_string(),
+            META_PARENT_TASK_ID.to_string(),
             Value::String(parent_task.clone()),
         )])),
         tenant: None,

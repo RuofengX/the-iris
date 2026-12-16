@@ -950,6 +950,7 @@ dependencies = [
  "base64 0.23.1",
  "figment",
  "futures",
+ "hex",
  "http",
  "reqwest",
  "rig-core",
@@ -958,6 +959,8 @@ dependencies = [
  "rig-rmcp",
  "rig-sqlite",
  "rmcp",
+ "rustix",
+ "schemars",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -966,6 +969,7 @@ dependencies = [
  "tokio",
  "tokio-rusqlite",
  "tokio-util",
+ "uzers",
 ]
 
 [[package]]

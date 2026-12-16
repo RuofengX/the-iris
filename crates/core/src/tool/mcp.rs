@@ -61,29 +61,41 @@ pub struct McpConfig {
     pub timeout_secs: Option<u64>,
 }
 
+/// 配置文本的三种形状（数组、`{"servers": [...]}` 包装、单个对象）加两种
+/// 解析失败的情形；用 untagged 一次 `from_str` 接住。
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ConfigList {
+    /// 对象数组。
+    Items(Vec<McpConfig>),
+    /// `{"servers": [...]}` 包装。
+    Wrapped { servers: Vec<McpConfig> },
+    /// 有 `servers` 键但值不是合法的服务器列表。
+    BadServers { servers: Value },
+    /// 单个服务器对象。
+    One(Box<McpConfig>),
+    /// 其它形状：留给调用方报错。
+    Other(Value),
+}
+
 impl McpConfig {
-    /// 从 JSON 文本读一份配置。数组或 `{"servers": [...]}` 都可以。
+    /// 从 JSON 文本读一份配置。数组、`{"servers": [...]}` 或单个对象都可以。
     pub fn list(text: &str) -> Result<Vec<Self>, McpError> {
-        let value: Value =
+        let list: ConfigList =
             serde_json::from_str(text).map_err(|error| McpError::Config(error.to_string()))?;
-        let items = match value {
-            Value::Array(items) => items,
-            Value::Object(mut map) => match map.remove("servers") {
-                Some(Value::Array(items)) => items,
-                _ => vec![Value::Object(map)],
-            },
-            other => {
-                return Err(McpError::Config(format!(
-                    "配置应当是对象或数组，实得 {other}"
-                )));
-            }
-        };
-        items
-            .into_iter()
-            .map(|item| {
-                serde_json::from_value(item).map_err(|error| McpError::Config(error.to_string()))
-            })
-            .collect()
+        match list {
+            ConfigList::Items(items) | ConfigList::Wrapped { servers: items } => Ok(items),
+            ConfigList::One(one) => Ok(vec![*one]),
+            ConfigList::BadServers { servers } => serde_json::from_value::<Vec<McpConfig>>(servers)
+                .map_err(|error| McpError::Config(error.to_string())),
+            ConfigList::Other(value) => Err(McpError::Config(match &value {
+                // 数组形状对但里面某项不合法：把具体解析错误报出来。
+                Value::Array(_) => serde_json::from_value::<Vec<McpConfig>>(value)
+                    .err()
+                    .map_or_else(|| "配置不合法".to_string(), |error| error.to_string()),
+                other => format!("配置应当是对象或数组，实得 {other}"),
+            })),
+        }
     }
 
     /// 是否是 HTTP 模式。

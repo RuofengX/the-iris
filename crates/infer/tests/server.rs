@@ -21,12 +21,10 @@ use rig_core::tool::{DynamicTool, ToolContext, ToolOutput};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
+use core::protocol::{ARTIFACT_RESPONSE, META_MCP, META_PARENT_TASK_ID, META_USAGE};
 use core::{SessionStore, TaskScope};
 use infer::config::InferAgent;
-use infer::{
-    AgentRuntime, METADATA_MCP, METADATA_PARENT, METADATA_USAGE, Shared, TaskMcpPolicy, assemble,
-    build_card,
-};
+use infer::{AgentRuntime, Shared, TaskMcpPolicy, assemble, build_card};
 
 const AGENT: &str = "test";
 const TOKEN: &str = "t0k";
@@ -406,9 +404,15 @@ async fn start_uds(model: DynModel<Completion>, uids: HashMap<u32, String>) -> R
     let addr = listener.local_addr().expect("本机地址");
     let tcp = format!("http://{addr}");
     let socket = temp_db().with_file_name("infer.sock");
-    let unix = infer::server::bind_socket(&socket, 0o600, None)
-        .await
-        .expect("绑定套接字");
+    let unix = core::daemon::bind_unix_with(
+        &socket,
+        core::daemon::SocketOptions {
+            mode: 0o600,
+            group: None,
+        },
+    )
+    .await
+    .expect("绑定套接字");
     let store = SessionStore::open(temp_db()).await.expect("打开会话库");
     let shared = Arc::new(Shared {
         store,
@@ -635,7 +639,7 @@ async fn 请求_metadata_的父任务影响作用域深度() {
     // 再起一个声明了父任务的任务，工具里读到的深度应为 1。
     let mut child = request("子任务");
     child.metadata = Some(HashMap::from([(
-        METADATA_PARENT.to_string(),
+        META_PARENT_TASK_ID.to_string(),
         Value::String(parent_task.clone()),
     )]));
     let mut stream = client.send_streaming_message(&child).await.expect("子任务");
@@ -849,7 +853,7 @@ async fn 取回的任务保留用户消息且不带按任务_mcp_配置() {
     let mut ask = request("在吗");
     // 按任务 MCP 列表为空时不需要任何允许的命令，正好用来测 metadata 不进 Task。
     ask.metadata = Some(HashMap::from([(
-        "iris.mcp".to_string(),
+        META_MCP.to_string(),
         Value::Array(Vec::new()),
     )]));
     let events = collect(&a, &ask).await;
@@ -878,7 +882,7 @@ async fn 取回的任务保留用户消息且不带按任务_mcp_配置() {
     // 按任务 MCP 配置带 token，不进 Task 的序列化结果。
     let json = serde_json::to_string(&task).expect("序列化任务");
     assert!(
-        !json.contains("iris.mcp"),
+        !json.contains(META_MCP),
         "按任务 MCP 配置不该进任务: {json}"
     );
 }
@@ -940,7 +944,7 @@ async fn 终态事件与答案_artifact_都带累计用量() {
     let value = status
         .metadata
         .as_ref()
-        .and_then(|metadata| metadata.get(METADATA_USAGE))
+        .and_then(|metadata| metadata.get(META_USAGE))
         .expect("终态 status update 要带 iris.usage");
     let reported: Usage =
         serde_json::from_value(value.clone()).expect("iris.usage 要能解析回 rig 的 Usage");
@@ -955,7 +959,7 @@ async fn 终态事件与答案_artifact_都带累计用量() {
                     .artifact
                     .metadata
                     .as_ref()
-                    .is_some_and(|metadata| metadata.contains_key(METADATA_USAGE)) =>
+                    .is_some_and(|metadata| metadata.contains_key(META_USAGE)) =>
             {
                 Some(&update.artifact)
             }
@@ -966,7 +970,7 @@ async fn 终态事件与答案_artifact_都带累计用量() {
         event_artifact
             .metadata
             .as_ref()
-            .and_then(|metadata| metadata.get(METADATA_USAGE))
+            .and_then(|metadata| metadata.get(META_USAGE))
             .cloned()
             .expect("iris.usage"),
     )
@@ -987,13 +991,13 @@ async fn 终态事件与答案_artifact_都带累计用量() {
         .as_ref()
         .expect("任务要保留 artifacts")
         .iter()
-        .find(|artifact| artifact.artifact_id == "response")
+        .find(|artifact| artifact.artifact_id == ARTIFACT_RESPONSE)
         .expect("要有答案 artifact");
     let reported: Usage = serde_json::from_value(
         artifact
             .metadata
             .as_ref()
-            .and_then(|metadata| metadata.get(METADATA_USAGE))
+            .and_then(|metadata| metadata.get(META_USAGE))
             .cloned()
             .expect("答案 artifact 落库后也要带 iris.usage"),
     )
@@ -1218,7 +1222,7 @@ async fn 恶意_metadata_请求写端点必须被拒() {
     ];
     for (label, configs) in cases {
         let mut ask = request("试试");
-        ask.metadata = Some(HashMap::from([(METADATA_MCP.to_string(), configs)]));
+        ask.metadata = Some(HashMap::from([(META_MCP.to_string(), configs)]));
         let (code, message) = fail_with(&a, ask).await;
         assert_eq!(
             code,
@@ -1237,7 +1241,7 @@ async fn 没配节点套接字目录时不接受按任务_mcp() {
     let a = client(&running.card, TOKEN).await;
     let mut ask = request("试试");
     ask.metadata = Some(HashMap::from([(
-        METADATA_MCP.to_string(),
+        META_MCP.to_string(),
         json!([{
             "name": "khala-node",
             "command": "khala",
@@ -1261,7 +1265,7 @@ async fn 节点代理形状的按任务_mcp_能过校验() {
     let a = client(&running.card, TOKEN).await;
     let mut ask = request("试试");
     ask.metadata = Some(HashMap::from([(
-        METADATA_MCP.to_string(),
+        META_MCP.to_string(),
         json!([{
             "name": "khala-node",
             "command": "khala",
@@ -1279,7 +1283,7 @@ async fn 节点代理形状的按任务_mcp_能过校验() {
 fn with_parent(ask: &mut SendMessageRequest, parent: &str) {
     let metadata = ask.metadata.get_or_insert_with(HashMap::new);
     metadata.insert(
-        METADATA_PARENT.to_string(),
+        META_PARENT_TASK_ID.to_string(),
         Value::String(parent.to_string()),
     );
 }

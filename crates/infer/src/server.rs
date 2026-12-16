@@ -16,7 +16,6 @@
 //! 到对应主体的 handler。所以主体之间读不到、列不出、取消不了对方的任务。
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -41,6 +40,7 @@ use thiserror::Error;
 use tower::ServiceExt;
 
 use crate::config::{Config, InferAgent};
+use core::daemon::{SocketOptions, bind_unix_with, shutdown_signal};
 use core::{A2aCardBuilder, A2aToolError, McpError, SessionStore, Toolbox};
 
 use crate::executor::{AgentRuntime, InferExecutor, Shared, TaskMcpPolicy};
@@ -76,6 +76,10 @@ pub enum InferError {
         /// 失败原因。
         source: std::io::Error,
     },
+
+    /// Unix 套接字绑定失败。
+    #[error("绑定 Unix 套接字失败: {0}")]
+    Socket(#[from] core::daemon::DaemonError),
 
     /// 服务运行出错。
     #[error("服务出错: {0}")]
@@ -133,18 +137,25 @@ impl InferServer {
         );
         let Some(socket) = self.socket else {
             return tcp
-                .with_graceful_shutdown(shutdown_signal())
+                .with_graceful_shutdown(shutdown_signal("infer"))
                 .await
                 .map_err(InferError::Serve);
         };
-        let unix = bind_socket(&socket.path, socket.mode, socket.group).await?;
+        let unix = bind_unix_with(
+            &socket.path,
+            SocketOptions {
+                mode: socket.mode,
+                group: socket.group,
+            },
+        )
+        .await?;
         let uds = axum::serve(
             unix,
             self.router.into_make_service_with_connect_info::<PeerUid>(),
         );
         let (stop, wait) = tokio::sync::watch::channel(false);
         tokio::spawn(async move {
-            shutdown_signal().await;
+            shutdown_signal("infer").await;
             let _ = stop.send(true);
         });
         let tcp = tcp.with_graceful_shutdown(wait_shutdown(wait.clone()));
@@ -265,7 +276,7 @@ pub async fn build(config: &Config) -> Result<InferServer, InferError> {
 
 /// 按配置得出 Unix 套接字监听参数；没配路径时为 `None`。
 fn socket_config(config: &Config) -> Result<Option<SocketConfig>, InferError> {
-    let mode = crate::config::parse_octal_mode(&config.socket_mode).ok_or_else(|| {
+    let mode = core::config::parse_octal_mode(&config.socket_mode).ok_or_else(|| {
         InferError::Config(format!(
             "infer.socket_mode 不是合法的八进制权限（如 0660）: {:?}",
             config.socket_mode
@@ -273,7 +284,7 @@ fn socket_config(config: &Config) -> Result<Option<SocketConfig>, InferError> {
     })?;
     let group = match config.socket_group.trim() {
         "" => None,
-        name => Some(crate::config::resolve_group(name).ok_or_else(|| {
+        name => Some(core::config::resolve_group(name).ok_or_else(|| {
             InferError::Config(format!("infer.socket_group 不存在或无法解析: {name}"))
         })?),
     };
@@ -709,107 +720,6 @@ impl RequestAuthorizer for PrincipalAuthorizer {
     fn authorize(&self, params: &ServiceParams, task_id: Option<&str>) -> Result<(), A2AError> {
         let principal = self.principal(params)?;
         self.check_owner(&principal, task_id)
-    }
-}
-
-/// 绑定 Unix 域套接字：建父目录、清理上次遗留的套接字，再按选项设置属组与权限。
-///
-/// 路径上已有活着的服务时不抢占；已有普通文件或目录时不删用户文件。
-pub async fn bind_socket(
-    path: &Path,
-    mode: u32,
-    group: Option<u32>,
-) -> Result<tokio::net::UnixListener, InferError> {
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|source| bind_error(path, source))?;
-    }
-
-    match tokio::fs::symlink_metadata(path).await {
-        Ok(metadata) => {
-            if !metadata.file_type().is_socket() {
-                return Err(bind_error(
-                    path,
-                    std::io::Error::new(
-                        std::io::ErrorKind::AlreadyExists,
-                        "路径已存在且不是套接字",
-                    ),
-                ));
-            }
-            match tokio::net::UnixStream::connect(path).await {
-                Ok(_) => {
-                    return Err(bind_error(
-                        path,
-                        std::io::Error::new(
-                            std::io::ErrorKind::AddrInUse,
-                            "套接字已被另一个进程监听",
-                        ),
-                    ));
-                }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
-                    ) =>
-                {
-                    match tokio::fs::remove_file(path).await {
-                        Ok(()) => {}
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(source) => return Err(bind_error(path, source)),
-                    }
-                }
-                Err(source) => return Err(bind_error(path, source)),
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(source) => return Err(bind_error(path, source)),
-    }
-
-    let listener =
-        tokio::net::UnixListener::bind(path).map_err(|source| bind_error(path, source))?;
-    if let Err(source) = apply_socket_permissions(path, mode, group) {
-        let _ = tokio::fs::remove_file(path).await;
-        return Err(bind_error(path, source));
-    }
-    Ok(listener)
-}
-
-/// 先 chown 再 chmod，避免 chown 清掉权限位。
-fn apply_socket_permissions(path: &Path, mode: u32, group: Option<u32>) -> std::io::Result<()> {
-    if let Some(gid) = group {
-        std::os::unix::fs::chown(path, None, Some(gid))?;
-    }
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
-}
-
-fn bind_error(path: &Path, source: std::io::Error) -> InferError {
-    InferError::Bind {
-        addr: path.display().to_string(),
-        source,
-    }
-}
-
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-    #[cfg(unix)]
-    let terminate = async {
-        if let Ok(mut signal) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            signal.recv().await;
-        }
-    };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-    tokio::select! {
-        _ = ctrl_c => {}
-        _ = terminate => {}
     }
 }
 

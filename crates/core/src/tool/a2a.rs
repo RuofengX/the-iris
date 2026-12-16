@@ -55,25 +55,22 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use rig_core::completion::message::{
     DocumentSourceKind, Image, ImageMediaType, MimeType, ToolName, ToolResultContent,
 };
+use rig_core::schemars::JsonSchema;
+use rig_core::tool::args_schema;
 use rig_core::tool::{DynamicTool, ToolContext, ToolExecutionError, ToolOutput};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::a2a::{self, Call, Reply, client_from_card};
+use crate::a2a::{self, Call, Reply, client_from_card, state_name};
 use crate::infer::{Cancel, TaskScope};
+use crate::protocol::META_PARENT_TASK_ID;
 
 pub use ::a2a::AgentCard;
 
 /// 默认工具名前缀，与 MCP 的 `<server>__` 习惯并存，避免和 shell/skill/graph 撞名。
 pub const DEFAULT_PREFIX: &str = "a2a_";
-
-/// 请求 metadata 里的父任务 id 键。
-///
-/// 与 `crates/infer` 的 `METADATA_PARENT` 同名：推理侧按这个键读出父任务 id，
-/// 据此算调用深度、接上任务链。
-const METADATA_PARENT: &str = "iris.parent_task_id";
 
 /// 构造 A2A 卡片工具失败。
 #[derive(Debug, Error)]
@@ -212,7 +209,7 @@ impl A2aCardBuilder {
             Arc::new(client_from_card(&self.card, self.bearer.as_deref()).await?);
         let streams = self.card.capabilities.streaming == Some(true);
         let description = tool_description(&self.card, is_self);
-        let parameters = schema();
+        let parameters = args_schema::<Args>();
         let fallback_cancel = self.cancel;
 
         Ok(DynamicTool::new_with_context(
@@ -246,49 +243,22 @@ impl A2aCardBuilder {
             .map(|iface| iface.url.as_str())
             .unwrap_or_default();
         let digest = Sha256::digest(format!("{}|{url}", self.card.name));
-        digest
-            .iter()
-            .take(3)
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
+        hex::encode(&digest[..3])
     }
 }
 
 /// 工具参数。
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Args {
     /// 要委托给该智能体的任务或问题。
     message: String,
-    /// 继续已有 A2A 上下文时，填上次结果里的 `context_id`。
+    /// 可选。继续已有 A2A 上下文时，填上次结果里的 context_id。
     #[serde(default)]
     context_id: Option<String>,
-    /// 续接已有任务时，填上次结果里的 `task_id`。
+    /// 可选。续接已有任务时，填上次结果里的 task_id。
     #[serde(default)]
     task_id: Option<String>,
-}
-
-/// 参数模式。
-fn schema() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "message": {
-                "type": "string",
-                "description": "要委托给该智能体的任务或问题。"
-            },
-            "context_id": {
-                "type": "string",
-                "description": "可选。继续已有 A2A 上下文时，填上次结果里的 context_id。"
-            },
-            "task_id": {
-                "type": "string",
-                "description": "可选。续接已有任务时，填上次结果里的 task_id。"
-            }
-        },
-        "required": ["message"],
-        "additionalProperties": false
-    })
 }
 
 /// 工具描述：卡片 name/description/skills 摘要 + 不可信输入提示 + 续聊/自调用引导。
@@ -380,7 +350,7 @@ fn request_metadata(parent_task_id: Option<&str>) -> Option<HashMap<String, Valu
     let parent = parent_task_id?;
     let mut metadata = HashMap::new();
     metadata.insert(
-        METADATA_PARENT.to_string(),
+        META_PARENT_TASK_ID.to_string(),
         Value::String(parent.to_string()),
     );
     Some(metadata)
@@ -562,20 +532,6 @@ fn describe_file(file: &CardFile, images: &mut Vec<ToolResultContent>) -> Value 
     Value::Object(described)
 }
 
-fn state_name(state: &TaskState) -> &'static str {
-    match state {
-        TaskState::Unspecified => "TASK_STATE_UNSPECIFIED",
-        TaskState::Submitted => "TASK_STATE_SUBMITTED",
-        TaskState::Working => "TASK_STATE_WORKING",
-        TaskState::Completed => "TASK_STATE_COMPLETED",
-        TaskState::Failed => "TASK_STATE_FAILED",
-        TaskState::Canceled => "TASK_STATE_CANCELED",
-        TaskState::InputRequired => "TASK_STATE_INPUT_REQUIRED",
-        TaskState::Rejected => "TASK_STATE_REJECTED",
-        TaskState::AuthRequired => "TASK_STATE_AUTH_REQUIRED",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -599,7 +555,7 @@ mod tests {
     use tokio::task::JoinHandle;
 
     use super::*;
-    use crate::a2a::REASONING_ARTIFACT_ID;
+    use crate::protocol::{ARTIFACT_REASONING, ARTIFACT_RESPONSE};
     use crate::tool::Toolbox;
 
     fn sample_card(url: &str) -> AgentCard {
@@ -728,7 +684,7 @@ mod tests {
             let parent = ctx
                 .metadata
                 .as_ref()
-                .and_then(|metadata| metadata.get(METADATA_PARENT))
+                .and_then(|metadata| metadata.get(META_PARENT_TASK_ID))
                 .and_then(|value| value.as_str())
                 .map(str::to_string);
             state.contexts.lock().unwrap().push(context_id.clone());
@@ -826,7 +782,7 @@ mod tests {
                 }
                 let artifacts = if text.contains("思考") {
                     vec![Artifact {
-                        artifact_id: REASONING_ARTIFACT_ID.into(),
+                        artifact_id: ARTIFACT_REASONING.into(),
                         name: None,
                         description: None,
                         parts: vec![Part::text("先想一步。")],
@@ -853,7 +809,7 @@ mod tests {
                         task_id: task_id.clone(),
                         context_id: context_id.clone(),
                         artifact: Artifact {
-                            artifact_id: "response".into(),
+                            artifact_id: ARTIFACT_RESPONSE.into(),
                             name: None,
                             description: None,
                             parts,
@@ -918,7 +874,7 @@ mod tests {
 
     #[test]
     fn 参数模式与命名规则() {
-        let parameters = schema();
+        let parameters = args_schema::<Args>();
         assert_eq!(parameters["additionalProperties"], json!(false));
         assert_eq!(parameters["required"], json!(["message"]));
         let properties = parameters["properties"].as_object().unwrap();
@@ -1357,7 +1313,7 @@ mod tests {
                 .unwrap(),
         );
         let mut metadata = HashMap::new();
-        metadata.insert(METADATA_PARENT.to_string(), json!("caller-task"));
+        metadata.insert(META_PARENT_TASK_ID.to_string(), json!("caller-task"));
         let mut events = Vec::new();
         let message = Message::new(Role::User, vec![Part::text("你好".to_string())]);
         let call = Call::new(message).streaming(true).metadata(Some(metadata));

@@ -31,7 +31,7 @@
 //!   拿旧 `taskId` 读不到也续跑不了。重启后能恢复的是会话上下文；要完整的
 //!   任务记录需要换成持久化的官方 `TaskStore` 实现。
 //! - 用量：终态 status update 的 metadata 与终态答案 artifact 的 metadata 都
-//!   带 [`METADATA_USAGE`]（`iris.usage`，`Run.usage` 的 JSON），供 khala 等
+//!   带 [`META_USAGE`]（`iris.usage`，`Run.usage` 的 JSON），供 khala 等
 //!   A2A 客户端读回累计用量。artifact metadata 会被官方 handler 落进
 //!   `Task.artifacts`，所以 `GetTask` 也能读到。
 
@@ -56,22 +56,10 @@ use rig_core::tool::DynamicTool;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
+use core::protocol::{
+    ARTIFACT_REASONING, ARTIFACT_RESPONSE, META_MCP, META_PARENT_TASK_ID, META_USAGE,
+};
 use core::{Cancel, Context, End, Inference, McpConfig, McpServer, SessionStore, TaskScope};
-
-/// 请求 metadata 里的按任务 MCP 服务器列表（`McpConfig` 的 JSON 数组）。
-pub const METADATA_MCP: &str = "iris.mcp";
-
-/// 请求 metadata 里的父任务 id。
-pub const METADATA_PARENT: &str = "iris.parent_task_id";
-
-/// 终态 metadata 里的累计用量键（rig `Usage` 的 JSON）。
-pub const METADATA_USAGE: &str = "iris.usage";
-
-/// 文本答案的 artifact id。
-const TEXT_ARTIFACT: &str = "response";
-
-/// 思考过程的 artifact id。
-const REASONING_ARTIFACT: &str = "reasoning";
 
 /// 一个智能体运行期的全部固定部件。
 pub struct AgentRuntime {
@@ -280,7 +268,7 @@ async fn run_task(
     let parent_task_id = ctx
         .metadata
         .as_ref()
-        .and_then(|metadata| metadata.get(METADATA_PARENT))
+        .and_then(|metadata| metadata.get(META_PARENT_TASK_ID))
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|parent| !parent.is_empty())
@@ -294,7 +282,7 @@ async fn run_task(
             Some(parent) => {
                 if owners.get(parent).map(String::as_str) != Some(principal.as_str()) {
                     return Err(A2AError::invalid_params(format!(
-                        "父任务（{METADATA_PARENT}）不存在或不属于当前客户端: {parent}"
+                        "父任务（{META_PARENT_TASK_ID}）不存在或不属于当前客户端: {parent}"
                     )));
                 }
                 lineage.get(parent).map(|depth| depth + 1).unwrap_or(0)
@@ -415,7 +403,7 @@ async fn run_task(
                 Some(artifact_update(
                     &event_task,
                     &event_context,
-                    TEXT_ARTIFACT,
+                    ARTIFACT_RESPONSE,
                     append,
                     text,
                 ))
@@ -426,7 +414,7 @@ async fn run_task(
                 Some(artifact_update(
                     &event_task,
                     &event_context,
-                    REASONING_ARTIFACT,
+                    ARTIFACT_REASONING,
                     append,
                     text,
                 ))
@@ -571,11 +559,8 @@ fn session_key(principal: &str, agent: &str, context_id: &str) -> String {
 
 /// 把一条 A2A 消息里的全部文本片段拼成提示词。
 fn prompt_text(message: &Message) -> Option<String> {
-    let texts: Vec<&str> = message.parts.iter().filter_map(Part::as_text).collect();
-    if texts.is_empty() {
-        return None;
-    }
-    Some(texts.join("\n"))
+    let has_text = message.parts.iter().any(|part| part.as_text().is_some());
+    has_text.then(|| core::a2a::parts_text(&message.parts))
 }
 
 /// 本次任务的有效工具。
@@ -635,16 +620,16 @@ fn task_mcp(ctx: &ExecutorContext, shared: &Shared) -> Result<Option<Vec<McpConf
     let Some(value) = ctx
         .metadata
         .as_ref()
-        .and_then(|metadata| metadata.get(METADATA_MCP))
+        .and_then(|metadata| metadata.get(META_MCP))
     else {
         return Ok(None);
     };
     let configs: Vec<McpConfig> = serde_json::from_value(value.clone()).map_err(|error| {
-        A2AError::invalid_params(format!("{METADATA_MCP} 不是合法的 MCP 服务器列表: {error}"))
+        A2AError::invalid_params(format!("{META_MCP} 不是合法的 MCP 服务器列表: {error}"))
     })?;
     for config in &configs {
         check_task_mcp(config, &shared.task_mcp).map_err(|reason| {
-            A2AError::invalid_params(format!("{METADATA_MCP} 里的 MCP 配置不允许：{reason}"))
+            A2AError::invalid_params(format!("{META_MCP} 里的 MCP 配置不允许：{reason}"))
         })?;
     }
     Ok(Some(configs))
@@ -737,7 +722,7 @@ fn task_snapshot(ctx: &ExecutorContext) -> StreamResponse {
     let metadata = stored
         .and_then(|task| task.metadata.clone())
         .map(|mut metadata| {
-            metadata.remove(METADATA_MCP);
+            metadata.remove(META_MCP);
             metadata
         });
     StreamResponse::Task(Task {
@@ -773,13 +758,13 @@ fn status_update(
     })
 }
 
-/// 终态 metadata：把累计用量写成 [`METADATA_USAGE`]。
+/// 终态 metadata：把累计用量写成 [`META_USAGE`]。
 ///
 /// 序列化失败（理论不会发生）就不带这个键，客户端当作用量未上报。
 fn usage_metadata(usage: &Usage) -> Option<HashMap<String, Value>> {
     serde_json::to_value(usage)
         .ok()
-        .map(|value| HashMap::from([(METADATA_USAGE.to_string(), value)]))
+        .map(|value| HashMap::from([(META_USAGE.to_string(), value)]))
 }
 
 /// 等串行保存任务把队列里的上下文全部写盘。
@@ -814,7 +799,7 @@ fn final_artifact(task_id: &str, context_id: &str, text: String, usage: &Usage) 
     artifact_event(
         task_id,
         context_id,
-        TEXT_ARTIFACT,
+        ARTIFACT_RESPONSE,
         false,
         Some(true),
         text,

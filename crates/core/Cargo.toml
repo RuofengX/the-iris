@@ -12,10 +12,12 @@ rig-reqwest.workspace = true
 rig-memory.workspace = true
 rig-sqlite.workspace = true
 rig-rmcp.workspace = true
-rmcp.workspace = true
+rmcp = { workspace = true, features = ["server", "transport-async-rw", "transport-io"] }
 http.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# JsonSchema 派生宏展开后引用 `schemars` 这个 crate 名；与 rig-core 用的是同一份。
+schemars.workspace = true
 thiserror.workspace = true
 futures.workspace = true
 figment.workspace = true
@@ -26,9 +28,13 @@ a2a-client-lf.workspace = true
 reqwest.workspace = true
 base64.workspace = true
 sha2.workspace = true
+hex.workspace = true
+# 安全文件操作用 openat2/RESOLVE_BENEATH。
+rustix.workspace = true
+# 按组名解析 gid（socket_group）。
+uzers = "0.12"
 
 [dev-dependencies]
 rig-core = { workspace = true, features = ["test-utils"] }
-rmcp = { workspace = true, features = ["server", "transport-async-rw"] }
 a2a-server-lf.workspace = true
 axum.workspace = true

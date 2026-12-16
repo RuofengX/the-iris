@@ -97,13 +97,7 @@ impl Endpoint {
 
     /// 生效的 bearer token：只从环境变量读。
     pub fn token(&self) -> Option<String> {
-        let name = self.token_env.trim();
-        if name.is_empty() {
-            return None;
-        }
-        let value = std::env::var(name).ok()?;
-        let trimmed = value.trim();
-        (!trimmed.is_empty()).then(|| trimmed.to_string())
+        core::config::env_non_empty(&self.token_env)
     }
 }
 

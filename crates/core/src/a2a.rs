@@ -53,9 +53,7 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::infer::Cancel;
-
-/// 推理侧放思考的 artifact id。不算答案正文。
-pub const REASONING_ARTIFACT_ID: &str = "reasoning";
+use crate::protocol::ARTIFACT_REASONING;
 
 /// 非流式卡片轮询 `GetTask` 的间隔。
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -144,15 +142,25 @@ pub struct Reply {
 impl Reply {
     /// 答案正文：只取文本部件，多条之间换行。
     pub fn text(&self) -> String {
-        self.parts
-            .iter()
-            .filter_map(|part| match &part.content {
-                PartContent::Text(text) => Some(text.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+        parts_text(&self.parts)
     }
+}
+
+/// 消息里的全部文本片段，多条之间换行。
+pub fn parts_text(parts: &[Part]) -> String {
+    parts
+        .iter()
+        .filter_map(Part::as_text)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// 任务状态名，用上游的 `Serialize` 得到 `TASK_STATE_*`。
+pub fn state_name(state: &TaskState) -> String {
+    serde_json::to_value(state)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_else(|| "TASK_STATE_UNSPECIFIED".to_string())
 }
 
 /// 按卡片建立官方 A2A 客户端；`bearer` 非空时带 `Authorization: Bearer`。
@@ -638,7 +646,7 @@ fn split_reasoning(artifacts: &[Artifact]) -> (Vec<&str>, Vec<&Part>) {
     let mut reasoning = Vec::new();
     let mut answer = Vec::new();
     for artifact in artifacts {
-        let is_reasoning = artifact.artifact_id == REASONING_ARTIFACT_ID;
+        let is_reasoning = artifact.artifact_id == ARTIFACT_REASONING;
         for part in &artifact.parts {
             match (&part.content, is_reasoning) {
                 (PartContent::Text(text), true) => reasoning.push(text.as_str()),
@@ -702,9 +710,11 @@ mod tests {
 
     #[test]
     fn reasoning_artifact_不算答案正文() {
+        use crate::protocol::ARTIFACT_RESPONSE;
+
         let artifacts = vec![
-            artifact(REASONING_ARTIFACT_ID, vec![Part::text("想一下")]),
-            artifact("response", vec![Part::text("答案")]),
+            artifact(ARTIFACT_REASONING, vec![Part::text("想一下")]),
+            artifact(ARTIFACT_RESPONSE, vec![Part::text("答案")]),
         ];
         let reply = reply_from_artifacts(
             &artifacts,
