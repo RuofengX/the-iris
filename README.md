@@ -29,9 +29,11 @@ crates/
 
 ## 配置
 
-每个 crate 是一个独立进程，各自只从**环境变量**读配置；不读配置文件、不读内核命令行、
-没有 `--config`，也不生成默认配置。irisOS 用 systemd 把进程编排在一起，单元里的
-`Environment=` 就是配置。完整契约与变量表见 [`docs/design/config.md`](docs/design/config.md)。
+每个 crate 是一个独立进程，各自只从**环境变量**读配置，不读配置文件、不读内核命令行、
+没有 `--config`。irisOS 部署时，所有服务配置的唯一来源是仓库根的 `irisos.toml`
+（字段全集见 `irisos.example.toml`）；`irisos/render-config.py` 在 provisioning 时把它
+渲染成各服务的 systemd drop-in（`/etc/systemd/.../10-config.conf`）与 irish 的
+`/etc/profile.d/60-iris-irish.sh`。完整契约与变量表见 [`docs/design/config.md`](docs/design/config.md)。
 
 | 进程 | 变量前缀 | 例 |
 | --- | --- | --- |
@@ -66,6 +68,7 @@ cargo run -p boxes --bin boxes -- serve
 - [`docs/plan/khala.md`](docs/plan/khala.md)：多图守护进程与 MCP 接口计划（早期草案，文首有现状说明）。
 - [`docs/design/khala-concepts.md`](docs/design/khala-concepts.md)：从同名 khala 项目合并的概念（共享经验库）。
 - [`docs/design/config.md`](docs/design/config.md)：配置契约（环境变量命名、各进程的变量表、systemd 写法）。
+- [`.agents/skills/irisos-build/SKILL.md`](.agents/skills/irisos-build/SKILL.md)：用 `irisos.toml` 构建 irisOS 镜像的 skill（配置渲染、二进制与镜像打包）。
 - [`crates/skill/README.md`](crates/skill/README.md)、[`crates/boxes/README.md`](crates/boxes/README.md)：两个独立服务的配置与接口。
 
 ## 服务套接字与跨 UID 接入
