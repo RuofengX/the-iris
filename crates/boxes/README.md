@@ -26,6 +26,8 @@ MCP 客户端 --stdio--> boxes mcp --tenant <id>
   进程校验租户 id、并按连接方的 Unix peer credentials（`SO_PEERCRED`）校验它
   有权访问该租户后，把这条 MCP 会话绑定到该租户；工具参数里没有租户选项，模型
   无法选择或越权访问其他租户容器。
+- 连接前言是单行 JSON，协议上限 4 KiB（含换行）；不换行的超长前言立即按协议
+  错误断开，不会无限缓冲。（见 `crates/boxes/src/daemon.rs` 的 `MAX_HELLO_BYTES`）
 
 ## 租户是命名空间，也是授权边界
 

@@ -4,7 +4,7 @@
 //! - `IRIS_BOXES__PODMAN_SOCKET=unix:///tmp/podman.sock`
 //! - `IRIS_BOXES__IMAGE=docker.io/library/debian:12-slim`
 //! - `IRIS_BOXES__NETWORK_MODE=none`
-//! - `IRIS_BOXES__SHELL__DEFAULT_TIMEOUT_SECS=300`
+//! - `IRIS_BOXES__SHELL__DEFAULT_TIMEOUT_SECS=0`（默认 0，表示前台不限；可设正数秒数）
 //!
 //! 租户授权 `TENANTS` 是一个装 JSON 的环境变量：
 //! `IRIS_BOXES__TENANTS='{"iris":{"uids":[1000,999]}}'`。

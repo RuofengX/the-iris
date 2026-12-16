@@ -30,6 +30,13 @@ use crate::mcp::BoxesHandler;
 use crate::service::Service;
 use crate::tenant::{TenantAccess, validate_tenant};
 
+/// 连接前言单行（含换行）的最大字节数。
+///
+/// 前言只是一行 `{"tenant":"<id>"}`，租户 id 最长也有严格校验；4 KiB
+/// 足够任何合法前言，同时挡住同组进程一直发送不换行字节耗尽内存。这是协议
+/// framing 保护，不是推理上限。
+const MAX_HELLO_BYTES: usize = 4 * 1024;
+
 /// 连接前言。
 #[derive(Debug, Serialize, Deserialize)]
 struct Hello {
@@ -98,6 +105,9 @@ pub async fn serve_unix(
 }
 
 /// 读取一行 JSON 前言，返回租户 id 与已读超前的剩余字节。
+///
+/// 单行前言超过 [`MAX_HELLO_BYTES`] 时立即返回 [`DaemonError::Protocol`]，
+/// 不把无换行的字节无限收进内存；调用方收到错误后关闭连接。
 async fn read_hello(stream: &mut UnixStream) -> Result<(String, Vec<u8>), DaemonError> {
     let mut buffer = Vec::with_capacity(128);
     let mut chunk = [0u8; 512];
@@ -105,7 +115,14 @@ async fn read_hello(stream: &mut UnixStream) -> Result<(String, Vec<u8>), Daemon
         if let Some(position) = buffer.iter().position(|byte| *byte == b'\n') {
             break position;
         }
-        let read = stream.read(&mut chunk).await?;
+        if buffer.len() >= MAX_HELLO_BYTES {
+            return Err(DaemonError::Protocol(format!(
+                "连接前言超过 {MAX_HELLO_BYTES} 字节上限"
+            )));
+        }
+        let remaining = MAX_HELLO_BYTES - buffer.len();
+        let limit = chunk.len().min(remaining);
+        let read = stream.read(&mut chunk[..limit]).await?;
         if read == 0 {
             return Err(DaemonError::Protocol(
                 "连接在发送租户前言前关闭".to_string(),
@@ -329,6 +346,51 @@ mod tests {
         alice.cancel().await.unwrap();
         bob.cancel().await.unwrap();
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn 超长连接前言不换行立即报协议错误() {
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        // 一直不发送换行，正好写满上限：下一次循环必须立刻报错，不等待更多字节。
+        let payload = vec![b'a'; MAX_HELLO_BYTES];
+        client.write_all(&payload).await.unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(3), read_hello(&mut server))
+            .await
+            .expect("超长前言应立即返回错误")
+            .unwrap_err();
+        assert!(matches!(error, DaemonError::Protocol(_)));
+        assert!(error.to_string().contains("上限"), "实际: {error}");
+    }
+
+    #[tokio::test]
+    async fn 超长连接前言被拒绝并关闭连接() {
+        let (dir, _backend, service, access) = setup().await;
+        let socket = dir.0.join("boxes.sock");
+        let listener = bind_unix_with(&socket, SocketOptions::default())
+            .await
+            .unwrap();
+        let server = tokio::spawn(serve_unix(listener, service, access));
+
+        let mut stream = UnixStream::connect(&socket).await.unwrap();
+        let payload = vec![b'a'; MAX_HELLO_BYTES + 64];
+        stream.write_all(&payload).await.unwrap();
+        let mut buffer = [0u8; 64];
+        let read = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut buffer))
+            .await
+            .expect("等待关闭超时")
+            .unwrap_or(0);
+        assert_eq!(read, 0, "超长前言应导致连接关闭");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn 未换行的连接前言在超限前关闭也报协议错误() {
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        client.write_all(b"{\"tenant\":\"alice\"}").await.unwrap();
+        drop(client);
+        let error = read_hello(&mut server).await.unwrap_err();
+        assert!(matches!(error, DaemonError::Protocol(_)));
+        assert!(error.to_string().contains("关闭"), "实际: {error}");
     }
 
     #[tokio::test]

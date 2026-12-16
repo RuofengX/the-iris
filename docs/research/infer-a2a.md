@@ -18,9 +18,9 @@
    - 复用 `core` 的 `Inference`、`Context`、`Toolbox`、`McpServer`；自研部分集中在 AgentExecutor、事件映射、会话注册表、取消/递归防护、鉴权中间件、持久化 TaskStore（如需）。
    - MVP 建议 `streaming=true`、`pushNotifications=false`、`extendedAgentCard=false`，JSON-RPC + SSE 足够；gRPC 后续再说。
 4. **AgentCard → DynamicTool【建议】**：一张卡一个工具，参数为通用 `{message, context_id?, task_id?}`；`skills` 写进工具描述，不按 skill 拆工具（A2A `SendMessage` 没有标准 skill 路由字段）。工具返回 JSON 摘要（`reply/context_id/state/data/files/task_id`）+ 图片内容块；失败转为工具错误。该能力放 **`core` 的 `tool` 模块**，作为 `Toolbox` 可装配组件，不放进 `Inference` 循环内部。`rig-a2a` 的 `RemoteAgent::into_tool()` 已实现类似语义，可作参考。
-5. **自己调自己【建议】**：默认走本机 loopback HTTP 到自己的 A2A 服务（走标准协议，不做旁路）；子任务必须使用**独立 Context**，不共享父 Context；通过 `Message.metadata` 传任务谱系并**在 infer 服务端权威计算/校验深度**；工具侧与服务端双重限制最大深度、超时、每根任务预算、并发上限；外层取消时显式 `CancelTask` 子任务（A2A 没有自动级联取消）。这些都要自研。
+5. **自己调自己【建议，已按新决策更新】**：默认走本机 loopback/UDS 到自己的 A2A 服务（走标准协议，不做旁路）；子任务必须使用**独立 Context**，不共享父 Context；通过 `Message.metadata` 传任务谱系并在 infer 服务端校验父任务属于同一 principal；现行决策不设步数/深度/上下文/token 预算硬上限（见 `overview.md` 决策 3、4），自调用默认关闭（`allow_self=false`）、需要时按智能体配置开启；外层取消时显式 `CancelTask` 子任务（A2A 没有自动级联取消）。
 6. **boxes【核实 + 待确认】**：本地项目和 `~/Coding` 没有同名模块；网上有多个互不相关的 `boxes` 项目（Meta FAIR 的分布式容器编排、TwillAI 的 TypeScript 沙盒 SDK、madarco 的并行沙盒 VM 等），没有唯一标准含义。“infer 内置 boxes 模块作稳健运行环境”最可能指会话运行时/监督层，也可能指沙盒执行环境（会与 toolbox 重叠），需要用户确认。
-7. **最大架构风险【建议】**：khala 节点推理移到 infer 后，节点当前的进程内 `graph` 角色工具、actor 权限、工具白名单是 khala 进程内的 `DynamicTool`，**标准 A2A 不会把调用方工具定义传给远端 agent**。必须先决定节点工具如何执行（khala MCP 暴露 + per-task 凭据、或第一阶段保留 khala 本地推理），否则不能直接切换。另有官方服务端无内置 Bearer 鉴权、TaskStore 仅内存、单端点多 Agent 路由未定义、`Inference` 工具执行期间不响应取消等坑，详见第 6 节。
+7. **最大架构风险【建议】**：khala 节点推理移到 infer 后，节点当前的进程内 `graph` 角色工具、actor 权限、工具白名单是 khala 进程内的 `DynamicTool`，**标准 A2A 不会把调用方工具定义传给远端 agent**。必须先决定节点工具如何执行（khala MCP 暴露 + per-task 凭据、或第一阶段保留 khala 本地推理），否则不能直接切换。另有官方服务端无内置 Bearer 鉴权、TaskStore 仅内存、单端点多 Agent 路由未定义等坑（`Inference` 工具执行期取消后续已实现），详见第 6 节。
 
 ---
 
@@ -167,7 +167,7 @@
 
 ### 3.1 现状与约束【核实】
 
-- `crates/core/src/infer.rs`：`Inference` 持有 `DynModel<Completion>`、`Vec<DynamicTool>`、唯一 `Context<S>`、温度、max_tokens、可选 `Cancel`。`run_streaming_with_tools` 流式调用模型；每步把回复写回 Context；执行工具并写回结果；流事件原样透传 `rig_core::streaming::Item<StreamEvent>`，只用于显示；没有步开始/结束/工具开始事件。取消是协作式 `Cancel`（AtomicBool），在步开始、每个流项后、工具执行前后检查；**`run_tool` 直接 await 工具完成，工具执行期间不会被打断**。流式回调同步执行在推理任务线程。
+- `crates/core/src/infer.rs`（当前语义）：`Inference` 持有 `DynModel<Completion>`、`Vec<DynamicTool>`、唯一 `Context`、可选温度/`Cancel`/`TaskScope`/`step_hook`；没有 `max_tokens`，也不设步数/深度/超时硬上限。`run`/`run_streaming` 每步把回复整块写回 Context、执行工具并写回结果；流事件原样透传 `rig_core::streaming::Item<StreamEvent>`，只用于显示；另有工具结果回调与每步 `step_hook`。取消句柄直接复用 `tokio_util::sync::CancellationToken`（可克隆、可 `cancelled().await`），不是 `AtomicBool`；检查点包括每步开始、每个流项后、工具执行前后与**工具执行期间**（用 `select!` 与取消竞争，取消时 drop 工具 future 并为未完成调用补一条“已中断”工具结果）。每次执行工具都会注入可序列化的 `TaskScope` 与运行时 `Cancel` scope（`ToolContext::scope::<Cancel>()`）。流式回调同步执行在推理任务线程。
 - `crates/core/src/context.rs`：`Context<FileStore>` 按 JSONL 消息行存对话；`FileStore` 按间隔落盘并在 Drop 时同步刷新。Context 是普通可变对象，非线程共享；并发写需要外部串行化。
 - `crates/core/src/config.rs`：配置只有 provider/providers/agent/storage/mcp/daemon，无 infer 配置；`Provider::api_key()` 只读环境变量，没有凭证文件支持。
 - `crates/core/src/tool/mod.rs`：`Toolbox` 包装 `Vec<DynamicTool>`；`mcp.rs` 通过 `rig-rmcp` 把 MCP 工具适配为 `DynamicTool`，支持 stdio 与 Streamable HTTP；`ShellTool` 是本地进程外壳。
@@ -235,7 +235,7 @@
 
 ### 3.5 取消、并发与错误
 
-- **取消链路**：`CancelTask` 到达 → handler 先把 TaskStore 原子置 `CANCELED`，再调 `executor.cancel(ExecutorContext)`，并把 cancel stream 事件广播给订阅者。executor 维护 `task_id -> Cancel + AbortHandle`；`cancel` 中置位 `Cancel`，让 `Inference` 在下一个检查点收手；若超时仍未结束（卡在工具内部），再 `abort()` 任务并补发 Canceled（确保 `Context<FileStore>` 被 drop/显式 flush）。**重要**：当前 `Inference::run_tool` 直接 await 工具，工具执行期间取消要等工具返回。建议做通用增强：`tokio::select!` 监视取消，取消时 drop 工具 future（Drop guard 发远端 CancelTask），并为未完成调用补一条“已中断”工具结果，保持调用/结果数量相等；或给工具传 `Cancel` 句柄。
+- **取消链路**：`CancelTask` 到达 → handler 先把 TaskStore 原子置 `CANCELED`，再调 `executor.cancel(ExecutorContext)`，并把 cancel stream 事件广播给订阅者。executor 维护 `task_id -> Cancel + AbortHandle`；`cancel` 中置位 `Cancel`，让 `Inference` 在下一个检查点收手；若超时仍未结束（卡在工具内部），再 `abort()` 任务并补发 Canceled（确保 `Context` 被 drop/显式 flush）。**当前实现已在工具执行期竞争取消**：`Inference` 用 `tokio::select!` 监视 `Cancel`，取消时 drop 工具 future 并为未完成调用补一条“已中断”结果，保证调用/结果数量相等；卡片工具通过 `ToolContext::scope::<Cancel>()` 读取取消并在自己被 drop/取消时发远端 `CancelTask`。
 - **断线**：官方 handler 的 execution 独立 spawn；客户端断开 SSE 不会自动停止任务，`SubscribeToTask` 可重连；不要把推理任务绑定到单个 HTTP 响应生命周期。
 - **并发**：`max_concurrent_tasks` 在 executor 准入阶段用 `try_acquire`，满则直接 `Rejected`（避免排队和嵌套死锁）；同一 `contextId` 串行；全局模型并发用 `Semaphore`；长任务超时（参考默认 600 秒）转 Failed 并触发取消；会话数/terminal task 上限。消息处理期间不要持锁 await 外部工具/子任务；会话 actor 用通道串行处理请求。
 
@@ -243,7 +243,7 @@
 
 - 二进制：`infer`（建议子命令 `infer serve`，参数 `--config`，复用 `core::config` 增加 `[infer]` 段：listen addr、agent 列表、state_dir、max_concurrency、max_run_duration、bearer token 环境变量/credential、terminal_task_limit 等）。
 - 监听：本机建议 `127.0.0.1:<port>`；卡片 URL 配成 `http://127.0.0.1:<port>`。**规范偏差**：规范 §4.4.6 要求生产 HTTP 接口 URL 为绝对 HTTPS；本地 loopback 可信边界下用 HTTP + Bearer 是工程折中，需明确记录；跨主机/多用户访问启用 TLS（`a2a-server-lf` 提供 rustls `tls` 模块或前置反代）。
-- systemd：`iris-infer.service`，专用用户或 `DynamicUser=yes`，独占 provider API key，用 `LoadCredentialEncrypted=`/`$CREDENTIALS_DIRECTORY`；`Restart=on-failure`、`TimeoutStopSec=15`；`StateDirectory=iris-infer`、`NoNewPrivileges=yes`、`ProtectSystem=strict`、`ProtectHome=yes`、`PrivateTmp=yes`。当前 `Provider::api_key()` 只读环境变量，需要加 credential 文件读取。
+- systemd（历史草案）：`iris-infer.service`，专用用户或 `DynamicUser=yes`，独占 provider API key，用 `LoadCredentialEncrypted=`/`$CREDENTIALS_DIRECTORY`；`Restart=on-failure`、`TimeoutStopSec=15`；`StateDirectory=iris-infer`、`NoNewPrivileges=yes`、`ProtectSystem=strict`、`ProtectHome=yes`、`PrivateTmp=yes`。当前实现已落地 credential 文件读取：`Provider::api_key` 按 `api_key_file` → `IRIS_API_KEY_FILE` → `$CREDENTIALS_DIRECTORY/iris-infer-api-key` → `api_key_env` 查找；实际部署用静态系统用户 `iris-infer`，不用 `DynamicUser=`；配置只走环境变量（没有 `--config`）。
 - 优雅关闭：监听 SIGTERM/SIGINT → 停止接受新请求 → 取消在飞任务（给 `Cancel`，短超时等待）→ flush 所有 Context<FileStore> → 退出。axum `with_graceful_shutdown` 可停接受，但正在运行的推理任务需要自己的任务注册表取消。若未来做 socket activation，官方 axum 组合没有现成 `sd_listen_fds`，需额外 `listenfd` 集成，建议先 `Type=simple`。
 - 健康检查：可加 `/healthz`（官方 `a2a-server-lf` 没有内建）。
 - 多用户/多客户端：HTTP 本机端口所有用户可访问 localhost；用 Bearer token（文件权限 0600）或 Unix 用户组限制；按用户隔离会话需设计 contextId 命名空间与鉴权。
@@ -290,15 +290,15 @@
 ### 4.3 自己调用自己的语义与防护【建议】
 
 - **路径**：默认让自身的 AgentCard 也生成一个 `RemoteAgent` 工具，工具通过本机 loopback HTTP 请求 infer 自己的 A2A 端点（与外部客户端同一代码路径、同一协议验证），带 Bearer token。不做绕过协议的“同进程直接调函数”旁路；测试可用内存 transport 或本地 mock server。
-- **递归与循环防护**（A2A 协议本身没有）：
-  - **服务端权威深度**：维护服务端 task 谱系表 `taskId -> parentTaskId/rootTaskId/depth`。创建 task 时从 `message.metadata` 读取父 taskId（如 `metadata["iris"]["parentTaskId"]`），校验父任务存在且属于同一 principal，计算 `depth = parent.depth + 1`；超过 `max_depth`（建议默认 4 或 8）直接 `Rejected` 或 Failed。不要只信任客户端传的 depth 数字；服务端重算。
-  - **工具侧预算**：构建每任务工具时，把当前 `taskId/contextId/depth/rootTaskId` 绑定进自调用卡片工具（每次运行用带 scope 的工厂重建工具列表，而不是全局静态工具）；达到 `max_depth` 时不再注册自调用工具或调用直接返回错误。
-  - **限制**：每根任务最大子任务数、每任务 wall-clock deadline（通过 metadata 传父 deadline 或服务端按 root 计算）、单次工具超时、max_contexts、max_concurrent_tasks。
-  - **并发/死锁**：服务端 `max_concurrent_tasks` 必须大于最大递归深度（或准入用 `try_acquire` 满则 Rejected），否则父任务占满许可等待子任务会失败或死锁；同一 context 的串行锁绝不能跨子任务调用持有——自调用使用独立 context。
+- **递归与循环防护**（A2A 协议本身没有；以下按现行决策更新：不设一刀切深度/时间/预算硬上限，自调用默认关闭，见 `overview.md` 决策 3、4）：
+  - **服务端谱系**：维护服务端 task 谱系表 `taskId -> parentTaskId/rootTaskId/depth`。创建 task 时从 `message.metadata` 读取父 taskId（如 `metadata["iris"]["parentTaskId"]`），校验父任务存在且属于同一 principal，计算 `depth` 供观测与 `TaskScope` 使用；**不按深度拒绝**（决策明确不设深度硬上限）。不要只信任客户端传的 depth 数字；服务端重算。
+  - **工具侧作用域**：构建每任务工具时，把当前 `taskId/contextId/depth/rootTaskId` 绑定进自调用卡片工具（每次运行用带 scope 的工厂重建工具列表，而不是全局静态工具）；**自调用默认关闭（`allow_self=false`）**，需要时按 Agent 配置开启。
+  - **限制**：不设每根任务最大子任务数或 wall-clock deadline 硬上限；并发上限与 `max_contexts` 只是容量保护，按部署配置，不是推理预算。
+  - **并发/死锁**：服务端并发准入用 `try_acquire`（满则 Rejected），并避免父任务占满许可等待子任务；不能假设存在最大递归深度可用来预留槽位；同一 context 的串行锁绝不能跨子任务调用持有——自调用使用独立 context。
   - **上下文隔离**：子任务必须使用**新的 contextId**（不能复用父 contextId）。父 `Context` 正停在 assistant tool_call（无 tool result）处，子任务若向同一 Context 追加消息会破坏消息序列；子任务应是独立会话，只通过工具输入消息获得必要信息（或 `referenceTaskIds` 引用父任务，但不共享可变文件）。
-  - **取消传播**：父任务被 `CancelTask` 或模型/工具超时取消时，取消所有在飞子任务：服务端可按 task 谱系表遍历调用子任务取消，或取消时置位根取消标记；工具侧在父 `Cancel` 置位时调用 `CancelTask(childTaskId)`。这要求当前 `Inference` 能让工具感知取消（见 §3.5）；`Cancel` 目前只有 `AtomicBool` 无异步通知，建议增加可 await 的取消通知（watch/Notify）或让工具持有 `Cancel` 句柄在 `select!` 中等待。
-  - **循环检测**：可选维护调用链 agent 标识/卡片 URL 的循环检查；最大深度已能防无限循环；预算/超时兜底。
-  - **工具名/卡片**：自调用卡片工具与外部卡片工具同样生成；不要因“自己”特殊放行无限递归；默认策略建议允许但受限，或配置 `allow_self=false` 关闭。
+  - **取消传播**：父任务被 `CancelTask` 或模型/工具取消时，取消所有在飞子任务：服务端可按 task 谱系表遍历调用子任务取消，或取消时置位根取消标记；工具侧在父 `Cancel` 置位时调用 `CancelTask(childTaskId)`。当前 `Inference` 在工具执行期用 `select!` 响应取消，并把 `Cancel` 作为运行时 scope 注入 `ToolContext`（`context.scope::<Cancel>()`，可直接 `cancelled().await`）；`Cancel` 是 `tokio_util` 的 `CancellationToken`，不是 `AtomicBool`。
+  - **循环检测**：可选维护调用链 agent 标识/卡片 URL 的循环检查；不是硬上限：主要靠自调用默认关闭、显式开启与取消传播。
+  - **工具名/卡片**：自调用卡片工具与外部卡片工具同样生成；不要因“自己”特殊放行无限递归；默认关闭（`allow_self=false`），需要时按 Agent 配置开启。
 
 ### 4.4 归属：core 还是各服务外部装配【建议】
 
@@ -362,8 +362,8 @@
 ### 6.2 风险与坑（按严重度）
 
 1. **khala 节点工具无法穿过标准 A2A（高）**：`graph` 角色工具绑定 khala 的 `GraphHandle`/actor 权限，A2A 不会把调用方 `DynamicTool` 传给 infer。必须先设计 MCP scoped tool 或保留本地推理。
-2. **自调用递归/死锁/取消（高）**：A2A 无递归预算和取消级联；父任务占满并发许可再等子任务会死锁；共享父 Context 会破坏消息序列；`Inference` 工具执行期间不响应取消。必须自研深度谱系、独立 Context、并发>深度、取消传播与工具内 select。
-3. **`rig-a2a` 版本/状态模型不兼容（中高）**：rig 0.46 vs 0.47；服务端包装 rig `Agent` 自带历史，违反“Context 唯一状态”；不要直接引入 server 半边。若想复用客户端，先做 rig 0.47 升级验证。
+2. **自调用递归/死锁/取消（高）**：A2A 无取消级联；父任务占满并发许可再等子任务会死锁；共享父 Context 会破坏消息序列。现行决策不设深度/时间/预算硬上限，自调用默认关闭；已实现工具执行期 `select!` 取消、`Cancel` 运行时 scope 与中断结果补写；仍需自研谱系记录、独立 Context、免死锁的并发准入与卡片工具侧取消 `CancelTask`。
+3. **`rig-a2a` 版本/状态模型不兼容（中高，历史）**：当时 rig 0.46 vs 0.47；服务端包装 rig `Agent` 自带历史，违反“Context 唯一状态”；不要直接引入 server 半边。后续已升至 rig 0.47.2，客户端薄适配用官方 `a2a-client-lf`。
 4. **官方 server 的运维缺口（中）**：无内置 Bearer（JSON-RPC 错误 HTTP 200 而非 401）；仅内存 TaskStore（重启丢 task）；无 Host 校验/多租户隔离；卡片能力与 handler 能力需手工保持一致；`InMemoryTaskStore` 默认无限保留终态任务需设上限。
 5. **流式语义损失（中）**：rig 的 reasoning/tool call 流没有 A2A 原生事件；A2A artifact 增量最终可能需要替换式最后一帧；多步文本与最终答案需区分；客户端断线/重订阅行为由 handler 负责，别把推理绑在单个 SSE 连接上。
 6. **版本兼容（中）**：v0.3 客户端与 v1.0 不互通；A2A-Version 缺失按 0.3 解释，v1.0 服务会拒绝；`a2a_gateway` 的卡片不能作为模板。
@@ -372,7 +372,7 @@
 9. **多智能体单端点路由（中）**：A2A 无 skill 路由字段；单进程多 agent 需要多端口/多路径、tenant 路由或 metadata 约定；官方 handler 不隔离 tenant。需确认“多智能体”是多个会话还是多个不同 Agent。
 10. **持久化与重启（中）**：Context 文件落盘，但 TaskStore 若用内存则重启后 GetTask 404、task 历史丢失；需确定任务历史保留要求，必要时自研 TaskStore 或改用带 SQL store 的 SDK。
 11. **上游依赖新度（低中）**：官方 SDK 0.4/0.6 仍 <1.0，API 可能演进；rig-a2a 2 stars 很新；tomtom215 非官方；锁定版本并在升级前跑互操作测试。可参考官方 TCK。
-12. **凭证（中）**：当前 `Provider::api_key()` 只读环境变量；目标架构要求 irish/khala 不持有密钥、infer 独占，需先实现系统服务 credential 读取，且 irish/khala 改用 A2A 前不要直接删本地模型配置。
+12. **凭证（中，已实现）**：`Provider::api_key` 已支持 `api_key_file` → `IRIS_API_KEY_FILE` → `$CREDENTIALS_DIRECTORY/iris-infer-api-key` → `api_key_env`；irisOS 里只有 `iris-infer.service` 持有 provider API key，irish/khala 已改走 A2A 不持密钥（见 `irisos/README.md`）。
 
 ### 6.3 待用户确认的问题
 

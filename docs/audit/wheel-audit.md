@@ -69,7 +69,7 @@
 
 | 位置 | 现在做了什么 | 上游核对结果（含证据） | 判定 | 成本 | 风险 |
 | --- | --- | --- | --- | --- | --- |
-| `src/infer.rs:273 run_streaming`、`:254 run`、`run_tool` `:373` | 自己写「请求、整块入栈、执行工具、回填结果、再请求」的循环，没有步数上限 | rig-core 0.46 没有 agent 运行时：`src/lib.rs:45-113` 里没有 `agent` 模块，文档注释明确运行时在兄弟 crate（`rig-agent`）。本机 cargo 缓存只有 `rig-agent-0.44.0`，0.46 的 API 未验证；0.44 的 `AgentBuilder` 与 `Agent` 自己持有历史，与「上下文是唯一状态」不变量冲突。循环体只有 60 行 | 确认该自研 | 大 | 不变量「步数上限一定存在」现在与代码不符：循环已改成 `loop {}`，`max_steps` 与 `End::MaxSteps` 都被删掉，`src/infer.rs:23` 的文档还写着上限一定存在。这不是轮子问题，是安全边界回归，建议单独处理 |
+| `src/infer.rs:273 run_streaming`、`:254 run`、`run_tool` `:373` | 自己写「请求、整块入栈、执行工具、回填结果、再请求」的循环，不设步数上限 | rig-core 0.46 没有 agent 运行时：`src/lib.rs:45-113` 里没有 `agent` 模块，文档注释明确运行时在兄弟 crate（`rig-agent`）。本机 cargo 缓存只有 `rig-agent-0.44.0`，0.46 的 API 未验证；0.44 的 `AgentBuilder` 与 `Agent` 自己持有历史，与「上下文是唯一状态」不变量冲突。循环体只有 60 行 | 确认该自研 | 大 | 【历史审计结论，已被新决策取代】当初把删除 `max_steps`/`End::MaxSteps` 标成「安全边界回归」并建议恢复；现行决策是不设步数/深度/上下文/token 预算硬上限（见 `overview.md` 决策 3、4）。实现改为在检查点与工具执行期间响应取消（`select!`）；`infer.rs` 文档注释已同步，不再声称存在步数上限 |
 | `src/context.rs` 全文件与 `src/store/` 三个文件 | 消息列表加文本镜像。每条消息一行 JSON，`FileStore` 按 100 毫秒节流追加，`Drop` 里同步补齐 | rig-core 的 `Conversation` 能承载消息列表：`Conversation::from_messages` 见 `src/conversation/mod.rs:515`，`messages()` 见 `:524`，`push` 见 `:696`，且实现 `Serialize`/`Deserialize`。但它的 serde 形态是单个状态对象（entries、asides、halt），没有「可读的一行一条」。另提供 `conversation::pairing::validate`、`pair`、`pending_calls`（`src/conversation/pairing.rs`） | 确认该自研 | 大 | 建议采纳 `pairing::validate`：目前 `Context::parse` 不检查工具调用与结果是否配对，坏了也照收，等回放到厂商才报错 |
 | `src/prompt.rs:9 build_prompt` | 按 `DynamicTool::definition()` 的 name 与 description 生成工具清单，再追加固定规则 | rig-core 没有按工具生成提示词的辅助。`rig-agent` 只有 `AgentBuilder::preamble("...")` 这类纯字符串入口（`rig-agent-0.44.0/src/agent/builder.rs`，0.46 未验证） | 确认该自研 | 小 | 无。属项目自己的提示词策略 |
 | `src/tool/mod.rs:24 Toolbox` | `Vec<DynamicTool>` 上的 builder，提供 `push`、`shell`、`extend`、`mcp`、`into_tools`、`tools`、`len`、`is_empty` | `grep -rn "ToolSet" /tmp/rig-core-0.46.0/src` 无结果，rig-core 0.46 没有 `ToolSet`（`ToolSet` 在 `rig-agent`） | 确认该自研 | 小 | 可与 `Vec<DynamicTool>` 合并，减一层概念。但不是重复实现上游 |
@@ -91,6 +91,6 @@
 
 ## 四、附注
 
-- `src/infer.rs:23` 写着「步数上限一定存在」，但循环已改成无上限的 `loop {}`，`max_steps` 与 `End::MaxSteps` 都已删除。这是安全边界回归，建议尽快恢复上限，与本次换轮子分开处理。
+- 【已废弃】原审计称 `src/infer.rs:23` 写着「步数上限一定存在」而循环无上限、把删除 `max_steps` 与 `End::MaxSteps` 标为安全边界回归并建议尽快恢复。按现行决策（不设步数等推理硬上限，只做取消）该建议未被采纳；当前代码已改为不设上限的 `loop {}` 并在工具执行期响应取消，文档注释也已同步。
 - `src/config.rs:8` 的文档示例仍写 `IRIS_AGENT__MAX_STEPS`，该键已不存在，按现在的严格检查会报「配置里没有这个键」。属文档漂移。
 - 审计期间工作树被另一会话改动。若 `src/infer.rs`、`src/tui/`、`src/config.rs` 又有变化，本文的行号与 `Step`/`End` 结构描述需复核。

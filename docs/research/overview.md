@@ -14,6 +14,8 @@
 
 ## 决策记录（2026-12-15，覆盖下文冲突内容）
 
+> 历史决策记录；其中 irish 引导符等后续实现变化见下「当前实现状态」与当前代码/指南。
+
 1. **rig 升级 0.47**；上下文与会话持久化统一走 `rig-memory` + `rig-sqlite`。`rig-memory` 是存储抽象（`Store` / `AsyncStore`，自带 `MemoryStore` / `DirStore`）；`rig-sqlite` 的 `memory` feature 提供 `SqliteSessionStore`（依赖方向 `rig-sqlite → rig-memory → rig-core`）。`rig-sqlite` 另带 SQLite 向量库（`sqlite-vec`），但不会自动索引会话历史。
 2. **各模块独立存储**：每个模块用自己的 SQLite 库（rusqlite / rig-sqlite），不要混库；khala 存储直接使用 rusqlite，不做 TOML 权威 + 派生索引。
 3. **不设 `max_steps` 之类的步数上限**；只做工具执行期间响应取消（`select!` / 取消传播 / `CancelTask`）。
@@ -22,7 +24,7 @@
 6. **skill 做成独立服务器**：直接用 rmcp，自动导入常见 skills 文件夹，底层用 SQLite。
 7. **沙盒服务 toolbox 改名 boxes**，避免与推理中的 `core::Toolbox` 重名；infer 的会话环境交给 boxes。
 8. **infer 单进程多智能体会话**：一个服务进程里跑多个智能体会话，避免内存浪费；环境交给 boxes。
-9. **irish 直接 shell 化**（向 bash 改造），不接受 `分发器/回退 bash` 方案；登录 shell 兼容是 irish 自身需求。集成 infer、boxes 等模块；默认输入当普通命令，用 `~`/`!` 等特殊前缀进入 AI 聊天（`?` 可切换）；默认聊天配置一个 infer 的智能体卡片。两种引导符：默认在 boxes 沙盒里聊天，另一种类似 sudo 在本机直接提问（风险更高）。
+9. **irish 直接 shell 化**（向 bash 改造），不接受 `分发器/回退 bash` 方案；登录 shell 兼容是 irish 自身需求。集成 infer、boxes 等模块；默认输入当普通命令，行首 `:` 进入沙盒智能体（带 boxes MCP），`::` 在本机直接提问（把当前 shell 当 MCP 工具，风险更高）。早期草案中的 `~`/`!` 前缀与 `?` 模式切换已废弃，以当前 `:`/`::` 两种引导符为准；默认聊天配置一个 infer 的智能体卡片。
 
 ## 按决策更新后的结论
 
@@ -32,7 +34,7 @@
 - **khala**：图编辑也是 MCP 工具（凭秘密图 ID 开放，不鉴权）；节点推理经 A2A 交给 infer；图谱/经验/方法概念分开；rusqlite 独立存储；不设阶段。
 - **skill**：独立 MCP 服务器，直接用 rmcp，自动导入常见 skills 配置目录，底层 SQLite；兼容 SEP-2640 与工具面，支持渐进披露（不列嵌套全部）。
 - **boxes**：rootless Podman 沙盒 MCP 服务（原 toolbox），用户服务 + linger + 用户 `podman.socket`，每租户一容器；`bollard` 做 Podman 客户端；shell 走 `podman exec`，fs 限制在工作目录。
-- **irisOS**：Fedora bootc 起步；infer 系统服务独占 API key（systemd credentials，绝不放 kernel cmdline）；其余服务按用户/系统需要编排；cmdline 只放非敏感模型配置（`irisos.*`）；irish 由 getty/sshd 作为登录 shell 调起，且必须自身具备 shell 能力。
+- **irisOS**：Fedora bootc 起步；infer 系统服务独占 API key（systemd credentials，绝不放 kernel cmdline）；其余服务按用户/系统需要编排；cmdline 只放非敏感模型配置（`irisos.*`）（后续已取消 cmdline 与配置文件，配置只在各 systemd 单元的 `Environment=`，见 `docs/design/config.md`）；irish 由 getty/sshd 作为登录 shell 调起，且必须自身具备 shell 能力。
 - **irish**：bash 风格交互 shell，默认执行普通命令；特殊前缀进 AI；集成 infer/boxes；登录 shell 兼容、历史/补全、TUI suspend/resume、`-c`/非 TTY 语义都作为 irish 自身需求实现。
 
 ## 仍待确认
@@ -63,7 +65,8 @@
 5. **cmdline**：`parse_kernel_cmdline` 改为允许列表，URL 类配置拒绝 userinfo、
    query 与 fragment。
 6. **boxes / skill / irisOS** 的其余评审项（fs 改用 cap-std/openat2、
-   host-executor 与跨 UID 通道、技能写工具分端点等）未做，留作后续。
+   host-executor 与跨 UID 通道、技能写工具分端点等）中，openat2、跨 UID
+   通道与技能写端点后续已实现，其余留作后续。
 
 ## Kimi k3.1-pro 评审与后续
 
@@ -83,27 +86,33 @@
 2. boxes/skill 的文件操作是检查后再按路径打开，存在 symlink 竞态（应换
    `cap-std`/`openat2`）。
 3. irisOS 的身份模型：infer 以 `iris-infer` 系统用户跑且 `ProtectHome=yes`，
-   接不上 `iris` 用户的 0600 套接字（本轮 VM 验证里智能体没挂 MCP 工具）。
+   接不上 `iris` 用户的 0600 套接字（本轮 VM 验证里智能体没挂 MCP 工具；后续已实现
+   跨 UID 通道与按请求 `iris.mcp`，见 `irisos/README.md` §4.2）。
 4. 节点 attempt 撤销后旧调用的在飞写入；attempt 序号重启后重计。
 5. 图 ID 同时当写 capability 却在读接口/A2A 元数据里传播；会话键用 `:` 拼接
    有歧义；自调用未传 `iris.parent_task_id`；reasoning 与 response artifact 被
    客户端拼成同一答案。
 6. `cargo fmt --check` / `clippy -D warnings` 未过。
 
-## 当前实现状态（本轮）
+## 当前实现状态（后续更新，以 `master 9960fcf` 为准）
 
-- `crates/core`：重构完成；模型流取消、`[infer]` 配置节、cmdline 允许列表。
-- `crates/infer`：A2A 推理服务完成（多智能体路由、bearer 鉴权、会话落库、
-  流式/取消、任务 metadata 的按任务 MCP 与谱系）。
+- `crates/core`：模型流取消（`Cancel` 直接复用 `tokio_util` 的 `CancellationToken`）、
+  工具执行期间响应取消并补中断结果、`TaskScope`；不再有共享配置与内核 cmdline 解析。
+- `crates/infer`：A2A 推理服务完成（多智能体路由、TCP bearer 鉴权、本机 UDS 按
+  `SO_PEERCRED` uid 认证、会话落库、流式/取消、任务 metadata 的按请求 MCP 与谱系）；
+  不设步数/深度/上下文/token 预算硬上限。
 - `crates/khala`：SQLite 三库、秘密图 ID、读/写/节点三套 MCP 端点、A2A 节点推理。
 - `crates/skill`、`crates/boxes`：已完成；`crates/irish`：brush 交互 shell +
-  A2A 聊天完成。
-- `irisos/`：bootc 镜像与 systemd 单元（infer/khala/skill/boxes）；
-  `irisos/config/config.toml` 已写入 `[infer]`、`[khala]` 与 MCP 例子。
+  行首 `:`/`::` A2A 聊天完成。
+- `irisos/`：bootc 镜像与 systemd 单元（infer/khala/skill/boxes）；配置在各单元的
+  `Environment=`，`provision.sh` 只写 provider API key 密文与带 uid 的 drop-in。
+  没有 `irisos/config/config.toml` 或 kargs 配置；`iris` 与 `root` 登录 shell 为
+  `/usr/bin/irish`，`iris-admin` 为 `/bin/bash`。
 
-## 下一步
+## 下一步（历史计划，供对照）
 
-不再按阶段切半成品，按完整服务实现：
+早期按完整服务实现、不切半成品的计划；多数项已落地，当前状态与部署说明见根
+`README.md` 与 [`irisos/README.md`](../../irisos/README.md)。
 
 1. `core`：工具执行期取消、`ToolContext` scope、AgentCard→`DynamicTool`（自调用可选、默认关闭）、上下文存储改走 rig-memory/rig-sqlite；升级 rig 0.47。
 2. `infer`：A2A server + 单进程多智能体会话 + 流式/取消 + 鉴权；环境交给 boxes。
@@ -111,4 +120,4 @@
 4. `khala`：rusqlite 存储、方法/运行/经验模型、图编辑 MCP 工具（秘密图 ID）、节点经 A2A 交给 infer。
 5. `boxes`：rootless Podman MCP 服务（原 toolbox）。
 6. `irish`：bash 风格 shell 化、AI 前缀与双引导符、集成 infer/boxes。
-7. `irisOS`：bootc 镜像、systemd 单元、kargs 配置、默认 shell。
+7. `irisOS`：bootc 镜像、systemd 单元、默认 shell（不再使用 kargs 配置）。

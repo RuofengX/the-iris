@@ -11,7 +11,7 @@
 - 方法论库需要两类东西：可复用的**方法图**（结构、契约、元属性）和结构化的**经验**（question/answer/evidence/scope/tags/verify）。当前 `Graph` 混合了“方法”和“一次运行”，`lessons` 还是自由文本列表，需要分概念。
 - 存储建议保持“权威文档仍是 `graph.toml` + JSONL，原子写、可 git diff”；另外增加**可重建的派生索引**。首选 SQLite + FTS5（`rusqlite`，MIT），不要用图数据库替代权威存储。这样能解决“可查询”与“不引入 SQLite”的表面冲突：不把 SQLite 作为权威存储，只作为可删除、可重建的索引。
 - A2A 客户端/服务端建议优先用官方 Rust SDK `a2a-lf`/`a2a-client-lf`/`a2a-server-lf`（Apache-2.0，A2A v1）。`rig-a2a` 的 `RemoteAgent::into_tool()` 现成满足“AgentCard 即 DynamicTool”，但它依赖 `rig-core ^0.47.1`，与本仓库 `rig-core 0.46` 不兼容，需要先评估升级 rig。
-- “卡片即工具、包含自己”放在 `core` 更合适；但对 khala 有三个直接影响：必须补递归深度/步数上限、取消传播、节点级令牌。当前 `Inference` 没有步数上限，且工具执行期间不响应取消；当前 khala 的节点权限只按 `Agent.id` 判断，嵌套子代理可能提交或取消父节点。
+- “卡片即工具、包含自己”放在 `core` 更合适；对 khala 有三个直接影响：取消传播、自调用默认关闭（`allow_self=false`）与节点级令牌。现行决策不设步数/深度/上下文/token 预算硬上限（见 `overview.md` 决策 3、4）；当前 `Inference` 已在工具执行期间用 `select!` 响应取消并补中断结果；当前 khala 的节点权限仍只按 `Agent.id` 判断，嵌套子代理可能提交或取消父节点（需升级为节点级令牌）。
 
 ## 1. 现有 Rust khala 的职责边界与耦合点
 
@@ -296,25 +296,25 @@ graph cancel / close / delete / 进程 shutdown
 - 每个子代理调用应有独立的 A2A `taskId`/`contextId`；子代理默认不继承父对话（通过 message 传需要的材料），返回结果作为工具结果写进父 `Inference` 的 `Context`。若同一卡片工具连续调用复用 `context_id`，要明确这是子代理自己的会话，不是父会话。
 - khala 仍只保存最终 `Node.result` 与证据引用；父/子代理对话都在 infer。`DynamicTool` 返回值应是模型可读的 JSON 文本，错误应是带错误码的 `ToolExecutionError`。
 
-**4.9.4 取消传播（关键缺口）**
+**4.9.4 取消传播**（原书写作关键缺口；`Inference` 侧后续已实现）
 
-- 当前 `DynamicTool` 执行闭包只拿到参数 `Value`，拿不到 `Cancel`；`Inference` 只在工具调用前后检查取消，并且 `self.run_tool(call).await` 没有 `select!` 取消竞争。所以一个长时间的子代理 A2A 调用会阻塞取消，直到它自己返回。
-- 需要做两件事：① 让 `Inference` 在等待工具执行时也监听 `Cancel`（`select!` 或让工具接收取消句柄），取消时返回 `End::Cancelled` 并保证工具调用/结果配平；② 卡片工具构造时捕获本次推理/任务的 `Cancel`（或任务取消信号），收到取消后调用子任务的 A2A `tasks/cancel`；A2A 取消尽力而为，工具应尽快返回“已中断”，同时丢弃迟到结果。
+- 现状（基线 `8efb8c3` 时）：`DynamicTool` 执行闭包只拿到参数 `Value`，`Inference` 只在工具调用前后检查取消。现在：`Inference` 等工具时用 `select!` 与取消竞争，取消时 drop 工具 future、返回 `End::Cancelled`，并给未完成调用补“已中断”结果保持调用/结果数量相等；每次执行工具都通过 `ToolContext` 注入可序列化的 `TaskScope` 与运行时 `Cancel` scope（`context.scope::<Cancel>()`），卡片工具可以感知取消。
+- 卡片工具侧仍需：捕获本次推理/任务的取消，收到后调用子任务的 A2A `tasks/cancel`；A2A 取消尽力而为，工具应尽快返回“已中断”，同时丢弃迟到结果。
 - 级联链：khala 节点取消 → A2A cancel infer 任务 → infer 取消 `Inference` → 卡片工具取消它派发的子任务。khala 侧仍保留超时后 abort + 幂等跳过写回；需要持久化 taskId 以便重启后取消孤儿任务。
 
 **4.9.5 权限、工具白名单与节点级令牌**
 
-- 卡片工具属于工具，应由 infer 的智能体/卡片策略过滤：允许调用哪些卡片、是否包含自己的卡片、最大递归深度、超时、并发数、是否允许继续 `context_id`。不应把全部卡片默认暴露给每个节点，也不应让“包含自己”成为无条件行为。
+- 卡片工具属于工具，应由 infer 的智能体/卡片策略过滤：允许调用哪些卡片、是否包含自己的卡片、是否允许继续 `context_id`；自调用默认关闭（`allow_self=false`），需要时按智能体配置开启，不设最大递归深度/步数/预算硬上限（见 `overview.md` 决策 3、4）。不应把全部卡片默认暴露给每个节点，也不应让“包含自己”成为无条件行为。
 - khala 侧 `Agent.tools` 原本按工具名过滤；迁移后工具策略在 infer，khala 只保留图相关的授权（是否允许 graph 工具以及节点令牌权限）。
 - **已核实的权限风险**：当前 `Actor::agent` 只带 Agent id；`authorize` 对 `Submit/Fail/Cancel/Claim` 只检查 `Self::bound(actor, &target.agent)`，而 `Submit/Fail` 只要求节点状态为 `running`，`Cancel` 允许 `pending/running/interrupted`。如果子代理/自调用共享同一个 `Agent.id`，并拿到同一个节点 `graph` 工具，它就可以对**父节点或同 Agent 的其他运行中节点**调用 `submit/fail/cancel`。因此 A2A 版本必须把节点令牌升级为 `(graph, node, attempt, agent)` 作用域，并在 khala 权限检查里限制 `Claim/Submit/Fail/Cancel` 只能操作令牌绑定的那个节点；或更严格：节点工具不允许 `submit/fail`（终态只由 khala 执行器写回）。同时建议让节点工具在 `Submit/Fail` 上校验执行器租约，避免外部/子代理抢占。
 - 外部 MCP 路径 `Actor::system()` 绝不能用于 infer 的节点工具；读写端点与节点端点必须分开。
 
 **4.9.6 自己调用自己：递归、并发与死锁**
 
-- `Inference` 目前没有任何步数上限：结构体字段没有 `max_steps`，循环是无上限 `loop {}`；文档注释还写着“步数上限一定存在”，`docs/audit/wheel-audit.md:70,92` 已把这一点标为安全边界回归。加入自调用卡片工具前必须恢复步数上限，并加递归深度上限（例如在 A2A `metadata` 传 `call_depth`/`parent_task`，超过即返回工具错误）。
-- **容量死锁**：如果 infer 单进程用有限并发槽执行任务，父任务占着槽等待自己派发的子任务，而子任务排不上槽，就会死锁/超时。需要让等待 A2A 工具的任务不占用执行槽、预留子任务槽、或按深度限制并明确返回 `busy`。
-- 上下文爆炸：自调用可以不断产生新上下文；除步数/深度外，还需 token/时间预算，工具超时与取消要能打断。
-- 环形调用（A→B→A）同样由深度/时间/预算限制，不能只靠图无环检查。
+- 【已按新决策更新】`Inference` 不设步数上限（循环是 `loop {}`），不再把它当安全边界回归：现行决策明确不设步数/深度/上下文/token 预算硬上限（见 `overview.md` 决策 3、4），文档注释也已同步；只保留取消与检查点（工具执行期已用 `select!` 响应取消）。原书记录的“必须恢复 `max_steps` 并加 `max_depth`”建议已被新决策取代；自调用默认关闭（`allow_self=false`），需要时按智能体配置开启。
+- **容量死锁**：如果 infer 单进程用有限并发槽执行任务，父任务占着槽等待自己派发的子任务，而子任务排不上槽，就会死锁/超时。需要让等待 A2A 工具的任务不占用执行槽、预留子任务槽、或明确返回 `busy`；不靠深度上限防死锁。
+- 上下文膨胀：自调用会不断产生新上下文；不设 token/时间硬上限，依靠自调用默认关闭、取消传播与工具调用可中断来收手。
+- 环形调用（A→B→A）不靠深度/预算上限，而是靠自调用默认关闭、按智能体显式开启与调用链标识/取消传播防护。
 
 **4.9.7 避免循环依赖**
 
@@ -329,7 +329,7 @@ graph cancel / close / delete / 进程 shutdown
 2. **语义模型**：把“方法图（可复用模板）”“运行图（一次执行）”“经验（question/answer/evidence/scope/tags/verify）”分开；给方法节点补 `does/returns/check/op/resolve_when` 等契约，给经验补结构化字段与追加式 verify；保留现有 `contexts` 的不可变 SHA-256 去重作为证据层。
 3. **存储**：权威层继续 TOML/JSONL + 原子写 + git diff；新增可重建 SQLite/FTS5 派生索引（`rusqlite`，MIT），不作为真源；拒绝 SurrealDB（BSL）、Oxigraph/Kuzu（第二套图模型）作为当前方案。更新 `docs/design/khala-concepts.md:34,51-55` 的表述，明确“不引入 SQLite 作为权威存储”。
 4. **A2A 与 MCP**：khala 用官方 `a2a-lf`/`a2a-client-lf` 作为 A2A 客户端，infer 用 `a2a-server-lf` + core `Inference`；`Agent.model` 改为 A2A 智能体/卡片引用；`graph` 工具通过节点作用域 MCP 令牌回接 khala；外部工具/shell 移到 infer/toolbox；外部 MCP 拆成只读库端点、写/管理端点、节点工具端点。
-5. **AgentCard 工具**：放在 core；优先评估升级 rig 后用 `rig-a2a::RemoteAgent::into_tool()`，否则用官方 a2a-client-lf 做薄适配。必须补 `Inference` 步数上限、卡片递归深度/预算、工具执行期取消监听、infer 容量防死锁，以及 khala 节点级令牌（修复当前按 Agent id 授权导致子代理可 submit/cancel 父节点的风险）。
+5. **AgentCard 工具**：放在 core（后续已用官方 a2a-client-lf 落地，rig 也已升至 0.47.2）；不设 `Inference` 步数/卡片递归深度/预算硬上限，自调用默认关闭；工具执行期取消监听已实现；仍需 infer 容量防死锁，以及 khala 节点级令牌（修复当前按 Agent id 授权导致子代理可 submit/cancel 父节点的风险）。
 
 ### 5.2 待确认问题
 
@@ -342,8 +342,8 @@ graph cancel / close / delete / 进程 shutdown
 7. **重试、超时与取消语义**：节点重试是否仍由 khala 控制？infer 是否禁止自动重试整任务？`shutdown` 等待时间、A2A 取消失败/迟到结果的处理、重启后孤儿任务如何取消（taskId 持久化放哪）需要定。
 8. **存储方案确认**：是否接受“权威文件 + 派生 SQLite 索引”？如果坚持“任何 SQLite 都不用”，是否接受 `tantivy` + 自写排序/过滤的额外胶水？经验文件用每条目一个 TOML 还是 append-only JSONL（以及 verify 事件如何存）？
 9. **经验/方法库的具体字段与检索**：经验是否完全采用 Python khala 的 `question/answer/evidence/scope/tags/confidence/kind/ttl/verify`？方法图是否要引入 `does/returns/check/op/resolve_when` 与 `MethodCapsule` 统计？检索第一版做 FTS + 结构化过滤，是否明确不做 embedding/向量？
-10. **AgentCard 自调用策略**：哪些智能体允许把自身 AgentCard 作为工具？最大递归深度/步数/token/时间预算多少？等待子任务时 infer 的并发槽如何分配，能否保证不出现父任务占槽等子任务的死锁？
-11. **A2A SDK 选择**：是否接受把工作区 `rig-core`/`rig-rmcp` 从 0.46 升级到 0.47 以直接使用 `rig-a2a`？若不升级，是否同意用官方 `a2a-lf`/`a2a-client-lf`/`a2a-server-lf` 写薄适配？infer 的服务端是否用 `a2a-server-lf` + core `Inference`（推荐，保持“上下文是唯一状态”）？
+10. **AgentCard 自调用策略**：哪些智能体允许把自身 AgentCard 作为工具？现行决策：自调用默认关闭（`allow_self=false`），需要时按智能体配置开启；不设最大递归深度/步数/token/时间硬上限（见 `overview.md` 决策 3、4）。等待子任务时 infer 的并发槽如何分配，能否保证不出现父任务占槽等子任务的死锁？
+11. **A2A SDK 选择**：工作区 rig 已升到 0.47.2；最终采用官方 `a2a-lf`/`a2a-client-lf`/`a2a-server-lf`，infer 的服务端用 `a2a-server-lf` + core `Inference`（保持“上下文是唯一状态”）。
 12. **传输与部署**：A2A 默认是 HTTP/JSON-RPC（或 REST/gRPC）；本地服务是否只绑定 localhost/Unix？khala 的 MCP 目前只有 Unix 套接字 + stdio，拆分读/写端点是用两个 Unix 套接字还是以后提供 HTTP 路径？
 
 ### 5.3 已核实 / 未验证与假设说明
