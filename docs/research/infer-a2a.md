@@ -1,5 +1,7 @@
 # A2A、infer 与 AgentCard 工具调研报告
 
+> 历史调研：本书记录当时的调研结论；当前实现与决策以代码和 [`overview.md`](overview.md) 为准。
+
 调研时间：2026-12-15。基线：`the-iris` 工作树 `8efb8c3`。只读调研，未修改项目文件，未运行构建或测试。网络可用：`a2a-protocol.org`、GitHub API、crates.io、static.crates.io 均能访问；crates.io API 需带 User-Agent。以下用【核实】表示直接查过官方规范、源码或本机文件，【二手】表示来自他人 README 或既有结论，【推测/建议】表示设计判断。
 
 ---

@@ -1,5 +1,7 @@
 # rig-core 0.46 流式补全 API 调研
 
+> 历史调研：本书记录当时的调研结论；当前实现与决策以代码和 [`overview.md`](overview.md) 为准。
+
 状态：已完成。日期：2026-02-13。作者：subpi 会话 subpi-mxn2eiiz-7。
 
 源码：`/tmp/rig-core-0.46.0/`（crate 名 `rig-core`，版本 `0.46.0`，`Cargo.toml:15-20`，

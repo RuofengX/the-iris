@@ -1,5 +1,7 @@
 # the-iris 自造轮子审计
 
+> 历史审计（2026-12-14，基线 `3553097`，当时还是单 crate 的 `src/`）。之后项目重构为 `crates/*`（core/infer/irish/khala/skill/boxes）并改了很多代码，文中的文件名、行号与结论不再对应当前代码。其中「建议恢复步数上限」**未被采纳**：决策是不设步数/回合数上限（见 [`docs/research/overview.md`](../research/overview.md) 决策 3）。
+
 - 审计对象：`/var/home/ruofeng/Coding/the-iris`，`src/` 全部 16 个文件，4713 行。
 - 规则依据：仓库根 `AGENTS.md` 的硬规则「永远不要造轮子」。判断顺序为依赖内是否已有、能否直接调用、能否组合、最后才自研。
 - 审计时间：2026-12-14 17:35 CST。HEAD 为 `3553097`，工作树有未提交改动（`Cargo.toml`、`bin/iris.rs`、`config.rs`、`infer.rs`、`lib.rs`，新目录 `src/tui/`）。

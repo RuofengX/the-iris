@@ -190,7 +190,7 @@ cargo test -p skill
 
 覆盖范围：
 
-- 单元测试：配置默认值与解析、宽松 frontmatter 解析/写回补丁/YAML 转义、URI 编解码与路径校验、扫描（symlink、断链、隐藏目录、嵌套、去重、symlink 逃逸、坏文件仅诊断）、传输层（套接字权限 0600、旧套接字清理、duplex 桥接、错误提示）。
+- 单元测试：配置默认值与解析、宽松 frontmatter 解析/写回补丁/YAML 转义、URI 编解码与路径校验、扫描（symlink、断链、隐藏目录、嵌套、去重、symlink 逃逸、坏文件仅诊断）、传输层（套接字权限、旧套接字清理、duplex 桥接、错误提示）。
 - 集成测试：多根聚合与来源可见性、重名候选、嵌套默认隐藏与 `include_nested`/参数开启、禁用技能隐藏、`skill_read` 文本/base64/穿越/绝对路径/symlink 逃逸/大小限制、`skill_validate`、创建/写入/正文与 frontmatter patch/完整替换/`skill_write_file`/`skill_delete`、摘要冲突、只读根拒绝、原子写无临时文件残留、写后重读一致与索引更新、外部修改的 mtime 刷新、MCP duplex 上的 SEP-2640 方法（`skills/list`、`skills/get`、`resources/list`、`resources/read`、`resources/directory/read`）、工具面成功/失败文本、分页、`list_changed` 通知、配置 `include_nested`。
 - CLI 冒烟测试：真实启动 `skill serve`（Unix 套接字、权限与清理）、经套接字握手列工具与调用、`skill mcp` stdio 代理握手/列工具/调用、SIGTERM 优雅退出并删除套接字。
 
@@ -207,17 +207,16 @@ cargo test -p skill
 - 未集成 `npx skills` 的 lock 文件检测；建议不要把由它管理的目录设为可写根。
 - 非 UTF-8 文件名跳过并诊断；非 UTF-8 `SKILL.md` 有损解析并诊断。
 
-### irish 接入（待确认）
+### 接入 infer 智能体（待确认）
 
-一期无需改 irish，直接按普通 MCP server 配置：
+irish 是交互 shell，AI 聊天经 A2A 调 `infer`，自己不再装配 MCP 工具；把 skill 挂给智能体要写在 infer 的智能体配置里：
 
 ```toml
-[[mcp.servers]]
+[[infer.agents.mcp]]
 name = "skills"
-transport = "stdio"
 command = "skill"
 args = ["mcp"]   # 可加 "--config", "/path/to/skill.toml"
 prefix_tools = true
 ```
 
-irish 目前通过 `core::tool::McpServer` 把 MCP tools 转成 `DynamicTool`，因此可立刻使用 `skills_list`/`skill_load`/`skill_read`/`skill_validate`（以及需要时的写工具）。二期可在 `core` 基于 `rmcp::Peer<RoleClient>` 暴露 `skills/list` 等原生 SEP-2640 客户端能力，并把第 1 层元数据注入 `<available_skills>`、按 origin 标注不可信内容、在激活时校验 digest 与逐技能批准；这些是待确认的产品决策。
+infer 通过 `core::tool::McpServer` 把 MCP tools 转成 `DynamicTool`，因此可立刻使用 `skills_list`/`skill_load`/`skill_read`/`skill_validate`（以及需要时的写工具）。二期可在 `core` 基于 `rmcp::Peer<RoleClient>` 暴露 `skills/list` 等原生 SEP-2640 客户端能力，并把第 1 层元数据注入 `<available_skills>`、按 origin 标注不可信内容、在激活时校验 digest 与逐技能批准；这些是待确认的产品决策。

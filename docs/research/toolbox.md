@@ -1,5 +1,7 @@
 # the-iris toolbox 调研报告（只读）
 
+> 历史调研：本书记录当时的调研结论；当前实现与决策以代码和 [`overview.md`](overview.md) 为准。
+
 **核实说明**：本次只读检查，未修改任何文件，未创建容器。当前 Delta 环境是 Fedora 44 Toolbx 容器（不是 irisOS bootc 主机），本机有 nix 安装的 podman 6.2.1，`podman info` 实测为 `rootless=true cgroups=v2 mgr=systemd net=netavark`，`/etc/subuid` 含 `ruofeng:100000:65536`；但未实际启动容器，也未在 bootc 上验证 systemd 用户单元。文中标记：`[核实]` 来自源码、文档或元数据；`[建议]` 设计判断；`[待确认]` 需拍板。
 
 ---

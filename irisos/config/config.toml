@@ -1,8 +1,9 @@
 # irisOS 镜像默认配置：安装到 /usr/share/iris/config.toml。
 #
-# 配置优先级（core 读链，最终以实现为准）：
+# 配置优先级：
 #   默认值 < /usr/share/iris/config.toml（本文件）< /etc/iris/config.toml
-#   < 内核 cmdline 的 irisos.* < IRIS_* 环境变量
+#   < 用户配置（~/.config/iris/config.toml）< 内核 cmdline 的 irisos.*
+#   < IRIS_* 环境变量
 #
 # 机器本地修改请放 /etc/iris/config.toml，不要改本文件（/usr 随镜像只读更新）。
 #
@@ -39,7 +40,7 @@ backoff_secs = 5
 
 [storage]
 # 用户会话的对话目录（展开 ~）。系统服务 infer 的 HOME 是 /var/lib/iris-infer，
-# 它的会话存储应由 infer 的 state_dir 配置管理，不要依赖这里的用户路径。
+# 它的会话存储由 [infer].db 管理，不要依赖这里的用户路径。
 chats_dir = "~/.agents/chats"
 
 [daemon]
@@ -50,12 +51,20 @@ socket_path = "~/.agents/khala.sock"
 graphs_dir = "~/.agents/graphs"
 
 [khala]
-# khala 自己的存储与 A2A 连接配置（与上面 [daemon] 同在一条配置链）。
+# khala 自己的存储与 A2A 连接配置（与上面 [daemon] 同在一条配置链；
+# [khala] 段不读 cmdline）。
 # 三个模块各自一个 SQLite 库：graphs.db / experiences.db / methods.db。
 db_dir = "~/.agents/khala"
 # 节点作用域 MCP 套接字目录；留空用 <db_dir>/node-sockets。
 # Unix 套接字路径总长要小于约 108 字节。
 node_socket_dir = ""
+# 跨 UID 接入（系统服务 iris-infer）时的建议值：共享目录 /run/iris/sockets
+# 与共享组 iris-services（见 README 的跨 UID 通道）；默认权限 0660。
+# socket_dir = "/run/iris/sockets"
+# socket_group = "iris-services"
+# node_socket_dir = "/run/iris/sockets/khala-nodes"
+# node_socket_group = "iris-services"
+# node_socket_dir_mode = "0750"
 
 [khala.a2a]
 # infer 的 AgentCard 地址：base URL 或完整 .../.well-known/agent-card.json。
@@ -64,36 +73,16 @@ card_url = "http://127.0.0.1:8787/agents/sandbox"
 bearer_token_env = "IRIS_KHALA_A2A_TOKEN"
 
 # ---------------------------------------------------------------------------
-# MCP 服务连接示例（默认全部注释）。
+# 顶层的 [[mcp.servers]] 目前没有服务读取（core 保留该字段）。智能体的 MCP
+# 服务器写在 [[infer.agents.mcp]]，见下面 [infer] 段的示例：
+# - boxes：`boxes mcp --tenant iris`
+# - skill：`skill mcp`
+# - khala：`khala mcp`（读端点）与 `khala mcp --endpoint write`（写端点）
 #
-# 这些是 irish 的普通聊天、或 infer 智能体可连接的 MCP 服务器；实际用哪几个
-# 由 [irish] 与 [infer] 的配置决定。
-#
-# 以下示例假设客户端以 iris 用户运行（irish 与用户级 khala），能访问用户目录和
-# 用户 socket。系统级 infer 服务以 iris-infer 用户运行，无法直接访问 iris 用户的
-# socket（见 README 已知风险与待对齐项）。
+# 这些 stdio 代理需要能访问常驻服务的 socket。系统级 infer（iris-infer 用户，
+# ProtectHome=yes）读不到 iris 用户家目录与 $XDG_RUNTIME_DIR，跨 UID 时必须用
+# /run/iris/sockets + iris-services 组（见 README）。
 # ---------------------------------------------------------------------------
-
-# khala 读端点（查询）；编辑图用 `khala mcp --endpoint write`。
-# [[mcp.servers]]
-# name = "khala"
-# command = "/usr/bin/khala"
-# args = ["mcp"]
-# prefix_tools = true
-
-# skill：技能库（skill serve 常驻 + skill mcp stdio 代理）。
-# [[mcp.servers]]
-# name = "skill"
-# command = "/usr/bin/skill"
-# args = ["mcp"]
-# prefix_tools = true
-
-# boxes：沙盒（boxes serve 常驻 + boxes mcp --tenant <id> stdio 代理）。
-# [[mcp.servers]]
-# name = "boxes"
-# command = "/usr/bin/boxes"
-# args = ["mcp", "--tenant", "iris"]
-# prefix_tools = true
 
 # ---------------------------------------------------------------------------
 # infer：A2A 推理服务（单进程多智能体）。

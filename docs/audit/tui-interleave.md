@@ -1,5 +1,7 @@
 # 文本输出与工具调用的顺序审计
 
+> 历史审计（2026-12-15，基线 `421c849`，对象是当时的 `src/tui/mod.rs` 与 `src/infer.rs`）。之后 TUI 与推理代码已重构到 `crates/irish` 与 `crates/core`/`crates/infer`，文中行号与结论不再对应当前代码。
+
 - 审计对象：`/var/home/ruofeng/Coding/the-iris`，`src/tui/mod.rs`（1018 行）与 `src/infer.rs`（926 行）。
 - 审计时间：2026-12-15 10:20 CST。HEAD 为 `421c849`。工作树有未提交改动，只有 `src/tui/mod.rs`（把 `draw` 的闭包体抽成 `render_frame`，加测试），本文行号按磁盘版本。
 - 上游依据：`rig-core 0.46.0`，源码在 `~/.cargo/registry/src/rsproxy.cn-e3de039b2554c837/rig-core-0.46.0/`。
