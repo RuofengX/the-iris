@@ -67,8 +67,6 @@ fn skill_env(
             socket.display().to_string(),
         ),
         ("IRIS_SKILL__DB".to_string(), db.display().to_string()),
-        ("IRIS_SKILL__PAGE_SIZE".to_string(), "50".to_string()),
-        ("IRIS_SKILL__MAX_READ_BYTES".to_string(), "4096".to_string()),
         ("IRIS_SKILL__ROOTS".to_string(), roots),
     ];
     env.extend(

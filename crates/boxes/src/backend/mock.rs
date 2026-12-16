@@ -16,9 +16,8 @@ use futures::channel::mpsc;
 use tokio::io::AsyncWrite;
 
 use super::{
-    BackendError, ContainerBackend, ContainerInfo, ContainerSpec, DirEntry, ExecChunk, ExecHandle,
-    ExecRequest, ExecStatus, FileRead, FileStat, host_create_dir_all, host_list_dir,
-    host_read_file, host_remove_path, host_stat_path, host_write_file,
+    BackendError, ContainerBackend, ContainerInfo, ContainerSpec, ExecChunk, ExecHandle,
+    ExecRequest, ExecStatus,
 };
 use crate::tenant::{LABEL_MANAGED, LABEL_SPEC, LABEL_TENANT, MANAGED_VALUE};
 
@@ -457,29 +456,5 @@ impl ContainerBackend for MockBackend {
             }
         }
         Ok(())
-    }
-
-    async fn read_file(&self, path: &Path, max_bytes: usize) -> Result<FileRead, BackendError> {
-        host_read_file(path, max_bytes).await
-    }
-
-    async fn write_file(&self, path: &Path, data: &[u8]) -> Result<(), BackendError> {
-        host_write_file(path, data).await
-    }
-
-    async fn list_dir(&self, path: &Path) -> Result<Vec<DirEntry>, BackendError> {
-        host_list_dir(path).await
-    }
-
-    async fn stat_path(&self, path: &Path) -> Result<FileStat, BackendError> {
-        host_stat_path(path).await
-    }
-
-    async fn create_dir_all(&self, path: &Path) -> Result<(), BackendError> {
-        host_create_dir_all(path).await
-    }
-
-    async fn remove_path(&self, path: &Path, recursive: bool) -> Result<(), BackendError> {
-        host_remove_path(path, recursive).await
     }
 }

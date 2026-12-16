@@ -61,12 +61,6 @@ pub struct Config {
     pub cache_ttl_ms: u64,
     /// 列表分页的每页条数。
     pub page_size: usize,
-    /// 单文件读取与写入上限（字节）。
-    pub max_read_bytes: u64,
-    /// 单次列表响应的大致字节上限，超过时用游标分页。
-    pub max_response_bytes: usize,
-    /// 根扫描最大递归深度。
-    pub max_scan_depth: usize,
     /// 只读模式：只注册读工具（`skills_list`/`skill_load`/`skill_read`/
     /// `skill_validate`），守护进程只绑定读端点。
     pub read_only: bool,
@@ -78,11 +72,8 @@ pub struct Config {
 
 const DEFAULT_SOCKET: &str = "~/.agents/skill.sock";
 const DEFAULT_DB: &str = "~/.agents/skill.db";
-const DEFAULT_MAX_READ_BYTES: u64 = 1024 * 1024;
-const DEFAULT_MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_PAGE_SIZE: usize = 50;
 const DEFAULT_CACHE_TTL_MS: u64 = 5_000;
-const DEFAULT_MAX_SCAN_DEPTH: usize = 8;
 
 impl Default for Config {
     fn default() -> Self {
@@ -95,9 +86,6 @@ impl Default for Config {
             include_nested: false,
             cache_ttl_ms: DEFAULT_CACHE_TTL_MS,
             page_size: DEFAULT_PAGE_SIZE,
-            max_read_bytes: DEFAULT_MAX_READ_BYTES,
-            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
-            max_scan_depth: DEFAULT_MAX_SCAN_DEPTH,
             read_only: false,
             dangerous: false,
             roots: default_roots(),
@@ -161,9 +149,6 @@ impl Config {
             include_nested: raw.include_nested.unwrap_or(false),
             cache_ttl_ms: raw.cache_ttl_ms.unwrap_or(DEFAULT_CACHE_TTL_MS),
             page_size: raw.page_size.unwrap_or(DEFAULT_PAGE_SIZE),
-            max_read_bytes: raw.max_read_bytes.unwrap_or(DEFAULT_MAX_READ_BYTES),
-            max_response_bytes: raw.max_response_bytes.unwrap_or(DEFAULT_MAX_RESPONSE_BYTES),
-            max_scan_depth: raw.max_scan_depth.unwrap_or(DEFAULT_MAX_SCAN_DEPTH),
             read_only: raw.read_only.unwrap_or(false),
             dangerous: raw.dangerous.unwrap_or(false),
             roots,
@@ -175,15 +160,6 @@ impl Config {
     fn validate(&self) -> Result<(), ConfigError> {
         if self.page_size == 0 {
             return Err(ConfigError::Invalid("page_size 不能为 0".into()));
-        }
-        if self.max_read_bytes == 0 {
-            return Err(ConfigError::Invalid("max_read_bytes 不能为 0".into()));
-        }
-        if self.max_response_bytes == 0 {
-            return Err(ConfigError::Invalid("max_response_bytes 不能为 0".into()));
-        }
-        if self.max_scan_depth == 0 {
-            return Err(ConfigError::Invalid("max_scan_depth 不能为 0".into()));
         }
         if self.read_only && self.dangerous {
             return Err(ConfigError::Invalid(
@@ -309,9 +285,6 @@ struct RawConfig {
     include_nested: Option<bool>,
     cache_ttl_ms: Option<u64>,
     page_size: Option<usize>,
-    max_read_bytes: Option<u64>,
-    max_response_bytes: Option<usize>,
-    max_scan_depth: Option<usize>,
     read_only: Option<bool>,
     dangerous: Option<bool>,
 }
@@ -426,28 +399,9 @@ pub fn resolve_group(name: &str) -> Result<u32, ConfigError> {
     }
 }
 
-/// 家目录。
-fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-}
-
-/// 展开开头的 `~` 与 `~/`。不处理 `~user`。
+/// 展开开头的 `~`（交给 `shellexpand::tilde`，语义与 shell 一致）。
 pub fn expand_home(raw: &str) -> PathBuf {
-    let Some(rest) = raw.strip_prefix('~') else {
-        return PathBuf::from(raw);
-    };
-    if !rest.is_empty() && !rest.starts_with('/') && !rest.starts_with('\\') {
-        return PathBuf::from(raw);
-    }
-    match home_dir() {
-        Some(home) => {
-            let rest = rest.trim_start_matches(['/', '\\']);
-            home.join(rest)
-        }
-        None => PathBuf::from(raw),
-    }
+    PathBuf::from(shellexpand::tilde(raw).into_owned())
 }
 
 #[cfg(test)]
@@ -468,9 +422,6 @@ mod tests {
         "IRIS_SKILL__INCLUDE_NESTED",
         "IRIS_SKILL__CACHE_TTL_MS",
         "IRIS_SKILL__PAGE_SIZE",
-        "IRIS_SKILL__MAX_READ_BYTES",
-        "IRIS_SKILL__MAX_RESPONSE_BYTES",
-        "IRIS_SKILL__MAX_SCAN_DEPTH",
         "IRIS_SKILL__READ_ONLY",
         "IRIS_SKILL__DANGEROUS",
     ];
@@ -499,8 +450,6 @@ mod tests {
         assert!(!config.include_nested);
         assert_eq!(config.cache_ttl_ms, 5000);
         assert_eq!(config.page_size, 50);
-        assert_eq!(config.max_read_bytes, 1024 * 1024);
-        assert_eq!(config.max_scan_depth, 8);
     }
 
     #[test]
@@ -512,7 +461,6 @@ mod tests {
             std::env::set_var("IRIS_SKILL__SOCKET", "/tmp/skill-test.sock");
             std::env::set_var("IRIS_SKILL__DB", "/tmp/skill-test.db");
             std::env::set_var("IRIS_SKILL__PAGE_SIZE", "25");
-            std::env::set_var("IRIS_SKILL__MAX_READ_BYTES", "4096");
             std::env::set_var("IRIS_SKILL__INCLUDE_NESTED", "true");
             std::env::set_var("IRIS_SKILL__DANGEROUS", "true");
             std::env::set_var(
@@ -527,7 +475,6 @@ mod tests {
         assert_eq!(config.socket, PathBuf::from("/tmp/skill-test.sock"));
         assert_eq!(config.db, PathBuf::from("/tmp/skill-test.db"));
         assert_eq!(config.page_size, 25);
-        assert_eq!(config.max_read_bytes, 4096);
         assert!(config.include_nested);
         assert!(config.dangerous);
         assert!(!config.read_only);

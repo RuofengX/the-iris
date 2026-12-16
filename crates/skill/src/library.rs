@@ -3,7 +3,6 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::Read as _;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
@@ -180,13 +179,9 @@ impl Library {
 
     async fn scan_all_locked(&self) -> Result<ScanSummary, ToolError> {
         let roots = self.inner.config.roots.clone();
-        let max_depth = self.inner.config.max_scan_depth;
-        let output =
-            tokio::task::spawn_blocking(move || scanner::scan_all_roots(&roots, max_depth))
-                .await
-                .map_err(|error| {
-                    ToolError::new("internal_error", format!("扫描任务失败：{error}"))
-                })?;
+        let output = tokio::task::spawn_blocking(move || scanner::scan_all_roots(&roots))
+            .await
+            .map_err(|error| ToolError::new("internal_error", format!("扫描任务失败：{error}")))?;
         let summary = ScanSummary {
             skill_count: output.skills.len(),
             diagnostics: output.diagnostics.clone(),
@@ -516,7 +511,6 @@ impl Library {
         let (_root_cfg, root_path) = self.skill_root(skill)?;
         let dir_rel = skill.dir_rel.clone();
         let path_display = skill.dir_path.join("SKILL.md").display().to_string();
-        let limit = self.inner.config.max_read_bytes;
         let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ToolError> {
             let root = safe_fs::open_root(&root_path).map_err(|error| {
                 ToolError::new("not_found", format!("读取 {path_display} 失败：{error}"))
@@ -543,13 +537,6 @@ impl Library {
             if !meta.is_file() {
                 return Err(ToolError::new("not_regular_file", "SKILL.md 不是普通文件"));
             }
-            if meta.len() > limit {
-                return Err(ToolError::new(
-                    "too_large",
-                    format!("SKILL.md 有 {} 字节，超过上限 {limit}", meta.len()),
-                )
-                .with_details(json!({"limit": limit, "size": meta.len()})));
-            }
             let mut bytes = Vec::new();
             file.read_to_end(&mut bytes)
                 .map_err(|error| ToolError::new("io_error", error.to_string()))?;
@@ -571,13 +558,10 @@ impl Library {
         let rel = uri::validate_relative_path(rel_path)?;
         let (_root_cfg, root_path) = self.skill_root(skill)?;
         let dir_rel = skill.dir_rel.clone();
-        let limit = self.inner.config.max_read_bytes;
         let rel_for_task = rel.clone();
-        tokio::task::spawn_blocking(move || {
-            read_file_blocking(&root_path, &dir_rel, &rel_for_task, limit)
-        })
-        .await
-        .map_err(|error| ToolError::new("internal_error", format!("读取任务失败：{error}")))?
+        tokio::task::spawn_blocking(move || read_file_blocking(&root_path, &dir_rel, &rel_for_task))
+            .await
+            .map_err(|error| ToolError::new("internal_error", format!("读取任务失败：{error}")))?
     }
 
     /// 列出技能目录（或子目录）的直接子项。
@@ -823,16 +807,6 @@ impl Library {
             .map_err(|error| {
             ToolError::new("invalid_skill_md", format!("生成 SKILL.md 失败：{error}"))
         })?;
-        if content.len() as u64 > self.inner.config.max_read_bytes {
-            return Err(ToolError::new(
-                "too_large",
-                format!(
-                    "SKILL.md 有 {} 字节，超过上限 {}",
-                    content.len(),
-                    self.inner.config.max_read_bytes
-                ),
-            ));
-        }
         frontmatter::validate_written_skill(content.as_bytes(), &name, &name)
             .map_err(|error| ToolError::new("invalid_skill_md", error))?;
 
@@ -1012,7 +986,6 @@ impl Library {
             .next()
             .unwrap_or(&skill.dir_rel)
             .to_string();
-        let limit = self.inner.config.max_read_bytes;
 
         tokio::task::spawn_blocking(move || -> Result<(), ToolError> {
             let root_fd = safe_fs::open_root(&root_path).map_err(|error| {
@@ -1096,13 +1069,6 @@ impl Library {
                 out.push_str(&new_body);
                 out
             };
-            if new_content.len() as u64 > limit {
-                return Err(ToolError::new(
-                    "too_large",
-                    format!("SKILL.md 有 {} 字节，超过上限 {limit}", new_content.len()),
-                )
-                .with_details(json!({"limit": limit, "size": new_content.len()})));
-            }
             frontmatter::validate_written_skill(
                 new_content.as_bytes(),
                 &dir_basename,
@@ -1146,15 +1112,6 @@ impl Library {
                 "不能写入 .git 或 node_modules",
             ));
         }
-        let limit = self.inner.config.max_read_bytes;
-        if args.content.len() as u64 > limit {
-            return Err(ToolError::new(
-                "too_large",
-                format!("写入内容 {} 字节超过上限 {limit}", args.content.len()),
-            )
-            .with_details(json!({"limit": limit, "size": args.content.len()})));
-        }
-
         let _guard = self.inner.lock.lock().await;
         self.ensure_fresh_locked().await?;
         let skill = self
@@ -1384,12 +1341,7 @@ fn mtime_ns(meta: &fs::Metadata) -> i64 {
         .unwrap_or(0)
 }
 
-fn read_file_blocking(
-    root_path: &Path,
-    dir_rel: &str,
-    rel: &str,
-    limit: u64,
-) -> Result<FileData, ToolError> {
+fn read_file_blocking(root_path: &Path, dir_rel: &str, rel: &str) -> Result<FileData, ToolError> {
     let root = safe_fs::open_root(root_path).map_err(|error| {
         ToolError::new(
             "not_found",
@@ -1427,13 +1379,6 @@ fn read_file_blocking(
             format!("{rel} 不是普通文件"),
         ));
     }
-    if meta.len() > limit {
-        return Err(ToolError::new(
-            "too_large",
-            format!("文件 {rel} 有 {} 字节，超过上限 {limit}", meta.len()),
-        )
-        .with_details(json!({"limit": limit, "size": meta.len()})));
-    }
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)
         .map_err(|error| ToolError::new("io_error", error.to_string()))?;
@@ -1449,35 +1394,4 @@ fn read_file_blocking(
         digest,
         mime_type,
     })
-}
-
-/// 临时文件 + rename 的原子写入；失败时清理临时文件。
-pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "目标没有父目录"))?;
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("file");
-    let unique = std::time::SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    let tmp = parent.join(format!(".{file_name}.tmp-{}-{unique}", std::process::id()));
-    let result = (|| -> std::io::Result<()> {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp, path)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
 }

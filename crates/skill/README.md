@@ -71,10 +71,7 @@ skill mcp [--endpoint read|write|dangerous] [--socket <path>]
 | `IRIS_SKILL__ROOTS` | 扫描根，JSON 数组（见下） | 内置常见根 |
 | `IRIS_SKILL__INCLUDE_NESTED` | 默认是否列出嵌套技能 | `false` |
 | `IRIS_SKILL__CACHE_TTL_MS` | 列表/读取结果的缓存提示（毫秒） | `5000` |
-| `IRIS_SKILL__PAGE_SIZE` | 列表分页每页条数 | `50` |
-| `IRIS_SKILL__MAX_READ_BYTES` | 单文件读取/写入上限（字节） | `1048576` |
-| `IRIS_SKILL__MAX_RESPONSE_BYTES` | 单次列表响应的大致字节上限，超过时用游标分页 | `8388608` |
-| `IRIS_SKILL__MAX_SCAN_DEPTH` | 根扫描最大递归深度 | `8` |
+| `IRIS_SKILL__PAGE_SIZE` | 列表与目录分页的每页条数 | `50` |
 | `IRIS_SKILL__READ_ONLY` | 只读模式：只绑定读端点、只注册读工具 | `false` |
 | `IRIS_SKILL__DANGEROUS` | 开放 dangerous 端点（`skill_delete` 所在端点） | `false` |
 
@@ -109,7 +106,7 @@ IRIS_SKILL__ROOTS='[
 - 隐藏目录：`.git`、`node_modules` 始终跳过；其他 `.` 开头条目默认跳过，根的 `include_hidden: true` 时扫描（默认 `codex` 根打开，从而导入 `.codex/skills/.system` 下的技能）。
 - 跟随 symlink：根下的 symlink 目录会被解析到规范真实路径，并记录规范路径到 SQLite；断链记为 `dangling_symlink` 后跳过。根下指向其它根或仓库的 symlink 照旧跟随（真实语料需要），但技能目录内部的 symlink 用 `RESOLVE_BENEATH` 限定在该技能目录里，解析后必须仍位于该技能目录内，否则记 `symlink_escape` 后跳过、不跟随；目录环用已访问的 `(设备号, inode)` 防止死循环。
 - 扫描全程从根 FD 出发（`safe_fs`，`openat2`）：目录列举、`SKILL.md` 与支持文件读取、摘要计算都作用在已打开的 FD 上，不在检查后按路径重开，扫描期间的 symlink 替换不会把技能外内容带进清单。
-- 非 UTF-8 名称、特殊文件（FIFO/设备等）跳过并记诊断；不设 512 文件 / 16 MiB 硬限，扫描上限由 `max_scan_depth`、`max_read_bytes` 与 `max_response_bytes` 控制。
+- 非 UTF-8 名称、特殊文件（FIFO/设备等）跳过并记诊断；不设文件数、字节数或扫描深度上限，全量扫描。
 
 ### 去重与重名
 
@@ -164,10 +161,10 @@ IRIS_SKILL__ROOTS='[
 
 | 方法 | 行为 |
 | --- | --- |
-| `skills/list` | 可见技能分页列表（默认顶层、隐藏禁用项；`page_size` 与 `max_response_bytes` 控制分页，游标为偏移量字符串）。每个 `Skill` 含 `uri`、完整 `frontmatter`、`resources` 完整文件清单（`uri`/`sha256:` digest/size），`_meta.source` 与 `_meta.nested`。 |
+| `skills/list` | 可见技能分页列表（默认顶层、隐藏禁用项；每页 `page_size` 条，游标为偏移量字符串）。每个 `Skill` 含 `uri`、完整 `frontmatter`、`resources` 完整文件清单（`uri`/`sha256:` digest/size），`_meta.source` 与 `_meta.nested`。 |
 | `skills/get` | 按 `SKILL.md` URI 返回单个 `Skill`，未知 URI 返回 `-32602`。 |
 | `resources/list` | 列出可见技能的 `SKILL.md` 资源（分页）。 |
-| `resources/read` | 读取 `SKILL.md` 或技能内支持文件；文本返回 `text`，二进制返回 base64 `blob`，带 mimeType；受 `max_read_bytes` 限制，路径限制在技能目录内。 |
+| `resources/read` | 读取 `SKILL.md` 或技能内支持文件；文本返回 `text`，二进制返回 base64 `blob`，带 mimeType；不设字节上限，路径限制在技能目录内。 |
 | `resources/directory/read` | 列技能根或子目录的直接子项（文件 + `inode/directory` 目录），支持游标分页；带 source/digest 元数据。 |
 
 `skills/list`、`skills/get`、`resources/list`、`resources/read`、`resources/directory/read` 的结果都显式设置 `ttlMs = cache_ttl_ms` 与 `cacheScope = "private"`；按 SEP 规范与 rmcp 行为，对协商到 2026-07-28 的对端保留缓存提示，对旧协议对端由 rmcp 剥离。

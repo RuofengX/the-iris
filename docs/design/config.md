@@ -97,9 +97,6 @@
 | `IRIS_SKILL__INCLUDE_NESTED` | 是否列嵌套技能 | 见 crate 文档 |
 | `IRIS_SKILL__CACHE_TTL_MS` | 索引缓存时长 | 见 crate 文档 |
 | `IRIS_SKILL__PAGE_SIZE` | 每页条数 | 见 crate 文档 |
-| `IRIS_SKILL__MAX_READ_BYTES` | 读取上限 | 见 crate 文档 |
-| `IRIS_SKILL__MAX_RESPONSE_BYTES` | 响应上限 | 见 crate 文档 |
-| `IRIS_SKILL__MAX_SCAN_DEPTH` | 扫描深度 | 见 crate 文档 |
 | `IRIS_SKILL__READ_ONLY` | 只绑读端点 | `false` |
 | `IRIS_SKILL__DANGEROUS` | 开放 `skill_delete` 所在端点 | `false` |
 
@@ -112,10 +109,8 @@
 | `IRIS_BOXES__PODMAN_SOCKET` | Podman 的 Docker 兼容 API 地址 |
 | `IRIS_BOXES__IMAGE` | 租户容器镜像 |
 | `IRIS_BOXES__WORKSPACE_ROOT` | 租户工作目录根 |
-| `IRIS_BOXES__NETWORK_MODE` / `__READ_ONLY_ROOT` / `__TMPFS_SIZE_MB` / `__SELINUX_RELABEL` | 容器参数 |
-| `IRIS_BOXES__LIMITS__MEMORY_MB` / `__CPUS` / `__PIDS_LIMIT` / `__NOFILE` | 资源上限（子表 `[limits]`） |
-| `IRIS_BOXES__SHELL__*` | shell 工具上限（子表 `[shell]`），同名规则同上 |
-| `IRIS_BOXES__FS__*` | 文件工具上限（子表 `[fs]`） |
+| `IRIS_BOXES__NETWORK_MODE` / `__READ_ONLY_ROOT` / `__SELINUX_RELABEL` | 容器参数（容器不设内存/CPU/pids 配额） |
+| `IRIS_BOXES__SHELL__DEFAULT_TIMEOUT_SECS` | 前台默认超时（秒，子表 `[shell]`），同名规则同上 |
 | `IRIS_BOXES__TENANTS` | 租户授权，JSON：`{"iris":{"uids":[1000,999]}}` |
 
 ## irisOS 里怎么写

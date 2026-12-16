@@ -4,7 +4,7 @@
 //! - `IRIS_BOXES__PODMAN_SOCKET=unix:///tmp/podman.sock`
 //! - `IRIS_BOXES__IMAGE=docker.io/library/debian:12-slim`
 //! - `IRIS_BOXES__NETWORK_MODE=none`
-//! - `IRIS_BOXES__LIMITS__MEMORY_MB=1024`
+//! - `IRIS_BOXES__SHELL__DEFAULT_TIMEOUT_SECS=300`
 //!
 //! 租户授权 `TENANTS` 是一个装 JSON 的环境变量：
 //! `IRIS_BOXES__TENANTS='{"iris":{"uids":[1000,999]}}'`。
@@ -74,14 +74,8 @@ pub struct Config {
     pub network_mode: String,
     /// 挂载工作目录时是否加 SELinux `:Z` 重标记。
     pub selinux_relabel: bool,
-    /// 容器内 `/tmp`、`/run` 的 tmpfs 大小，MB。
-    pub tmpfs_size_mb: u64,
-    /// 容器资源限制。
-    pub limits: Limits,
-    /// shell 工具限制。
+    /// shell 工具配置。
     pub shell: ShellConfig,
-    /// fs 工具限制。
-    pub fs: FsConfig,
     /// 租户授权：`IRIS_BOXES__TENANTS` 的 JSON，键是租户 id，值是允许访问它
     /// 的 uid 列表。
     ///
@@ -118,89 +112,24 @@ impl Default for Config {
             read_only_root: true,
             network_mode: "none".to_string(),
             selinux_relabel: true,
-            tmpfs_size_mb: 64,
-            limits: Limits::default(),
             shell: ShellConfig::default(),
-            fs: FsConfig::default(),
             tenants: HashMap::new(),
         }
     }
 }
 
-/// 容器资源限制。
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
-pub struct Limits {
-    /// 内存上限，MB。
-    pub memory_mb: u64,
-    /// CPU 核数上限，可写小数。
-    pub cpus: f64,
-    /// 最大进程数。
-    pub pids_limit: u64,
-    /// 单进程打开文件数上限。
-    pub nofile: u64,
-}
-
-impl Default for Limits {
-    fn default() -> Self {
-        Self {
-            memory_mb: 512,
-            cpus: 1.0,
-            pids_limit: 128,
-            nofile: 1024,
-        }
-    }
-}
-
-/// shell 工具限制。
+/// shell 工具配置。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct ShellConfig {
-    /// 前台默认超时，秒。
+    /// 前台默认超时，秒（调用方可用 `timeout_secs` 覆盖）。
     pub default_timeout_secs: u64,
-    /// 前台最大超时，秒。
-    pub max_timeout_secs: u64,
-    /// 一次返回或保留的单路输出字节上限。
-    pub max_output_bytes: usize,
-    /// 后台会话环形缓冲字节上限。
-    pub max_session_buffer_bytes: usize,
-    /// 每租户同时保留的后台会话数上限。
-    pub max_sessions: usize,
 }
 
 impl Default for ShellConfig {
     fn default() -> Self {
         Self {
             default_timeout_secs: 120,
-            max_timeout_secs: 600,
-            max_output_bytes: 32 * 1024,
-            max_session_buffer_bytes: 64 * 1024,
-            max_sessions: 16,
-        }
-    }
-}
-
-/// fs 工具限制。
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
-pub struct FsConfig {
-    /// 单次读取字节上限。
-    pub max_read_bytes: usize,
-    /// 单次写入或编辑字节上限。
-    pub max_write_bytes: usize,
-    /// 单次列举条目上限。
-    pub max_list_entries: usize,
-    /// 文本读取一次最多返回的行数。
-    pub max_read_lines: usize,
-}
-
-impl Default for FsConfig {
-    fn default() -> Self {
-        Self {
-            max_read_bytes: 256 * 1024,
-            max_write_bytes: 1024 * 1024,
-            max_list_entries: 1000,
-            max_read_lines: 2000,
         }
     }
 }
@@ -295,50 +224,8 @@ impl Config {
             ));
         }
 
-        if self.tmpfs_size_mb == 0 {
-            return invalid("tmpfs_size_mb 必须大于 0".to_string());
-        }
-
-        if self.limits.memory_mb < 16 {
-            return invalid("limits.memory_mb 不能小于 16".to_string());
-        }
-        if !self.limits.cpus.is_finite() || self.limits.cpus <= 0.0 {
-            return invalid("limits.cpus 必须是大于 0 的有限数".to_string());
-        }
-        if self.limits.pids_limit < 16 {
-            return invalid("limits.pids_limit 不能小于 16".to_string());
-        }
-        if self.limits.nofile < 32 {
-            return invalid("limits.nofile 不能小于 32".to_string());
-        }
-
         if self.shell.default_timeout_secs == 0 {
             return invalid("shell.default_timeout_secs 必须大于 0".to_string());
-        }
-        if self.shell.max_timeout_secs < self.shell.default_timeout_secs {
-            return invalid("shell.max_timeout_secs 不能小于 default_timeout_secs".to_string());
-        }
-        if self.shell.max_output_bytes < 1024 {
-            return invalid("shell.max_output_bytes 不能小于 1024".to_string());
-        }
-        if self.shell.max_session_buffer_bytes < 4096 {
-            return invalid("shell.max_session_buffer_bytes 不能小于 4096".to_string());
-        }
-        if self.shell.max_sessions == 0 {
-            return invalid("shell.max_sessions 必须大于 0".to_string());
-        }
-
-        if self.fs.max_read_bytes == 0 {
-            return invalid("fs.max_read_bytes 必须大于 0".to_string());
-        }
-        if self.fs.max_write_bytes == 0 {
-            return invalid("fs.max_write_bytes 必须大于 0".to_string());
-        }
-        if self.fs.max_list_entries == 0 {
-            return invalid("fs.max_list_entries 必须大于 0".to_string());
-        }
-        if self.fs.max_read_lines == 0 {
-            return invalid("fs.max_read_lines 必须大于 0".to_string());
         }
 
         for tenant in self.tenants.keys() {
@@ -477,10 +364,9 @@ pub fn resolve_group(name: &str) -> Result<u32, ConfigError> {
     }
     let c_name = std::ffi::CString::new(name)
         .map_err(|_| ConfigError::Invalid("socket_group 含 NUL 字符".to_string()))?;
-    let mut buffer_size: usize = 16 * 1024;
+    let mut buffer = vec![0u8; 16 * 1024];
     loop {
         let mut group: libc::group = unsafe { std::mem::zeroed() };
-        let mut buffer = vec![0u8; buffer_size];
         let mut result: *mut libc::group = std::ptr::null_mut();
         // SAFETY: 传入的缓冲区与 group 结构有效；getgrnam_r 写入它们。
         let code = unsafe {
@@ -492,8 +378,10 @@ pub fn resolve_group(name: &str) -> Result<u32, ConfigError> {
                 &mut result,
             )
         };
-        if code == libc::ERANGE && buffer_size < 1024 * 1024 {
-            buffer_size *= 2;
+        if code == libc::ERANGE {
+            // 缓冲区不够：扩大后重试。
+            let len = buffer.len() * 2;
+            buffer.resize(len, 0);
             continue;
         }
         if code != 0 {
@@ -535,24 +423,9 @@ pub fn current_uid_gid() -> (u32, u32) {
     }
 }
 
-/// 把开头的 `~` 换成家目录。
+/// 把开头的 `~` 换成家目录（交给 `shellexpand::tilde`，语义与 shell 一致）。
 pub fn expand_home(path: &str) -> PathBuf {
-    let Some(rest) = path.strip_prefix('~') else {
-        return PathBuf::from(path);
-    };
-    if !rest.is_empty() && !rest.starts_with('/') && !rest.starts_with('\\') {
-        return PathBuf::from(path);
-    }
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from);
-    match home {
-        Some(home) => {
-            let rest = rest.trim_start_matches(['/', '\\']);
-            home.join(rest)
-        }
-        None => PathBuf::from(path),
-    }
+    PathBuf::from(shellexpand::tilde(path).into_owned())
 }
 
 #[cfg(test)]
@@ -575,20 +448,7 @@ mod tests {
         "IRIS_BOXES__READ_ONLY_ROOT",
         "IRIS_BOXES__NETWORK_MODE",
         "IRIS_BOXES__SELINUX_RELABEL",
-        "IRIS_BOXES__TMPFS_SIZE_MB",
-        "IRIS_BOXES__LIMITS__MEMORY_MB",
-        "IRIS_BOXES__LIMITS__CPUS",
-        "IRIS_BOXES__LIMITS__PIDS_LIMIT",
-        "IRIS_BOXES__LIMITS__NOFILE",
         "IRIS_BOXES__SHELL__DEFAULT_TIMEOUT_SECS",
-        "IRIS_BOXES__SHELL__MAX_TIMEOUT_SECS",
-        "IRIS_BOXES__SHELL__MAX_OUTPUT_BYTES",
-        "IRIS_BOXES__SHELL__MAX_SESSION_BUFFER_BYTES",
-        "IRIS_BOXES__SHELL__MAX_SESSIONS",
-        "IRIS_BOXES__FS__MAX_READ_BYTES",
-        "IRIS_BOXES__FS__MAX_WRITE_BYTES",
-        "IRIS_BOXES__FS__MAX_LIST_ENTRIES",
-        "IRIS_BOXES__FS__MAX_READ_LINES",
         "IRIS_BOXES__TENANTS",
     ];
 
@@ -612,7 +472,7 @@ mod tests {
         assert_eq!(config.network_mode, "none");
         assert!(config.selinux_relabel);
         assert_eq!(config.idle_ttl_secs, 1800);
-        assert_eq!(config.limits.memory_mb, 512);
+        assert_eq!(config.shell.default_timeout_secs, 120);
         assert!(config.podman_socket.starts_with("unix://"));
     }
 
@@ -626,7 +486,7 @@ mod tests {
                 "IRIS_BOXES__IMAGE",
                 "docker.io/library/almalinux:10-minimal",
             );
-            std::env::set_var("IRIS_BOXES__LIMITS__MEMORY_MB", "1024");
+            std::env::set_var("IRIS_BOXES__SHELL__DEFAULT_TIMEOUT_SECS", "300");
             std::env::set_var("IRIS_BOXES__NETWORK_MODE", "boxes-net");
             std::env::set_var("IRIS_BOXES__IDLE_TTL_SECS", "42");
             std::env::set_var("IRIS_BOXES__NOPE", "1");
@@ -635,8 +495,7 @@ mod tests {
         clear();
 
         assert_eq!(config.image, "docker.io/library/almalinux:10-minimal");
-        assert_eq!(config.limits.memory_mb, 1024);
-        assert_eq!(config.limits.cpus, 1.0);
+        assert_eq!(config.shell.default_timeout_secs, 300);
         assert_eq!(config.network_mode, "boxes-net");
         assert_eq!(config.idle_ttl_secs, 42);
         assert!(config.read_only_root);
@@ -675,27 +534,12 @@ mod tests {
             ..Config::default()
         });
         bad(Config {
-            limits: Limits {
-                cpus: 0.0,
-                ..Limits::default()
-            },
-            ..Config::default()
-        });
-        bad(Config {
             idle_ttl_secs: 0,
             ..Config::default()
         });
         bad(Config {
             shell: ShellConfig {
-                max_timeout_secs: 10,
-                ..ShellConfig::default()
-            },
-            ..Config::default()
-        });
-        bad(Config {
-            fs: FsConfig {
-                max_write_bytes: 0,
-                ..FsConfig::default()
+                default_timeout_secs: 0,
             },
             ..Config::default()
         });

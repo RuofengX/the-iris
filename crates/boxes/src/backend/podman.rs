@@ -4,16 +4,13 @@
 //! 挂载、特权参数。
 
 use std::collections::HashMap;
-use std::path::Path;
 use std::pin::Pin;
 
 use async_trait::async_trait;
 use bollard::Docker;
 use bollard::container::LogOutput;
 use bollard::exec::{CreateExecOptions, StartExecOptions, StartExecResults};
-use bollard::models::{
-    ContainerCreateBody, ContainerSummaryStateEnum, HostConfig, ResourcesUlimits,
-};
+use bollard::models::{ContainerCreateBody, ContainerSummaryStateEnum, HostConfig};
 use bollard::query_parameters::{
     CreateContainerOptionsBuilder, CreateImageOptionsBuilder, InspectContainerOptions,
     InspectImageOptions, ListContainersOptionsBuilder, RemoveContainerOptionsBuilder,
@@ -22,9 +19,8 @@ use bollard::query_parameters::{
 use futures::StreamExt;
 
 use super::{
-    BackendError, ContainerBackend, ContainerInfo, ContainerSpec, DirEntry, ExecChunk, ExecHandle,
-    ExecRequest, ExecStatus, FileRead, FileStat, WORKSPACE_MOUNT, host_create_dir_all,
-    host_list_dir, host_read_file, host_remove_path, host_stat_path, host_write_file,
+    BackendError, ContainerBackend, ContainerInfo, ContainerSpec, ExecChunk, ExecHandle,
+    ExecRequest, ExecStatus, WORKSPACE_MOUNT,
 };
 use crate::tenant::{LABEL_MANAGED, LABEL_SPEC, LABEL_TENANT, MANAGED_VALUE};
 
@@ -158,14 +154,8 @@ pub fn build_create_body(spec: &ContainerSpec) -> ContainerCreateBody {
         spec.workspace_host.display()
     );
     let mut tmpfs = HashMap::new();
-    tmpfs.insert(
-        "/tmp".to_string(),
-        format!("rw,noexec,nosuid,nodev,size={}m", spec.tmpfs_size_mb),
-    );
-    tmpfs.insert(
-        "/run".to_string(),
-        format!("rw,nosuid,nodev,size={}m", spec.tmpfs_size_mb),
-    );
+    tmpfs.insert("/tmp".to_string(), "rw,noexec,nosuid,nodev".to_string());
+    tmpfs.insert("/run".to_string(), "rw,nosuid,nodev".to_string());
 
     let host_config = HostConfig {
         readonly_rootfs: Some(spec.read_only_root),
@@ -176,14 +166,6 @@ pub fn build_create_body(spec: &ContainerSpec) -> ContainerCreateBody {
         userns_mode: Some("keep-id".to_string()),
         binds: Some(vec![bind]),
         tmpfs: Some(tmpfs),
-        memory: Some((spec.limits.memory_mb.saturating_mul(1024 * 1024)) as i64),
-        nano_cpus: Some((spec.limits.cpus * 1_000_000_000.0).round() as i64),
-        pids_limit: Some(spec.limits.pids_limit as i64),
-        ulimits: Some(vec![ResourcesUlimits {
-            name: Some("nofile".to_string()),
-            soft: Some(spec.limits.nofile as i64),
-            hard: Some(spec.limits.nofile as i64),
-        }]),
         ..Default::default()
     };
 
@@ -441,36 +423,11 @@ impl ContainerBackend for PodmanBackend {
         }
         Ok(())
     }
-
-    async fn read_file(&self, path: &Path, max_bytes: usize) -> Result<FileRead, BackendError> {
-        host_read_file(path, max_bytes).await
-    }
-
-    async fn write_file(&self, path: &Path, data: &[u8]) -> Result<(), BackendError> {
-        host_write_file(path, data).await
-    }
-
-    async fn list_dir(&self, path: &Path) -> Result<Vec<DirEntry>, BackendError> {
-        host_list_dir(path).await
-    }
-
-    async fn stat_path(&self, path: &Path) -> Result<FileStat, BackendError> {
-        host_stat_path(path).await
-    }
-
-    async fn create_dir_all(&self, path: &Path) -> Result<(), BackendError> {
-        host_create_dir_all(path).await
-    }
-
-    async fn remove_path(&self, path: &Path, recursive: bool) -> Result<(), BackendError> {
-        host_remove_path(path, recursive).await
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Limits;
 
     fn sample_spec() -> ContainerSpec {
         let mut labels = HashMap::new();
@@ -486,8 +443,6 @@ mod tests {
             read_only_root: true,
             network_mode: "none".to_string(),
             selinux_relabel: true,
-            tmpfs_size_mb: 64,
-            limits: Limits::default(),
             user: "1000:1000".to_string(),
             keepalive_cmd: vec!["sleep".to_string(), "infinity".to_string()],
             fingerprint: "fp123".to_string(),
@@ -521,13 +476,11 @@ mod tests {
         assert_eq!(host.privileged, Some(false));
         assert_eq!(host.userns_mode.as_deref(), Some("keep-id"));
         assert_eq!(host.network_mode.as_deref(), Some("none"));
-        assert_eq!(host.memory, Some(512 * 1024 * 1024));
-        assert_eq!(host.pids_limit, Some(128));
-        assert_eq!(host.nano_cpus, Some(1_000_000_000));
-        let ulimits = host.ulimits.unwrap();
-        assert_eq!(ulimits[0].name.as_deref(), Some("nofile"));
-        assert_eq!(ulimits[0].soft, Some(1024));
-        assert_eq!(ulimits[0].hard, Some(1024));
+        // 不给容器设资源配额：沙盒容器共享系统内存与 CPU。
+        assert_eq!(host.memory, None);
+        assert_eq!(host.nano_cpus, None);
+        assert_eq!(host.pids_limit, None);
+        assert_eq!(host.ulimits, None);
 
         let binds = host.binds.unwrap();
         assert_eq!(binds.len(), 1);
@@ -544,7 +497,7 @@ mod tests {
         assert!(tmp.contains("noexec"));
         assert!(tmp.contains("nosuid"));
         assert!(tmp.contains("nodev"));
-        assert!(tmp.contains("size=64m"));
+        assert!(!tmp.contains("size="));
         assert!(tmpfs.contains_key("/run"));
     }
 
@@ -554,12 +507,10 @@ mod tests {
         spec.read_only_root = false;
         spec.selinux_relabel = false;
         spec.network_mode = "boxes-net".to_string();
-        spec.limits.cpus = 0.5;
         let body = build_create_body(&spec);
         let host = body.host_config.unwrap();
         assert_eq!(host.readonly_rootfs, Some(false));
         assert_eq!(host.network_mode.as_deref(), Some("boxes-net"));
-        assert_eq!(host.nano_cpus, Some(500_000_000));
         let binds = host.binds.unwrap();
         assert_eq!(
             binds[0],
@@ -650,7 +601,6 @@ mod tests {
         shell::execute(&service, &state, kill).await.unwrap();
 
         fs::write(
-            &service,
             &state,
             WriteArgs {
                 path: "it/note.txt".to_string(),
@@ -661,7 +611,6 @@ mod tests {
         .await
         .unwrap();
         let read = fs::read(
-            &service,
             &state,
             ReadArgs {
                 path: "it/note.txt".to_string(),

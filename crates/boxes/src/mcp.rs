@@ -121,13 +121,13 @@ action=output 读会话输出尾部（lines 默认 200）；action=send 写标�
             TOOL_FS_READ,
             "读取工作目录 /workspace 内的文件（path 为相对路径，也接受 /workspace/...）。\
 文本按行返回（offset 行偏移，默认 0；limit 行数，默认 200）；二进制内容自动用 base64 返回（offset/limit 为字节），也可显式指定 encoding。\
-单次读取有字节上限；不能读工作目录外的路径，符号链接逃逸会被拒绝。",
+不能读工作目录外的路径，符号链接逃逸会被拒绝。",
             schema(json!({
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "工作目录内的相对路径"},
                     "offset": {"type": "integer", "description": "文本为行偏移，base64 为字节偏移，默认 0"},
-                    "limit": {"type": "integer", "description": "文本为行数（默认 200），base64 为字节数"},
+                    "limit": {"type": "integer", "description": "文本为行数（默认 200），base64 为字节数（默认读到文件末尾）"},
                     "encoding": {
                         "type": "string",
                         "enum": ["auto", "text", "base64"],
@@ -141,7 +141,7 @@ action=output 读会话输出尾部（lines 默认 200）；action=send 写标�
             TOOL_FS_WRITE,
             "写入工作目录 /workspace 内的文件（path 为相对路径，自动创建父目录）。\
 content 默认按 UTF-8 文本写入；encoding=base64 时写入 base64 解码后的二进制。\
-单次写入有字节上限；不能写符号链接或工作目录外路径。",
+不能写符号链接或工作目录外路径。",
             schema(json!({
                 "type": "object",
                 "properties": {
@@ -159,14 +159,14 @@ content 默认按 UTF-8 文本写入；encoding=base64 时写入 base64 解码�
         Tool::new(
             TOOL_FS_LIST,
             "列出工作目录 /workspace 内的目录内容（path 默认根目录）。\
-recursive=false 只列一层；recursive=true 默认深度 3，可用 max_depth 指定（1..=16）。\
+recursive=false 只列一层；recursive=true 默认深度 3，可用 max_depth 指定。\
 不跟随符号链接。",
             schema(json!({
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "目录相对路径，默认 ."},
                     "recursive": {"type": "boolean", "description": "是否递归列举，默认 false"},
-                    "max_depth": {"type": "integer", "description": "最大深度；递归时默认 3"}
+                    "max_depth": {"type": "integer", "description": "递归深度；递归时默认 3"}
                 }
             })),
         ),
@@ -245,43 +245,43 @@ async fn dispatch(
             let args: fs::ReadArgs =
                 parse_args(&arguments).map_err(|error| format!("fs_read 参数不合法: {error}"))?;
             let state = service.ensure_ready(tenant).await?;
-            fs::read(service, &state, args).await
+            fs::read(&state, args).await
         }
         TOOL_FS_WRITE => {
             let args: fs::WriteArgs =
                 parse_args(&arguments).map_err(|error| format!("fs_write 参数不合法: {error}"))?;
             let state = service.ensure_ready(tenant).await?;
-            fs::write(service, &state, args).await
+            fs::write(&state, args).await
         }
         TOOL_FS_LIST => {
             let args: fs::ListArgs =
                 parse_args(&arguments).map_err(|error| format!("fs_list 参数不合法: {error}"))?;
             let state = service.ensure_ready(tenant).await?;
-            fs::list(service, &state, args).await
+            fs::list(&state, args).await
         }
         TOOL_FS_STAT => {
             let args: fs::StatArgs =
                 parse_args(&arguments).map_err(|error| format!("fs_stat 参数不合法: {error}"))?;
             let state = service.ensure_ready(tenant).await?;
-            fs::stat(service, &state, args).await
+            fs::stat(&state, args).await
         }
         TOOL_FS_MKDIR => {
             let args: fs::MkdirArgs =
                 parse_args(&arguments).map_err(|error| format!("fs_mkdir 参数不合法: {error}"))?;
             let state = service.ensure_ready(tenant).await?;
-            fs::mkdir(service, &state, args).await
+            fs::mkdir(&state, args).await
         }
         TOOL_FS_REMOVE => {
             let args: fs::RemoveArgs =
                 parse_args(&arguments).map_err(|error| format!("fs_remove 参数不合法: {error}"))?;
             let state = service.ensure_ready(tenant).await?;
-            fs::remove(service, &state, args).await
+            fs::remove(&state, args).await
         }
         TOOL_FS_EDIT => {
             let args: fs::EditArgs =
                 parse_args(&arguments).map_err(|error| format!("fs_edit 参数不合法: {error}"))?;
             let state = service.ensure_ready(tenant).await?;
-            fs::edit(service, &state, args).await
+            fs::edit(&state, args).await
         }
         other => Err(format!("未知工具: {other}")),
     }

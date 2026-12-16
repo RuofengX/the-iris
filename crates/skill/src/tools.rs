@@ -113,7 +113,7 @@ fn all_tool_definitions() -> Vec<Tool> {
             TOOL_SKILL_READ,
             "读取技能目录内的一个支持文件（第 3 层按需读取）。\n\
              路径必须相对技能目录，拒绝 ..、绝对路径与 symlink 逃逸；\
-             超过大小上限报错；文本以 utf8 返回，二进制以 base64 返回。",
+             文本以 utf8 返回，二进制以 base64 返回。",
             schema(json!({
                 "type": "object",
                 "properties": {
@@ -125,7 +125,7 @@ fn all_tool_definitions() -> Vec<Tool> {
         ),
         Tool::new(
             TOOL_SKILL_VALIDATE,
-            "返回诊断：规范违规、YAML 解析问题、名称不一致、symlink/特殊文件/大小问题等。\n\
+            "返回诊断：规范违规、YAML 解析问题、名称不一致、symlink/特殊文件问题等。\n\
              规范违规只作为诊断，不阻断读取。指定 uri/name 校验单个技能；都不给时返回全局扫描诊断\
              以及有诊断的技能汇总。",
             schema(json!({
