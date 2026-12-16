@@ -78,6 +78,9 @@ async fn build_with(
         .shell_version(env!("CARGO_PKG_VERSION").to_string())
         .shell_args(settings.args)
         .read_commands_from_stdin(read_commands_from_stdin)
+        // 嵌入的交互 shell：命令 future 被丢弃（例如本机 MCP 取消）时结束直接
+        // 子进程，不让它继续占着输出管道。
+        .kill_external_commands_on_drop(true)
         .fds(fds);
     // brush 自己的默认 PS1 带版本号（`\v`），跟 bash 不一样；环境里没给 PS1 时
     // 用 bash 的默认提示符 `[\u@\h \W]\$ `。profile/rc 里写的 PS1 在之后加载，

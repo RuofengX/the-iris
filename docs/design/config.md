@@ -110,14 +110,14 @@ infer 是纯推理服务，工具由调用者按请求提供。
 | `IRIS_IRISH__BOXES__COMMAND` | `boxes` 程序路径（单冒号给 infer 的 MCP 命令） | `/usr/bin/boxes` |
 | `IRIS_IRISH__BOXES__SOCKET` | boxes 守护套接字，传给 `boxes mcp` 的 `IRIS_BOXES__SOCKET_PATH`；不存在时明确报错 | `/run/iris/sockets/boxes.sock` |
 | `IRIS_IRISH__BOXES__TENANT` | `boxes mcp --tenant` 绑定的租户 | `iris` |
-| `IRIS_IRISH__HOST__SOCKET_DIR` | 本机 shell MCP 套接字目录（套接字名 `irish-<uid>-<pid>.sock`） | `/run/iris/sockets` |
+| `IRIS_IRISH__HOST__SOCKET_DIR` | 本机 shell MCP 套接字的父目录；每次启动在它下面建随机专用子目录与随机套接字名（`<dir>/irish-<随机>/<随机>.sock`） | `/run/iris/sockets` |
 | `IRIS_IRISH__HOST__COMMAND` | `irish mcp --socket` 的子进程命令；留空用当前可执行文件 | 空 |
-| `IRIS_IRISH__HOST__SOCKET_GROUP` | 本机 MCP 套接字属组（组名或数字 gid）；留空不改组 | 空 |
+| `IRIS_IRISH__HOST__SOCKET_GROUP` | 本机 MCP 专用目录与套接字的属组（组名或数字 gid）；留空不改组（继承共享目录的 setgid 组） | 空 |
 
-- 行首 `:` 走沙盒智能体：本轮 A2A 请求带 `iris.mcp`，内容为 `boxes mcp --tenant <tenant>` 的 stdio MCP 配置，环境里带 `IRIS_BOXES__SOCKET_PATH`。boxes 套接字不存在时报错，不静默降级。
-- 行首 `::` 走本机智能体：第一次 `::` 时懒启动把当前交互 shell 包装成 MCP 的本地服务，本轮 A2A 请求带 `iris.mcp`，内容为 `irish mcp --socket <socket>` 的 stdio MCP 配置；命令直接在当前 shell 里执行，命令输出与模型文字按时间顺序印在同一个终端（不使用 raw mode）。
-- 本机 MCP 在主目录可用时用 `0660` 与可选 `HOST__SOCKET_GROUP`；目录不可用时退回 `$XDG_RUNTIME_DIR/iris` 或临时目录 `iris-<uid>`（目录 `0700`、套接字 `0600`，只适合同 uid 本地调试）。irisOS 的 `/run/iris/sockets` 用 setgid `2775` 让套接字自动继承 `iris-services` 组，`iris-infer` 才能以同组连接。
-- `irish mcp --socket <路径>` 是独立子命令：只把 stdio 桥接到本机 MCP 套接字，不读 irish 配置、不启动 shell，供 infer 作为 stdio MCP 子进程启动。
+- 行首 `:` 走沙盒智能体：本轮 A2A 请求顶层 metadata 带 `iris.mcp`，内容为 `boxes mcp --tenant <tenant>` 的 stdio MCP 配置，环境里带 `IRIS_BOXES__SOCKET_PATH`。boxes 套接字不存在时报错，不静默降级。
+- 行首 `::` 走本机智能体：第一次 `::` 时懒启动把当前交互 shell 包装成 MCP 的本地服务，本轮 A2A 请求顶层 metadata 带 `iris.mcp`，内容固定为 `irish mcp --socket <路径>` 的 stdio MCP 配置；命令直接在当前 shell 里执行，命令输出与模型文字按时间顺序印在同一个终端（不使用 raw mode）。`iris.mcp` 只写请求顶层 metadata，不写 `Message.metadata`，避免随 `Task.history` 回传给调用方。
+- 本机 MCP 每次启动随机生成专用子目录与套接字文件名，完整路径只经本轮请求 metadata 传给 infer：`IRIS_IRISH__HOST__SOCKET_DIR`（默认 `/run/iris/sockets`）下建 `irish-<随机>` 专用目录，权限 `0710` 且保留 setgid（属主 rwx；共享组只能穿过、不能列目录；其他用户无权限），套接字在目录内用随机名、权限 `0660`、属组取 `HOST__SOCKET_GROUP`（留空则继承共享目录的 setgid 组，即 irisOS 的 `iris-services`）。`iris-infer` 按传入的具体路径即可连接；同组其他进程即使能列出共享目录，也不能列专用目录，猜不到随机套接字名。主目录不可用时退回 `$XDG_RUNTIME_DIR/iris` 或临时目录 `iris-<uid>`：同样每次建随机专用子目录，但收紧为目录 `0700`、套接字 `0600`（只适合同 uid 本地调试，跨 uid 的 `iris-infer` 连不上）。`HostMcp` drop 时删除套接字与本次启动的专用目录。
+- `irish mcp --socket <路径>` 是独立子命令：只把 stdio 桥接到本机 MCP 套接字，不读 irish 配置、不启动 shell，供 infer 作为 stdio MCP 子进程启动。infer 的调用者 MCP 白名单需要允许 `/run/iris/sockets` 下的后代路径（`/<socket_dir>/irish-<随机>/<随机>.sock`）。
 
 ### skill（`crates/skill`）
 
@@ -182,7 +182,7 @@ LoadCredential=iris-infer-api-key:/var/lib/iris/credstore/iris-infer-api-key
   的默认路径（`/run/iris/sockets/infer.sock`）走 UDS，不需要 `IRIS_IRISH__A2A__*`
   环境变量，也不需要 token；只有一张卡片，默认走根卡片地址 `http://localhost`，要改用远端/TCP 时自己配 `*_URL` 与
   `*_TOKEN_ENV`。`IRIS_IRISH__BOXES__SOCKET` 默认 `/run/iris/sockets/boxes.sock`，
-  本机 MCP 套接字默认放 `/run/iris/sockets`（共享目录按组可访问，供 `iris-infer` 连接）。
+  本机 MCP 每次启动在 `/run/iris/sockets` 下建随机专用子目录（`0710+setgid`，属组 `iris-services` 只能穿过不能列目录）与随机名套接字（`0660`），完整路径只经本轮请求 metadata 交给 `iris-infer` 连接。
 - 本机客户端没有 token，也不落任何明文文件：只有 provider API key 走 systemd
   加密凭证（`LoadCredentialEncrypted`）。
 - UDS 上监听与 TCP 同一套 A2A 路由（JSON-RPC、SSE、卡片与 `/healthz`）；

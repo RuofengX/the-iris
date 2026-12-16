@@ -89,9 +89,15 @@ impl BoxesHandler {
     async fn shell(
         &self,
         Parameters(args): Parameters<shell::ShellArgs>,
+        cancel: core::Cancel,
     ) -> Result<String, String> {
-        let state = self.tenant_state().await?;
-        crate::shell::execute(&self.service, &state, args)
+        // 等租户容器就绪期间也响应取消。
+        let state = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(tool_error("命令已取消")),
+            state = self.tenant_state() => state?,
+        };
+        crate::shell::execute_cancellable(&self.service, &state, args, &cancel)
             .await
             .map_err(tool_error)
     }
@@ -221,12 +227,13 @@ fn deserialize_detail(response: &CallToolResponse) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::time::Duration;
 
     use rmcp::model::{
-        CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig, ContentBlock,
-        Implementation,
+        CallToolRequest, CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig,
+        ClientRequest, ContentBlock, Implementation,
     };
-    use rmcp::service::{RunningService, ServiceExt};
+    use rmcp::service::{PeerRequestOptions, RunningService, ServiceExt};
     use rmcp::transport::async_rw::AsyncRwTransport;
     use rmcp::{RoleClient, RoleServer};
     use serde_json::{Value, json};
@@ -445,6 +452,54 @@ mod tests {
 
         alice.cancel().await.unwrap();
         bob.cancel().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn 取消前台_shell_调用会结束进程组() {
+        let (_dir, backend, service) = setup().await;
+        backend.add_plan("sleep 99", MockPlan::hang());
+        let client = connect(service, "alice").await;
+
+        let arguments = json!({
+            "action": "run",
+            "command": "sleep 99",
+            "mode": "foreground"
+        });
+        let params = CallToolRequestParams::new(TOOL_SHELL.to_string())
+            .with_arguments(arguments.as_object().cloned().unwrap_or_default());
+        let handle = client
+            .peer()
+            .send_cancellable_request(
+                ClientRequest::CallToolRequest(CallToolRequest::new(params)),
+                PeerRequestOptions::no_options(),
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        handle.cancel(Some("测试取消".to_string())).await.unwrap();
+        for _ in 0..200 {
+            if !backend.kill_calls().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!backend.kill_calls().is_empty(), "取消应杀掉进程组");
+        assert_eq!(backend.running_execs(), 0);
+
+        backend.add_plan("echo ok", MockPlan::stdout("ok\n", 0));
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            call(
+                &client,
+                TOOL_SHELL,
+                json!({"action": "run", "command": "echo ok", "mode": "foreground"}),
+            ),
+        )
+        .await
+        .expect("取消后下一条命令应能立即执行");
+        assert!(!is_error(&result), "实际: {}", text(&result));
+        assert!(text(&result).contains("ok"), "实际: {}", text(&result));
+        client.cancel().await.unwrap();
     }
 
     #[test]
