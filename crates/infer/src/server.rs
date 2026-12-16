@@ -21,13 +21,17 @@ use std::sync::{Arc, Mutex};
 
 use a2a::{
     A2AError, AgentCapabilities, AgentCard, AgentInterface, AgentSkill, HttpAuthSecurityScheme,
-    SecurityRequirement, SecurityScheme, TRANSPORT_PROTOCOL_JSONRPC,
+    ListTasksRequest, ListTasksResponse, SecurityRequirement, SecurityScheme,
+    TRANSPORT_PROTOCOL_JSONRPC, Task,
 };
 use a2a_server::agent_card::agent_card_router;
 use a2a_server::jsonrpc::jsonrpc_router;
+use a2a_server::task_store::TaskVersion;
 use a2a_server::{
     DefaultRequestHandler, InMemoryTaskStore, RequestAuthorizer, ServiceParams, StaticAgentCard,
+    TaskStore,
 };
+use async_trait::async_trait;
 use axum::Router;
 use axum::extract::connect_info::Connected;
 use axum::extract::{ConnectInfo, Extension, Request, State};
@@ -43,7 +47,7 @@ use crate::config::{Config, InferAgent};
 use core::daemon::{SocketOptions, bind_unix_with, shutdown_signal};
 use core::{A2aCardBuilder, A2aToolError, SessionStore};
 
-use crate::executor::{AgentRuntime, InferExecutor, Shared, TaskMcpPolicy};
+use crate::executor::{AgentRuntime, InferExecutor, Shared, TaskMcpPolicy, sanitize_task};
 
 /// infer 启动或运行时的错误。
 #[derive(Debug, Error)]
@@ -233,6 +237,7 @@ pub async fn build(config: &Config) -> Result<InferServer, InferError> {
             "infer.clients 为空：至少配置一个客户端（bearer token 或 uids）".to_string(),
         ));
     }
+    check_allow_self(&infer.agents, &tokens, &uids)?;
     let socket = socket_config(infer)?;
 
     let store = SessionStore::open(infer.db_path()).await?;
@@ -243,6 +248,8 @@ pub async fn build(config: &Config) -> Result<InferServer, InferError> {
         lineage: Mutex::new(HashMap::new()),
         task_owners: Mutex::new(HashMap::new()),
         task_tools: Mutex::new(HashMap::new()),
+        node_sockets: Mutex::new(HashMap::new()),
+        terminal_task_limit: (infer.terminal_task_limit > 0).then_some(infer.terminal_task_limit),
         task_mcp: task_mcp_policy(infer),
     });
     let base = infer.base_url();
@@ -290,17 +297,103 @@ fn socket_config(config: &Config) -> Result<Option<SocketConfig>, InferError> {
     Ok(Some(SocketConfig { path, mode, group }))
 }
 
-/// 按配置里的命令名单与节点套接字目录得出按任务 MCP 的允许范围。
+/// 按配置里的命令名单与套接字目录得出按任务 MCP 的允许范围。
 ///
-/// 套接字目录展开 `~` 并去掉结尾斜杠，跟 khala 放进 `iris.mcp` 的路径对得上；
-/// 没配目录时保持 `None`，不接受节点作用域 MCP。
+/// 套接字目录都展开 `~` 并去掉结尾斜杠，跟 khala/ irish 放进 `iris.mcp` 的
+/// 路径对得上；没配目录时保持 `None`，不接受对应作用域的 MCP。
 fn task_mcp_policy(config: &Config) -> TaskMcpPolicy {
     let dir = config.node_socket_dir.trim().trim_end_matches('/');
+    let host_dir = config.host_socket_dir.trim().trim_end_matches('/');
     TaskMcpPolicy {
         commands: config.task_mcp_commands.clone(),
         mcp_commands: config.mcp_commands.clone(),
         mcp_urls: config.mcp_urls.clone(),
         node_socket_dir: (!dir.is_empty()).then(|| core::config::expand_home(dir)),
+        host_socket_dir: (!host_dir.is_empty()).then(|| core::config::expand_home(host_dir)),
+    }
+}
+
+/// 校验 `allow_self`：每个主体都必须有 bearer token 才能构造自调用工具。
+///
+/// 只有 `uids` 的主体（irisOS 的本机客户端）没有 bearer token，无法构造自调用
+/// 工具；要开启 `allow_self` 必须给每个主体配置 token，否则启动就明确报错，
+/// 不静默地少给一个工具。
+fn check_allow_self(
+    agents: &[InferAgent],
+    tokens: &HashMap<String, String>,
+    uids: &HashMap<u32, String>,
+) -> Result<(), InferError> {
+    let with_token: HashSet<&str> = tokens.values().map(String::as_str).collect();
+    let principals: BTreeSet<&str> = tokens
+        .values()
+        .map(String::as_str)
+        .chain(uids.values().map(String::as_str))
+        .collect();
+    for spec in agents {
+        if !spec.allow_self {
+            continue;
+        }
+        let missing: Vec<&str> = principals
+            .iter()
+            .copied()
+            .filter(|principal| !with_token.contains(principal))
+            .collect();
+        if !missing.is_empty() {
+            return Err(InferError::Config(format!(
+                "智能体 {} 开启了 allow_self，但主体 {} 没有可用 token：自调用工具需要 bearer token，无法为只有 uids 的客户端构造；请给这些客户端配 token_file 或 token_env，或关闭 allow_self",
+                spec.id.trim(),
+                missing.join(", ")
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// 任务存储包装：任务记录落盘与读出都先清掉敏感 metadata。
+///
+/// 官方 handler 在调执行器之前就把请求消息（含 message.metadata）写进 Task.history；
+/// 不在这里入口就脱敏，GetTask 可能在第一个快照之前读到它。
+struct SanitizingTaskStore<S> {
+    inner: S,
+}
+
+impl<S> SanitizingTaskStore<S> {
+    fn new(inner: S) -> Self {
+        Self { inner }
+    }
+}
+
+#[async_trait]
+impl<S: TaskStore> TaskStore for SanitizingTaskStore<S> {
+    async fn create(&self, mut task: Task) -> Result<TaskVersion, A2AError> {
+        sanitize_task(&mut task);
+        self.inner.create(task).await
+    }
+
+    async fn update(&self, mut task: Task) -> Result<TaskVersion, A2AError> {
+        sanitize_task(&mut task);
+        self.inner.update(task).await
+    }
+
+    async fn get(&self, task_id: &str) -> Result<Option<Task>, A2AError> {
+        Ok(self.inner.get(task_id).await?.map(|mut task| {
+            sanitize_task(&mut task);
+            task
+        }))
+    }
+
+    async fn list(&self, req: &ListTasksRequest) -> Result<ListTasksResponse, A2AError> {
+        let mut response = self.inner.list(req).await?;
+        for task in &mut response.tasks {
+            sanitize_task(task);
+        }
+        Ok(response)
+    }
+
+    async fn begin_cancel(&self, task_id: &str) -> Result<Task, A2AError> {
+        let mut task = self.inner.begin_cancel(task_id).await?;
+        sanitize_task(&mut task);
+        Ok(task)
     }
 }
 
@@ -330,8 +423,12 @@ pub fn assemble(
         for principal in &principals {
             let executor =
                 InferExecutor::new(Arc::clone(&runtime), Arc::clone(&shared), principal.clone());
+            let mut task_store = InMemoryTaskStore::new();
+            if let Some(limit) = shared.terminal_task_limit {
+                task_store = task_store.with_terminal_task_limit(limit);
+            }
             let handler = Arc::new(
-                DefaultRequestHandler::new(executor, InMemoryTaskStore::new())
+                DefaultRequestHandler::new(executor, SanitizingTaskStore::new(task_store))
                     .with_capabilities(card.capabilities.clone())
                     .with_authorizer(PrincipalAuthorizer {
                         shared: Arc::clone(&shared),
@@ -422,7 +519,8 @@ async fn build_runtime(
     let card = build_card(spec, base, &id);
 
     // 自调用：卡片指向本智能体自己，按主体各建一个，带那个主体自己的
-    // token，子任务就以它的身份执行。默认关闭。
+    // token，子任务就以它的身份执行。默认关闭；只有 uid 的主体没有 token，
+    // `build` 已经在启动时拒绝这种配置（见 [`check_allow_self`]）。
     let mut self_tools = HashMap::new();
     if spec.allow_self {
         let self_base = format!("{base}/agents/{id}");
@@ -717,8 +815,8 @@ impl RequestAuthorizer for PrincipalAuthorizer {
 
 #[cfg(test)]
 mod tests {
-    use super::check_defaults;
-    use crate::config::InferAgent;
+    use super::{check_allow_self, check_defaults};
+    use crate::config::{Config, InferAgent, InferClient};
 
     fn agent(id: &str, default: bool) -> InferAgent {
         InferAgent {
@@ -736,5 +834,37 @@ mod tests {
         assert!(message.contains("b, c"), "错误要指出是哪几个: {message}");
         assert!(check_defaults(&[agent("a", false), agent("b", true)]).is_ok());
         assert!(check_defaults(&[agent("a", false), agent("b", false)]).is_ok());
+    }
+
+    #[tokio::test]
+    async fn 只有_uids_的主体开启_allow_self_在启动时报错() {
+        let self_agent = InferAgent {
+            allow_self: true,
+            ..agent("a", false)
+        };
+        let config = Config {
+            clients: vec![InferClient {
+                name: "local".to_string(),
+                uids: vec![1000],
+                ..Default::default()
+            }],
+            agents: vec![self_agent.clone()],
+            ..Default::default()
+        };
+        let error = match crate::server::build(&config).await {
+            Ok(_) => panic!("只有 uids 的主体开 allow_self 该在启动时拒绝"),
+            Err(error) => error,
+        };
+        let message = error.to_string();
+        assert!(message.contains("allow_self"), "实际: {message}");
+        assert!(message.contains("local"), "实际: {message}");
+
+        // 关掉 allow_self 就不报这个错；辅助函数本身可通过。
+        let mut tokens = std::collections::HashMap::new();
+        let mut uids = std::collections::HashMap::new();
+        uids.insert(1000, "local".to_string());
+        assert!(check_allow_self(&[agent("a", false)], &tokens, &uids).is_ok());
+        tokens.insert("token".to_string(), "local".to_string());
+        assert!(check_allow_self(&[self_agent], &tokens, &uids).is_ok());
     }
 }

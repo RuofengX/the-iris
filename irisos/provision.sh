@@ -225,6 +225,16 @@ ensure_primary_user() {
     ensure_subids "$PRIMARY_USER"
 }
 
+# 节点作用域套接字目录：owner（主用户）可读写建套接字，组 iris-services 只可穿过、
+# 不可列目录，避免组内进程（iris-infer 及其子进程）枚举文件名里的 attempt token；
+# infer 仍可按 khala 给出的已知具体路径连接。khala 每次尝试也会按同样权限修正。
+ensure_khala_node_socket_dir() {
+    install -d -m 0710 -o "$PRIMARY_USER" -g iris-services /run/iris/sockets/khala-nodes
+    chown "$PRIMARY_USER":iris-services /run/iris/sockets/khala-nodes
+    chmod 0710 /run/iris/sockets/khala-nodes
+    log "节点套接字目录 /run/iris/sockets/khala-nodes 已就绪（$PRIMARY_USER:iris-services，0710）"
+}
+
 ensure_breakglass_user() {
     if id "$BREAKGLASS_USER" >/dev/null 2>&1; then
         local current_shell
@@ -556,6 +566,7 @@ main() {
     ensure_shells_entry
     ensure_sysusers_and_dirs
     ensure_primary_user
+    ensure_khala_node_socket_dir
     ensure_breakglass_user
     ensure_root_shell
 

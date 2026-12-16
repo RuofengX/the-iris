@@ -15,7 +15,6 @@ use a2a::Message;
 use a2a::Part;
 use a2a::Role;
 use a2a::SendMessageRequest;
-use a2a::TaskState;
 use a2a_client::auth::AuthInterceptor;
 use a2a_client::{A2AClient, A2AClientFactory, Transport};
 use core::SessionStore;
@@ -136,11 +135,14 @@ async fn 节点任务的子代理不能_submit_fail_cancel_父节点() {
         lineage: Mutex::new(HashMap::new()),
         task_owners: Mutex::new(HashMap::new()),
         task_tools: Mutex::new(HashMap::new()),
+        node_sockets: Mutex::new(HashMap::new()),
+        terminal_task_limit: Some(256),
         task_mcp: TaskMcpPolicy {
             mcp_urls: vec![],
             commands: vec!["khala".to_string()],
             mcp_commands: Vec::new(),
             node_socket_dir: Some(node_sockets.clone()),
+            host_socket_dir: None,
         },
     });
     let spec = InferAgent {
@@ -238,6 +240,29 @@ async fn 节点任务的子代理不能_submit_fail_cancel_父节点() {
     )
     .await;
     let graph = created["graph"].as_str().expect("图 id").to_string();
+    // 节点任务很快结束，但任务登记表只在活动期间有它；采集器在任务结束前
+    // 把 task id 记下来（之后任务结束就会被清理）。
+    let seen_task: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let poller = {
+        let seen = Arc::clone(&seen_task);
+        let shared = Arc::clone(&shared);
+        tokio::spawn(async move {
+            loop {
+                if let Some(id) = shared
+                    .task_owners
+                    .lock()
+                    .expect("任务归属表锁")
+                    .keys()
+                    .next()
+                    .cloned()
+                {
+                    *seen.lock().expect("采集锁") = Some(id);
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+    };
     call_json(&write_tools, "run_graph", json!({"graph": graph})).await;
 
     // 等 goal 节点跑完。
@@ -270,17 +295,33 @@ async fn 节点任务的子代理不能_submit_fail_cancel_父节点() {
     };
     assert_eq!(goal["result"], "父任务完成");
 
-    // khala 派下来的那个任务：任务归属记在 infer 里，从这里拿到它的 task id。
-    let parent_task = shared
-        .task_owners
+    tokio::time::timeout(Duration::from_secs(20), poller)
+        .await
+        .expect("等节点任务登记超时")
+        .expect("采集任务 id 失败");
+    let parent_task = seen_task
         .lock()
-        .expect("任务归属表锁")
-        .keys()
-        .next()
-        .cloned()
+        .expect("采集锁")
+        .clone()
         .expect("节点任务该已登记");
 
-    // 把节点任务当父任务再起一个任务（`allow_self` 子任务发的就是同一形状的请求）。
+    // 任务结束后归属/谱系/工具/节点套接字登记都清理。
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let clean = shared.task_owners.lock().unwrap().is_empty()
+                && shared.lineage.lock().unwrap().is_empty()
+                && shared.task_tools.lock().unwrap().is_empty()
+                && shared.node_sockets.lock().unwrap().is_empty();
+            if clean {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("节点任务结束后登记表该清空");
+
+    // 拿已结束的节点任务当父任务：不再登记，不能继承或借用节点工具。
     let factory = A2AClientFactory::builder()
         .with_interceptor(Arc::new(AuthInterceptor::bearer(TOKEN.to_string())));
     let client: Arc<A2AClient<Box<dyn Transport>>> = Arc::new(
@@ -299,36 +340,33 @@ async fn 节点任务的子代理不能_submit_fail_cancel_父节点() {
         )])),
         tenant: None,
     };
-    let mut stream = client
-        .send_streaming_message(&ask)
-        .await
-        .expect("子任务开始");
-    let mut refused = None;
-    while let Some(event) = stream.next().await {
-        let event = event.expect("子任务事件");
-        if let a2a::StreamResponse::StatusUpdate(update) = event
-            && update.status.state == TaskState::Failed
-        {
-            refused = update.status.message.map(|message| {
-                message
-                    .parts
-                    .iter()
-                    .filter_map(Part::as_text)
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            });
+    let mut refusal = None;
+    match client.send_streaming_message(&ask).await {
+        Err(error) => refusal = Some(error),
+        Ok(mut stream) => {
+            while let Some(event) = stream.next().await {
+                if let Err(error) = event {
+                    refusal = Some(error);
+                    break;
+                }
+            }
         }
     }
-    let refused = refused.expect("子任务该因调用被拒而失败");
+    let refusal = refusal.expect("引用已结束父任务的子任务该被拒");
+    assert_eq!(
+        refusal.code,
+        a2a::error_code::INVALID_PARAMS,
+        "实际: {refusal:?}"
+    );
     assert!(
-        refused.contains("没有可用的工具"),
-        "子任务的 submit 该被拒: {refused}"
+        refusal.message.contains("父任务"),
+        "实际: {}",
+        refusal.message
     );
 
-    // 模型收到的工具表：节点任务只有 khala 的节点授权工具；把节点任务当父任务的
-    // 子任务一个都没有。
+    // 模型收到的工具表：节点任务只有 khala 的节点授权工具；子任务在进入推理前就被拒。
     let requests = mock.requests();
-    assert_eq!(requests.len(), 2, "节点任务一轮，子任务一轮");
+    assert_eq!(requests.len(), 1, "只有节点任务进入模型");
     let mut parent_tools: Vec<String> = requests[0]
         .tools
         .iter()
@@ -343,15 +381,6 @@ async fn 节点任务的子代理不能_submit_fail_cancel_父节点() {
             "submit".to_string()
         ],
         "节点任务只拿节点授权工具，不继承智能体的固定工具与自调用工具"
-    );
-    let child_tools: Vec<String> = requests[1]
-        .tools
-        .iter()
-        .map(|tool| tool.name.as_str().to_string())
-        .collect();
-    assert!(
-        child_tools.is_empty(),
-        "子任务不能继承父节点的 submit/fail/cancel: {child_tools:?}"
     );
 
     let _ = write.shutdown().await;

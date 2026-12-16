@@ -2141,6 +2141,7 @@ dependencies = [
  "a2a-client-lf",
  "a2a-lf",
  "a2a-server-lf",
+ "async-trait",
  "axum",
  "clap",
  "core",
@@ -2151,6 +2152,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tower",
+ "url",
  "uzers",
 ]
 
