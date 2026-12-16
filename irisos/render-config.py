@@ -358,6 +358,7 @@ def _write_dropin(path, env, source):
 
 def _write_irish_profile(path, env, source):
     if not env:
+        path.unlink(missing_ok=True)
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     lines = [
@@ -374,6 +375,7 @@ def render_to_root(data, uid_map, primary_user, root, source):
     for name, rel in DROPINS.items():
         env = envs[name]
         if name in ("skill", "khala") and not env:
+            (root / rel).unlink(missing_ok=True)
             continue
         _write_dropin(root / rel, env, source)
     _write_irish_profile(root / "etc/profile.d/60-iris-irish.sh", envs["irish"], source)

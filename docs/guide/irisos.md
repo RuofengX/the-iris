@@ -1,11 +1,12 @@
 # irisOS 部署指南
 
-irisOS 基于 Fedora bootc 45：服务二进制放 `/usr/bin`，由 systemd 把各进程编排在一起；每个 crate 一个进程，只从自己的环境变量读配置——配置就写在各自 systemd 单元的 `Environment=` 里（需要拼数字 uid 的 drop-in 由 `provision.sh` 写），改配置 = 改单元或用 drop-in + 重启那个服务。没有配置文件，也没有配置分发。API key 只通过 systemd credentials 交给系统服务 `iris-infer.service`；主用户 `iris` 与 `root` 的登录 shell 都是 `/usr/bin/irish`，break-glass 管理员 `iris-admin` 保留 `/bin/bash`。
+irisOS 基于 Fedora bootc 45：服务二进制放 `/usr/bin`，由 systemd 把各进程编排在一起；每个 crate 一个进程，只从自己的环境变量读配置。部署配置的唯一来源是仓库根的 `irisos.toml`（字段全集见 `irisos.example.toml`）；`provision.sh` 调用 `irisos/render-config.py` 把它渲染成各服务的 `/etc/systemd/.../10-config.conf` 与 `irish` 的 `/etc/profile.d/60-iris-irish.sh`，改配置 = 改 `irisos.toml` 后重跑 `provision.sh --config-file <path>` 或重新构建镜像。API key 只通过 systemd credentials 交给系统服务 `iris-infer.service`；主用户 `iris` 与 `root` 的登录 shell 都是 `/usr/bin/irish`，break-glass 管理员 `iris-admin` 保留 `/bin/bash`。
 
 部署文件都在 [`irisos/`](../../irisos/README.md)：
 
 - 镜像定义：`irisos/Containerfile`
-- 每个进程一个 systemd 单元：`irisos/systemd/system/iris-infer.service`、`irisos/systemd/user/iris-{skill,khala,boxes}.service`（配置就是单元里的 `Environment=`，变量表见 [`docs/design/config.md`](../design/config.md)）
+- 每个进程一个 systemd 单元：`irisos/systemd/system/iris-infer.service`、`irisos/systemd/user/iris-{skill,khala,boxes}.service`（单元里的 `Environment=` 是默认值，实际配置由 `irisos.toml` 渲染的 drop-in 覆盖；变量表见 [`docs/design/config.md`](../design/config.md)）
+- 配置渲染与镜像构建：`irisos/render-config.py`、`.agents/skills/irisos-build/SKILL.md`（用户只提供仓库根的 `irisos.toml`）
 - 系统用户/目录：`irisos/sysusers/iris.conf`、`irisos/tmpfiles/iris.conf`
 - 首次启动 provisioning：`irisos/provision.sh`
 
