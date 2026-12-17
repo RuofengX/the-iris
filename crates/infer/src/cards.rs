@@ -215,14 +215,29 @@ impl Registry {
     }
 
     /// 新建一张卡片。
+    ///
+    /// `build_entry` 会连卡片 `mcp`、列工具（网络 I/O），必须在全局写锁之外做；
+    /// 锁内只做最终的冲突判定、落库与内存插入，期间所有 A2A 请求照常走读锁。
     pub async fn create(&self, spec: InferAgent) -> Result<InferAgent, CardError> {
         let spec = check_spec(spec)?;
-        let mut agents = self.agents.write().await;
-        if agents.contains_key(&spec.id) {
-            return Err(CardError::Conflict(format!("卡片 id 已存在: {}", spec.id)));
+        // 锁外先看一眼：明显冲突时不必为一次会被拒的建卡去连 MCP。
+        {
+            let agents = self.agents.read().await;
+            if agents.contains_key(&spec.id) {
+                return Err(CardError::Conflict(format!("卡片 id 已存在: {}", spec.id)));
+            }
+            check_default_conflict(&agents, &spec)?;
         }
-        check_default_conflict(&agents, &spec)?;
         let entry = build_entry(self, spec).await?;
+        let mut agents = self.agents.write().await;
+        // 建卡期间卡片集可能已经变了：以锁内的最新状态再判一次。
+        if agents.contains_key(&entry.spec.id) {
+            return Err(CardError::Conflict(format!(
+                "卡片 id 已存在: {}",
+                entry.spec.id
+            )));
+        }
+        check_default_conflict(&agents, &entry.spec)?;
         self.persist(&entry.spec)?;
         let spec = entry.spec.clone();
         agents.insert(spec.id.clone(), Arc::new(entry));
@@ -230,16 +245,28 @@ impl Registry {
     }
 
     /// 覆盖一张已有卡片。
+    ///
+    /// 与 [`Registry::create`] 一样：先锁外构造运行部件，再拿写锁重查存在性与
+    /// `default` 冲突，锁内只做落库与内存替换。
     pub async fn update(&self, id: &str, spec: InferAgent) -> Result<InferAgent, CardError> {
         let mut spec = spec;
         spec.id = id.trim().to_string();
         let spec = check_spec(spec)?;
-        let mut agents = self.agents.write().await;
-        if !agents.contains_key(&spec.id) {
-            return Err(CardError::NotFound(spec.id));
+        // 锁外先看一眼：不存在的卡片不必为一次会被拒的更新去连 MCP。
+        {
+            let agents = self.agents.read().await;
+            if !agents.contains_key(&spec.id) {
+                return Err(CardError::NotFound(spec.id));
+            }
+            check_default_conflict(&agents, &spec)?;
         }
-        check_default_conflict(&agents, &spec)?;
         let entry = build_entry(self, spec).await?;
+        let mut agents = self.agents.write().await;
+        // 建卡期间卡片可能已被删改：以锁内的最新状态再判一次。
+        if !agents.contains_key(&entry.spec.id) {
+            return Err(CardError::NotFound(entry.spec.id.clone()));
+        }
+        check_default_conflict(&agents, &entry.spec)?;
         self.persist(&entry.spec)?;
         let spec = entry.spec.clone();
         agents.insert(spec.id.clone(), Arc::new(entry));
@@ -406,8 +433,10 @@ async fn build_entry(registry: &Registry, spec: InferAgent) -> Result<AgentEntry
     });
     let executor = InferExecutor::new(runtime, Arc::clone(&registry.shared));
     let shared = Arc::clone(&registry.shared);
+    // 终态上限只在这里取一次，同时交给内层存储与包装器，两处不会漂移。
+    let terminal_task_limit = shared.terminal_task_limit;
     let mut task_store = InMemoryTaskStore::new();
-    if let Some(limit) = shared.terminal_task_limit {
+    if let Some(limit) = terminal_task_limit {
         task_store = task_store.with_terminal_task_limit(limit);
     }
     // 单个任务的访问按主体拦（见 `authorize_task`）；`ListTasks` 的响应过滤在
@@ -420,7 +449,7 @@ async fn build_entry(registry: &Registry, spec: InferAgent) -> Result<AgentEntry
     };
     let handler = DefaultRequestHandler::new(
         executor,
-        SanitizingTaskStore::new(task_store, Arc::clone(&shared)),
+        SanitizingTaskStore::new(task_store, Arc::clone(&shared), terminal_task_limit),
     )
     .with_capabilities(card.capabilities.clone())
     .with_authorizer(authorizer);
@@ -530,9 +559,8 @@ mod tests {
     async fn 卡片库目录与文件权限收紧() {
         use super::{Registry, RegistryOptions};
         use crate::executor::Shared;
-        use std::collections::HashMap;
         use std::os::unix::fs::PermissionsExt;
-        use std::sync::{Arc, Mutex};
+        use std::sync::Arc;
 
         let root =
             std::env::temp_dir().join(format!("iris-infer-cards-perm-{}", std::process::id()));
@@ -540,12 +568,7 @@ mod tests {
         let store = core::SessionStore::open(root.join("infer.db"))
             .await
             .expect("打开会话库");
-        let shared = Arc::new(Shared {
-            store,
-            lineage: Mutex::new(HashMap::new()),
-            task_owners: Mutex::new(HashMap::new()),
-            terminal_task_limit: Some(256),
-        });
+        let shared = Arc::new(Shared::new(store, Some(256)));
         let db = root.join("cards").join("cards.db");
         let _registry = Registry::open(RegistryOptions {
             store_path: db.clone(),
@@ -570,6 +593,87 @@ mod tests {
             file_mode, 0o600,
             "新建卡片库文件应 0600，实际 {file_mode:o}"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 建卡时连卡片 `mcp`（网络 I/O）不能持着全局写锁：否则期间所有 A2A 请求
+    /// 都卡在 `Registry::entry` 的读锁上。
+    #[tokio::test]
+    async fn 建卡时连_mcp_不占全局写锁() {
+        use super::{CardError, Registry, RegistryOptions};
+        use crate::config::InferAgent;
+        use crate::executor::Shared;
+        use rig_core::DynModel;
+        use rig_core::operation::Completion;
+        use rig_core::test_utils::MockCompletionModel;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        // 只接受连接、从不回应的 MCP 桩：握手会挂到配置的 timeout_secs。
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("绑定 MCP 桩");
+        let addr = listener.local_addr().expect("MCP 桩地址");
+        let stub = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+
+        let root =
+            std::env::temp_dir().join(format!("iris-infer-cards-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = core::SessionStore::open(root.join("infer.db"))
+            .await
+            .expect("打开会话库");
+        let shared = Arc::new(Shared::new(store, Some(256)));
+        let model: DynModel<Completion> = MockCompletionModel::from_stream_turns(Vec::<
+            Vec<rig_core::test_utils::MockStreamEvent>,
+        >::new())
+        .into();
+        let registry = Registry::open(RegistryOptions {
+            store_path: root.join("cards.db"),
+            seed: Vec::new(),
+            base: "http://localhost".to_string(),
+            socket: root.join("infer.sock"),
+            tools: Vec::new(),
+            model: Arc::new(move |_reference: &str| Ok(model.clone())),
+            shared,
+        })
+        .await
+        .expect("打开卡片注册表");
+
+        let creating = {
+            let registry = Arc::clone(&registry);
+            tokio::spawn(async move {
+                registry
+                    .create(InferAgent {
+                        id: "slow".to_string(),
+                        mcp: vec![core::McpConfig {
+                            name: "silent".to_string(),
+                            url: Some(format!("http://{addr}/mcp")),
+                            timeout_secs: Some(1),
+                            ..core::McpConfig::default()
+                        }],
+                        ..InferAgent::default()
+                    })
+                    .await
+            })
+        };
+        // 让建卡真的走到 MCP 握手（持锁的话此时写锁已被占）。
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let listed = tokio::time::timeout(Duration::from_millis(400), registry.list())
+            .await
+            .expect("建卡连 MCP 期间卡片查询不该被全局锁阻塞");
+        assert!(listed.is_empty());
+
+        let error = creating.await.expect("建卡任务不该 panic");
+        assert!(
+            matches!(error, Err(CardError::Invalid(_))),
+            "手里连不上 MCP 应建卡失败: {error:?}"
+        );
+        stub.abort();
         let _ = std::fs::remove_dir_all(&root);
     }
 }

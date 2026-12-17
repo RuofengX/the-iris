@@ -501,8 +501,12 @@ enable_linger_and_user_services() {
     if ! systemctl is-active --quiet "user@${PRIMARY_UID}.service"; then
         die "user@${PRIMARY_UID}.service 重启后未 active；请检查 systemctl status user@${PRIMARY_UID}.service"
     fi
-    if ! systemctl is-active --quiet "user@${PRIMARY_UID}.service"; then
-        die "用户管理器 user@${PRIMARY_UID}.service 未处于 active"
+    # 重启只说明用户管理器活着；这里再确认 linger 真的落了盘（幂等：enable-linger
+    # 重复调用无副作用，show-user 只读）。
+    local linger
+    linger=$(loginctl show-user "$PRIMARY_USER" -p Linger 2>/dev/null || true)
+    if [ "$linger" != "Linger=yes" ]; then
+        die "$PRIMARY_USER 的 linger 未生效：loginctl show-user $PRIMARY_USER -p Linger 输出 '${linger:-空}'"
     fi
     if [ ! -d "/run/user/${PRIMARY_UID}" ]; then
         die "/run/user/${PRIMARY_UID} 不存在；无法运行 systemctl --user"

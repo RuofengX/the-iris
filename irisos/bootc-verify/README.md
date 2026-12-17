@@ -96,6 +96,8 @@ bash irisos/bootc-verify/verify.sh
 `iris` 登不上时回退试 `iris-admin`/`root`，都不行就打印串口日志与排查提示）；把
 `guest-check.sh`、`ssh-key.pub`、API key（或占位 key）、HTTP token 传到验证机
 `/tmp`；用 `sudo -S`（密码来自 `iris-password.txt`）在验证机里跑 `guest-check.sh`；
+注意这一步依赖 `to-qcow2.sh` 注入的 wheel 组与密码（`provision.sh` 只把 break-glass
+用户加进 wheel，不给主用户设密码也不改它的组）；
 再用宿主侧 `http://127.0.0.1:18082` 复验 `/healthz`、`/cards` 的 401 与带 token 的
 200、`/agents/iris/.well-known/agent-card.json`。
 
@@ -187,7 +189,8 @@ flatpak-spawn --host kill "$(cat irisos/dist/bootc-verify/qemu.pid)"
    `iris-infer`）；
 3. 跑 `provision.sh --api-key-file ... --ssh-key-file ...`（可选 `--config-file`），
    打印并断言 `PROVISION_RC=0`。用占位 key 时模型调用会失败，标 `INFO` 不算失败；
-4. 断言主用户存在、登录 shell 为 `/usr/bin/irish`、在 `wheel` 组；
+4. 断言主用户存在、登录 shell 为 `/usr/bin/irish`（`wheel` 组只标 `INFO`：那是
+   `to-qcow2.sh` 注入的 fixture，不是 `provision.sh` 的产品行为）；
    `/etc/irisos/irisos.toml` 为 0600 且无 `api_key`；`/run/iris/sockets` 为
    3775/`iris-services` 且四个套接字 0660；`iris-infer` 与四个用户单元 active；
 5. 断言沙箱镜像归档存在且 >= 10 MiB、`iris-boxes` 环境含 `IRIS_BOXES__IMAGE_ARCHIVE`
@@ -223,7 +226,8 @@ flatpak-spawn --host kill "$(cat irisos/dist/bootc-verify/qemu.pid)"
 - **bootc 镜像默认没有 root 密码，也没有本地用户**：不注入用户就无法登录，也无法
   `sudo` 跑 `provision.sh`。本工具通过 `config.toml` 注入主用户 `iris`（SSH 公钥、随机
   密码、wheel 组），密码原文在 `irisos/dist/bootc-verify/iris-password.txt`（0600，
-  只在 gitignore 的 `dist` 下）。
+  只在 gitignore 的 `dist` 下）。`verify.sh` 的 `sudo -S` 完全依赖这个注入：没有
+  wheel 组与密码就无法在验证机里以 root 跑 `guest-check.sh`。
 - 不验证 bootc 的升级/回滚（`bootc upgrade`/`rollback`）、`bootc container lint` 之外的
   镜像内容、TPM2 凭证轮换、真实云端元数据。
 - 验证机的登录 shell 在 provisioning 后是 `/usr/bin/irish`，`ssh` 的远程命令会经

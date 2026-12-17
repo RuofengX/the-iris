@@ -108,6 +108,10 @@
 | 任务记录层主体过滤（已修） | `Shared.task_owners` 记 task id 到主体，跟终态记录同寿命（`SanitizingTaskStore` 回收时一起清）；每卡片 handler 装 `with_authorizer`（`executor.rs::authorize_task`），跨主体 `GetTask`/`CancelTask`/`SubscribeToTask` 一律 `TASK_NOT_FOUND`（不会先把任务标成已取消）；`ListTasks` 由 `PrincipalScopedHandler` 逐页取回后按主体过滤并重算分页字段（`crates/infer/src/executor.rs`、`cards.rs`） | 已修；集成测试 `跨主体不能读取或取消别人的任务` 覆盖。剩余边界：任务入 store 到 `run_task` 登记归属之间有极短窗口（同主体也会拿到 `TASK_NOT_FOUND`，跨主体不泄露存在性） |
 | 卡片 `mcp` 凭据 | 卡片 `mcp` 随 `cards_db` 保存并可由 `GET /cards` 读回（同 token 主体可见）；`irisos.toml` 路径上的卡片 `mcp` 与 `default_mcp` 共用同一份校验（拒绝 `authorization`/`headers` 字面凭据、只允许 HTTP）；运行时经 `/cards` 写入的卡片 `mcp` 仍允许带凭据，它们仅存于 0600 的 `cards.db`（新建即 0600，不靠 `UMask` 兑底） | 已接受：运行时卡片可带凭据，保持同等权限（同 token 主体可读回）；如需分隔，待产品决定 |
 | 卡片删除/覆盖的库与内存一致性（已修） | `Registry::delete` 原来先 `agents.remove(id)` 再写库，写库失败时会内存已删而库里还在；现改为先 `remove(id)` 落库成功再移内存条目 | 已修 |
+| 建卡/覆盖持全局写锁做 MCP 网络 I/O、握手无超时（已修） | `Registry::create`/`update` 原来在 `self.agents.write().await` 之后调 `build_entry`（连卡片 `mcp`、列工具），期间所有 A2A 请求在 `registry.entry()` 的读锁上排队，整个服务停摆；`McpServer::connect` 的 `initialize` 握手也不受 `timeout_secs` 约束。现先锁外构造 `AgentEntry`（锁外先看一眼冲突/不存在，拿写锁后按最新状态重判），锁内只做落库与内存替换；握手用 `tokio::time::timeout` 跟随 `McpConfig::timeout()`（不填或 `0` 仍不限） | 已修；单测 `建卡时连_mcp_不占全局写锁`、`握手跟随配置超时` |
+| 改/删卡片的会话互斥与取消登记（已修） | 会话互斥表与取消句柄原来挂在 `InferExecutor` 上，改/删卡片重建执行器会丢：旧任务在跑时同（主体、智能体、contextId）的第二个任务会被放进来并发写同一份会话日志，`CancelTask` 也找不到旧任务。现移入跨卡片共享的 `Shared`（统一用 `Shared::new(store, terminal_task_limit)` 构造），新卡片的执行器仍按主体校验取消并看到旧任务占着的会话 | 已修；单测 `改卡片后会话互斥与取消登记仍然生效`。旧任务记录仍在旧 handler 的任务存储里，新 handler 看不到（`GetTask` 仍 404，已接受） |
+| 任务 panic 时归属/谱系滞留（已修） | `task_owners`/`lineage` 靠终态记录回收清理；`run_task` panic 时任务记录停在非终态，登记永不回收。`TaskGuard` 现在持有 `Arc<Shared>`：正常返回（含错误返回）标 `terminal`，析构只清取消句柄；非终态（panic 兑底）时同时清掉本任务的 `task_owners`/`lineage` | 已修；单测 `非终态守卫析构时清理归属与谱系` |
+| 外层转发路径二次解码（已修） | `dispatch` 原来用 axum `Path` 已解码的 `rest` 重拼内层 URI，`%2F` 会变成路径分隔符、`%20` 让 URI 解析失败返回 400。现从原始 `uri.path()` 切掉 `/agents/{id}` 前缀，保留原始百分号编码转给内层路由 | 已修；集成测试 `转发时保留路径里的百分号编码` |
 | `allow_self` 自调用（已修） | 自调用工具经本机 UDS 回连 infer，连接方 uid 即 `iris-infer` 自身；执行器按「内部调用」放行（可引用任意存在的父任务），子任务继承父任务主体，也能读取/取消这些任务（`crates/infer/src/executor.rs`） | 已修；集成测试 `自调用子任务继承父任务主体` 覆盖。边界：同 uid 的本机客户端都在该信任圈内（与现有「同 uid 即同信」一致） |
 | `infer.db` / 已有文件权限不重写 | `SessionStore::open` 只对新建文件收紧（、目录新建时 0700），已有文件/目录不改；若之前被放宽，后续不会自动纠正 | 上机用 `ls -l` 核对；运维责任 |
 | boxes 工作目录内的文件默认 0644 | 工作目录自身 0700 挡住同机其他用户遍历，但通过工具创建的目录/文件是 0755/0644（受 umask 再收紧），若目录权限被改宽则内容可读；`fs_edit` 保留原文件 mode（`boxes/src/fs.rs:699`） | 单用户假设下影响有限；多用户场景需重新评估 |
@@ -134,9 +138,9 @@
 
 - `bash scripts/verify.sh`：六步仓库门禁（`cargo test --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo fmt --check`、`python3 -m unittest discover -s irisos/tests -v`、`bash -n irisos/provision.sh`、`python3 irisos/render-config.py --config irisos.example.toml --check`）；`nix flake check` 复用同一份离线步骤加 `rustfmt --check`。
 - `cargo test -p e2e`：四个跨服务场景（`skill_mcp`/`khala_mcp`/`http_cards`/`irish_shell`，真实 UDS/TCP 服务 + rig 脚本化 mock 模型）；其中 `http_cards` 覆盖真实 TCP 上的卡片 CRUD、鉴权、两个 token 主体会话隔离；`irish_shell` 覆盖 `::` 全链路（infer 经 UDS MCP 调 irish 本机 `shell` 工具）。
-- `python3 -m unittest discover -s irisos/tests -v`：44 项（`test_render_config.py` 22 + `test_deploy_files.py` 6 + `test_vm_verify.py` 10 + `test_bootc_verify.py` 4），覆盖渲染器校验、`--strip-secrets`、幂等与残留清理、S-2/S-3/S-4、单元加固、Containerfile digest、验证机脚本静态检查。
+- `python3 -m unittest discover -s irisos/tests -v`：46 项（`test_render_config.py` 25 + `test_deploy_files.py` 7 + `test_vm_verify.py` 10 + `test_bootc_verify.py` 4），覆盖渲染器校验、`--strip-secrets`、幂等与残留清理、S-2/S-3/S-4、单元加固、Containerfile digest、验证机脚本静态检查。
 - `bash -n irisos/provision.sh`；端到端验证机入口 `irisos/vm-verify/`（纯 qemu：`stage.sh` → `serve.py` → `launch.sh`，报告 `irisos/dist/report.log`）覆盖 provision、四服务、UDS/对外 HTTP A2A、卡片 CRUD 与 `irish -c`/`-p`（此前手工 VM 冒烟结果见 `docs/audit/current-version.md` 第六节）。
-- 相关单测覆盖：core 套接字权限/会话库权限、boxes 租户授权与标签校验、khala 节点作用域与打码、skill 根级 symlink 与写入、irish 本机 MCP 权限与回退提示、infer 主体隔离/脱敏/常量时间比较、卡片 `mcp` 建卡与 400、REST `message:send`。
+- 相关单测覆盖：core 套接字权限/会话库权限、MCP 握手/列工具超时、boxes 租户授权与标签校验、khala 节点作用域与打码、skill 根级 symlink 与写入、irish 本机 MCP 权限与回退提示、infer 主体隔离/脱敏/常量时间比较、卡片 `mcp` 建卡与 400、建卡不占全局写锁、跨卡片版本会话互斥与取消登记、REST `message:send`、转发保留百分号编码。
 - 文档依据：`docs/audit/current-version.md`（审计与修复记录）、`docs/plan/final-state.md`（终态与未闭合点）、`docs/guide/infer.md`、`irisos/README.md` §11。
 
 未覆盖（不能声称已验证）：

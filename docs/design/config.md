@@ -117,6 +117,9 @@ infer 默认只提供本机 Unix 域套接字入口（`http://localhost` 卡片�
   同样拒绝 `command`/`args`/`env`/`cwd`、要求 `url` 或 `socket`），因为它们会写进镜像里的
   `irisos.toml` 与 systemd drop-in；需要凭据的 MCP 由调用方在请求 metadata 的
   `iris.mcp` 里按请求提供，或运行时经对外 HTTP 的 `/cards` 写进 `cards.db`。
+  同一处校验也按 `McpConfig`（`deny_unknown_fields`）对齐字段与类型：未知字段、
+  `transport` 不是 `http`、`prefix_tools` 不是布尔、`timeout_secs` 不是非负整数或 `null`、
+  `name`/`url`/`socket` 不是字符串都直接报错，不把运行期才会暴露的解析失败推到启动时。
 - **不设白名单、不做入口形状限制**：任何可达的 HTTP MCP 服务都可以作为工具来源；
   本机服务（boxes/skill/khala/irish）各自在自己的 UDS 上提供 Streamable HTTP MCP。
   安全边界：能连上 infer 任一入口的调用方就等同于 `iris-infer` 进程本身，可以以它的
@@ -205,8 +208,9 @@ infer 默认只提供本机 Unix 域套接字入口（`http://localhost` 卡片�
 | `IRIS_BOXES__SHELL__DEFAULT_TIMEOUT_SECS` | 前台默认超时（秒，子表 `[shell]`，0 表示不限） | `0` |
 | `IRIS_BOXES__TENANTS` | 租户授权，JSON：`{"iris":{"uids":[1000,999]}}`（租户 id 规则见下） | `{}` |
 
-`IRIS_BOXES__TENANTS` 的租户 id 按 `crates/boxes` 的规则校验：非空、首字符是 ASCII
-字母或数字、其余只允许 ASCII 字母、数字、`_` 和 `-`（拒绝 `.`、`/`、空白）。
+`IRIS_BOXES__TENANTS` 的租户 id 按 `crates/boxes` 的规则校验：非空、最长 64 个字符（与
+`crates/boxes/src/tenant.rs` 的 `MAX_TENANT_LEN` 一致）、首字符是 ASCII 字母或数字、
+其余只允许 ASCII 字母、数字、`_` 和 `-`（拒绝 `.`、`/`、空白）。
 `uids` 非空时完全按列表校验；未列出或 `uids` 为空的租户只允许守护进程自身 uid。
 注意：boxes 自身的默认值是 `{}`，但 **省略 `[boxes.tenants]` 时
 `irisos/render-config.py` 会注入默认租户 `{<primary_user>:{"uids":[primary,infer]}}`**
@@ -242,9 +246,10 @@ infer 默认只提供本机 Unix 域套接字入口（`http://localhost` 卡片�
   覆盖。`IRIS_BOXES__TENANTS` 的 `uids` 与 `boxes.podman_socket` 的 `${primary_uid}`
   按本机实际 uid 渲染；`uids` 可写数字（必须是 u32 范围内的非负整数）或符号
   `"root"` / `"primary"` / `"breakglass"` / `"infer"`。
-- 渲染器在校验阶段拒绝：非法租户 id（规则同 boxes）、负数/超 u32 的 uid、命名 provider
-  名字不在 `[a-z0-9_-]+` 或含 `__`、`providers.*.api_key`、`infer.default_mcp` 的
-  `authorization` / `headers`、`command`/`args`/`env`/`cwd`（stdio）或缺 `url`、
+- 渲染器在校验阶段拒绝：非法租户 id（规则同 boxes，含 64 字符上限）、负数/超 u32 的 uid、命名 provider
+  名字不在 `[a-z0-9_-]+` 或含 `__`、`providers.*.api_key`、`infer.default_mcp` 与卡片 `mcp` 的
+  `authorization` / `headers`、`command`/`args`/`env`/`cwd`（stdio）、缺 `url` 与 `socket`、
+  `McpConfig` 之外的未知字段与类型不符的 `transport`/`prefix_tools`/`timeout_secs`/`name`、
   `infer.agents[*]` 里 `InferAgent` 之外的字段。`[boxes.tenants]` 省略时注入默认租户
   `{<primary_user>:{"uids":[primary,infer]}}`（与 boxes 自身默认 `{}` 不同）；
   空表 `[boxes.tenants]` 表示 `{}`。某个服务没有任何环境变量时，它对应的

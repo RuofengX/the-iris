@@ -103,6 +103,18 @@ pub struct SkillFile {
     pub digest: String,
 }
 
+/// 技能目录下的一个目录（含技能目录自身，路径为空串）。
+///
+/// 只记 mtime，用于刷新判定：子目录内新增/删除/改名文件会改子目录 mtime，
+/// 但不动技能根目录 mtime。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillDir {
+    /// 相对技能目录的路径，使用 `/` 分隔；空串表示技能目录自身。
+    pub path: String,
+    /// 修改时间（Unix 纪元起的纳秒）。
+    pub mtime_ns: i64,
+}
+
 /// 一个已索引技能的完整记录。正文不存入数据库，读取时直接读磁盘。
 #[derive(Debug, Clone)]
 pub struct SkillRecord {

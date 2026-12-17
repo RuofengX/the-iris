@@ -967,6 +967,144 @@ async fn 外部修改通过_mtime_刷新索引() {
     );
 }
 
+fn support_file<'a>(loaded: &'a Value, path: &str) -> &'a Value {
+    loaded["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|file| file["path"] == path)
+        .unwrap_or_else(|| panic!("skill_load 的文件清单里没有 {path}"))
+}
+
+#[tokio::test]
+async fn 原地修改支持文件时索引摘要与大小会刷新() {
+    let tmp = TempDir::new("support-refresh");
+    let agents = tmp.0.join("agents");
+    write_simple_skill(&agents, "doc", "doc", "带支持文件");
+    fs::create_dir_all(agents.join("doc/references")).unwrap();
+    fs::write(agents.join("doc/references/a.md"), "旧内容\n").unwrap();
+    let lib = make_library(config(vec![root("agents", &agents, true, false)], 50)).await;
+
+    let loaded = call_value(&lib, "skill_load", json!({"name": "doc"})).await;
+    let before = support_file(&loaded, "references/a.md").clone();
+    let file_uri = before["uri"].as_str().unwrap().to_string();
+
+    // 不走写入 API，直接原地改支持文件内容：不动 SKILL.md，也不增删文件。
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    fs::write(agents.join("doc/references/a.md"), "新内容更长一些\n").unwrap();
+
+    let loaded = call_value(&lib, "skill_load", json!({"name": "doc"})).await;
+    let after = support_file(&loaded, "references/a.md");
+    let read = call_value(
+        &lib,
+        "skill_read",
+        json!({"uri": file_uri, "path": "references/a.md"}),
+    )
+    .await;
+    assert_ne!(
+        after["digest"], before["digest"],
+        "支持文件改动后索引摘要要刷新"
+    );
+    assert_ne!(
+        after["size"], before["size"],
+        "支持文件改动后索引大小要刷新"
+    );
+    assert_eq!(
+        after["digest"], read["digest"],
+        "索引摘要要与 skill_read 一致"
+    );
+    assert_eq!(after["size"], read["size"], "索引大小要与 skill_read 一致");
+
+    // 直接删掉支持文件：references 目录 mtime 变了、技能目录 mtime 没变，
+    // 索引仍要重扫并移除该条目。
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    fs::remove_file(agents.join("doc/references/a.md")).unwrap();
+    let loaded = call_value(&lib, "skill_load", json!({"name": "doc"})).await;
+    assert!(
+        loaded["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|file| file["path"] != "references/a.md"),
+        "已删除的支持文件不应再出现在索引里"
+    );
+}
+
+#[tokio::test]
+async fn 子目录内新增与删除文件时索引会刷新() {
+    let tmp = TempDir::new("subdir-refresh");
+    let agents = tmp.0.join("agents");
+    write_simple_skill(&agents, "docs", "docs", "带子目录");
+    fs::create_dir_all(agents.join("docs/references")).unwrap();
+    fs::write(agents.join("docs/references/a.md"), "已有文件\n").unwrap();
+    let lib = make_library(config(vec![root("agents", &agents, true, false)], 50)).await;
+
+    let loaded = call_value(&lib, "skill_load", json!({"name": "docs"})).await;
+    assert_eq!(
+        support_file(&loaded, "references/a.md")["path"],
+        "references/a.md"
+    );
+    assert!(
+        loaded["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|file| file["path"] != "references/b.md"),
+        "索引里一开始没有 references/b.md"
+    );
+
+    // 直接在子目录里新增文件：技能目录 mtime 不变，只有 references 的 mtime 变。
+    let skill_dir_mtime = fs::metadata(agents.join("docs"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    fs::write(agents.join("docs/references/b.md"), "新增文件\n").unwrap();
+    assert_eq!(
+        fs::metadata(agents.join("docs"))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        skill_dir_mtime,
+        "新增子目录内文件不应改技能目录 mtime"
+    );
+
+    let loaded = call_value(&lib, "skill_load", json!({"name": "docs"})).await;
+    let added = support_file(&loaded, "references/b.md");
+    let added_uri = added["uri"].as_str().unwrap().to_string();
+    let read = call_value(
+        &lib,
+        "skill_read",
+        json!({"uri": added_uri, "path": "references/b.md"}),
+    )
+    .await;
+    assert_eq!(
+        added["digest"], read["digest"],
+        "新文件的索引摘要要与 skill_read 一致"
+    );
+    assert_eq!(
+        added["size"], read["size"],
+        "新文件的索引大小要与 skill_read 一致"
+    );
+
+    // 再删掉子目录里的文件，同样要重扫出来。
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    fs::remove_file(agents.join("docs/references/a.md")).unwrap();
+    let loaded = call_value(&lib, "skill_load", json!({"name": "docs"})).await;
+    assert!(
+        loaded["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|file| file["path"] != "references/a.md"),
+        "已删除的子目录文件不应再出现在索引里"
+    );
+    assert_eq!(
+        support_file(&loaded, "references/b.md")["path"],
+        "references/b.md"
+    );
+}
+
 #[tokio::test]
 async fn 根级_symlink_越界不暴露技能元数据() {
     let tmp = TempDir::new("symlink-scope");

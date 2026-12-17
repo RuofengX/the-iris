@@ -1,7 +1,7 @@
 //! SQLite 索引层。
 //!
 //! 数据库只存元数据：根配置、技能记录、文件清单（路径/大小/摘要/mtime）、
-//! 诊断；不存 `SKILL.md` 正文，读取内容时直接读磁盘原文件（零拷贝）。
+//! 目录 mtime、诊断；不存 `SKILL.md` 正文，读取内容时直接读磁盘原文件（零拷贝）。
 
 use std::path::PathBuf;
 
@@ -9,7 +9,7 @@ use rmcp::model::SkillFrontmatter;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Serialize;
 
-use crate::model::{Diagnostic, RootRow, Severity, SkillFile, SkillRecord};
+use crate::model::{Diagnostic, RootRow, Severity, SkillDir, SkillFile, SkillRecord};
 use crate::scanner::{ScanOutput, ScannedSkill};
 
 const SKILL_COLUMNS: &str = "id, root_alias, root_index, root_priority, writable, \
@@ -65,6 +65,12 @@ CREATE TABLE IF NOT EXISTS skill_files (
     digest TEXT NOT NULL,
     PRIMARY KEY (skill_id, path)
 );
+CREATE TABLE IF NOT EXISTS skill_dirs (
+    skill_id INTEGER NOT NULL REFERENCES skills(id) ON DELETE CASCADE,
+    path TEXT NOT NULL,
+    mtime_ns INTEGER NOT NULL,
+    PRIMARY KEY (skill_id, path)
+);
 CREATE TABLE IF NOT EXISTS diagnostics (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     root_alias TEXT,
@@ -86,6 +92,7 @@ fn json_text<T: Serialize>(value: &T) -> rusqlite::Result<String> {
 pub fn save_scan(conn: &mut Connection, output: &ScanOutput) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
     tx.execute("DELETE FROM skill_files", [])?;
+    tx.execute("DELETE FROM skill_dirs", [])?;
     tx.execute("DELETE FROM skills", [])?;
     tx.execute("DELETE FROM diagnostics", [])?;
     tx.execute("DELETE FROM roots", [])?;
@@ -168,6 +175,12 @@ fn insert_skill(conn: &Connection, skill: &ScannedSkill) -> rusqlite::Result<i64
             params![id, file.path, file.size as i64, file.mtime_ns, file.digest],
         )?;
     }
+    for dir in &skill.dirs {
+        conn.execute(
+            "INSERT INTO skill_dirs (skill_id, path, mtime_ns) VALUES (?1, ?2, ?3)",
+            params![id, dir.path, dir.mtime_ns],
+        )?;
+    }
     Ok(id)
 }
 
@@ -183,6 +196,7 @@ pub fn replace_skill(conn: &mut Connection, skill: &ScannedSkill) -> rusqlite::R
         .optional()?;
     if let Some(id) = old_id {
         tx.execute("DELETE FROM skill_files WHERE skill_id = ?1", params![id])?;
+        tx.execute("DELETE FROM skill_dirs WHERE skill_id = ?1", params![id])?;
         tx.execute("DELETE FROM skills WHERE id = ?1", params![id])?;
     }
     insert_skill(&tx, skill)?;
@@ -205,6 +219,7 @@ pub fn delete_skill_by_location(
     };
     for id in &ids {
         tx.execute("DELETE FROM skill_files WHERE skill_id = ?1", params![id])?;
+        tx.execute("DELETE FROM skill_dirs WHERE skill_id = ?1", params![id])?;
         tx.execute("DELETE FROM skills WHERE id = ?1", params![id])?;
     }
     tx.commit()?;
@@ -228,6 +243,7 @@ pub fn delete_skill_tree(
     };
     for id in &ids {
         tx.execute("DELETE FROM skill_files WHERE skill_id = ?1", params![id])?;
+        tx.execute("DELETE FROM skill_dirs WHERE skill_id = ?1", params![id])?;
         tx.execute("DELETE FROM skills WHERE id = ?1", params![id])?;
     }
     tx.commit()?;
@@ -354,6 +370,19 @@ pub fn load_files(conn: &Connection, skill_id: i64) -> rusqlite::Result<Vec<Skil
     load_files_for(conn, skill_id)
 }
 
+/// 读取某个技能已记录的目录 mtime 清单。
+pub fn load_dirs_for(conn: &Connection, skill_id: i64) -> rusqlite::Result<Vec<SkillDir>> {
+    let mut stmt =
+        conn.prepare("SELECT path, mtime_ns FROM skill_dirs WHERE skill_id = ?1 ORDER BY path")?;
+    let rows = stmt.query_map(params![skill_id], |row| {
+        Ok(SkillDir {
+            path: row.get(0)?,
+            mtime_ns: row.get(1)?,
+        })
+    })?;
+    rows.collect()
+}
+
 /// 读取根元数据。
 pub fn load_roots(conn: &Connection) -> rusqlite::Result<Vec<RootRow>> {
     let mut stmt = conn.prepare(
@@ -409,6 +438,9 @@ pub fn uri_conflict(conn: &Connection, base_uri: &str) -> rusqlite::Result<Optio
 }
 
 /// 刷新时用于判断是否变化的技能定位信息。
+///
+/// `files` 是该技能已索引的文件清单，刷新检查用其中的 `(path, size, mtime_ns)`
+/// 判断支持文件是否被原地修改，不重算摘要。
 #[derive(Debug, Clone)]
 pub struct SkillStaleInfo {
     pub id: i64,
@@ -419,6 +451,9 @@ pub struct SkillStaleInfo {
     pub mtime_ns: i64,
     pub size: u64,
     pub dir_mtime_ns: i64,
+    pub files: Vec<SkillFile>,
+    /// 已记录的目录及 mtime；为空表示旧库还没补录，需要重扫一次。
+    pub dirs: Vec<SkillDir>,
 }
 
 /// 读取所有技能定位信息（供 mtime 刷新检查）。
@@ -438,7 +473,14 @@ pub fn load_skill_stale_infos(conn: &Connection) -> rusqlite::Result<Vec<SkillSt
             mtime_ns: row.get(5)?,
             size: row.get::<_, i64>(6)? as u64,
             dir_mtime_ns: row.get(7)?,
+            files: Vec::new(),
+            dirs: Vec::new(),
         })
     })?;
-    rows.collect()
+    let mut infos = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    for info in &mut infos {
+        info.files = load_files_for(conn, info.id)?;
+        info.dirs = load_dirs_for(conn, info.id)?;
+    }
+    Ok(infos)
 }

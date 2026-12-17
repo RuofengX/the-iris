@@ -12,8 +12,8 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 
 use a2a::{Message, Part, Role};
 use axum::Router;
@@ -164,12 +164,7 @@ pub async fn open_registry(
     let store = SessionStore::open(dir.join("infer.db"))
         .await
         .expect("打开会话库失败");
-    let shared = Arc::new(Shared {
-        store,
-        lineage: Mutex::new(HashMap::new()),
-        task_owners: Mutex::new(HashMap::new()),
-        terminal_task_limit: Some(256),
-    });
+    let shared = Arc::new(Shared::new(store, Some(256)));
     let factory: ModelFactory = Arc::new(move |_reference: &str| Ok(model.clone()));
     let registry = Registry::open(RegistryOptions {
         store_path: dir.join("cards.db"),

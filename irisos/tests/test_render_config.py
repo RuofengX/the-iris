@@ -238,6 +238,97 @@ class RenderConfigTests(unittest.TestCase):
             "/run/iris/sockets/boxes.sock",
         )
 
+    def test_mcp_条目字段与类型对齐_mcpconfig(self) -> None:
+        # infer 启动时用 McpConfig（deny_unknown_fields）反序列化这些条目；
+        # 渲染器写错字段名或类型会让 infer 启动直接失败。
+        def render_default_mcp(entry):
+            return RENDER.render_env(
+                {"infer": {"default_mcp": [entry]}}, self.uids, "iris"
+            )
+
+        good = {
+            "name": "boxes",
+            "transport": "http",
+            "url": "http://localhost/tenants/iris/mcp",
+            "socket": "/run/iris/sockets/boxes.sock",
+            "prefix_tools": True,
+            "timeout_secs": 30,
+        }
+        envs = render_default_mcp(good)
+        self.assertEqual(envs["infer"]["IRIS_INFER__DEFAULT_MCP"], [good])
+        # timeout_secs = 0 / null 都不设超时，也是合法值。
+        for timeout in (0, None):
+            with self.subTest(timeout=timeout):
+                render_default_mcp(
+                    {"name": "m", "url": "http://localhost/mcp", "timeout_secs": timeout}
+                )
+
+        bad_entries = (
+            # 字段名写错：prefix 不是 McpConfig 字段。
+            {"name": "m", "url": "http://localhost/mcp", "prefix": True},
+            # 只有 http 一种 transport。
+            {"name": "m", "url": "http://localhost/mcp", "transport": "stdio"},
+            # timeout_secs 是 Option<u64>：字符串与负数、bool 都不行。
+            {"name": "m", "url": "http://localhost/mcp", "timeout_secs": "30"},
+            {"name": "m", "url": "http://localhost/mcp", "timeout_secs": -1},
+            {"name": "m", "url": "http://localhost/mcp", "timeout_secs": True},
+            # prefix_tools 是 bool。
+            {"name": "m", "url": "http://localhost/mcp", "prefix_tools": "true"},
+            # name / url / socket 是字符串。
+            {"name": 1, "url": "http://localhost/mcp"},
+            {"name": "m", "url": 8080},
+            {"name": "m", "socket": 1},
+        )
+        for bad in bad_entries:
+            with self.subTest(bad=bad):
+                with self.assertRaises(RENDER.ConfigError):
+                    render_default_mcp(bad)
+
+        # 卡片 mcp 共用同一份校验：未知字段同样拒绝。
+        with self.assertRaises(RENDER.ConfigError):
+            RENDER.render_env(
+                {
+                    "infer": {
+                        "agents": [
+                            {
+                                "id": "iris",
+                                "name": "Iris",
+                                "mcp": [
+                                    {
+                                        "name": "m",
+                                        "url": "http://localhost/mcp",
+                                        "transport": "stdio",
+                                    }
+                                ],
+                            }
+                        ]
+                    }
+                },
+                self.uids,
+                "iris",
+            )
+
+    def test_租户_id_长度上限与_boxes_一致(self) -> None:
+        # 与 crates/boxes/src/tenant.rs 的 MAX_TENANT_LEN 对齐：超长租户 id 会让
+        # iris-boxes.service 启动失败。
+        ok = "a" + "b" * 63
+        self.assertEqual(len(ok), 64)
+        envs = RENDER.render_env(
+            {"boxes": {"tenants": {ok: {"uids": [1001]}}}}, self.uids, "iris"
+        )
+        self.assertIn(ok, envs["boxes"]["IRIS_BOXES__TENANTS"])
+        too_long = "a" + "b" * 64
+        self.assertEqual(len(too_long), 65)
+        with self.assertRaises(RENDER.ConfigError):
+            RENDER.render_env(
+                {"boxes": {"tenants": {too_long: {"uids": [1001]}}}},
+                self.uids,
+                "iris",
+            )
+        # 省略 tenants 时的默认租户（主用户名）也受限。
+        with self.assertRaises(RENDER.ConfigError):
+            RENDER.render_env({"infer": {}}, self.uids, too_long)
+
     def test_带字面凭据的配置不会生成剥离副本(self) -> None:
         config = (
             "[infer]\n"

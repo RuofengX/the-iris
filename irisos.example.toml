@@ -68,7 +68,7 @@ default = true
 # 卡片自带的 MCP 服务器（McpConfig 数组，默认空）。建卡时连接并列出工具，
 # 连不上会让建卡失败（对外 HTTP 的 /cards 返回 400）。只允许 HTTP MCP，
 # 需要 url 或 socket；不能写 authorization/headers（同 default_mcp，会在
-# 校骑处直接拒绝，因为它们会烤进镜像与 drop-in）。
+# 校验处直接拒绝，因为它们会烤进镜像与 drop-in）。
 # [[infer.agents.mcp]]
 # name = "boxes"
 # url = "http://localhost/tenants/iris/mcp"

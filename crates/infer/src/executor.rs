@@ -13,12 +13,15 @@
 //!   任务记录同寿命（[`SanitizingTaskStore`] 在内层存储回收记录时一起清）。官方
 //!   `RequestAuthorizer`（[`authorize_task`]）把跨主体的 `GetTask` / `CancelTask` /
 //!   `SubscribeToTask` 一律按「任务不存在」拒掉，不会先把别人的任务改成已取消；
-//!   `ListTasks` 由 [`PrincipalScopedHandler`] 按主体过滤响应。
+//!   `ListTasks` 由 [`PrincipalScopedHandler`] 按主体过滤响应。`run_task` panic 时
+//!   任务记录停在非终态、不会被终态回收，[`TaskGuard`] 在析构里把该任务的归属与
+//!   谱系一起清掉；正常结束或错误返回的任务归属保留到终态记录回收。
 //! - 自调用（`allow_self`）：自调用工具走本机 UDS，连接方是 infer 自己的 uid。
 //!   执行器把这类「内部调用」单独放行：可以引用任何存在的父任务，子任务的主体继承
 //!   父任务主体（不继承调用者自己的 uid 主体），也可以读取/取消这些任务。只有
 //!   infer 进程自己（单进程）能在这个 uid 上出现，其他主体之间仍互不可见。
-//! - 同一个会话同时只跑一个任务，第二个请求直接拒绝。
+//! - 同一个会话同时只跑一个任务，第二个请求直接拒绝。会话互斥与取消登记挂在跨卡片
+//!   共享的 [`Shared`] 里，改/删卡片重建执行器不会丢掉在跑任务的互斥与取消句柄。
 //! - 子任务用新的 `contextId`；调用深度由服务端从请求 metadata 里的父任务 id
 //!   算，不信任调用方给的值，也不因为深度拒绝请求。父任务 id 必须存在；普通调用
 //!   还要求它属于同一主体，否则报 `invalid_params`。
@@ -109,6 +112,10 @@ pub struct AgentRuntime {
 }
 
 /// 各智能体共享的状态。
+///
+/// 跨卡片版本共享：改/删卡片会重建 `AgentEntry` 与 `InferExecutor`，但正在跑的
+/// 任务的会话互斥（[`Shared::sessions`]）与取消句柄（[`Shared::cancels`]）挂在这
+/// 里，不会随旧卡片丢弃。
 pub struct Shared {
     /// 会话存储。数据库是 infer 自己的。
     pub store: SessionStore,
@@ -121,9 +128,25 @@ pub struct Shared {
     pub task_owners: Mutex<HashMap<String, String>>,
     /// 每个（智能体）任务存储保留多少条终态任务；`None` 不回收。
     pub terminal_task_limit: Option<usize>,
+    /// 正在跑的会话键。
+    sessions: Mutex<HashSet<String>>,
+    /// 正在跑的任务的取消句柄，带它所属的主体。
+    cancels: Mutex<HashMap<String, CancelEntry>>,
 }
 
 impl Shared {
+    /// 建一份新的跨卡片共享状态：归属/谱系/会话互斥/取消登记都从空开始。
+    pub fn new(store: SessionStore, terminal_task_limit: Option<usize>) -> Self {
+        Self {
+            store,
+            lineage: Mutex::new(HashMap::new()),
+            task_owners: Mutex::new(HashMap::new()),
+            terminal_task_limit,
+            sessions: Mutex::new(HashSet::new()),
+            cancels: Mutex::new(HashMap::new()),
+        }
+    }
+
     /// 清掉一个任务在共享表里的登记（随终态任务记录一起回收时调用）。
     fn remove_task(&self, task_id: &str) {
         self.task_owners
@@ -147,15 +170,14 @@ impl Shared {
 }
 
 /// 一个智能体的 A2A 执行器。
+///
+/// 会话互斥与取消句柄都在 [`Shared`] 里：改/删卡片新建执行器不会丢掉在跑任务的
+/// 会话互斥与取消登记。
 pub struct InferExecutor {
     agent: Arc<AgentRuntime>,
     shared: Arc<Shared>,
     /// 基础工具：智能体默认 MCP 工具加自调用工具（如果开启）。
     tools: Vec<DynamicTool>,
-    /// 正在跑的会话键。
-    sessions: Arc<Mutex<HashSet<String>>>,
-    /// 正在跑的任务的取消句柄，带它所属的主体。
-    cancels: Arc<Mutex<HashMap<String, CancelEntry>>>,
 }
 
 /// 一个正在跑的任务的取消句柄与它所属的主体。
@@ -178,8 +200,6 @@ impl InferExecutor {
             agent,
             shared,
             tools,
-            sessions: Arc::new(Mutex::new(HashSet::new())),
-            cancels: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
@@ -194,7 +214,8 @@ impl AgentExecutor for InferExecutor {
         let cancel = Cancel::new();
         let task_id = ctx.task_id.clone();
         let principal = request_principal(&ctx.service_params);
-        self.cancels
+        self.shared
+            .cancels
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .insert(
@@ -204,29 +225,34 @@ impl AgentExecutor for InferExecutor {
                     cancel: cancel.clone(),
                 },
             );
-        // 生命周期守卫马上交给任务：早退、失败或 panic 都会清掉取消句柄。
+        // 生命周期守卫：早退、失败或 panic 都会清掉取消句柄；panic 时任务停在
+        // 非终态，还要把归属与谱系一起清掉（已终态的留给终态记录回收）。
+        let shared = Arc::clone(&self.shared);
         let guard = TaskGuard {
-            cancels: Arc::clone(&self.cancels),
+            shared: Arc::clone(&shared),
             task_id,
+            terminal: false,
         };
         let agent = Arc::clone(&self.agent);
-        let shared = Arc::clone(&self.shared);
         let base_tools = self.tools.clone();
-        let sessions = Arc::clone(&self.sessions);
-        let cancels = Arc::clone(&self.cancels);
         let error_sender = sender.clone();
         tokio::spawn(async move {
+            let mut guard = guard;
             let task = TaskInput {
                 agent,
                 shared,
                 base_tools,
-                sessions,
-                cancels,
                 cancel,
                 principal,
-                guard,
             };
-            if let Err(error) = run_task(task, ctx, sender).await {
+            let result = run_task(task, ctx, sender).await;
+            // 正常返回（含错误返回）说明任务会被 handler 收敛到终态或本就没登记，
+            // 归属与谱系留给终态记录回收；只有 panic 时 `terminal` 仍是 false，
+            // 由 `TaskGuard::drop` 兜底清掉。守卫在发送错误前显式析构，早退的
+            // 清理对调用方是可见的。
+            guard.mark_terminal();
+            drop(guard);
+            if let Err(error) = result {
                 let _ = error_sender.send(Err(error));
             }
         });
@@ -237,6 +263,7 @@ impl AgentExecutor for InferExecutor {
         let principal = request_principal(&ctx.service_params);
         let internal = is_self_principal(&principal);
         let cancel = self
+            .shared
             .cancels
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -254,13 +281,14 @@ impl AgentExecutor for InferExecutor {
 
 /// 会话占用守卫：离开作用域时释放会话键。
 struct SessionGuard {
-    sessions: Arc<Mutex<HashSet<String>>>,
+    shared: Arc<Shared>,
     key: String,
 }
 
 impl Drop for SessionGuard {
     fn drop(&mut self) {
-        self.sessions
+        self.shared
+            .sessions
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .remove(&self.key);
@@ -269,19 +297,33 @@ impl Drop for SessionGuard {
 
 /// 任务生命周期守卫：任务正常结束、早退、失败或 panic 时清掉本任务的取消句柄。
 ///
-/// 任务归属与谱系不在这里清：已结束的任务只要记录还在就要能按主体查到，所以它们
-/// 跟着 [`SanitizingTaskStore`] 里的终态记录回收一起清。
+/// 已进入终态登记（正常返回）的任务：归属与谱系不在这里清，已结束的任务只要记录
+/// 还在就要能按主体查到，所以它们跟着 [`SanitizingTaskStore`] 里的终态记录回收
+/// 一起清。`run_task` panic 时任务记录停在非终态、不会被终态回收，守卫在析构时
+/// 兜底把 `task_owners` 与 `lineage` 里的本任务条目一起清掉。
 struct TaskGuard {
-    cancels: Arc<Mutex<HashMap<String, CancelEntry>>>,
+    shared: Arc<Shared>,
     task_id: String,
+    /// 是否已进入过终态登记（正常返回后由外层标记；panic 时仍是 false）。
+    terminal: bool,
+}
+
+impl TaskGuard {
+    fn mark_terminal(&mut self) {
+        self.terminal = true;
+    }
 }
 
 impl Drop for TaskGuard {
     fn drop(&mut self) {
-        self.cancels
+        self.shared
+            .cancels
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .remove(&self.task_id);
+        if !self.terminal {
+            self.shared.remove_task(&self.task_id);
+        }
     }
 }
 
@@ -290,13 +332,10 @@ struct TaskInput {
     agent: Arc<AgentRuntime>,
     shared: Arc<Shared>,
     base_tools: Vec<DynamicTool>,
-    sessions: Arc<Mutex<HashSet<String>>>,
-    cancels: Arc<Mutex<HashMap<String, CancelEntry>>>,
     cancel: Cancel,
     /// 请求主体：会话键、父任务校验与任务归属都按它分。内部调用（自调用工具）
     /// 可能继承父任务主体，见 [`run_task`]。
     principal: String,
-    guard: TaskGuard,
 }
 
 async fn run_task(
@@ -308,14 +347,9 @@ async fn run_task(
         agent,
         shared,
         base_tools,
-        sessions,
-        cancels,
         cancel,
         principal,
-        guard,
     } = task;
-    // 守卫在函数开头就绑住：下面任何 `?` 早退都会先清理再返回。
-    let _guard = guard;
     let task_id = ctx.task_id.clone();
     let context_id = ctx.context_id.clone();
 
@@ -376,7 +410,8 @@ async fn run_task(
     };
     // 取消句柄登记时用的是调用方主体；最终归属（自调用可能继承父任务主体）
     // 算出来后同步过去，任务主体与内部调用都能取消它。
-    if let Some(entry) = cancels
+    if let Some(entry) = shared
+        .cancels
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .get_mut(&task_id)
@@ -384,9 +419,11 @@ async fn run_task(
         entry.owner = principal.clone();
     }
 
-    // 会话键包含主体与智能体：不同主体、不同智能体互不串会话。
+    // 会话键包含主体与智能体：不同主体、不同智能体互不串会话。互斥表在
+    // `Shared` 里，改/删卡片后新卡片仍能看到旧任务占着这个会话。
     let key = session_key(&principal, &agent.id, &context_id);
-    let acquired = sessions
+    let acquired = shared
+        .sessions
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .insert(key.clone());
@@ -396,7 +433,7 @@ async fn run_task(
         )));
     }
     let _session_guard = SessionGuard {
-        sessions: Arc::clone(&sessions),
+        shared: Arc::clone(&shared),
         key: key.clone(),
     };
 
@@ -559,13 +596,15 @@ async fn run_task(
 
     match &run.end {
         End::Answer | End::AlreadyAnswered => {
-            if !final_text.trim().is_empty() {
-                send(
-                    &sender,
-                    &cancel,
-                    final_artifact(&task_id, &context_id, final_text, &run.usage),
-                );
-            }
+            // 即使本轮答案为空也发一次空的 `final_artifact`（`append=false`）：
+            // 续接非终态任务时 `Task.artifacts` 可能还留着上一轮的 `response`，
+            // 不替换掉的话 `Assembly` 在 `Completed` 会优先取 artifact，把旧答案
+            // 当成本轮答案。
+            send(
+                &sender,
+                &cancel,
+                final_artifact(&task_id, &context_id, final_text, &run.usage),
+            );
             send(
                 &sender,
                 &cancel,
@@ -1015,6 +1054,9 @@ fn stop_reason_text(stop: &StopReason) -> String {
 pub(crate) struct SanitizingTaskStore<S> {
     inner: S,
     shared: Arc<Shared>,
+    /// 每个任务存储保留多少条终态任务；`None` 不回收。由建卡片处同一处取值
+    /// 同时传给内层 `InMemoryTaskStore` 与本包装器，两处不会漂移。
+    terminal_task_limit: Option<usize>,
     /// 已进入终态的 task id（按进入顺序）；`terminal_task_limit` 为 `None` 时不记。
     terminal: Mutex<TerminalQueue>,
 }
@@ -1028,17 +1070,18 @@ struct TerminalQueue {
 }
 
 impl<S> SanitizingTaskStore<S> {
-    pub(crate) fn new(inner: S, shared: Arc<Shared>) -> Self {
+    pub(crate) fn new(inner: S, shared: Arc<Shared>, terminal_task_limit: Option<usize>) -> Self {
         Self {
             inner,
             shared,
+            terminal_task_limit,
             terminal: Mutex::new(TerminalQueue::default()),
         }
     }
 
     /// 记一个任务进入终态；超过上限时把最早进入终态的任务登记一起回收。
     fn retire(&self, task_id: &str) {
-        let Some(limit) = self.shared.terminal_task_limit else {
+        let Some(limit) = self.terminal_task_limit else {
             return;
         };
         let mut terminal = self
@@ -1382,12 +1425,7 @@ mod tests {
         let store = SessionStore::open(dir.join("infer.db"))
             .await
             .expect("打开会话库");
-        Arc::new(Shared {
-            store,
-            lineage: Mutex::new(HashMap::new()),
-            task_owners: Mutex::new(HashMap::new()),
-            terminal_task_limit: Some(256),
-        })
+        Arc::new(Shared::new(store, Some(256)))
     }
 
     async fn shared() -> Arc<Shared> {
@@ -1562,7 +1600,7 @@ mod tests {
         let events = drain(executor.execute(context("t1", None, None))).await;
         assert!(events.iter().any(Result::is_err), "缺文本该报错");
         assert!(
-            executor.cancels.lock().unwrap().is_empty(),
+            shared.cancels.lock().unwrap().is_empty(),
             "早退不该泄漏取消句柄"
         );
         assert!(shared.task_owners.lock().unwrap().is_empty());
@@ -1578,7 +1616,7 @@ mod tests {
             events.iter().any(Result::is_err),
             "stdio MCP 应被拒绝，不该执行"
         );
-        assert!(executor.cancels.lock().unwrap().is_empty());
+        assert!(shared.cancels.lock().unwrap().is_empty());
         assert_eq!(shared.task_owner("t2").as_deref(), Some(NO_PRINCIPAL));
         assert!(shared.lineage.lock().unwrap().contains_key("t2"));
     }
@@ -1593,7 +1631,7 @@ mod tests {
             "正常任务不该出错: {}",
             events.iter().filter(|event| event.is_err()).count()
         );
-        assert!(executor.cancels.lock().unwrap().is_empty());
+        assert!(shared.cancels.lock().unwrap().is_empty());
         assert_eq!(shared.task_owner("t3").as_deref(), Some(NO_PRINCIPAL));
         assert!(shared.lineage.lock().unwrap().contains_key("t3"));
     }
@@ -1610,7 +1648,7 @@ mod tests {
         let stream = executor.execute(context("t-window", Some("在吗"), None));
         // 拿到流就丢掉：就是取消窗口里 a2a-server 丢掉执行流的形状。
         drop(stream);
-        wait_until(|| executor.cancels.lock().unwrap().is_empty()).await;
+        wait_until(|| shared.cancels.lock().unwrap().is_empty()).await;
 
         let key = session_key(NO_PRINCIPAL, AGENT, "ctx-t-window");
         let stored = shared.store.load(&key).await.expect("读回上下文");
@@ -1664,7 +1702,7 @@ mod tests {
             !text_of(&events).contains("不应到达"),
             "取消后不该再请求模型: {events:?}"
         );
-        assert!(executor.cancels.lock().unwrap().is_empty());
+        assert!(shared.cancels.lock().unwrap().is_empty());
     }
 
     /// 选工具（连按请求 MCP）也会被取消收手，而且不把会话键占住。
@@ -1695,9 +1733,9 @@ mod tests {
             .expect("取消该让建连阶段立刻收手");
         let events = ok_events(events);
         assert_eq!(state_of(&events), Some(TaskState::Canceled));
-        assert!(executor.cancels.lock().unwrap().is_empty());
+        assert!(shared.cancels.lock().unwrap().is_empty());
         assert!(
-            executor.sessions.lock().unwrap().is_empty(),
+            shared.sessions.lock().unwrap().is_empty(),
             "取消后不该占着会话键"
         );
 
@@ -1725,7 +1763,7 @@ mod tests {
         );
         let executor = InferExecutor::new(runtime, Arc::clone(&shared));
         let first = executor.execute(context_in("ctx-same", "t-1", Some("先跑"), None));
-        wait_until(|| !executor.sessions.lock().unwrap().is_empty()).await;
+        wait_until(|| !shared.sessions.lock().unwrap().is_empty()).await;
 
         let second = executor.execute(context_in("ctx-same", "t-2", Some("插队"), None));
         let events = drain(second).await;
@@ -1744,7 +1782,7 @@ mod tests {
             .await
             .expect("第一个任务该收手");
         assert_eq!(state_of(&ok_events(events)), Some(TaskState::Canceled));
-        wait_until(|| executor.sessions.lock().unwrap().is_empty()).await;
+        wait_until(|| shared.sessions.lock().unwrap().is_empty()).await;
     }
 
     /// 父任务校验：必须登记过且属于同一主体；深度按父任务递增。
@@ -1860,7 +1898,11 @@ mod tests {
 
         let raw = Arc::new(InMemoryTaskStore::new());
         let shared = shared().await;
-        let store = SanitizingTaskStore::new(Raw(Arc::clone(&raw)), Arc::clone(&shared));
+        let store = SanitizingTaskStore::new(
+            Raw(Arc::clone(&raw)),
+            Arc::clone(&shared),
+            shared.terminal_task_limit,
+        );
         let mut message = Message::new(a2a::Role::User, vec![Part::text("你好")]);
         message.metadata = Some(HashMap::from([
             ("authorization".to_string(), json!("Bearer secret")),
@@ -2043,7 +2085,7 @@ mod tests {
         let task_id = ctx.task_id.clone();
         let context_id = ctx.context_id.clone();
         let first = executor.execute(ctx);
-        wait_until(|| !executor.cancels.lock().unwrap().is_empty()).await;
+        wait_until(|| !shared.cancels.lock().unwrap().is_empty()).await;
 
         // 别的主体发的 CancelTask 不生效。
         let mut foreign = cancel_context(&context_id, &task_id);
@@ -2051,7 +2093,7 @@ mod tests {
             ServiceParams::from([(PRINCIPAL_HEADER.to_string(), vec!["uid:999".to_string()])]);
         let _ = drain(executor.cancel(foreign)).await;
         assert!(
-            executor
+            shared
                 .cancels
                 .lock()
                 .unwrap()
@@ -2078,15 +2120,11 @@ mod tests {
         let store = SessionStore::open(dir.join("infer.db"))
             .await
             .expect("打开会话库");
-        let shared = Arc::new(Shared {
-            store,
-            lineage: Mutex::new(HashMap::new()),
-            task_owners: Mutex::new(HashMap::new()),
-            terminal_task_limit: Some(2),
-        });
+        let shared = Arc::new(Shared::new(store, Some(2)));
         let tasks = SanitizingTaskStore::new(
             InMemoryTaskStore::new().with_terminal_task_limit(2),
             Arc::clone(&shared),
+            shared.terminal_task_limit,
         );
 
         let task = |id: &str, state: TaskState| Task {
@@ -2223,5 +2261,141 @@ mod tests {
                 .expect("读回")
                 .is_empty()
         );
+    }
+
+    /// 改/删卡片会重建执行器，但会话互斥与取消登记挂在 `Shared` 上，跨卡片版本
+    /// 继续生效。
+    #[tokio::test]
+    async fn 改卡片后会话互斥与取消登记仍然生效() {
+        let shared = shared().await;
+        let old_executor = InferExecutor::new(
+            runtime_with_tools(
+                vec![
+                    vec![
+                        MockStreamEvent::tool_call("call_1", "block", json!({})),
+                        MockStreamEvent::final_response(Usage::default()),
+                    ],
+                    turn("不该到达"),
+                ],
+                vec![blocking_tool("block")],
+            ),
+            Arc::clone(&shared),
+        );
+        let first = old_executor.execute(context_in("ctx-card", "t-old", Some("先跑"), None));
+        wait_until(|| !shared.sessions.lock().unwrap().is_empty()).await;
+
+        // 模拟改/删卡片后重建的新执行器。
+        let new_executor =
+            InferExecutor::new(runtime(vec![turn("新卡片不该插队")]), Arc::clone(&shared));
+        let second = new_executor.execute(context_in("ctx-card", "t-new", Some("插队"), None));
+        let events = drain(second).await;
+        assert!(
+            events.iter().any(|event| event
+                .as_ref()
+                .err()
+                .is_some_and(|error| error.message.contains("已有任务在运行"))),
+            "新卡片也要看到旧任务占着会话: {}",
+            events.len()
+        );
+
+        // 新卡片上的 CancelTask 仍能按任务 id 找到旧任务的取消句柄。
+        let _ = drain(new_executor.cancel(cancel_context("ctx-card", "t-old"))).await;
+        let events = tokio::time::timeout(Duration::from_secs(5), drain(first))
+            .await
+            .expect("旧任务该被新执行器取消");
+        assert_eq!(state_of(&ok_events(events)), Some(TaskState::Canceled));
+        wait_until(|| shared.sessions.lock().unwrap().is_empty()).await;
+    }
+
+    /// 续接非终态任务时，上一轮留在 `Task.artifacts` 里的 `response` 不能被当成
+    /// 这一轮答案：空答案也要发一次空的 `final_artifact` 把它替换掉。
+    #[tokio::test]
+    async fn 空答案也会替换上一轮残留的_response_artifact() {
+        let shared = shared().await;
+        let executor = InferExecutor::new(runtime(vec![turn("")]), Arc::clone(&shared));
+        let old = Artifact {
+            artifact_id: ARTIFACT_RESPONSE.to_string(),
+            name: None,
+            description: None,
+            parts: vec![Part::text("旧一轮答案")],
+            metadata: None,
+            extensions: None,
+        };
+        let mut ctx = context("t-empty", Some("再问一次"), None);
+        ctx.stored_task = Some(Task {
+            id: "t-empty".to_string(),
+            context_id: "ctx-t-empty".to_string(),
+            status: TaskStatus {
+                state: TaskState::Working,
+                message: None,
+                timestamp: None,
+            },
+            artifacts: Some(vec![old]),
+            history: None,
+            metadata: None,
+        });
+        let events = ok_events(drain(executor.execute(ctx)).await);
+        assert_eq!(state_of(&events), Some(TaskState::Completed));
+        let mut assembly = core::a2a::Assembly::default();
+        for event in &events {
+            assembly.apply(event);
+        }
+        assert_eq!(
+            assembly.current().text(),
+            "",
+            "空答案不能被上一轮残留的 artifact 顶替"
+        );
+    }
+
+    /// `TaskGuard` 在非终态（`run_task` panic 兑底）析构时清掉归属与谱系；
+    /// 已进入终态登记的只清取消句柄，归属与谱系留给终态记录回收。
+    #[tokio::test]
+    async fn 非终态守卫析构时清理归属与谱系() {
+        let shared = shared().await;
+        shared
+            .task_owners
+            .lock()
+            .unwrap()
+            .insert("t-panic".to_string(), NO_PRINCIPAL.to_string());
+        shared
+            .lineage
+            .lock()
+            .unwrap()
+            .insert("t-panic".to_string(), 0);
+        shared.cancels.lock().unwrap().insert(
+            "t-panic".to_string(),
+            CancelEntry {
+                owner: NO_PRINCIPAL.to_string(),
+                cancel: Cancel::new(),
+            },
+        );
+        drop(TaskGuard {
+            shared: Arc::clone(&shared),
+            task_id: "t-panic".to_string(),
+            terminal: false,
+        });
+        assert!(shared.task_owner("t-panic").is_none());
+        assert!(!shared.lineage.lock().unwrap().contains_key("t-panic"));
+        assert!(shared.cancels.lock().unwrap().is_empty());
+
+        shared
+            .task_owners
+            .lock()
+            .unwrap()
+            .insert("t-done".to_string(), NO_PRINCIPAL.to_string());
+        shared
+            .lineage
+            .lock()
+            .unwrap()
+            .insert("t-done".to_string(), 0);
+        let mut guard = TaskGuard {
+            shared: Arc::clone(&shared),
+            task_id: "t-done".to_string(),
+            terminal: false,
+        };
+        guard.mark_terminal();
+        drop(guard);
+        assert_eq!(shared.task_owner("t-done").as_deref(), Some(NO_PRINCIPAL));
+        assert!(shared.lineage.lock().unwrap().contains_key("t-done"));
     }
 }

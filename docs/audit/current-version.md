@@ -218,7 +218,7 @@
 - irish（部分已补）：`-c`/`-p`/脚本/非 TTY/登录壳/退出码有 CLI 自动化测试；
   `-p --local` 与 `::` 全链路已由 `crates/e2e/tests/irish_shell.rs` 覆盖（infer 经 UDS
   MCP 调真实 irish 本机 shell 工具）；**交互循环自动化仍无测试**。
-- irisos：`default_mcp` 凭据（已补）；第二批已补 `providers` 大小写/重名、`boxes.tenants` 非法值、uid 范围、`_systemd_quote` 的引号/换行/`\r`/C0 控制字符、`--check` 失败路径、`--strip-secrets` 往返、幂等与残留文件，并新增部署文件静态回归检查；卡片 `mcp` 与 `default_mcp` 共用一份校验（拒绝字面凭据、只允许 HTTP、需要 `url` 或 `socket`）；现共 44 项（`test_render_config.py` 22 + `test_bootc_verify.py` 4 + `test_deploy_files.py` 6 + `test_vm_verify.py` 10，含 `irisos/vm-verify` 的静态检查）。
+- irisos：`default_mcp` 凭据（已补）；第二批已补 `providers` 大小写/重名、`boxes.tenants` 非法值、uid 范围、`_systemd_quote` 的引号/换行/`\r`/C0 控制字符、`--check` 失败路径、`--strip-secrets` 往返、幂等与残留文件，并新增部署文件静态回归检查；卡片 `mcp` 与 `default_mcp` 共用一份校验（拒绝字面凭据、只允许 HTTP、需要 `url` 或 `socket`）；现共 46 项（`test_render_config.py` 25 + `test_bootc_verify.py` 4 + `test_deploy_files.py` 7 + `test_vm_verify.py` 10，含 `irisos/vm-verify` 的静态检查）。
 - 仓库级：`cargo test -p e2e` 四个跨服务场景（`skill_mcp`/`khala_mcp`/`http_cards`/
   `irish_shell`，真实 UDS/TCP 服务 + rig 脚本化 mock 模型）；`scripts/verify.sh` 一键
   门禁；`nix flake check` 的离线检查；`irisos/vm-verify` 纯 qemu 验证机。

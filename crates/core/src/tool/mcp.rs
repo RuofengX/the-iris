@@ -18,9 +18,10 @@
 //!
 //! # 超时与响应大小
 //!
-//! - 工具调用与列工具都跟随 [`McpConfig::timeout_secs`]；不填或填 `0` 都表示
-//!   不设上限（[`McpConfig::timeout`]）。列工具走 `McpConnection::list_tools`，
-//!   不继承 `rig-rmcp` 的 30 秒 `DEFAULT_MCP_REFRESH_TIMEOUT`。
+//! - 握手、列工具与工具调用都跟随 [`McpConfig::timeout_secs`]；不填或填 `0` 都
+//!   表示不设上限（[`McpConfig::timeout`]）。握手用 `tokio::time::timeout` 套住
+//!   `serve`；列工具走 `McpConnection::list_tools`，不继承 `rig-rmcp` 的 30 秒
+//!   `DEFAULT_MCP_REFRESH_TIMEOUT`。
 //! - HTTP 传输的响应体上限、SSE 单事件上限（上游默认各 16 MiB）与取消/回复控制
 //!   POST 的 5 秒上限沿用 `StreamableHttpClientTransportConfig` 的默认值：这些
 //!   是传输层单次响应的缓冲保护，不是上下文或 token 预算，也不限制推理轮数；
@@ -75,7 +76,7 @@ pub struct McpConfig {
     pub authorization: Option<String>,
     /// 工具名加 `<服务器名>__` 前缀，避免多个服务器撞名。
     pub prefix_tools: bool,
-    /// 单次调用上限，秒。不填或填 `0` 都表示不设超时。
+    /// 握手、列工具与单次工具调用的上限，秒。不填或填 `0` 都表示不设超时。
     pub timeout_secs: Option<u64>,
 }
 
@@ -150,7 +151,8 @@ impl McpConfig {
         self.transport == Transport::Http
     }
 
-    /// 生效的单次调用超时；不填或填 `0` 都归一化成 `None`（不设上限）。
+    /// 生效的超时（握手、列工具与工具调用共用）；不填或填 `0` 都归一化成
+    /// `None`（不设上限）。
     pub fn timeout(&self) -> Option<Duration> {
         timeout_from_secs(self.timeout_secs)
     }
@@ -209,6 +211,9 @@ pub struct McpServer {
 
 impl McpServer {
     /// 连接 HTTP MCP 端点并握手，拿到可用的服务器。
+    ///
+    /// 握手跟随 [`McpConfig::timeout_secs`]（复用 [`McpConfig::timeout`]），避免
+    /// 不回应握手请求的服务器把建卡或请求卡死；不填或 `0` 不限。
     pub async fn connect(config: McpConfig) -> Result<Self, McpError> {
         let name = server_name(&config);
         let timeout = config.timeout();
@@ -217,13 +222,23 @@ impl McpServer {
             http_client(&config)?,
             http_config(&config)?,
         );
-        let service = client
-            .serve(transport)
-            .await
-            .map_err(|error| McpError::Handshake {
+        let handshake = client.serve(transport);
+        let service = match timeout {
+            Some(limit) => tokio::time::timeout(limit, handshake)
+                .await
+                .map_err(|_| McpError::Handshake {
+                    server: name.clone(),
+                    message: format!("握手超过 {limit:?} 未完成"),
+                })?
+                .map_err(|error| McpError::Handshake {
+                    server: name.clone(),
+                    message: error.to_string(),
+                })?,
+            None => handshake.await.map_err(|error| McpError::Handshake {
                 server: name.clone(),
                 message: error.to_string(),
-            })?;
+            })?,
+        };
 
         Ok(Self {
             name,
@@ -940,5 +955,44 @@ mod tests {
         };
         let tools = mcp.tools(false).await.expect("未配置超时不应卡位");
         assert_eq!(tools.len(), 1);
+    }
+
+    /// 握手也跟随 `timeout_secs`：只接受连接、从不回应的服务器不能把 `connect`
+    /// 挂死；不填超时则保持不设上限的语义。
+    #[tokio::test]
+    async fn 握手跟随配置超时() {
+        // 只接受连接、从不回应的 HTTP 桩。
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stub = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        let config = McpConfig {
+            name: "silent".to_string(),
+            url: Some(format!("http://{addr}/mcp")),
+            timeout_secs: Some(1),
+            ..McpConfig::default()
+        };
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(Duration::from_secs(5), McpServer::connect(config))
+            .await
+            .expect("connect 应在超时内返回，不该挂死");
+        let error = match result {
+            Ok(_) => panic!("不回应握手的服务器应报错"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, McpError::Handshake { .. }),
+            "应报握手失败，实际: {error:?}"
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(900) && elapsed < Duration::from_secs(5),
+            "握手应在配置的 timeout_secs（约 1 秒）处收手，实际 {elapsed:?}"
+        );
+        stub.abort();
     }
 }

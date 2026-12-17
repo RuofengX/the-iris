@@ -30,9 +30,9 @@
 //! 只对外 HTTP 入口开放。建卡时卡片自带的 `mcp` 连不上或列工具失败会返回 400
 //! （[`CardError::Invalid`]，错误文案指明是卡片 `mcp` 的连接失败）。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::connect_info::Connected;
@@ -255,12 +255,7 @@ pub async fn build(config: &Config) -> Result<InferServer, InferError> {
     check_agents(&config.agents)?;
     let socket = config.socket_path();
     let store = SessionStore::open(config.db_path()).await?;
-    let shared = Arc::new(Shared {
-        store,
-        lineage: Mutex::new(HashMap::new()),
-        task_owners: Mutex::new(HashMap::new()),
-        terminal_task_limit: Some(TERMINAL_TASK_LIMIT),
-    });
+    let shared = Arc::new(Shared::new(store, Some(TERMINAL_TASK_LIMIT)));
     let tools = connect_default_mcp(config).await?;
 
     // 对外 HTTP 入口的 token 先读出来：配置不完整时不要在服务起来之后才发现。
@@ -498,7 +493,7 @@ fn inject_boxes(body: &[u8], mcp: &Value) -> Option<Vec<u8>> {
 /// 写成请求头，执行器从头的值算会话键、任务归属与取消权限（见 [`crate::executor`]）。
 async fn dispatch(
     State(registry): State<Arc<Registry>>,
-    AxumPath((id, rest)): AxumPath<(String, String)>,
+    AxumPath((id, _rest)): AxumPath<(String, String)>,
     request: Request<Body>,
 ) -> Response {
     let Some(entry) = registry.entry(&id).await else {
@@ -517,9 +512,22 @@ async fn dispatch(
     // 只清扩展不动请求头：官方绑定从请求头算 `ServiceParams`，所以刚写入的
     // `PRINCIPAL_HEADER`（以及它给 `RequestAuthorizer` 看的副本）仍然在内层。
     parts.extensions.clear();
-    let target = match parts.uri.query() {
-        Some(query) => format!("/{rest}?{query}"),
-        None => format!("/{rest}"),
+    // 不要用 axum `Path` 解码后的捕获重建内层 URI：`%2F` 已变成 `/`、`%20`
+    // 已变成空格（后者还会让 `Uri` 解析失败）。从原始 `uri.path()` 按路由结构
+    // 切掉 `/agents/<原始 id 段>` 前缀，内层拿到原样百分号编码的路径。`id` 的
+    // 合法字符集不含 `/` 与 `%`，所以解码后的 `id` 与原始段等价，不影响卡片查找。
+    // （axum 的 `Path<String>` 要求路由只有一个参数，本路由有 `id` 与 `*rest`
+    // 两个，所以仍用二元组接住，只用 `id`，忽略解码后的 `rest`。）
+    let target = {
+        let raw_path = parts.uri.path();
+        let inner = raw_path
+            .strip_prefix("/agents/")
+            .and_then(|after| after.split_once('/'))
+            .map_or_else(|| "/".to_string(), |(_id, rest)| format!("/{rest}"));
+        match parts.uri.query() {
+            Some(query) => format!("{inner}?{query}"),
+            None => inner,
+        }
     };
     let Ok(uri) = target.parse::<Uri>() else {
         return (StatusCode::BAD_REQUEST, "路径不合法").into_response();
@@ -818,8 +826,7 @@ mod tests {
         use crate::config::InferAgent;
         use crate::executor::Shared;
         use core::SessionStore;
-        use std::collections::HashMap;
-        use std::sync::{Arc, Mutex};
+        use std::sync::Arc;
 
         let dir = config_in("uds-principal");
         let turns = (0..2)
@@ -832,12 +839,7 @@ mod tests {
             .collect::<Vec<_>>();
         let model: DynModel<Completion> = MockCompletionModel::from_stream_turns(turns).into();
         let store = SessionStore::open(dir.db_path()).await.expect("打开会话库");
-        let shared = Arc::new(Shared {
-            store,
-            lineage: Mutex::new(HashMap::new()),
-            task_owners: Mutex::new(HashMap::new()),
-            terminal_task_limit: Some(256),
-        });
+        let shared = Arc::new(Shared::new(store, Some(256)));
         let registry = Registry::open(RegistryOptions {
             store_path: dir.cards_db_path(),
             seed: vec![InferAgent {

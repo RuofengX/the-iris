@@ -18,6 +18,7 @@ use bollard::models::ExecInspectResponse;
 use futures::StreamExt;
 use futures::channel::mpsc;
 use tokio::io::AsyncWrite;
+use tokio::sync::Semaphore;
 
 use super::{
     BackendError, ContainerBackend, ContainerInfo, ContainerSpec, ExecHandle, ImageAction,
@@ -107,6 +108,8 @@ struct MockState {
     start_attempts: usize,
     kill_calls: Vec<(String, String)>,
     plans: Vec<(String, MockPlan)>,
+    /// 下一次 `inspect_container` 的闸门：(已进入信号, 放行信号)。
+    inspect_gate: Option<(Arc<Semaphore>, Arc<Semaphore>)>,
 }
 
 /// 内存 mock 后端。
@@ -212,6 +215,15 @@ impl MockBackend {
     /// 添加脚本行为规则：脚本包含 `needle` 时使用 `plan`（后添加优先）。
     pub fn add_plan(&self, needle: &str, plan: MockPlan) {
         self.lock().plans.push((needle.to_string(), plan));
+    }
+
+    /// 让下一次 `inspect_container` 卡住，直到测试放行；用于制造与空闲回收的
+    /// 确定性竞态。返回（已进入信号, 放行信号）。
+    pub fn hang_next_inspect(&self) -> (Arc<Semaphore>, Arc<Semaphore>) {
+        let entered = Arc::new(Semaphore::new(0));
+        let release = Arc::new(Semaphore::new(0));
+        self.lock().inspect_gate = Some((Arc::clone(&entered), Arc::clone(&release)));
+        (entered, release)
     }
 
     /// 最近一次启动的 exec id。
@@ -400,6 +412,11 @@ impl ContainerBackend for MockBackend {
     }
 
     async fn inspect_container(&self, name: &str) -> Result<Option<ContainerInfo>, BackendError> {
+        let gate = self.lock().inspect_gate.take();
+        if let Some((entered, release)) = gate {
+            entered.add_permits(1);
+            let _ = release.acquire().await;
+        }
         Ok(self.lock().containers.get(name).cloned())
     }
 

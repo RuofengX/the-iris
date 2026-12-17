@@ -225,8 +225,13 @@ if [ -n "$PRIMARY_UID" ]; then
   pass "主用户 $PRIMARY_USER 存在（uid=$PRIMARY_UID）"
   check_eq "主用户 $PRIMARY_USER 登录 shell" /usr/bin/irish \
     "$(getent passwd "$PRIMARY_USER" | cut -d: -f7)"
-  check_eq "主用户 $PRIMARY_USER 属于 wheel 组" wheel \
-    "$(id -nG "$PRIMARY_USER" | tr ' ' '\n' | grep -x wheel || true)"
+  # 主用户进 wheel 是 to-qcow2.sh 注入的 fixture（provision.sh 只把 break-glass 用户
+  # 加进 wheel），所以这里只报 INFO：verify.sh 的 sudo -S 依赖它，但它不是产品验收标准。
+  if [ "$(id -nG "$PRIMARY_USER" 2>/dev/null | tr ' ' '\n' | grep -x wheel || true)" = wheel ]; then
+    info "主用户 $PRIMARY_USER 属于 wheel 组（to-qcow2.sh 注入的 fixture，verify.sh 的 sudo -S 依赖它）"
+  else
+    info "主用户 $PRIMARY_USER 不在 wheel 组（provision.sh 不管这个组；verify.sh 的 sudo -S 需要它）"
+  fi
 else
   fail "主用户 $PRIMARY_USER 不存在"
 fi

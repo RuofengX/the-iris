@@ -325,9 +325,13 @@ impl Service {
         state.clear_sessions();
         state.set_container(Some(info));
         state.touch();
-        self.register_state(&state);
+        // 慢路径跨越了异步等待，期间空闲回收可能已经把这个状态移出映射，
+        // 别的请求又建了新状态；返回映射里的那一个，调用方后续创建的会话
+        // 才会落在当前状态上。
+        let current = self.register_state(&state);
+        current.touch();
         drop(guard);
-        Ok(state)
+        Ok(current)
     }
 
     /// 缓存说运行中时再向后端确认一次；容器不在了、已停止或标签不符合当前
@@ -366,19 +370,54 @@ impl Service {
         }
     }
 
-    /// 确保租户状态仍在映射里（防止与空闲回收竞争后状态脱表）。
-    fn register_state(&self, state: &Arc<TenantState>) {
-        let mut map = self
+    /// 把刚确认的容器信息登记到租户映射里的当前状态，返回映射里的那个。
+    ///
+    /// 慢路径期间可能与空闲回收竞争：进入时拿到的状态被回收器移出映射，别的
+    /// 请求随后建了新状态。这时容器信息要落到映射里的新状态上，调用方也要
+    /// 改用它，否则本次调用后续创建的后台会话记在已脱表的旧状态上，后续
+    /// output/kill 找不到。映射里没有时才把传入的状态插回去。
+    fn register_state(&self, state: &Arc<TenantState>) -> Arc<TenantState> {
+        let existing = {
+            let mut map = self
+                .tenants
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            match map.get(state.tenant()) {
+                Some(existing) => Arc::clone(existing),
+                None => {
+                    map.insert(state.tenant().to_string(), Arc::clone(state));
+                    return Arc::clone(state);
+                }
+            }
+        };
+        if Arc::ptr_eq(&existing, state) {
+            return existing;
+        }
+        let fresh = state.container_info();
+        // 新状态缓存里的容器不是这次确认的那个（没有缓存、已停止或已重建），
+        // 它的旧会话表对应已死的进程，要清掉；还是同一个运行中容器则保留。
+        let stale = match existing.container_info() {
+            None => true,
+            Some(cached) => {
+                !cached.running
+                    || Some(cached.id.as_str()) != fresh.as_ref().map(|info| info.id.as_str())
+            }
+        };
+        existing.set_container(fresh);
+        if stale {
+            existing.clear_sessions();
+        }
+        existing
+    }
+
+    /// 映射里当前是否还是这个租户状态（同一份 `Arc`）。
+    fn is_mapped_state(&self, state: &Arc<TenantState>) -> bool {
+        let map = self
             .tenants
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if let Some(existing) = map.get(state.tenant()) {
-            if !Arc::ptr_eq(existing, state) && existing.container_info().is_none() {
-                existing.set_container(state.container_info());
-            }
-            return;
-        }
-        map.insert(state.tenant().to_string(), Arc::clone(state));
+        map.get(state.tenant())
+            .is_some_and(|current| Arc::ptr_eq(current, state))
     }
 
     async fn prepare_workspace(&self, state: &TenantState) -> Result<(), String> {
@@ -477,6 +516,12 @@ impl Service {
                 continue;
             }
             if now.saturating_duration_since(state.last_active()) < ttl {
+                continue;
+            }
+            // 拿到生命周期锁后确认映射里仍是这个状态：快照之后它可能已被
+            // 回收或被别的请求换成了新状态，旧状态记的容器名现在是新状态
+            // 正在用的容器，不能按旧状态去停。
+            if !self.is_mapped_state(&state) {
                 continue;
             }
             if state.container_info().is_some() {
@@ -634,6 +679,134 @@ mod tests {
                 "boxes-alice"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn 空闲回收与新请求并发后_ensure_ready_返回映射里的状态() {
+        use crate::shell::{self, ShellAction, ShellArgs, ShellMode};
+
+        let dir = TempDir::new("svc-reap-race");
+        let backend = Arc::new(MockBackend::new());
+        let mut config = test_config(&dir);
+        config.idle_ttl_secs = 1;
+        let service = make_service(&dir, &backend, config);
+        backend.add_plan("sleep 99", crate::backend::mock::MockPlan::hang());
+
+        // A：首次调用建容器，状态进入映射。
+        let stale = service.ensure_ready("alice").await.unwrap();
+        assert_eq!(backend.creates(), 1);
+
+        // 下一次调用先拿到 A，然后卡在快路径的 inspect_container 等待。
+        let (entered, release) = backend.hang_next_inspect();
+        let service2 = service.clone();
+        let task = tokio::spawn(async move { service2.ensure_ready("alice").await });
+        entered.acquire().await.unwrap().forget();
+
+        // 回收器趁它卡住时停删容器并把 A 移出映射。
+        let removed = service
+            .reap_idle(Instant::now() + Duration::from_secs(60))
+            .await;
+        assert_eq!(removed, vec!["alice"]);
+        assert!(backend.container_names().is_empty());
+
+        // 另一个请求新建状态 B。
+        let newest = service.tenant_state("alice").unwrap();
+        assert!(!Arc::ptr_eq(&newest, &stale));
+
+        // 放行后原调用走慢路径重建容器；返回的必须是映射里的 B。
+        release.add_permits(1);
+        let current = task.await.unwrap().unwrap();
+        assert!(
+            Arc::ptr_eq(&current, &newest),
+            "ensure_ready 应返回映射里的状态"
+        );
+        assert!(
+            Arc::ptr_eq(&current, &service.tenant_state("alice").unwrap()),
+            "ensure_ready 返回的状态必须与映射里的一致"
+        );
+        assert_eq!(backend.creates(), 2);
+        assert_eq!(
+            current.container_info().expect("应有容器信息").name,
+            "boxes-alice"
+        );
+
+        // 用返回值建的会话，后续请求从映射里取到的状态能看到。
+        let run = ShellArgs {
+            action: ShellAction::Run,
+            command: Some("sleep 99".to_string()),
+            mode: ShellMode::Background,
+            session: Some("s".to_string()),
+            timeout_secs: None,
+            input: None,
+            raw: false,
+            lines: None,
+        };
+        shell::execute(&service, &current, run).await.unwrap();
+        let list = ShellArgs {
+            action: ShellAction::List,
+            command: None,
+            mode: ShellMode::Background,
+            session: None,
+            timeout_secs: None,
+            input: None,
+            raw: false,
+            lines: None,
+        };
+        let mapped = service.tenant_state("alice").unwrap();
+        assert!(
+            shell::execute(&service, &mapped, list)
+                .await
+                .unwrap()
+                .contains("s\tbackground")
+        );
+    }
+
+    #[tokio::test]
+    async fn 回收器遇到已换掉的状态时不停新状态容器() {
+        let dir = TempDir::new("svc-reap-stale");
+        let backend = Arc::new(MockBackend::new());
+        let mut config = test_config(&dir);
+        config.idle_ttl_secs = 1;
+        let service = make_service(&dir, &backend, config);
+
+        // A：首次调用建容器。让它空闲过期。
+        let stale = service.ensure_ready("alice").await.unwrap();
+        let info = stale.container_info().expect("应有容器信息");
+        stale.touch_at(Instant::now() - Duration::from_secs(3600));
+
+        // 测试自己占住 A 的生命周期锁，把回收器停在“已快照到 A、等锁”的位置。
+        let guard = stale.lifecycle.lock().await;
+        let expired = Instant::now() + Duration::from_secs(60);
+        let mut reap = std::pin::pin!(service.reap_idle(expired));
+        assert!(
+            futures::poll!(reap.as_mut()).is_pending(),
+            "回收器应先卡在旧状态的生命周期锁上"
+        );
+
+        // 模拟另一条路径换掉映射：A 被移出映射，新状态 B 接管同一个容器。
+        {
+            let mut map = service
+                .tenants
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            map.remove("alice");
+        }
+        let current = service.ensure_ready("alice").await.unwrap();
+        assert!(!Arc::ptr_eq(&current, &stale));
+        assert_eq!(
+            current.container_info().expect("应有容器信息").name,
+            info.name
+        );
+
+        // 放行回收器：它拿到的还是旧状态 A，但映射里已经是 B，必须跳过。
+        drop(guard);
+        let removed = reap.await;
+        assert!(removed.is_empty(), "不应回收已换掉的状态：{removed:?}");
+        assert!(backend.stops().is_empty(), "不应停新状态的容器");
+        assert_eq!(backend.container_names(), vec!["boxes-alice"]);
+        let still = service.tenant_state("alice").unwrap();
+        assert!(Arc::ptr_eq(&still, &current), "映射里仍是新状态");
+        assert!(still.container_info().is_some());
     }
 
     #[tokio::test]

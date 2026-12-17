@@ -262,7 +262,41 @@ impl Library {
                 let dir_mtime = fs::metadata(&info.dir_path)
                     .map(|meta| mtime_ns(&meta))
                     .unwrap_or(0);
-                if !md_unchanged || dir_mtime != info.dir_mtime_ns {
+                // 支持文件被原地修改时 SKILL.md 与目录 mtime 都不变，需逐个 stat
+                // 已索引的文件（只看 size 与 mtime_ns，不重算摘要）。缺失、变成目录
+                // 或 symlink 都算 stale：扫描对 symlink 有越界/成环规则，重扫最稳。
+                let files_unchanged = info.files.iter().all(|file| {
+                    if file.path == SKILL_MD {
+                        return true;
+                    }
+                    let path = info.dir_path.join(&file.path);
+                    match fs::symlink_metadata(&path) {
+                        Ok(meta) if meta.is_file() => {
+                            meta.len() == file.size && mtime_ns(&meta) == file.mtime_ns
+                        }
+                        _ => false,
+                    }
+                });
+                if !md_unchanged || dir_mtime != info.dir_mtime_ns || !files_unchanged {
+                    stale.push(info.clone());
+                    continue;
+                }
+                // 子目录 mtime：子目录里新增/删除/改名文件不动技能目录 mtime，
+                // 只能逐个比对扫描时记下的目录 mtime。
+                // 一条目录记录都没有（旧库尚未补录）一律重扫一次。
+                let dirs_unchanged = !info.dirs.is_empty()
+                    && info.dirs.iter().all(|dir| {
+                        let path = if dir.path.is_empty() {
+                            info.dir_path.clone()
+                        } else {
+                            info.dir_path.join(&dir.path)
+                        };
+                        match fs::metadata(&path) {
+                            Ok(meta) if meta.is_dir() => mtime_ns(&meta) == dir.mtime_ns,
+                            _ => false,
+                        }
+                    });
+                if !dirs_unchanged {
                     stale.push(info.clone());
                 }
             }

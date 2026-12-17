@@ -69,11 +69,11 @@ nix develop
 cargo build --locked
 cargo test --locked
 
-# irisOS 的配置渲染器、部署文件与验证机脚本静态测试（不需要 VM；当前 44 项）
+# irisOS 的配置渲染器、部署文件与验证机脚本静态测试（不需要 VM；当前 46 项）
 python3 -m unittest discover -s irisos/tests -v
 ```
 
-- `irisos/tests` 当前 44 项：`test_render_config.py` 22 项 + `test_deploy_files.py` 6 项 + `test_vm_verify.py` 10 项 + `test_bootc_verify.py` 4 项。
+- `irisos/tests` 当前 46 项：`test_render_config.py` 25 项 + `test_deploy_files.py` 7 项 + `test_vm_verify.py` 10 项 + `test_bootc_verify.py` 4 项。
 - 跨服务端到端测试：`cargo test -p e2e`（场景见 [`crates/e2e/README.md`](crates/e2e/README.md)，也可单独跑 `cargo test -p e2e --test skill_mcp` 等）。
 - 一键门禁：`bash scripts/verify.sh`（六步：`cargo test --workspace --locked`、clippy、fmt、irisos 单测、`bash -n irisos/provision.sh`、`render-config.py --check`；`VERIFY_SKIP_CARGO=1` 只跑离线部分）。
 - `nix flake check` 复用同一份离线步骤（`scripts/verify.sh` 加 `rustfmt --check`），不需要网络。

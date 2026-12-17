@@ -115,12 +115,7 @@ async fn open_registry_with_socket(
     let store = SessionStore::open(dir.join("infer.db"))
         .await
         .expect("打开会话库");
-    let shared = Arc::new(Shared {
-        store,
-        lineage: Mutex::new(HashMap::new()),
-        task_owners: Mutex::new(HashMap::new()),
-        terminal_task_limit: Some(256),
-    });
+    let shared = Arc::new(Shared::new(store, Some(256)));
     let model = Arc::new(move |_reference: &str| Ok(model.clone()));
     let registry = Registry::open(RegistryOptions {
         store_path: dir.join("cards.db"),
@@ -1081,6 +1076,34 @@ async fn 经_rest_绑定能发送消息并拿到回答() {
             || parsed.get("message").is_some_and(Value::is_object),
         "send_message 应返回 task 或 message: {parsed}"
     );
+}
+
+/// 转发到内层路由时保留原始百分号编码：不能拿 axum `Path` 解码过的捕获重建
+/// URI，否则 `%20` 会让 `Uri` 解析失败（400 路径不合法），`%2F` 会变成路径
+/// 分隔符而匹配不上内层路由。两种编码都应该原样落到内层 REST 的
+/// `/tasks/{id}`，得到 A2A 自己的 `TASK_NOT_FOUND`。
+#[tokio::test]
+async fn 转发时保留路径里的百分号编码() {
+    let running = start(model([turn([MockStreamEvent::text("不该作答")])]), vec![]).await;
+    for encoded in ["a%20b", "a%2Fb"] {
+        let (status, body) = http(
+            &running.router,
+            Method::GET,
+            &format!("/agents/{AGENT}/rest/tasks/{encoded}"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "编码 {encoded} 应落到内层 A2A 路由: {body}"
+        );
+        assert!(
+            body.contains("TASK_NOT_FOUND"),
+            "编码 {encoded} 应用 TASK_NOT_FOUND，而不是 400 路径不合法: {body}"
+        );
+    }
 }
 
 /// 第二个对外入口主体的 token。

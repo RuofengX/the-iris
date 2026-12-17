@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 
 use crate::config::Root;
 use crate::frontmatter::parse_skill_md;
-use crate::model::{Diagnostic, RootRow, SkillFile};
+use crate::model::{Diagnostic, RootRow, SkillDir, SkillFile};
 use crate::uri::{build_base_uri, skill_md_uri};
 use core::safe_fs::{self, EntryKind, SafeError};
 
@@ -58,6 +58,8 @@ pub struct ScannedSkill {
     pub disabled: bool,
     pub diagnostics: Vec<Diagnostic>,
     pub files: Vec<SkillFile>,
+    /// 已扫描到的目录（含技能目录自身）及其 mtime，供后续刷新判定用。
+    pub dirs: Vec<SkillDir>,
 }
 
 /// 一次全量扫描的结果。
@@ -566,7 +568,7 @@ fn build_skill_at(
     let dir_name = dir_rel.rsplit('/').next().unwrap_or(dir_rel).to_string();
     let parsed = parse_skill_md(&bytes, &dir_name);
 
-    let (files, file_diagnostics) = scan_skill_files(dir, root.include_hidden, cache);
+    let (files, dirs, file_diagnostics) = scan_skill_files(dir, root.include_hidden, cache);
     let mut diagnostics = parsed.diagnostics;
     diagnostics.extend(file_diagnostics);
 
@@ -595,6 +597,7 @@ fn build_skill_at(
         disabled: parsed.disabled,
         diagnostics,
         files,
+        dirs,
     })
 }
 
@@ -611,16 +614,24 @@ fn join_rel(prefix: &str, name: &str) -> String {
 }
 
 /// 扫描技能目录下的所有支持文件（含嵌套技能的文件），不设 512/16MiB 拒绝规则。
+///
+/// 同时返回扫描到的目录及其 mtime：子目录里新增/删除/改名文件只改子目录 mtime，
+/// 不改技能目录 mtime，刷新时靠这份记录发现变化。
 fn scan_skill_files(
     dir: &OwnedFd,
     include_hidden: bool,
     cache: &mut DigestCache,
-) -> (Vec<SkillFile>, Vec<Diagnostic>) {
+) -> (Vec<SkillFile>, Vec<SkillDir>, Vec<Diagnostic>) {
     let mut files = Vec::new();
+    let mut dirs = Vec::new();
     let mut diagnostics = Vec::new();
     let mut visited = HashSet::new();
     if let Ok(meta) = safe_fs::fd_meta(dir) {
         visited.insert((meta.dev, meta.ino));
+        dirs.push(SkillDir {
+            path: String::new(),
+            mtime_ns: meta.mtime_ns,
+        });
     }
     walk_files(
         dir,
@@ -629,11 +640,13 @@ fn scan_skill_files(
         include_hidden,
         &mut visited,
         &mut files,
+        &mut dirs,
         &mut diagnostics,
         cache,
     );
     files.sort_by(|a, b| a.path.cmp(&b.path));
-    (files, diagnostics)
+    dirs.sort_by(|a, b| a.path.cmp(&b.path));
+    (files, dirs, diagnostics)
 }
 
 /// 技能内 symlink 解析失败时的诊断码与说明。
@@ -665,6 +678,7 @@ fn walk_files(
     include_hidden: bool,
     visited: &mut HashSet<(u64, u64)>,
     files: &mut Vec<SkillFile>,
+    dirs: &mut Vec<SkillDir>,
     diagnostics: &mut Vec<Diagnostic>,
     cache: &mut DigestCache,
 ) {
@@ -780,6 +794,10 @@ fn walk_files(
                 );
                 continue;
             }
+            dirs.push(SkillDir {
+                path: rel.clone(),
+                mtime_ns: meta.mtime_ns,
+            });
             walk_files(
                 &child,
                 skill_dir,
@@ -787,6 +805,7 @@ fn walk_files(
                 include_hidden,
                 visited,
                 files,
+                dirs,
                 diagnostics,
                 cache,
             );

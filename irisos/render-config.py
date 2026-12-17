@@ -29,13 +29,16 @@ uid 列表里可以写数字，也可以写符号 "root"/"primary"/"breakglass"/
 这样 TOML 不用写死不同机器各不相同的大 uid。
 
 校验规则（渲染与 --strip-secrets 共用）：
-- 租户 id 与 crates/boxes 的 validate_tenant 一致：非空、首字符 ASCII 字母或
-  数字、其余只允许 ASCII 字母、数字、`_` 与 `-`（拒绝 `.`、`/`、空白）；
+- 租户 id 与 crates/boxes 的 validate_tenant 一致：非空、最长 64 字符、首字符
+  ASCII 字母或数字、其余只允许 ASCII 字母、数字、`_` 与 `-`（拒绝 `.`、`/`、空白）；
 - `providers.<name>` 的名字只能是 `[a-z0-9_-]+` 且不含 `__`（运行期 figment 会把
   名字转小写，所以模型引用必须写小写，例如 `fast/模型名`，不能写 `Fast/模型名`）；
 - `provider.api_key` 只接受顶层单 provider（供 provision 写 systemd 加密凭证）；
   `providers.*.api_key` 直接报错（多 provider 多密钥未实现）；
-- `infer.default_mcp` 与卡片 `mcp` 里的 `authorization`/`headers` 直接报错（见 --strip-secrets）。
+- `infer.default_mcp` 与卡片 `mcp` 里的 `authorization`/`headers` 直接报错（见 --strip-secrets）；
+  其余字段严格对齐 crates/core 的 `McpConfig`（`deny_unknown_fields`）：未知字段、
+  `transport` 不是 `"http"`、`prefix_tools` 不是布尔、`timeout_secs` 不是非负整数或 null、
+  `url`/`socket`/`name` 不是字符串都报错。
 """
 
 from __future__ import annotations
@@ -67,6 +70,10 @@ PROVIDER_KEYS = {
 PROVIDER_IGNORED = {"api_key"}
 PROVIDER_NAME = re.compile(r"[a-z0-9_-]+")
 U32_MAX = 0xFFFFFFFF
+U64_MAX = 0xFFFFFFFFFFFFFFFF
+# 与 crates/boxes/src/tenant.rs 的 MAX_TENANT_LEN 对齐：boxes 启动时拒绝超长租户 id，
+# 不在这里拦住会让 iris-boxes.service 起不来。
+TENANT_MAX_LEN = 64
 
 INFER_KEYS = {
     "socket": "SOCKET",
@@ -86,6 +93,13 @@ INFER_HTTP_BOXES_KEYS = {
 }
 # McpConfig 里承载凭据的字段；它们不能写进 irisos.toml 的 default_mcp。
 MCP_CREDENTIAL_KEYS = {"authorization", "headers"}
+# 旧 stdio 配置的字段；McpConfig 已经不接受，这里单独给出更明确的报错。
+MCP_STDIO_KEYS = {"command", "args", "env", "cwd"}
+# crates/core 的 McpConfig 允许的非凭据字段（deny_unknown_fields）。渲染器不做
+# 运行期类型转换：字段名写错、类型写错都会让 infer 启动时解析失败直接退出。
+MCP_KEYS = {"name", "transport", "url", "socket", "prefix_tools", "timeout_secs"}
+# McpConfig.transport 目前只有 http 一种取值。
+MCP_TRANSPORT = "http"
 AGENT_KEYS = {
     "id",
     "name",
@@ -102,14 +116,19 @@ AGENT_KEYS = {
 
 
 def _clean_mcp_list(items, path):
-    """校验并复制一份 MCP 配置数组（default_mcp 与卡片 mcp 共用）。"""
+    """校验并复制一份 MCP 配置数组（default_mcp 与卡片 mcp 共用）。
+
+    字段集与类型对齐 crates/core 的 `McpConfig`（`deny_unknown_fields`）：
+    MCP 条目会被渲染进 `10-config.conf` 由 infer 在启动时反序列化，校验比运行期松
+    就等于把启动失败推迟到机器上。
+    """
     if not isinstance(items, list):
         raise ConfigError(f"{path} 必须是 MCP 配置数组")
     clean = []
     for index, mcp in enumerate(items):
         item_path = f"{path}[{index}]"
         _expect_table(mcp, item_path)
-        forbidden = {"command", "args", "env", "cwd"} & set(mcp)
+        forbidden = MCP_STDIO_KEYS & set(mcp)
         if forbidden:
             raise ConfigError(
                 f"{item_path} 只支持 HTTP MCP 服务，不能包含：{', '.join(sorted(forbidden))}"
@@ -121,7 +140,34 @@ def _clean_mcp_list(items, path):
                 f"（{path} 会写进镜像与 systemd drop-in；需要凭据的 MCP"
                 "请由调用方在请求 metadata 的 iris.mcp 里提供）"
             )
-        if not str(mcp.get("url", "")).strip() and not str(mcp.get("socket", "")).strip():
+        _check_unknown(mcp, MCP_KEYS, item_path)
+        for key in ("name", "url", "socket"):
+            if key in mcp and not isinstance(mcp[key], str):
+                raise ConfigError(
+                    f"{item_path}.{key} 必须是字符串，实际是 {type(mcp[key]).__name__}"
+                )
+        if "transport" in mcp and mcp["transport"] != MCP_TRANSPORT:
+            raise ConfigError(
+                f"{item_path}.transport 只支持 {MCP_TRANSPORT!r}，"
+                f"实际是 {mcp['transport']!r}"
+            )
+        if "prefix_tools" in mcp and not isinstance(mcp["prefix_tools"], bool):
+            raise ConfigError(
+                f"{item_path}.prefix_tools 必须是布尔，实际是 {mcp['prefix_tools']!r}"
+            )
+        if "timeout_secs" in mcp:
+            timeout = mcp["timeout_secs"]
+            # McpConfig.timeout_secs 是 Option<u64>：接受 null 与非负整数，bool 不算整数。
+            if timeout is not None and (
+                isinstance(timeout, bool)
+                or not isinstance(timeout, int)
+                or timeout < 0
+                or timeout > U64_MAX
+            ):
+                raise ConfigError(
+                    f"{item_path}.timeout_secs 必须是非负整数或 null，实际是 {timeout!r}"
+                )
+        if not mcp.get("url", "").strip() and not mcp.get("socket", "").strip():
             raise ConfigError(f"{item_path} 需要 url 或 socket")
         clean.append(dict(mcp))
     return clean
@@ -216,9 +262,14 @@ def _resolve_uids(value, uid_map, field):
 
 
 def _validate_tenant(tenant, path):
-    """按 crates/boxes 的租户规则校验（ASCII 字母数字、_、-，首字符字母数字）。"""
+    """按 crates/boxes 的租户规则校验（最长 64 字符、首字符字母数字、其余 ASCII 字母数字 _ -）。"""
     if not isinstance(tenant, str) or not tenant:
         raise ConfigError(f"{path} 的租户 id 不能为空")
+    if len(tenant) > TENANT_MAX_LEN:
+        raise ConfigError(
+            f"{path} 的租户 id 过长：最多 {TENANT_MAX_LEN} 个字符，当前 {len(tenant)} 个"
+            "（与 crates/boxes 的 MAX_TENANT_LEN 一致）"
+        )
     if not (tenant[0].isascii() and tenant[0].isalnum()):
         raise ConfigError(
             f"{path} 的租户 id {tenant!r} 不合法：首字符必须是 ASCII 字母或数字"

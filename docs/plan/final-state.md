@@ -219,7 +219,7 @@ export 为 `/usr/share/iris/boxes/sandbox-image.tar`，`iris-boxes.service` 默�
 已有：上述均已在当前工作树（含 `irisos/vm-verify/` 云镜像纯 qemu 验证机、
 `irisos/bootc-verify/` bootc 真机验证工具链、`scripts/verify.sh` 一键门禁与 flake
 `checks.verify` 离线检查）；`python3 -m unittest discover -s irisos/tests`
-44 项通过（含 `test_vm_verify.py` 10 项与 `test_bootc_verify.py` 4 项）；本机纯 qemu VM 冒烟已跑通（provision 返回 0、
+46 项通过（含 `test_vm_verify.py` 10 项与 `test_bootc_verify.py` 4 项）；本机纯 qemu VM 冒烟已跑通（provision 返回 0、
 四个服务 active、UDS/对外 HTTP A2A、卡片 CRUD + 重启持久、boxes 跨 UID 注入、irish
 `-c`/`-p` 到模型层；模型调用因占位符 key 在提供方鉴权处失败，非代码问题）；
 **bootc 真机镜像验证也已跑通**：宿主 rootful podman 构建 `irisos:dev` →
@@ -232,11 +232,11 @@ export 为 `/usr/share/iris/boxes/sandbox-image.tar`，`iris-boxes.service` 默�
 还差：
 
 - bootc 升级/回滚验证（需要镜像仓库；启动已验）。
-- TPM2 密封凭证；多用户；出厂镜像的自动化冒烟 CI 化（现有的 44 项单测、`verify.sh`、
+- TPM2 密封凭证；多用户；出厂镜像的自动化冒烟 CI 化（现有的 46 项单测、`verify.sh`、
   flake check、`irisos/vm-verify` 与 `irisos/bootc-verify` 已入仓，可接 CI）。
 - 真实模型 key 下的端到端推理（占位 key 在提供方鉴权处失败）。
 
-验收：`python3 -m unittest discover -s irisos/tests`（当前 44 项）+ `bash -n
+验收：`python3 -m unittest discover -s irisos/tests`（当前 46 项）+ `bash -n
 irisos/provision.sh` + `render-config.py --check` + `bash scripts/verify.sh` +
 `irisos/vm-verify` 与 `irisos/bootc-verify` 跑通 `provision.sh` 返回 0、四服务 active、
 A2A/对外 HTTP/卡片 CRUD/irish 全绿。
