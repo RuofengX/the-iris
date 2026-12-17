@@ -20,7 +20,7 @@ IRIS_<CRATE>__<KEY> 环境变量，不读服务代码里的默认值。用法：
 还有两个辅助模式：
   --strip-secrets OUT   删掉 api_key 后写出一份可烤进镜像的 TOML；
                         镜像、staging、命令行里都不出现密钥。
-                        其它字面凭据（infer.default_mcp 的 authorization/headers）
+                        其它字面凭据（infer.default_mcp 与卡片 mcp 的 authorization/headers）
                         在校验处直接拒绝，因为它们同样会被渲染进镜像与 drop-in。
   --check               只校验并渲染到临时目录，不写 --root。
 
@@ -35,7 +35,7 @@ uid 列表里可以写数字，也可以写符号 "root"/"primary"/"breakglass"/
   名字转小写，所以模型引用必须写小写，例如 `fast/模型名`，不能写 `Fast/模型名`）；
 - `provider.api_key` 只接受顶层单 provider（供 provision 写 systemd 加密凭证）；
   `providers.*.api_key` 直接报错（多 provider 多密钥未实现）；
-- `infer.default_mcp` 里的 `authorization`/`headers` 直接报错（见 --strip-secrets）。
+- `infer.default_mcp` 与卡片 `mcp` 里的 `authorization`/`headers` 直接报错（见 --strip-secrets）。
 """
 
 from __future__ import annotations
@@ -96,7 +96,35 @@ AGENT_KEYS = {
     "temperature",
     "allow_self",
     "default",
+    # 卡片自带的 MCP 列表（McpConfig 数组），与 default_mcp 同样的校验规则。
+    "mcp",
 }
+
+
+def _clean_mcp_list(items, path):
+    """校验并复制一份 MCP 配置数组（default_mcp 与卡片 mcp 共用）。"""
+    if not isinstance(items, list):
+        raise ConfigError(f"{path} 必须是 MCP 配置数组")
+    clean = []
+    for index, mcp in enumerate(items):
+        item_path = f"{path}[{index}]"
+        _expect_table(mcp, item_path)
+        forbidden = {"command", "args", "env", "cwd"} & set(mcp)
+        if forbidden:
+            raise ConfigError(
+                f"{item_path} 只支持 HTTP MCP 服务，不能包含：{', '.join(sorted(forbidden))}"
+            )
+        credential = MCP_CREDENTIAL_KEYS & set(mcp)
+        if credential:
+            raise ConfigError(
+                f"{item_path} 不能包含字面凭据：{', '.join(sorted(credential))}"
+                f"（{path} 会写进镜像与 systemd drop-in；需要凭据的 MCP"
+                "请由调用方在请求 metadata 的 iris.mcp 里提供）"
+            )
+        if not str(mcp.get("url", "")).strip() and not str(mcp.get("socket", "")).strip():
+            raise ConfigError(f"{item_path} 需要 url 或 socket")
+        clean.append(dict(mcp))
+    return clean
 
 BOXES_KEYS = {
     "socket_path": "SOCKET_PATH",
@@ -104,6 +132,7 @@ BOXES_KEYS = {
     "podman_socket": "PODMAN_SOCKET",
     "podman_timeout_secs": "PODMAN_TIMEOUT_SECS",
     "image": "IMAGE",
+    "image_archive": "IMAGE_ARCHIVE",
     "allow_image_pull": "ALLOW_IMAGE_PULL",
     "workspace_root": "WORKSPACE_ROOT",
     "idle_ttl_secs": "IDLE_TTL_SECS",
@@ -273,32 +302,15 @@ def render_env(data, uid_map, primary_user):
                 path = f"infer.agents[{index}]"
                 _expect_table(agent, path)
                 _check_unknown(agent, AGENT_KEYS, path)
-                clean.append(dict(agent))
+                entry = dict(agent)
+                if "mcp" in agent:
+                    entry["mcp"] = _clean_mcp_list(agent["mcp"], f"{path}.mcp")
+                clean.append(entry)
             envs["infer"]["IRIS_INFER__AGENTS"] = clean
         if "default_mcp" in infer:
-            default_mcp = infer["default_mcp"]
-            if not isinstance(default_mcp, list):
-                raise ConfigError("infer.default_mcp 必须是 MCP 配置数组")
-            clean = []
-            for index, mcp in enumerate(default_mcp):
-                path = f"infer.default_mcp[{index}]"
-                _expect_table(mcp, path)
-                forbidden = {"command", "args", "env", "cwd"} & set(mcp)
-                if forbidden:
-                    raise ConfigError(
-                        f"{path} 只支持 HTTP MCP 服务，不能包含：{', '.join(sorted(forbidden))}"
-                    )
-                credential = MCP_CREDENTIAL_KEYS & set(mcp)
-                if credential:
-                    raise ConfigError(
-                        f"{path} 不能包含字面凭据：{', '.join(sorted(credential))}"
-                        "（default_mcp 会写进镜像与 systemd drop-in；需要凭据的 MCP"
-                        "请由调用方在请求 metadata 的 iris.mcp 里提供）"
-                    )
-                if not str(mcp.get("url", "")).strip():
-                    raise ConfigError(f"{path} 需要 url")
-                clean.append(dict(mcp))
-            envs["infer"]["IRIS_INFER__DEFAULT_MCP"] = clean
+            envs["infer"]["IRIS_INFER__DEFAULT_MCP"] = _clean_mcp_list(
+                infer["default_mcp"], "infer.default_mcp"
+            )
 
     if "irish" in data:
         irish = _expect_table(data["irish"], "irish")

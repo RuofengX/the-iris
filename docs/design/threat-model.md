@@ -18,7 +18,7 @@
 | --- | --- | --- |
 | provider API key | 密文 `/var/lib/iris/credstore/iris-infer-api-key`（root:root 0600，目录 0700）；明文只在 `iris-infer.service` 的 `$CREDENTIALS_DIRECTORY` | systemd `LoadCredentialEncrypted=` + `IRIS_API_KEY_FILE=%d/iris-infer-api-key`（`irisos/systemd/system/iris-infer.service`）；`irisos/tmpfiles/iris.conf`、`irisos/provision.sh:229-233,544-548`；查找顺序 `api_key_file` → `IRIS_API_KEY_FILE` → `$CREDENTIALS_DIRECTORY/iris-infer-api-key` → `api_key_env`（`irisos/README.md` §6） |
 | 对话内容与上下文 | infer 的 `infer.db`（SQLite，rig-memory/rig-sqlite）与内存任务记录 | `core::SessionStore::open` 新目录 0700、新库文件 0600（`crates/core/src/store.rs:11-15,60-85`）；单元 `StateDirectoryMode=0750` 与 `UMask=0077`；`SanitizingTaskStore` 落盘/读出前清敏感 metadata（`crates/infer/src/executor.rs:735-795,911-953`） |
-| 卡片（智能体定义） | `cards_db`（SQLite） | 只能经对外 HTTP `/cards` 增删改查（Bearer）；本机 UDS 无 CRUD（`crates/infer/src/server.rs` 模块注释、`docs/design/config.md`） |
+| 卡片（智能体定义） | `cards_db`（SQLite） | 只能经对外 HTTP `/cards` 增删改查（Bearer）；本机 UDS 无 CRUD（`crates/infer/src/server.rs` 模块注释、`docs/design/config.md`）。卡片自带的 `mcp`（`McpConfig` 数组）随卡片存 `cards_db`，`GET /cards` 会原样返回（可能包含 `authorization`/`headers`，与 Bearer token 同一主体可见） |
 | boxes 租户宿主工作目录 | `IRIS_BOXES__WORKSPACE_ROOT/<tenant>`，挂载进容器 `/workspace` | 工作目录 0700（`crates/boxes/src/service.rs:353-374`）；目录内文件操作走 `core::safe_fs`（`openat2` + `RESOLVE_BENEATH`），新建目录 0755/文件 0644（`crates/core/src/safe_fs.rs:1-40,59`）；容器默认只读根、`SELinux` 重标、网络 `none`（`crates/boxes/src/config.rs`、`service.rs:204-235`） |
 | khala 图 id（写凭据）与图谱/经验库 | `~/.agents/khala` 三库；读端点 `*.sock`、写端点 `*.write` | 读写套接字都是 0660（`crates/khala/src/main.rs:48-62`）；图 id 是持有即可写的凭据，读端点 `source_runs` 打码（`crates/khala/src/daemon/ops.rs:944-955`）；节作用域套接字目录 2710、套接字 0660（`crates/khala/src/daemon/registry.rs:250-260`） |
 | skill 文件 | `IRIS_SKILL__ROOTS` 下的技能目录与 `SKILL.md` | 根级 symlink 只允许落在已配置根的规范路径集合内（`crates/skill/src/scanner.rs:1-13,82-113`）；技能目录内部 `RESOLVE_BENEATH`；写只限可写根，原子替换与 `expected_digest` 乐观并发（`crates/skill/src/daemon/mcp.rs:300-360`）；`skill_delete` 只在危险的 `.dangerous` 端点 |
@@ -45,7 +45,9 @@
 ### 3.2 infer 入口
 
 - **本机 UDS**（默认开启）：免鉴权，但每个连接的主体由 `SO_PEERCRED` 的 uid 得出（`crates/infer/src/server.rs:110-146`）。中间件把主体写进请求扩展，`dispatch` 先清掉客户端自送的 `PRINCIPAL_HEADER` 再写入可信主体（`server.rs` 模块注释与 `dispatch`），客户端伪造无效（审计 S-14）。会话键 = 主体 + 智能体 + 上下文，按 `%XX` 可逆转义、超长摘要（C-10）；父任务/取消都按主体校验。
-- **对外 HTTP**（`IRIS_INFER__HTTP__LISTEN` 非空才开，默认关）：除 `/healthz` 外全部要 `Authorization: Bearer <token>`；token 从 `IRIS_INFER__HTTP__TOKEN_FILE` 读，空或读不到启动失败（`server.rs:241-265`）；只有一个 token，所以只有一个主体 `token:<摘要>`，拿 token 的调用方彼此不隔离。收到 `SendMessage`/`SendStreamingMessage` 且顶层没有 `iris.mcp` 时，自动注入 boxes 的 MCP配置（`server.rs:440-462`）。
+- **对外 HTTP**（`IRIS_INFER__HTTP__LISTEN` 非空才开，默认关）：除 `/healthz` 外全部要 `Authorization: Bearer <token>`；token 从 `IRIS_INFER__HTTP__TOKEN_FILE` 读，空或读不到启动失败（`server.rs:241-265`）；只有一个 token，所以只有一个主体 `token:<摘要>`，拿 token 的调用方彼此不隔离。收到 `SendMessage`/`SendStreamingMessage` 且顶层没有 `iris.mcp` 时，自动注入 boxes 的 MCP配置（`server.rs:440-462`）；REST 请求不会被注入。
+- **两个 A2A 绑定**：每张卡片同时挂 JSON-RPC（`/agents/<id>/jsonrpc`）与官方 HTTP+JSON/REST（`/agents/<id>/rest`），`supportedInterfaces` 第 0 位 JSONRPC、第 1 位 HTTP+JSON（`crates/infer/src/cards.rs::build_card`；`docs/design/config.md`）。REST 的 `/{tenant}/...` 路径别名只传递 tenant 字段，上游不按租户隔离，隔离仍靠主体。
+- **卡片 `mcp`**：`InferAgent.mcp` 是卡片自带的 `McpConfig` 数组，建卡/覆盖/启动装载时由 `iris-infer` 连接并列出工具，追加在全局 `default_mcp` 之后；连接或列工具失败使建卡失败（`/cards` 返回 400，`CardError::Invalid`），不落库也不进内存（`crates/infer/src/cards.rs::build_entry`）。与按请求 `iris.mcp` 一样，它没有 host/形状白名单（入口权限是唯一边界）；`irisos.toml` 路径上的卡片 `mcp` 与 `default_mcp` 共用同一份校验（拒绝字面凭据），运行时经 `/cards` 写入的卡片 `mcp` 仍可带凭据（见 4.3）。
 
 ### 3.3 boxes 边界
 
@@ -103,6 +105,9 @@
 | 项 | 描述与依据 | 建议/状态 |
 | --- | --- | --- |
 | `cards.db` 无显式权限收紧 | `Registry::open` 只 `create_dir_all` + `Connection::open`，不像 `SessionStore` 那样 `chmod 0600`（`crates/infer/src/cards.rs:107-121` vs `core/src/store.rs:60-85`）；systemd 部署靠 `UMask=0077` 兜底，非 systemd 依赖进程 umask | 文档标注或改为显式收紧；**待确认**是否有意如此 |
+| 任务记录层主体过滤缺失 | `GetTask`/`ListTasks`/`SubscribeToTask` 与跨主体 `CancelTask` 的 `TaskStore` 置态只按 `taskId` 访问，没有按主体过滤（上游 `DefaultRequestHandler` 未装 `RequestAuthorizer`，infer 未加自己的实现；执行器的取消句柄按主体，但 handler 先置位仓库状态）；跨主体拿到 `taskId` 可读任务记录，`CancelTask` 可能经「流断开等价取消」停下别人的任务（`crates/infer/src/executor.rs`、`docs/guide/infer.md`） | **待确认/待补齐**：补 authorizer/TaskStore 主体过滤，或明确接受并写进文档 |
+| 卡片 `mcp` 凭据 | 卡片 `mcp` 随 `cards_db` 保存并可由 `GET /cards` 读回（同 token 主体可见）；`irisos.toml` 路径上的卡片 `mcp` 与 `default_mcp` 共用同一份校验（拒绝 `authorization`/`headers` 字面凭据、只允许 HTTP）；运行时经 `/cards` 写入的卡片 `mcp` 仍允许带凭据，它们仅存于 0600 的 `cards.db`（systemd 部署靠 `UMask=0077` 与 `iris-infer` 的加固单元） | 已接受：运行时卡片可带凭据，保持同等权限（同 token 主体可读回）；如需分隔，待产品决定 |
+| `allow_self` 跨 uid 自调用 | `allow_self` 自调用工具经本机 UDS 回连 infer，子任务主体是连接方 uid；当调用方 uid 与 `iris-infer` 不同时，`iris.parent_task_id` 校验可能拒掉父任务（`crates/infer/src/cards.rs::build_entry`、`executor.rs`） | **待确认**：现有测试未端到端覆盖跨 uid 自调用 |
 | `infer.db` / 已有文件权限不重写 | `SessionStore::open` 只对新建文件收紧（、目录新建时 0700），已有文件/目录不改；若之前被放宽，后续不会自动纠正 | 上机用 `ls -l` 核对；运维责任 |
 | boxes 工作目录内的文件默认 0644 | 工作目录自身 0700 挡住同机其他用户遍历，但通过工具创建的目录/文件是 0755/0644（受 umask 再收紧），若目录权限被改宽则内容可读；`fs_edit` 保留原文件 mode（`boxes/src/fs.rs:699`） | 单用户假设下影响有限；多用户场景需重新评估 |
 | Task 快照窗口 | infer 用 `SanitizingTaskStore` 包住任务库，`create/update/get/list` 都先清敏感 metadata（`infer/src/executor.rs:911-953`）；但 `docs/plan/final-state.md` §四指出上游 `a2a-server-lf` 的 `subscribe` 快照可能带未清理 metadata，需要上游或在入口先发一版清理快照。当前 infer 源码里没有 `subscribe` 特判 | **待确认**：需对照 a2a-server-lf 的订阅实现核实；若有窗口，`iris.mcp` 与 `khala.graph_token` 可能回给任务订阅者 |
@@ -126,22 +131,26 @@
 
 已验证（当前仓库内可重跑）：
 
-- `cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check`（审计基线绿；相关单测覆盖：core 套接字权限/会话库权限、boxes 租户授权与标签校验、khala 节点作用域与打码、skill 根级 symlink 与写入、irish 本机 MCP 权限与回退提示、infer 主体隔离/脱敏/常量时间比较）。
-- `python3 -m unittest discover -s irisos/tests -v`：27 项（`test_render_config.py` 21 + `test_deploy_files.py` 6），覆盖渲染器校验、`--strip-secrets`、幂等与残留清理、S-2/S-3/S-4、单元加固、Containerfile digest。
-- `bash -n irisos/provision.sh`。
-- 文档依据：`docs/audit/current-version.md`（审计与两批修复记录）、`docs/plan/final-state.md`（终态与未闭合点）、`irisos/README.md` §11。
+- `bash scripts/verify.sh`：六步仓库门禁（`cargo test --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo fmt --check`、`python3 -m unittest discover -s irisos/tests -v`、`bash -n irisos/provision.sh`、`python3 irisos/render-config.py --config irisos.example.toml --check`）；`nix flake check` 复用同一份离线步骤加 `rustfmt --check`。
+- `cargo test -p e2e`：四个跨服务场景（`skill_mcp`/`khala_mcp`/`http_cards`/`irish_shell`，真实 UDS/TCP 服务 + rig 脚本化 mock 模型）；其中 `http_cards` 覆盖真实 TCP 上的卡片 CRUD、鉴权、两个 token 主体会话隔离；`irish_shell` 覆盖 `::` 全链路（infer 经 UDS MCP 调 irish 本机 `shell` 工具）。
+- `python3 -m unittest discover -s irisos/tests -v`：40 项（`test_render_config.py` 22 + `test_deploy_files.py` 6 + `test_vm_verify.py` 10），覆盖渲染器校验、`--strip-secrets`、幂等与残留清理、S-2/S-3/S-4、单元加固、Containerfile digest、验证机脚本静态检查。
+- `bash -n irisos/provision.sh`；端到端验证机入口 `irisos/vm-verify/`（纯 qemu：`stage.sh` → `serve.py` → `launch.sh`，报告 `irisos/dist/report.log`）覆盖 provision、四服务、UDS/对外 HTTP A2A、卡片 CRUD 与 `irish -c`/`-p`（此前手工 VM 冒烟结果见 `docs/audit/current-version.md` 第六节）。
+- 相关单测覆盖：core 套接字权限/会话库权限、boxes 租户授权与标签校验、khala 节点作用域与打码、skill 根级 symlink 与写入、irish 本机 MCP 权限与回退提示、infer 主体隔离/脱敏/常量时间比较、卡片 `mcp` 建卡与 400、REST `message:send`。
+- 文档依据：`docs/audit/current-version.md`（审计与修复记录）、`docs/plan/final-state.md`（终态与未闭合点）、`docs/guide/infer.md`、`irisos/README.md` §11。
 
 未覆盖（不能声称已验证）：
 
 - 真实 Podman 的 boxes 路径（`IRIS_BOXES_TEST_PODMAN=1` 需环境）。
 - bootc 镜像启动/升级/回滚、systemd credentials 在真实 TPM2/host key 上的行为、SELinux、rootless Podman 实际沙箱隔离。
-- SSH 交互/scp/sftp 与 getty 下的 irish 登录壳行为。
-- irish 的 `::` 全链路、交互循环自动化、`CancelUnconfirmed` 路径。
+- SSH 交互/scp/sftp 与 getty 下的 irish 登录壳行为；irish 交互循环自动化、`CancelUnconfirmed` 端到端路径。
 - 上游 `a2a-server-lf` 的 `subscribe` 快照是否绕过 `SanitizingTaskStore`（见 4.3，待确认）。
+- 任务记录层主体过滤、`allow_self` 跨 uid 自调用（见 4.3，待确认）。
+- 以不同 UID 连接的 `::` 端到端主体隔离（`crates/e2e/README.md` 已写明要暴露 UDS 主体中间件或可注入 `ModelFactory` 的构造器才能补）。
 - `cards.db` 在非 systemd 下的文件权限。
 
 ## 7. 与代码/文档不一致处（供修正参考）
 
-1. `docs/plan/final-state.md` 写 irish 支持「`?` 切换模式」，代码没有；`docs/guide/khala.md` 与 `crates/skill/README.md` 仍有审计已指出的旧描述（审计 §三、仍待其他子代理）。
+1. 已对齐：`docs/plan/final-state.md` 不再写 irish 的 `?` 切换模式；`docs/guide/khala.md`、`crates/skill/README.md`（卡片 `mcp` 现为合法字段）、`docs/guide/infer.md`、`README.md`、`docs/design/architecture.md` 与本文件已按当前代码同步（`docs/guide/khala.md`、`docs/design/config.md`、`docs/guide/irisos.md`、`irisos/**`、`crates/**` 由其他 worker 负责，未改）。
 2. `cards.db` 权限：`core::SessionStore` 显式 0700/0600，但 infer 的 `cards.rs` 未做同样收紧，仅靠单元 `UMask=0077`（见 4.3）。是否补与 `store.rs` 一致的显式收紧 **待确认**。
-3. `docs/design/config.md` 说「共享目录与套接字权限」与 `tmpfiles`/`provision.sh`/代码一致；本文未发现其它不一致。
+3. 运行时经 `/cards` 写入的卡片 `mcp` 可带凭据（`irisos.toml` 路径已与 `default_mcp` 一样拒绝字面凭据）；是否把运行时凭据也改为独立性校验或凭证引用（见 4.3，待产品决定）。
+4. `docs/design/config.md` 说「共享目录与套接字权限」与 `tmpfiles`/`provision.sh`/代码一致；本文未发现其它不一致。

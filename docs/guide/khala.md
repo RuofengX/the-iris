@@ -205,12 +205,12 @@ metadata 里带上类似：
 | `graph_ready` | `graph` | `{"graph", "rev", "ready", "running", "in_flight", "paused", "auto", "last_error"}`。`ready` 是 `pending` 且 `needs` 全部 `done` 的节点 id（图已结束时为空）；`running` 是状态为 `running` 的节点 id；`auto` 才是自动推进（`run` 处于开启时 `list_graphs` summary 里叫 `running`）。 |
 | `graph_log` | `graph`，可选 `since` | `{"graph", "seq", "rev", "log"}`；只返回 `seq` 大于 `since` 的条目。 |
 | `graph_stats` | `graph` | `{"graph", "status", "rev", "seq", "nodes": {total,pending,running,done,failed,cancelled,superseded,interrupted}, "agents", "contexts", "criteria", "usage", "in_flight", "paused", "auto", "last_error"}`。 |
-| `search_experiences` | 可选 `question`、`tags`（数组，必须全部包含）、`scope`（`os`/`runtime`/`tool`/`version`/`note`）、`limit`（不传不截断，`0` 返回空） | `{"experiences": [...]}`；`question` 做全文检索（中文按 bigram 展开），按相关性、置信度、时效与反驳数排序。 |
+| `search_experiences` | 可选 `question`、`tags`（数组，必须全部包含）、`scope`（`os`/`runtime`/`tool`/`version`/`note`）、`limit`（不传不截断，`0` 返回空） | `{"experiences": [...]}`；`question` 做全文检索（中文按 bigram 展开）。顺序是先按 `scope`/`tags` 过滤，再按相关性、置信度、时效与反驳数评分排序，最后 `limit` 截断；返回的经验各累加一次 `retrieval_count`。 |
 | `get_experience` | `id` | 一条经验的全部字段、证据、范围、验证计数与关联。 |
 | `related_experiences` | `id` | `{"id", "related": [{relation, experience}, ...]}`；包括出边与入边。 |
-| `list_methods` | 可选 `status`、`tag` | `{"methods": [summary, ...]}`；summary 含 `id`、`name`、`intent`、`version`、`status`、`tags`、`signature`、`nodes`、`edges`、`uses`、`success_rate`。 |
+| `list_methods` | 可选 `status`、`tag` | `{"methods": [summary, ...]}`；summary 含 `id`、`name`、`intent`、`version`、`status`、`tags`、`signature`、`nodes`、`edges`、`uses`、`success_rate`（不含 `source_runs`）。 |
 | `get_method` | `id` | 方法图：元属性、统计、签名、节点契约与边；`source_runs` 里的图 id 已遮蔽（保留 4 位前缀 + SHA-256 前 8 位），不能当写凭据。 |
-| `search_methods` | 可选 `query`、`tag`、`op`、`status` | `{"methods": [summary, ...]}`；`query` 匹配名称/意图/标签/节点契约。 |
+| `search_methods` | 可选 `query`、`tag`、`op`、`status` | `{"methods": [summary, ...]}`；`query` 不分大小写匹配名称/意图/标签/节点契约的 `does`，`op` 匹配节点的 `op`。摘要同样不含 `source_runs`，所以读端点输出里不会出现原始图 id。 |
 
 ### 写端点工具
 
@@ -255,14 +255,15 @@ metadata 里带上类似：
 | `fail` | `note`、`usage` 可选 | 把本次尝试标为 `failed`。 |
 | `cancel` | `note`、`usage` 可选 | 取消本次尝试，并请求取消远端 A2A 任务。 |
 
-- 参数里没有图、节点或尝试字段，也不会生效：服务端从连接上的 token 解析作用域。
-- 返回 `{"node", "attempt", "status", "rev"}`。
+- 参数里没有图、节点或尝试字段，也不会生效：服务端从连接上的 token 解析作用域（参数里硬塞 `graph`/`node`/`attempt` 会被忽略）。
+- 返回 `{"node", "attempt", "status", "rev"}`；`usage` 会像 A2A 用量一样写回节点。
 - 写入携带 `expected_attempt`，图会话串行提交时原子校验；尝试结束后 token 撤销、监听器关闭并删掉套接字文件，旧 token 再调用返回 `attempt_invalid`。
+- 状态迁移由图本身决定：`submit`/`fail` 只接受 `running`，`cancel` 接受 `pending`/`running`/`interrupted`；状态不允许时返回 `invalid_transition`（但若本次尝试已经结束、token 已撤销，则先得到 `attempt_invalid`）。两种错误都不改变图（含 `rev`）。
 
 ### 版本冲突 rev 与日志
 
 - 图有乐观并发版本 `rev` 与日志序号 `seq`，每次成功写入都让两者各加一，并追加一条日志（`op` 是操作名，`role` 是发起者角色，`detail` 是细节）。
-- 写操作先比较 `rev`：不一致直接返回 `rev_conflict`，错误 JSON 带当前 `rev`。
+- 写操作先比较 `rev`：不一致直接返回 `rev_conflict`，错误 JSON 带当前 `rev`；冲突时图完全不被修改（例如 `revise_node` 冲突不会留下替代节点，旧节点也不会被标 `superseded`）。
 - 顺序：`rev` 检查在「图已结束」检查之前；陈旧 `rev` 对已结束图的写入先得到 `rev_conflict`。
 - 除客户端写操作外，节点运行（`claim`、`begin_attempt`、结果写回）、启动恢复（`interrupt`）、跳过写回（`skip`）也会推进 `rev`。
 - 日志只追加，不滚动丢弃：`log` 保留全部写入历史。

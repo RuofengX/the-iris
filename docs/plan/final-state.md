@@ -57,42 +57,54 @@ systemd 加密凭证里；渲染器拒绝把字面凭据写进镜像与 drop-in�
 - 卡片→`DynamicTool` 支持 v0.3 卡片（或文档写清只支持 v1.0）。
 - 一个可复用的“假 A2A 服务端/假 MCP 服务端”测试夹具，供 infer/irish/khala 共用。
 
-验收：`cargo test -p core` + 下游五个 crate（infer/irish/khala/skill/boxes）全过 +
-`cargo clippy --workspace --all-targets -- -D warnings`。
+验收：`cargo test -p core` + 下游五个 crate（infer/irish/khala/skill/boxes）与 `cargo test -p e2e` 全过 +
+`cargo clippy --workspace --all-targets -- -D warnings`（或直接 `bash scripts/verify.sh`）。
 
 ### 2. infer（A2A 推理服务）
 
 终态：
 
-- 单进程多智能体，A2A v1.0.1 JSON-RPC + SSE，官方 handler/store；本机 UDS 免鉴权；
+- 单进程多智能体，A2A v1.0.1；每张卡片同时挂 JSON-RPC（`/agents/<id>/jsonrpc`）
+  与官方 HTTP+JSON/REST（`/agents/<id>/rest`）两个绑定，卡片 `supportedInterfaces`
+  第 0 位 JSONRPC、第 1 位 HTTP+JSON；官方 handler/store；本机 UDS 免鉴权；
 `IRIS_INFER__HTTP__LISTEN` 开启的对外 HTTP 入口带 Bearer 鉴权（token 只从文件读）。
 - 卡片运行时 CRUD（`/cards`）落 infer 自己的 SQLite `cards_db`，`IRIS_INFER__AGENTS`
 只是种子；卡片 = 智能体定义（`InferAgent`：id/name/description/version/model/
-system_prompt/temperature/allow_self/default）+ 卡片派生信息（工具、沙箱租户、模型策略）。
+system_prompt/temperature/allow_self/default/mcp）+ 卡片派生信息（工具、沙箱租户、模型策略）。
+`mcp` 是这张卡片自带的 `McpConfig` 数组，建卡时连接并追加在全局 `default_mcp` 之后，
+连接或列工具失败使建卡失败（`/cards` 返回 400）。
 - 对外 HTTP 给没自带 `iris.mcp` 的推理请求注入 boxes 沙箱 MCP（socket + tenant 可配）。
 - 会话与任务按「主体 + 智能体 + 上下文」隔离：UDS 主体是连接方 `SO_PEERCRED` uid，
 对外 HTTP 主体是 Bearer token 的摘要；不同主体拿不到对方的会话/任务、也取消不了对方的
-任务；客户端伪造主体头无效。取消窗口与流断开等价；续接轮次 `Task.history` 正确；
+任务（任务记录层主体过滤仍为已知缺口，见下）；客户端伪造主体头无效。取消窗口与流断开等价；续接轮次 `Task.history` 正确；
 答案先发再落库（落库失败只告警）；会话键对三段可逆转义（过长用摘要）；凭据与按请求 MCP
 配置不进 `Task.history`/`Task.metadata`/日志；卡片改动即时生效且落盘。
 
-已有：上述能力当前均已实现并有测试（对外 HTTP 的 `/cards` 增删改查与持久、401/
-Bearer、boxes 注入、主体隔离、会话键转义、先发答案再落库、取消窗口、续接 history、
-存储失败降级、按请求 MCP 成功路径）。
+已有：上述除「任务记录层主体过滤」外的能力当前均已实现并有测试（对外 HTTP 的 `/cards`
+增删改查与持久、401/Bearer、boxes 注入、主体隔离的会话键/父任务/取消句柄、会话键转义、
+先发答案再落库、取消窗口、续接 history、存储失败降级、按请求 MCP 成功路径、卡片自带
+`mcp` 建卡时连上与连不上 400、REST `POST /agents/<id>/rest/message:send`）；
+`crates/e2e` 的 `tests/http_cards.rs` 在真实 TCP 上验卡片 CRUD、鉴权与两个 token 主体的
+会话隔离。
 
 还差（向终态补齐）：
 
-- 每卡片工具策略：卡片自带 `mcp`/技能/图 id/租户字段（当前 `InferAgent` 没有 `mcp`
-  字段，工具只有全局 `default_mcp` 与请求 metadata 的 `iris.mcp`）。
+- 任务记录层主体过滤：`GetTask`/`ListTasks`/`SubscribeToTask` 与跨主体 `CancelTask` 的
+  `TaskStore` 置态目前只按 `taskId` 访问，没有按主体过滤（上游 handler 未装
+  `RequestAuthorizer`，infer 未加自己的实现），**待确认/待补齐**（会话键、父任务与
+  执行器取消句柄已按主体）。
+- 每卡片其余策略：技能/图 id/租户字段仍未进 `InferAgent`（卡片 `mcp` 已有；沙箱租户
+  由对外 HTTP 的 `http.boxes.tenant` 统一给定）。
 - 持久化 TaskStore（当前 `InMemoryTaskStore` 重启丢任务记录；`cards_db` 与 `infer.db`
   的会话上下文不受影响）。
-- REST/gRPC 绑定（官方 `rest_router` 已提供，接线即可）与 push notifications。
+- push notifications 与 gRPC（官方 `rest_router` 已接线；push 存储未配置，gRPC 上游未提供）；
+  `allow_self` 跨 uid 自调用可能被父任务主体校验拒（**待确认**）。
 - 卡片版本化/导入导出/专用默认卡片切换 API（当前只能 PUT 卡片改 `default`）。
 - 用量观测：终态 metadata 与终态答案 artifact 已带 `iris.usage`，补审计日志（不设预算）。
 - A2A 联邦：把远端卡片当工具（core 已有 `A2aCardBuilder`）与卡片发现。
 
-验收：UDS 与对外 HTTP 两套入口的 A2A 流式调用、卡片 CRUD 落盘+重启恢复、
-boxes 注入端到端真实模型调用、`cargo test -p infer`（含取消/并发/历史/存储失败）。
+验收：UDS 与对外 HTTP 两套入口的 A2A 流式调用（含 REST）、卡片 CRUD 落盘+重启恢复、
+boxes 注入端到端真实模型调用、`cargo test -p infer`、`cargo test -p e2e`（四个跨服务场景）。
 
 ### 3. irish（交互 shell）
 
@@ -107,16 +119,18 @@ boxes MCP、`::` 走本机智能体带当前 shell 作为 MCP，半角/全角任
 
 已有：上述 shell 语义与 `-c`/`-p`/脚本/非 TTY/登录壳/退出码都有 CLI 自动化测试；
 `Update` 增量、`contextId` 不被空值回写、渲染失败后继续排空事件、`::` 回退提示均已
-落地；`::` 懒启动的本机 MCP 在共享目录下用 `2710` 专用子目录 + `0660` 套接字。
+落地；`::` 懒启动的本机 MCP 在共享目录下用 `2710` 专用子目录 + `0660` 套接字；
+`-p --local` 的标准输出只写最终回答（本机命令回显/输出与提示走终端或 stderr）；
+`crates/e2e/tests/irish_shell.rs` 覆盖 `::` 全链路（infer 经 UDS MCP 调真实 irish
+本机 shell 的 `shell` 工具）。
 
 还差：
 
 - 把「当前 irish 会话」登记为 infer 卡片的动态工具（当前只是把 shell 当本机 MCP 经
   请求 metadata 提供）。
-- `::` 全链路集成测试；交互循环自动化测试；`--local -p` 输出通道干净（待确认）。
-- 作业控制/补全/历史等 bash 细节的兼容性清单与测试。
+- 交互循环自动化测试；作业控制/补全/历史等 bash 细节的兼容性清单与测试。
 
-验收：`cargo test -p irish` + VM 里 `irish -c`、`irish -p`、PTY 交互三步。
+验收：`cargo test -p irish` + `cargo test -p e2e --test irish_shell` + VM 里 `irish -c`、`irish -p`、PTY 交互三步。
 
 ### 4. khala（经验/方法论图谱）
 
@@ -139,7 +153,7 @@ fchmod/fchown）；节点推理经 A2A 交 infer；图编辑走 MCP 工具；结
 - 经验的语义检索（FTS5 已有，可接 rig-sqlite 的向量索引）；尝试回放/审计导出；
 跨图经验推荐。
 
-验收：`cargo test -p khala`（含 SIGTERM、结束图、取消未确认、节点目录、validate）。
+验收：`cargo test -p khala`（含 SIGTERM、结束图、取消未确认、节点目录、validate）+ `cargo test -p e2e --test khala_mcp`（真实 khala 读端点 + infer）；`crates/e2e/tests/khala_mcp.rs` 覆盖 request `iris.mcp` 调 `list_graphs`。
 
 ### 5. skill（技能库）
 
@@ -158,7 +172,7 @@ URI，frontmatter 校验与 `SKILL_MD` 常量，根级 symlink 限制在所有�
 - 技能依赖/版本与安装升级；技能脚本在 boxes 租户容器里执行的通道；向量检索；
 跨进程写互斥（README 已声明）。
 
-验收：`cargo test -p skill` + VM 里经 UDS 的 MCP 握手与读写。
+验收：`cargo test -p skill` + `cargo test -p e2e --test skill_mcp`（infer + 真实 skill 读端点）+ VM 里经 UDS 的 MCP 握手与读写。
 
 ### 6. boxes（rootless Podman 沙箱）
 
@@ -168,13 +182,18 @@ URI，frontmatter 校验与 `SKILL_MD` 常量，根级 symlink 限制在所有�
 请求校路径租户与对端 uid）；有界输出（尾部 1 MiB）与 FD 区间读取；原子写；先绑套接字
 再对账；快路径校验 managed/tenant/spec 标签；`ContainerNotFound` 重试；对账/回收失败
 可重试；工具定义与分派全部由 rmcp 宏生成；请求体上限 4 MiB；mock 测试全绿 + 真实
-Podman 门控测试。
+Podman 门控测试；内置镜像归档（`IRIS_BOXES__IMAGE_ARCHIVE`，本地 docker-archive
+导入，运行时不拉取）。
 
 已有：上述能力均已落地，默认 `cargo test -p boxes` 的 mock + 真实 UDS 测试通过；
-README 与实现对齐（容器规格、生命周期、工具面、安全默认）。
+README 与实现对齐（容器规格、生命周期、工具面、安全默认）；镜像获取顺序为本地已有
+→ 导入 `IRIS_BOXES__IMAGE_ARCHIVE`（不访问网络）→ `ALLOW_IMAGE_PULL` 才拉取，缺失时
+报错并提示如何提供镜像；`irisos` 镜像自带归档并默认指向它。
 
 还差：
 
+- 真实 Podman 环境下的镜像导入端到端验证（本机/VM 无外网镜像源，只有 mock 与
+  归档解析测试覆盖）。
 - 租户镜像/工具链可配、快照与克隆工作目录、磁盘配额、出网代理与域名白名单、
 microVM 隔离选项、租户删除/归档 API、用 Podman 事件流替代轮询。
 - 真实 Podman 集成测试进 CI（`IRIS_BOXES_TEST_PODMAN=1`）；本轮 VM 里尚未跑。
@@ -193,27 +212,31 @@ microVM 隔离选项、租户删除/归档 API、用 Podman 事件流替代轮�
 `iris-boxes` 因 rootless Podman 需要不套严加固）；sysusers/tmpfiles 不依赖不存在的
 用户名，`/run/iris/sockets` 为 `3775`（setgid+sticky）；`provision.sh` 幂等且出错不假阳性
 （含补 `chown root:iris-services` 与创建节点作用域套接字目录）；`render-config.py` 严格
-校验租户 id/uid/provider 名/凭据字段/`InferAgent` 字段；主用户与 root 的登录 shell 设为
-irish（break-glass 保留 bash）。
+校验租户 id/uid/provider 名/凭据字段/`InferAgent` 字段（含卡片 `mcp`）；主用户与 root 的登录 shell 设为
+irish（break-glass 保留 bash）；自带沙箱镜像（`quay.io/fedora/fedora-minimal:42` 固定 digest
+export 为 `/usr/share/iris/boxes/sandbox-image.tar`，`iris-boxes.service` 默认用
+`IRIS_BOXES__IMAGE_ARCHIVE` 指向它，运行时不拉取）。
 
-已有：上述均已在当前工作树；`python3 -m unittest discover -s irisos/tests` 27 项通过；
-本机纯 qemu VM 冒烟已跑通（provision 返回 0、四个服务 active、UDS/对外 HTTP A2A、
-卡片 CRUD + 重启持久、boxes 跨 UID 注入、irish `-c`/`-p` 到模型层；模型调用因占位符
-key 在提供方鉴权处失败，非代码问题），详见 [`docs/audit/current-version.md`](../audit/current-version.md)
-第六节。
+已有：上述均已在当前工作树（含 `irisos/vm-verify/` 纯 qemu 验证机、`scripts/verify.sh`
+一键门禁与 flake `checks.verify` 离线检查）；`python3 -m unittest discover -s irisos/tests`
+40 项通过（含 `test_vm_verify.py` 10 项）；本机纯 qemu VM 冒烟已跑通（provision 返回 0、
+四个服务 active、UDS/对外 HTTP A2A、卡片 CRUD + 重启持久、boxes 跨 UID 注入、irish
+`-c`/`-p` 到模型层；模型调用因占位符 key 在提供方鉴权处失败，非代码问题），详见
+[`docs/audit/current-version.md`](../audit/current-version.md) 第六节。
 
 还差：
 
 - 真 bootc qcow2 产出与启动/升级/回滚验证：`bootc-image-builder` 需要 rootful podman
 （本机 toolbx 不可用）；可选路线：交互 sudo 跑 rootful podman，或继续用宿主
 `qemu-system-x86_64` 直接引导 bootc qcow2。
-- TPM2 密封凭证；多用户；出厂镜像的自动化冒烟（渲染测试 + 部署静态测试已入仓，可扩
-成 CI）；仓库新增的一键验证入口（若已加入当前工作树，文件名以仓库为准，未入仓时按
-上面的命令逐条跑）。
+- TPM2 密封凭证；多用户；出厂镜像的自动化冒烟 CI 化（现有的 40 项单测、`verify.sh`、
+  flake check 与 `irisos/vm-verify` 已入仓，可接 CI）；自带沙箱镜像在 VM 里的真实
+  boxes 容器创建（目前仅验证到归档已拷入镜像与单元默认值）。
 
-验收：`python3 -m unittest discover -s irisos/tests`（当前 27 项）+ `bash -n
-irisos/provision.sh` + `render-config.py --check` + 本机 libvirtd VM 跑通
-`provision.sh` 返回 0、四服务 active、A2A/对外 HTTP/卡片 CRUD/irish 全绿。
+验收：`python3 -m unittest discover -s irisos/tests`（当前 40 项）+ `bash -n
+irisos/provision.sh` + `render-config.py --check` + `bash scripts/verify.sh` +
+本机 `irisos/vm-verify` 跑通 `provision.sh` 返回 0、四服务 active、A2A/对外 HTTP/卡片
+CRUD/irish 全绿。
 
 ## 四、直接构建这套终态需要什么
 
@@ -223,8 +246,9 @@ irisos/provision.sh` + `render-config.py --check` + 本机 libvirtd VM 跑通
 - 虚拟化：libvirt session 侧 `virtqemud`（已 active）、`qemu:///session`、`/dev/kvm`
 （666 可读写）、`virsh`/`qemu-img`/`genisoimage`（宿主 /usr/bin）、Fedora Cloud 45
 qcow2（`~/.local/share/libvirt/images/irisos-cloud-45.qcow2`）；
-- 构建：nix devShell（rustc 1.99.1、cargo、clippy、fmt、python3）；真实 API key（文件
-方式，不入库）——本机 VM 冒烟用的是占位符 key，真实模型调用仍需真 key。
+- 构建：nix devShell（rustc 1.99.1、cargo、clippy、fmt、python3）；`nix flake check`
+可离线跑（不联网）；完整门禁 `bash scripts/verify.sh`；真实 API key（文件方式，不入库）
+——本机 VM 冒烟用的是占位符 key，真实模型调用仍需真 key。
 
 ### 缺口（要打通终态需先解决）
 
@@ -240,7 +264,10 @@ qcow2（`~/.local/share/libvirt/images/irisos-cloud-45.qcow2`）；
    在入口先发一版清理快照）。
 4. **需要明确的边界**：多租户与鉴权（当前单用户 appliance + 共享组 0660、套接字
    权限是唯一边界）；khala 图 id 是否拆独立写凭据（当前按设计只做文档硬约束）。
-   infer 的主体隔离（UDS uid / HTTP token 摘要）已实现，不再待定。
+   infer 的主体隔离（UDS uid / HTTP token 摘要）已实现，会话键/父任务/取消句柄按主体；
+   任务记录层（`GetTask`/`ListTasks`/`SubscribeToTask` 与跨主体 `CancelTask` 的
+   `TaskStore` 置态）主体过滤仍**待确认/待补齐**；`allow_self` 跨 uid 自调用
+   **待确认**。
 
 ### 顺序（按依赖，不按阶段稀释）
 
@@ -250,5 +277,6 @@ irish —— **已跑通**，结果见 [`docs/audit/current-version.md`](../audi
    六；剩余的模型调用验证需要真实 API key。
 3. bootc 镜像真机验证（先解决 rootful podman 或 qemu 直导）。
 4. 真实 Podman boxes 集成测试。
-5. 终态补齐项：infer 持久化 TaskStore/卡片级工具策略、irish 与 khala 的剩余测试缺口、
-irish `::` 全链路测试、跨 crate 下沉、CI 化。
+5. 终态补齐项：infer 持久化 TaskStore 与任务记录层主体过滤、卡片剩余字段（技能/图 id/
+   租户）、irish 交互循环自动化、跨 crate 下沉、CI 化（现有 `scripts/verify.sh` 与
+   flake check 已入仓）。

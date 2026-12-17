@@ -12,6 +12,13 @@
 - 第二批修完后的复核（当前工作树，含 `925271e`）：下面两张表里已完成项已改成「已修」，
   S-7 是按设计保留、S-13 与 C-15 改为文档化，其余未修项保留并改成现状；新增文末
   「本机纯 qemu VM 冒烟结果」。
+- 文档对齐（当前工作树 `38bf6b3`）：代码新增了每张卡片的官方 HTTP+JSON/REST 绑定
+  （`/agents/<id>/rest`，卡片 `supportedInterfaces` 两位）、卡片自带 `mcp`（建卡时连接，
+  失败使 `/cards` 返回 400）、`crates/e2e` 端到端场景、`scripts/verify.sh`、`irisos/vm-verify`
+  与 flake `checks.verify`。本文件与 `docs/guide/infer.md`、`README.md`、
+  `docs/plan/final-state.md`、`docs/design/architecture.md`、`docs/design/threat-model.md` 同步；
+  `docs/guide/khala.md`、`docs/design/config.md`、`docs/guide/irisos.md`、`irisos/**` 与
+  `crates/**` 不在本次改动范围。
 
 ## 结论摘要
 
@@ -55,7 +62,7 @@
 - **文档漂移**：`docs/design/config.md` 的 boxes 表补默认值与 `PODMAN_SOCKET`/`NETWORK_MODE` 校验说明、生成物表补 `10-user-manager.conf` 与 `10-tenants.conf`；`iris-khala.service` 补 `IRIS_KHALA__SOCKET` 默认值；`provision.sh` 过时的「按 SO_PEERCRED uid 认证」注释改正；`irisos/README.md` 旧描述与 `RuntimeDirectory=iris-infer` 同步删除；验收命令改用 `python3`（Containerfile 已装 python3，不再依赖 curl）；`irisos.example.toml` 补字段全集与约束说明；根 `README.md` 改正「skill 与 boxes 独立直接用 rmcp」（它们都依赖 `core`，只是另直接用 `rmcp` 提供 MCP 服务端）。
 - **依赖与可复现性**：根 `Cargo.toml` 删除无人用的 `toml = "0.9"`（`cargo metadata --locked --offline` 通过）；`irisos/README.md` 与 `Containerfile` 的构建命令补 `--locked`；`iris-infer.service` 补 `UMask=0077`、`RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK`、`SystemCallFilter=@system-service`、`ProtectClock`/`ProtectHostname`/`RestrictRealtime`/`MemoryDenyWriteExecute=yes` 并去掉未用的 `RuntimeDirectory=iris-infer`；`iris-skill.service`/`iris-khala.service` 补用户级 `ProtectSystem=strict` 与 `ReadWritePaths=-%h/.agents` 等（`provision.sh` 创建 `~/.agents`）；`Containerfile` 的 `BASE_IMAGE` 默认固定为 2026-12-16 的 digest 且构建期拒绝非 `@sha256:` 形式，`patchelf` 改为同一 `RUN` 内临时安装并移除；`flake.nix` 删掉写死的 `http_proxy=127.0.0.1:7890`（改为只有设置 `NIX_ENV_PROXY` 或环境已有代理时才使用/沿用），devShell 补 `skopeo`/`jq`（`systemd-tmpfiles` 不在 devShell，已在 README 说明可用宿主机或 `nix shell nixpkgs#systemd`）。
 - **首次启动缺凭证**：采用文档方案，在 `irisos/README.md` §4 开头与 `docs/guide/irisos.md` 显著提示（未给单元加 `ExecStartPre`，避免 provision 前单元进入失败循环）。
-- **测试**：`irisos/tests/test_render_config.py` 从 10 项增加到 21 项，覆盖上述新增校验、`_systemd_quote` 的引号/换行/`\r`/C0 控制字符、`--check` 失败路径且不写根、`--strip-secrets` 往返与幂等、幂等渲染与残留清理、符号 uid（`root`/`breakglass`）和显式空 tenants；新增 `irisos/tests/test_deploy_files.py`（6 项）静态回归检查 S-2/S-3/S-4、单元加固、Containerfile digest/patchelf 与 flake 代理/工具，合计 27 项通过。
+- **测试**：`irisos/tests/test_render_config.py` 从 10 项增加到 21 项，覆盖上述新增校验、`_systemd_quote` 的引号/换行/`\r`/C0 控制字符、`--check` 失败路径且不写根、`--strip-secrets` 往返与幂等、幂等渲染与残留清理、符号 uid（`root`/`breakglass`）和显式空 tenants；新增 `irisos/tests/test_deploy_files.py`（6 项）静态回归检查 S-2/S-3/S-4、单元加固、Containerfile digest/patchelf 与 flake 代理/工具，当时合计 27 项通过（现含 `test_vm_verify.py` 共 40 项）。
 - **未在本轮范围**：`crates/*/Cargo.toml` 的 `base64` 版本分叉（workspace 0.23 / boxes、skill 0.22）与 khala 的 `rand = "0.8"`、`rmcp = "3.12"` 实际锁 3.13.0，均属于其他子代理/后续；本轮未改 `crates/**`。
 
 ## 本轮已修（第二批：core / boxes / khala+skill / infer+irish）
@@ -155,15 +162,19 @@
   （`render-config.py:171-175`、`core/src/config.rs:64-69`）；省略 `[boxes.tenants]` 时
   渲染器静默授予 infer 跨 UID 访问，与 boxes 自身默认 `{}` 不一致（已保留行为并在文档写明）；`providers.*.api_key`
   被静默删掉（已改为报错）。
-- `tmpfiles` 的 `khala-nodes` 行、`provision.sh:15-16` 的「按 SO_PEERCRED 认证」、
-  `irisos/README.md:361` 的旧描述、`docs/design/config.md` 的生成物表与 boxes 默认值、
-  `iris-khala.service` 缺 `IRIS_KHALA__SOCKET`、`irisos.example.toml` 字段说明、根 `README.md` 的依赖描述（以上第二批已修）；
-  原先待其他子代理的三处文档漂移已对齐（当前工作树核对）：`docs/guide/khala.md` 已写
+- 第二批已修的历史漂移（留记录）：`tmpfiles` 的 `khala-nodes` 行、`provision.sh` 的「按
+  SO_PEERCRED 认证」注释、`irisos/README.md` 旧描述、`docs/design/config.md` 的生成物表与
+  boxes 默认值、`iris-khala.service` 缺 `IRIS_KHALA__SOCKET`、`irisos.example.toml` 字段说明、
+  根 `README.md` 的依赖描述。
+- 三处文档漂移已对齐（当前工作树核对）：`docs/guide/khala.md` 已写
   「只有一个 `serve` 子命令」、`crates/skill/README.md` 端点默认与代码一致（默认绑定读+写、
   dangerous 默认不绑）、`crates/boxes/README.md` 套接字权限统一为固定 `0660`。
   （不属于本次文档审计、未改）`crates/skill/README.md` 末尾的「接入 infer 智能体」示例
-  仍写 `IRIS_INFER__AGENTS` 里带 `mcp` 字段，而当前 `InferAgent` 没有 `mcp` 字段、
-  工具只由全局 `default_mcp` 与请求 metadata 的 `iris.mcp` 提供，待后续修正。
+  在 `IRIS_INFER__AGENTS` 里带 `mcp` 字段；卡片 `mcp` 现在是 `InferAgent` 的合法字段
+  （`McpConfig` 数组，建卡时连接，失败使 `/cards` 返回 400），示例与实现一致，无需修改。
+  卡片 `mcp` 也已在 `irisos/render-config.py` 里同步：`AGENT_KEYS` 包含 `mcp`，与
+  `default_mcp` 共用同一份校验（只允许 HTTP MCP、拒绝 `command`/`args`/`env`/`cwd`、
+  拒绝 `authorization`/`headers` 字面凭据，需要 `url` 或 `socket`）。
 - 依赖/可复现性：`Cargo.toml` 的 `toml = "0.9"` 无人使用（第二批已删）；`irisos/README.md` 构建命令缺 `--locked`、devShell 缺 `skopeo`/`jq` 且默认写死 `http_proxy`（第二批已修，`systemd-tmpfiles` 仍未进 devShell，已写明替代命令）；khala 已去 `rand` 改 `getrandom`。仍待后续：
   `base64` 版本分叉（workspace `0.23` / boxes、skill `0.22` 直接依赖）；根 `Cargo.toml` 的
   `rmcp = "3.12"` 实际锁到 3.13.0（声明与锁定不一致）。
@@ -188,7 +199,12 @@
 
 - infer（已补）：取消窗口（含取消句柄未登记）、同 `contextId` 并发被拒、父任务归属校验、
   `sanitize` 的 `get`/`list`/`begin_cancel`、续接 `Task.history`、会话存储失败降级、
-  按请求 MCP 成功路径、主体隔离（本机 UID / 对外 token 摘要）与 `/cards` 增删改查。
+  按请求 MCP 成功路径、主体隔离（本机 UID / 对外 token 摘要）与 `/cards` 增删改查；
+  本轮又补了卡片自带 `mcp`（建卡时连上并可被任务调用、连不上 `POST /cards` 返回 400
+  且不落库）与 REST `POST /agents/<id>/rest/message:send`（`crates/infer/tests/server.rs`）。
+  已知缺口：任务记录层（`GetTask`/`ListTasks`/`SubscribeToTask`、跨主体 `CancelTask`
+  的 TaskStore 置态）无主体过滤，**待确认**（详见 `docs/guide/infer.md` 与
+  `docs/design/threat-model.md`）。
 - core（已补）：失败轮次重试、`StopReason::Length`、流中断 `Incomplete`、`Assembly` 取舍
   规则、`timeout_secs` 行为、并发 `bind_unix_with`、`remove_dir_tree_under` 遇中间符号
   链接；当前 114 个单元测试全绿。
@@ -200,9 +216,13 @@
   `SO_PEERCRED` 校验（默认只允许守护进程自身 uid、列表授权、403）与 4 MiB 请求体 413；
   **真实 Podman 路径仍默认跳过**（未设 `IRIS_BOXES_TEST_PODMAN=1` 时直接返回 ok，环境变量
   名已统一为 `IRIS_BOXES_TEST_*`），需宿主 rootless Podman 与预载镜像，本轮 VM 里未跑。
-- irish（部分已补）：`-c`/`-p`/脚本/非 TTY/登录壳/退出码有 CLI 自动化测试；**`::` 全链路
-  与交互循环仍无自动化测试**。
-- irisos：`default_mcp` 凭据（已补）；第二批已补 `providers` 大小写/重名、`boxes.tenants` 非法值、uid 范围、`_systemd_quote` 的引号/换行/`\r`/C0 控制字符、`--check` 失败路径、`--strip-secrets` 往返、幂等与残留文件，并新增部署文件静态回归检查（共 27 项，已在本轮运行通过）。
+- irish（部分已补）：`-c`/`-p`/脚本/非 TTY/登录壳/退出码有 CLI 自动化测试；
+  `-p --local` 与 `::` 全链路已由 `crates/e2e/tests/irish_shell.rs` 覆盖（infer 经 UDS
+  MCP 调真实 irish 本机 shell 工具）；**交互循环自动化仍无测试**。
+- irisos：`default_mcp` 凭据（已补）；第二批已补 `providers` 大小写/重名、`boxes.tenants` 非法值、uid 范围、`_systemd_quote` 的引号/换行/`\r`/C0 控制字符、`--check` 失败路径、`--strip-secrets` 往返、幂等与残留文件，并新增部署文件静态回归检查；卡片 `mcp` 与 `default_mcp` 共用一份校验（拒绝字面凭据、只允许 HTTP、需要 `url` 或 `socket`）；现共 40 项（`test_render_config.py` 22 + `test_deploy_files.py` 6 + `test_vm_verify.py` 10，含 `irisos/vm-verify` 的静态检查）。
+- 仓库级：`cargo test -p e2e` 四个跨服务场景（`skill_mcp`/`khala_mcp`/`http_cards`/
+  `irish_shell`，真实 UDS/TCP 服务 + rig 脚本化 mock 模型）；`scripts/verify.sh` 一键
+  门禁；`nix flake check` 的离线检查；`irisos/vm-verify` 纯 qemu 验证机。
 
 ## 建议排期
 
@@ -211,11 +231,17 @@
 2. 正确性：C-1/C-2、C-4/C-8/C-9/C-10、C-5/C-6/C-11/C-12、C-7/C-13/C-14、
    C-15/C-16/C-17（已修；C-15 为文档化）。
 3. 隐式上限与配置契约：MCP 超时/响应上限显式化或写明、统一 `0` 语义、渲染器校验（已修）。
-4. 仍属后续：真实 Podman 集成测试、`base64` 版本分叉与 `rmcp` 声明/锁定不一致、
-   irish `::` 全链路与交互循环测试、真实 bootc 镜像启动/升级/回滚验证。
-5. 文档同步：本轮文档漂移审计已对齐 `docs/design/config.md`、根 `README.md`、
-   `docs/plan/final-state.md` 与本文件（`docs/guide/khala.md`、`irisos/README.md`、
-   `docs/guide/irisos.md`、`crates/**` 由其他 worker 负责，本次未改）。
+4. infer 能力补齐：卡片 `mcp` 与 REST 绑定已落地；仍待：持久化 TaskStore、任务记录层
+   主体过滤（`GetTask`/`ListTasks`/`SubscribeToTask` 与跨主体 `CancelTask` 的 TaskStore
+   置态，**待确认/待补齐**）、`allow_self` 跨 uid 自调用是否被父任务主体校验拒
+   （**待确认**）、push notifications 与 gRPC。
+5. 仍属后续：真实 bootc 镜像启动/升级/回滚（真机）、真实 Podman 集成测试环境
+   （`IRIS_BOXES_TEST_PODMAN=1`）、`base64` 版本分叉与 `rmcp` 声明/锁定不一致、
+   irish 交互循环自动化。
+6. 文档同步：本轮已对齐 `docs/guide/infer.md`、根 `README.md`、`docs/plan/final-state.md`、
+   `docs/design/architecture.md`、`docs/design/threat-model.md` 与本文件；`docs/guide/khala.md`、
+   `docs/design/config.md`、`docs/guide/irisos.md`、`irisos/**` 与 `crates/**` 由其他
+   worker 负责，本次未改。
 
 ## 六、本机纯 qemu VM 冒烟结果
 
@@ -235,3 +261,5 @@
 - `irish -c` 与 `irish -p` 都能走到 infer 的模型层。
 - 模型调用本身因 VM 里用的是占位符测试 key 而在模型提供方鉴权处失败（**不是代码问题**）。
 - 真实 Podman 集成测试（`IRIS_BOXES_TEST_PODMAN=1`）尚未在 VM 里跑。
+- 上面这套冒烟已固化为可重跑入口：`irisos/vm-verify/`（纯 qemu 验证机，`stage.sh` →
+  `serve.py` → `launch.sh` → 看 `irisos/dist/report.log`）与 `scripts/verify.sh`（仓库门禁）。

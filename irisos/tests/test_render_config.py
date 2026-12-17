@@ -48,6 +48,14 @@ class RenderConfigTests(unittest.TestCase):
             self.assertNotIn("IRIS_INFER__HTTP__", infer_conf.read_text())
             boxes_conf = root / "etc/systemd/user/iris-boxes.service.d/10-config.conf"
             self.assertIn("unix:///run/user/1001/podman/podman.sock", boxes_conf.read_text())
+            self.assertIn(
+                "IRIS_BOXES__IMAGE=quay.io/fedora/fedora-minimal:42",
+                boxes_conf.read_text(),
+            )
+            self.assertIn(
+                "IRIS_BOXES__IMAGE_ARCHIVE=/usr/share/iris/boxes/sandbox-image.tar",
+                boxes_conf.read_text(),
+            )
             self.assertIn('IRIS_BOXES__TENANTS={"iris":{"uids":[1001,990]}}', boxes_conf.read_text())
             self.assertIn("IRIS_BOXES__SHELL__DEFAULT_TIMEOUT_SECS=0", boxes_conf.read_text())
             skill_conf = root / "etc/systemd/user/iris-skill.service.d/10-config.conf"
@@ -63,6 +71,25 @@ class RenderConfigTests(unittest.TestCase):
             for path in root.rglob("*"):
                 if path.is_file():
                     self.assertNotIn("sk-请替换", path.read_text())
+
+    def test_boxes_image_archive_渲染(self) -> None:
+        envs = RENDER.render_env(
+            {
+                "boxes": {
+                    "image": "quay.io/fedora/fedora-minimal:42",
+                    "image_archive": "/usr/share/iris/boxes/sandbox-image.tar",
+                }
+            },
+            self.uids,
+            "iris",
+        )
+        self.assertEqual(
+            envs["boxes"]["IRIS_BOXES__IMAGE"], "quay.io/fedora/fedora-minimal:42"
+        )
+        self.assertEqual(
+            envs["boxes"]["IRIS_BOXES__IMAGE_ARCHIVE"],
+            "/usr/share/iris/boxes/sandbox-image.tar",
+        )
 
     def test_缺省_tenants_按本机_uid_补默认(self) -> None:
         envs = RENDER.render_env({"infer": {"socket": "/tmp/infer.sock"}}, self.uids, "iris")
@@ -142,6 +169,74 @@ class RenderConfigTests(unittest.TestCase):
                         self.uids,
                         "iris",
                     )
+
+    def test_卡片_mcp_与_default_mcp_同规则校验(self) -> None:
+        # 卡片 mcp 同样会随 IRIS_INFER__AGENTS 烤进镜像与 drop-in。
+        agent = {
+            "id": "iris",
+            "name": "Iris",
+            "mcp": [{"name": "skill", "url": "http://localhost:7000/mcp"}],
+        }
+        envs = RENDER.render_env({"infer": {"agents": [agent]}}, self.uids, "iris")
+        self.assertEqual(
+            envs["infer"]["IRIS_INFER__AGENTS"][0]["mcp"],
+            [{"name": "skill", "url": "http://localhost:7000/mcp"}],
+        )
+        bad_variants = (
+            {"authorization": "Bearer sk-明文令牌"},
+            {"headers": {"X-Api-Key": "sk-明文令牌"}},
+            {"command": "/bin/sh"},
+        )
+        for bad in bad_variants:
+            with self.subTest(bad=bad):
+                with self.assertRaises(RENDER.ConfigError):
+                    RENDER.render_env(
+                        {
+                            "infer": {
+                                "agents": [
+                                    {
+                                        "id": "iris",
+                                        "name": "Iris",
+                                        "mcp": [{"name": "m", "url": "http://localhost/mcp", **bad}],
+                                    }
+                                ]
+                            }
+                        },
+                        self.uids,
+                        "iris",
+                    )
+        # 既没 url 也没 socket 的条目拒绝；只有 socket 的 UDS MCP 允许。
+        with self.assertRaises(RENDER.ConfigError):
+            RENDER.render_env(
+                {
+                    "infer": {
+                        "agents": [
+                            {"id": "iris", "name": "Iris", "mcp": [{"name": "m"}]}
+                        ]
+                    }
+                },
+                self.uids,
+                "iris",
+            )
+        envs = RENDER.render_env(
+            {
+                "infer": {
+                    "agents": [
+                        {
+                            "id": "iris",
+                            "name": "Iris",
+                            "mcp": [{"name": "boxes", "socket": "/run/iris/sockets/boxes.sock"}],
+                        }
+                    ]
+                }
+            },
+            self.uids,
+            "iris",
+        )
+        self.assertEqual(
+            envs["infer"]["IRIS_INFER__AGENTS"][0]["mcp"][0]["socket"],
+            "/run/iris/sockets/boxes.sock",
+        )
 
     def test_带字面凭据的配置不会生成剥离副本(self) -> None:
         config = (

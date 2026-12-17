@@ -112,10 +112,11 @@ infer 默认只提供本机 Unix 域套接字入口（`http://localhost` 卡片�
   重定向；`McpConfig` 的 `Debug` 对 `authorization`/`headers` 脱敏。旧的
   `command`/`args`/`env`/`cwd` 与 `transport:"stdio"` 会被反序列化直接拒绝，infer
   不会启动任何子进程。
-- **`IRIS_INFER__DEFAULT_MCP` 里不能带字面凭据**：`authorization` 与 `headers` 会被
-  `irisos/render-config.py` 在校验处直接拒绝，因为 `default_mcp` 会写进镜像里的
+- **`IRIS_INFER__DEFAULT_MCP` 与卡片 `mcp` 里不能带字面凭据**：`authorization` 与 `headers`
+  会被 `irisos/render-config.py` 在校验处直接拒绝（两者共用一份 `_clean_mcp_list`，
+  同样拒绝 `command`/`args`/`env`/`cwd`、要求 `url` 或 `socket`），因为它们会写进镜像里的
   `irisos.toml` 与 systemd drop-in；需要凭据的 MCP 由调用方在请求 metadata 的
-  `iris.mcp` 里按请求提供。
+  `iris.mcp` 里按请求提供，或运行时经对外 HTTP 的 `/cards` 写进 `cards.db`。
 - **不设白名单、不做入口形状限制**：任何可达的 HTTP MCP 服务都可以作为工具来源；
   本机服务（boxes/skill/khala/irish）各自在自己的 UDS 上提供 Streamable HTTP MCP。
   安全边界：能连上 infer 任一入口的调用方就等同于 `iris-infer` 进程本身，可以以它的
@@ -194,7 +195,8 @@ infer 默认只提供本机 Unix 域套接字入口（`http://localhost` 卡片�
 | `IRIS_BOXES__SOCKET_DIR` | 非空时只替换套接字所在目录、保留原文件名 | 空 |
 | `IRIS_BOXES__PODMAN_SOCKET` | Podman 的 Docker 兼容 API 地址（只接受 `unix://...` 或绝对路径，不能含空白或控制字符） | `unix://$XDG_RUNTIME_DIR/podman/podman.sock`，否则 `unix:///run/user/<uid>/podman/podman.sock` |
 | `IRIS_BOXES__PODMAN_TIMEOUT_SECS` | bollard 请求（含连接）超时，秒；0 表示不限 | `0` |
-| `IRIS_BOXES__IMAGE` | 租户容器镜像（非空且不能含空白/控制字符） | `docker.io/library/debian:12-slim` |
+| `IRIS_BOXES__IMAGE` | 租户容器镜像（非空且不能含空白/控制字符）；crate 默认 `docker.io/library/debian:12-slim`，`iris-boxes.service` 默认 `quay.io/fedora/fedora-minimal:42` | `docker.io/library/debian:12-slim` |
+| `IRIS_BOXES__IMAGE_ARCHIVE` | 本地 docker-archive 镜像归档路径；镜像不在本地时先导入，不访问网络 | 空（`iris-boxes.service` 默认 `/usr/share/iris/boxes/sandbox-image.tar`） |
 | `IRIS_BOXES__ALLOW_IMAGE_PULL` | 本地缺镜像时是否自动拉取 | `false` |
 | `IRIS_BOXES__WORKSPACE_ROOT` | 租户工作目录根（必须是绝对路径，可用 `~` 开头；不能含冒号或 NUL） | `~/.agents/boxes/workspaces` |
 | `IRIS_BOXES__IDLE_TTL_SECS` / `__REAPER_INTERVAL_SECS` | 空闲容器回收与清理间隔（都必须大于 0） | `1800` / `60` |
@@ -220,7 +222,7 @@ infer 默认只提供本机 Unix 域套接字入口（`http://localhost` 卡片�
 `[providers.*]`、`[infer]`（`socket`/`db`/`cards_db`/`agents`/`default_mcp`/`http`）、
 `[infer.http]`（`listen`/`token_file`/`public_url`/`boxes`）、`[infer.http.boxes]`
 （`socket`/`tenant`）、`[irish.a2a]`（`socket`）、`[irish.boxes]`（`socket`/`tenant`）、
-`[irish.host]`（`socket_dir`）、`[boxes]`（含 `[boxes.shell]` 与 `[boxes.tenants.*]`）、
+`[irish.host]`（`socket_dir`）、`[boxes]`（含 `image`/`image_archive`/…、`[boxes.shell]` 与 `[boxes.tenants.*]`）、
 `[skill]`（含 `[[skill.roots]]`）、`[khala]`（含 `[khala.a2a]`）。根级与 `[provider]` 的
 `api_key` 在 `--strip-secrets` 时被剥离、渲染时忽略（其中 `[provider].api_key` 供
 `provision.sh` 写 systemd 加密凭证）；`[providers.*].api_key` 直接报错。它渲染出的文件

@@ -65,6 +65,14 @@ system_prompt = ""
 temperature = 0.7
 allow_self = false
 default = true
+# 卡片自带的 MCP 服务器（McpConfig 数组，默认空）。建卡时连接并列出工具，
+# 连不上会让建卡失败（对外 HTTP 的 /cards 返回 400）。只允许 HTTP MCP，
+# 需要 url 或 socket；不能写 authorization/headers（同 default_mcp，会在
+# 校骑处直接拒绝，因为它们会烤进镜像与 drop-in）。
+# [[infer.agents.mcp]]
+# name = "boxes"
+# url = "http://localhost/tenants/iris/mcp"
+# socket = "/run/iris/sockets/boxes.sock"
 
 # 可选的对外 HTTP 入口（IRIS_INFER__HTTP__*）：不写 [infer.http] 或 listen 留空
 # 就不开对外 HTTP 服务，只有本机 UDS 入口。开启后除 /healthz 外都要
@@ -111,7 +119,11 @@ socket_dir = "/run/iris/sockets"
 # PODMAN_SOCKET 只接受 unix://... 或绝对路径，不能含空白或控制字符。
 podman_socket = "unix:///run/user/${primary_uid}/podman/podman.sock"
 podman_timeout_secs = 0
-image = "docker.io/library/debian:12-slim"
+image = "quay.io/fedora/fedora-minimal:42"
+# IRIS_BOXES__IMAGE_ARCHIVE：本地 docker-archive 镜像归档路径。镜像不在本地时
+# 先导入这份归档，不访问网络（默认镜像就是镜像里烘焙的
+# /usr/share/iris/boxes/sandbox-image.tar）；留空则不导入归档。
+image_archive = "/usr/share/iris/boxes/sandbox-image.tar"
 allow_image_pull = false
 workspace_root = "~/.agents/boxes/workspaces"
 idle_ttl_secs = 1800

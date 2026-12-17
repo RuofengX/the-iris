@@ -31,6 +31,7 @@ irisOS 用 systemd 把各进程编排在一起：每个 crate 一个进程、一
 | `irisos/Containerfile` | - | Fedora bootc 45 派生镜像定义；构建上下文为 `irisos/` |
 | `irisos/vm-verify/*` | -（宿主机运行，不进镜像） | 纯 qemu 本机验证机工具链（stage/serve/launch/run 与 cloud-init 模板），见 §12 与 [`irisos/vm-verify/README.md`](vm-verify/README.md) |
 | `irisos/dist/*`（构建时生成，不入库） | `/usr/bin/{irish,khala,infer,skill,boxes}` | 五个服务/工具二进制 |
+| `irisos/dist/boxes-image.tar`（构建时生成，不入库） | `/usr/share/iris/boxes/sandbox-image.tar` | boxes 沙箱镜像的 docker-archive（固定 digest 的 `quay.io/fedora/fedora-minimal:42`），运行时导入不访网络，见 §3.4 |
 | `irisos/systemd/system/iris-infer.service` | `/usr/lib/systemd/system/iris-infer.service` | 系统服务；唯一持有 provider API key |
 | `irisos/systemd/user/iris-skill.service` | `/usr/lib/systemd/user/iris-skill.service` | 用户服务（`systemd --user`） |
 | `irisos/systemd/user/iris-khala.service` | `/usr/lib/systemd/user/iris-khala.service` | 用户服务（`systemd --user`） |
@@ -45,6 +46,7 @@ irisOS 用 systemd 把各进程编排在一起：每个 crate 一个进程、一
 
 - **基础镜像**：Fedora bootc 45，`Containerfile` 默认固定为 2026-12-16 的 manifest list digest `quay.io/fedora/fedora-bootc@sha256:7801f7580f8bbd44c2bddfd4c00cc7d3e69302318190135291c394cf026e99d4`，并且构建期用 `RUN` 拒绝非 `@sha256:` 形式的 `BASE_IMAGE`（可用 `--build-arg BASE_IMAGE=...@sha256:<digest>` 换新 digest）。
 - **服务形态**：二进制直接放 `/usr/bin`，随 OS 镜像原子升级/回滚，不在构建期嵌套 `podman pull/build`。`infer` 是系统服务；`skill`、`khala`、`boxes` 是主用户 `iris` 的 `systemd --user` 服务（配合 linger）；`irish` 不是常驻服务，而是登录 shell。
+- **自带沙箱镜像**：boxes 的租户容器镜像随镜像出厂：构建脚本在宿主机把固定 digest 的 `quay.io/fedora/fedora-minimal:42` 导出成 docker-archive，`Containerfile` 只 `COPY` 它到 `/usr/share/iris/boxes/sandbox-image.tar`；`iris-boxes.service` 默认 `IRIS_BOXES__IMAGE` 与 `IRIS_BOXES__IMAGE_ARCHIVE`，boxes 本地缺镜像时先从归档导入，不访外网（`allow_image_pull` 默认 `false`）。用户可用 `[boxes].image` / `image_archive` 覆盖，见 §3.4。
 - **配置来源是 `irisos.toml`，运行时仍是环境变量**：每个 crate 仍只读自己的 `IRIS_<CRATE>__<键>` 环境变量；`irisos.toml` 由 `irisos/render-config.py` 翻译成 systemd drop-in（模块默认值仍写在单元 `Environment=` 里，drop-in 覆盖它）。uid 可以用符号 `"root"`/`"primary"`/`"breakglass"`/`"infer"`，渲染时按本机实际 uid 替换。`provider.api_key` 永远不会写进生成的 drop-in 或镜像，只用于本地测试 VM 注入和 `provision.sh --api-key-file`；`providers.*.api_key` 明确报错（多 provider 多密钥未实现），命名 provider 名字只能小写 `[a-z0-9_-]+`（模型引用写小写如 `fast/模型名`）。改配置 = 改 `irisos.toml` 后重跑 `provision.sh --config-file <path>`（或重烘镜像）。完整变量表见 [`docs/design/config.md`](../docs/design/config.md)。
 - **本机 A2A 入口**：`infer` 的默认入口是本机 UDS `/run/iris/sockets/infer.sock`（0660，共享组 `iris-services`），免鉴权。`irish`（默认）、`khala`（`IRIS_KHALA__A2A__SOCKET`）与任何本机程序都走它。对外 HTTP 入口默认关闭，可在 `irisos.toml` 的 `[infer.http]` 里显式开启（需要 Bearer token 文件，见 §4.1）；不开启时唯一常驻密钥是 provider API key。
 - **密钥隔离**：只有 `iris-infer.service` 持有上游 provider API key（infer 只接受 HTTP MCP 服务，不启动子进程；其他服务/客户端不配置该密钥），通过 systemd encrypted credential 注入：`LoadCredentialEncrypted=iris-infer-api-key:/var/lib/iris/credstore/iris-infer-api-key`，并设 `Environment=IRIS_API_KEY_FILE=%d/iris-infer-api-key`。密文放 `/var/lib/iris/credstore/`（0600 root:root；`/var` 不随 rollback 回滚）。`irish`、`khala`、`skill`、`boxes` 都不持有 provider key；它们之间的本机 A2A 也不需要任何 token（见上一条）。
@@ -94,7 +96,7 @@ bash .agents/skills/irisos-build/scripts/build.sh
 # 可选：TAG=irisos:dev BASE_IMAGE=quay.io/fedora/fedora-bootc@sha256:<digest>
 ```
 
-脚本会校验 `irisos.toml`、生成无密钥的 `irisos/dist/irisos.toml`、构建并安装五个二进制，再执行 `podman build`。`Containerfile` 默认已固定为 digest
+脚本会校验 `irisos.toml`、生成无密钥的 `irisos/dist/irisos.toml`、构建并安装五个二进制、准备沙箱镜像归档 `irisos/dist/boxes-image.tar`（见 §3.4），再执行 `podman build`。其它可选环境变量：`IRISOS_SKIP_CARGO=1`、`IRISOS_SKIP_PODMAN=1`、`IRISOS_SKIP_SANDBOX_IMAGE=1`（跳过沙箱镜像归档）、`IRISOS_SANDBOX_IMAGE`/`IRISOS_SANDBOX_IMAGE_DIGEST`（换沙箱镜像，见 §3.4）。`Containerfile` 默认已固定为 digest
 `quay.io/fedora/fedora-bootc@sha256:7801f7580f8bbd44c2bddfd4c00cc7d3e69302318190135291c394cf026e99d4`
 （2026-12-16 的 Fedora bootc 45 manifest list；构建期会拒绝非 digest 的 `BASE_IMAGE`）。要刷新 base，先查新 digest：
 
@@ -126,6 +128,16 @@ sudo /usr/libexec/irisos/provision.sh
 ```
 
 也可以在仓库里直接运行 `sudo ./irisos/provision.sh`；脚本幂等，可重复执行。
+
+### 3.4 自带沙箱镜像（离线 boxes 沙箱镜像）
+
+契约：**沙箱镜像随 irisOS 镜像出厂，运行时 boxes 不访外网**。
+
+- 选定的沙箱镜像：`quay.io/fedora/fedora-minimal:42`（`sh`、`setsid`、`sleep infinity` 可用，体积远小于 debian 系），固定 digest `sha256:09a2061e2cfb85ac8e7fa7f2234d0ace6ad4f2b7dfdf0f257c90405e4f07577d`（2026-12-17 用 `podman image inspect quay.io/fedora/fedora-minimal:42 --format '{{index .RepoDigests 0}}'` 查得，即该 tag 当前指向的 digest）。
+- 构建期：`.agents/skills/irisos-build/scripts/build.sh` 在 `cargo build` 之后、`podman build` 之前把该镜像导出成 docker-archive `irisos/dist/boxes-image.tar`；文件已存在就复用，否则用 `skopeo copy docker://<仓库>@<digest> docker-archive:<path>:<仓库:tag>`（不写本地 podman 存储、不需 root；skopeo 不接受源里同时带 tag 与 digest），没有 skopeo 时回退为 `podman pull <仓库@digest>` + `podman tag` + `podman save --format docker-archive`。归档的 `RepoTags` 里带着 `quay.io/fedora/fedora-minimal:42`（只写 digest 引用导出的归档 tag 为空，`podman load` 后 boxes 按 `IRIS_BOXES__IMAGE` 会找不到镜像）。`IRISOS_SKIP_SANDBOX_IMAGE=1` 跳过，`IRISOS_SANDBOX_IMAGE`/`IRISOS_SANDBOX_IMAGE_DIGEST` 换镜像。
+- 镜像内：`Containerfile` 把它 `COPY dist/boxes-image.tar /usr/share/iris/boxes/sandbox-image.tar`（上下文是 `irisos/`，与其它 `COPY dist/*` 一致），权限 0644，rootless 的 `iris` 可读可 `podman load`。
+- 运行时：`iris-boxes.service` 默认 `Environment=IRIS_BOXES__IMAGE=quay.io/fedora/fedora-minimal:42` 与 `Environment=IRIS_BOXES__IMAGE_ARCHIVE=/usr/share/iris/boxes/sandbox-image.tar`（只带路径，不访问网络）；boxes 本地缺镜像时先从归档导入，`IRIS_BOXES__ALLOW_IMAGE_PULL` 默认 `false`，所以不会拉取。
+- 换镜像：同时改 `IRISOS_SANDBOX_IMAGE`（镜像名）与 `IRISOS_SANDBOX_IMAGE_DIGEST`（`sha256:...`）或 `build.sh` 里的常量（查新 digest 用 `podman image inspect quay.io/fedora/fedora-minimal:42 --format '{{index .RepoDigests 0}}'` 或 `skopeo inspect docker://... | jq -r .Digest`），删掉旧 `irisos/dist/boxes-image.tar` 后重跑 `build.sh`，并同步 `[boxes].image` / `image_archive` 与 `iris-boxes.service` 的默认值（`image` 必须等于归档里打进去的 tag）。换归档：把 `[boxes].image_archive` 指向另一个 docker-archive（如镜像里的其它路径或宿主机路径）；置空则不导入归档，只按 `allow_image_pull` 决定能否拉取。
 
 ## 4. 首次启动 provisioning
 
@@ -179,7 +191,7 @@ sudo /usr/libexec/irisos/provision.sh
 - `IRIS_BOXES__TENANTS` 的 `uids` 可写数字或符号（`"root"`/`"primary"`/`"breakglass"`/`"infer"`），渲染时替换成本机实际 uid；infer 不再有客户端 uid 白名单。租户 id 按 boxes 规则校验；**省略 `[boxes.tenants]` 时渲染器注入默认租户 `{<primary_user>:{"uids":[primary,infer]}}`**（boxes 自身默认是 `{}`），显式写空表则渲染成 `{}`。
 - 没有 `irisos.toml` 时 provision 只保留旧的 boxes 租户 drop-in（`10-tenants.conf`）；旧 `20-local-client.conf` 会被删除。
 - `/etc/iris/*.env` 仍然不使用；旧版 `a2a-token`、`a2a.env`、`boxes.env` 与 `/etc/profile.d/iris-a2a.sh` 会被 provision 删掉（当前唯一的 profile.d 文件是从 `irisos.toml` 生成的 `60-iris-irish.sh`）。
-- 只有 provider API key 是常驻密钥（见 §6，`LoadCredentialEncrypted` 注入 `iris-infer.service`）；`irisos.toml` 里的 `provider.api_key` 只用于本地测试 VM，不会进入生成的 drop-in、无密钥副本或镜像。`infer.default_mcp` 里的 `authorization` / `headers` 由 `render-config.py` 直接拒绝（它们会写进镜像与 drop-in）。
+- 只有 provider API key 是常驻密钥（见 §6，`LoadCredentialEncrypted` 注入 `iris-infer.service`）；`irisos.toml` 里的 `provider.api_key` 只用于本地测试 VM，不会进入生成的 drop-in、无密钥副本或镜像。`infer.default_mcp` 与卡片 `mcp` 里的 `authorization` / `headers` 由 `render-config.py` 直接拒绝（它们会写进镜像与 drop-in）。
 - infer 的 UDS 不做鉴权；可选对外 HTTP 入口（默认关闭）用 `[infer.http].token_file` 指向的 Bearer token 文件。boxes 仍按租户 `uids` 校验连接方 uid，换了主用户或 uid 变了重跑 `provision.sh` 重新渲染。
 - 镜像构建时临时用 `patchelf`（同一构建层内安装并移除）按架构把 nix 产物的解释器/RPATH 改回系统路径；否则在 Fedora 上因 `/nix/store` 不存在而跑不起来。
 - 验收命令的 UDS 请求用镜像已装的 `python3` 发，不依赖 curl。
@@ -352,12 +364,12 @@ sudo systemctl restart iris-infer.service
 ### `boxes`
 
 - CLI：`boxes serve` 常驻，在 UDS 上提供按租户路径 `/tenants/<tenant>/mcp` 的 Streamable HTTP MCP。
-- 配置变量：`IRIS_BOXES__SOCKET_PATH`、`SOCKET_DIR`、`PODMAN_SOCKET`、`IMAGE`、`SHELL__DEFAULT_TIMEOUT_SECS`、`TENANTS` 等；容器不设资源配额。`TENANTS` 是 JSON（`{"iris":{"uids":[1000,999]}}`），有 `irisos.toml` 时由渲染器写进 `10-config.conf`，无配置时 provision 兜底写 `10-tenants.conf`；省略 `[boxes.tenants]` 时渲染器注入默认租户 `{<primary_user>:{"uids":[primary,infer]}}`（boxes 自身默认 `{}`），显式写空表则渲染成 `{}`。
+- 配置变量：`IRIS_BOXES__SOCKET_PATH`、`SOCKET_DIR`、`PODMAN_SOCKET`、`IMAGE`、`IMAGE_ARCHIVE`、`SHELL__DEFAULT_TIMEOUT_SECS`、`TENANTS` 等；容器不设资源配额。`TENANTS` 是 JSON（`{"iris":{"uids":[1000,999]}}`），有 `irisos.toml` 时由渲染器写进 `10-config.conf`，无配置时 provision 兜底写 `10-tenants.conf`；省略 `[boxes.tenants]` 时渲染器注入默认租户 `{<primary_user>:{"uids":[primary,infer]}}`（boxes 自身默认 `{}`），显式写空表则渲染成 `{}`。
 - 套接字权限固定 `0660`；跨 UID 配 `IRIS_BOXES__SOCKET_DIR=/run/iris/sockets`（文件名仍取 `SOCKET_PATH` 的文件名）；`PODMAN_SOCKET` 缺省由 `XDG_RUNTIME_DIR`/uid 推导。
 - 租户授权：`boxes serve` 按连接方的 `SO_PEERCRED` uid 判定能不能访问 URL 路径里的租户，默认只允许运行它的 `iris` 用户；系统级 `infer`（`iris-infer` uid）要访问 `/tenants/iris/mcp`，要把 `iris-infer` 的 uid 写进 `IRIS_BOXES__TENANTS`（列表非空时完全按列表校验，`iris` 自己要显式写上）。
 - 依赖用户级 rootless `podman.socket`（`$XDG_RUNTIME_DIR/podman/podman.sock`）；`iris-boxes.service` 用 `Wants=podman.socket`、`After=podman.socket` 声明依赖（没有单独 drop-in），provisioning 另外 `systemctl --user enable --now podman.socket`。
 - 需要 user namespace、`newuidmap/newgidmap` 与 subuid/subgid；不要给它加会阻断 rootless Podman 的加固（`NoNewPrivileges=yes`、严格 `ProtectSystem=` 等）。
-- 沙箱镜像由运行时管理；不要在 bootc 镜像构建期执行 `podman pull/build`；预载/离线镜像策略尚未实现。
+- 沙箱镜像随镜像烘焙：`iris-boxes.service` 默认 `IRIS_BOXES__IMAGE=quay.io/fedora/fedora-minimal:42`、`IRIS_BOXES__IMAGE_ARCHIVE=/usr/share/iris/boxes/sandbox-image.tar`，boxes 本地缺镜像时先从归档导入，不访外网；不要在 bootc 镜像构建期执行 `podman pull/build`（归档由构建脚本在宿主机导出，见 §3.4）。
 
 ### `irish`
 
@@ -383,7 +395,7 @@ sudo systemctl restart iris-infer.service
 | systemd credentials 与硬件/重装 | 默认 TPM2+host key 绑定；重装/换机后密文无法解密，需要重新注入；没有自动轮换/密钥服务 | 文档给出注入/轮换流程；无 TPM2 时退化为 `/var/lib/systemd/credential.secret`（root-only）；多 provider 多密钥未实现 |
 | `/usr/bin/skill` 名称冲突 | 覆盖 procps-ng 的 `skill(1)` 信号工具；依赖该工具的用户脚本会行为变化 | 按决策二进制名保持 `skill`；README 与 Containerfile 已注明 |
 | SELinux | 自定义目录/文件可能标签不对；provision 写的两个 drop-in（`/etc/systemd/...`）、`/var/lib/iris/credstore` 下的密文与 `/run/iris/sockets` 下的套接字标签可能需 `restorecon` | 二进制放 `/usr/bin`，不在构建期 `chcon`；上机验证 `ls -Z` 与 enforcing 模式 |
-| rootless Podman 环境 | 缺 subuid/subgid、cgroup v2、用户 namespace 或 `podman.socket` 时 boxes 失败 | `provision.sh` 检查/补齐 subuid/subgid、启动 `user@<uid>.service` 并启用 `podman.socket`；上机用 `podman info` 验证；沙箱镜像未预载 |
+| rootless Podman 环境 | 缺 subuid/subgid、cgroup v2、用户 namespace 或 `podman.socket` 时 boxes 失败 | `provision.sh` 检查/补齐 subuid/subgid、启动 `user@<uid>.service` 并启用 `podman.socket`；上机用 `podman info` 验证；沙箱镜像随镜像烘焙（§3.4），归档导入与 fedora-minimal 沙箱未在 bootc 主机验证 |
 | SSH 初始访问 | 镜像不包含密码/SSH 密钥；root 账户初始无可用凭证 | 通过控制台或安装器注入 root 公钥；provisioning 用 `--ssh-key-file` 或 `passwd`；`sshd` 已在镜像中 enable，主机密钥运行时生成 |
 | 自动更新策略 | 是否启用 `bootc-fetch-apply-updates.timer` 未定；自动更新可能影响手动 rollback | 本目录不启用自动更新 timer；由运维决定 |
 | 多用户/多租户 | 当前按单主用户 `iris` appliance 设计；infer 的 UDS 不做鉴权，能访问 socket 的本地进程都可用；对外 HTTP 只有单一 Bearer token，不做多用户区分也不自带 TLS | 本机权限靠共享目录 `iris-services` 组的 0660 与目录权限；对外 HTTP 默认关闭，开启时建议只监本机/内网或前置反代做 TLS |
@@ -393,20 +405,21 @@ sudo systemctl restart iris-infer.service
 
 静态校验记录（标「本次重跑」的是文档修订时重新执行过的）：
 
-- 配置来源：仓库根 `irisos.toml`（gitignore）由 `irisos/render-config.py` 校验并渲染为 `/etc/systemd/.../10-config.conf` 与 `/etc/profile.d/60-iris-irish.sh`；镜像里烘焙的是剥离 `api_key` 的副本；没有内核启动参数。渲染器校验租户 id（ASCII 字母数字、`_`、`-`，首字符字母数字，拒 `.`/`/`/空白）、uid 范围（0..=4294967295）、命名 provider 名字（`[a-z0-9_-]+`，无 `__`）、拒绝 `providers.*.api_key` 与 `default_mcp` 的 `authorization`/`headers`；省略 `[boxes.tenants]` 时注入默认租户；空环境变量时删除对应 drop-in/profile。
+- 配置来源：仓库根 `irisos.toml`（gitignore）由 `irisos/render-config.py` 校验并渲染为 `/etc/systemd/.../10-config.conf` 与 `/etc/profile.d/60-iris-irish.sh`；镜像里烘焙的是剥离 `api_key` 的副本；没有内核启动参数。渲染器校验租户 id（ASCII 字母数字、`_`、`-`，首字符字母数字，拒 `.`/`/`/空白）、uid 范围（0..=4294967295）、命名 provider 名字（`[a-z0-9_-]+`，无 `__`）、拒绝 `providers.*.api_key` 与 `default_mcp`/卡片 `mcp` 的 `authorization`/`headers`（或 stdio 字段，且需 `url` 或 `socket`）；省略 `[boxes.tenants]` 时注入默认租户；空环境变量时删除对应 drop-in/profile。
 - 单元变量对表（本次重跑）：单元与 drop-in 里的 `IRIS_*__*` 以 `docs/design/config.md` 为变量表；infer 的本机 UDS 入口免鉴权，对外 HTTP 入口默认关闭（`IRIS_INFER__HTTP__LISTEN` 为空），不再有 `CLIENTS`/`MCP_COMMANDS`/`MCP_URLS`/`TASK_MCP_COMMANDS` 这类调用方侧配置；各模块不再有 `SOCKET_MODE`/`SOCKET_GROUP`/`NODE_SOCKET_MODE`/`NODE_SOCKET_GROUP` 这类可调项。
-- shell（本次重跑）：`bash -n irisos/provision.sh` 与 `bash -n irisos/vm-verify/{stage,launch,run}.sh` 通过。渲染器、部署文件与验证机脚本静态检查见 `python3 -m unittest discover -s irisos/tests -v`（37 项：`test_render_config.py` 21 项 + `test_deploy_files.py` 6 项 + `test_vm_verify.py` 10 项）。
+- shell（本次重跑）：`bash -n irisos/provision.sh`、`bash -n irisos/vm-verify/{stage,launch,run}.sh` 与 `bash -n .agents/skills/irisos-build/scripts/build.sh` 通过。渲染器、部署文件与验证机脚本静态检查见 `python3 -m unittest discover -s irisos/tests -v`（39 项：`test_render_config.py` 22 项 + `test_deploy_files.py` 7 项 + `test_vm_verify.py` 10 项）。
+- 自带沙箱镜像（§3.4）：`render-config.py` 把 `[boxes].image_archive` 渲染成 `IRIS_BOXES__IMAGE_ARCHIVE`（测试覆盖，`--check` 对 `irisos.example.toml` 通过）；`Containerfile`、`iris-boxes.service`、`build.sh`、`vm-verify/{stage,run}.sh` 的关键字串由测试钉住。归档实体已在本机实测（`skopeo copy` 产出 docker-archive,~127 MiB，`RepoTags` 为 `quay.io/fedora/fedora-minimal:42`，在临时 rootless podman 存储里 `podman load` 后 `podman image exists quay.io/fedora/fedora-minimal:42` 成立）；`podman build` 把归档烤进镜像与 bootc 主机上第一次导入未重跑。
 - systemd unit：四单元里的 JSON（`IRIS_INFER__AGENTS`）与渲染出的 `10-config.conf` 由渲染器测试覆盖；`iris-khala.service` 补上了 `IRIS_KHALA__SOCKET` 默认值；`iris-infer.service` 去掉未使用的 `RuntimeDirectory=` 并补充加固项。
 - sysusers（本次重跑）：在临时 root 中用 `systemd-sysusers --root=<temp>` 应用 `irisos/sysusers/iris.conf`，退出码 0，创建 `iris-services` 组（验证环境 GID 999）与 `iris-infer` 用户/组（UID/GID 998，home `/var/lib/iris-infer`，`iris-services` 成员包含 `iris-infer`）。
 - tmpfiles：`irisos/tmpfiles/iris.conf` 由 `systemd-tmpfiles` 解析并创建 `/var/lib/iris`（0755）与 `/var/lib/iris/credstore`（0700）；`/run/iris/sockets` 行改为 `d /run/iris/sockets 3775 root iris-services -`（setgid + sticky），与 `provision.sh` 对齐：套接字由 `iris` / `iris-infer` 在该目录里自己创建，0755 时绑不上，setgid 让新建套接字属组为 `iris-services`，sticky 阻止同组进程删除/顶替别人的套接字。原来的 `/run/iris/sockets/khala-nodes` 行（属主 `iris`，镜像里不存在）已删除，改由 `provision.sh` 的 `ensure_khala_node_socket_dir` 创建。本次环境仍无 `systemd-tmpfiles`，未用工具复核，待上机用 `ls -ld /run/iris/sockets /run/iris/sockets/khala-nodes` 复核。
-- Containerfile：人工核对指令序列、COPY 源路径、enable 与 lint 顺序；没有用容器构建器解析或执行。本次删掉了 `config/irisos.toml` 与 `kargs/10-iris.toml` 的 COPY/安装，剩下的 COPY 源（`dist/*`、`render-config.py`、`dist/irisos.toml`、四个单元、`sysusers/iris.conf`、`tmpfiles/iris.conf`、`provision.sh`）都由构建 skill 或仓库提供（`dist/irisos.toml` 需先运行 skill 生成）。`BASE_IMAGE` 默认改成固定 digest 且构建期拒绝非 `@sha256:` 形式；`patchelf` 改为与改解释器同一个 `RUN` 里临时安装并在同一层移除；验收命令改用镜像已装的 `python3`（不再依赖 curl）。
+- Containerfile：人工核对指令序列、COPY 源路径、enable 与 lint 顺序；没有用容器构建器解析或执行。本次删掉了 `config/irisos.toml` 与 `kargs/10-iris.toml` 的 COPY/安装，剩下的 COPY 源（`dist/*`、`dist/boxes-image.tar`、`render-config.py`、`dist/irisos.toml`、四个单元、`sysusers/iris.conf`、`tmpfiles/iris.conf`、`provision.sh`）都由构建 skill 或仓库提供（`dist/irisos.toml` 与 `dist/boxes-image.tar` 需先运行 skill 生成）。`BASE_IMAGE` 默认改成固定 digest 且构建期拒绝非 `@sha256:` 形式；`patchelf` 改为与改解释器同一个 `RUN` 里临时安装并在同一层移除；验收命令改用镜像已装的 `python3`（不再依赖 curl）。
 
 明确未验证（不能声称已验证）：
 
 - 没有在 **bootc 镜像**上启动验证：构建与 lint 已在容器里做过，VM 验证用的是 Fedora Cloud 45 + cloud-init，不是 bootc 镜像；`provision.sh`、四个服务启动、agent-card 与真实模型端点下的 A2A 推理是在该 VM 里验证的。
 - 没有执行 `bootc install`、`bootc upgrade`、`bootc rollback`、`bootc loader-entries`。
 - 没有验证 `systemd-creds` 在真实 TPM2/host key 上的行为、`StateDirectory` 创建、`systemd-sysusers`/`tmpfiles` 在 bootc 主机上的实际行为（静态与临时 root 验证见上）。
-- 没有验证 rootless Podman 的 boxes 沙箱、SELinux、SSH 交互/scp/sftp，以及 `khala`/`irish` 与本机 UDS 链路的运行期权限组合。
+- 没有验证 rootless Podman 的 boxes 沙箱（含从 `/usr/share/iris/boxes/sandbox-image.tar` 导入 fedora-minimal 镜像后跑租户容器）、SELinux、SSH 交互/scp/sftp，以及 `khala`/`irish` 与本机 UDS 链路的运行期权限组合。
 - 没有在 bootc 主机的 glibc 与 aarch64 上验证 `irisos/dist/` 的二进制（只在 Fedora 45 x86_64 容器里验证过 patchelf 后能跑）。
 
 ## 12. 本机端到端验证：纯 qemu 验证机
@@ -418,6 +431,7 @@ sudo systemctl restart iris-infer.service
 - staging 包解包后 `provision.sh` 返回 0（`PROVISION_RC=0`）；`/etc/irisos/irisos.toml` 为 0600 且不含 `api_key`；
 - `/run/iris/sockets` 为 3775（setgid+sticky）、属组 `iris-services`，四个套接字属组与 0660；
 - 系统服务 `iris-infer`、用户级 `podman.socket` 与 `iris-skill`/`iris-khala`/`iris-boxes` 均 active；
+- 沙箱镜像归档 `/usr/share/iris/boxes/sandbox-image.tar` 存在且大小合理（≥ 10 MiB），`iris-boxes` 进程环境含 `IRIS_BOXES__IMAGE_ARCHIVE`，且以 `iris` 身份 `podman load -i` 后本地有 `quay.io/fedora/fedora-minimal:42`（只用镜像里的文件，不访外网）；
 - UDS 入口的 `/healthz`、根 agent-card、A2A；对外 HTTP 的 401 鉴权、Bearer token、`/cards` 增删改查（200/201/204/400/409）、卡片更新同步到 A2A agent-card、重启后卡片持久化；
 - `irish -c` 与 `irish -p`、`sshd` active。
 

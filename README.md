@@ -1,6 +1,6 @@
 # the-iris
 
-the-iris 项目的 Rust 工作区：以上下文为中心的 agent 基础件，分成六个 crate。
+the-iris 项目的 Rust 工作区：以上下文为中心的 agent 基础件，分成七个 crate（六个服务/库 crate 加一个端到端测试 crate）。
 
 ## 工作区结构
 
@@ -12,6 +12,7 @@ crates/
   khala/   图推理框架：SQLite 三库（图/经验/方法）、秘密图 id、读/写/节点三套 MCP 端点，节点经 A2A 交 infer
   skill/   技能库 MCP 服务端：聚合常见 skills 目录，底层 SQLite 索引；读/写/dangerous 三端点按配置绑定
   boxes/   rootless Podman 沙盒 MCP 服务（原 toolbox）
+  e2e/     跨服务端到端测试：起真实 UDS/TCP 服务，推理模型用 rig 脚本化 mock
 ```
 
 - 各服务都依赖 `core`（公用配置解析、安全文件、MCP 客户端与模型构造）；提供本机 MCP
@@ -34,8 +35,8 @@ crates/
 - 操作系统层集成在 `irisos/`：bootc 镜像定义（`Containerfile`，`BASE_IMAGE` 固定
   digest）、四个 systemd 单元（`iris-infer` 系统服务加 `iris-boxes`/`iris-skill`/
   `iris-khala` 用户单元）、首次启动的 `provision.sh`、把 `irisos.toml` 渲染成 drop-in
-  与 irish profile 脚本的 `render-config.py`，以及渲染器与部署文件的静态测试
-  （`python3 -m unittest discover -s irisos/tests`）。部署说明见
+  与 irish profile 脚本的 `render-config.py`，以及渲染器、部署文件与验证机脚本的静态测试
+  （`python3 -m unittest discover -s irisos/tests`）；端到端验证机在 `irisos/vm-verify/`。部署说明见
   [`irisos/README.md`](irisos/README.md) 与 [`docs/guide/irisos.md`](docs/guide/irisos.md)。
 
 ## 配置
@@ -68,9 +69,17 @@ nix develop
 cargo build --locked
 cargo test --locked
 
-# irisOS 的配置渲染器与部署文件静态测试（不需要 VM；当前 27 项）
+# irisOS 的配置渲染器、部署文件与验证机脚本静态测试（不需要 VM；当前 40 项）
 python3 -m unittest discover -s irisos/tests -v
+```
 
+- `irisos/tests` 当前 40 项：`test_render_config.py` 22 项 + `test_deploy_files.py` 6 项 + `test_vm_verify.py` 10 项。
+- 跨服务端到端测试：`cargo test -p e2e`（场景见 [`crates/e2e/README.md`](crates/e2e/README.md)，也可单独跑 `cargo test -p e2e --test skill_mcp` 等）。
+- 一键门禁：`bash scripts/verify.sh`（六步：`cargo test --workspace --locked`、clippy、fmt、irisos 单测、`bash -n irisos/provision.sh`、`render-config.py --check`；`VERIFY_SKIP_CARGO=1` 只跑离线部分）。
+- `nix flake check` 复用同一份离线步骤（`scripts/verify.sh` 加 `rustfmt --check`），不需要网络。
+- 纯 qemu 端到端验证机：`irisos/vm-verify/`（`stage.sh` → `serve.py` → `launch.sh`，步骤与环境变量见 [`irisos/vm-verify/README.md`](irisos/vm-verify/README.md)）。
+
+```sh
 cargo run -p infer --bin infer -- serve
 cargo run -p khala --bin khala -- serve
 cargo run -p irish --bin irish
@@ -78,14 +87,16 @@ cargo run -p skill --bin skill -- serve
 cargo run -p boxes --bin boxes -- serve
 ```
 
-构建必须进 nix devShell（容器里没有 `cc`）。一键验证脚本见仓库（若已在当前工作
-树中，文件名是 `scripts/verify.sh` 与 `irisos/vm-verify`；未入仓时按上面的命令逐条
-跑，配置检查用 `irisos/render-config.py --check`）。
+构建必须进 nix devShell（容器里没有 `cc`）。一键验证脚本与静态检查入口见上（`scripts/verify.sh`、`nix flake check`、`irisos/vm-verify`）；配置检查可单独跑 `irisos/render-config.py --config irisos.example.toml --check`。
 
 ## 文档
 
+- [`docs/guide/infer.md`](docs/guide/infer.md)：infer 用户指南（路由与两个绑定、卡片 CRUD 与 `mcp`、会话与任务隔离、工具合并、boxes 注入、客户端接入、已知边界）。
 - [`docs/guide/khala.md`](docs/guide/khala.md)：khala 用户指南（配置、MCP 端点与工具、节点 A2A、存储恢复、示例）。
+- [`docs/guide/irish.md`](docs/guide/irish.md)：irish 用户指南（命令行参数、输入路由、AI 对话行为、`::` 本机 shell MCP、配置与登录 shell 集成）。
 - [`docs/guide/irisos.md`](docs/guide/irisos.md)：irisOS 部署指南。
+- [`docs/design/architecture.md`](docs/design/architecture.md)：架构总览（组件与依赖方向、进程与权限拓扑、入口与路由、对话时序、卡片生命周期、provisioning、安全边界）。
+- [`docs/design/threat-model.md`](docs/design/threat-model.md)：威胁模型（资产、主体与信任边界、已接受风险与残余风险、验证方式）。
 - [`docs/plan/final-state.md`](docs/plan/final-state.md)：终态目标（不拆简化版 v1）、已
 有与还差的能力、直接构建它需要的东西与验收方式。
 - [`docs/plan/khala.md`](docs/plan/khala.md)：多图守护进程与 MCP 接口计划（早期草案，文首有现状说明）。
@@ -94,6 +105,7 @@ cargo run -p boxes --bin boxes -- serve
 - [`docs/design/config.md`](docs/design/config.md)：配置契约（环境变量命名、各进程的变量表、systemd 写法）。
 - [`.agents/skills/irisos-build/SKILL.md`](.agents/skills/irisos-build/SKILL.md)：用 `irisos.toml` 构建 irisOS 镜像的 skill（配置渲染、二进制与镜像打包）。
 - [`crates/skill/README.md`](crates/skill/README.md)、[`crates/boxes/README.md`](crates/boxes/README.md)：两个 MCP 服务的配置与接口。
+- [`crates/e2e/README.md`](crates/e2e/README.md)：跨服务端到端测试的场景与共享夹具。
 
 ## 服务套接字与跨 UID 接入
 

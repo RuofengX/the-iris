@@ -9,6 +9,12 @@ irisOS 基于 Fedora bootc 45：服务二进制放 `/usr/bin`，由 systemd 把�
 - 配置渲染与镜像构建：`irisos/render-config.py`、`.agents/skills/irisos-build/SKILL.md`（用户只提供仓库根的 `irisos.toml`）
 - 系统用户/目录：`irisos/sysusers/iris.conf`、`irisos/tmpfiles/iris.conf`
 - 首次启动 provisioning：`irisos/provision.sh`
+- 自带沙箱镜像：镜像构建时导出 `quay.io/fedora/fedora-minimal:42`（固定
+digest）的 docker-archive 烘到 `/usr/share/iris/boxes/sandbox-image.tar`，
+  `iris-boxes.service` 默认 `IRIS_BOXES__IMAGE`/`IRIS_BOXES__IMAGE_ARCHIVE`，
+  boxes 本地缺镜像时先从归档导入，不访问外网（`allow_image_pull` 默认 false）；
+  换镜像/换归档看 [`irisos/README.md`](../../irisos/README.md) §3.4 与
+  `[boxes].image` / `image_archive`
 - 本机端到端验证机（纯 qemu，不依赖 libvirt）：`irisos/vm-verify/`（步骤见 [`irisos/vm-verify/README.md`](../../irisos/vm-verify/README.md)，说明见 [`irisos/README.md`](../../irisos/README.md) §12）
 
 完整的构建/安装步骤、A2A 接线与 boxes 租户授权、改配置（systemd 单元）、密钥注入与轮换、升级回滚、验收检查清单、与各服务的对接约定与已知风险，见 [`irisos/README.md`](../../irisos/README.md)。

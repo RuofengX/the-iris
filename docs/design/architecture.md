@@ -1,22 +1,23 @@
 # 架构总览
 
-这份文档把 the-iris 的整体结构放在一张图上：六个 crate 各自做什么、进程与权限怎么摆、有哪几个入口、一次对话怎么走、卡片怎么来怎么改、irisOS 首次启动做什么、以及哪些边界是设计上就不能越过的。细节以各专题文档为准（末尾有索引）。
+这份文档把 the-iris 的整体结构放在一张图上：六个服务/库 crate（另有一个 e2e 测试 crate）各自做什么、进程与权限怎么摆、有哪几个入口、一次对话怎么走、卡片怎么来怎么改、irisOS 首次启动做什么、以及哪些边界是设计上就不能越过的。细节以各专题文档为准（末尾有索引）。
 
 一句话：一台带 rootless Podman 沙盒的 Fedora bootc appliance，登录即 `irish`；行首 `:` 在沙盒里问智能体，`::` 在本机问；所有推理经 A2A 交给独占模型密钥的 `infer`；智能体（卡片）可运行时增删改并落盘；沙盒、技能、图谱、推理都是同一套本机 UDS 上的标准服务。
 
 ## 1. 系统全景
 
-### 1.1 六个 crate 与 irisOS
+### 1.1 六个 crate、e2e 与 irisOS
 
 | 组件 | 位置 | 职责 | 形态 |
 | --- | --- | --- | --- |
 | `core` | `crates/core` | 公用抽象：`Context`、`Inference` 推理循环、`SessionStore`、HTTP MCP 客户端与工具适配、A2A 卡片工具与调用助手、模型构造、安全文件（`safe_fs`）、守护进程脚手架 | 库 |
-| `infer` | `crates/infer` | A2A 推理服务：单进程多智能体，卡片注册表落 `cards_db`，会话落 `infer.db`，独占 provider 密钥 | 进程 `infer serve` |
+| `infer` | `crates/infer` | A2A 推理服务：单进程多智能体，每张卡片挂 JSON-RPC 与 HTTP+JSON/REST 两个绑定，卡片注册表落 `cards_db`（含卡片自带 `mcp`），会话落 `infer.db`，独占 provider 密钥 | 进程 `infer serve` |
 | `irish` | `crates/irish` | 人机对话：以 `brush-core` 为内核的交互 shell，普通命令本地执行，AI 聊天走 A2A 调 `infer` | 进程（登录 shell） |
 | `khala` | `crates/khala` | 图推理框架：SQLite 三库（图/经验/方法），秘密图 id，读/写/节点三套 MCP 端点，节点推理经 A2A 交 `infer` | 进程 `khala serve` |
 | `skill` | `crates/skill` | 技能库 MCP 服务端：多根聚合 `SKILL.md`、SQLite 索引、读/写/dangerous 三端点 | 进程 `skill serve` |
 | `boxes` | `crates/boxes` | rootless Podman 沙盒 MCP 服务（原 agentbox）：每租户一容器 + 宿主持久工作目录，`shell` 与 `fs_*` 工具 | 进程 `boxes serve` |
-| irisOS | `irisos/` | Fedora bootc 45 镜像、四个 systemd 单元、sysusers/tmpfiles、`provision.sh` 与 `render-config.py` | 部署 |
+| `e2e` | `crates/e2e` | 跨服务端到端测试：起真实 UDS/TCP 服务，推理模型用 rig 的 `MockCompletionModel` 脚本；不进入运行镜像 | 测试 crate |
+| irisOS | `irisos/` | Fedora bootc 45 镜像、四个 systemd 单元、sysusers/tmpfiles、`provision.sh` 与 `render-config.py`、纯 qemu 验证机 `vm-verify/` | 部署 |
 
 ### 1.2 依赖方向
 
@@ -24,7 +25,7 @@
 
 ```mermaid
 flowchart TB
-    subgraph crates["Rust 工作区：六个 crate"]
+    subgraph crates["Rust 工作区：六个服务/库 crate（e2e 为测试 crate）"]
         core["core：公用抽象"]
         infer["infer：A2A 推理服务"]
         irish["irish：交互 shell"]
@@ -68,6 +69,7 @@ flowchart TB
 - 各 crate 都是独立进程，各自只读自己的 `IRIS_<CRATE>__*` 环境变量，不读配置文件、没有 `--config`；`irisos.toml` 是部署层的唯一来源，由 `render-config.py` 翻译成 systemd drop-in。
 - 事件、协议与类型直接透传上游（`rig_core::streaming::Item<StreamEvent>`、`rmcp` 的 `ServerHandler`、`a2a_lf` 的协议类型），自研只限项目独有的编排（上下文作为唯一状态、推理循环、对话文件格式、安全文件策略与终端/屏幕胶水层）。
 - `skill` 与 `boxes` 除 `core` 之外直接用 `rmcp` 提供自己的 MCP 服务端；`irish` 与 `khala` 也直接用 `rmcp` 做本机 MCP 端点。
+- `e2e` 是测试 crate，依赖 `infer`/`irish`/`khala`/`skill`/`core` 的公开 API 与 rig 的 mock 模型，不进入运行镜像。
 
 ## 2. 进程与权限拓扑
 
@@ -131,12 +133,14 @@ flowchart TB
 
 | 入口 | 位置 | 鉴权 | 路由 |
 | --- | --- | --- | --- |
-| 本机 UDS | `IRIS_INFER__SOCKET`，默认 `/run/iris/sockets/infer.sock` | 免鉴权，主体 = 连接方 `SO_PEERCRED` uid | `/.well-known/agent-card.json`（根卡片，指向 `default` 智能体）、`/agents/{id}/.well-known/agent-card.json`、`/agents/{id}/jsonrpc`、`/healthz` |
+| 本机 UDS | `IRIS_INFER__SOCKET`，默认 `/run/iris/sockets/infer.sock` | 免鉴权，主体 = 连接方 `SO_PEERCRED` uid | `/.well-known/agent-card.json`（根卡片，指向 `default` 智能体）、`/agents/{id}/.well-known/agent-card.json`、`/agents/{id}/jsonrpc`、`/agents/{id}/rest`（及其子路径）、`/healthz` |
 | 对外 HTTP | `IRIS_INFER__HTTP__LISTEN` 非空才开（默认关闭） | 除 `/healthz` 外都要 `Authorization: Bearer <token>`，token 来自 `IRIS_INFER__HTTP__TOKEN_FILE`；主体 = token 摘要 | 同上，外加卡片增删改查 `GET /cards`、`POST /cards`、`GET /cards/{id}`、`PUT /cards/{id}`、`DELETE /cards/{id}` |
 
 - 本机入口**没有** `/cards`：卡片增删改查只对外 HTTP 入口开放。
-- 对外入口的 `SendMessage` / `SendStreamingMessage` 若 `params.metadata` 里没有 `iris.mcp`，自动注入 boxes 的 `McpConfig`（`http://localhost/tenants/<tenant>/mcp` 加 `boxes.sock`）；调用方自带 `iris.mcp` 时以调用方为准。本机入口不做这个注入（本机客户端自己带）。
-- `/agents/{id}/{*rest}` 只是分发：剩余路径原样交给该卡片自己的官方 `jsonrpc_router` 与 `agent_card_router`，不重写协议层。
+- 每张卡片的 `AgentCard` 同时声明两个接口：`supportedInterfaces` 第 0 位 JSONRPC（`<base>/agents/{id}/jsonrpc`），第 1 位 HTTP+JSON（`<base>/agents/{id}/rest`）。REST 挂官方 `rest_router`：`POST .../rest/message:send`、`POST .../rest/message:stream`、`GET .../rest/tasks/{id}`、`GET .../rest/tasks`、`POST .../rest/tasks/{id}`（`:cancel`/`:subscribe` 动作）等，另有 `/{tenant}/...` 路径别名（租户字段不隔离任务）；push 存储未配置、无扩展卡片来源。
+- 对外入口的 `SendMessage` / `SendStreamingMessage` 若 `params.metadata` 里没有 `iris.mcp`，自动注入 boxes 的 `McpConfig`（`http://localhost/tenants/<tenant>/mcp` 加 `boxes.sock`）；调用方自带 `iris.mcp` 时以调用方为准。本机入口不做这个注入（本机客户端自己带）。REST 请求不会被注入（无 JSON-RPC `method` 字段）。
+- `/agents/{id}/{*rest}` 只是分发：剩余路径原样交给该卡片自己的官方 `jsonrpc_router`、`rest_router` 与 `agent_card_router`，不重写协议层。
+- 新建/覆盖卡片时连接卡片自带 `mcp`（`InferAgent.mcp`）；连接或列工具失败使建卡失败，`/cards` 返回 400（`CardError::Invalid`），卡片不落库也不进内存。
 
 ### 3.2 各本机 MCP 服务
 
@@ -228,7 +232,7 @@ Bearer token 是一道门，不是沙箱：拿到 token 就等价于能以 `iris
 
 ## 5. 卡片生命周期
 
-卡片就是智能体定义，字段与 `IRIS_INFER__AGENTS` 的元素一致：`id`、`name`、`description`、`version`、`model`、`system_prompt`、`temperature`、`allow_self`、`default`。
+卡片就是智能体定义，字段与 `IRIS_INFER__AGENTS` 的元素一致：`id`、`name`、`description`、`version`、`model`、`system_prompt`、`temperature`、`allow_self`、`default`、`mcp`（卡片自带的 `McpConfig` 数组，建卡时连接并追加在全局 `default_mcp` 之后，失败使建卡失败）。
 
 ```mermaid
 flowchart LR
@@ -242,8 +246,10 @@ flowchart LR
     http -->|"DELETE /cards/{id}"| reg
     reg -->|"每次请求现查，改删立即生效"| dispatch["agents_router：/agents/{id}/{*rest}"]
     dispatch --> jr["该卡片自己的 jsonrpc_router"]
+    dispatch --> rs["该卡片自己的 rest_router"]
     dispatch --> ac["该卡片自己的 agent_card_router"]
     jr --> ep["/agents/{id}/jsonrpc"]
+    rs --> rep["/agents/{id}/rest"]
     ac --> card["/agents/{id}/.well-known/agent-card.json"]
     root["/.well-known/agent-card.json"] -->|"指向 default 卡片"| card
 ```
@@ -251,7 +257,7 @@ flowchart LR
 - 启动时允许一张卡片都没有；`IRIS_INFER__AGENTS` 只是种子，之后以库里的卡片为准。
 - 每张卡片一套独立的 `DefaultRequestHandler` 与 `InMemoryTaskStore`；改或删卡片立即生效，被替换或删除的卡片在内存里的任务记录会丢，会话上下文仍在 `infer.db`。
 - 状态码：200/201/204/400/404/409。冲突包括 id 重复与多个默认卡片。
-- 有效工具 = 智能体默认 MCP 工具（`IRIS_INFER__DEFAULT_MCP`）+ 自调用工具（`allow_self` 时）+ 本次请求 `iris.mcp` 的工具；重名不静默取舍，本轮以 `FAILED` 结束。
+- 有效工具 = 智能体默认 MCP 工具（`IRIS_INFER__DEFAULT_MCP`）+ 卡片自带 `mcp` 工具 + 自调用工具（`allow_self` 时）+ 本次请求 `iris.mcp` 的工具；重名不静默取舍，本轮以 `FAILED` 结束。
 
 ## 6. irisOS 首次启动 provisioning
 
@@ -280,7 +286,7 @@ flowchart TD
 - 首次启动在注入凭证前，`iris-infer.service` 会因 `LoadCredentialEncrypted` 找不到密文而启动失败（systemd 按启动限制重试后停止，不损坏系统）；写完密文并重启后即正常 active。
 - 没有 `irisos.toml` 时退回单元内置默认值，`write_boxes_tenant_dropin` 会兜底写 `10-tenants.conf`（把主用户租户授权给主用户与 `iris-infer` 两个 uid）。
 - 有失败项时脚本以退出码 1 结束，不假阳性。`--config-file`、`--api-key-file`、`--ssh-key-file` 都可重复使用，再次提供 `--api-key-file` 即轮换密钥。
-- `render-config.py` 在渲染与 `--strip-secrets` 共用的校验里拒绝：非法租户 id、越界 uid、命名 provider 名字不在 `[a-z0-9_-]+` 或含 `__`、`providers.*.api_key`、`infer.default_mcp` 里的 `authorization`/`headers`。
+- `render-config.py` 在渲染与 `--strip-secrets` 共用的校验里拒绝：非法租户 id、越界 uid、命名 provider 名字不在 `[a-z0-9_-]+` 或含 `__`、`providers.*.api_key`、`infer.default_mcp` 与卡片 `mcp` 里的 `authorization`/`headers`（及 `command`/`args`/`env`/`cwd`）。
 
 ## 7. 安全边界与不变量
 
@@ -298,9 +304,12 @@ flowchart TD
 
 | 文档 | 内容 |
 | --- | --- |
-| [`README.md`](../../README.md) | 工作区结构、六个 crate 的职责、配置前缀、服务套接字与跨 UID 接入、图 id 是写凭据 |
+| [`README.md`](../../README.md) | 工作区结构、七个 crate 的职责、配置前缀、服务套接字与跨 UID 接入、图 id 是写凭据 |
+| [`docs/guide/infer.md`](../guide/infer.md) | infer 用户指南：路由与两个绑定、卡片与 `mcp`、会话与任务、工具合并、boxes 注入、已知边界 |
+| [`docs/design/threat-model.md`](threat-model.md) | 威胁模型：资产、信任边界、残余风险与验证方式 |
 | [`docs/design/config.md`](config.md) | 配置契约：环境变量命名规则、各进程变量表、systemd 写法、渲染器校验 |
 | [`docs/guide/khala.md`](../guide/khala.md) | khala 用户指南：配置、MCP 端点与工具、节点 A2A、存储恢复、示例 |
+| [`docs/guide/irish.md`](../guide/irish.md) | irish 用户指南：命令行参数、输入路由、AI 对话、`::` 本机 shell MCP、登录 shell 集成 |
 | [`docs/guide/irisos.md`](../guide/irisos.md) | irisOS 部署指南 |
 | [`docs/plan/final-state.md`](../plan/final-state.md) | 终态目标、不变量、各子系统的「已有 / 还差什么 / 验收方式」 |
 | [`docs/plan/khala.md`](../plan/khala.md) | 多图守护进程与 MCP 接口计划（早期草案） |
@@ -312,4 +321,5 @@ flowchart TD
 | [`irisos/README.md`](../../irisos/README.md) | 镜像打包、首次启动 provisioning、跨 UID 通道、密钥注入与轮换、验收清单 |
 | [`crates/boxes/README.md`](../../crates/boxes/README.md) | boxes 的配置与接口 |
 | [`crates/skill/README.md`](../../crates/skill/README.md) | skill 的配置与接口 |
+| [`crates/e2e/README.md`](../../crates/e2e/README.md) | 跨服务端到端测试场景与夹具 |
 | [`.agents/skills/irisos-build/SKILL.md`](../../.agents/skills/irisos-build/SKILL.md) | 用 `irisos.toml` 构建 irisOS 镜像的 skill |
