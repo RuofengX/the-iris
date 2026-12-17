@@ -1,0 +1,148 @@
+# 当前版本审计（core / infer / irish / khala / skill / boxes / irisos）
+
+- 审计对象：the-iris 工作区全部 crate 与 `irisos/`、配置契约文档，基线 `35dd6ec`（2026-12-17）。
+- 审计方式：5 个只读子代理分区逐文件读完代码（core；infer+irish；boxes；khala+skill；
+  irisos+配置契约），对照 `Cargo.lock` 里的上游源码（rig-core 0.47.2、rig-rmcp 0.47.2、
+  rig-a2a 0.47.14、rmcp 3.13.0、a2a-lf 0.4.3、a2a-server-lf 0.6.0、a2a-client-lf 0.3.0、
+  bollard 0.22.0、rustix、axum 0.8.9），并跑了 `cargo test --workspace`、
+  `cargo clippy --workspace --all-targets -- -D warnings`、`cargo fmt --check`、
+  `python3 -m unittest discover -s irisos/tests -v`、`bash -n irisos/provision.sh`。
+  基线全部绿：workspace 测试全通过，clippy 与 fmt 无告警，渲染器 10 项测试通过。
+- 只读审计；本轮只附带修了一项 P0（见「本轮已修」）与 infer 新功能相关的旧描述。
+
+## 结论摘要
+
+没有发现无前置条件就能利用的 P0 级漏洞；上游复用（rig/rmcp/a2a-lf/axum/bollard/rustix）
+整体合规，没有重造协议或类型；「不设步数/回合/深度/上下文窗口/token 预算/单任务超时」的
+不变量成立，残留的「数字」都是规范值（技能名 64 字符、分页 page_size、内存回收 256 条
+终态任务等）。问题集中在：
+
+1. 安全边界被削弱的三处：`irisos` 共享套接字目录可被同组任意进程删除别人的套接字、
+   模板里 infer 的 `default_mcp` 可以把字面凭据烤进镜像、skill 的根级 symlink 可指向根外。
+2. 取消 / 关闭 / 并发生命的几个真 bug（core 的失败轮次被当成已完成、infer 的取消可能
+   丢失、khala 的取消未确认被报成 `cancelled`、infer 的流式续接丢 `Task.history`、boxes 的
+   对账在绑套接字前执行等）。
+3. 内存/资源无界：boxes 的 shell 输出与 `fs_read` 无上限、core 的 `send` 在全局锁里写管道。
+4. 文档与实现漂移（infer 默认 MCP 注释还提 stdio、khala 指南还写三个子命令、
+   skill README 端点描述与实际相反等）。
+
+## 本轮已修
+
+- **P0-1 irisos 凭据泄露**：`irisos/render-config.py` 原来只剥离 `provider.api_key`，
+  `[[infer.default_mcp]]` 的 `authorization` / `headers`（`McpConfig` 的合法字段）会把字面
+  凭据写进镜像里的 `irisos.toml`、`/etc/irisos/irisos.toml`（原 0644）与 systemd drop-in。
+  已在渲染校验处直接拒绝这两个字段（带回归测试），`irisos/provision.sh` 落盘的无密钥
+  副本改为 0600。
+- infer 新功能相关的旧描述（`config.rs`/`executor.rs` 还写「任意 stdio MCP」、
+  `infer.agents` 为空即报错等）随对外 HTTP / 卡片 CRUD 一起更新。
+
+其余发现供后续排期（每条都能落到 文件:行号，此处只给关键证据与修复方向）。
+
+## 一、安全边界
+
+| 编号 | 级别 | 问题 | 证据 | 修复方向 |
+| --- | --- | --- | --- | --- |
+| S-1 | P0（已修）| 渲染器把 `default_mcp` 的字面凭据写进镜像与 0644 配置 | `irisos/render-config.py:358-370`（原）| 校验处拒绝 `authorization`/`headers`，`/etc/irisos/irisos.toml` 0600 |
+| S-2 | P1 | `/run/iris/sockets` 是 3775（组可写、无 sticky），`iris-services` 组内任何进程可删/顶替 `infer.sock`、`boxes.sock` 等；而 infer 的 UDS 免鉴权 | `irisos/tmpfiles/iris.conf:18`、`irisos/provision.sh:218-220`、`iris-infer.service:55` | 改 5775（sticky）或按服务拆目录，`ReadWritePaths` 收窄 |
+| S-3 | P1 | `provision.sh` 对已存在的 `/run/iris/sockets` 只 `chmod` 不 `chown`，组不对时四个服务全绑不上而 provision 仍报成功 | `irisos/provision.sh:218-220`（对比 `:281-283`）| 补 `chown root:iris-services` |
+| S-4 | P1 | `tmpfiles` 声明 `/run/iris/sockets/khala-nodes` 属主为 `iris`，但镜像里只有 `iris-infer`/`iris-services`，首次启动该条失效 | `irisos/tmpfiles/iris.conf:19`、`irisos/sysusers/iris.conf` | 改为 provision 创建或去掉对用户名的依赖 |
+| S-5 | P1 | skill 根级 symlink 用 `open_child_dir_follow` 不加 `RESOLVE_BENEATH`，可指向根外并读取 frontmatter 与文件清单（正文读取仍被拦） | `crates/skill/src/scanner.rs:124-138,368`、`daemon/mcp.rs:83-101` | 根级 symlink 限制在已配置根的 canonical 集合内，根外标不可写 |
+| S-6 | P1 | khala 节点作用域套接字目录每次 attempt 都按路径 `chmod`，配置指向共享目录时会改坏别人的目录；启动清理会删目录里任意 `*.sock` | `crates/khala/src/daemon/attempts.rs:229-241`、`registry.rs:249-260` | 只对自建目录设权限并 `fchown`/`fchmod` on FD；只删确认无主的残留套接字 |
+| S-7 | P1 | khala 读端点 `list_graphs` 直接给出写凭据（图 id），读写套接字权限完全相同（文档已承认「读即写」，但未加固） | `crates/khala/src/main.rs:48-55`、`daemon/ops.rs:1315-1331` | 读端点遮蔽图 id 或写端点单独权限 |
+| S-8 | P1 | boxes 的 shell 输出与 `fs_read`/`fs_edit` 无内存上限（`yes` 或 1T 稀疏文件即可 OOM 共享守护进程） | `crates/boxes/src/shell.rs:102-110,386-408,518-533`、`fs.rs:270-283,386-392` | 有界环形缓冲/落盘 spool；按 offset 读区间而不是 `read_to_end` |
+| S-9 | P1 | boxes 取消/超时杀进程组的 pid 文件竞态：wrapper 尚未写 pid 文件时 `KILL_SCRIPT` 静默退出，命令在「已取消」后继续跑 | `crates/boxes/src/backend/podman.rs:44-55`、`shell.rs:500-515,563-574` | pid 文件有限重试，`start_exec` 也进 `select!` |
+| S-10 | P1 | core `ShellTool::send` 在全局会话锁内 `write_all().await`，子进程不读 stdin 时整个工具永久卡死 | `crates/core/src/tool/shell.rs:315-331` | 锁内只取 stdin 句柄，锁外写 |
+| S-11 | P1 | core shell 日志目录在共享临时目录且按路径 `chmod`/`File::create` 跟随符号链接 | `crates/core/src/tool/shell.rs:402-452` | 按 uid 隔离目录、`O_NOFOLLOW`/`openat2` 打开 |
+| S-12 | P1 | core 套接字 `chown`/`chmod` 在 bind 后按路径执行（TOCTOU） | `crates/core/src/daemon.rs:99-104,170-174` | 对监听 fd 做 `fchown`/`fchmod` |
+| S-13 | P1 | infer 的按请求 MCP 不设边界：能连 `infer.sock` 就能让以 `iris-infer` 身份跑的进程发任意出站请求并带任意头 | `crates/infer/src/executor.rs:536-567`、`crates/core/src/tool/mcp.rs:366-418` | 这是已写入文档的设计，建议补 host 白名单或把边界写进 README 安全声明 |
+| S-14 | P1 | infer 会话键只有 `agent:context_id`，同 UDS 上任何客户端可以用 `tasks.list` 拿到别人的 contextId 继续对话 | `crates/infer/src/executor.rs:277-295,511-528` | 真加主体（UDS 的 `SO_PEERCRED` uid 或服务端签发 contextId），或把「不隔离」写清楚 |
+| S-15 | P2 | boxes `container_running` 不校验 managed/tenant/spec 标签，同名非 boxes 容器会被直接 exec | `crates/boxes/src/service.rs:297-319` | 快路径同样比对标签 |
+| S-16 | P2 | skill 并发写入、全局锁串行化读请求；skill/khala 每次工具调用重建 `ToolRouter` | `crates/skill/src/library.rs:197-333`、`skill/src/daemon/mcp.rs:238-247` | 读写分锁、路由缓存 |
+| S-17 | P2 | khala 图 id 可以通过 `source_runs` 与经验文本从读端点二次传播 | `crates/khala/src/store/method.rs:193-194`、`daemon/ops.rs:1094` | 读端点遮蔽或文档禁止写入可读库 |
+| S-18 | P2 | core `McpConfig` 的 `Debug` 会打印 `authorization`/`headers`；A2A 自调用判定用字符串前缀可绕过 | `crates/core/src/tool/mcp.rs:47-66`、`tool/a2a.rs:335-347` | 脱敏 `Debug`；`url::Url` 规范化后比 origin |
+| S-19 | P2 | core 路径创建权限过宽（0777/0666 依赖 umask）、会话库权限过宽 | `crates/core/src/safe_fs.rs:270-576`、`store.rs:50-63` | 显式 `fchmod` 或在文档声明 |
+
+## 二、正确性与生命周期
+
+| 编号 | 级别 | 问题 | 证据 | 修复方向 |
+| --- | --- | --- | --- | --- |
+| C-1 | P1 | core `Inference`：失败的一轮（`StopReason::Error/Aborted`）且无工具调用时，消息已入栈，下次 `run()` 误判为 `AlreadyAnswered`，重试永远拿不到结果 | `crates/core/src/infer.rs:529-551,706-712` | `already_answered` 不把失败停止当答案，并补测试 |
+| C-2 | P1 | core：`StopReason::Length`（截断）落到 `End::Answer`，而模块文档写「被截断算 `Failed`」 | `crates/core/src/infer.rs:123-126,537,553-558` | 统一语义（要么 `Length` 算失败，要么改文档） |
+| C-3 | P1 | core：`bind_unix_with` 的探测-删除-绑定不是原子操作，两个进程同时启动会删掉对方刚绑好的监听 | `crates/core/src/daemon.rs:137-175` | 加锁文件或临时路径 + `renameat` |
+| C-4 | P1 | infer：`CancelTask` 落在任务已入 store 但 `execute` 还没登记的窗口时取消丢失，模型与工具继续跑 | `crates/infer/src/executor.rs:132,165-178`（对照 a2a-server handler.rs:955-1113） | `send` 失败即置位取消（流被端掉等价于取消） |
+| C-5 | P1 | khala：取消未确认被报成 `cancelled`，`CancelUnconfirmed` 的 note 被丢弃（指南写的是 `failed`） | `crates/khala/src/graph/executor.rs:488-498`、`daemon/a2a.rs:93-100` | 先看 `DispatchOutcome` 再改写状态 |
+| C-6 | P1 | khala：关闭可能永久挂起（SIGTERM 不返回），因为 `shutdown` 无超时地等远端对 `CancelTask` 的回应 | `crates/khala/src/daemon/session.rs:397-405`、`graph/executor.rs:261-279` | 退出路径单独加关闭宽限（不是推理上限） |
+| C-7 | P1 | boxes：`reconcile` 在 `bind_unix_with`（单实例锁）之前执行，第二个实例会删掉正在运行实例的容器 | `crates/boxes/src/main.rs:53-68`、`service.rs:360-399` | 先绑套接字再做对账 |
+| C-8 | P2 | infer：流式续接轮次的用户消息不进 `Task.history`（`task_snapshot` 只看 `history` 是否为空） | `crates/infer/src/executor.rs:583-590` | 按 `message_id` 判断是否要补当前消息 |
+| C-9 | P2 | infer：会话存储失败会丢掉已算出的答案（先 `flush` 再发 artifact） | `crates/infer/src/executor.rs:414-419` | 先发答案再落库，落库失败降级 |
+| C-10 | P2 | infer：`session_key` 未转义 `context_id`，含 `/` 或过长会让该会话永久失败（rig-memory 拒日志名含 `/`） | `crates/infer/src/executor.rs:511-528` | 转义或摘要 |
+| C-11 | P2 | khala：`finish_graph` 后再 `run_graph`，`auto` 永久卡 `true`，`step_graph` 永远 `busy`（终止条件不看图状态） | `crates/khala/src/daemon/session.rs:224-235`、`graph/model.rs:801-815` | 终止条件改用状态感知的 frontier |
+| C-12 | P2 | khala：准备阶段失败（`record_attempt`）也被重试，并掩盖真实失败原因 | `crates/khala/src/graph/executor.rs:479-524,543-551` | 准备失败不重试 |
+| C-13 | P2 | boxes：reap 与快速路径竞态、重建容器后旧会话表未清、`inspect_exit` 无取消、reap 失败仍清状态、`ensure_container` 先删旧容器再拉镜像 | `crates/boxes/src/service.rs:268-273,405-455`、`shell.rs:577-588`、`backend/podman.rs:200-245` | 见审计原文逐条 |
+| C-14 | P2 | boxes：`fs_write`/`fs_edit` 非原子（`core::safe_fs::write_atomic_at` 已存在未用）；递归删除用递归实现 | `crates/boxes/src/fs.rs:350-366,407-418`、`core/src/safe_fs.rs:645-668` | 走 `write_atomic_at`；删除改显式栈 |
+| C-15 | P2 | core：经 `Inference` 调 A2A 工具时「取消确认」永远走不到（`select!` 抢先 drop future），只剩 Drop guard 的后台尽力而为 | `crates/core/src/infer.rs:635-649`、`a2a.rs:401-453` | 让工具完成取消确认或把 fire-and-forget 写进文档 |
+| C-16 | P2 | core：`output` 持锁整读日志；后台会话表无回收；只杀直接子进程、孙进程孤儿化；前台超时以成功文本返回 | `crates/core/src/tool/shell.rs:290-306,337-400` | 见审计原文逐条 |
+| C-17 | P2 | irish：`Emitter` 每事件全量克隆（O(n²)）；服务端不给 `context_id` 时本地上下文被清空；渲染失败后不 drain 事件 | `crates/irish/src/chat.rs:193-194,354-373`、`tui/mod.rs:365-368` | 增量形态；`Option` 才覆盖 |
+| C-18 | P2 | irish：`::` 回退到私有目录时跨 UID 的 infer 连不上，报错指向 infer 侧 | `crates/irish/src/host_mcp.rs:99-190` | 把不可用原因直接交给用户 |
+
+## 三、隐式上限与配置契约
+
+- core MCP 路径继承了上游默认上限：列工具 30 秒超时（`rig-rmcp` `DEFAULT_MCP_REFRESH_TIMEOUT`）、
+  JSON 响应 16 MiB、控制请求 5 秒（`rmcp` `StreamableHttpClientTransportConfig` 默认），
+  见 `crates/core/src/tool/mcp.rs:217-225,399`。应按项目不变量显式放大/关闭或写进文档。
+- 三个 `timeout_secs` 对 `0` 的语义不一致：`Provider` 的 `0` = 不限，`McpConfig` 与
+  `ShellTool` 的 `Some(0)` = 立即超时（`core/src/config.rs:102-107`、`tool/mcp.rs:64-65`、
+  `tool/shell.rs:73-75`）。
+- 渲染器校验不严：租户 id 与 uid 范围不校验（`render-config.py:245-256`）；命名 provider
+  大写后运行期被 figment 转小写，`Fast/x` 永不命中且同名不同大小写会覆盖
+  （`render-config.py:171-175`、`core/src/config.rs:64-69`）；省略 `[boxes.tenants]` 时
+  渲染器静默授予 infer 跨 UID 访问，与 boxes 自身默认 `{}` 不一致；`providers.*.api_key`
+  被静默删掉。
+- `tmpfiles` 的 `khala-nodes` 行、`provision.sh:15-16` 的「按 SO_PEERCRED 认证」、
+  `irisos/README.md:361` 的旧描述、`docs/guide/khala.md:17,25` 的「三个子命令」、
+  `crates/skill/README.md:46` 的端点默认相反、`crates/boxes/README.md:11` 的套接字权限矛盾、
+  `docs/design/config.md` 的 `McpConfig` 字段表缺 `transport`（本次已补）等均为文档漂移。
+- 依赖/可复现性：`Cargo.toml` 的 `toml = "0.9"` 无人使用；`base64` 版本分叉（workspace
+  0.23 / boxes、skill 0.22）；`rmcp = "3.12"` 实际锁 3.13.0；`irisos/README.md` 的构建命令
+  缺 `--locked`；devShell 缺 `skopeo`/`jq`/`systemd-tmpfiles`，且默认写死 `http_proxy`。
+
+## 四、上游复用核对（结论：合规）
+
+- 正确复用：官方 `DefaultRequestHandler`/`InMemoryTaskStore`/`AgentExecutor`/`TaskStore`、
+  `jsonrpc_router`/`agent_card_router`、`a2a-client-lf` 传输工厂、`rmcp` 的
+  `StreamableHttpService`/`LocalSessionManager`/`#[tool_router]`、`bollard` 的容器与 exec API、
+  `rustix::fs::openat2`、`figment`/`shellexpand`。
+- 已说明取舍的不复用：`core/src/tool/mcp.rs` 绕开 `rig-rmcp::McpTool` 的调用路径以补
+  drop-cancel（成立）；`core/src/tool/a2a.rs` 不复用 `rig_a2a::RemoteAgent`（`Reply` 无
+  `task_id`、无公开取消，成立）。
+- 需要补说明或收敛的：`boxes/src/backend/mod.rs:113-169` 自造的 `ExecRequest/ExecChunk/…`
+  镜像了 bollard 类型；`boxes/src/mcp.rs:185-225` 手写 `call_tool` 分派并匹配上游错误文案；
+  `core/src/safe_fs.rs`（670 行）缺「评估过 cap-std」的说明；`core/src/tool/mcp.rs` 的
+  `McpError::Spawn` 是 stdio 时代残留；`core/src/config.rs:344-349` 的 `timed_http` 构建失败
+  静默吞掉。
+
+## 五、测试覆盖缺口（摘要）
+
+- infer：没有任何取消测试；同 contextId 并发被拒、父任务校验、`sanitize` 的 `get`/`list`/
+  `begin_cancel`、续接 history、按请求 MCP 成功路径都没测。
+- core：失败轮次重试、`StopReason::Length`、流中断 `Incomplete`、`Assembly` 取舍规则、
+  `timeout_secs` 行为、并发 `bind_unix_with`、`remove_dir_tree_under` 遇到中间符号链接。
+- khala：`finish_graph`/`accept_graph`/`delete_graph`/`revise_node` 完全没测；取消未确认、
+  SIGTERM 退出、重试语义、`cleanup_stale_node_sockets` 没测。
+- skill：根级 symlink 越界（P1）、写工具遇到 symlink 技能目录、`skill_delete` 级联。
+- boxes：真实 Podman 路径默认跳过（`tests/podman.rs` 未设环境变量时直接返回 ok），且三处
+  环境变量命名不一致（`IRIS_BOXES_TEST_*` vs `BOXES_TEST_*`）；并发 `ensure_ready`、
+  reaper 竞态、SO_PEERCRED 提取本身无测试。
+- irish：`::` 全链路、`CancelUnconfirmed`、交互循环无自动化测试。
+- irisos：`default_mcp` 凭据（本次已补）、`providers` 大小写/重名、`boxes.tenants` 非法值、
+  `_systemd_quote` 的引号/换行/`\r`、`--check` 失败路径、幂等与残留文件。
+
+## 建议排期
+
+1. 安全边界：S-2/S-3/S-4（一套 tmpfiles+provision 改动）→ S-5（skill 根级 symlink）→
+   S-6/S-7（khala 节点目录与图 id）→ S-8/S-9（boxes 有界存储与 kill 竞态）→
+   S-10/S-11/S-12（core shell 与套接字）。
+2. 正确性：C-1/C-2（core 推理结果语义）→ C-4/C-8/C-9/C-10（infer 生命周期）→
+   C-5/C-6/C-11/C-12（khala）→ C-7/C-13/C-14（boxes）→ C-15/C-16/C-17。
+3. 隐式上限与配置契约：显式处理 MCP 超时/响应上限，统一 `0` 语义，渲染器校验。
+4. 文档同步与测试补缺可跟随上面每批一起提交。
