@@ -9,16 +9,17 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use async_trait::async_trait;
+use bollard::container::LogOutput;
+use bollard::exec::{CreateExecOptions, StartExecResults};
+use bollard::models::ExecInspectResponse;
 use futures::StreamExt;
 use futures::channel::mpsc;
 use tokio::io::AsyncWrite;
 
-use super::{
-    BackendError, ContainerBackend, ContainerInfo, ContainerSpec, ExecChunk, ExecHandle,
-    ExecRequest, ExecStatus,
-};
+use super::{BackendError, ContainerBackend, ContainerInfo, ContainerSpec, ExecHandle};
 use crate::tenant::{LABEL_MANAGED, LABEL_SPEC, LABEL_TENANT, MANAGED_VALUE};
 
 /// 脚本匹配计划：用于模拟命令输出与行为。
@@ -32,6 +33,8 @@ pub struct MockPlan {
     pub exit_code: i64,
     /// 是否保持运行直到测试推输出/结束或 kill。
     pub hang: bool,
+    /// start_exec 是否卡住，用于模拟取消落在启动 exec 期间的竞态。
+    pub start_hang: bool,
 }
 
 impl MockPlan {
@@ -51,6 +54,7 @@ impl MockPlan {
             stderr: stderr.as_bytes().to_vec(),
             exit_code,
             hang: false,
+            start_hang: false,
         }
     }
 
@@ -61,6 +65,14 @@ impl MockPlan {
             ..Self::default()
         }
     }
+
+    /// 启动 exec 时卡住，用于测试取消 start_exec。
+    pub fn start_hang() -> Self {
+        Self {
+            start_hang: true,
+            ..Self::default()
+        }
+    }
 }
 
 struct MockExec {
@@ -68,7 +80,7 @@ struct MockExec {
     dir: Option<String>,
     running: bool,
     exit_code: Option<i64>,
-    sender: Option<mpsc::UnboundedSender<ExecChunk>>,
+    sender: Option<mpsc::UnboundedSender<LogOutput>>,
     stdin: Arc<Mutex<Vec<u8>>>,
 }
 
@@ -80,10 +92,13 @@ struct MockState {
     pulls: usize,
     stops: Vec<String>,
     removes: Vec<String>,
+    fail_next_stop: HashSet<String>,
+    fail_next_remove: HashSet<String>,
     image_missing: HashSet<String>,
     execs: HashMap<String, MockExec>,
     exec_order: Vec<String>,
     next_exec: u64,
+    start_attempts: usize,
     kill_calls: Vec<(String, String)>,
     plans: Vec<(String, MockPlan)>,
 }
@@ -122,6 +137,21 @@ impl MockBackend {
     /// 删除调用记录。
     pub fn removes(&self) -> Vec<String> {
         self.lock().removes.clone()
+    }
+
+    /// 下一次对指定容器的停止调用失败（只失败一次）。
+    pub fn fail_next_stop(&self, name: &str) {
+        self.lock().fail_next_stop.insert(name.to_string());
+    }
+
+    /// 下一次对指定容器的删除调用失败（只失败一次）。
+    pub fn fail_next_remove(&self, name: &str) {
+        self.lock().fail_next_remove.insert(name.to_string());
+    }
+
+    /// start_exec 开始过的次数（包含卡住中的调用）。
+    pub fn start_attempts(&self) -> usize {
+        self.lock().start_attempts
     }
 
     /// 当前容器名列表。
@@ -202,7 +232,7 @@ impl MockBackend {
     }
 
     /// 向运行中的 exec 推一块输出。
-    pub fn push_output(&self, exec_id: &str, chunk: ExecChunk) -> bool {
+    pub fn push_output(&self, exec_id: &str, chunk: LogOutput) -> bool {
         let state = self.lock();
         match state
             .execs
@@ -264,6 +294,7 @@ impl AsyncWrite for MockInput {
 impl ContainerBackend for MockBackend {
     async fn ensure_container(&self, spec: &ContainerSpec) -> Result<ContainerInfo, BackendError> {
         let mut state = self.lock();
+        let mut replace_existing = false;
         if let Some(existing) = state.containers.get(&spec.name).cloned() {
             let managed =
                 existing.labels.get(LABEL_MANAGED).map(String::as_str) == Some(MANAGED_VALUE);
@@ -286,8 +317,7 @@ impl ContainerBackend for MockBackend {
                 state.containers.insert(spec.name.clone(), updated.clone());
                 return Ok(updated);
             }
-            state.containers.remove(&spec.name);
-            state.removes.push(spec.name.clone());
+            replace_existing = true;
         }
         if state.image_missing.contains(&spec.image) {
             if spec.allow_pull {
@@ -298,6 +328,10 @@ impl ContainerBackend for MockBackend {
                     image: spec.image.clone(),
                 });
             }
+        }
+        if replace_existing {
+            state.containers.remove(&spec.name);
+            state.removes.push(spec.name.clone());
         }
         state.creates += 1;
         state.next_container += 1;
@@ -329,6 +363,9 @@ impl ContainerBackend for MockBackend {
 
     async fn stop_container(&self, name: &str) -> Result<(), BackendError> {
         let mut state = self.lock();
+        if state.fail_next_stop.remove(name) {
+            return Err(BackendError::Runtime(format!("模拟停止失败: {name}")));
+        }
         if let Some(container) = state.containers.get_mut(name) {
             container.running = false;
         }
@@ -338,6 +375,9 @@ impl ContainerBackend for MockBackend {
 
     async fn remove_container(&self, name: &str) -> Result<(), BackendError> {
         let mut state = self.lock();
+        if state.fail_next_remove.remove(name) {
+            return Err(BackendError::Runtime(format!("模拟删除失败: {name}")));
+        }
         state.containers.remove(name);
         state.removes.push(name.to_string());
         for exec in state.execs.values_mut() {
@@ -353,46 +393,65 @@ impl ContainerBackend for MockBackend {
     async fn start_exec(
         &self,
         container: &str,
-        request: ExecRequest,
+        options: CreateExecOptions<String>,
     ) -> Result<ExecHandle, BackendError> {
+        let cmd = options.cmd.unwrap_or_default();
+        let dir;
+        let script;
+        let plan;
+        {
+            let mut state = self.lock();
+            if !state.containers.contains_key(container) {
+                return Err(BackendError::ContainerNotFound(container.to_string()));
+            }
+            let parsed = if cmd.len() >= 6 && cmd[0] == "/bin/sh" && cmd[2].contains("boxes") {
+                (Some(cmd[4].clone()), cmd[5].clone())
+            } else {
+                let found = cmd.iter().find_map(|argument| {
+                    if argument.starts_with("/tmp/boxes-") && argument.ends_with("/pid") {
+                        Path::new(argument)
+                            .parent()
+                            .map(|parent| parent.display().to_string())
+                    } else {
+                        None
+                    }
+                });
+                (found, cmd.join(" "))
+            };
+            dir = parsed.0;
+            script = parsed.1;
+            plan = state
+                .plans
+                .iter()
+                .rev()
+                .find(|(needle, _)| script.contains(needle.as_str()))
+                .map(|(_, plan)| plan.clone())
+                .unwrap_or_default();
+            state.start_attempts += 1;
+        }
+        if plan.start_hang {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
         let mut state = self.lock();
         if !state.containers.contains_key(container) {
             return Err(BackendError::ContainerNotFound(container.to_string()));
         }
-        let mut dir = None;
-        let mut script = request.cmd.join(" ");
-        if request.cmd.len() >= 6 && request.cmd[0] == "/bin/sh" && request.cmd[2].contains("boxes")
-        {
-            dir = Some(request.cmd[4].clone());
-            script = request.cmd[5].clone();
-        } else {
-            for argument in &request.cmd {
-                if argument.starts_with("/tmp/boxes-") && argument.ends_with("/pid") {
-                    dir = Path::new(argument)
-                        .parent()
-                        .map(|parent| parent.display().to_string());
-                }
-            }
-        }
-        let plan = state
-            .plans
-            .iter()
-            .rev()
-            .find(|(needle, _)| script.contains(needle.as_str()))
-            .map(|(_, plan)| plan.clone())
-            .unwrap_or_default();
         state.next_exec += 1;
         let exec_id = format!("exec-{}", state.next_exec);
-        let (sender, receiver) = mpsc::unbounded::<ExecChunk>();
+        let (sender, receiver) = mpsc::unbounded::<LogOutput>();
         let stdin = Arc::new(Mutex::new(Vec::new()));
         let (running, exit_code, stored_sender) = if plan.hang {
             (true, None, Some(sender))
         } else {
             if !plan.stdout.is_empty() {
-                let _ = sender.unbounded_send(ExecChunk::Stdout(plan.stdout.clone()));
+                let _ = sender.unbounded_send(LogOutput::StdOut {
+                    message: plan.stdout.clone().into(),
+                });
             }
             if !plan.stderr.is_empty() {
-                let _ = sender.unbounded_send(ExecChunk::Stderr(plan.stderr.clone()));
+                let _ = sender.unbounded_send(LogOutput::StdErr {
+                    message: plan.stderr.clone().into(),
+                });
             }
             drop(sender);
             (false, Some(plan.exit_code), None)
@@ -411,26 +470,24 @@ impl ContainerBackend for MockBackend {
         state.exec_order.push(exec_id.clone());
         drop(state);
 
-        let stream = receiver.map(Ok::<ExecChunk, BackendError>);
-        let input: Option<Pin<Box<dyn AsyncWrite + Send>>> = if request.stdin {
-            Some(Box::pin(MockInput { buffer: stdin }))
-        } else {
-            None
-        };
+        let stream = receiver.map(Ok::<LogOutput, bollard::errors::Error>);
+        let input: Pin<Box<dyn AsyncWrite + Send>> = Box::pin(MockInput { buffer: stdin });
         Ok(ExecHandle {
             exec_id,
-            output: Box::pin(stream),
-            input,
+            results: StartExecResults::Attached {
+                output: Box::pin(stream),
+                input,
+            },
         })
     }
 
-    async fn inspect_exec(&self, exec_id: &str) -> Result<ExecStatus, BackendError> {
+    async fn inspect_exec(&self, exec_id: &str) -> Result<ExecInspectResponse, BackendError> {
         let state = self.lock();
         match state.execs.get(exec_id) {
-            Some(exec) => Ok(ExecStatus {
-                running: exec.running,
+            Some(exec) => Ok(ExecInspectResponse {
+                running: Some(exec.running),
                 exit_code: exec.exit_code,
-                pid: Some(1000),
+                ..Default::default()
             }),
             None => Err(BackendError::Runtime(format!("exec {exec_id} 不存在"))),
         }

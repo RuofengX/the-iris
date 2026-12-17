@@ -5,9 +5,12 @@
 //! ```sh
 //! # 默认镜像 docker.io/library/debian:12-slim 不存在时，先 podman pull，或加 IRIS_BOXES_TEST_ALLOW_PULL=1
 //! IRIS_BOXES_TEST_PODMAN=1 cargo test -p boxes --test podman -- --nocapture
-//! # 可选覆盖：
-//! IRIS_BOXES_TEST_PODMAN=1 IRIS_BOXES_TEST_IMAGE=docker.io/library/alpine:3 cargo test -p boxes --test podman -- --nocapture
-//! # 套接字默认取 IRIS_BOXES__PODMAN_SOCKET 或 rootless Podman 默认路径。
+//! # 可选覆盖（三处真实 Podman 测试环境变量命名一致）：
+//! IRIS_BOXES_TEST_PODMAN=1 \
+//! IRIS_BOXES_TEST_PODMAN_SOCKET=unix:///run/user/1000/podman/podman.sock \
+//! IRIS_BOXES_TEST_IMAGE=docker.io/library/alpine:3 \
+//! IRIS_BOXES_TEST_ALLOW_PULL=1 \
+//! cargo test -p boxes --test podman -- --nocapture
 //! ```
 //!
 //! 覆盖真实 `podman exec` 的 `shell`（前台 `cat`）与 `fs_write` / `fs_read`
@@ -57,8 +60,9 @@ async fn 真实_podman_的_shell_与文件读写() {
     }
 
     let dir = TempWorkspace::new("e2e");
-    let socket =
-        std::env::var("IRIS_BOXES__PODMAN_SOCKET").unwrap_or_else(|_| default_podman_socket());
+    let socket = std::env::var("IRIS_BOXES_TEST_PODMAN_SOCKET")
+        .or_else(|_| std::env::var("IRIS_BOXES__PODMAN_SOCKET"))
+        .unwrap_or_else(|_| default_podman_socket());
     let image = std::env::var("IRIS_BOXES_TEST_IMAGE").unwrap_or_else(|_| Config::default().image);
     let allow_image_pull = std::env::var("IRIS_BOXES_TEST_ALLOW_PULL").ok().as_deref() == Some("1");
     let config = Config {

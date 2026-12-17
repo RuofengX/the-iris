@@ -13,6 +13,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::graph::{
     Actor, Agent, EdgeKind, Entry, Graph, GraphError, Node, NodeStatus, Role, WriteOp, add_usage,
@@ -934,13 +935,27 @@ pub(crate) async fn list_methods(app: &App, params: ListMethodsParams) -> Result
 }
 
 pub(crate) async fn get_method(app: &App, params: MethodIdParams) -> Result<Value, OpError> {
-    let method = app
+    let mut method = app
         .stores()
         .methods
         .get(&params.id)
         .await?
         .ok_or_else(|| OpError::NotFound(format!("方法 {}", params.id)))?;
+    // 图 id 是写凭据：读端点的 source_runs 只给可对照的遮蔽值，不把写凭据二次传播。
+    for run in &mut method.source_runs {
+        *run = mask_graph_id(run);
+    }
     to_value(&method)
+}
+
+/// 读端点输出里的图 id 遮蔽：保留前 4 个字符便于对照，其余用 SHA-256 前 8 位代替。
+///
+/// 前 4 位十六进制只泄露 16 位信息（图 id 有 128 位随机量），相同图 id 的遮蔽值
+/// 相同、可对比，但不能从遮蔽值反推出可用的写凭据。
+pub(crate) fn mask_graph_id(id: &str) -> String {
+    let prefix: String = id.chars().take(4).collect();
+    let digest = hex::encode(Sha256::digest(id.as_bytes()));
+    format!("{prefix}…{}", &digest[..8])
 }
 
 pub(crate) async fn search_methods(

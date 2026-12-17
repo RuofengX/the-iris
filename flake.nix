@@ -56,6 +56,10 @@
               # 配置渲染器与测试（irisos/render-config.py、irisos/tests）。
               pkgs.python3
 
+              # 构建/验收镜像时查 base digest 与解析 JSON（README §3.2）。
+              pkgs.skopeo
+              pkgs.jq
+
               # rustc-wrapper，与 ~/.cargo/config.toml 一致。
               toolsPkgs.kache
             ];
@@ -64,15 +68,19 @@
               # 与 kache 守护进程用同一个缓存目录，否则缓存会分成两份。
               export KACHE_CACHE_DIR="$HOME/.cache/kache"
 
-              # 本机代理只绑 127.0.0.1。需要取 crates 时才走它。
-              if [ "''${NIX_ENV_PROXY_OFF:-0}" != "1" ]; then
-                export http_proxy=http://127.0.0.1:7890
-                export https_proxy=http://127.0.0.1:7890
-                export all_proxy=socks5://127.0.0.1:7890
+              # 可选代理：只有显式设置 NIX_ENV_PROXY 时才导出代理变量
+              # （例如 NIX_ENV_PROXY=http://127.0.0.1:7890 nix develop）；
+              # 环境里已有的 http_proxy/https_proxy 保持不变。
+              if [ -n "''${NIX_ENV_PROXY:-}" ]; then
+                export http_proxy="$NIX_ENV_PROXY"
+                export https_proxy="$NIX_ENV_PROXY"
+                export all_proxy="$NIX_ENV_PROXY"
                 export HTTP_PROXY="$http_proxy"
                 export HTTPS_PROXY="$https_proxy"
                 export ALL_PROXY="$all_proxy"
-                export no_proxy=localhost,127.0.0.1,::1,*.local,host.containers.internal
+              fi
+              if [ -n "''${http_proxy:-}''${https_proxy:-}''${HTTP_PROXY:-}''${HTTPS_PROXY:-}" ]; then
+                export no_proxy="''${no_proxy:-localhost,127.0.0.1,::1,*.local,host.containers.internal}"
                 export NO_PROXY="$no_proxy"
               fi
 

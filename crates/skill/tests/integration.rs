@@ -967,6 +967,227 @@ async fn 外部修改通过_mtime_刷新索引() {
 }
 
 #[tokio::test]
+async fn 根级_symlink_越界不暴露技能元数据() {
+    let tmp = TempDir::new("symlink-scope");
+    let agents = tmp.0.join("agents");
+    write_simple_skill(&agents, "real", "real", "正常技能");
+    let outside = tmp.0.join("outside");
+    write_simple_skill(&outside, "leaked", "leaked", "根外技能");
+    std::os::unix::fs::symlink(&outside, agents.join("out")).unwrap();
+    std::os::unix::fs::symlink("/", agents.join("slash")).unwrap();
+
+    let lib = Arc::new(make_library(config(vec![root("agents", &agents, true, false)], 50)).await);
+
+    // 兼容性工具面只看得到已配置根内的技能。
+    let listed = call_value(&lib, "skills_list", json!({})).await;
+    assert!(
+        listed["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["name"] != "leaked"),
+        "{listed}"
+    );
+    let load = call_error(&lib, "skill_load", json!({"name": "leaked"})).await;
+    assert_eq!(load.code, "not_found");
+    let by_uri = call_error(
+        &lib,
+        "skill_load",
+        json!({"uri": "skill://agents/leaked/SKILL.md"}),
+    )
+    .await;
+    assert_eq!(by_uri.code, "not_found");
+    let validate = call_value(&lib, "skill_validate", json!({})).await;
+    let diag_codes: Vec<&str> = validate["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|diagnostic| diagnostic["code"].as_str())
+        .collect();
+    assert!(
+        diag_codes.contains(&"symlink_outside_roots"),
+        "{diag_codes:?}"
+    );
+
+    // SEP-2640 与资源表面也不露元数据。
+    let (client, server) = connect_mcp(Arc::clone(&lib)).await;
+    let skills = client.peer().list_skills(None).await.unwrap();
+    assert!(
+        skills
+            .skills
+            .iter()
+            .all(|skill| skill.frontmatter.name != "leaked")
+    );
+    let uri = "skill://agents/leaked/SKILL.md";
+    let get = client
+        .peer()
+        .get_skill(GetSkillRequestParams::new(uri))
+        .await;
+    assert!(get.is_err(), "越界 symlink 的技能不应能被 skills/get 取出");
+    let resources = client.peer().list_resources(None).await.unwrap();
+    assert!(
+        resources
+            .resources
+            .iter()
+            .all(|resource| resource.uri != uri)
+    );
+    let read = client
+        .peer()
+        .read_resource(ReadResourceRequestParams::new(uri))
+        .await;
+    assert!(read.is_err(), "越界 symlink 的技能资源不应可读");
+    client.cancel().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn symlink_技能目录被读写工具拒绝() {
+    let tmp = TempDir::new("skill-dir-symlink");
+    let agents = tmp.0.join("agents");
+    let store = tmp.0.join("store");
+    // alias -> store/target：指向另一个已配置根，扫描允许；但读写工具不跟随 symlink。
+    fs::create_dir_all(&agents).unwrap();
+    write_simple_skill(&store, "target", "alias", "指向别的根的技能");
+    std::os::unix::fs::symlink(store.join("target"), agents.join("alias")).unwrap();
+    let lib = Arc::new(
+        make_library(config(
+            vec![
+                root("agents", &agents, true, false),
+                root("store", &store, false, false),
+            ],
+            50,
+        ))
+        .await,
+    );
+
+    let uri = "skill://agents/alias/SKILL.md";
+    let listed = call_value(&lib, "skills_list", json!({})).await;
+    assert_eq!(listed["count"], 1, "{listed}");
+    assert_eq!(listed["skills"][0]["uri"], uri);
+
+    // 读工具不跟随 symlink 技能目录。
+    let load = call_error(&lib, "skill_load", json!({"name": "alias"})).await;
+    assert_eq!(load.code, "symlink_not_allowed");
+    let read = call_error(&lib, "skill_read", json!({"uri": uri, "path": "SKILL.md"})).await;
+    assert_eq!(read.code, "symlink_not_allowed");
+
+    // 写工具同样拒绝，不往 symlink 目标写东西。
+    let write = call_error(
+        &lib,
+        "skill_write",
+        json!({"uri": uri, "body": "# Nope\n", "expected_digest": "sha256:0"}),
+    )
+    .await;
+    assert_eq!(write.code, "symlink_not_allowed");
+    let write_file = call_error(
+        &lib,
+        "skill_write_file",
+        json!({"uri": uri, "path": "x.md", "content": "x"}),
+    )
+    .await;
+    assert_eq!(write_file.code, "symlink_not_allowed");
+    let delete = call_error(
+        &lib,
+        "skill_delete",
+        json!({"uri": uri, "expected_digest": "sha256:0"}),
+    )
+    .await;
+    assert_eq!(delete.code, "symlink_not_allowed");
+    // 创建同名技能也不允许顶掉 symlink。
+    let create = call_error(
+        &lib,
+        "skill_create",
+        json!({"name": "alias", "description": "x"}),
+    )
+    .await;
+    assert_eq!(create.code, "already_exists");
+    assert!(
+        fs::symlink_metadata(agents.join("alias"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(!store.join("target/x.md").exists());
+    assert!(
+        fs::read_to_string(store.join("target/SKILL.md"))
+            .unwrap()
+            .contains("指向别的根的技能")
+    );
+
+    // SEP-2640 资源读取与目录列举也拒绝。
+    let (client, server) = connect_mcp(Arc::clone(&lib)).await;
+    let resource = client
+        .peer()
+        .read_resource(ReadResourceRequestParams::new(uri))
+        .await;
+    assert!(resource.is_err());
+    let directory = client
+        .peer()
+        .read_resource_directory(ReadResourceDirectoryRequestParams::new(
+            "skill://agents/alias",
+        ))
+        .await;
+    assert!(directory.is_err());
+    client.cancel().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn skill_delete_级联清理嵌套子技能与文件索引() {
+    let tmp = TempDir::new("delete-cascade");
+    let agents = tmp.0.join("agents");
+    // 磁盘上先摆好父技能、嵌套子技能与支持文件，首次全量扫描会把两者都索引。
+    write_simple_skill(&agents, "parent", "parent", "父技能");
+    write_simple_skill(&agents, "parent/nested", "child", "子技能");
+    fs::write(agents.join("parent/nested/ref.md"), "ref").unwrap();
+    let lib = make_library(config(vec![root("agents", &agents, true, false)], 50)).await;
+
+    let (parent, parent_files) = lib.load_skill(None, Some("parent")).await.unwrap();
+    let (child, child_files) = lib.load_skill(None, Some("child")).await.unwrap();
+    assert!(!parent_files.is_empty());
+    assert!(!child_files.is_empty());
+    let listed = call_value(&lib, "skills_list", json!({"nested": true})).await;
+    let names: Vec<&str> = listed["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"parent"), "{names:?}");
+    assert!(names.contains(&"child"), "{names:?}");
+
+    let deleted = call_value(
+        &lib,
+        "skill_delete",
+        json!({"uri": parent.uri, "expected_digest": parent.digest.clone()}),
+    )
+    .await;
+    assert_eq!(deleted["deleted"], true);
+    assert!(
+        !agents.join("parent").exists(),
+        "技能目录（含嵌套子技能）应被递归删除"
+    );
+    // 不经刷新直接查文件表：删除时索引已经级联清掉父与嵌套子技能的文件。
+    assert!(
+        lib.load_files(parent.id).await.unwrap().is_empty(),
+        "父技能的文件索引应被级联删除"
+    );
+    assert!(
+        lib.load_files(child.id).await.unwrap().is_empty(),
+        "嵌套子技能的文件索引应被级联删除"
+    );
+
+    // 后续列表与按名加载都看不到已删技能。
+    let listed = call_value(&lib, "skills_list", json!({"nested": true})).await;
+    assert_eq!(listed["count"], 0, "{listed}");
+    let parent_gone = call_error(&lib, "skill_load", json!({"name": "parent"})).await;
+    assert_eq!(parent_gone.code, "not_found");
+    let child_gone = call_error(&lib, "skill_load", json!({"name": "child"})).await;
+    assert_eq!(child_gone.code, "not_found");
+    assert!(lib.all_skills().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn uds_http_技能扩展与工具面() {
     let tmp = TempDir::new("mcp");
     let agents = tmp.0.join("agents");

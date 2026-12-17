@@ -15,8 +15,19 @@
 //! 不发 `notifications/cancelled`；这里改用 `rmcp` 现成的
 //! `ServerSink::call_tool_once`（它带 abandon-on-drop 守卫，会发取消通知），
 //! 输出转换仍复用 `rig_rmcp::mcp_result_output` 与 `McpCallToolResult`。
+//!
+//! # 超时与响应大小
+//!
+//! - 工具调用与列工具都跟随 [`McpConfig::timeout_secs`]；不填或填 `0` 都表示
+//!   不设上限（[`McpConfig::timeout`]）。列工具走 `McpConnection::list_tools`，
+//!   不继承 `rig-rmcp` 的 30 秒 `DEFAULT_MCP_REFRESH_TIMEOUT`。
+//! - HTTP 传输的响应体上限、SSE 单事件上限（上游默认各 16 MiB）与取消/回复控制
+//!   POST 的 5 秒上限沿用 `StreamableHttpClientTransportConfig` 的默认值：这些
+//!   是传输层单次响应的缓冲保护，不是上下文或 token 预算，也不限制推理轮数；
+//!   若实际服务确实返回更大载荷，再在这里显式调大。
 
 use std::collections::HashMap;
+use std::fmt;
 use std::time::Duration;
 
 use http::{HeaderName, HeaderValue};
@@ -44,7 +55,10 @@ pub enum Transport {
 }
 
 /// 一个 MCP 服务器的连接配置。
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+///
+/// `Debug` 是手写的：`authorization` 与 `headers` 的值可能是凭据，一律脱敏，
+/// 只保留请求头名。
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct McpConfig {
     /// 服务器名。工具加前缀时也用它。
@@ -61,8 +75,34 @@ pub struct McpConfig {
     pub authorization: Option<String>,
     /// 工具名加 `<服务器名>__` 前缀，避免多个服务器撞名。
     pub prefix_tools: bool,
-    /// 单次调用上限，秒。不填就不设超时。
+    /// 单次调用上限，秒。不填或填 `0` 都表示不设超时。
     pub timeout_secs: Option<u64>,
+}
+
+impl fmt::Debug for McpConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let headers: HashMap<&str, &str> = self
+            .headers
+            .keys()
+            .map(|name| (name.as_str(), "***"))
+            .collect();
+        formatter
+            .debug_struct("McpConfig")
+            .field("name", &self.name)
+            .field("transport", &self.transport)
+            .field("url", &self.url)
+            .field("socket", &self.socket)
+            .field("headers", &headers)
+            .field("authorization", &self.authorization.as_ref().map(|_| "***"))
+            .field("prefix_tools", &self.prefix_tools)
+            .field("timeout_secs", &self.timeout_secs)
+            .finish()
+    }
+}
+
+/// 秒数超时配置归一化：不填与 `0` 同义，都表示不设上限。
+fn timeout_from_secs(secs: Option<u64>) -> Option<Duration> {
+    secs.filter(|secs| *secs > 0).map(Duration::from_secs)
 }
 
 /// 配置文本的三种形状（数组、`{"servers": [...]}` 包装、单个对象）加两种
@@ -109,6 +149,11 @@ impl McpConfig {
     pub fn is_http(&self) -> bool {
         self.transport == Transport::Http
     }
+
+    /// 生效的单次调用超时；不填或填 `0` 都归一化成 `None`（不设上限）。
+    pub fn timeout(&self) -> Option<Duration> {
+        timeout_from_secs(self.timeout_secs)
+    }
 }
 
 /// MCP 相关的错误。
@@ -117,15 +162,6 @@ pub enum McpError {
     /// 配置读不出来。
     #[error("读 MCP 配置失败: {0}")]
     Config(String),
-
-    /// 进程起不来。
-    #[error("启动 MCP 服务器 {server} 失败: {message}")]
-    Spawn {
-        /// 服务器名。
-        server: String,
-        /// 原因。
-        message: String,
-    },
 
     /// 握手失败。
     #[error("MCP 服务器 {server} 握手失败: {message}")]
@@ -175,7 +211,7 @@ impl McpServer {
     /// 连接 HTTP MCP 端点并握手，拿到可用的服务器。
     pub async fn connect(config: McpConfig) -> Result<Self, McpError> {
         let name = server_name(&config);
-        let timeout = config.timeout_secs.map(Duration::from_secs);
+        let timeout = config.timeout();
         let client = rig_rmcp::client_config(name.clone(), env!("CARGO_PKG_VERSION"));
         let transport = StreamableHttpClientTransport::with_client(
             http_client(&config)?,
@@ -214,23 +250,25 @@ impl McpServer {
     ///
     /// `prefix` 为真时工具名加上 `<服务器名>__` 前缀。前缀只改模型看到的
     /// 名字，调用时仍发给服务器它自己的工具名。
+    ///
+    /// 列工具不继承 `rig-rmcp` 的 30 秒默认刷新超时：配置了 `timeout_secs`
+    /// 就跟随它，否则传一个实际无上限的时长（上游只接受 `Duration`，不能
+    /// 表达无穷）。
     pub async fn tools(&self, prefix: bool) -> Result<Vec<DynamicTool>, McpError> {
-        let tools = self
-            .connection
-            .tools()
-            .await
-            .map_err(|error| McpError::ListTools {
-                server: self.name.clone(),
-                message: error.to_string(),
-            })?;
+        let timeout = self.timeout.unwrap_or(LIST_TOOLS_UNBOUNDED);
+        let tools =
+            self.connection
+                .list_tools(timeout)
+                .await
+                .map_err(|error| McpError::ListTools {
+                    server: self.name.clone(),
+                    message: error.to_string(),
+                })?;
         let connection = self.connection.clone();
 
         tools
             .into_iter()
-            .map(|tool| {
-                let definition = tool.definition().clone();
-                self.dynamic_tool(definition, prefix, connection.clone())
-            })
+            .map(|definition| self.dynamic_tool(definition, prefix, connection.clone()))
             .collect()
     }
 
@@ -341,6 +379,11 @@ impl McpServer {
     }
 }
 
+/// 未配置 `timeout_secs` 时列工具用的时长：上游 `McpConnection::list_tools`
+/// 只接受 `Duration`，不能表达无穷，这里用远大于任何真实响应的 100 年表示
+/// 「不设上限」，避开 `rig-rmcp` 内置的 30 秒刷新上限。
+const LIST_TOOLS_UNBOUNDED: Duration = Duration::from_secs(100 * 365 * 24 * 60 * 60);
+
 /// 把 MCP 工具注解换成 rig 的提示字段（只是 hints，不参与执行约束）。
 fn tool_annotations(definition: &rmcp::model::Tool) -> ToolAnnotations {
     let Some(hints) = &definition.annotations else {
@@ -396,6 +439,9 @@ fn http_config(config: &McpConfig) -> Result<StreamableHttpClientTransportConfig
         )));
     }
 
+    // 传输层响应大小（JSON / SSE 各 16 MiB）与控制请求 5 秒超时沿用上游
+    // `StreamableHttpClientTransportConfig` 默认值：这是单次响应的缓冲保护，不是
+    // 本项目「不设上下文/token 预算」所指的推理预算；实际需要更大载荷时再调大。
     let mut transport = StreamableHttpClientTransportConfig::with_uri(url);
     for (name, value) in &config.headers {
         let header = HeaderName::from_bytes(name.as_bytes())
@@ -765,5 +811,134 @@ mod tests {
             ..McpConfig::default()
         };
         assert!(http_config(&config).is_err());
+    }
+
+    #[test]
+    fn debug_不泄露凭据() {
+        let config = McpConfig {
+            name: "remote".to_string(),
+            url: Some("https://example.com/mcp".to_string()),
+            headers: HashMap::from([("X-Api-Key".to_string(), "header-secret".to_string())]),
+            authorization: Some("Bearer token-secret".to_string()),
+            ..McpConfig::default()
+        };
+        let text = format!("{config:?}");
+        assert!(!text.contains("token-secret"), "实际: {text}");
+        assert!(!text.contains("header-secret"), "实际: {text}");
+        assert!(text.contains("X-Api-Key"), "保留请求头名便于排查: {text}");
+        assert!(text.contains("authorization"), "实际: {text}");
+        assert!(text.contains("***"), "实际: {text}");
+    }
+
+    #[test]
+    fn 超时零与不填都表示不设上限() {
+        assert_eq!(timeout_from_secs(None), None);
+        assert_eq!(timeout_from_secs(Some(0)), None);
+        assert_eq!(timeout_from_secs(Some(7)), Some(Duration::from_secs(7)));
+
+        let zero =
+            McpConfig::list(r#"[{"name":"a","url":"http://localhost/mcp","timeout_secs":0}]"#)
+                .unwrap();
+        assert_eq!(zero[0].timeout(), None);
+        let three =
+            McpConfig::list(r#"[{"name":"a","url":"http://localhost/mcp","timeout_secs":3}]"#)
+                .unwrap();
+        assert_eq!(three[0].timeout(), Some(Duration::from_secs(3)));
+    }
+
+    /// HTTP 传输配置沿用上游默认响应上限与控制请求超时（不是推理预算）。
+    #[test]
+    fn http_传输沿用上游默认响应上限与控制超时() {
+        let config = McpConfig {
+            url: Some("http://localhost/mcp".to_string()),
+            ..McpConfig::default()
+        };
+        let transport = http_config(&config).unwrap();
+        let defaults = StreamableHttpClientTransportConfig::default();
+        assert_eq!(
+            transport.max_json_response_size,
+            defaults.max_json_response_size
+        );
+        assert_eq!(transport.max_sse_event_size, defaults.max_sse_event_size);
+        assert_eq!(
+            transport.control_request_timeout,
+            defaults.control_request_timeout
+        );
+    }
+
+    /// 列工具响应很慢的服务器。
+    #[derive(Clone)]
+    struct SlowListFixture {
+        delay: Duration,
+    }
+
+    impl ServerHandler for SlowListFixture {
+        fn get_info(&self) -> ServerConfig {
+            ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        }
+
+        fn list_tools(
+            &self,
+            _request: Option<PaginatedRequestParams>,
+            _context: RequestContext<RoleServer>,
+        ) -> impl Future<Output = Result<ListToolsResult, rmcp::ErrorData>> + Send + '_ {
+            let delay = self.delay;
+            async move {
+                tokio::time::sleep(delay).await;
+                Ok(ListToolsResult::with_all_items(vec![McpTool::new(
+                    "slow",
+                    "慢工具",
+                    schema(json!({"type": "object", "properties": {}})),
+                )]))
+            }
+        }
+    }
+
+    async fn slow_pair(
+        delay: Duration,
+    ) -> (
+        RunningService<RoleServer, SlowListFixture>,
+        RunningService<RoleClient, ClientConfig>,
+    ) {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (client_read, client_write) = tokio::io::split(client_io);
+        let (server_read, server_write) = tokio::io::split(server_io);
+        let client_transport = AsyncRwTransport::<RoleClient, _, _>::new(client_read, client_write);
+        let server_transport = AsyncRwTransport::<RoleServer, _, _>::new(server_read, server_write);
+        let client = rig_rmcp::client_config("the-iris-test", "0.1.0");
+        let (server, client) = tokio::join!(
+            SlowListFixture { delay }.serve(server_transport),
+            client.serve(client_transport)
+        );
+        (
+            server.expect("服务器握手失败"),
+            client.expect("客户端握手失败"),
+        )
+    }
+
+    #[tokio::test]
+    async fn 列工具跟随配置超时且默认不设上限() {
+        // 配了超时就按它卡位。
+        let (_server, client) = slow_pair(Duration::from_millis(300)).await;
+        let mcp = McpServer {
+            name: "slow".to_string(),
+            connection: McpConnection::new(client),
+            timeout: Some(Duration::from_millis(50)),
+        };
+        let error = mcp.tools(false).await.expect_err("列工具应超时");
+        assert!(
+            matches!(error, McpError::ListTools { .. }),
+            "实际: {error:?}"
+        );
+
+        // 没配超时就走不设上限的时长，不会当成立即超时。
+        let (_server, client) = slow_pair(Duration::from_millis(300)).await;
+        let mcp = McpServer {
+            name: "slow".to_string(),
+            connection: McpConnection::new(client),
+            timeout: None,
+        };
+        let tools = mcp.tools(false).await.expect("未配置超时不应卡位");
+        assert_eq!(tools.len(), 1);
     }
 }

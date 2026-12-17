@@ -16,5 +16,21 @@ Restart=on-failure
 RestartSec=2
 TimeoutStopSec=15
 
+# 用户级加固：ProtectSystem=strict 把根文件系统设为只读，只显式放开服务要写的
+# 路径：~/.agents（技能库、SQLite 索引与 ~/.agents/skills 写工具）与共享套接字
+# 目录 /run/iris/sockets。其它技能根（~/.claude/skills 等）只读即可；若在
+# irisos.toml 的 skill.roots 里加了 ~/.agents 之外的 writable 根，需要用
+# systemctl --user edit 把该路径加进 ReadWritePaths。不设 ProtectHome=yes，
+# 否则读不到 ~/.agents、~/.claude 等用户目录。
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=-%h/.agents -/run/iris/sockets
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
 [Install]
 WantedBy=default.target

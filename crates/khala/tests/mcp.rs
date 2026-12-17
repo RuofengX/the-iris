@@ -3,11 +3,26 @@
 //! 用 rmcp 自己的 Streamable HTTP 客户端经 Unix 域套接字连真实 `khala serve`，
 //! 不手写 JSON-RPC；节点推理不调用真实 infer。
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use ::a2a::{
+    A2AError, AgentCapabilities, AgentCard, AgentInterface, AgentSkill, StreamResponse,
+    TRANSPORT_PROTOCOL_JSONRPC, Task, TaskState, TaskStatus,
+};
+use a2a_server::agent_card::agent_card_router;
+use a2a_server::jsonrpc::jsonrpc_router;
+use a2a_server::{
+    AgentExecutor, DefaultRequestHandler, ExecutorContext, InMemoryTaskStore, StaticAgentCard,
+};
+use axum::extract::{Request, State};
+use axum::middleware::Next;
+use axum::response::Response;
+use futures::stream::BoxStream;
 use rmcp::RoleClient;
 use rmcp::ServiceExt;
 use rmcp::model::{
@@ -172,6 +187,25 @@ async fn 读端点与写端点分离且能建图编辑查询() {
 
     // 默认连接读端点：只有查询工具。
     let (read_socket, write_socket) = control_socket(&env);
+    // 两个控制端点套接字的权限固定 0660，不可配置。
+    assert_eq!(
+        std::fs::metadata(&read_socket)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o660,
+        "读端点套接字权限应为 0660"
+    );
+    assert_eq!(
+        std::fs::metadata(&write_socket)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o660,
+        "写端点套接字权限应为 0660"
+    );
     let read = connect(&read_socket).await;
     let read_names = tool_names(&read).await;
     let expected_read: Vec<String> = khala::daemon::read_tool_definitions()
@@ -415,4 +449,182 @@ fn 工具面与参数_schema_由宏生成且保持不变() {
             .is_none(),
         "节点端点忽略额外 graph/node 字段"
     );
+}
+
+/// 假 infer 的卡片：不流式，JSON-RPC 入口。
+fn hanging_card() -> AgentCard {
+    AgentCard {
+        name: "hanging".to_string(),
+        description: "不回应取消的假 infer".to_string(),
+        version: "1.0".to_string(),
+        supported_interfaces: vec![AgentInterface::new(
+            "http://localhost/jsonrpc",
+            TRANSPORT_PROTOCOL_JSONRPC,
+        )],
+        capabilities: AgentCapabilities {
+            streaming: Some(false),
+            ..Default::default()
+        },
+        default_input_modes: vec!["text/plain".to_string()],
+        default_output_modes: vec!["text/plain".to_string()],
+        skills: vec![AgentSkill {
+            id: "chat".to_string(),
+            name: "聊天".to_string(),
+            description: "挂着不结束".to_string(),
+            tags: vec!["chat".to_string()],
+            examples: None,
+            input_modes: None,
+            output_modes: None,
+            security_requirements: None,
+        }],
+        provider: None,
+        documentation_url: None,
+        icon_url: None,
+        security_schemes: None,
+        security_requirements: None,
+        signatures: None,
+    }
+}
+
+/// 假 infer 执行器：任务一直停在 `working`，收到 `CancelTask` 也不回任何事件。
+#[derive(Clone, Copy)]
+struct HangingExecutor;
+
+impl AgentExecutor for HangingExecutor {
+    fn execute(
+        &self,
+        ctx: ExecutorContext,
+    ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+        let task_id = ctx.task_id;
+        let context_id = ctx.context_id;
+        let (sender, receiver) =
+            tokio::sync::mpsc::unbounded_channel::<Result<StreamResponse, A2AError>>();
+        tokio::spawn(async move {
+            let _ = sender.send(Ok(StreamResponse::Task(Task {
+                id: task_id,
+                context_id,
+                status: TaskStatus {
+                    state: TaskState::Working,
+                    message: None,
+                    timestamp: None,
+                },
+                artifacts: None,
+                history: None,
+                metadata: None,
+            })));
+            // 不发终态：任务一直跑着。
+            std::future::pending::<()>().await;
+        });
+        Box::pin(futures::stream::unfold(
+            receiver,
+            |mut receiver| async move { receiver.recv().await.map(|item| (item, receiver)) },
+        ))
+    }
+
+    fn cancel(
+        &self,
+        _ctx: ExecutorContext,
+    ) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+        // 收到 CancelTask 但不回任何事件：HTTP 响应永远不完成，模拟远端不回应。
+        Box::pin(futures::stream::pending())
+    }
+}
+
+/// 记录假 infer 收到的请求数：卡片 GET + SendMessage + 轮询 GetTask。
+async fn count_requests(
+    State(count): State<Arc<AtomicUsize>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    count.fetch_add(1, Ordering::SeqCst);
+    next.run(request).await
+}
+
+/// 在 Unix 套接字上起一个官方的假 A2A 服务端，并返回请求计数器。
+async fn start_fake_infer(socket: &Path) -> (tokio::task::JoinHandle<()>, Arc<AtomicUsize>) {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let card = hanging_card();
+    let handler = DefaultRequestHandler::new(HangingExecutor, InMemoryTaskStore::new())
+        .with_capabilities(card.capabilities.clone());
+    let handler = Arc::new(handler);
+    let app = axum::Router::new()
+        .nest("/jsonrpc", jsonrpc_router(handler))
+        .merge(agent_card_router(Arc::new(StaticAgentCard::new(card))))
+        .layer(axum::middleware::from_fn_with_state(
+            requests.clone(),
+            count_requests,
+        ));
+    let _ = std::fs::remove_file(socket);
+    let listener = tokio::net::UnixListener::bind(socket).expect("绑定假 infer 套接字失败");
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (handle, requests)
+}
+
+#[tokio::test]
+async fn 远端不回应_cancel_task_时_sigterm_仍能退出() {
+    let dir = TempDir::new("sigterm");
+    let infer_socket = dir.0.join("infer.sock");
+    let (fake_infer, requests) = start_fake_infer(&infer_socket).await;
+    let socket = dir.0.join("khala.sock");
+    let mut env = khala_env(&dir.0, &socket);
+    env.push((
+        "IRIS_KHALA__A2A__SOCKET".to_string(),
+        infer_socket.display().to_string(),
+    ));
+    let mut serve = start_serve(&env, &socket).await;
+    let pid = serve.id().expect("khala serve 进程 id");
+    let (read_socket, write_socket) = control_socket(&env);
+    let read = connect(&read_socket).await;
+    let write = connect(&write_socket).await;
+
+    let created = call(
+        &write,
+        "create_graph",
+        serde_json::json!({"goal": "取消挂起"}),
+    )
+    .await;
+    assert_ne!(created.is_error, Some(true), "{}", result_text(&created));
+    let created = result_json(&created);
+    let graph = created["graph"].as_str().unwrap().to_string();
+
+    let run = call(&write, "run_graph", serde_json::json!({"graph": graph})).await;
+    assert_ne!(run.is_error, Some(true), "{}", result_text(&run));
+
+    // 等假 infer 收到卡片 GET、SendMessage 与至少一次 GetTask 轮询：此时
+    // khala 已经登记了 task id，取消会真的向远端发 CancelTask（而假 infer 不回应）。
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while requests.load(Ordering::SeqCst) < 3 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("节点应完成首轮派发并开始轮询");
+
+    // 发 SIGTERM：进程不能等远端回应 CancelTask，必须及时退出。
+    let kill = Command::new("kill")
+        .arg("-TERM")
+        .arg(pid.to_string())
+        .status()
+        .await
+        .expect("运行 kill 失败");
+    assert!(kill.success(), "发送 SIGTERM 失败");
+    let status = tokio::time::timeout(Duration::from_secs(10), serve.wait())
+        .await
+        .expect("SIGTERM 后 khala serve 应退出，不能等远端 CancelTask 回应")
+        .expect("等待 khala serve 退出失败");
+    assert!(status.success(), "khala serve 应以成功状态退出：{status}");
+
+    // 图数据已落盘：关闭时先把在飞节点写回 cancelled，不依赖远端回应。
+    let db = dir.0.join("db").join("graphs.db");
+    let store = khala::store::GraphStore::open(&db).await.expect("读图谱库");
+    let saved = store.load(&graph).await.expect("读图").expect("图应已落盘");
+    let node = saved.node("goal").expect("应有 goal 节点");
+    assert_eq!(node.status, khala::graph::NodeStatus::Cancelled);
+    assert_eq!(node.note.as_deref(), Some("图已关闭，在飞节点取消"));
+
+    read.cancel().await.ok();
+    write.cancel().await.ok();
+    fake_infer.abort();
 }

@@ -24,11 +24,10 @@ Type=simple
 User=iris-infer
 Group=iris-infer
 
-# 持久状态 /var/lib/iris-infer，运行期目录 /run/iris-infer。
+# 持久状态 /var/lib/iris-infer（StateDirectory 自动可写）。本服务不需要
+# /run/iris-infer：唯一需要写的运行期路径是共享套接字目录（见 ReadWritePaths）。
 StateDirectory=iris-infer
 StateDirectoryMode=0750
-RuntimeDirectory=iris-infer
-RuntimeDirectoryMode=0750
 
 # 系统凭证：由 PID 1 以 root 读取密文并解密，明文只挂给本服务。
 LoadCredentialEncrypted=iris-infer-api-key:/var/lib/iris/credstore/iris-infer-api-key
@@ -62,8 +61,9 @@ Restart=on-failure
 RestartSec=2
 TimeoutStopSec=15
 
-# 加固。infer 需要访问上游模型网关，故不设 PrivateNetwork=yes；也不设
-# RestrictAddressFamilies=，避免 glibc DNS 解析依赖的 AF_NETLINK 被误伤。
+# 加固。infer 需要访问上游模型网关与 DNS，故不设 PrivateNetwork=yes；
+# RestrictAddressFamilies 保留 AF_UNIX（本机 UDS）、AF_INET/AF_INET6（模型网关）
+# 与 AF_NETLINK（glibc DNS 解析/网络接口查询）。
 NoNewPrivileges=yes
 ProtectSystem=strict
 ReadWritePaths=/run/iris/sockets
@@ -73,8 +73,15 @@ PrivateDevices=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictRealtime=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target

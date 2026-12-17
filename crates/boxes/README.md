@@ -8,7 +8,7 @@
 
 ```text
 MCP 客户端 --Streamable HTTP over Unix 套接字--> boxes serve
-        URL 路径 /tenants/{tenant}/mcp（套接字默认 0660，可配）
+        URL 路径 /tenants/{tenant}/mcp（套接字权限固定 0660，不可配置）
                           |
         每个请求按 SO_PEERCRED 校验对端 uid 能不能用路径里的租户
                           |  bollard（Docker 兼容 API）
@@ -19,19 +19,22 @@ MCP 客户端 --Streamable HTTP over Unix 套接字--> boxes serve
         宿主目录 ~/.agents/boxes/workspaces/<tenant> --> /workspace
 ```
 
-- `boxes serve`：守护进程，监听 Unix 域套接字（默认权限 `0660`，可用
-  `IRIS_BOXES__SOCKET_DIR` 配置（权限固定 0660）），在
-  `/tenants/{tenant}/mcp` 上提供 Streamable HTTP MCP，按租户懒创建容器，定时
-  回收空闲容器，启动时按标签对账清理孤儿容器。
+- `boxes serve`：守护进程，监听 Unix 域套接字（权限固定 `0660`，不可配置；要换目录
+  用 `IRIS_BOXES__SOCKET_DIR`），在 `/tenants/{tenant}/mcp` 上提供 Streamable HTTP
+  MCP，按租户懒创建容器，定时回收空闲容器。启动时先绑定套接字（单实例锁，
+  活着的监听会报 “已在监听” 并退出）再按标签对账清理孤儿容器，对账中单个容器
+  删除失败只记录并继续启动，不会把已经运行的实例的容器删掉。
 - 客户端用 `http://localhost/tenants/<tenant>/mcp` 作 URL、通过该 Unix 域套接字
   连接（例如 `core::tool::mcp::McpConfig` 的 `url` + `socket`）。每个请求先校
   验路径里的租户 id，再按连接方的 Unix peer credentials（`SO_PEERCRED`）校验它
-  有权访问该租户；拒绝时分别返回 400 与 403。uid 从监听套接字读取，不能通过
-  URL 或请求头伪造，也不是只在 `initialize` 时校验。工具参数里没有租户选项，模
-  型无法选择或越权访问其他租户容器。
+  有权访问该租户；拒绝时分别返回 400 与 403。uid 从每条已接受的连接套接字
+  读取（不是从监听套接字，也不是从 URL/请求头），不能用 URL 或请求头伪造，
+  也不是只在 `initialize` 时校验。工具参数里没有租户选项，模型无法选择或越权
+  访问其他租户容器。
 - 每个租户一套 `rmcp` 的 `StreamableHttpService` 与 `LocalSessionManager`：会话
-  id 只在所属租户内有效；请求体上限沿用 `StreamableHttpServerConfig` 默认的
-  4 MiB（超限返回 413），不会无限缓冲。
+  id 只在所属租户内有效；请求体上限由 boxes 显式设成 4 MiB
+  （`StreamableHttpServerConfig::with_max_request_body_bytes`），不依赖上游默认
+  常量漂移，超限返回 413，不会无限缓冲。
 
 ## 租户是命名空间，也是授权边界
 
@@ -51,8 +54,8 @@ MCP 客户端 --Streamable HTTP over Unix 套接字--> boxes serve
 IRIS_BOXES__TENANTS='{"iris":{"uids":[1000,999]}}' boxes serve
 ```
 
-校验发生在 MCP 握手与任何业务操作之前：无权访问连接直接关闭，不会创建容器、
-不会碰宿主目录。租户 id 自己仍然只当标识用，不参与授权判定。
+校验发生在 MCP 握手与任何业务操作之前：无权访问的请求返回 403（不是关闭连接），
+不会创建容器、不会碰宿主目录。租户 id 自己仍然只当标识用，不参与授权判定。
 
 ## 用法
 
@@ -161,24 +164,32 @@ boxes serve
   资源，工作目录是持久数据。配置变化（镜像、网络、挂载等）会改变规格指纹，
   下次使用时重建容器，工作目录保留。
 - **懒创建**：第一次工具调用时才确保容器存在；同一租户并发请求由生命周期锁
-  串行化，不会重复创建。每次工具调用都会向后端对账缓存的容器状态，容器被外部
-  停止或删除后，下一次调用会自动重新启动或重建。
+  串行化，不会重复创建。每次工具调用都会向后端对账缓存的容器状态，并校验
+  managed / tenant / spec 标签：容器被外部停止或删除、或者同名容器不是 boxes
+  管理或标签不符时，会清掉缓存并走 `ensure_container`（非 boxes 同名容器拒绝
+  接管/删除，旧规格重建，外部停止/删除则启动或重建）。ensure_ready 重建或外部
+  重启/重启容器后会清空旧会话表；exec 遇到 `ContainerNotFound` 会重试一次
+  `ensure_ready`，兜住与空闲回收/外部操作的竞态。
 - **空闲回收**：守护进程按 `reaper_interval_secs` 周期检查，超过 `idle_ttl_secs`
   没有活跃 exec 且无工具调用的租户会被 stop + remove 容器，工作目录保留。前台
-  命令与运行中的后台会话都计入活跃。
-- **启动对账**：`serve` 启动时查询带管理标签的全部容器（含已停止）：租户标签
-  合法、容器名匹配且规格指纹与当前配置一致的容器被接管；其余带管理标签的孤儿
-  容器被删除。只处理带 `iris.boxes.managed=true` 的容器，绝不碰宿主上其他
+  命令与运行中的后台会话都计入活跃。stop/remove 失败时保留租户状态与会话，
+  下个周期重试，只有真正写回回收才计入回收列表。
+- **启动对账**：先绑定套接字拿到单实例锁，再对账：`serve` 启动时查询带管理标签
+  的全部容器（含已停止）：租户标签合法、容器名匹配且规格指纹与当前配置一致的
+  容器被接管；其余带管理标签的孤儿容器被删除，单个删除失败只记录并继续启动，
+  留给下次对账。只处理带 `iris.boxes.managed=true` 的容器，绝不碰宿主上其他
   容器；同名但非 boxes 管理的容器会报错拒绝接管/删除。
 - **会话表**：后台 shell 会话按租户放在守护进程状态里，同一租户的多个 MCP 连接
-  共享；不同租户互不可见。
+  共享；不同租户互不可见。容器被回收、重建或外部停止/删除后旧会话表会被清空。
 
 ## MCP 工具
 
-工具失败统一返回 `CallToolResult::error` 文本（以「错误:」开头），参数非法会给出
-具体字段校验错误；工具参数结构使用 `deny_unknown_fields`，传入 `tenant` 等未知
-字段会直接报错。工具定义与参数 schema 由 rmcp 的 `#[tool]` 宏从参数结构体生成
-（`ToolRouter`），不再手写 JSON schema 与按工具名分派。
+工具执行失败返回 `CallToolResult::error` 文本（以「错误:」开头）；参数结构使用
+`deny_unknown_fields`，传入 `tenant` 等未知字段会报字段校验错误。工具定义、schema
+与 `call_tool` 分派全部由 rmcp 的 `#[tool]` / `#[tool_router]` /
+`#[tool_handler]` 宏生成（不手写分派）：工具执行错误是带「错误:」前缀的错误文本；
+参数反序列化失败沿用 rmcp 的 `CallToolResult::error` 文本；未知工具沿用上游
+JSON-RPC `invalid_params` 错误。
 
 ### `shell`
 
@@ -186,18 +197,26 @@ boxes serve
 
 - `action=run` 且默认 `mode=background`：立即返回会话名与提示。
 - `mode=foreground`（`timeout_secs`，默认不限，`0` 也不限）：等待结束，返回退出码、
-  `标准输出:`、`标准错误:`（全量输出，不截断）。超时会在容器内按进程组杀掉命令并
-  返回超时提示。
-- `action=output`：读会话输出尾部（`lines` 可调；不给就返回全部输出）；输出缓冲不丢弃
-  内容；会话结束后附带退出码状态行。
+  `标准输出:`、`标准错误:`。stdout/stderr 各自保留尾部，单次调用内存上界固定为
+  1 MiB（保护共享守护进程，不是推理类限制；超过时输出里标注丢弃字节数，可改用
+  重定向到文件或后台会话分次读）。超时会在容器内按进程组杀掉命令并返回超时提示。
+- `action=output`：读会话输出尾部（`lines` 可调；不给就返回当前保留的全部）；
+  后台会话输出存在有界环形缓冲里，只保留尾部 1 MiB，丢弃开头的字节会在输出前
+  标注（同样不是推理类限制，是共享守护进程的固定内存上界）；会话结束后附带状态行
+  （`[会话已结束，退出码 N]`，退出码未知时是 `[会话已结束]`）。
 - `action=send`：写标准输入；默认自动补换行，`raw=true` 按原样写入。
-- `action=kill`：按 pid 文件杀掉容器内进程组并移除会话。
-- `action=list`：列出会话、类型与状态（`running` / `exited(code)`）。
+- `action=kill`：按 pid 文件杀掉容器内进程组；成功后才把会话从会话表移除（结束已
+  结束的会话也会移除）；后端杀进程失败时保留会话并报错，可稍后重试。
+- `action=list`：列出会话、类型与状态：`running`、`exited(code)`（已知退出码）、
+  `exited`（已结束但退出码未知）。
 
 实现细节：每条命令由 wrapper 启动，wrapper 在容器 `/tmp/boxes-<pid>-<n>/pid`
 记录 pid/pgid，并优先用 `setsid -w` 建立独立进程组（进程退出码由 setsid 透传）。
 前台超时与调用取消（`KillGuard` 析构时异步触发）都会尽力在容器内终止该进程组，
-避免后台进程泄漏。后台会话结束时通过 `inspect_exec` 取退出码。
+避免后台进程泄漏；`start_exec` 本身也放进取消 `select!`，取消落在启动期间也会
+去杀进程组。`KILL_SCRIPT` 对 pid 文件做有限重试（最多约 1 秒，短间隔），
+避免 wrapper 还没写 pid 文件时静默退出导致“已取消但命令继续跑”。后台会话结束时
+通过 `inspect_exec` 取退出码，轮询响应取消。
 
 ### `fs_*`
 
@@ -206,33 +225,43 @@ boxes serve
 绝对路径出界、`..`、NUL 会被拒绝。
 
 - `fs_read`：`path`、可选 `offset`/`limit`、`encoding=auto|text|base64`。文本按行
-  分页（`offset` 行偏移，默认 0；`limit` 行数，不给就读到文件末尾）；二进制自动或显式按
-  base64 返回（`offset`/`limit` 为字节，不给 `limit` 读到文件末尾）。没有字节上限；
-  `truncated` 表示还有更多内容可分页读取。
+  分页（`offset` 行偏移，默认 0；`limit` 行数，不给读到文件末尾）；二进制自动或显式按
+  base64 返回（`offset`/`limit` 为字节，不给 `limit` 读到文件末尾）。读取是在已
+  打开的 FD 上按区间定位、文本逐块扫描边读边数行，不会把整份大文件 `read_to_end`
+  进内存；单次响应内容内存上界 1 MiB（保护共享守护进程，不是推理类限制），
+  超过时只返回这一页并置 `truncated=true`，用 `offset` 继续翻页。文本模式按
+  `str::lines` 分行后用 `\n` 拼接，会去掉文件末尾的换行（`\r\n` 归一为 `\n`）；
+  `size` 是原文件字节数。单行超过上界时会报错并提示用 `encoding=base64` 按字节分页。
 - `fs_write`：`path`、`content`、可选 `encoding=utf8|base64`。自动创建父目录；
-  默认编码 UTF-8；拒绝写入符号链接、目录与 FIFO/设备等特殊文件；没有字节上限。
+  默认编码 UTF-8；拒绝写入符号链接、目录与 FIFO/设备等特殊文件；使用同目录临时
+  文件 + `renameat` 原子替换，失败不留半写文件（替换后文件权限按 umask 默认，
+  与 `core::safe_fs::write_atomic_at` 一致）。
 - `fs_edit`：`path`、`old_string`、`new_string`、可选 `replace_all`。默认要求
-  `old_string` 唯一匹配，否则报错；只编辑 UTF-8 文本。
+  `old_string` 唯一匹配，否则报错；只编辑 UTF-8 文本；流式扫描并写临时文件，
+  成功后原子替换，失败不改原文件也不留临时文件。
 - `fs_list`：`path`（默认 `.`）、`recursive`（默认 false）、`max_depth`（`recursive=true`
-  时不给就遍历全部层级）。不跟随符号链接；全量返回，不截断。
+  时不给就遍历全部层级）。起点路径是工作目录内的符号链接目录时会跟随目标（逃逸
+  仍拒绝）；递归遍历不跟随子项里的符号链接目录（按 `symlink` 列出）。全量返回，
+  不分页。
 - `fs_stat`：返回 `kind`、`size`、`symlink`；符号链接会校验目标不逃逸工作目录。
 - `fs_mkdir`：自动建父目录；已存在的目录返回 `created=false`。
-- `fs_remove`：删除文件/目录；非空目录必须显式 `recursive=true`；不能删除工作
-  目录本身；符号链接只删除链接本身。
+- `fs_remove`：删除文件/目录；非空目录必须显式 `recursive=true`（递归删除复用
+  `core::safe_fs::remove`）；不能删除工作目录本身；符号链接只删除链接本身。
 
 安全实现路径：宿主工作目录由每租户的 bind mount 与容器 `/workspace` 共享，
 fs 工具直接操作该宿主目录，而不是走 Podman archive API（避免 tar 历史安全问题
-与整目录传输开销，也与 `docs/research/toolbox.md` 推荐的 v1 主路径一致）。语法层
-先拒绝 `..`、出界绝对路径与 NUL；再从可信工作目录 FD 出发，用 `openat2`
-（`RESOLVE_BENEATH` / `NO_SYMLINKS` / `O_NOFOLLOW`）逐段打开，所有实际 I/O 都基于
-已打开的 FD，不在路径检查后再按路径重开。写入/创建拒绝符号链接；删除符号链接只
-删除链接本身。
+与整目录传输开销，也与 `docs/research/toolbox.md` 方案对比里「宿主直接操作租户
+工作目录」的 v1 主路径结论一致）。语法层先拒绝 `..`、出界绝对路径与 NUL；再从
+可信工作目录 FD 出发，用 `openat2`（`RESOLVE_BENEATH` / `NO_SYMLINKS` / `O_NOFOLLOW`）
+逐段打开，所有实际 I/O 都基于已打开的 FD，不在路径检查后再按路径重开。写入/创建
+拒绝符号链接；删除符号链接只删除链接本身；删除目录树与原子写（`write_atomic_at`）
+都复用 `core::safe_fs`，不在 boxes 里重复实现。
 
 为什么路径解析不用 `tokio::fs`：`openat2` 是目录 FD 相对的，`tokio::fs` 只有按路径
 的 API，做不到 `RESOLVE_BENEATH`/`O_NOFOLLOW` 的边界，也做不到「先按 FD 打开、再在
 同一 FD 上读写」的防竞态做法。因此路径解析用 `rustix` 的 `openat2` 同步完成，文件
-内容读写用 `tokio::fs::File::from_std`（它内部也是 `spawn_blocking`）；目录遍历与
-递归删除同样是 FD 相对的系统调用，放进 `spawn_blocking` 跑。
+内容读写也基于已打开的 FD（在 `spawn_blocking` 里流式读写）；目录遍历与递归删除
+同样是 FD 相对的系统调用，放进 `spawn_blocking` 跑。
 
 ## 测试
 
@@ -244,48 +273,64 @@ cargo test -p boxes
 ```
 
 覆盖：租户校验、配置解析与环境变量覆盖、容器规格安全默认（纯函数检查创建
-body）、容器生命周期（懒创建、复用、TTL 回收、活跃 exec 保护、外部停止/删除后恢复、孤儿对账、非管理
-容器保护、退出停止）、shell 参数校验与前后台会话管理（mock exec 输出/输入/kill、
-超时 kill、超时为 0 不限、取消守卫）、fs 拒绝穿越与符号链接逃逸、写入 FIFO 立刻报错不挂起、
-默认不截断的读取与递归列举、分页读写、base64 往返、MCP 工具
+body）、容器生命周期（懒创建、复用、TTL 回收、活跃 exec 保护、外部停止/删除后恢复、
+快路径标签校验、回收失败重试与状态保留、孤儿对账与非管理容器保护、对账单个删除失败
+继续启动、重建/外部删除后清会话表、退出停止）、shell 参数校验与前后台会话管理（mock exec
+输出/输入/kill、超时 kill、超时为 0 不限、取消守卫、start_exec 取消竞态、inspect_exit
+取消、ContainerNotFound 重试、输出内存上界与丢弃标注、KILL_SCRIPT 对 pid 文件有限重试）、
+fs 拒绝穿越与符号链接逃逸、写入 FIFO 立刻报错不挂起、原子写/编辑失败不留半写或临时
+文件、稀疏大文件按区间读取、内存上界分页与单行超限提示、文本去末尾换行与空行计数、
+`fs_list` 对根内符号链接目录的行为、小文件全量读取与递归列举、base64 往返、MCP 工具
 调用与错误文本、租户隔离（处理器绑定、文件与会话互不可见、拒绝 tenant 参数）、
 Unix 套接字权限、租户路径校验、每个请求按 SO_PEERCRED 校验 uid（默认只允许守
 护进程自身 uid、允许列表校验、无权请求返回 403）、超大请求体返回 413。
 
-真实 Podman 集成测试在 `crates/boxes/tests/podman.rs`，默认跳过（没有 Podman 环境时
-`cargo test` 不会失败），由 `IRIS_BOXES_TEST_PODMAN=1` 门控。需要本机 rootless
-Podman 套接字与本地镜像（默认不拉取）；先确保 `podman.socket` 可用并预载镜像，再
-运行：
+真实 Podman 测试共三处（`crates/boxes/tests/podman.rs`、`backend/podman.rs` 与
+`mcp.rs` 内的端到端测试），默认跳过（没设环境变量时直接返回 ok，`cargo test` 不会
+失败），统一由 `IRIS_BOXES_TEST_PODMAN=1` 门控，变量名统一为 `IRIS_BOXES_TEST_*`：
+`IRIS_BOXES_TEST_PODMAN`、`IRIS_BOXES_TEST_PODMAN_SOCKET`（也兼容
+`IRIS_BOXES__PODMAN_SOCKET`）、`IRIS_BOXES_TEST_IMAGE`、
+`IRIS_BOXES_TEST_ALLOW_PULL`。需要本机 rootless Podman 套接字与本地镜像（默认不拉取）；
+先确保 `podman.socket` 可用并预载镜像，再运行：
 
 ```sh
 podman pull docker.io/library/debian:12-slim
-IRIS_BOXES_TEST_PODMAN=1 cargo test -p boxes --test podman -- --nocapture
+IRIS_BOXES_TEST_PODMAN=1 cargo test -p boxes -- --nocapture
 
 # 指定套接字/镜像，或允许按需拉取：
 IRIS_BOXES_TEST_PODMAN=1 \
-IRIS_BOXES__PODMAN_SOCKET=unix:///run/user/1000/podman/podman.sock \
+IRIS_BOXES_TEST_PODMAN_SOCKET=unix:///run/user/1000/podman/podman.sock \
 IRIS_BOXES_TEST_IMAGE=docker.io/library/alpine:3 \
 IRIS_BOXES_TEST_ALLOW_PULL=1 \
-cargo test -p boxes --test podman -- --nocapture
+cargo test -p boxes -- --nocapture
 ```
 
-该测试用真实容器验证 `podman exec` 的前台 shell（`cat`）与 `fs_write` / `fs_read`
-各一次，并在结束时停止并删除 `boxes-podman-test-<pid>` 容器、清理临时工作目录；
+这些测试用真实容器验证 `podman exec` 的前台/后台 shell 与 `fs_write` / `fs_read`，
+并在结束时停止并删除 `boxes-podman-test-<pid>` 容器、清理临时工作目录；
 如果中途 panic，可能残留容器，需要手工 `podman rm -f`。
 
 ## 复用与自研边界
 
 - MCP 协议、服务端 `ServerHandler`、Streamable HTTP 服务与本地会话管理：复用官
-  方 `rmcp` 的 `StreamableHttpService`、`StreamableHttpServerConfig` 与
-  `LocalSessionManager`；HTTP 路由与 UDS 监听复用 `axum` 与 `core::daemon` 的
-  套接字绑定，只补 `SO_PEERCRED` 提取与租户路径授权。
+  方 `rmcp` 的 `StreamableHttpService`、`StreamableHttpServerConfig`（显式设
+  `max_request_body_bytes` 与 Host 白名单）与 `LocalSessionManager`；`call_tool` /
+  `list_tools` 分派由 `#[tool_handler]` 宏生成，不手写分派或匹配上游错误文案。
+  HTTP 路由与 UDS 监听复用 `axum` 与 `core::daemon` 的套接字绑定，只补
+  `SO_PEERCRED` 提取与租户路径授权。
 - 容器 API：复用 `bollard` 0.22（Docker 兼容层，连接时协商 API 版本）和
-  `bollard` 的 exec/create/inspect/list/remove 类型；不自造模型或 Podman 客户端。
+  `bollard` 的 `CreateExecOptions`、`LogOutput`、`StartExecResults`、
+  `ExecInspectResponse` 等上游 exec/create/inspect/list/remove 类型；不为 mock 另造
+  同名请求/输出/状态类型，只在 `StartExecResults` 外配一个 `ExecHandle` 带上 exec id
+  （查退出码要用）。mock 后端也是同一套 bollard 类型的内存实现。
+- 文件与路径安全：复用 `core::safe_fs` 的 `openat2` 路径校验、`open_file_*`、
+  `stat`、`write_atomic_at` 与 `remove`；`rustix` 只用于 boxes 内的原子替换临时
+  文件/`renameat` 与测试。
 - 配置：复用 `figment` 解析环境变量（与 core 一致的方式）；
   base64 用 `base64`，指纹用 `sha2`。
 - MCP 工具定义与参数 schema：复用 rmcp 的 `#[tool]` / `#[tool_router]` /
-  `Parameters<T>` 与 `schemars`，工具参数直接使用带 `JsonSchema`/`Deserialize` 的
-  结构体（`ShellArgs`、`fs::*Args`），不自造 schema 生成或分派。
+  `#[tool_handler]` / `Parameters<T>` 与 `schemars`，工具参数直接使用带
+  `JsonSchema`/`Deserialize` 的结构体（`ShellArgs`、`fs::*Args`），不自造 schema
+  生成或分派。
 - 自研部分仅为项目独有编排：租户校验、容器规格与标签/指纹、生命周期与对账、
   空闲回收、shell wrapper 与会话表、fs 路径校验。未自造 JSON-RPC 服务器或终端
   屏幕模拟。
@@ -309,16 +354,22 @@ cargo test -p boxes --test podman -- --nocapture
    的 FD（不再检查路径后再按路径打开），显著缩小了同一用户下的符号链接竞态窗口。
    残留风险主要是服务端配置的宿主根路径本身；容器进程若能重命名/替换整个工作
    目录仍需宿主层权限保护。
-8. **大文件读取**：`fs_read` 用 `offset`/`limit` 分页（文本按行、二进制按字节），
-   一次读整份文件内容再切片；没有人为字节上限，`truncated` 表示还能继续分页。
+8. **大文件读取与输出内存上界**：`fs_read` 用 `offset`/`limit` 分页（文本按行、
+   二进制按字节），在已打开的 FD 上按区间流式读取，不把整份文件读进内存；单次响应
+   内容上界 1 MiB，超出时 `truncated=true`，继续用 `offset` 翻页。后台 shell 输出
+   环形缓冲与前台 stdout/stderr 也各自保留尾部 1 MiB 并标注丢弃字节数。这些固定
+   内存上界是保护共享的 boxes 守护进程不被单租户 OOM，不是推理类限制（不限制
+   命令、时长、步数或上下文窗口）。
 9. **守护进程重启**：优雅退出会停止已知租户容器（保留容器与工作目录，下次启动
    对账接管）；异常崩溃时容器和其中后台进程可能继续运行，下次启动对账会接管或
    清理容器，内存中的会话表丢失。
 10. **Podman API 兼容性**：默认单测只用 mock；真实 Podman 的 exec 流、`userns=keep-id`
-    与网络模式需在目标 Podman/bootc 上跑 `#[ignore]` 集成测试确认。
-11. **传输与鉴权**：只提供本地 Unix 套接字（固定 0660，可配
-    `IRIS_BOXES__SOCKET_DIR` 用于跨 UID 接入）上的 Streamable HTTP MCP，没有
-    TCP 监听、多用户鉴权或 OAuth；租户绑定走 URL 路径，不是外部公开协议。跨
+    与网络模式需在目标 Podman/bootc 上设 `IRIS_BOXES_TEST_PODMAN=1` 跑真实集成测试
+    确认（启动后 inspect 确认 running、先 ensure_image 再删旧容器等路径也只有它能
+    端到端验证）。
+11. **传输与鉴权**：只提供本地 Unix 套接字（权限固定 0660，不可配置；可用
+    `IRIS_BOXES__SOCKET_DIR` 换目录以便跨 UID 接入）上的 Streamable HTTP MCP，
+    没有 TCP 监听、多用户鉴权或 OAuth；租户绑定走 URL 路径，不是外部公开协议。跨
     UID 接入还要在 `IRIS_BOXES__TENANTS` 里显式授权对方的 uid，套接字权限本身
     不放宽租户访问。
 12. **持久化**：未使用 SQLite；状态由 Podman 标签 + 宿主工作目录派生。快照/

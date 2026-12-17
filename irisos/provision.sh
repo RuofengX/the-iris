@@ -12,8 +12,10 @@
 #   - provider API key 的加密凭证 /var/lib/iris/credstore/iris-infer-api-key
 #     （systemd encrypted credential，只有 iris-infer.service 读得到）；
 #   - 旧的含数字 uid 的 systemd drop-in（仅在无 irisos.toml 时使用）。
-# 本机客户端经 /run/iris/sockets/infer.sock 按 SO_PEERCRED uid 认证，不生成
-# token、不写 /etc/iris/*.env；token 只剩 provider API key。
+# 本机 A2A 客户端经 /run/iris/sockets/infer.sock 接入；infer 对 UDS 不做鉴权
+# （能访问该套接字的 iris-services 组内进程都可用），不生成 token、不写
+# /etc/iris/*.env；常驻密钥只剩 provider API key（boxes 的租户授权仍按连接方
+# SO_PEERCRED uid 判定，由 IRIS_BOXES__TENANTS 配置）。
 # 本脚本做的事：
 #   1. 应用 sysusers，确认 iris-infer 系统用户、iris-services 组与
 #      /var/lib/iris/credstore；
@@ -216,10 +218,12 @@ ensure_sysusers_and_dirs() {
         usermod -aG iris-services "$IRIS_INFER_USER" || die "把 $IRIS_INFER_USER 加入 iris-services 失败"
     fi
     usermod -aG iris-services "$PRIMARY_USER" || die "把 $PRIMARY_USER 加入 iris-services 失败"
-    install -d -m 3775 -o root -g iris-services /run/iris/sockets
-    # install -d 对已存在的目录不改权限，稳妥起见再 chmod 一次（setgid + 组可写）。
-    chmod 3775 /run/iris/sockets
-    log "跨服务 socket 目录 /run/iris/sockets 已就绪（组 iris-services，3775）"
+    install -d -m 5775 -o root -g iris-services /run/iris/sockets
+    # install -d 对已存在的目录不改属主/权限，稳妥起见再 chown + chmod 一次
+    # （setgid + sticky + 组可写；sticky 阻止同组进程删除/顶替别人的套接字）。
+    chown root:iris-services /run/iris/sockets
+    chmod 5775 /run/iris/sockets
+    log "跨服务 socket 目录 /run/iris/sockets 已就绪（root:iris-services，5775 setgid+sticky）"
 
     install -d -m 0755 -o root -g root /var/lib/iris
     chown root:root /var/lib/iris
@@ -273,6 +277,18 @@ ensure_primary_user() {
         log "已创建主用户 $PRIMARY_USER（登录 shell $IRISH_BIN）"
     fi
     ensure_subids "$PRIMARY_USER"
+}
+
+# 主用户的 ~/.agents 目录：skill/khala/boxes 的数据库、技能与工作区都在它下面，
+# 用户单元里的 ProtectSystem=strict 只靠 ReadWritePaths=%h/.agents 放开写权限；
+# 目录不存在时服务自己创建会被只读根文件系统挡住，所以 provisioning 先建好。
+ensure_primary_agents_dir() {
+    local home
+    home=$(getent passwd "$PRIMARY_USER" | cut -d: -f6)
+    [ -n "$home" ] || die "无法取得用户 $PRIMARY_USER 的家目录"
+    install -d -m 0755 -o "$PRIMARY_USER" -g "$PRIMARY_USER" "$home/.agents"
+    chown "$PRIMARY_USER:$PRIMARY_USER" "$home/.agents"
+    log "主用户目录 $home/.agents 已就绪（$PRIMARY_USER:$PRIMARY_USER）"
 }
 
 # 节点作用域套接字目录：owner（主用户）可读写建套接字，组 iris-services 只可穿过、
@@ -605,7 +621,7 @@ print_verification() {
   ls -l /etc/systemd/system/iris-infer.service.d /etc/systemd/user/iris-boxes.service.d
   ls -lZ /run/iris/sockets
   systemctl cat $INFER_UNIT --no-pager
-  curl -s --unix-socket /run/iris/sockets/infer.sock http://localhost/.well-known/agent-card.json
+  python3 -c 'import socket; s = socket.socket(socket.AF_UNIX); s.connect("/run/iris/sockets/infer.sock"); s.sendall(b"GET /.well-known/agent-card.json HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"); print(s.makefile("rb").read().decode(errors="replace"))'
   runuser -u $PRIMARY_USER -- $IRISH_BIN -p '你好'
   runuser -u $PRIMARY_USER -- env XDG_RUNTIME_DIR=/run/user/$PRIMARY_UID systemctl --user status $PODMAN_SOCKET ${USER_UNITS[*]} --no-pager
   runuser -u $PRIMARY_USER -- env XDG_RUNTIME_DIR=/run/user/$PRIMARY_UID systemctl --user cat ${USER_UNITS[*]} --no-pager
@@ -623,6 +639,7 @@ main() {
     prepare_config
     ensure_shells_entry
     ensure_primary_user
+    ensure_primary_agents_dir
     ensure_sysusers_and_dirs
     ensure_khala_node_socket_dir
     ensure_breakglass_user

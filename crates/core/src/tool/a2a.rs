@@ -23,9 +23,13 @@
 //! # 取消
 //!
 //! 取消与流式/轮询、artifact 合并这类调用状态机都在 [`crate::a2a`] 里，
-//! 这里只把它接成工具：`Inference` 在工具执行期间收到取消会 drop 工具 future，
-//! 调用助手负责向远端发 `CancelTask`；如果调用方在 `ToolContext` 里注入了
-//! [`Cancel`]（`Inference` 会注入），工具本身也会在取消时尽快返回中断结果。
+//! 这里只把它接成工具。**直接调** [`crate::a2a::call`] 时，调用助手会等远端对
+//! `CancelTask` 的回应（确认 `Canceled` 才算取消，否则报未确认）；**经
+//! `Inference` 取消时**，推理在工具执行期间用 `select!` 抢先 drop 工具 future，
+//! 走不到显式取消确认，只剩调用助手的 Drop 守卫在后台补发 `CancelTask`
+//! （fire-and-forget，不等回应）。工具仍从 `ToolContext` 读推理注入的
+//! [`Cancel`]（`Inference` 会注入），在流/轮询检查点尽快收手；此时远端任务
+//! 可能还在跑。
 //! 客户端不设一刀切的深度/超时/步数预算。
 //!
 //! # 自己调用自己
@@ -64,6 +68,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+use url::Url;
 
 use crate::a2a::{self, Call, Reply, client_from_card, client_from_card_over_socket, state_name};
 use crate::infer::{Cancel, TaskScope};
@@ -332,18 +337,37 @@ fn normalize_name(raw: &str) -> String {
 }
 
 /// 卡片接口的 URL 是否指向当前服务自身的 base URL。
+///
+/// 两边都用 `url::Url` 解析并规范化后比较（不靠字符串前缀）：
+/// - origin 相同：协议、主机（大小写不敏感）与端口（默认端口归一化）一致；
+/// - 卡片路径等于 base 路径，或在它之下（按 `/` 切分，`/agents` 不匹配
+///   `/agentsx`）；base 没有路径时同 origin 的任意路径都算；
+/// - query 与 fragment 不参与比较；任一边解析失败都算不匹配。
 fn card_points_to_base(card: &AgentCard, base: &str) -> bool {
-    let base = base.trim().trim_end_matches('/');
-    if base.is_empty() {
+    let Ok(base) = Url::parse(base.trim()) else {
+        return false;
+    };
+    card.supported_interfaces
+        .iter()
+        .any(|iface| url_points_to_base(iface.url.trim(), &base))
+}
+
+fn url_points_to_base(url: &str, base: &Url) -> bool {
+    let Ok(url) = Url::parse(url) else {
+        return false;
+    };
+    if url.origin() != base.origin() {
         return false;
     }
-    card.supported_interfaces.iter().any(|iface| {
-        let url = iface.url.trim().trim_end_matches('/');
-        url == base
-            || url
-                .strip_prefix(base)
-                .is_some_and(|rest| rest.starts_with('/'))
-    })
+    let base_path = base.path().trim_end_matches('/');
+    if base_path.is_empty() {
+        return true;
+    }
+    let path = url.path();
+    path == base_path
+        || path
+            .strip_prefix(base_path)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// 当前推理所属的任务 id，作为父任务 id 传给远端。
@@ -1279,6 +1303,47 @@ mod tests {
         }
         assert!(seen > 0, "Drop guard 应发 CancelTask");
         handle.abort();
+    }
+
+    /// 自调用判定按 URL 规范化比较：origin、路径前缀，忽略 query/fragment。
+    #[test]
+    fn 自调用判定按_url_规范化比较() {
+        let points = |base: &str, url: &str| card_points_to_base(&sample_card(url), base);
+
+        // 同 origin：卡片路径在 base 路径之下或等于。
+        assert!(points(
+            "http://127.0.0.1:8080",
+            "http://127.0.0.1:8080/jsonrpc"
+        ));
+        assert!(points(
+            "http://example.com/agents",
+            "http://example.com/agents/1"
+        ));
+        // 默认端口、主机与协议大小写归一化。
+        assert!(points("http://example.com", "http://example.com:80/mcp"));
+        assert!(points(
+            "HTTP://EXAMPLE.com/agents/x/",
+            "http://example.com/agents/x?a=1#f"
+        ));
+        // 路径前缀按段比较，不是字符串前缀。
+        assert!(!points(
+            "http://example.com/agents",
+            "http://example.com/agentsx"
+        ));
+        assert!(!points(
+            "http://example.com/agents",
+            "http://example.com/agentsx/1"
+        ));
+        // 端口、协议、主机不同都不是自己。
+        assert!(!points("http://example.com", "http://example.com:8080/mcp"));
+        assert!(!points("http://example.com", "https://example.com/mcp"));
+        assert!(!points(
+            "http://example.com",
+            "http://other.example.com/mcp"
+        ));
+        // 解析失败不误判。
+        assert!(!points("not-a-url", "http://example.com"));
+        assert!(!points("http://example.com", "not-a-url"));
     }
 
     #[tokio::test]

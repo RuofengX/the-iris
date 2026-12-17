@@ -120,7 +120,8 @@ impl App {
                 None => self.live = Some(delta),
             },
             Update::Replace(text) => self.live = Some(text),
-            Update::Reasoning(text) => self.reasoning = text,
+            Update::Reasoning(delta) => self.reasoning.push_str(&delta),
+            Update::ReplaceReasoning(text) => self.reasoning = text,
             Update::Progress(text) => self.progress = Some(text),
         }
     }
@@ -339,6 +340,9 @@ async fn drive(
     cancel: &Cancel,
 ) -> Outcome {
     let mut spin_at = Instant::now();
+    // 终端画不下去了（比如被关掉）就不再画帧，但仍继续排空更新通道、继续听
+    // 取消键，等任务自己收手：不丢事件，也不把取消丢掉。
+    let mut drawable = true;
     let outcome = 'frames: {
         loop {
             while let Ok(update) = updates.try_recv() {
@@ -362,9 +366,8 @@ async fn drive(
                 app.dirty = true;
             }
 
-            if render(app, terminal).is_err() {
-                // 画不下去了（比如终端被关）：不再画，等任务自己收手。
-                return join(task).await;
+            if drawable && render(app, terminal).is_err() {
+                drawable = false;
             }
 
             if poll_cancel_event() {
@@ -376,7 +379,9 @@ async fn drive(
     };
 
     // 收尾一帧：空画布把视口抹掉，光标放回视口起点，下一个提示符紧接在回答下面。
-    let _ = render(app, terminal);
+    if drawable {
+        let _ = render(app, terminal);
+    }
     outcome
 }
 
@@ -606,9 +611,15 @@ mod tests {
     fn 思考显示在等待行不拼进回答() {
         let mut app = busy_app("沙盒");
         app.tick = 0;
-        app.apply(Update::Reasoning("先看磁盘\n再算空间".into()));
+        // 思考按增量追加。
+        app.apply(Update::Reasoning("先看磁盘\n".into()));
+        app.apply(Update::Reasoning("再算空间".into()));
         let canvas = draw_text(&app);
         assert!(canvas.contains("思考：再算空间"), "实际: {canvas}");
+
+        // 服务端重发整段思考时整段替掉，不把旧内容堆在后面。
+        app.apply(Update::ReplaceReasoning("换成新的思考".into()));
+        assert_eq!(app.reasoning, "换成新的思考");
 
         // 回答开始后，思考不掺进回答文本。
         app.apply(Update::Text("磁盘够用".into()));

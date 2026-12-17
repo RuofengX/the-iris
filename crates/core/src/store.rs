@@ -7,8 +7,15 @@
 //! - 在覆盖保存时用官方的 `set_entries` 生成变更，不另造会话格式。
 //!
 //! 内存 [`Context`] 仍可用于测试或临时运行，不碰数据库。
+//!
+//! # 权限语义
+//!
+//! 新会话库的父目录按 0700 创建（已存在的目录不改）；新建的库文件创建后收紧到
+//! 0600（已存在的文件不改）。权限位仍受进程 umask 再收紧，但结果不会依赖宽松的
+//! umask 才不过宽；会话历史不对外共享。
 
 use std::io;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
 
 use rig_core::completion::Message;
@@ -47,19 +54,33 @@ pub struct SessionStore {
 
 impl SessionStore {
     /// 打开（或创建）指定路径的 SQLite 数据库。父目录不存在时先建目录。
+    ///
+    /// 新建的目录为 0700、新建的库文件收紧到 0600（均受 umask 再收紧）；
+    /// 已存在的目录与文件不改。
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
-        let path = path.as_ref();
+        let path = path.as_ref().to_path_buf();
         if let Some(parent) = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
         {
-            tokio::fs::create_dir_all(parent)
+            let parent = parent.to_path_buf();
+            tokio::task::spawn_blocking(move || {
+                let mut builder = std::fs::DirBuilder::new();
+                builder.recursive(true).mode(0o700);
+                builder.create(&parent).map_err(StoreError::Open)
+            })
+            .await
+            .map_err(|error| StoreError::Open(io::Error::other(error)))??;
+        }
+        let existed = tokio::fs::try_exists(&path).await.unwrap_or(false);
+        let conn = Connection::open(&path)
+            .await
+            .map_err(|error| StoreError::Open(io::Error::other(error.to_string())))?;
+        if !existed {
+            tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
                 .await
                 .map_err(StoreError::Open)?;
         }
-        let conn = Connection::open(path)
-            .await
-            .map_err(|error| StoreError::Open(io::Error::other(error.to_string())))?;
         Self::from_connection(conn).await
     }
 
@@ -161,6 +182,34 @@ mod tests {
             "the-iris-store-{label}-{}-{id}.db",
             std::process::id()
         ))
+    }
+
+    #[tokio::test]
+    async fn 新建目录与库文件权限收紧() {
+        use std::os::unix::fs::PermissionsExt;
+
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let base =
+            std::env::temp_dir().join(format!("the-iris-store-perm-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let path = base.join("nested/dir/infer.db");
+
+        let store = SessionStore::open(&path).await.unwrap();
+        drop(store);
+        let dir_mode = std::fs::metadata(base.join("nested"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            dir_mode & 0o077,
+            0,
+            "新建父目录应只给当前用户: {dir_mode:o}"
+        );
+        let file_mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600, "新会话库文件应只给当前用户");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[tokio::test]

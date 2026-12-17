@@ -10,19 +10,26 @@ khala 是 the-iris 项目里的可查询推理图库：一张图包含目标、�
 | 写端点 | 图编辑、运行控制、经验与方法写入 | 凭秘密图 id（持有即能写） |
 | 节点作用域端点 | 每次节点尝试一个，只注册 `submit`/`fail`/`cancel` | 本次尝试的凭据（token） |
 
-工作区是一个 Cargo 工作区，分六个 crate：`core`（公用抽象与模型构造）、`infer`（A2A 推理服务）、`irish`（brush 交互 shell）、`khala`（本指南）、`skill`（技能库 MCP 服务）、`boxes`（rootless Podman 沙盒 MCP 服务）。`infer`、`irish`、`khala` 共同依赖 `core`；`skill` 与 `boxes` 独立，直接用 `rmcp`。`irish` 与 `khala` 互不依赖。
+**读端点列出的图 id 就是写凭据：能访问读端点等于能写图。** 不要把读端点或图 id 分享给不应修改图的人（细则见「图 id 是写凭据（读即写）」）。
+
+工作区是一个 Cargo 工作区，分六个 crate：`core`（公用抽象与模型构造）、`infer`（A2A 推理服务）、`irish`（brush 交互 shell）、`khala`（本指南）、`skill`（技能库 MCP 服务）、`boxes`（rootless Podman 沙盒 MCP 服务）。六个 crate 都依赖 `core`（公用抽象、配置加载与安全文件操作）；`irish` 与 `khala` 互不依赖。
 
 本文按当前代码整理，覆盖构建运行、配置、MCP 工具、节点 A2A、存储恢复与示例。配置写环境变量，见 [`docs/design/config.md`](../design/config.md)。
 
-## 1. 一个二进制，三个子命令
+## 1. 一个二进制，一个子命令
 
 | 子命令 | 作用 |
 | --- | --- |
 | `khala serve` | 守护进程。绑定读端点与写端点两个 Unix 域套接字，持有图注册表与三套 SQLite 存储。 |
+
+只有一个 `serve` 子命令（旧的 `mcp` / `node-mcp` 桥接子命令已移除）；三套 MCP 端点都在同一个进程里：
+
+| 端点 | 位置 |
+| --- | --- |
 | 读/写控制端点 | 各 UDS 上提供 Streamable HTTP MCP（路径 `/mcp`）；写端点是读端点文件名加 `.write`。 |
 | 节点作用域端点 | 每次尝试的随机 UDS 上提供 Streamable HTTP MCP（路径 `/mcp`）；套接字路径就是本次尝试的凭据，由 khala 放进 A2A metadata 交给 infer。 |
 
-- 三个子命令读同一组环境变量（`IRIS_KHALA__*`）；`--config` 已取消。
+- `khala` 只读一组环境变量（`IRIS_KHALA__*`）；`--config` 已取消。
 - 读端点默认用 `IRIS_KHALA__SOCKET`（默认 `~/.agents/khala.sock`），写端点是它的文件名加 `.write` 后缀。
 - 套接字权限固定 `0660`（组继承共享目录 setgid），只可用 `SOCKET_DIR` 换目录；`serve` 会创建父目录并清理上次崩溃留下的旧套接字。
 - 日志、警告与错误都写到标准错误。
@@ -56,14 +63,11 @@ cargo run --bin khala -- serve
 
 # 用环境变量给配置
 IRIS_KHALA__SOCKET=/run/iris/sockets/khala.sock cargo run --bin khala -- serve
-
-
-# 节点作用域代理（一般由 infer 的按任务 MCP 调起）
 ```
 
 `khala serve` 启动成功后会在 stderr 打印 `khala 正在监听 <读路径>（读）与 <写路径>（写）`。
 
-`khala serve` 收到 Ctrl-C 或 SIGTERM 时，会停止接受新连接、取消在飞节点并关闭所有图会话（在飞节点标 `cancelled`，备注「图已关闭，在飞节点取消」）、删除两个套接字文件后退出。被强杀（SIGKILL）时来不及清理，下次启动会自动清掉遗留套接字；残留的 `running` 节点在启动扫描时标为 `interrupted`。
+`khala serve` 收到 Ctrl-C 或 SIGTERM 时，会停止接受新连接、先把在飞节点写回 `cancelled`（备注「图已关闭，在飞节点取消」）、再 best-effort 发 `CancelTask` 并结束节点任务（不等远端回应）、删除两个套接字文件后退出。因此远端不回应 `CancelTask` 时进程也能及时退出。被强杀（SIGKILL）时来不及清理，下次启动会自动清掉自己的遗留套接字；残留的 `running` 节点在启动扫描时标为 `interrupted`。
 
 ### 配置
 
@@ -71,8 +75,7 @@ khala 只从环境变量读配置（前缀 `IRIS_KHALA__`，层级用 `__` 连�
 JSON 文本）。没有配置文件，没有 `--config`，也不读内核命令行。完整契约见
 [`docs/design/config.md`](../design/config.md)。
 
-写端点是 `IRIS_KHALA__SOCKET` 加 `.write`；节点作用域套接字的目录、权限、属组
-都在下面这张表里。改配置后重启进程即可（irisOS 里就是改 systemd 单元再重启）。
+写端点是 `IRIS_KHALA__SOCKET` 加 `.write`；节点作用域套接字的目录见下表，权限与属组固定（不在配置里）。改配置后重启进程即可（irisOS 里就是改 systemd 单元再重启）。
 
 `IRIS_KHALA__` 下的键（默认值见代码）：
 
@@ -95,7 +98,7 @@ IRIS_KHALA__SOCKET_DIR=/run/iris/sockets
 IRIS_KHALA__NODE_SOCKET_DIR=/run/iris/sockets/khala-nodes
 ```
 
-控制端点套接字固定 `0660`，节点套接字固定 `0660`、目录固定 `2710`（组内可穿过但不可列目录），属组继承共享目录的 setgid 组；没有 mode/group 配置项。
+控制端点套接字固定 `0660`，节点套接字固定 `0660`、目录固定 `2710`（组内可穿过但不可列目录），属组继承共享目录的 setgid 组；没有 mode/group 配置项。节点套接字目录只在本次新建时建目录并设权限（在目录 FD 上做 `fchmod`/`fchown`）；目录已存在时只校验权限与属组，不符直接报错，不会去改已有共享目录。
 
 注意 Unix 套接字路径总长要小于约 108 字节（节点套接字的文件名是 32 个十六进制字符的
 随机 token 加 `.sock`），目录不要太深。
@@ -184,6 +187,12 @@ metadata 里带上类似：
 
 秘密图 id 是「持有即能写」的能力凭据：`create_graph` 由操作系统随机数生成不可枚举的图 id，拿到它就能在写端点调用 `add_node`、`delete_graph` 等写操作。读端点的 `list_graphs`、`get_graph` 仍会列出图 id，所以**能访问读端点就等于能写图**；不要把读端点或图 id 分享给不应修改图的人。节点尝试的 A2A 请求不携带图 id：A2A `contextId` 是每次尝试随机生成并持久化在节点状态里的会话 id（`attempt_session`），消息与请求 metadata 只带节点、尝试、智能体与角色。
 
+降低二次泄露的做法：
+
+- 读端点的 `get_method` 对 `source_runs` 里的图 id 做了遮蔽（保留前 4 位前缀 + SHA-256 前 8 位），可以对照但不能当写凭据使用；库里的原值不变。
+- 写工具（`write_experience`、`verify_experience`、`create_method`）的描述里写明：**不要把图 id 写进经验文本、证据、验证说明或方法的可读字段**；读端点会原样返回这些文本。`create_method` 的 `source_runs` 只记来源运行（读时遮蔽）。
+- `list_graphs` / `get_graph` 的工具描述也直接写了「读即写」，接入模型的提示里能直接看到。
+
 ### 读端点工具
 
 | 工具 | 参数 | 返回 |
@@ -193,14 +202,14 @@ metadata 里带上类似：
 | `graph_tree` | `graph` | `{"graph", "nodes": [{id, title, agent, status, needs, joins, context}], "edges": [{from, to, kind}], "order": [...]}`；`order` 是稳定的拓扑序。 |
 | `get_node` | `graph`、`node` | 单个节点 JSON。 |
 | `graph_context` | `graph`，可选 `node`、`entry` | `{"graph", "node", "entry", "entries": [...]}`；两者都不给返回全部条目。 |
-| `graph_ready` | `graph` | `{"graph", "rev", "ready", "running", "in_flight", "paused", "auto", "last_error"}`。`ready` 是 `pending` 且 `needs` 全部 `done` 的节点 id；`running` 是状态为 `running` 的节点 id；`auto` 才是自动推进（`run` 处于开启时 `list_graphs` summary 里叫 `running`）。 |
+| `graph_ready` | `graph` | `{"graph", "rev", "ready", "running", "in_flight", "paused", "auto", "last_error"}`。`ready` 是 `pending` 且 `needs` 全部 `done` 的节点 id（图已结束时为空）；`running` 是状态为 `running` 的节点 id；`auto` 才是自动推进（`run` 处于开启时 `list_graphs` summary 里叫 `running`）。 |
 | `graph_log` | `graph`，可选 `since` | `{"graph", "seq", "rev", "log"}`；只返回 `seq` 大于 `since` 的条目。 |
 | `graph_stats` | `graph` | `{"graph", "status", "rev", "seq", "nodes": {total,pending,running,done,failed,cancelled,superseded,interrupted}, "agents", "contexts", "criteria", "usage", "in_flight", "paused", "auto", "last_error"}`。 |
 | `search_experiences` | 可选 `question`、`tags`（数组，必须全部包含）、`scope`（`os`/`runtime`/`tool`/`version`/`note`）、`limit`（不传不截断，`0` 返回空） | `{"experiences": [...]}`；`question` 做全文检索（中文按 bigram 展开），按相关性、置信度、时效与反驳数排序。 |
 | `get_experience` | `id` | 一条经验的全部字段、证据、范围、验证计数与关联。 |
 | `related_experiences` | `id` | `{"id", "related": [{relation, experience}, ...]}`；包括出边与入边。 |
 | `list_methods` | 可选 `status`、`tag` | `{"methods": [summary, ...]}`；summary 含 `id`、`name`、`intent`、`version`、`status`、`tags`、`signature`、`nodes`、`edges`、`uses`、`success_rate`。 |
-| `get_method` | `id` | 方法图：元属性、统计、签名、节点契约与边。 |
+| `get_method` | `id` | 方法图：元属性、统计、签名、节点契约与边；`source_runs` 里的图 id 已遮蔽（保留 4 位前缀 + SHA-256 前 8 位），不能当写凭据。 |
 | `search_methods` | 可选 `query`、`tag`、`op`、`status` | `{"methods": [summary, ...]}`；`query` 匹配名称/意图/标签/节点契约。 |
 
 ### 写端点工具
@@ -224,12 +233,12 @@ metadata 里带上类似：
 | `revise_node` | `graph`、`rev`、`node`、`replacement` 必填 | `replacement` 是完整的新节点对象 `{id, agent, title?, payload?, needs?, context?}`；旧节点标 `superseded`（备注「被 <新 id> 取代」），下游指向旧节点的 `needs` 边与 `needs` 字段改指替代节点；`joins` 边不重连，旧节点的上游与上下文不自动继承。旧节点不能是 `running` 或 `superseded`。 |
 | `accept_graph` | `graph`、`rev` | 标记验收通过，`criteria.by` 记录发起者。已通过时返回 `already_accepted`。 |
 | `finish_graph` | `graph`、`rev` | 要求图静止（无 `running` 节点，否则 `not_quiescent`）；验收未通过时只有 system 能越过并在日志记「system 越过验收」。成功把图状态置 `finished` 并停止自动推进；之后写入返回 `already_finished`，读操作仍可用。 |
-| `run_graph` | `graph` | 立刻返回 `{"graph", "running": true}`，开始自动推进：清掉暂停、打开自动调度，启动前沿上所有可启动节点。没有前沿且在飞为 0 时自动停下；之后新增节点需再次 `run_graph`/`step_graph`。`step` 正在进行时返回 `busy`。 |
+| `run_graph` | `graph` | 立刻返回 `{"graph", "running": true}`，开始自动推进：清掉暂停、打开自动调度，启动前沿上所有可启动节点。没有前沿且在飞为 0 时自动停下；之后新增节点需再次 `run_graph`/`step_graph`。`step` 正在进行时返回 `busy`；图已结束（`finished`）直接返回 `already_finished`，不会把 `auto` 卡在 true。 |
 | `pause_graph` | `graph` | 立刻返回 `{"graph", "paused": true}`。只停调度，在飞节点自然结束。暂停后 `step_graph` 返回 `paused`；`run_graph` 恢复调度。 |
 | `step_graph` | `graph` | 跑一轮前沿并等到在飞节点为 0，返回 `{"graph", "started", "done", "failed", "cancelled", "usage", "rev"}`。这一轮新解锁的节点不连锁执行，留给下一次 `step`/`run`。图正在 `run` 或已有 `step` 在进行返回 `busy`；图已暂停返回 `paused`。 |
-| `write_experience` | `question`、`answer` 必填；`evidence`、`scope`、`tags`、`confidence`、`ttl_days`、`author`、`links` 可选 | 写入结构化经验。无 `evidence` 时自动降级为 `rumor`；同一 `question` 与 `scope` 已存在时更新它而不重复插入；返回完整经验。 |
-| `verify_experience` | `id`、`verdict` 必填（`corroborate` 或 `refute`）；`note` 可选 | 追加一条验证（只追加不删除）：`corroborate` 增加佐证并记录验证时间；`refute` 增加反驳并把状态置 `disputed`。 |
-| `create_method` | `name` 必填；`id`、`intent`、`version`、`criteria`、`tags`、`scope`、`preconditions`、`resolve_when`、`tools`、`env`、`source_runs` 可选 | 创建可复用的方法图模板（状态 `draft`，生成内容签名）。`id` 可省略自动生成。 |
+| `write_experience` | `question`、`answer` 必填；`evidence`、`scope`、`tags`、`confidence`、`ttl_days`、`author`、`links` 可选 | 写入结构化经验。无 `evidence` 时自动降级为 `rumor`；同一 `question` 与 `scope` 已存在时更新它而不重复插入；返回完整经验。不要把秘密图 id 写进这些文本字段：经验会被读端点原样列出。 |
+| `verify_experience` | `id`、`verdict` 必填（`corroborate` 或 `refute`）；`note` 可选 | 追加一条验证（只追加不删除）：`corroborate` 增加佐证并记录验证时间；`refute` 增加反驳并把状态置 `disputed`。`note` 里不要写秘密图 id（会被读端点原样列出）。 |
+| `create_method` | `name` 必填；`id`、`intent`、`version`、`criteria`、`tags`、`scope`、`preconditions`、`resolve_when`、`tools`、`env`、`source_runs` 可选 | 创建可复用的方法图模板（状态 `draft`，生成内容签名）。`id` 可省略自动生成。不要把秘密图 id 写进 `name`/`intent`/`criteria` 等可读字段；`source_runs` 只记来源运行，读端点 `get_method` 会对它遮蔽。 |
 | `add_method_node` | `method`、`id` 必填；`title`、`role`、`agent`、`does`、`returns`、`check`、`op`、`resolve_when`、`needs`、`context` 可选 | 给方法图加一个带契约的节点；`needs` 必须是已有方法节点，不能重复或成环。`role` 默认 `worker`。 |
 | `link_method_nodes` | `method`、`from`、`to` 必填；`kind` 可选（默认 `needs`） | 给方法图的两个节点连边；不能成环或重边。 |
 | `update_method_status` | `method`、`status` 必填 | 方法状态取 `draft`、`active`、`retired`、`superseded`。 |
@@ -313,7 +322,7 @@ metadata 里带上类似：
 4. 请求 metadata 带 `khala.node_id`、`khala.attempt`、`khala.agent_id`、`khala.role`（非敏感谱系），以及 `khala.node_mcp`、`khala.graph_token` 与服务端据此生成的 `iris.mcp`（一个名为 `khala-node` 的 HTTP MCP 服务：`url` 为 `http://localhost/mcp`，`socket` 为本次尝试的随机 UDS 路径）。消息 metadata 只放非敏感谱系，凭据不进消息与 `Task.history`。A2A `contextId` 用本次尝试的随机 `attempt_session`，不含图 id。
 5. 结果写回有三条路径：模型经任务 MCP 调用 `submit`/`fail`/`cancel`；或 A2A 任务终态映射为 `done`/`failed`/`cancelled` 由执行器写回（带 `expected_attempt`）。写回遇到 `invalid_transition` 或 `attempt_mismatch`（外部已取消/取代，或节点已进入下一次尝试）时按幂等跳过，并追加一条 `op = "skip"` 的日志。
 6. 用量：`infer` 在终态 status update 与答案 artifact 的 metadata 里写 `iris.usage`（rig `Usage` 的 JSON），普通任务快照不带该键；khala 从这些事件、Task 快照与 artifact 的 metadata 读回填进节点 `usage`。缺键或解析失败当作未上报（空用量），不把成功调用变失败。
-7. 取消：外部 `cancel_node` 或关闭图时，执行器向远端发 `CancelTask`，不设等待上限；远端确认 `canceled` 才算取消（节点标 `cancelled`），取消没能确认时节点标 `failed` 并在 `note` 里写明任务可能还在远端跑。
+7. 取消：外部 `cancel_node`、节点作用域 `cancel` 或关闭图时，执行器向远端发 `CancelTask`，不设等待上限；远端确认 `canceled` 才把节点标 `cancelled`，取消没能确认（远端不回应、报错或返回别的状态）时节点标 `failed` 并在 `note` 里写明任务可能还在远端跑。期间远端已经交出结果的仍算 `done`（`Done` 优先于取消）。关闭图时先把在飞节点写回 `cancelled`（备注「图已关闭，在飞节点取消」），再 best-effort 发 `CancelTask` 并结束节点任务，不等远端回应，所以进程收到 SIGTERM 不会被卡住。
 
 不设步数、深度、上下文窗口、token 预算、并发上限或单任务超时。
 
@@ -330,7 +339,7 @@ metadata 里带上类似：
 
 ### 重试与失败恢复
 
-- 自动重试：`IRIS_KHALA__RETRIES` 控制节点失败后的重试次数（默认 `0`，即不自动重试；只有显式配置时才重试，总尝试次数 `retries + 1`）。一次尝试失败包括 A2A 任务返回失败终态、连接/协议错误等；每次尝试重新登记作用域（新 token、新 socket、新尝试序号），不等待间隔。仍失败时节点状态落为 `failed`，`note` 记录最后一次失败原因；其他独立节点继续执行，依赖它的下游不会解锁。
+- 自动重试：`IRIS_KHALA__RETRIES` 控制节点**执行失败**后的重试次数（默认 `0`，即不自动重试；只有显式配置时才重试，总尝试次数 `retries + 1`）。一次执行失败包括 A2A 任务返回失败终态、连接/协议错误等；每次尝试重新登记作用域（新 token、新 socket、新尝试序号），不等待间隔。准备阶段失败（登记尝试、创建节点作用域类）**不重试**，也不被后续失败的说明掩盖。仍失败时节点状态落为 `failed`，`note` 记录最后一次失败原因；其他独立节点继续执行，依赖它的下游不会解锁。
 - `retry_node`（`interrupted` → `pending`）用于启动恢复后重跑被打断的节点。
 - `revise_node` 用于失败节点恢复：追加替代节点并把下游 `needs` 改指替代节点；旧节点可以是 `pending`、`done`、`failed`、`cancelled`、`interrupted`（不能是 `running` 或 `superseded`）。
 - `supersede_node` 只标记、不建替代节点；不能用于 `running` 或已 `superseded` 的节点，且不能有下游 `needs` 边。
@@ -347,7 +356,7 @@ metadata 里带上类似：
 
 缺省 `db_dir` 是 `~/.agents/khala`。三个模块各用自己的 SQLite 库（`rusqlite` / `tokio_rusqlite`），不混库混表；数据库是唯一真源，不再有 TOML 图文档与节点 JSONL 文件。图文档整份保存时在一个事务里替换该图的全部行。
 
-节点作用域套接字放在 `node_socket_dir`（默认 `<db_dir>/node-sockets`），每个活动尝试一个 `<token>.sock`，尝试结束即删除；启动时会清掉遗留的 `*.sock`。
+节点作用域套接字放在 `node_socket_dir`（默认 `<db_dir>/node-sockets`），每个活动尝试一个 `<token>.sock`，尝试结束即删除；启动时只清理「连不上且属主是当前进程」的遗留 `*.sock`，别的服务的套接字与普通文件不动。
 
 ### 没有人为上限
 
@@ -360,7 +369,7 @@ khala 不设规模或并发上限：图数量、节点数、上下文条目数�
 - 每张图先 `validate`；校验失败（如 `rev != seq`、日志序号不连续、引用缺失、成环）的图打印 `khala：跳过损坏的图 <id>：...` 后跳过。
 - 上次退出时仍为 `running` 的节点标为 `interrupted`，备注「上次退出时运行被打断」，并追加一条 `op = "interrupt"` 的角色 `system` 日志。
 - 恢复后的图注册会话任务并出现在 `list_graphs` 里；初始不自动运行，`paused` 与 `auto` 都是 false。
-- 节点作用域目录里的遗留 `*.sock` 被清掉。
+- 节点作用域目录里的遗留 `*.sock`（连不上且属主是自己）被清掉。
 - 尝试序号（`attempt_seq`）持久化在 SQLite 里，重启后从已有最大值继续，不重计。
 
 重启后处理 `interrupted` 节点的三种方式：
@@ -479,7 +488,7 @@ khala serve
 {"graph": "<id>", "rev": 19}
 ```
 
-返回 `{"graph": "<id>", "rev": 20}`，`status` 变为 `finished`，日志最后一条 `finish` 的 `detail` 是「验收通过后结束」。之后写入返回 `already_finished`，读操作仍可用。图里还有 `running` 节点时 `finish_graph` 返回 `not_quiescent`；验收未通过时也可以直接 `finish_graph`（写端点就是 system），日志记「system 越过验收」，`criteria.passed` 保持 false。
+返回 `{"graph": "<id>", "rev": 20}`，`status` 变为 `finished`，日志最后一条 `finish` 的 `detail` 是「验收通过后结束」。之后写入返回 `already_finished`，`run_graph` 也返回 `already_finished`（`auto` 保持 false），读操作仍可用。图里还有 `running` 节点时 `finish_graph` 返回 `not_quiescent`；验收未通过时也可以直接 `finish_graph`（写端点就是 system），日志记「system 越过验收」，`criteria.passed` 保持 false。
 
 **8. 删除图**：
 
@@ -509,7 +518,7 @@ khala serve
 - **上次崩溃留下的套接字文件**：`khala serve` 会发现它是套接字且连接被拒绝（或已消失），自动删掉后重新绑定。
 - **套接字权限**：固定 `0660`，组由共享目录 setgid 继承；可用 `ls -l <socket>` 确认。跨 UID 使用见上面的变量表。
 - **连不上 khala 套接字**：先启动 `khala serve`；再确认客户端与 `serve` 看到同一个 `IRIS_KHALA__SOCKET` / `IRIS_KHALA__SOCKET_DIR`。
-- **节点套接字绑定失败**：`IRIS_KHALA__NODE_SOCKET_DIR` 路径太长（Unix 套接字上限约 108 字节）或目录不可写。缩深目录或改这个变量。
+- **节点套接字绑定失败**：`IRIS_KHALA__NODE_SOCKET_DIR` 路径太长（Unix 套接字上限约 108 字节）、目录不可写，或目录已存在但权限/属主不是 `2710`/预期组（报 `已存在且权限 ... 不符；拒绝修改已有目录`）。缩深目录、改这个变量，或把已有目录的权限/属主改成符合（khala 不会改共享目录）；`note` 会写明原因。
 
 ### 配置与 A2A
 
@@ -517,7 +526,7 @@ khala serve
 - **`khala 配置不合法：...`**：配置解析失败（如 `IRIS_KHALA__RETRIES` 不是数字）。
 - **A2A 连接失败**：确认 `IRIS_KHALA__A2A__SOCKET` 指向 infer 的 UDS 且文件存在。
 - **获取 AgentCard 失败**：infer 没启动，或 `IRIS_KHALA__A2A__SOCKET` 指向的 UDS 不存在。`khala serve` 自身仍能启动，只是节点尝试会失败（节点标 `failed`，`note` 含原因；显式配了 `IRIS_KHALA__RETRIES` 时会重试）。
-- **A2A 任务未完成**：infer 返回了非 `completed` 终态，`note` 里有 state 与说明；取消时节点标 `cancelled`。
+- **A2A 任务未完成**：infer 返回了非 `completed` 终态，`note` 里有 state 与说明；远端确认取消时节点标 `cancelled`，取消没能确认时标 `failed` 并在 `note` 写明任务可能还在远端跑。
 - **环境变量覆盖不生效**：确认前缀是 `IRIS_KHALA__`、层级用双下划线 `__`、名称为大写。
 
 ### MCP 与工具
@@ -546,7 +555,7 @@ khala serve
 - `IRIS_KHALA__*` 里没有消费者概念的键已删除（旧的 `graphs_dir`、`system_prompt`/`temperature`/`backoff_secs`、顶层 `mcp.servers` 都不在）。
 - 智能体创建后不能修改 `role`/`card_url`，也没有删除智能体的工具；需要调整时新增智能体并用 `revise_node` 换绑节点。
 - `list_graphs` summary 里的 `running` 表示自动推进是否开启，与 `graph_ready` 的 `auto` 同一含义；两者命名不一致，按字段说明读取。
-- 节点套接字只在启动时清理遗留文件；崩溃时残留的 `*.sock` 会在下次启动被删。
+- 节点套接字只在启动时清理遗留文件，且只删连不上、属主是自己的 `*.sock`；崩溃时残留的套接字会在下次启动被删，别的服务的套接字不动。
 - AgentCard 按 URL 缓存在内存里，不主动刷新；infer 重启或改卡片需要重启 khala。
 - 非流式卡片用轮询 `GetTask`（间隔 100 毫秒）；流式卡片消费事件直到终态。
 - 同一控制套接字路径只允许一个 `khala serve`。

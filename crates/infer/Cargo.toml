@@ -7,6 +7,11 @@ rust-version.workspace = true
 [dependencies]
 core = { path = "../core" }
 rig-core.workspace = true
+# 会话键的长度上限与 rig-memory 新建日志名的上限同源（`MAX_NEW_LOG_NAME`）。
+rig-memory.workspace = true
+# 太长的会话键改用整键摘要；摘要用上游 sha2 与 hex，不自己拼。
+sha2.workspace = true
+hex.workspace = true
 tokio.workspace = true
 a2a-lf.workspace = true
 a2a-server-lf.workspace = true
@@ -25,3 +30,5 @@ clap.workspace = true
 [dev-dependencies]
 a2a-client-lf.workspace = true
 rig-core = { workspace = true, features = ["test-utils"] }
+# 端到端测试里用官方的 rmcp 服务端起本机 HTTP MCP 桩，不手写 JSON-RPC。
+rmcp = { workspace = true, features = ["server", "transport-streamable-http-server"] }

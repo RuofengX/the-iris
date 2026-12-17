@@ -36,6 +36,55 @@
 - infer 新功能相关的旧描述（`config.rs`/`executor.rs` 还写「任意 stdio MCP」、
   `infer.agents` 为空即报错等）随对外 HTTP / 卡片 CRUD 一起更新。
 
+## 本轮已修（第二批：irisos / 配置契约 / 仓库级）
+
+不变量保持：配置只从环境变量读、`irisos.toml` 是唯一来源、密钥不是配置。
+
+- **S-2** `/run/iris/sockets` 从 3775 改成 5775（setgid + sticky）：`irisos/tmpfiles/iris.conf`、`irisos/provision.sh`、`irisos/README.md`、根 `README.md` 同步；同组进程不再能删/顶替别人的套接字。
+- **S-3** `provision.sh` 对已存在的 `/run/iris/sockets` 补 `chown root:iris-services`（与 `ensure_khala_node_socket_dir` 写法一致）。
+- **S-4** 删除 `irisos/tmpfiles/iris.conf` 里属主为 `iris`（镜像中不存在）的 `khala-nodes` 行；改由 `provision.sh` 的 `ensure_khala_node_socket_dir` 创建（`<primary>:iris-services` 2710），同步 `irisos/README.md`。
+- **渲染器校验**（`irisos/render-config.py`）：租户 id 按 boxes 规则校验；uid 拒负数/超 u32；命名 provider 名限定 `[a-z0-9_-]+` 且不含 `__`（文档写明运行期小写化、`Fast/x` 需写 `fast/x`）；`providers.*.api_key` 从静默删除改为明确报错；`_systemd_quote` 处理 `\r` 等 C0 控制字符；空 env 时 infer/boxes 的 drop-in 清理与 skill/khala 一致。
+- **默认行为文档化**：保留省略 `[boxes.tenants]` 时注入 `{primary_user:{"uids":[primary,infer]}}` 的行为，并在 `docs/design/config.md`、`irisos.example.toml`、`irisos/README.md` 写明它与 boxes 原生默认 `{}` 不同、显式写空 `[boxes.tenants]` 表可关闭注入。
+- **文档漂移**：`docs/design/config.md` 的 boxes 表补默认值与 `PODMAN_SOCKET`/`NETWORK_MODE` 校验说明、生成物表补 `10-user-manager.conf` 与 `10-tenants.conf`；`iris-khala.service` 补 `IRIS_KHALA__SOCKET` 默认值；`provision.sh` 过时的「按 SO_PEERCRED uid 认证」注释改正；`irisos/README.md` 旧描述与 `RuntimeDirectory=iris-infer` 同步删除；验收命令改用 `python3`（Containerfile 已装 python3，不再依赖 curl）；`irisos.example.toml` 补字段全集与约束说明；根 `README.md` 改正「skill 与 boxes 独立直接用 rmcp」（它们都依赖 `core`，只是另直接用 `rmcp` 提供 MCP 服务端）。
+- **依赖与可复现性**：根 `Cargo.toml` 删除无人用的 `toml = "0.9"`（`cargo metadata --locked --offline` 通过）；`irisos/README.md` 与 `Containerfile` 的构建命令补 `--locked`；`iris-infer.service` 补 `UMask=0077`、`RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK`、`SystemCallFilter=@system-service`、`ProtectClock`/`ProtectHostname`/`RestrictRealtime`/`MemoryDenyWriteExecute=yes` 并去掉未用的 `RuntimeDirectory=iris-infer`；`iris-skill.service`/`iris-khala.service` 补用户级 `ProtectSystem=strict` 与 `ReadWritePaths=-%h/.agents` 等（`provision.sh` 创建 `~/.agents`）；`Containerfile` 的 `BASE_IMAGE` 默认固定为 2026-12-16 的 digest 且构建期拒绝非 `@sha256:` 形式，`patchelf` 改为同一 `RUN` 内临时安装并移除；`flake.nix` 删掉写死的 `http_proxy=127.0.0.1:7890`（改为只有设置 `NIX_ENV_PROXY` 或环境已有代理时才使用/沿用），devShell 补 `skopeo`/`jq`（`systemd-tmpfiles` 不在 devShell，已在 README 说明可用宿主机或 `nix shell nixpkgs#systemd`）。
+- **首次启动缺凭证**：采用文档方案，在 `irisos/README.md` §4 开头与 `docs/guide/irisos.md` 显著提示（未给单元加 `ExecStartPre`，避免 provision 前单元进入失败循环）。
+- **测试**：`irisos/tests/test_render_config.py` 从 10 项增加到 21 项，覆盖上述新增校验、`_systemd_quote` 的引号/换行/`\r`/C0 控制字符、`--check` 失败路径且不写根、`--strip-secrets` 往返与幂等、幂等渲染与残留清理、符号 uid（`root`/`breakglass`）和显式空 tenants；新增 `irisos/tests/test_deploy_files.py`（6 项）静态回归检查 S-2/S-3/S-4、单元加固、Containerfile digest/patchelf 与 flake 代理/工具，合计 27 项通过。
+- **未在本轮范围**：`crates/*/Cargo.toml` 的 `base64` 版本分叉（workspace 0.23 / boxes、skill 0.22）与 khala 的 `rand = "0.8"`、`rmcp = "3.12"` 实际锁 3.13.0，均属于其他子代理/后续；本轮未改 `crates/**`。
+
+## 本轮已修（第二批：core / boxes / khala+skill / infer+irish）
+
+- **core**（114 个测试全绿）：C-1 失败轮次不再被当已完成可重试；C-2 `StopReason::Length`
+  无工具调用落 `End::Failed`；C-3 `bind_unix_with` 用父目录 FD 上的排他 flock 互斥；
+  S-10 `ShellTool::send` 只持表锁取 stdin 句柄；S-11 shell 日志目录按 uid 隔离 + `O_NOFOLLOW`；
+  S-12 套接字权限改用文件系统条目 FD（O_PATH 校验，避免 TOCTOU）；S-18 `McpConfig`
+  `Debug` 脱敏、自调用判定改 `url::Url` 规范化；S-19 safe_fs/store 权限语义写清并收紧；
+  C-15 取消确认文档与无 runtime Drop 守卫；C-16 `output` 锁外读、进程组杀孙进程、
+  前台超时返 `timeout`、回收已结束会话；MCP 列工具上限与 `0` 超时语义统一；
+  `timed_http`/`Toolbox`/`safe_fs`/`shutdown_signal`/`McpError::Spawn`/文档小项。
+- **boxes**（82 + 1 测试全绿）：S-8 有界输出（尾部 1 MiB）与 `fs_read`/`fs_edit` 按
+  FD 区间读；S-9 `KILL_SCRIPT` 有限重试 + `start_exec` 进 `select!`；S-15 快路径校验
+  managed/tenant/spec 标签；C-7 先绑套接字再对账、对账失败不中断；C-13 快路径竞态/
+  会话表清空/`inspect_exit` 取消/reap 失败重试/`ensure_container` 先拉镜像再删旧容器并
+  inspect 确认；C-14 原子写与 `write_atomic_at`；U1 改用 bollard 类型；U2 去掉手写
+  `call_tool`；U3 请求体上限显式固定；U7 rustix features；README R1–R15 对齐。
+- **khala + skill**：S-5 根级 symlink 限制在已配置根 canonical 集合内；S-6 节点套接字
+  目录只在新建时在 FD 上 fchmod/fchown、只删属主是自己的死套接字；S-7 读即写写进
+  guide 与工具描述；S-17 `get_method` 输出对 `source_runs` 打码（库里保原值）；S-16
+  skill 读不串行化、ToolRouter 缓存；C-5 新增 `CancelUnconfirmed` 保留 note 落 failed；
+  C-6 关闭先写回 cancelled 再 best-effort 收尾；C-11 `frontier()` 状态感知、结束图不卡
+  auto；C-12 准备失败不重试；补齐 validate/revise/finish/accept/delete/清理/权限/级联
+  测试；khala 去 `rand` 改 `getrandom`；skill 用 `rmcp::model::SKILL_MD`；两份 README/
+  guide 同步。
+- **infer + irish**：C-4 `send` 失败即置位取消（流被端掉等价于取消）；C-8 续接 history
+  按 `message_id` 补消息；C-9 先发答案再落库、落库失败只告警；C-10 会话键三段 `%XX`
+  可逆转义、超长摘要；**S-14 真加主体**：入口中间件注入可信主体（UDS `SO_PEERCRED` uid /
+  HTTP token 摘要），会话键与父任务/取消都按主体校验，客户端伪造主体头无效；S-13 边界
+  写进文档；C-17 `Emitter` 增量（`Update::Reasoning` 追加 + `ReplaceReasoning`）、
+  `contextId` 不回写空、渲染失败后继续排空；C-18 私有目录回退提示给用户；infer 锁中毒
+  统一、配置校验与取消/并发/历史/存储失败/按请求 MCP 成功路径测试补齐。
+- **仍属后续**：跨 crate 重复小工具下沉；真实 Podman 路径（门控测试）需环境；
+  `base64` 版本分叉与 `rmcp` 锁 3.13.0；真实 bootc 镜像启动与升级验证。
+
 其余发现供后续排期（每条都能落到 文件:行号，此处只给关键证据与修复方向）。
 
 ## 一、安全边界
@@ -43,9 +92,9 @@
 | 编号 | 级别 | 问题 | 证据 | 修复方向 |
 | --- | --- | --- | --- | --- |
 | S-1 | P0（已修）| 渲染器把 `default_mcp` 的字面凭据写进镜像与 0644 配置 | `irisos/render-config.py:358-370`（原）| 校验处拒绝 `authorization`/`headers`，`/etc/irisos/irisos.toml` 0600 |
-| S-2 | P1 | `/run/iris/sockets` 是 3775（组可写、无 sticky），`iris-services` 组内任何进程可删/顶替 `infer.sock`、`boxes.sock` 等；而 infer 的 UDS 免鉴权 | `irisos/tmpfiles/iris.conf:18`、`irisos/provision.sh:218-220`、`iris-infer.service:55` | 改 5775（sticky）或按服务拆目录，`ReadWritePaths` 收窄 |
-| S-3 | P1 | `provision.sh` 对已存在的 `/run/iris/sockets` 只 `chmod` 不 `chown`，组不对时四个服务全绑不上而 provision 仍报成功 | `irisos/provision.sh:218-220`（对比 `:281-283`）| 补 `chown root:iris-services` |
-| S-4 | P1 | `tmpfiles` 声明 `/run/iris/sockets/khala-nodes` 属主为 `iris`，但镜像里只有 `iris-infer`/`iris-services`，首次启动该条失效 | `irisos/tmpfiles/iris.conf:19`、`irisos/sysusers/iris.conf` | 改为 provision 创建或去掉对用户名的依赖 |
+| S-2 | P1（已修）| `/run/iris/sockets` 是 3775（组可写、无 sticky），`iris-services` 组内任何进程可删/顶替 `infer.sock`、`boxes.sock` 等；而 infer 的 UDS 免鉴权 | `irisos/tmpfiles/iris.conf:18`、`irisos/provision.sh:218-220`、`iris-infer.service:55` | 已改 5775（setgid + sticky），同步 tmpfiles/provision/README |
+| S-3 | P1（已修）| `provision.sh` 对已存在的 `/run/iris/sockets` 只 `chmod` 不 `chown`，组不对时四个服务全绑不上而 provision 仍报成功 | `irisos/provision.sh:218-220`（对比 `:281-283`）| 已补 `chown root:iris-services` |
+| S-4 | P1（已修）| `tmpfiles` 声明 `/run/iris/sockets/khala-nodes` 属主为 `iris`，但镜像里只有 `iris-infer`/`iris-services`，首次启动该条失效 | `irisos/tmpfiles/iris.conf:19`、`irisos/sysusers/iris.conf` | 已删除该行，改由 provision 的 `ensure_khala_node_socket_dir` 创建 |
 | S-5 | P1 | skill 根级 symlink 用 `open_child_dir_follow` 不加 `RESOLVE_BENEATH`，可指向根外并读取 frontmatter 与文件清单（正文读取仍被拦） | `crates/skill/src/scanner.rs:124-138,368`、`daemon/mcp.rs:83-101` | 根级 symlink 限制在已配置根的 canonical 集合内，根外标不可写 |
 | S-6 | P1 | khala 节点作用域套接字目录每次 attempt 都按路径 `chmod`，配置指向共享目录时会改坏别人的目录；启动清理会删目录里任意 `*.sock` | `crates/khala/src/daemon/attempts.rs:229-241`、`registry.rs:249-260` | 只对自建目录设权限并 `fchown`/`fchmod` on FD；只删确认无主的残留套接字 |
 | S-7 | P1 | khala 读端点 `list_graphs` 直接给出写凭据（图 id），读写套接字权限完全相同（文档已承认「读即写」，但未加固） | `crates/khala/src/main.rs:48-55`、`daemon/ops.rs:1315-1331` | 读端点遮蔽图 id 或写端点单独权限 |
@@ -93,18 +142,18 @@
 - 三个 `timeout_secs` 对 `0` 的语义不一致：`Provider` 的 `0` = 不限，`McpConfig` 与
   `ShellTool` 的 `Some(0)` = 立即超时（`core/src/config.rs:102-107`、`tool/mcp.rs:64-65`、
   `tool/shell.rs:73-75`）。
-- 渲染器校验不严：租户 id 与 uid 范围不校验（`render-config.py:245-256`）；命名 provider
+- 渲染器校验不严（第二批已修）：租户 id 与 uid 范围不校验（`render-config.py:245-256`）；命名 provider
   大写后运行期被 figment 转小写，`Fast/x` 永不命中且同名不同大小写会覆盖
   （`render-config.py:171-175`、`core/src/config.rs:64-69`）；省略 `[boxes.tenants]` 时
-  渲染器静默授予 infer 跨 UID 访问，与 boxes 自身默认 `{}` 不一致；`providers.*.api_key`
-  被静默删掉。
+  渲染器静默授予 infer 跨 UID 访问，与 boxes 自身默认 `{}` 不一致（已保留行为并在文档写明）；`providers.*.api_key`
+  被静默删掉（已改为报错）。
 - `tmpfiles` 的 `khala-nodes` 行、`provision.sh:15-16` 的「按 SO_PEERCRED 认证」、
-  `irisos/README.md:361` 的旧描述、`docs/guide/khala.md:17,25` 的「三个子命令」、
-  `crates/skill/README.md:46` 的端点默认相反、`crates/boxes/README.md:11` 的套接字权限矛盾、
-  `docs/design/config.md` 的 `McpConfig` 字段表缺 `transport`（本次已补）等均为文档漂移。
-- 依赖/可复现性：`Cargo.toml` 的 `toml = "0.9"` 无人使用；`base64` 版本分叉（workspace
-  0.23 / boxes、skill 0.22）；`rmcp = "3.12"` 实际锁 3.13.0；`irisos/README.md` 的构建命令
-  缺 `--locked`；devShell 缺 `skopeo`/`jq`/`systemd-tmpfiles`，且默认写死 `http_proxy`。
+  `irisos/README.md:361` 的旧描述、`docs/design/config.md` 的生成物表与 boxes 默认值、
+  `iris-khala.service` 缺 `IRIS_KHALA__SOCKET`、`irisos.example.toml` 字段说明、根 `README.md` 的依赖描述（以上第二批已修）；
+  仍待其他子代理：`docs/guide/khala.md:17,25` 的「三个子命令」、
+  `crates/skill/README.md:46` 的端点默认相反、`crates/boxes/README.md:11` 的套接字权限矛盾。
+- 依赖/可复现性：`Cargo.toml` 的 `toml = "0.9"` 无人使用（第二批已删）；`irisos/README.md` 构建命令缺 `--locked`、devShell 缺 `skopeo`/`jq` 且默认写死 `http_proxy`（第二批已修，`systemd-tmpfiles` 仍未进 devShell，已写明替代命令）；仍待其他子代理/后续：`base64` 版本分叉（workspace
+  0.23 / boxes、skill 0.22）与 `rand`（khala `0.8`）；`rmcp = "3.12"` 实际锁 3.13.0。
 
 ## 四、上游复用核对（结论：合规）
 
@@ -134,8 +183,7 @@
   环境变量命名不一致（`IRIS_BOXES_TEST_*` vs `BOXES_TEST_*`）；并发 `ensure_ready`、
   reaper 竞态、SO_PEERCRED 提取本身无测试。
 - irish：`::` 全链路、`CancelUnconfirmed`、交互循环无自动化测试。
-- irisos：`default_mcp` 凭据（本次已补）、`providers` 大小写/重名、`boxes.tenants` 非法值、
-  `_systemd_quote` 的引号/换行/`\r`、`--check` 失败路径、幂等与残留文件。
+- irisos：`default_mcp` 凭据（已补）；第二批已补 `providers` 大小写/重名、`boxes.tenants` 非法值、uid 范围、`_systemd_quote` 的引号/换行/`\r`/C0 控制字符、`--check` 失败路径、`--strip-secrets` 往返、幂等与残留文件，并新增部署文件静态回归检查（共 27 项）。
 
 ## 建议排期
 

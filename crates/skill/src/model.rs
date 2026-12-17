@@ -205,6 +205,12 @@ impl From<tokio_rusqlite::Error> for ToolError {
     }
 }
 
+impl From<rusqlite::Error> for ToolError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::new("db_error", error.to_string())
+    }
+}
+
 impl From<serde_json::Error> for ToolError {
     fn from(error: serde_json::Error) -> Self {
         Self::new("json_error", error.to_string())

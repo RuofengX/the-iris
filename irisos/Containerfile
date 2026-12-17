@@ -4,7 +4,7 @@
 #   podman build -f irisos/Containerfile -t irisos:dev irisos/
 #
 # 二进制来源（全部在仓库的 nix devShell 中构建，不在镜像里编译）：
-#   cargo build --release
+#   cargo build --release --locked
 #   install -Dm0755 target/release/irish    irisos/dist/irish
 #   install -Dm0755 target/release/khala    irisos/dist/khala
 #   install -Dm0755 target/release/infer    irisos/dist/infer
@@ -27,16 +27,21 @@
 #   /etc/systemd/...）；其余配置由 irisos.toml 在首次启动渲染。
 # - SELinux 标签由 bootc 按策略动态生成，不要在这里 chcon。
 
-# 固定 digest 才能保证可复现；下面 tag 只是可替换占位。正式构建请先查询 digest：
+# 固定 digest 保证可复现；默认 base 固定为 Fedora bootc 45 在 2026-12-16 的
+# manifest list digest。要更新 base，先查新 digest：
 #   skopeo inspect docker://quay.io/fedora/fedora-bootc:45 | jq -r .Digest
-# 然后改成：
-#   FROM quay.io/fedora/fedora-bootc@sha256:<digest>
-# 或构建时覆盖 BASE_IMAGE：
+# 或构建时覆盖 BASE_IMAGE（必须是 @sha256:<digest> 形式）：
 #   --build-arg BASE_IMAGE=quay.io/fedora/fedora-bootc@sha256:<digest>
-# 默认 tag 会随上游漂移，正式镜像不要省略固定 digest 这一步；构建参数与
-# 验证步骤见 irisos/README.md §3.2。
-ARG BASE_IMAGE=quay.io/fedora/fedora-bootc:45
+# 构建参数与验证步骤见 irisos/README.md §3.2。
+ARG BASE_IMAGE=quay.io/fedora/fedora-bootc@sha256:7801f7580f8bbd44c2bddfd4c00cc7d3e69302318190135291c394cf026e99d4
 FROM ${BASE_IMAGE}
+
+# 只接受 digest 固定值；构建时传 tag 会明确报错，避免镜像随上游漂移。
+ARG BASE_IMAGE
+RUN case "$BASE_IMAGE" in \
+        *@sha256:*) ;; \
+        *) echo "BASE_IMAGE 必须固定 digest（...@sha256:<digest>），当前是：$BASE_IMAGE" >&2; exit 1 ;; \
+    esac
 
 # 基础镜像已含 bootc、kernel、systemd、NetworkManager 等。显式安装本镜像需要：
 # - podman：rootless 沙盒运行时（boxes）及用户级 podman.socket/podman.service
@@ -48,7 +53,6 @@ RUN dnf -y install \
         openssh-server \
         sudo \
         shadow-utils \
-        patchelf \
         python3 \
     && dnf clean all
 
@@ -75,10 +79,13 @@ RUN set -eu; \
         aarch64) interp=/lib64/ld-linux-aarch64.so.1 ;; \
         *) echo "不支持的架构：$(uname -m)（目前只支持 x86_64 与 aarch64）" >&2; exit 1 ;; \
     esac; \
+    dnf -y install patchelf; \
     for b in irish khala infer skill boxes; do \
         patchelf --set-interpreter "$interp" \
                  --set-rpath /lib64:/usr/lib64 /usr/bin/$b; \
-    done
+    done; \
+    dnf remove -y patchelf; \
+    dnf clean all
 
 # systemd 单元：系统级 1 个，用户级 3 个。
 # 单元里的 Environment= 是默认值；实际配置来自 irisos.toml，由

@@ -53,19 +53,21 @@ pub enum Surface {
 pub struct Handler {
     app: Arc<App>,
     surface: Surface,
+    /// 当前端点的工具路由：构造处理器时建一次，不在每次工具调用时重建。
+    tool_router: ToolRouter<Self>,
 }
 
 impl Handler {
     /// 用共享应用状态建端点。
     pub fn new(app: Arc<App>, surface: Surface) -> Self {
-        Self { app, surface }
-    }
-
-    /// 当前端点工具面对应的路由：读端点走 `read_router`，写端点走 `write_router`。
-    fn router(&self) -> ToolRouter<Self> {
-        match self.surface {
+        let tool_router = match surface {
             Surface::Read => Self::read_router(),
             Surface::Write => Self::write_router(),
+        };
+        Self {
+            app,
+            surface,
+            tool_router,
         }
     }
 }
@@ -74,7 +76,7 @@ impl Handler {
 impl Handler {
     #[tool(
         name = "list_graphs",
-        description = "列出所有图。返回每个图的 id、目标、状态、rev、节点计数与调度状态。图 id 是编辑凭据，只分享给需要的人。"
+        description = "列出所有图。返回每个图的 id、目标、状态、rev、节点计数与调度状态。读端点列出的图 id 就是写凭据：能访问读端点等于能写图；不要把读端点或图 id 给不应修改图的人。"
     )]
     async fn list_graphs(
         &self,
@@ -85,7 +87,7 @@ impl Handler {
 
     #[tool(
         name = "get_graph",
-        description = "读取一张图的完整内容：目标、状态、rev/seq、验收、智能体、节点、边、上下文条目与日志。"
+        description = "读取一张图的完整内容：目标、状态、rev/seq、验收、智能体、节点、边、上下文条目与日志。返回的 id 是写凭据（持有即可在写端点编辑该图）；能访问读端点等于能写图。"
     )]
     async fn get_graph(&self, Parameters(params): Parameters<ops::GraphParams>) -> CallToolResult {
         tool_result(ops::get_graph(&self.app, params).await)
@@ -197,7 +199,7 @@ impl Handler {
 
     #[tool(
         name = "get_method",
-        description = "按 id 读取一个方法图：元属性、统计、签名、节点契约与边。"
+        description = "按 id 读取一个方法图：元属性、统计、签名、节点契约与边。source_runs 里的图 id 已遮蔽（保留 4 位前缀加 SHA-256 前 8 位），不能当作写凭据使用。"
     )]
     async fn get_method(
         &self,
@@ -381,7 +383,7 @@ impl Handler {
 
     #[tool(
         name = "run_graph",
-        description = "开始自动推进图：按前沿调度节点，节点推理经 A2A 交给 infer。立刻返回。"
+        description = "开始自动推进图：按前沿调度节点，节点推理经 A2A 交给 infer。立刻返回。图已结束返回 already_finished。"
     )]
     async fn run_graph(&self, Parameters(params): Parameters<ops::GraphParams>) -> CallToolResult {
         tool_result(ops::run_graph(&self.app, params).await)
@@ -408,7 +410,7 @@ impl Handler {
 
     #[tool(
         name = "write_experience",
-        description = "写入一条结构化经验。无 evidence 时自动降级为 rumor；同一 question 与 scope 已存在时更新它而不重复插入；返回完整经验。"
+        description = "写入一条结构化经验。无 evidence 时自动降级为 rumor；同一 question 与 scope 已存在时更新它而不重复插入；返回完整经验。不要把秘密图 id 写进 question/answer/evidence/note 等文本：经验会被读端点原样列出。"
     )]
     async fn write_experience(
         &self,
@@ -419,7 +421,7 @@ impl Handler {
 
     #[tool(
         name = "verify_experience",
-        description = "追加一条经验验证（只追加不删除）。verdict=corroborate 增加佐证并记录验证时间；verdict=refute 增加反驳并把状态置 disputed。"
+        description = "追加一条经验验证（只追加不删除）。verdict=corroborate 增加佐证并记录验证时间；verdict=refute 增加反驳并把状态置 disputed。note 里不要写秘密图 id：说明会被读端点原样列出。"
     )]
     async fn verify_experience(
         &self,
@@ -430,7 +432,7 @@ impl Handler {
 
     #[tool(
         name = "create_method",
-        description = "创建一个可复用的方法图模板（状态 draft，生成内容签名）。id 可省略自动生成。"
+        description = "创建一个可复用的方法图模板（状态 draft，生成内容签名）。id 可省略自动生成。不要把秘密图 id 写进 name/intent/criteria 等可读字段；source_runs 只记来源运行，读端点 get_method 输出里会对它遮蔽。"
     )]
     async fn create_method(
         &self,
@@ -473,7 +475,7 @@ impl Handler {
     }
 }
 
-#[tool_handler(router = self.router())]
+#[tool_handler(router = self.tool_router)]
 impl ServerHandler for Handler {
     fn get_info(&self) -> ServerConfig {
         let name = match self.surface {
@@ -489,16 +491,29 @@ impl ServerHandler for Handler {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        let name = request.name.to_string();
-        let router = self.router();
-        if !router.has_route(name.as_str()) {
-            let result = tool_result(Err(OpError::UnknownTool(name)));
-            return Ok(CallToolResponse::Complete(result));
-        }
-        let tcc = ToolCallContext::new(self, request, context);
-        let response = router.call(tcc).await?;
-        Ok(normalize_deserialize_error(response))
+        call_routed_tool(self, &self.tool_router, request, context).await
     }
+}
+
+/// 统一分派一次工具调用：路由里没有该工具就返回 `unknown_tool` 工具错误，
+/// 参数反序列化错误换回原来的错误码。读/写端点与节点作用域端点共用这一份。
+pub(crate) async fn call_routed_tool<S>(
+    handler: &S,
+    router: &ToolRouter<S>,
+    request: CallToolRequestParams,
+    context: RequestContext<RoleServer>,
+) -> Result<CallToolResponse, ErrorData>
+where
+    S: rmcp::service::MaybeSend + 'static,
+{
+    let name = request.name.to_string();
+    if !router.has_route(name.as_str()) {
+        let result = tool_result(Err(OpError::UnknownTool(name)));
+        return Ok(CallToolResponse::Complete(result));
+    }
+    let tcc = ToolCallContext::new(handler, request, context);
+    let response = router.call(tcc).await?;
+    Ok(normalize_deserialize_error(response))
 }
 
 /// 把 rmcp 的参数反序列化错误换回原来的 `bad_args` 工具错误 JSON。

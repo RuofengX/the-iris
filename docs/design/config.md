@@ -46,12 +46,17 @@ infer 默认只提供本机 Unix 域套接字入口（`http://localhost` 卡片�
 
 命名 provider：`IRIS_INFER__PROVIDERS__<NAME>__MODEL`（`__BASE_URL`、`__API_KEY_ENV`、
 `__API_KEY_FILE`、`__TIMEOUT_SECS` 同理）；模型引用写 `fast/模型名` 时用它。
+`<NAME>` 在 `irisos.toml` 的 `[providers.<name>]` 里只允许小写 ASCII 字母、数字、
+`_` 和 `-`（且不能含 `__`）。运行期 figment 会把名字转小写，所以模型引用里必须
+写小写：`Fast/模型名` 不会命中，要写 `fast/模型名`。命名 provider 不支持 `api_key`
+字段（多 provider 多密钥未实现，`irisos/render-config.py` 会直接报错），密钥用
+`api_key_file` / `api_key_env`。
 
 服务本身：
 
 | 变量 | 含义 | 默认 |
 | --- | --- | --- |
-| `IRIS_INFER__SOCKET` | 本机 A2A 入口（Unix 域套接字） | `/run/iris/sockets/infer.sock` |
+| `IRIS_INFER__SOCKET` | 本机 A2A 入口（Unix 域套接字）；空串回退默认路径（本机入口不可关） | `/run/iris/sockets/infer.sock` |
 | `IRIS_INFER__DB` | 会话库（SQLite） | `~/.local/share/iris/infer.db` |
 | `IRIS_INFER__CARDS_DB` | 卡片库（SQLite） | `~/.local/share/iris/cards.db` |
 | `IRIS_INFER__AGENTS` | 智能体，JSON 数组（字段见下）；只在卡片库缺该 `id` 时作为种子写入 | `[]` |
@@ -98,9 +103,17 @@ infer 默认只提供本机 Unix 域套接字入口（`http://localhost` 卡片�
   `iris.mcp` 里按请求提供。
 - **不设白名单、不做入口形状限制**：任何可达的 HTTP MCP 服务都可以作为工具来源；
   本机服务（boxes/skill/khala/irish）各自在自己的 UDS 上提供 Streamable HTTP MCP。
+  安全边界：能连上 infer 任一入口的调用方就等同于 `iris-infer` 进程本身，可以以它的
+  身份向任意可达 HTTP 服务出网并带任意请求头；入口的套接字权限与（对外 HTTP 的）
+  Bearer token 是唯一的边界。
 - 有效工具 = 智能体默认 MCP 工具 + 自调用工具（`allow_self` 时）+ 本次请求提供的
-  `iris.mcp` 工具，直接合并。
-- 自调用子任务使用新的 `contextId`；父任务 id 必须存在，否则报 `invalid_params`。
+  `iris.mcp` 工具；重名不静默取舍，本轮以 `FAILED` 结束（`core::InferError::DuplicateTool`）。
+- 会话按「主体 + 智能体 + 上下文」隔离：本机 UDS 的主体是连接方 `SO_PEERCRED` 的 uid，
+  对外 HTTP 的主体是 Bearer token 摘要；不同主体拿不到对方的会话/任务，也取消不了
+  对方的任务。会话键对三段做可逆转义（太长用摘要）；会话持久化按主体分开。
+- 答案与终态事件先发给调用方，会话落库随后完成；落库失败只在 stderr 告警，不把已经
+  算出来的答案抹掉。流被调用方端掉等价于取消（包括取消句柄还没登记的窗口）。
+- 自调用子任务使用新的 `contextId`；父任务 id 必须存在且属于同一主体，否则报 `invalid_params`。
 - 凭据与按请求 MCP 配置不进 `Task.history`、`Task.metadata` 与日志：任务存储与
   流式 Task 快照会清除 `iris.mcp`、`authorization`、`headers`、`secret`、`token`
   等 metadata。
@@ -147,26 +160,35 @@ infer 默认只提供本机 Unix 域套接字入口（`http://localhost` 卡片�
 | `IRIS_SKILL__DB` | 索引库（SQLite） | `~/.agents/skill.db` |
 | `IRIS_SKILL__ROOTS` | 技能根，JSON 数组：`[{"alias":"agents","path":"~/.agents/skills","writable":true}]` | 内置常见根 |
 | `IRIS_SKILL__INCLUDE_NESTED` | 是否列嵌套技能 | `false` |
-| `IRIS_SKILL__CACHE_TTL_MS` | 索引缓存时长 | `5000` |
+| `IRIS_SKILL__CACHE_TTL_MS` | 列表/读取类 MCP 结果里给客户端的缓存提示 TTL（毫秒）；索引是否刷新由根与文件的 mtime 判断 | `5000` |
 | `IRIS_SKILL__PAGE_SIZE` | 每页条数 | `50` |
 | `IRIS_SKILL__READ_ONLY` | 只绑读端点 | `false` |
 | `IRIS_SKILL__DANGEROUS` | 开放 `skill_delete` 所在端点 | `false` |
 
 ### boxes（`crates/boxes`）
 
-| 变量 | 含义 |
-| --- | --- |
-| `IRIS_BOXES__SOCKET_PATH` | 套接字路径（`~` 展开） |
-| `IRIS_BOXES__SOCKET_DIR` | 非空时只替换套接字所在目录、保留原文件名 |
-| `IRIS_BOXES__PODMAN_SOCKET` | Podman 的 Docker 兼容 API 地址 |
-| `IRIS_BOXES__PODMAN_TIMEOUT_SECS` | bollard 请求（含连接）超时，秒；0 表示不限 |
-| `IRIS_BOXES__IMAGE` | 租户容器镜像 |
-| `IRIS_BOXES__ALLOW_IMAGE_PULL` | 本地缺镜像时是否自动拉取 |
-| `IRIS_BOXES__WORKSPACE_ROOT` | 租户工作目录根 |
-| `IRIS_BOXES__IDLE_TTL_SECS` / `__REAPER_INTERVAL_SECS` | 空闲容器回收与清理间隔 |
-| `IRIS_BOXES__NETWORK_MODE` / `__READ_ONLY_ROOT` / `__SELINUX_RELABEL` | 容器参数（容器不设内存/CPU/pids 配额） |
-| `IRIS_BOXES__SHELL__DEFAULT_TIMEOUT_SECS` | 前台默认超时（秒，子表 `[shell]`，0 表示不限） |
-| `IRIS_BOXES__TENANTS` | 租户授权，JSON：`{"iris":{"uids":[1000,999]}}` |
+| 变量 | 含义 | 默认 |
+| --- | --- | --- |
+| `IRIS_BOXES__SOCKET_PATH` | 套接字路径（`~` 展开） | `~/.agents/boxes.sock` |
+| `IRIS_BOXES__SOCKET_DIR` | 非空时只替换套接字所在目录、保留原文件名 | 空 |
+| `IRIS_BOXES__PODMAN_SOCKET` | Podman 的 Docker 兼容 API 地址（只接受 `unix://...` 或绝对路径，不能含空白或控制字符） | `$XDG_RUNTIME_DIR/podman/podman.sock`，否则 `unix:///run/user/<uid>/podman/podman.sock` |
+| `IRIS_BOXES__PODMAN_TIMEOUT_SECS` | bollard 请求（含连接）超时，秒；0 表示不限 | `0` |
+| `IRIS_BOXES__IMAGE` | 租户容器镜像（非空且不能含空白/控制字符） | `docker.io/library/debian:12-slim` |
+| `IRIS_BOXES__ALLOW_IMAGE_PULL` | 本地缺镜像时是否自动拉取 | `false` |
+| `IRIS_BOXES__WORKSPACE_ROOT` | 租户工作目录根（必须是绝对路径，可用 `~` 开头；不能含冒号或 NUL） | `~/.agents/boxes/workspaces` |
+| `IRIS_BOXES__IDLE_TTL_SECS` / `__REAPER_INTERVAL_SECS` | 空闲容器回收与清理间隔（都必须大于 0） | `1800` / `60` |
+| `IRIS_BOXES__NETWORK_MODE` | 容器网络模式（不能为空、禁止 `host`，只允许字母/数字/`_`/`-`/`.`） | `none` |
+| `IRIS_BOXES__READ_ONLY_ROOT` / `__SELINUX_RELABEL` | 容器根文件系统只读 / 挂载工作目录时加 SELinux `:Z`（容器不设内存/CPU/pids 配额） | `true` / `true` |
+| `IRIS_BOXES__SHELL__DEFAULT_TIMEOUT_SECS` | 前台默认超时（秒，子表 `[shell]`，0 表示不限） | `0` |
+| `IRIS_BOXES__TENANTS` | 租户授权，JSON：`{"iris":{"uids":[1000,999]}}`（租户 id 规则见下） | `{}` |
+
+`IRIS_BOXES__TENANTS` 的租户 id 按 `crates/boxes` 的规则校验：非空、首字符是 ASCII
+字母或数字、其余只允许 ASCII 字母、数字、`_` 和 `-`（拒绝 `.`、`/`、空白）。
+`uids` 非空时完全按列表校验；未列出或 `uids` 为空的租户只允许守护进程自身 uid。
+注意：boxes 自身的默认值是 `{}`，但 **省略 `[boxes.tenants]` 时
+`irisos/render-config.py` 会注入默认租户 `{<primary_user>:{"uids":[primary,infer]}}`**
+（方便 irisOS 上系统级 infer 开箱访问主用户租户）；要显式不给默认授权，写一个空
+的 `[boxes.tenants]` 表。
 
 ## irisOS 里怎么写
 
@@ -175,15 +197,24 @@ infer 默认只提供本机 Unix 域套接字入口（`http://localhost` 卡片�
 
 | 生成物 | 来源 | 谁读 |
 | --- | --- | --- |
+| `/etc/systemd/system/iris-infer.service.d/10-user-manager.conf` | `provision.sh` 写入：`After=`/`Wants=` `user@<主用户 uid>.service` | systemd PID 1 |
 | `/etc/systemd/system/iris-infer.service.d/10-config.conf` | `[provider]`、`[providers.*]`、`[infer]`（含 `[infer.http]` 与 `[infer.http.boxes]`） | `iris-infer.service` |
 | `/etc/systemd/user/iris-boxes.service.d/10-config.conf` | `[boxes]`（含 tenants） | `iris-boxes.service` |
+| `/etc/systemd/user/iris-boxes.service.d/10-tenants.conf` | 仅无 `irisos.toml` 时 `provision.sh` 兜底写入 `IRIS_BOXES__TENANTS` | `iris-boxes.service` |
 | `/etc/systemd/user/iris-skill.service.d/10-config.conf` | `[skill]` | `iris-skill.service` |
 | `/etc/systemd/user/iris-khala.service.d/10-config.conf` | `[khala]` | `iris-khala.service` |
 | `/etc/profile.d/60-iris-irish.sh` | `[irish]` | 登录 shell / `irish` |
 
 - 单元的 `Environment=` 保留模块默认值；有 `irisos.toml` 时由 `10-config.conf`
   覆盖。`IRIS_BOXES__TENANTS` 的 `uids` 与 `boxes.podman_socket` 的 `${primary_uid}`
-  按本机实际 uid 渲染；`uids` 可写数字或符号 `"root"` / `"primary"` / `"breakglass"` / `"infer"`。
+  按本机实际 uid 渲染；`uids` 可写数字（必须是 u32 范围内的非负整数）或符号
+  `"root"` / `"primary"` / `"breakglass"` / `"infer"`。
+- 渲染器在校验阶段拒绝：非法租户 id（规则同 boxes）、负数/超 u32 的 uid、命名 provider
+  名字不在 `[a-z0-9_-]+` 或含 `__`、`providers.*.api_key`、`infer.default_mcp` 的
+  `authorization` / `headers`。`[boxes.tenants]` 省略时注入默认租户
+  `{<primary_user>:{"uids":[primary,infer]}}`（与 boxes 自身默认 `{}` 不同）；
+  空表 `[boxes.tenants]` 表示 `{}`。某个服务没有任何环境变量时，它对应的
+  `10-config.conf`（或 `60-iris-irish.sh`）会被删除，清掉旧残留。
 - `provider.api_key` 不进入任何生成的 drop-in、无密钥副本或镜像；它只在本地测试
   VM 脚本和 `provision.sh --api-key-file` 中用于写入 systemd 加密凭证。同理，
   `infer.default_mcp` 里的 `authorization` / `headers` 在校验处直接拒绝。

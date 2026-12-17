@@ -26,6 +26,12 @@ rusqlite.workspace = true
 tokio-rusqlite.workspace = true
 a2a-lf.workspace = true
 a2a-client-lf.workspace = true
-rand = "0.8"
+getrandom.workspace = true
 hex.workspace = true
+# 节点套接字目录清理要取当前 euid（只删属主是自己的残留套接字）。
+rustix = { workspace = true, features = ["process"] }
+
+[dev-dependencies]
+# SIGTERM 退出测试起一个官方的假 A2A 服务端（CancelTask 挂起不回应）。
+a2a-server-lf.workspace = true
 

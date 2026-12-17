@@ -10,11 +10,11 @@
 //! 协议与传输直接用 `rmcp` 的 Streamable HTTP 服务端与 `axum`，套接字绑定复用
 //! [`core::daemon`]；这里只做 shell 执行与终端捕获的胶水。
 //!
-//! 取消：infer 目前 drop 工具 future 时上游 `rig-rmcp` 不会发
-//! `notifications/cancelled`；连接关闭后 `rmcp` 服务端最终会取消本次请求的
-//! 取消令牌（收到取消通知则立即取消）。这里监听 rmcp 的 `RequestContext` 取消
-//! 令牌，并在任何退出路径用 RAII 守卫恢复 shell 的 fd、关闭管道写端、结束
-//! 读线程，避免命令继续占着 shell 锁或把重定向 fd 留给下一次交互。
+//! 取消：客户端丢掉本机工具调用时，要么立即发 `notifications/cancelled`
+//! （`core::tool::mcp` 走 `rmcp` 的 `call_tool_once`，带 abandon-on-drop 守卫），
+//! 要么连接断开后由 `rmcp` 服务端 drain 时取消本次请求。这里监听 rmcp 的
+//! `RequestContext` 取消令牌，并在任何退出路径用 RAII 守卫恢复 shell 的 fd、关闭
+//! 管道写端、结束读线程，避免命令继续占着 shell 锁或把重定向 fd 留给下一次交互。
 
 use std::io::Read;
 use std::os::fd::AsRawFd;
@@ -62,6 +62,8 @@ pub struct HostMcp {
     socket: PathBuf,
     dir: PathBuf,
     task: JoinHandle<()>,
+    /// 只能写 stderr 之外的方式告诉用户的事（回退到私有目录）。
+    note: Option<String>,
 }
 
 /// 专用目录名的随机 token 字节数（32 位）；目录权限 0710 不能列目录，真正的
@@ -95,7 +97,8 @@ impl HostMcp {
     /// 传给 infer。共享目录（默认 `/run/iris/sockets`）下的专用子目录是
     /// `0710+setgid`：`iris-infer`（`iris-services` 组）只能按传入的具体路径
     /// 穿过并连接，不能列目录猜测路径；套接字 `0660` 与可选属组。回退目录
-    /// 收紧为目录 `0700`、套接字 `0600`，只适合同 uid 本地调试。
+    /// 收紧为目录 `0700`、套接字 `0600`，只适合同 uid 本地调试；回退时返回的
+    /// 句柄带 `note()`，调用方必须把它报给用户（跨 UID 的 infer 连不上）。
     pub async fn start(
         shell: ShellRef,
         host: &Host,
@@ -160,13 +163,15 @@ impl HostMcp {
             };
             match core::daemon::bind_unix_with(&path, attempt.options).await {
                 Ok(listener) => {
-                    if !failures.is_empty() {
-                        eprintln!(
-                            "irish：本机 MCP 套接字退回 {}（{}）",
+                    // 退回私有目录时，`iris-infer`（另一个 UID）连不上：把原因直接
+                    // 交给调用方去告诉用户，不只写 stderr。
+                    let note = (!failures.is_empty()).then(|| {
+                        format!(
+                            "本机 MCP 套接字退到 {}：只有本 uid（{uid}）能连，跨 UID 的 infer 连不上（{}）",
                             path.display(),
                             failures.join("；")
-                        );
-                    }
+                        )
+                    });
                     let handler = HostHandler::new(shell, line);
                     let task = tokio::spawn(async move {
                         if let Err(error) = serve_mcp(listener, handler).await {
@@ -177,6 +182,7 @@ impl HostMcp {
                         socket: path,
                         dir,
                         task,
+                        note,
                     });
                 }
                 Err(error) => {
@@ -192,6 +198,14 @@ impl HostMcp {
     /// 本机服务的 Unix 套接字路径。
     pub fn socket_path(&self) -> &Path {
         &self.socket
+    }
+
+    /// 需要告诉用户的回退说明：套接字只在当前 uid 可用，跨 UID 的 infer 连不上。
+    ///
+    /// 启动成功的服务也会退回私有目录，所以这不是错误，但用户必须知道：否则后面
+    /// `::` 会报成「infer 连不上 MCP」之类的错，看着像 infer 那边的问题。
+    pub fn note(&self) -> Option<&str> {
+        self.note.as_deref()
     }
 }
 
@@ -1055,10 +1069,32 @@ mod tests {
         assert_eq!(dir_mode, 0o700, "回退专用目录应为 0700");
         let socket_mode = std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777;
         assert_eq!(socket_mode, 0o600, "回退套接字应为 0600");
+        // 回退要告诉用户：这个套接字只有本 uid 能连，跨 UID 的 infer 连不上。
+        let note = mcp.note().expect("回退要有给用户的说明").to_string();
+        assert!(note.contains("只有本 uid"), "实际: {note}");
+        assert!(note.contains("跨 UID 的 infer 连不上"), "实际: {note}");
+        assert!(note.contains(&socket.display().to_string()), "实际: {note}");
         let launch_dir = launch_dir.to_path_buf();
         drop(mcp);
         assert!(!socket.exists());
         assert!(!launch_dir.exists(), "drop 时删除回退专用目录");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn 共享目录可用时不提示回退() {
+        let dir = TempDir::new("shared-ok");
+        let host = Host {
+            socket_dir: dir.0.to_string_lossy().into_owned(),
+        };
+        let mcp = HostMcp::start(test_shell().await, &host, quiet_line())
+            .await
+            .unwrap();
+        assert!(
+            mcp.socket_path().starts_with(&dir.0),
+            "共享目录可用时就用它：{}",
+            mcp.socket_path().display()
+        );
+        assert!(mcp.note().is_none(), "没回退就不该有提示");
     }
 
     #[tokio::test(flavor = "multi_thread")]

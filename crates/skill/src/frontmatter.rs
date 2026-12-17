@@ -4,7 +4,7 @@
 //! 仍然用目录名和空描述把技能服务出去；原始 frontmatter 文本会被保留，
 //! 写回时可以尽量维持原有风格。
 
-use rmcp::model::{Skill, SkillFrontmatter, SkillResources};
+use rmcp::model::{SKILL_MD, Skill, SkillFrontmatter, SkillResources};
 use serde_json::{Map, Value};
 
 use crate::model::Diagnostic;
@@ -97,7 +97,7 @@ pub fn parse_skill_md(bytes: &[u8], dir_name: &str) -> ParsedSkillMd {
                     "skill_md_not_utf8",
                     "SKILL.md 不是合法 UTF-8，已按有损文本解析",
                 )
-                .with_path("SKILL.md"),
+                .with_path(SKILL_MD),
             );
             return parsed;
         }
@@ -119,7 +119,7 @@ fn parse_text(text: &str, dir_name: &str) -> ParsedSkillMd {
                         "unclosed_frontmatter",
                         "SKILL.md 的 frontmatter 缺少结束的 ---",
                     )
-                    .with_path("SKILL.md"),
+                    .with_path(SKILL_MD),
                 );
             }
             match yaml_serde::from_str::<Value>(raw) {
@@ -130,14 +130,14 @@ fn parse_text(text: &str, dir_name: &str) -> ParsedSkillMd {
                         "frontmatter_not_mapping",
                         "SKILL.md 的 frontmatter 不是 YAML 映射",
                     )
-                    .with_path("SKILL.md"),
+                    .with_path(SKILL_MD),
                 ),
                 Err(error) => diagnostics.push(
                     Diagnostic::error(
                         "invalid_frontmatter",
                         format!("SKILL.md 的 frontmatter 不是合法 YAML: {error}"),
                     )
-                    .with_path("SKILL.md"),
+                    .with_path(SKILL_MD),
                 ),
             }
         }
@@ -147,7 +147,7 @@ fn parse_text(text: &str, dir_name: &str) -> ParsedSkillMd {
                     "missing_frontmatter",
                     "SKILL.md 缺少开头的 --- frontmatter 块",
                 )
-                .with_path("SKILL.md"),
+                .with_path(SKILL_MD),
             );
         }
     }
@@ -167,7 +167,7 @@ fn parse_text(text: &str, dir_name: &str) -> ParsedSkillMd {
                     "invalid_name",
                     format!("技能名 {raw:?} 不符合规范，已按 {normalized:?} 提供"),
                 )
-                .with_path("SKILL.md"),
+                .with_path(SKILL_MD),
             );
             normalized
         }
@@ -178,7 +178,7 @@ fn parse_text(text: &str, dir_name: &str) -> ParsedSkillMd {
                     "missing_name",
                     format!("frontmatter 缺少 name，使用目录名 {fallback:?}"),
                 )
-                .with_path("SKILL.md"),
+                .with_path(SKILL_MD),
             );
             fallback
         }
@@ -189,7 +189,7 @@ fn parse_text(text: &str, dir_name: &str) -> ParsedSkillMd {
                 "name_mismatch",
                 format!("技能名 {name:?} 与目录名 {dir_name:?} 不一致"),
             )
-            .with_path("SKILL.md"),
+            .with_path(SKILL_MD),
         );
     }
 
@@ -202,14 +202,14 @@ fn parse_text(text: &str, dir_name: &str) -> ParsedSkillMd {
                     "invalid_description",
                     "frontmatter 的 description 不是字符串",
                 )
-                .with_path("SKILL.md"),
+                .with_path(SKILL_MD),
             );
             String::new()
         }
         None => {
             diagnostics.push(
                 Diagnostic::warning("missing_description", "frontmatter 缺少 description")
-                    .with_path("SKILL.md"),
+                    .with_path(SKILL_MD),
             );
             String::new()
         }
@@ -223,7 +223,7 @@ fn parse_text(text: &str, dir_name: &str) -> ParsedSkillMd {
                     description.chars().count()
                 ),
             )
-            .with_path("SKILL.md"),
+            .with_path(SKILL_MD),
         );
     }
 
@@ -235,7 +235,7 @@ fn parse_text(text: &str, dir_name: &str) -> ParsedSkillMd {
                 "allowed_tools_not_string",
                 "allowed-tools 应为字符串，当前按宽松方式保留原值",
             )
-            .with_path("SKILL.md"),
+            .with_path(SKILL_MD),
         );
     }
     if let Some(value) = fields.get("compatibility") {
@@ -247,7 +247,7 @@ fn parse_text(text: &str, dir_name: &str) -> ParsedSkillMd {
                             "compatibility_too_long",
                             "compatibility 超过规范建议的 500 字符上限",
                         )
-                        .with_path("SKILL.md"),
+                        .with_path(SKILL_MD),
                     );
                 }
             }
@@ -256,7 +256,7 @@ fn parse_text(text: &str, dir_name: &str) -> ParsedSkillMd {
                     "compatibility_not_string",
                     "compatibility 应为字符串，当前按宽松方式保留原值",
                 )
-                .with_path("SKILL.md"),
+                .with_path(SKILL_MD),
             ),
         }
     }
@@ -277,13 +277,13 @@ fn parse_text(text: &str, dir_name: &str) -> ParsedSkillMd {
                                 non_string.join(", ")
                             ),
                         )
-                        .with_path("SKILL.md"),
+                        .with_path(SKILL_MD),
                     );
                 }
             }
             _ => diagnostics.push(
                 Diagnostic::warning("metadata_not_mapping", "metadata 应为映射")
-                    .with_path("SKILL.md"),
+                    .with_path(SKILL_MD),
             ),
         }
     }
@@ -322,7 +322,7 @@ pub fn is_valid_skill_name(name: &str) -> bool {
     if name.is_empty() {
         return false;
     }
-    let uri = format!("skill://x/{}/SKILL.md", crate::uri::encode_segment(name));
+    let uri = format!("skill://x/{}/{SKILL_MD}", crate::uri::encode_segment(name));
     let skill = Skill::new(
         uri,
         SkillFrontmatter::new(name, "x"),

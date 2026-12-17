@@ -10,6 +10,7 @@ import tempfile
 import tomllib
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 MODULE_PATH = ROOT / "irisos" / "render-config.py"
@@ -203,6 +204,288 @@ class RenderConfigTests(unittest.TestCase):
             text=True,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_租户_id_按_boxes_规则校验(self) -> None:
+        envs = RENDER.render_env(
+            {
+                "boxes": {
+                    "tenants": {
+                        "Alice_1-x": {"uids": ["root", "breakglass"]},
+                    }
+                }
+            },
+            self.uids,
+            "iris",
+        )
+        self.assertEqual(
+            envs["boxes"]["IRIS_BOXES__TENANTS"],
+            {"Alice_1-x": {"uids": [0, 1002]}},
+        )
+        for bad in ["", "-iris", "_iris", ".iris", "a.b", "a/b", "a b", "a\tb", "租户"]:
+            with self.subTest(bad=bad):
+                with self.assertRaises(RENDER.ConfigError):
+                    RENDER.render_env(
+                        {"boxes": {"tenants": {bad: {"uids": [1001]}}}},
+                        self.uids,
+                        "iris",
+                    )
+        # 省略 tenants 时的默认租户口也必须是合法租户 id。
+        with self.assertRaises(RENDER.ConfigError):
+            RENDER.render_env({"infer": {}}, self.uids, "bad user")
+
+    def test_uid_范围与符号解析(self) -> None:
+        self.assertEqual(
+            RENDER._resolve_uids(
+                ["root", "primary", "breakglass", "infer", 0, 4294967295],
+                self.uids,
+                "t",
+            ),
+            [0, 1001, 1002, 990, 0, 4294967295],
+        )
+        for bad in [-1, 4294967296, True]:
+            with self.subTest(bad=bad):
+                with self.assertRaises(RENDER.ConfigError):
+                    RENDER._resolve_uids([bad], self.uids, "t")
+        with self.assertRaises(RENDER.ConfigError):
+            RENDER.render_env({}, {**self.uids, "primary": -1}, "iris")
+
+    def test_命名_provider_名字与密钥(self) -> None:
+        envs = RENDER.render_env(
+            {
+                "providers": {
+                    "fast": {"model": "m"},
+                    "my-provider_1": {"model": "n"},
+                }
+            },
+            self.uids,
+            "iris",
+        )
+        self.assertEqual(envs["infer"]["IRIS_INFER__PROVIDERS__FAST__MODEL"], "m")
+        self.assertEqual(
+            envs["infer"]["IRIS_INFER__PROVIDERS__MY-PROVIDER_1__MODEL"], "n"
+        )
+        for bad in ["Fast", "fast.x", "fast/x", "fast__x", "", "fast x"]:
+            with self.subTest(bad=bad):
+                with self.assertRaises(RENDER.ConfigError):
+                    RENDER.render_env(
+                        {"providers": {bad: {"model": "m"}}},
+                        self.uids,
+                        "iris",
+                    )
+        with self.assertRaises(RENDER.ConfigError):
+            RENDER.render_env(
+                {"providers": {"fast": {"api_key": "sk-x"}}},
+                self.uids,
+                "iris",
+            )
+        # 顶层 provider.api_key 仍允许存在（provision 用它写加密凭证），但不会进环境变量。
+        envs = RENDER.render_env(
+            {"provider": {"model": "m", "api_key": "sk-x"}},
+            self.uids,
+            "iris",
+        )
+        self.assertEqual(envs["infer"], {"IRIS_INFER__PROVIDER__MODEL": "m"})
+
+    def test_命名_provider_密钥不会被静默剥离(self) -> None:
+        config = '[providers.fast]\nmodel = "m"\napi_key = "sk-明文令牌"\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = Path(tmp) / "irisos.toml"
+            config_path.write_text(config, encoding="utf-8")
+            out = Path(tmp) / "out.toml"
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(MODULE_PATH),
+                    "--config",
+                    str(config_path),
+                    "--strip-secrets",
+                    str(out),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(out.exists())
+            self.assertIn("api_key", result.stderr)
+            self.assertNotIn("sk-明文令牌", result.stderr)
+
+    def test_systemd_quote_引号换行回车控制字符(self) -> None:
+        self.assertEqual(RENDER._systemd_quote("a=b"), "'a=b'")
+        self.assertEqual(RENDER._systemd_quote("100%"), "'100%%'")
+        self.assertEqual(RENDER._systemd_quote("it's"), '"it\'s"')
+        self.assertEqual(RENDER._systemd_quote('a"b\\c'), "'a\"b\\c'")
+        self.assertEqual(
+            RENDER._systemd_quote("it's \"q\" \\"),
+            '"it\'s \\"q\\" \\\\"',
+        )
+        self.assertEqual(RENDER._systemd_quote("a\nb"), '"a\\nb"')
+        self.assertEqual(RENDER._systemd_quote("a\rb"), '"a\\rb"')
+        self.assertEqual(RENDER._systemd_quote("a\tb"), '"a\\tb"')
+        self.assertEqual(RENDER._systemd_quote("a\x01b"), '"a\\x01b"')
+        self.assertEqual(RENDER._systemd_quote("a\x7fb"), '"a\\x7fb"')
+        # 引号里的原始控制字符一律转义，不会留在单行 Environment= 里。
+        for value in ["a\rb", "a\nb", "a\x01b", "a\tb"]:
+            quoted = RENDER._systemd_quote(value)
+            self.assertNotIn("\r", quoted)
+            self.assertNotIn("\n", quoted)
+            self.assertNotIn("\x01", quoted)
+
+    def test_控制字符在_dropin_中被转义(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            RENDER.render_to_root(
+                {"infer": {"socket": "/tmp/a\rb\nc'\"\\d"}},
+                self.uids,
+                "iris",
+                root,
+                "irisos.toml",
+            )
+            conf = (
+                root / "etc/systemd/system/iris-infer.service.d/10-config.conf"
+            ).read_text(encoding="utf-8")
+            self.assertNotIn("\r", conf)
+            lines = conf.splitlines()
+            self.assertTrue(any("IRIS_INFER__SOCKET=" in line for line in lines))
+            self.assertIn("\\r", conf)
+            self.assertIn("\\n", conf)
+
+    def test_空_env_四个_dropin_都清理(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for rel in RENDER.DROPINS.values():
+                path = root / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("stale", encoding="utf-8")
+            profile = root / "etc/profile.d/60-iris-irish.sh"
+            profile.parent.mkdir(parents=True, exist_ok=True)
+            profile.write_text("stale", encoding="utf-8")
+            empty_envs = {"infer": {}, "boxes": {}, "skill": {}, "khala": {}, "irish": {}}
+            with mock.patch.object(RENDER, "render_env", return_value=empty_envs):
+                RENDER.render_to_root({}, self.uids, "iris", root, "irisos.toml")
+            for rel in RENDER.DROPINS.values():
+                self.assertFalse((root / rel).exists(), rel)
+            self.assertFalse(profile.exists())
+
+    def test_渲染幂等与残留清理(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            RENDER.render_to_root(self.data, self.uids, "iris", root, "irisos.toml")
+            first = {
+                p.relative_to(root).as_posix(): p.read_text(encoding="utf-8")
+                for p in root.rglob("*")
+                if p.is_file()
+            }
+            RENDER.render_to_root(self.data, self.uids, "iris", root, "irisos.toml")
+            second = {
+                p.relative_to(root).as_posix(): p.read_text(encoding="utf-8")
+                for p in root.rglob("*")
+                if p.is_file()
+            }
+            self.assertEqual(first, second)
+            # 改配置去掉 skill / khala / irish 后，旧文件被清掉；boxes 仍有默认租户。
+            RENDER.render_to_root(
+                {"infer": {"socket": "/tmp/infer.sock"}},
+                self.uids,
+                "iris",
+                root,
+                "irisos.toml",
+            )
+            self.assertFalse((root / RENDER.DROPINS["skill"]).exists())
+            self.assertFalse((root / RENDER.DROPINS["khala"]).exists())
+            self.assertFalse((root / "etc/profile.d/60-iris-irish.sh").exists())
+            self.assertTrue((root / RENDER.DROPINS["infer"]).exists())
+            self.assertTrue((root / RENDER.DROPINS["boxes"]).exists())
+
+    def test_显式空_tenants_不注入默认(self) -> None:
+        envs = RENDER.render_env({"boxes": {"tenants": {}}}, self.uids, "iris")
+        self.assertEqual(envs["boxes"]["IRIS_BOXES__TENANTS"], {})
+
+    def test_check_失败路径与不写根(self) -> None:
+        cases = [
+            ("not toml = [\n", "TOML"),
+            ("[infer]\nnot_a_field = 1\n", "未知字段"),
+            ('[boxes.tenants."a.b"]\nuids = [1]\n', "租户"),
+            ("[boxes.tenants.iris]\nuids = [-1]\n", "uid"),
+            ('[providers.Fast]\nmodel = "m"\n', "providers"),
+            ('[providers.fast]\napi_key = "sk-x"\n', "api_key"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "root"
+            root.mkdir()
+            for index, (text, needle) in enumerate(cases):
+                with self.subTest(text=text):
+                    config_path = base / f"bad-{index}.toml"
+                    config_path.write_text(text, encoding="utf-8")
+                    result = subprocess.run(
+                        [
+                            sys.executable,
+                            str(MODULE_PATH),
+                            "--config",
+                            str(config_path),
+                            "--check",
+                            "--root",
+                            str(root),
+                        ],
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(needle, result.stderr)
+                    self.assertNotIn("sk-x", result.stderr)
+                    self.assertEqual(list(root.rglob("*")), [])
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(MODULE_PATH),
+                    "--config",
+                    str(EXAMPLE),
+                    "--check",
+                    "--primary-uid=-1",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("uid", result.stderr)
+
+    def test_strip_secrets_命令行往返与幂等(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "clean.toml"
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(MODULE_PATH),
+                    "--config",
+                    str(EXAMPLE),
+                    "--strip-secrets",
+                    str(out),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            text = out.read_text(encoding="utf-8")
+            self.assertNotIn("sk-请替换", text)
+            again = tomllib.loads(text)
+            self.assertNotIn("api_key", again)
+            self.assertNotIn("api_key", again.get("provider", {}))
+            RENDER.render_env(again, self.uids, "iris")
+            out2 = Path(tmp) / "clean2.toml"
+            result2 = subprocess.run(
+                [
+                    sys.executable,
+                    str(MODULE_PATH),
+                    "--config",
+                    str(out),
+                    "--strip-secrets",
+                    str(out2),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result2.returncode, 0, result2.stderr)
+            self.assertEqual(text, out2.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

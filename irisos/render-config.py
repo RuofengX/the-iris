@@ -15,6 +15,8 @@ IRIS_<CRATE>__<KEY> 环境变量，不读服务代码里的默认值。用法：
   etc/systemd/user/iris-khala.service.d/10-config.conf
   etc/profile.d/60-iris-irish.sh
 
+某个服务没有任何环境变量时，它对应的 drop-in / profile 文件会被删掉（清理旧残留）。
+
 还有两个辅助模式：
   --strip-secrets OUT   删掉 api_key 后写出一份可烤进镜像的 TOML；
                         镜像、staging、命令行里都不出现密钥。
@@ -23,8 +25,17 @@ IRIS_<CRATE>__<KEY> 环境变量，不读服务代码里的默认值。用法：
   --check               只校验并渲染到临时目录，不写 --root。
 
 uid 列表里可以写数字，也可以写符号 "root"/"primary"/"breakglass"/"infer"，
-由上面三个 --*-uid（root 恒为 0）解析成实际 uid；这样 TOML 不用写死不同
-机器各不相同的大 uid。
+由上面三个 --*-uid（root 恒为 0）解析成实际 uid；uid 必须是 u32 范围内的非负整数。
+这样 TOML 不用写死不同机器各不相同的大 uid。
+
+校验规则（渲染与 --strip-secrets 共用）：
+- 租户 id 与 crates/boxes 的 validate_tenant 一致：非空、首字符 ASCII 字母或
+  数字、其余只允许 ASCII 字母、数字、`_` 与 `-`（拒绝 `.`、`/`、空白）；
+- `providers.<name>` 的名字只能是 `[a-z0-9_-]+` 且不含 `__`（运行期 figment 会把
+  名字转小写，所以模型引用必须写小写，例如 `fast/模型名`，不能写 `Fast/模型名`）；
+- `provider.api_key` 只接受顶层单 provider（供 provision 写 systemd 加密凭证）；
+  `providers.*.api_key` 直接报错（多 provider 多密钥未实现）；
+- `infer.default_mcp` 里的 `authorization`/`headers` 直接报错（见 --strip-secrets）。
 """
 
 from __future__ import annotations
@@ -32,6 +43,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shlex
 import sys
 import tempfile
@@ -50,7 +62,11 @@ PROVIDER_KEYS = {
     "api_key_file": "API_KEY_FILE",
     "timeout_secs": "TIMEOUT_SECS",
 }
+# 顶层 provider 的 api_key 允许存在，只用于 provision.sh 写加密凭证；
+# 渲染与 --strip-secrets 都不会把它写进 drop-in 或镜像。
 PROVIDER_IGNORED = {"api_key"}
+PROVIDER_NAME = re.compile(r"[a-z0-9_-]+")
+U32_MAX = 0xFFFFFFFF
 
 INFER_KEYS = {
     "socket": "SOCKET",
@@ -143,6 +159,14 @@ def _env_value(value):
     raise ConfigError(f"不支持的配置值类型：{type(value).__name__}")
 
 
+def _check_uid(value, field):
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ConfigError(f"{field} 必须是整数 uid，实际是 {value!r}")
+    if value < 0 or value > U32_MAX:
+        raise ConfigError(f"{field} 的 uid {value} 超出范围（必须是 0..={U32_MAX}）")
+    return value
+
+
 def _resolve_uids(value, uid_map, field):
     if not isinstance(value, list):
         raise ConfigError(f"{field} 必须是 uid 数组")
@@ -151,9 +175,9 @@ def _resolve_uids(value, uid_map, field):
         if isinstance(item, bool):
             raise ConfigError(f"{field} 里的 uid 不能是布尔")
         if isinstance(item, int):
-            out.append(item)
+            out.append(_check_uid(item, field))
         elif isinstance(item, str) and item in uid_map:
-            out.append(uid_map[item])
+            out.append(_check_uid(uid_map[item], f"{field} 的符号 {item}"))
         else:
             names = "、".join(sorted(uid_map))
             raise ConfigError(
@@ -162,9 +186,33 @@ def _resolve_uids(value, uid_map, field):
     return out
 
 
-def _provider_env(provider, prefix, path):
+def _validate_tenant(tenant, path):
+    """按 crates/boxes 的租户规则校验（ASCII 字母数字、_、-，首字符字母数字）。"""
+    if not isinstance(tenant, str) or not tenant:
+        raise ConfigError(f"{path} 的租户 id 不能为空")
+    if not (tenant[0].isascii() and tenant[0].isalnum()):
+        raise ConfigError(
+            f"{path} 的租户 id {tenant!r} 不合法：首字符必须是 ASCII 字母或数字"
+        )
+    for ch in tenant[1:]:
+        if not (ch.isascii() and (ch.isalnum() or ch in "_-")):
+            raise ConfigError(
+                f"{path} 的租户 id {tenant!r} 不合法：含非法字符 {ch!r}"
+                "（只允许 ASCII 字母、数字、下划线和连字符）"
+            )
+
+
+def _provider_env(provider, prefix, path, allow_api_key):
     _expect_table(provider, path)
-    _check_unknown(provider, PROVIDER_KEYS, path, PROVIDER_IGNORED)
+    if "api_key" in provider and not allow_api_key:
+        raise ConfigError(
+            f"{path}.api_key 不支持：多 provider 多密钥尚未实现"
+            "（只有顶层 [provider].api_key 用于 provision 写 systemd 加密凭证；"
+            "命名 provider 的密钥请用 api_key_file / api_key_env）"
+        )
+    _check_unknown(
+        provider, PROVIDER_KEYS, path, PROVIDER_IGNORED if allow_api_key else ()
+    )
     env = {}
     for key, env_key in PROVIDER_KEYS.items():
         if key in provider:
@@ -175,19 +223,28 @@ def _provider_env(provider, prefix, path):
 def render_env(data, uid_map, primary_user):
     """把解析后的 TOML 数据翻译成各单元的环境变量映射。"""
     _expect_table(data, "根")
+    for symbol, uid in uid_map.items():
+        _check_uid(uid, f"uid_map[{symbol}]")
     allowed_top = {"provider", "providers", "infer", "irish", "boxes", "skill", "khala", "api_key"}
     _check_unknown(data, allowed_top, "根")
     envs = {"infer": {}, "boxes": {}, "skill": {}, "khala": {}, "irish": {}}
 
     if "provider" in data:
-        envs["infer"].update(_provider_env(data["provider"], "IRIS_INFER__PROVIDER", "provider"))
+        envs["infer"].update(
+            _provider_env(data["provider"], "IRIS_INFER__PROVIDER", "provider", True)
+        )
     if "providers" in data:
         providers = _expect_table(data["providers"], "providers")
         for name, provider in providers.items():
-            if not name or any(ch in name for ch in ".__"):
-                raise ConfigError(f"providers 名字不合法：{name!r}")
+            if not PROVIDER_NAME.fullmatch(name) or "__" in name:
+                raise ConfigError(
+                    f"providers 名字不合法：{name!r}（只允许小写 ASCII 字母、数字、_ 和 -，"
+                    "且不能包含 __；运行期会把名字转小写，模型引用写小写如 fast/模型名）"
+                )
             prefix = f"IRIS_INFER__PROVIDERS__{name.upper()}"
-            envs["infer"].update(_provider_env(provider, prefix, f"providers.{name}"))
+            envs["infer"].update(
+                _provider_env(provider, prefix, f"providers.{name}", False)
+            )
 
     if "infer" in data:
         infer = _expect_table(data["infer"], "infer")
@@ -280,6 +337,7 @@ def render_env(data, uid_map, primary_user):
         tenants = _expect_table(boxes["tenants"], "boxes.tenants")
         clean = {}
         for tenant, item in tenants.items():
+            _validate_tenant(tenant, f"boxes.tenants.{tenant}")
             path = f"boxes.tenants.{tenant}"
             item = _expect_table(item, path)
             _check_unknown(item, {"uids"}, path)
@@ -289,6 +347,9 @@ def render_env(data, uid_map, primary_user):
             clean[tenant] = tenant_item
         envs["boxes"]["IRIS_BOXES__TENANTS"] = clean
     else:
+        # 渲染器默认：省略 [boxes.tenants] 时给主用户一个租户，允许主用户与
+        # iris-infer 访问（boxes 自身默认是 {}，只允许守护进程自身 uid）。
+        _validate_tenant(primary_user, "--primary-user")
         envs["boxes"]["IRIS_BOXES__TENANTS"] = {
             primary_user: {"uids": [uid_map["primary"], uid_map["infer"]]}
         }
@@ -337,10 +398,28 @@ DROPINS = {
 def _systemd_quote(value):
     # systemd 会对 Environment= 做说明符展开（%d、%i 等），字面 % 要写成 %%。
     value = str(value).replace("%", "%%")
-    if "'" not in value and "\n" not in value:
+    has_control = any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+    if "'" not in value and not has_control:
         return f"'{value}'"
-    escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
-    return f'"{escaped}"'
+    # 含单引号或 C0 控制字符时用双引号，并按 systemd 的 C 风格转义写回；
+    # 原始 \r / \n / \t / NUL 等不能直接留在 Environment= 行里。
+    escaped = []
+    for ch in value:
+        if ch == "\\":
+            escaped.append("\\\\")
+        elif ch == '"':
+            escaped.append('\\"')
+        elif ch == "\n":
+            escaped.append("\\n")
+        elif ch == "\r":
+            escaped.append("\\r")
+        elif ch == "\t":
+            escaped.append("\\t")
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+            escaped.append(f"\\x{ord(ch):02x}")
+        else:
+            escaped.append(ch)
+    return '"' + "".join(escaped) + '"'
 
 
 def _write_dropin(path, env, source):
@@ -373,7 +452,8 @@ def render_to_root(data, uid_map, primary_user, root, source):
     envs = render_env(data, uid_map, primary_user)
     for name, rel in DROPINS.items():
         env = envs[name]
-        if name in ("skill", "khala") and not env:
+        if not env:
+            # 空配置不写只含 [Service] 的空 drop-in，并清掉同名的旧残留。
             (root / rel).unlink(missing_ok=True)
             continue
         _write_dropin(root / rel, env, source)
@@ -390,10 +470,12 @@ def load_config(path):
 
 
 def strip_secrets(data):
-    """返回不带 api_key 的副本。
+    """返回不带顶层 api_key 的副本。
 
-    default_mcp 的 authorization/headers 在 render_env 的校验处直接拒绝，
-    所以通过校验的配置里没有其它字面凭据。
+    只剥离根级与 `provider.api_key`（唯一被 provision 使用的密钥字段）；
+    `providers.*.api_key` 不受支持，保留下来交给 render_env 明确报错，避免
+    静默删掉后让用户以为密钥已经生效。default_mcp 的 authorization/headers
+    同样在 render_env 的校验处直接拒绝，所以通过校验的配置里没有其它字面凭据。
     """
     import copy
 
@@ -401,10 +483,6 @@ def strip_secrets(data):
     clean.pop("api_key", None)
     if isinstance(clean.get("provider"), dict):
         clean["provider"].pop("api_key", None)
-    if isinstance(clean.get("providers"), dict):
-        for provider in clean["providers"].values():
-            if isinstance(provider, dict):
-                provider.pop("api_key", None)
     return clean
 
 
@@ -487,7 +565,7 @@ def main(argv=None):
         data = load_config(args.config)
         if args.strip_secrets:
             clean = strip_secrets(data)
-            # 先校验再写，避免把坏配置带进镜像。
+            # 先校验再写，避免把坏配置带进镜像。providers.*.api_key 会在这里报错。
             render_env(
                 clean,
                 {

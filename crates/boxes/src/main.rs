@@ -54,18 +54,22 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 PodmanBackend::connect(config.podman_socket(), config.podman_timeout_secs).await?,
             );
             let service = Arc::new(Service::new(config.clone(), backend)?);
-            let report = service.reconcile().await?;
-            eprintln!(
-                "boxes 启动对账完成：接管 {} 个容器，清理 {} 个孤儿容器",
-                report.adopted, report.removed
-            );
 
+            // 先绑定 Unix 套接字（活着的监听会报 AlreadyRunning，天然就是单实例锁），
+            // 再做启动对账；否则第二个实例会先把正在运行实例的容器当孤儿删掉，
+            // 然后自己才在绑定时失败。
             let socket = config.socket_path();
             let options = daemon::SocketOptions {
                 mode: 0o660,
                 group: None,
             };
             let listener = daemon::bind_unix_with(&socket, options).await?;
+
+            let report = service.reconcile().await?;
+            eprintln!(
+                "boxes 启动对账完成：接管 {} 个容器，清理 {} 个孤儿容器，{} 个清理失败（保留待下次）",
+                report.adopted, report.removed, report.failed
+            );
 
             let reaper = tokio::spawn({
                 let service = Arc::clone(&service);

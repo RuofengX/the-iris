@@ -18,11 +18,14 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
-use ::a2a::{A2AError, AgentCard, Message, Part, Role, StreamResponse, TaskState, TaskStatus};
+use ::a2a::{
+    A2AError, AgentCard, Message, Part, Role, StreamResponse, TaskArtifactUpdateEvent, TaskState,
+    TaskStatus,
+};
 use a2a_client::{A2AClient, Transport};
 use core::Cancel;
 use core::a2a::{Assembly, Call, client_from_card_over_socket, parts_text};
-use core::protocol::META_MCP;
+use core::protocol::{ARTIFACT_REASONING, META_MCP};
 use core::tool::McpConfig;
 use thiserror::Error;
 
@@ -57,12 +60,14 @@ pub enum ChatError {
 /// 流式更新。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Update {
-    /// 回答文本增量。
+    /// 回答文本的新增片段（追加）。
     Text(String),
     /// 用整段文本替掉当前显示的内容（服务端重发 artifact 或收尾时定稿）。
     Replace(String),
-    /// 思考文本（`reasoning` artifact 的当前整段内容，不算答案正文）。
+    /// 思考文本的新增片段（追加）。
     Reasoning(String),
+    /// 用整段文字替掉当前思考内容（服务端重发思考 artifact）。
+    ReplaceReasoning(String),
     /// 服务端正在干活的状态说明。
     Progress(String),
 }
@@ -107,7 +112,7 @@ struct Session {
     client: Arc<A2AClient<Box<dyn Transport>>>,
     /// 卡片是否支持流式；不支持就退回 `SendMessage` 加 `GetTask` 轮询。
     streaming: bool,
-    /// 当前对话的 A2A 上下文；服务端给了才存。
+    /// 当前对话的 A2A 上下文；服务端给了才存，没给时保留上一次的。
     context_id: Option<String>,
     /// 非终态任务，下一句带 `task_id` 续接。
     task_id: Option<String>,
@@ -148,7 +153,8 @@ impl Chat {
     /// 问一句，并把本轮 MCP 配置写进 A2A 请求 metadata 的 `iris.mcp`。
     ///
     /// 取消只置位 `cancel`；流在 `select!` 里收手后向远端发 `CancelTask`。
-    /// 上下文在成功后记入会话，下一句接着聊；会话续接语义与 MCP 配置无关。
+    /// 上下文在成功后记入会话，下一句接着聊；服务端没给 `contextId` 时保留上一次的
+    /// 会话上下文，不把它清掉。
     pub async fn ask_with_mcp<F>(
         &mut self,
         guide: Guide,
@@ -176,13 +182,9 @@ impl Chat {
         let reply = core::a2a::call(&client, call, |event| emitter.apply(event))
             .await
             .map_err(call_error)?;
+        // 收尾对齐：流里少发的内容在这里补齐（已在流里发过的不重复发）。
+        emitter.finish(&reply);
         let text = reply.text();
-        if reply.reasoning != emitter.emitted_reasoning {
-            (emitter.on)(Update::Reasoning(reply.reasoning.clone()));
-        }
-        if text != emitter.emitted {
-            (emitter.on)(Update::Replace(text.clone()));
-        }
         let turn = Turn {
             text,
             reasoning: reply.reasoning,
@@ -190,10 +192,21 @@ impl Chat {
             context_id: reply.context_id,
             task_id: reply.task_id,
         };
-        session.context_id = turn.context_id.clone();
-        session.task_id = turn.continuation();
+        // 服务端没给 contextId（极少见）时保留上一次的会话上下文，不要清掉。
+        remember_turn(&mut session.context_id, &mut session.task_id, &turn);
         Ok(turn)
     }
+}
+
+/// 把一轮的结果记进会话。
+///
+/// `contextId` 只在服务端给了才覆盖：没给时保留上一次的会话，不把本地上下文清掉。
+/// 任务续接同理，只有服务端还要更多输入时才记 `taskId`。
+fn remember_turn(context_id: &mut Option<String>, task_id: &mut Option<String>, turn: &Turn) {
+    if let Some(next) = turn.context_id.clone() {
+        *context_id = Some(next);
+    }
+    *task_id = turn.continuation();
 }
 
 /// 从 infer 的本机 UDS 取卡片并建立客户端；infer 不做鉴权、不监听网络。
@@ -292,8 +305,11 @@ fn call_error(error: core::a2a::CallError) -> ChatError {
 
 /// 把调用助手交出来的事件折成界面增量，并记住已经发出去的内容。
 ///
-/// 事件累积用 [`Assembly`]：artifact 合并、答案取舍与思考分离都和
-/// [`core::a2a::call`] 的最终回答同一套规则；这里只把它折成界面增量。
+/// 事件累积用 [`Assembly`]（只在非流式路径用）：artifact 合并、答案取舍与思考
+/// 分离都和 [`core::a2a::call`] 的最终回答同一套规则；这里只把它折成界面增量。
+///
+/// 流式路径不重算整段：服务端的分片本来就是增量，直接发新增的部分，每来一个分片
+/// 不再把已收到的全部文本重新拼一遍（那是 O(n²)）。
 struct Emitter<'a, F> {
     on: &'a mut F,
     /// 卡片支持流式：内容来自增量事件。
@@ -328,11 +344,56 @@ impl<F: FnMut(Update)> Emitter<'_, F> {
                     return;
                 }
             }
-            StreamResponse::StatusUpdate(update) => self.progress(&update.status),
+            // 流式路径：状态事件只当进度，分片直接当增量发，都不问 Assembly 要整段。
+            StreamResponse::StatusUpdate(update) => {
+                self.progress(&update.status);
+                if self.streaming {
+                    return;
+                }
+            }
+            StreamResponse::ArtifactUpdate(update) if self.streaming => {
+                self.chunk(update);
+                return;
+            }
             _ => {}
         }
         self.assembly.apply(event);
         self.emit();
+    }
+
+    /// 收尾对齐：最终结果比流里发出去的多一截时补发差额。
+    ///
+    /// 流式路径里本结构忽略了任务快照，所以服务端只把内容放在快照里时，最终结果
+    /// 会比发出的多；已经发过的部分不重复发。
+    fn finish(&mut self, reply: &core::a2a::Reply) {
+        let text = reply.text();
+        if text != self.emitted {
+            match text.strip_prefix(self.emitted.as_str()) {
+                Some(suffix) => {
+                    let suffix = suffix.to_string();
+                    if !suffix.is_empty() {
+                        (self.on)(Update::Text(suffix));
+                    }
+                }
+                None => (self.on)(Update::Replace(text.clone())),
+            }
+            self.emitted = text;
+        }
+        if reply.reasoning != self.emitted_reasoning {
+            match reply
+                .reasoning
+                .strip_prefix(self.emitted_reasoning.as_str())
+            {
+                Some(suffix) => {
+                    let suffix = suffix.to_string();
+                    if !suffix.is_empty() {
+                        (self.on)(Update::Reasoning(suffix));
+                    }
+                }
+                None => (self.on)(Update::ReplaceReasoning(reply.reasoning.clone())),
+            }
+            self.emitted_reasoning.clone_from(&reply.reasoning);
+        }
     }
 
     /// 工作态的消息当进度；其它状态的消息进最终文本（由 [`Assembly`] 给出）。
@@ -349,27 +410,78 @@ impl<F: FnMut(Update)> Emitter<'_, F> {
         }
     }
 
+    /// 流式路径的一片 artifact：思考进思考通道，其余进回答。
+    fn chunk(&mut self, update: &TaskArtifactUpdateEvent) {
+        let text = parts_text(&update.artifact.parts);
+        if text.is_empty() {
+            return;
+        }
+        let append = update.append.unwrap_or(false);
+        if update.artifact.artifact_id == ARTIFACT_REASONING {
+            if append {
+                self.add_reasoning(&text);
+            } else {
+                self.set_reasoning(text);
+            }
+        } else if append {
+            self.add_text(&text);
+        } else {
+            self.set_text(text);
+        }
+    }
+
     /// 把当前文本与已发出的对比：思考走独立的 [`Update::Reasoning`]，
     /// 回答走增量或整段替换。
     fn emit(&mut self) {
         let reply = self.assembly.current();
-        let current = reply.text();
-        if reply.reasoning != self.emitted_reasoning {
-            (self.on)(Update::Reasoning(reply.reasoning.clone()));
-            self.emitted_reasoning = reply.reasoning;
-        }
-        if current == self.emitted {
+        self.set_text(reply.text());
+        self.set_reasoning(reply.reasoning);
+    }
+
+    /// 回答文本新增一段（追加）。
+    fn add_text(&mut self, delta: &str) {
+        (self.on)(Update::Text(delta.to_string()));
+        self.emitted.push_str(delta);
+    }
+
+    /// 回答文本整段更新：是已发内容的延伸就只发差额，否则整段替掉。
+    fn set_text(&mut self, text: String) {
+        if text == self.emitted {
             return;
         }
-        match current.strip_prefix(&self.emitted) {
-            Some(delta) => {
-                if !delta.is_empty() {
-                    (self.on)(Update::Text(delta.to_string()));
+        match text.strip_prefix(self.emitted.as_str()) {
+            Some(suffix) => {
+                let suffix = suffix.to_string();
+                if !suffix.is_empty() {
+                    (self.on)(Update::Text(suffix));
                 }
             }
-            None => (self.on)(Update::Replace(current.clone())),
+            None => (self.on)(Update::Replace(text.clone())),
         }
-        self.emitted = current;
+        self.emitted = text;
+    }
+
+    /// 思考文本新增一段（追加）。
+    fn add_reasoning(&mut self, delta: &str) {
+        (self.on)(Update::Reasoning(delta.to_string()));
+        self.emitted_reasoning.push_str(delta);
+    }
+
+    /// 思考文本整段更新：是已发内容的延伸就只发差额，否则整段替掉。
+    fn set_reasoning(&mut self, text: String) {
+        if text == self.emitted_reasoning {
+            return;
+        }
+        match text.strip_prefix(self.emitted_reasoning.as_str()) {
+            Some(suffix) => {
+                let suffix = suffix.to_string();
+                if !suffix.is_empty() {
+                    (self.on)(Update::Reasoning(suffix));
+                }
+            }
+            None => (self.on)(Update::ReplaceReasoning(text.clone())),
+        }
+        self.emitted_reasoning = text;
     }
 }
 
@@ -860,12 +972,16 @@ mod tests {
         assert_eq!(turn.text, "答案");
         assert_eq!(turn.reasoning, "先想一下，再想一下");
         assert_eq!(texts(&updates), ["答案"]);
-        assert!(
-            updates.iter().any(
-                |update| matches!(update, Update::Reasoning(text) if text == "先想一下，再想一下")
-            ),
-            "思考应走 Reasoning 更新：{updates:?}"
-        );
+        // 思考走增量通道：片段拼起来就是整段，不每个事件重发整段。
+        let reasoning: String = updates
+            .iter()
+            .filter_map(|update| match update {
+                Update::Reasoning(delta) => Some(delta.as_str()),
+                Update::ReplaceReasoning(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reasoning, "先想一下，再想一下", "实际: {updates:?}");
         handle.abort();
     }
 
@@ -1245,5 +1361,80 @@ mod tests {
         let error = sandbox_mcp(&boxes).unwrap_err().to_string();
         assert!(error.contains("IRIS_IRISH__BOXES__SOCKET"), "实际: {error}");
         assert!(error.contains("iris-boxes"), "实际: {error}");
+    }
+
+    #[test]
+    fn 服务端不给_context_id_时保留上一次的会话上下文() {
+        let mut context_id = Some("ctx-1".to_string());
+        let mut task_id = Some("task-1".to_string());
+        let turn = Turn {
+            text: "好".to_string(),
+            reasoning: String::new(),
+            state: Some(TaskState::Completed),
+            context_id: None,
+            task_id: Some("task-2".to_string()),
+        };
+        remember_turn(&mut context_id, &mut task_id, &turn);
+        assert_eq!(
+            context_id.as_deref(),
+            Some("ctx-1"),
+            "缺 contextId 不该把本地会话清掉"
+        );
+        assert_eq!(task_id, None, "已完成的任务不再续接");
+
+        let turn = Turn {
+            context_id: Some("ctx-2".to_string()),
+            ..turn
+        };
+        remember_turn(&mut context_id, &mut task_id, &turn);
+        assert_eq!(context_id.as_deref(), Some("ctx-2"));
+    }
+
+    /// 流式路径每来一片就发新增的部分，不重发整段（C-17）。
+    #[test]
+    fn 分片按增量发出不重发整段() {
+        let mut emitter_updates = Vec::new();
+        {
+            let mut on = |update| emitter_updates.push(update);
+            let mut emitter = Emitter::new(true, &mut on);
+            let events = vec![
+                artifact_event("t", "c", "一", false),
+                artifact_event("t", "c", "二", true),
+                artifact_event("t", "c", "三", true),
+            ];
+            for event in &events {
+                emitter.apply(event);
+            }
+            // 收尾与流里发的一致：不再补发。
+            let reply = core::a2a::Reply {
+                parts: vec![Part::text("一二三")],
+                ..Default::default()
+            };
+            emitter.finish(&reply);
+        }
+        assert_eq!(
+            emitter_updates,
+            vec![
+                Update::Text("一".to_string()),
+                Update::Text("二".to_string()),
+                Update::Text("三".to_string()),
+            ]
+        );
+
+        // 服务端整段重发时改成替换，不让旧内容留在屏幕上。
+        let mut replaced = Vec::new();
+        {
+            let mut on = |update| replaced.push(update);
+            let mut emitter = Emitter::new(true, &mut on);
+            emitter.apply(&artifact_event("t", "c", "半截", false));
+            emitter.apply(&artifact_event("t", "c", "另一段", false));
+        }
+        assert_eq!(
+            replaced,
+            vec![
+                Update::Text("半截".to_string()),
+                Update::Replace("另一段".to_string()),
+            ]
+        );
     }
 }

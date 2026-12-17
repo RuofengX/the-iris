@@ -13,6 +13,11 @@
 //!
 //! 没设的键用本文件里的默认值，不认识的变量忽略；没有配置文件，也不生成默认
 //! 配置文件。变量表见 `docs/design/config.md`。
+//!
+//! 安全边界：infer 不限制调用方按请求提供的 MCP 服务的 host（不设白名单），
+//! 所以能连上任一入口的调用方就等同于 `iris-infer` 进程，包括以它的身份出网与
+//! 带任意请求头。入口的套接字权限与（对外 HTTP 的）Bearer token 是唯一的边界，
+//! 详见 [`crate::server`] 模块文档。
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -37,6 +42,8 @@ pub struct Config {
     /// 命名的模型提供方。模型引用写 `名称/模型` 时查这里。
     pub providers: BTreeMap<String, Provider>,
     /// 监听的 Unix 域套接字路径；infer 只提供本机 UDS 入口。
+    ///
+    /// 空串（或只有空白）回退到 [`DEFAULT_SOCKET`]：本机入口没有关掉的写法。
     pub socket: String,
     /// 会话存储的 SQLite 库。`~` 展开成家目录。
     pub db: String,
@@ -156,6 +163,9 @@ impl Config {
     }
 
     /// 本机 Unix 套接字路径，展开 `~`。
+    ///
+    /// `IRIS_INFER__SOCKET` 为空串时用 [`DEFAULT_SOCKET`]：空串不等于关掉本机
+    /// 入口，只是回到默认路径。
     pub fn socket_path(&self) -> PathBuf {
         let raw = self.socket.trim();
         let raw = if raw.is_empty() { DEFAULT_SOCKET } else { raw };

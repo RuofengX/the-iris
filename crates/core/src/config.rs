@@ -104,6 +104,9 @@ pub struct Provider {
     /// 只有调用方显式配了非零值才接在模型请求的 HTTP 客户端上（见
     /// [`build_model`]）：连接不超过这么久，两次收到数据之间也不超过这么久。
     /// 不用总时长上限，否则还在持续输出的流式回复会被从中截断。
+    ///
+    /// `0` 与不设置同义，都表示不设上限；解析后统一由
+    /// [`Provider::request_timeout`] 归一化成 `None`。
     pub timeout_secs: u64,
 }
 
@@ -120,6 +123,11 @@ impl Default for Provider {
 }
 
 impl Provider {
+    /// 生效的请求超时；`timeout_secs` 为 `0` 表示不设上限，归一化成 `None`。
+    pub fn request_timeout(&self) -> Option<Duration> {
+        (self.timeout_secs > 0).then(|| Duration::from_secs(self.timeout_secs))
+    }
+
     /// 生效的密钥。
     ///
     /// 优先级从高到低，空内容或读不到的文件自动跳过：
@@ -340,8 +348,7 @@ pub fn build_model(
     }
     // 超时只卡连接与两次数据之间的间隔，不设总时长：推理走流式，
     // 还在持续出块的回答不该被截断。
-    let timeout = Duration::from_secs(resolved.config.timeout_secs);
-    let client = match timed_http(timeout) {
+    let client = match resolved.config.request_timeout().and_then(timed_http) {
         Some(http) => openai.connect(http),
         // 0 表示不限；系统 CA 证书加载不了时也退回 rig 的共享客户端：
         // 共享客户端会退回内置根证书，宁可没有超时，也不要连不上模型。
@@ -367,15 +374,22 @@ fn unknown_provider(providers: &BTreeMap<String, Provider>, name: &str) -> Model
 ///
 /// `timeout` 为 0 表示不限，返回 `None`；也返回 `None` 表示客户端建不出来
 /// （例如宿主没有可用的系统 CA 证书），调用方该退回 rig 的共享客户端。
+/// 建不出来时往 stderr 写一行，不静默吞掉原因。
 fn timed_http(timeout: Duration) -> Option<rig_reqwest::ReqwestClient> {
     if timeout.is_zero() {
         return None;
     }
-    let client = rig_reqwest::reqwest::Client::builder()
+    let client = match rig_reqwest::reqwest::Client::builder()
         .connect_timeout(timeout)
         .read_timeout(timeout)
         .build()
-        .ok()?;
+    {
+        Ok(client) => client,
+        Err(error) => {
+            eprintln!("构造带超时的模型 HTTP 客户端失败，退回 rig 共享客户端：{error}");
+            return None;
+        }
+    };
     Some(rig_reqwest::ReqwestClient::from(client))
 }
 
@@ -685,6 +699,20 @@ mod tests {
         if let Err(error) = built {
             panic!("构造失败: {error}");
         }
+    }
+
+    #[test]
+    fn 超时零表示不设上限() {
+        assert_eq!(Provider::default().timeout_secs, 0);
+        assert_eq!(Provider::default().request_timeout(), None);
+        let capped = Provider {
+            timeout_secs: 5,
+            ..Provider::default()
+        };
+        assert_eq!(capped.request_timeout(), Some(Duration::from_secs(5)));
+
+        // 0 不建带超时的客户端（客户端构造失败时也返回 None，所以只断言零）。
+        assert!(timed_http(Duration::from_secs(0)).is_none());
     }
 
     #[test]

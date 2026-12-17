@@ -14,7 +14,7 @@ crates/
   boxes/   rootless Podman 沙盒 MCP 服务（原 agentbox）
 ```
 
-- `infer`、`irish`、`khala` 共同依赖 `core`；`skill` 与 `boxes` 独立，直接用 `rmcp`。
+- 各服务都依赖 `core`（公用配置解析、安全文件、MCP 客户端与模型构造）；`skill` 与 `boxes` 另外直接用 `rmcp` 提供自己的 MCP 服务端。
   `irish` 与 `khala` 互不依赖。
 - `irish` 是交互 shell，AI 聊天经 A2A 调 `infer`，不持有模型密钥；节点推理也由
   `khala` 经 A2A 交给 `infer`。`infer` 是纯推理服务：智能体配置不挂固定 MCP，
@@ -23,7 +23,9 @@ crates/
   `infer` 不设 MCP 白名单或形状限制，但只接受 HTTP MCP，不接受 stdio 子进程。
   `infer` 默认只监听本机 UDS、免鉴权；`IRIS_INFER__HTTP__LISTEN` 非空时另开对外 HTTP
   入口（默认关闭，除 `/healthz` 外要 Bearer token），卡片存在 SQLite 的 `cards_db` 里，
-  可经 HTTP `/cards` 运行时增删改查（`IRIS_INFER__AGENTS` 只是种子）。
+  可经 HTTP `/cards` 运行时增删改查（`IRIS_INFER__AGENTS` 只是种子）。本机 UDS 按连接方
+  uid 分主体、对外入口按 token 摘要分主体，不同主体各有会话空间；能连上 infer 任一入口
+  就等于能以 `iris-infer` 身份出网并带任意请求头，套接字权限与 token 是唯一边界。
   各本机服务（boxes、skill、khala、irish 本机 shell）都在自己的 UDS 上提供 Streamable HTTP MCP。
 - 不设步数、回合数、深度、上下文窗口、token 预算、单任务超时之类硬上限，只做取消
   （`CancelTask`）。
@@ -54,8 +56,10 @@ crates/
 
 ```sh
 nix develop
-cargo build
-cargo test
+# 需要从网上下载 crates 时才指定代理（环境里已有 http_proxy 时自动沿用）：
+# NIX_ENV_PROXY=http://127.0.0.1:7890 nix develop
+cargo build --locked
+cargo test --locked
 
 cargo run -p infer --bin infer -- serve
 cargo run -p khala --bin khala -- serve
@@ -68,17 +72,20 @@ cargo run -p boxes --bin boxes -- serve
 
 - [`docs/guide/khala.md`](docs/guide/khala.md)：khala 用户指南（配置、MCP 端点与工具、节点 A2A、存储恢复、示例）。
 - [`docs/guide/irisos.md`](docs/guide/irisos.md)：irisOS 部署指南。
+- [`docs/plan/final-state.md`](docs/plan/final-state.md)：终态目标（不拆简化版 v1）、已
+有与还差的能力、直接构建它需要的东西与验收方式。
 - [`docs/plan/khala.md`](docs/plan/khala.md)：多图守护进程与 MCP 接口计划（早期草案，文首有现状说明）。
+- [`docs/audit/current-version.md`](docs/audit/current-version.md)：当前版本审计（基线 35dd6ec）与修复记录。
 - [`docs/design/khala-concepts.md`](docs/design/khala-concepts.md)：从同名 khala 项目合并的概念（共享经验库）。
 - [`docs/design/config.md`](docs/design/config.md)：配置契约（环境变量命名、各进程的变量表、systemd 写法）。
 - [`.agents/skills/irisos-build/SKILL.md`](.agents/skills/irisos-build/SKILL.md)：用 `irisos.toml` 构建 irisOS 镜像的 skill（配置渲染、二进制与镜像打包）。
-- [`crates/skill/README.md`](crates/skill/README.md)、[`crates/boxes/README.md`](crates/boxes/README.md)：两个独立服务的配置与接口。
+- [`crates/skill/README.md`](crates/skill/README.md)、[`crates/boxes/README.md`](crates/boxes/README.md)：两个 MCP 服务的配置与接口。
 
 ## 服务套接字与跨 UID 接入
 
 `boxes`、`skill`、`khala` 的默认套接字路径仍在 `~/.agents/`；缺省套接字权限为
 `0660`（同组可读写）。要让以不同 UID 运行的系统服务（如 `iris-infer`）连接，把
-套接字放到共享目录即可（irisOS 部署用 `/run/iris/sockets` 与 `iris-services` 组，见
+套接字放到共享目录即可（irisOS 部署用 `/run/iris/sockets` 与 `iris-services` 组，共享目录为 5775 setgid+sticky，只允许属主/root 删改别人的套接字，见
 [`irisos/README.md`](irisos/README.md)）：
 
 - `boxes`：`IRIS_BOXES__SOCKET_DIR=/run/iris/sockets`（文件名仍取 `SOCKET_PATH` 的文件名）。
@@ -94,4 +101,5 @@ cargo run -p boxes --bin boxes -- serve
 
 khala 的秘密图 id 是「持有即能写」的凭据，而读端点（`list_graphs`、`get_graph` 等）
 仍会列出图 id：**能访问读端点就等于能写图**。分享读端点或图 id 时按读写同一凭据
-处理（详见 [`docs/guide/khala.md`](docs/guide/khala.md)）。
+处理；也不要把图 id 写进可读库（方法 `source_runs` 已在读端点遮蔽，经验文本没有
+自动屏蔽），详见 [`docs/guide/khala.md`](docs/guide/khala.md)。

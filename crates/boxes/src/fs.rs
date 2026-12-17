@@ -15,20 +15,33 @@
 //! `spawn_blocking`）；目录遍历与递归删除同样是 FD 相对的系统调用，放进
 //! `spawn_blocking` 跑。
 
-use std::io::SeekFrom;
+use std::ffi::CString;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::OwnedFd;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use rustix::fs::{AtFlags, Mode, OFlags};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use crate::backend::WORKSPACE_MOUNT;
 use crate::service::TenantState;
 use core::safe_fs::{self, EntryKind, SafeError};
+
+/// 单次 `fs_read` 响应的内容内存上限（按返回的原始字节估算）。
+///
+/// 这是给共享 boxes 守护进程的固定内存上界，防止一次读 1T 稀疏文件或超大
+/// 文件把守护进程 OOM；不是推理类限制：`offset`/`limit` 本来就支持分页，
+/// 超过上限时只返回这部分并置 `truncated=true`，调用方接着翻页即可。
+const READ_MEMORY_LIMIT_BYTES: usize = 1024 * 1024;
+/// 流式读写块大小。
+const IO_CHUNK_BYTES: usize = 64 * 1024;
+/// 临时文件名计数器，避免同一进程同一时刻并发写冲突。
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// 读编码。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -252,7 +265,9 @@ fn pretty(value: serde_json::Value) -> Result<String, String> {
 /// `fs_read` 实现。
 ///
 /// `offset`/`limit` 是分页能力：文本按行、base64 按字节；不给 `limit` 读到末尾，
-/// `truncated` 表示还有更多内容没返回。
+/// `truncated` 表示还有更多内容没返回。读取是在已打开的 FD 上定位后按区间读，
+/// 文本逐块扫描边读边数行，不把整份大文件读进内存；单次返回的内存上界见
+/// [`READ_MEMORY_LIMIT_BYTES`]（保护共享守护进程，不是推理类限制）。
 pub async fn read(state: &TenantState, args: ReadArgs) -> Result<String, String> {
     let rel = normalize_relative(&args.path)?;
     if rel.as_os_str().is_empty() {
@@ -260,80 +275,341 @@ pub async fn read(state: &TenantState, args: ReadArgs) -> Result<String, String>
     }
     let workspace = state.workspace().to_path_buf();
     let original = args.path.clone();
+    let path_field = args.path.clone();
+    let encoding = args.encoding;
+    let offset = args.offset;
+    let limit = args.limit;
     // openat2 是同步系统调用，放进阻塞线程池，不占 Tokio worker。
-    let file = tokio::task::spawn_blocking(move || -> Result<std::fs::File, String> {
+    tokio::task::spawn_blocking(move || -> Result<String, String> {
         let root = open_root(&workspace)?;
-        safe_fs::open_file_read(&root, &rel).map_err(|error| resolve_error(error, &original))
+        let mut file = safe_fs::open_file_read(&root, &rel)
+            .map_err(|error| resolve_error(error, &original))?;
+        let size = file
+            .metadata()
+            .map_err(|error| format!("读取文件信息失败: {error}"))?
+            .len();
+        let not_text = || {
+            format!(
+                "文件不是 UTF-8 文本（含 NUL 字节或不是合法 UTF-8），请用 encoding=base64: {original}"
+            )
+        };
+        match encoding {
+            ReadEncoding::Base64 => read_base64(&mut file, size, offset, limit, &path_field),
+            ReadEncoding::Text => {
+                file.seek(SeekFrom::Start(0))
+                    .map_err(|error| format!("读取文件失败: {error}"))?;
+                match scan_text(&mut file, offset, limit, &original)? {
+                    TextScan::Text {
+                        content,
+                        total_lines,
+                        start,
+                        end,
+                    } => pretty(json!({
+                        "path": path_field,
+                        "encoding": "utf8",
+                        "content": content,
+                        "offset": start,
+                        "limit": end - start,
+                        "total_lines": total_lines,
+                        "size": size,
+                        "truncated": end < total_lines,
+                    })),
+                    TextScan::NotText => Err(not_text()),
+                }
+            }
+            ReadEncoding::Auto => {
+                file.seek(SeekFrom::Start(0))
+                    .map_err(|error| format!("读取文件失败: {error}"))?;
+                match scan_text(&mut file, offset, limit, &original)? {
+                    TextScan::Text {
+                        content,
+                        total_lines,
+                        start,
+                        end,
+                    } => pretty(json!({
+                        "path": path_field,
+                        "encoding": "utf8",
+                        "content": content,
+                        "offset": start,
+                        "limit": end - start,
+                        "total_lines": total_lines,
+                        "size": size,
+                        "truncated": end < total_lines,
+                    })),
+                    // 不是文本：自动回落成 base64 字节分页。
+                    TextScan::NotText => read_base64(&mut file, size, offset, limit, &path_field),
+                }
+            }
+        }
     })
     .await
-    .map_err(blocking_error)??;
-    let mut file = tokio::fs::File::from_std(file);
-    let size = file
-        .metadata()
-        .await
-        .map_err(|error| format!("读取文件信息失败: {error}"))?
-        .len();
-    let mut data = Vec::new();
-    file.read_to_end(&mut data)
-        .await
-        .map_err(|error| format!("读取文件失败: {error}"))?;
+    .map_err(blocking_error)?
+}
 
-    let text = if data.contains(&0) {
-        None
-    } else {
-        std::str::from_utf8(&data).ok()
-    };
-    let want_text = match args.encoding {
-        ReadEncoding::Base64 => false,
-        ReadEncoding::Auto => text.is_some(),
-        ReadEncoding::Text => true,
-    };
-    if want_text {
-        let Some(text) = text else {
-            return Err(format!(
-                "文件不是 UTF-8 文本（含 NUL 字节或不是合法 UTF-8），请用 encoding=base64: {}",
-                args.path
-            ));
-        };
-        let lines: Vec<&str> = text.lines().collect();
-        let total = lines.len();
-        let start = usize::try_from(args.offset.unwrap_or(0))
-            .unwrap_or(usize::MAX)
-            .min(total);
-        let end = match args.limit {
-            Some(limit) => start.saturating_add(limit).min(total),
-            None => total,
-        };
-        return pretty(json!({
-            "path": args.path,
-            "encoding": "utf8",
-            "content": lines[start..end].join("\n"),
-            "offset": start,
-            "limit": end - start,
-            "total_lines": total,
-            "size": size,
-            "truncated": end < total,
-        }));
+/// 文本扫描结果。
+enum TextScan {
+    Text {
+        content: String,
+        total_lines: usize,
+        start: usize,
+        end: usize,
+    },
+    NotText,
+}
+
+/// 增量 UTF-8 校验：把跨块的不完整尾字节留到下一块一起校验。
+struct Utf8Check {
+    tail: Vec<u8>,
+}
+
+impl Utf8Check {
+    fn new() -> Self {
+        Self { tail: Vec::new() }
     }
-    let start = usize::try_from(args.offset.unwrap_or(0))
+
+    fn feed(&mut self, bytes: &[u8]) -> bool {
+        if self.tail.is_empty() {
+            match std::str::from_utf8(bytes) {
+                Ok(_) => true,
+                Err(error) if error.error_len().is_some() => false,
+                Err(error) => {
+                    self.tail.extend_from_slice(&bytes[error.valid_up_to()..]);
+                    true
+                }
+            }
+        } else {
+            self.tail.extend_from_slice(bytes);
+            match std::str::from_utf8(&self.tail) {
+                Ok(_) => {
+                    self.tail.clear();
+                    true
+                }
+                Err(error) if error.error_len().is_some() => false,
+                Err(error) => {
+                    let rest = self.tail.split_off(error.valid_up_to());
+                    self.tail = rest;
+                    true
+                }
+            }
+        }
+    }
+
+    fn finish(&self) -> bool {
+        self.tail.is_empty()
+    }
+}
+
+/// 从当前文件位置逐块扫描文本，按 `str::lines()` 语义数行与选行。
+///
+/// 只累积要返回的行（受 [`READ_MEMORY_LIMIT_BYTES`] 限制），跳过的行与用于
+/// 计算 `total_lines` 的剩余部分只计数不存字节。
+fn scan_text(
+    file: &mut std::fs::File,
+    offset: Option<u64>,
+    limit: Option<usize>,
+    original: &str,
+) -> Result<TextScan, String> {
+    let start_req = usize::try_from(offset.unwrap_or(0)).unwrap_or(usize::MAX);
+    let mut chunk = vec![0u8; IO_CHUNK_BYTES];
+    let mut utf8 = Utf8Check::new();
+    let mut content: Vec<u8> = Vec::new();
+    let mut current: Vec<u8> = Vec::new();
+    let mut total_lines = 0usize;
+    let mut selected_lines = 0usize;
+    let mut line_index = 0usize;
+    let mut has_pending = false;
+    let mut storing = wants_line(line_index, start_req, limit, selected_lines, false);
+    let mut stopped_by_cap = false;
+
+    loop {
+        let read = file
+            .read(&mut chunk)
+            .map_err(|error| format!("读取文件失败: {error}"))?;
+        let eof = read == 0;
+        if read > 0 {
+            let bytes = &chunk[..read];
+            if bytes.contains(&0) || !utf8.feed(bytes) {
+                return Ok(TextScan::NotText);
+            }
+            for &byte in bytes {
+                if byte == b'\n' {
+                    finish_line(
+                        &mut content,
+                        &mut current,
+                        &mut selected_lines,
+                        true,
+                        storing,
+                    );
+                    total_lines += 1;
+                    line_index += 1;
+                    has_pending = false;
+                    storing =
+                        wants_line(line_index, start_req, limit, selected_lines, stopped_by_cap);
+                } else {
+                    has_pending = true;
+                    if storing {
+                        current.push(byte);
+                        let separator = usize::from(selected_lines > 0);
+                        if content.len() + separator + current.len() > READ_MEMORY_LIMIT_BYTES {
+                            if content.is_empty() {
+                                return Err(format!(
+                                    "文件单行超过 fs_read 内存上限 {READ_MEMORY_LIMIT_BYTES} 字节，请用 encoding=base64 按字节 offset/limit 分页读取: {original}"
+                                ));
+                            }
+                            // 当前页装不下这一行：本行不计入本页，后续行也不再选，
+                            // 下次用 offset=start+limit 从这一行重新分页。
+                            current.clear();
+                            storing = false;
+                            stopped_by_cap = true;
+                        }
+                    }
+                }
+            }
+        }
+        if eof {
+            if has_pending {
+                finish_line(
+                    &mut content,
+                    &mut current,
+                    &mut selected_lines,
+                    false,
+                    storing,
+                );
+                total_lines += 1;
+            }
+            break;
+        }
+    }
+    if !utf8.finish() {
+        return Ok(TextScan::NotText);
+    }
+    let start = start_req.min(total_lines);
+    let end = start + selected_lines;
+    let content = String::from_utf8(content)
+        .map_err(|_| "内部错误：已校验的文本不是合法 UTF-8".to_string())?;
+    Ok(TextScan::Text {
+        content,
+        total_lines,
+        start,
+        end,
+    })
+}
+
+fn wants_line(
+    line_index: usize,
+    start_req: usize,
+    limit: Option<usize>,
+    selected_lines: usize,
+    stopped_by_cap: bool,
+) -> bool {
+    !stopped_by_cap && line_index >= start_req && limit.is_none_or(|limit| selected_lines < limit)
+}
+
+fn finish_line(
+    content: &mut Vec<u8>,
+    current: &mut Vec<u8>,
+    selected_lines: &mut usize,
+    from_newline: bool,
+    storing: bool,
+) {
+    if !storing {
+        current.clear();
+        return;
+    }
+    if from_newline && current.last() == Some(&b'\r') {
+        current.pop();
+    }
+    if *selected_lines > 0 {
+        content.push(b'\n');
+    }
+    content.extend_from_slice(current);
+    current.clear();
+    *selected_lines += 1;
+}
+
+/// 按字节区间读并 base64 编码；超过 [`READ_MEMORY_LIMIT_BYTES`] 部分留给分页。
+fn read_base64(
+    file: &mut std::fs::File,
+    size: u64,
+    offset: Option<u64>,
+    limit: Option<usize>,
+    path: &str,
+) -> Result<String, String> {
+    let size_usize = usize::try_from(size).unwrap_or(usize::MAX);
+    let start = usize::try_from(offset.unwrap_or(0))
         .unwrap_or(usize::MAX)
-        .min(data.len());
-    let end = match args.limit {
-        Some(limit) => start.saturating_add(limit).min(data.len()),
-        None => data.len(),
-    };
+        .min(size_usize);
+    let requested_end = match limit {
+        Some(limit) => start.saturating_add(limit),
+        None => size_usize,
+    }
+    .min(size_usize);
+    let end = requested_end.min(start.saturating_add(READ_MEMORY_LIMIT_BYTES));
+    let wanted = end - start;
+    file.seek(SeekFrom::Start(start as u64))
+        .map_err(|error| format!("读取文件失败: {error}"))?;
+    let mut data = vec![0u8; wanted];
+    let mut filled = 0usize;
+    while filled < wanted {
+        let read = file
+            .read(&mut data[filled..])
+            .map_err(|error| format!("读取文件失败: {error}"))?;
+        if read == 0 {
+            break;
+        }
+        filled += read;
+    }
+    data.truncate(filled);
+    let actual_end = start + filled;
     pretty(json!({
-        "path": args.path,
+        "path": path,
         "encoding": "base64",
-        "content": STANDARD.encode(&data[start..end]),
+        "content": STANDARD.encode(&data),
         "offset": start,
-        "limit": end - start,
+        "limit": filled,
         "size": size,
-        "truncated": end < data.len(),
+        "truncated": actual_end < size_usize,
     }))
 }
 
-/// `fs_write` 实现。
+/// 把相对路径拆成（父目录相对路径，文件名），供原子替换使用。
+fn split_parent<'a>(rel: &'a Path, original: &str) -> Result<(&'a Path, &'a str), String> {
+    let Some(name) = rel.file_name().and_then(|name| name.to_str()) else {
+        return Err(format!("路径不合法: {original}"));
+    };
+    if name.is_empty() || name == "." || name == ".." {
+        return Err(format!("路径不合法: {original}"));
+    }
+    let parent = rel.parent().unwrap_or_else(|| Path::new(""));
+    Ok((parent, name))
+}
+
+/// 创建并打开相对路径的父目录（逐段拒绝符号链接）。
+fn open_parent_dir(root: &OwnedFd, parent: &Path, original: &str) -> Result<OwnedFd, String> {
+    safe_fs::mkdir_all(root, parent).map_err(|error| write_error(error, original))?;
+    safe_fs::open_dir(root, parent).map_err(|error| write_error(error, original))
+}
+
+fn write_chunk(file: &mut std::fs::File, bytes: &[u8], written: &mut usize) -> Result<(), String> {
+    file.write_all(bytes)
+        .map_err(|error| format!("写入文件失败: {error}"))?;
+    *written += bytes.len();
+    Ok(())
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|win| win == needle)
+}
+
+fn next_temp_name(name: &str) -> String {
+    let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!(".{name}.tmp-{}-{id}", std::process::id())
+}
+
+/// `fs_write` 实现（原子替换：同目录临时文件 + renameat，失败不留半写文件）。
 pub async fn write(state: &TenantState, args: WriteArgs) -> Result<String, String> {
     let rel = normalize_relative(&args.path)?;
     if rel.as_os_str().is_empty() {
@@ -347,26 +623,42 @@ pub async fn write(state: &TenantState, args: WriteArgs) -> Result<String, Strin
     };
     let workspace = state.workspace().to_path_buf();
     let original = args.path.clone();
-    let file = tokio::task::spawn_blocking(move || -> Result<std::fs::File, String> {
+    let path_field = args.path.clone();
+    let bytes_written = data.len();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
         let root = open_root(&workspace)?;
-        safe_fs::open_file_write(&root, &rel).map_err(|error| write_error(error, &original))
+        // 先拒绝写符号链接、目录与其他特殊文件（FIFO/设备等），保持旧语义。
+        match safe_fs::stat(&root, &rel) {
+            Ok(info) => {
+                if info.symlink {
+                    return Err(symlink_write_message(&original));
+                }
+                match info.kind {
+                    EntryKind::File => {}
+                    EntryKind::Dir => return Err(format!("目标是目录，不能写入: {original}")),
+                    EntryKind::Other => return Err(format!("不是普通文件: {original}")),
+                    EntryKind::Symlink => return Err(symlink_write_message(&original)),
+                }
+            }
+            Err(SafeError::NotFound) => {}
+            Err(error) => return Err(write_error(error, &original)),
+        }
+        let (parent, name) = split_parent(&rel, &original)?;
+        let dir = open_parent_dir(&root, parent, &original)?;
+        safe_fs::write_atomic_at(&dir, name, &data).map_err(|error| write_error(error, &original))
     })
     .await
     .map_err(blocking_error)??;
-    let mut file = tokio::fs::File::from_std(file);
-    file.write_all(&data)
-        .await
-        .map_err(|error| format!("写入文件失败: {error}"))?;
-    file.sync_all()
-        .await
-        .map_err(|error| format!("同步文件失败: {error}"))?;
     pretty(json!({
-        "path": args.path,
-        "bytes_written": data.len(),
+        "path": path_field,
+        "bytes_written": bytes_written,
     }))
 }
 
 /// `fs_edit` 实现。
+///
+/// 流式扫描原文件并写同目录临时文件（内存只保留块与匹配窗口，不受文件大小
+/// 影响），成功后用 `renameat` 原子替换；任何失败都不动原文件并清理临时文件。
 pub async fn edit(state: &TenantState, args: EditArgs) -> Result<String, String> {
     let rel = normalize_relative(&args.path)?;
     if rel.as_os_str().is_empty() {
@@ -377,49 +669,128 @@ pub async fn edit(state: &TenantState, args: EditArgs) -> Result<String, String>
     }
     let workspace = state.workspace().to_path_buf();
     let original = args.path.clone();
-    let file = tokio::task::spawn_blocking(move || -> Result<std::fs::File, String> {
-        let root = open_root(&workspace)?;
-        safe_fs::open_file_edit(&root, &rel).map_err(|error| write_error(error, &original))
-    })
+    let path_field = args.path.clone();
+    let old_string = args.old_string;
+    let new_string = args.new_string;
+    let replace_all = args.replace_all;
+    let (replaced, bytes_written) = tokio::task::spawn_blocking(
+        move || -> Result<(usize, usize), String> {
+            let root = open_root(&workspace)?;
+            let mut source = safe_fs::open_file_edit(&root, &rel)
+                .map_err(|error| write_error(error, &original))?;
+            let (parent, name) = split_parent(&rel, &original)?;
+            let dir = safe_fs::open_dir(&root, parent)
+                .map_err(|error| write_error(error, &original))?;
+            let temp_name = next_temp_name(name);
+            let temp_c = CString::new(temp_name.clone())
+                .map_err(|_| format!("路径不合法: {original}"))?;
+            let fd = rustix::fs::openat(
+                &dir,
+                temp_name.as_str(),
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from(0o666),
+            )
+            .map_err(|errno| {
+                format!("写入文件失败: {}", std::io::Error::from(errno))
+            })?;
+            let mut temp = std::fs::File::from(fd);
+            if let Ok(meta) = source.metadata() {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = meta.permissions().mode() & 0o7777;
+                let _ = rustix::fs::fchmod(&temp, Mode::from(mode));
+            }
+            let outcome = (|| -> Result<(usize, usize), String> {
+                let old = old_string.as_bytes();
+                let new = new_string.as_bytes();
+                let mut chunk = vec![0u8; IO_CHUNK_BYTES];
+                let mut pending: Vec<u8> = Vec::new();
+                let mut cursor = 0usize;
+                let mut utf8 = Utf8Check::new();
+                let mut replaced = 0usize;
+                let mut written = 0usize;
+                loop {
+                    let read = source
+                        .read(&mut chunk)
+                        .map_err(|error| format!("读取文件失败: {error}"))?;
+                    let eof = read == 0;
+                    if read > 0 {
+                        if !utf8.feed(&chunk[..read]) {
+                            return Err(format!("只能编辑 UTF-8 文本文件: {original}"));
+                        }
+                        pending.extend_from_slice(&chunk[..read]);
+                    }
+                    loop {
+                        if let Some(relative) = find_subslice(&pending[cursor..], old) {
+                            let index = cursor + relative;
+                            write_chunk(&mut temp, &pending[cursor..index], &mut written)?;
+                            write_chunk(&mut temp, new, &mut written)?;
+                            replaced += 1;
+                            cursor = index + old.len();
+                            continue;
+                        }
+                        if eof {
+                            write_chunk(&mut temp, &pending[cursor..], &mut written)?;
+                            pending.clear();
+                            break;
+                        }
+                        // 保留尾部 old.len()-1 字节，免得跨块匹配被切断；前面的
+                        // 字节只写一次并整体压缩，避免逐匹配 drain 的 O(n^2)。
+                        let keep = old.len() - 1;
+                        let flush_end = cursor.max(pending.len().saturating_sub(keep));
+                        if flush_end > cursor {
+                            write_chunk(&mut temp, &pending[cursor..flush_end], &mut written)?;
+                        }
+                        pending.drain(..flush_end);
+                        cursor = 0;
+                        break;
+                    }
+                    if eof {
+                        break;
+                    }
+                }
+                if !utf8.finish() {
+                    return Err(format!("只能编辑 UTF-8 文本文件: {original}"));
+                }
+                if replaced == 0 {
+                    return Err(format!("文件中没有找到 old_string: {original}"));
+                }
+                if !replace_all && replaced > 1 {
+                    return Err(format!(
+                        "old_string 在文件中出现 {replaced} 次，请提供更多上下文或设置 replace_all=true"
+                    ));
+                }
+                temp.sync_all()
+                    .map_err(|error| format!("同步文件失败: {error}"))?;
+                Ok((replaced, written))
+            })();
+            match outcome {
+                Ok(values) => {
+                    drop(temp);
+                    if let Err(errno) =
+                        rustix::fs::renameat(&dir, temp_name.as_str(), &dir, name)
+                    {
+                        let _ = rustix::fs::unlinkat(&dir, &temp_c, AtFlags::empty());
+                        return Err(format!(
+                            "写入文件失败: {}",
+                            std::io::Error::from(errno)
+                        ));
+                    }
+                    Ok(values)
+                }
+                Err(error) => {
+                    drop(temp);
+                    let _ = rustix::fs::unlinkat(&dir, &temp_c, AtFlags::empty());
+                    Err(error)
+                }
+            }
+        },
+    )
     .await
     .map_err(blocking_error)??;
-    let mut file = tokio::fs::File::from_std(file);
-    let mut data = Vec::new();
-    file.read_to_end(&mut data)
-        .await
-        .map_err(|error| format!("读取文件失败: {error}"))?;
-    let text =
-        String::from_utf8(data).map_err(|_| format!("只能编辑 UTF-8 文本文件: {}", args.path))?;
-    let count = text.matches(&args.old_string).count();
-    if count == 0 {
-        return Err(format!("文件中没有找到 old_string: {}", args.path));
-    }
-    let (new_text, replaced) = if args.replace_all {
-        (text.replace(&args.old_string, &args.new_string), count)
-    } else {
-        if count > 1 {
-            return Err(format!(
-                "old_string 在文件中出现 {count} 次，请提供更多上下文或设置 replace_all=true"
-            ));
-        }
-        (text.replacen(&args.old_string, &args.new_string, 1), 1)
-    };
-    file.seek(SeekFrom::Start(0))
-        .await
-        .map_err(|error| format!("写入文件失败: {error}"))?;
-    file.set_len(0)
-        .await
-        .map_err(|error| format!("写入文件失败: {error}"))?;
-    file.write_all(new_text.as_bytes())
-        .await
-        .map_err(|error| format!("写入文件失败: {error}"))?;
-    file.sync_all()
-        .await
-        .map_err(|error| format!("同步文件失败: {error}"))?;
     pretty(json!({
-        "path": args.path,
+        "path": path_field,
         "replaced": replaced,
-        "bytes_written": new_text.len(),
+        "bytes_written": bytes_written,
     }))
 }
 
@@ -959,7 +1330,7 @@ mod tests {
         )
         .await
         .unwrap();
-        // 全量返回，没有字节上限。
+        // 小文件不给 limit：一次返回完整内容（内容大小仍在内存上界内）。
         let read_json = parse(
             &read(
                 &state,
@@ -1325,7 +1696,396 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 默认不截断读取与递归列举() {
+    async fn 稀疏大文件按区间读取不读整文件() {
+        let (_dir, state) = setup().await;
+        let sparse = state.workspace().join("sparse.bin");
+        let file = std::fs::File::create(&sparse).unwrap();
+        // 4 GiB 稀疏文件：旧实现 read_to_end 会直接拉爆内存。
+        file.set_len(4 * 1024 * 1024 * 1024).unwrap();
+        drop(file);
+        let started = std::time::Instant::now();
+        let text = tokio::time::timeout(
+            Duration::from_secs(5),
+            read(
+                &state,
+                ReadArgs {
+                    path: "sparse.bin".to_string(),
+                    offset: Some(1024 * 1024 * 1024),
+                    limit: Some(4),
+                    encoding: ReadEncoding::Base64,
+                },
+            ),
+        )
+        .await
+        .expect("稀疏文件按区间读应快速返回")
+        .unwrap();
+        let value = parse(&text);
+        assert_eq!(value["encoding"], "base64");
+        assert_eq!(value["offset"], 1024 * 1024 * 1024u64);
+        assert_eq!(value["limit"], 4);
+        assert_eq!(value["truncated"], true);
+        assert_eq!(
+            STANDARD.decode(value["content"].as_str().unwrap()).unwrap(),
+            vec![0u8; 4]
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn 读取超过内存上限时截断并可分页() {
+        let (_dir, state) = setup().await;
+
+        // base64：二进制大文件按字节分页。
+        let raw = vec![0u8; READ_MEMORY_LIMIT_BYTES + 100];
+        write(
+            &state,
+            WriteArgs {
+                path: "big.bin".to_string(),
+                content: STANDARD.encode(&raw),
+                encoding: WriteEncoding::Base64,
+            },
+        )
+        .await
+        .unwrap();
+        let first = parse(
+            &read(
+                &state,
+                ReadArgs {
+                    path: "big.bin".to_string(),
+                    offset: None,
+                    limit: None,
+                    encoding: ReadEncoding::Auto,
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(first["encoding"], "base64");
+        assert_eq!(first["limit"], READ_MEMORY_LIMIT_BYTES);
+        assert_eq!(first["truncated"], true);
+        let second = parse(
+            &read(
+                &state,
+                ReadArgs {
+                    path: "big.bin".to_string(),
+                    offset: Some(first["limit"].as_u64().unwrap()),
+                    limit: None,
+                    encoding: ReadEncoding::Base64,
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(second["limit"], 100);
+        assert_eq!(second["truncated"], false);
+
+        // 文本：按行分页，超过内容上限的行留给下一页。
+        let content = "a\n".repeat(600_000);
+        write(
+            &state,
+            WriteArgs {
+                path: "big.txt".to_string(),
+                content,
+                encoding: WriteEncoding::Utf8,
+            },
+        )
+        .await
+        .unwrap();
+        let mut offset = 0u64;
+        let mut total = 0usize;
+        loop {
+            let page = parse(
+                &read(
+                    &state,
+                    ReadArgs {
+                        path: "big.txt".to_string(),
+                        offset: Some(offset),
+                        limit: None,
+                        encoding: ReadEncoding::Auto,
+                    },
+                )
+                .await
+                .unwrap(),
+            );
+            assert_eq!(page["encoding"], "utf8");
+            assert_eq!(page["total_lines"], 600_000);
+            let lines = page["limit"].as_u64().unwrap() as usize;
+            assert!(lines > 0, "第一页应至少有内容");
+            assert!((page["content"].as_str().unwrap().len()) <= READ_MEMORY_LIMIT_BYTES);
+            total += lines;
+            offset += lines as u64;
+            if page["truncated"].as_bool() == Some(false) {
+                break;
+            }
+        }
+        assert_eq!(total, 600_000);
+    }
+
+    #[tokio::test]
+    async fn 单行超过读取内存上限时报错并建议_base64() {
+        let (_dir, state) = setup().await;
+        let content = "x".repeat(READ_MEMORY_LIMIT_BYTES + 10);
+        write(
+            &state,
+            WriteArgs {
+                path: "oneline.txt".to_string(),
+                content,
+                encoding: WriteEncoding::Utf8,
+            },
+        )
+        .await
+        .unwrap();
+        let error = read(
+            &state,
+            ReadArgs {
+                path: "oneline.txt".to_string(),
+                offset: None,
+                limit: None,
+                encoding: ReadEncoding::Text,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("encoding=base64"), "实际: {error}");
+    }
+
+    #[tokio::test]
+    async fn 文本读取丢末尾换行且不给_limit_返回全量小文件() {
+        let (_dir, state) = setup().await;
+        write(
+            &state,
+            WriteArgs {
+                path: "nl.txt".to_string(),
+                content: "a\r\nb\n".to_string(),
+                encoding: WriteEncoding::Utf8,
+            },
+        )
+        .await
+        .unwrap();
+        let value = parse(
+            &read(
+                &state,
+                ReadArgs {
+                    path: "nl.txt".to_string(),
+                    offset: None,
+                    limit: None,
+                    encoding: ReadEncoding::Auto,
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        // 与 str::lines/join("\n") 一致：丢末尾换行，\r\n 归一为 \n。
+        assert_eq!(value["content"], "a\nb");
+        assert_eq!(value["total_lines"], 2);
+        assert_eq!(value["size"], 5);
+        assert_eq!(value["truncated"], false);
+
+        // 空行也按行计数且保留分隔符。
+        write(
+            &state,
+            WriteArgs {
+                path: "empty-line.txt".to_string(),
+                content: "\na".to_string(),
+                encoding: WriteEncoding::Utf8,
+            },
+        )
+        .await
+        .unwrap();
+        let value = parse(
+            &read(
+                &state,
+                ReadArgs {
+                    path: "empty-line.txt".to_string(),
+                    offset: None,
+                    limit: None,
+                    encoding: ReadEncoding::Auto,
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(value["content"], "\na");
+        assert_eq!(value["total_lines"], 2);
+    }
+
+    #[tokio::test]
+    async fn 写与编辑失败不留半写文件或临时文件() {
+        let (_dir, state) = setup().await;
+        let workspace = state.workspace().to_path_buf();
+        let no_temp = || {
+            std::fs::read_dir(&workspace)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .all(|name| !name.contains(".tmp-"))
+        };
+
+        write(
+            &state,
+            WriteArgs {
+                path: "e.txt".to_string(),
+                content: "a a a".to_string(),
+                encoding: WriteEncoding::Utf8,
+            },
+        )
+        .await
+        .unwrap();
+        // 多重匹配失败：原文件保持不变，不留临时文件。
+        let error = edit(
+            &state,
+            EditArgs {
+                path: "e.txt".to_string(),
+                old_string: "a".to_string(),
+                new_string: "b".to_string(),
+                replace_all: false,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("出现 3 次"), "实际: {error}");
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("e.txt")).unwrap(),
+            "a a a"
+        );
+        assert!(no_temp());
+
+        // 写入目录失败：目标状态不变、不留临时文件。
+        mkdir(
+            &state,
+            MkdirArgs {
+                path: "adir".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+        let error = write(
+            &state,
+            WriteArgs {
+                path: "adir".to_string(),
+                content: "x".to_string(),
+                encoding: WriteEncoding::Utf8,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("目录"), "实际: {error}");
+        assert!(no_temp());
+
+        // 非 UTF-8：编辑拒绝且原文件不变。
+        std::fs::write(workspace.join("bad.bin"), [0xff, 0xfe, b'a']).unwrap();
+        let error = edit(
+            &state,
+            EditArgs {
+                path: "bad.bin".to_string(),
+                old_string: "a".to_string(),
+                new_string: "b".to_string(),
+                replace_all: false,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("UTF-8"), "实际: {error}");
+        assert_eq!(
+            std::fs::read(workspace.join("bad.bin")).unwrap(),
+            [0xff, 0xfe, b'a']
+        );
+        assert!(no_temp());
+
+        // 匹配窗口跨 64 KiB 块边界也能正确替换。
+        let mut text = "x".repeat(IO_CHUNK_BYTES - 3);
+        text.push_str("NEEDLE");
+        text.push_str(&"y".repeat(100));
+        write(
+            &state,
+            WriteArgs {
+                path: "cross.txt".to_string(),
+                content: text.clone(),
+                encoding: WriteEncoding::Utf8,
+            },
+        )
+        .await
+        .unwrap();
+        let edited = parse(
+            &edit(
+                &state,
+                EditArgs {
+                    path: "cross.txt".to_string(),
+                    old_string: "NEEDLE".to_string(),
+                    new_string: "REPLACED".to_string(),
+                    replace_all: false,
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(edited["replaced"], 1);
+        let expected = text.replace("NEEDLE", "REPLACED");
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("cross.txt")).unwrap(),
+            expected
+        );
+        assert!(no_temp());
+    }
+
+    #[tokio::test]
+    async fn fs_list_可跟随起点内部符号链接目录但不递归跟进() {
+        let (_dir, state) = setup().await;
+        let workspace = state.workspace().to_path_buf();
+        std::fs::create_dir_all(workspace.join("real")).unwrap();
+        std::fs::write(workspace.join("real/inner.txt"), "ok").unwrap();
+        symlink("real", workspace.join("link-dir")).unwrap();
+
+        // 起点路径是根内符号链接目录：跟随目标列出内容。
+        let listed = parse(
+            &list(
+                &state,
+                ListArgs {
+                    path: "link-dir".to_string(),
+                    recursive: false,
+                    max_depth: None,
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let paths: Vec<&str> = listed["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(paths, vec!["link-dir/inner.txt"]);
+
+        // 递归列举不跟随子项里的符号链接目录。
+        let all = parse(
+            &list(
+                &state,
+                ListArgs {
+                    path: ".".to_string(),
+                    recursive: true,
+                    max_depth: None,
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let entries = all["entries"].as_array().unwrap();
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry["path"] == "link-dir" && entry["kind"] == "symlink"),
+            "实际: {all}"
+        );
+        assert!(
+            !entries
+                .iter()
+                .any(|entry| entry["path"] == "link-dir/inner.txt"),
+            "递归不应跟随子项符号链接目录: {all}"
+        );
+    }
+
+    #[tokio::test]
+    async fn 小文件全量读取与递归列举() {
         let (_dir, state) = setup().await;
         let mut content = String::new();
         for index in 0..300 {

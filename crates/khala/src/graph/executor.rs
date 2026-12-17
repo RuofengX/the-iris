@@ -41,9 +41,7 @@ use core::infer::Cancel;
 
 use super::add_usage;
 use super::input;
-use super::model::{
-    Actor, Agent, Applied, Graph, GraphError, GraphStatus, Node, NodeStatus, Role, WriteOp,
-};
+use super::model::{Actor, Agent, Applied, Graph, GraphError, Node, NodeStatus, Role, WriteOp};
 
 /// 一次节点尝试的 A2A 派发请求。
 pub struct NodeTask {
@@ -80,6 +78,14 @@ pub enum DispatchOutcome {
         /// 已知用量。
         usage: Usage,
     },
+    /// 已请求取消，但远端没有确认任务已停（"CancelTask" 失败、没回应或返回
+    /// 别的状态）。任务可能还在远端跑，节点落 `failed` 并保留说明。
+    CancelUnconfirmed {
+        /// 未能确认的说明。
+        note: String,
+        /// 已知用量。
+        usage: Usage,
+    },
     /// 失败。
     Failed {
         /// 失败说明。
@@ -92,9 +98,10 @@ pub enum DispatchOutcome {
 impl DispatchOutcome {
     fn usage(&self) -> Usage {
         match self {
-            Self::Done { usage, .. } | Self::Cancelled { usage } | Self::Failed { usage, .. } => {
-                *usage
-            }
+            Self::Done { usage, .. }
+            | Self::Cancelled { usage }
+            | Self::CancelUnconfirmed { usage, .. }
+            | Self::Failed { usage, .. } => *usage,
         }
     }
 }
@@ -257,31 +264,13 @@ impl Executor {
         self.apply_outcome(outcome, report).await
     }
 
-    /// 关闭执行器：取消在飞节点、等它们收尾；仍为 `running` 的节点写成 `cancelled`。
-    pub(crate) async fn shutdown(&mut self, outcomes: &mut mpsc::UnboundedReceiver<NodeOutcome>) {
-        for handle in self.tasks.values() {
-            handle.cancel.cancel();
-        }
-        while !self.tasks.is_empty() {
-            let Some(outcome) = outcomes.recv().await else {
-                break;
-            };
-            let node = outcome.node().to_string();
-            if let Some(handle) = self.tasks.remove(&node) {
-                let _ = handle.join.await;
-            }
-            self.attempts.finish_node(&self.graph.id, &node);
-            let mut report = Report::default();
-            let outcome = outcome.with_note("图已关闭，在飞节点取消");
-            if let Err(error) = self.apply_outcome_no_task(outcome, &mut report).await {
-                eprintln!("khala：关闭图时写回节点结果失败：{error}");
-            }
-        }
-        for (node, handle) in self.tasks.drain() {
-            handle.join.abort();
-            let _ = handle.join.await;
-            self.attempts.finish_node(&self.graph.id, &node);
-        }
+    /// 关闭执行器：先把仍在 `running` 的节点写回 `cancelled`，再 best-effort
+    /// 取消在飞任务。
+    ///
+    /// 关闭不等远端对 `CancelTask` 的回应：先写回图（内存 + SQLite），再给在飞
+    /// 任务发取消信号、撤销尝试作用域并 abort 节点任务。远端不回应时进程也能
+    /// 退出（`SIGTERM` 不会被卡住）；`CancelTask` 由取消守护在后台尽力发。
+    pub(crate) async fn shutdown(&mut self) {
         let running: Vec<String> = self
             .graph
             .nodes
@@ -301,14 +290,17 @@ impl Executor {
                 eprintln!("khala：关闭图时取消节点失败：{error}");
             }
         }
+        for (node, handle) in self.tasks.drain() {
+            handle.cancel.cancel();
+            handle.join.abort();
+            self.attempts.finish_node(&self.graph.id, &node);
+        }
     }
 
     // -- 内部实现 ----------------------------------------------------------
 
     fn frontier_ids(&self) -> Vec<String> {
-        if self.graph.status != GraphStatus::Open {
-            return Vec::new();
-        }
+        // `frontier()` 自己看图状态：图已结束就没有前沿。
         self.graph
             .frontier()
             .into_iter()
@@ -474,28 +466,44 @@ struct NodeWorker {
 impl NodeWorker {
     async fn run(&self, node: Node, agent: Agent, input: String) -> NodeOutcome {
         let mut usage = Usage::default();
-        let mut note = String::new();
+        // 上一次执行失败的说明；非空说明已经发出过尝试并失败。
+        let mut last_note: Option<String> = None;
         let mut last_attempt = None;
         for _ in 0..self.retries + 1 {
             if self.cancel.is_cancelled() {
-                return NodeOutcome::Cancelled {
-                    node: node.id,
-                    note: "已取消".to_string(),
-                    usage,
-                    attempt: last_attempt,
+                return match last_note {
+                    // 已请求取消，之前那次尝试又没得到取消确认：保留原因，落 failed。
+                    Some(note) => NodeOutcome::Failed {
+                        node: node.id,
+                        note,
+                        usage,
+                        attempt: last_attempt,
+                    },
+                    // 还没发出过尝试就取消了：没有远端任务需要确认。
+                    None => NodeOutcome::Cancelled {
+                        node: node.id,
+                        note: "已取消".to_string(),
+                        usage,
+                        attempt: last_attempt,
+                    },
                 };
             }
-            let (outcome, attempt) = self.attempt(&node, &agent, &input).await;
+            let (outcome, attempt) = match self.attempt(&node, &agent, &input).await {
+                AttemptEnd::PrepareFailed { note, attempt } => {
+                    // 准备阶段失败（登记尝试、节点作用域类）不重试，也不掩盖原因。
+                    return NodeOutcome::Failed {
+                        node: node.id,
+                        note,
+                        usage,
+                        attempt: attempt.or(last_attempt),
+                    };
+                }
+                AttemptEnd::Dispatched { outcome, attempt } => (*outcome, attempt),
+            };
             last_attempt = attempt.or(last_attempt);
             add_usage(&mut usage, outcome.usage());
-            if self.cancel.is_cancelled() {
-                return NodeOutcome::Cancelled {
-                    node: node.id,
-                    note: "已取消".to_string(),
-                    usage,
-                    attempt: last_attempt,
-                };
-            }
+            // 先按派发结果判定：远端已经给出结果（Done）就是 Done，即使之前请求
+            // 过取消；只有取消被远端确认（`DispatchOutcome::Cancelled`）才落 cancelled。
             match outcome {
                 DispatchOutcome::Done { result, .. } => {
                     return NodeOutcome::Done {
@@ -513,23 +521,37 @@ impl NodeWorker {
                         attempt: last_attempt,
                     };
                 }
-                DispatchOutcome::Failed { note: reason, .. } => note = reason,
+                DispatchOutcome::CancelUnconfirmed { note: reason, .. } => {
+                    return NodeOutcome::Failed {
+                        node: node.id,
+                        note: reason,
+                        usage,
+                        attempt: last_attempt,
+                    };
+                }
+                DispatchOutcome::Failed { note: reason, .. } => {
+                    if self.cancel.is_cancelled() {
+                        // 已经请求取消但远端没确认：不再重试，保留失败原因。
+                        return NodeOutcome::Failed {
+                            node: node.id,
+                            note: reason,
+                            usage,
+                            attempt: last_attempt,
+                        };
+                    }
+                    last_note = Some(reason);
+                }
             }
         }
         NodeOutcome::Failed {
             node: node.id,
-            note,
+            note: last_note.unwrap_or_default(),
             usage,
             attempt: last_attempt,
         }
     }
 
-    async fn attempt(
-        &self,
-        node: &Node,
-        agent: &Agent,
-        input: &str,
-    ) -> (DispatchOutcome, Option<u64>) {
+    async fn attempt(&self, node: &Node, agent: &Agent, input: &str) -> AttemptEnd {
         let attempt = self.attempt_counter.fetch_add(1, Ordering::SeqCst) + 1;
         let context_id = random_hex(16);
         if let Err(error) = self
@@ -542,13 +564,10 @@ impl NodeWorker {
             )
             .await
         {
-            return (
-                DispatchOutcome::Failed {
-                    note: format!("记录节点尝试失败：{error}"),
-                    usage: Usage::default(),
-                },
-                None,
-            );
+            return AttemptEnd::PrepareFailed {
+                note: format!("记录节点尝试失败：{error}"),
+                attempt: None,
+            };
         }
         let expected_attempt = self.attempts.persists_attempts().then_some(attempt);
         let mut task_node = node.clone();
@@ -566,13 +585,10 @@ impl NodeWorker {
             Ok(grant) => grant,
             Err(error) => {
                 eprintln!("khala：节点 {} 作用域启动失败：{error}", node.id);
-                return (
-                    DispatchOutcome::Failed {
-                        note: format!("准备节点作用域 MCP 端点失败：{error}"),
-                        usage: Usage::default(),
-                    },
-                    expected_attempt,
-                );
+                return AttemptEnd::PrepareFailed {
+                    note: format!("准备节点作用域 MCP 端点失败：{error}"),
+                    attempt: expected_attempt,
+                };
             }
         };
         let task = NodeTask {
@@ -587,8 +603,32 @@ impl NodeWorker {
         };
         let outcome = (self.dispatch)(task).await;
         self.attempts.finish(&grant.token);
-        (outcome, expected_attempt)
+        AttemptEnd::Dispatched {
+            outcome: Box::new(outcome),
+            attempt: expected_attempt,
+        }
     }
+}
+
+/// 一次尝试的结局：真正派发出去了，还是准备阶段就失败了。
+///
+/// 只有执行阶段的 `DispatchOutcome::Failed` 才值得重试；准备失败（登记尝试、
+/// 节点作用域类）重试只会重复同一个环境问题，并掩盖真实原因。
+enum AttemptEnd {
+    /// 已经完成一次 A2A 派发。
+    Dispatched {
+        /// 派发结果（`DispatchOutcome` 带用量字符串，装箱避免枚举过大）。
+        outcome: Box<DispatchOutcome>,
+        /// 节点作用域写回要带的尝试序号。
+        attempt: Option<u64>,
+    },
+    /// 准备阶段失败，未发出任何 A2A 任务。
+    PrepareFailed {
+        /// 失败说明。
+        note: String,
+        /// 已登记的尝试序号（登记失败则为 `None`）。
+        attempt: Option<u64>,
+    },
 }
 
 /// 节点任务的最终结果。
@@ -670,22 +710,333 @@ impl NodeOutcome {
             },
         }
     }
+}
 
-    /// 给取消结果换上关闭图的说明。
-    fn with_note(self, reason: &str) -> Self {
-        match self {
-            Self::Cancelled {
-                node,
-                usage,
-                attempt,
-                ..
-            } => Self::Cancelled {
-                node,
-                note: reason.to_string(),
-                usage,
-                attempt,
-            },
-            other => other,
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize as TestAtomicUsize;
+
+    use tokio::sync::Notify;
+
+    use super::*;
+    use crate::store::GraphStore;
+
+    /// 假的节点尝试绑定器：可注入 begin 失败，记录调用次数。
+    struct FakeBinder {
+        begin_fails: bool,
+        recorded: TestAtomicUsize,
+        ended: TestAtomicUsize,
+    }
+
+    impl FakeBinder {
+        fn ok() -> Self {
+            Self {
+                begin_fails: false,
+                recorded: TestAtomicUsize::new(0),
+                ended: TestAtomicUsize::new(0),
+            }
         }
+
+        fn begin_failing() -> Self {
+            Self {
+                begin_fails: true,
+                ..Self::ok()
+            }
+        }
+    }
+
+    impl AttemptBinder for FakeBinder {
+        fn record_attempt(
+            &self,
+            _graph_id: String,
+            _node_id: String,
+            _attempt: u64,
+            _context_id: String,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+            self.recorded.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        }
+
+        fn persists_attempts(&self) -> bool {
+            true
+        }
+
+        fn begin(&self, scope: &AttemptScope) -> Result<AttemptGrant, String> {
+            if self.begin_fails {
+                return Err("节点套接字目录不可写".to_string());
+            }
+            Ok(AttemptGrant {
+                token: format!("token-{}", scope.attempt),
+                endpoint: serde_json::json!({}),
+            })
+        }
+
+        fn finish(&self, _token: &str) {
+            self.ended.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn finish_node(&self, _graph_id: &str, _node_id: &str) {}
+    }
+
+    fn sample_node() -> Node {
+        Node {
+            id: "n1".to_string(),
+            title: String::new(),
+            agent: "w".to_string(),
+            payload: String::new(),
+            needs: Vec::new(),
+            context: Vec::new(),
+            status: NodeStatus::Running,
+            result: None,
+            note: None,
+            attempt: 0,
+            attempt_session: String::new(),
+            usage: Usage::default(),
+        }
+    }
+
+    fn sample_agent() -> Agent {
+        Agent {
+            id: "w".to_string(),
+            role: Role::Worker,
+            card_url: String::new(),
+        }
+    }
+
+    fn new_worker(
+        retries: usize,
+        attempts: Arc<dyn AttemptBinder>,
+        dispatch: NodeDispatcher,
+    ) -> (NodeWorker, Cancel) {
+        let cancel = Cancel::new();
+        let worker = NodeWorker {
+            graph_id: "g1".to_string(),
+            cancel: cancel.clone(),
+            retries,
+            attempts,
+            dispatch,
+            attempt_counter: Arc::new(AtomicU64::new(0)),
+        };
+        (worker, cancel)
+    }
+
+    #[tokio::test]
+    async fn 取消未确认保留说明并落失败_不重试() {
+        let calls = Arc::new(TestAtomicUsize::new(0));
+        let dispatch: NodeDispatcher = {
+            let calls = calls.clone();
+            Arc::new(move |task| {
+                let calls = calls.clone();
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    // 取消已发出，但远端终态无法确认。
+                    task.cancel.cancel();
+                    DispatchOutcome::CancelUnconfirmed {
+                        note: "取消没能确认，任务可能还在跑：CancelTask 请求失败".to_string(),
+                        usage: Usage::default(),
+                    }
+                })
+            })
+        };
+        let (worker, _cancel) = new_worker(2, Arc::new(FakeBinder::ok()), dispatch);
+        let outcome = worker
+            .run(sample_node(), sample_agent(), "做任务".to_string())
+            .await;
+        match outcome {
+            NodeOutcome::Failed { note, .. } => {
+                assert!(note.contains("取消没能确认"), "应保留原因：{note}");
+                assert!(note.contains("CancelTask"), "应保留细节：{note}");
+            }
+            other => panic!("取消未确认应落 failed，实际 {}", describe(&other)),
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "取消未确认不应重试");
+    }
+
+    fn describe(outcome: &NodeOutcome) -> &'static str {
+        match outcome {
+            NodeOutcome::Done { .. } => "done",
+            NodeOutcome::Failed { .. } => "failed",
+            NodeOutcome::Cancelled { .. } => "cancelled",
+        }
+    }
+
+    #[tokio::test]
+    async fn 远端已给出结果时_done_优先于取消() {
+        let calls = Arc::new(TestAtomicUsize::new(0));
+        let dispatch: NodeDispatcher = {
+            let calls = calls.clone();
+            Arc::new(move |task| {
+                let calls = calls.clone();
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    // 期间收到取消请求，但远端已经交出了结果。
+                    task.cancel.cancel();
+                    DispatchOutcome::Done {
+                        result: "答案".to_string(),
+                        usage: Usage::default(),
+                    }
+                })
+            })
+        };
+        let (worker, _cancel) = new_worker(2, Arc::new(FakeBinder::ok()), dispatch);
+        let outcome = worker
+            .run(sample_node(), sample_agent(), "做任务".to_string())
+            .await;
+        match outcome {
+            NodeOutcome::Done { result, .. } => assert_eq!(result, "答案"),
+            other => panic!("Done 应优先于取消，实际 {}", describe(&other)),
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn 取消被远端确认才落_cancelled() {
+        let dispatch: NodeDispatcher = Arc::new(|task| {
+            Box::pin(async move {
+                task.cancel.cancel();
+                DispatchOutcome::Cancelled {
+                    usage: Usage::default(),
+                }
+            })
+        });
+        let (worker, _cancel) = new_worker(2, Arc::new(FakeBinder::ok()), dispatch);
+        let outcome = worker
+            .run(sample_node(), sample_agent(), "做任务".to_string())
+            .await;
+        assert!(
+            matches!(outcome, NodeOutcome::Cancelled { .. }),
+            "取消被确认应落 cancelled，实际 {}",
+            describe(&outcome)
+        );
+    }
+
+    #[tokio::test]
+    async fn 执行失败会重试_准备失败不重试且保留原因() {
+        // 执行阶段的 Failed 可以重试。
+        let calls = Arc::new(TestAtomicUsize::new(0));
+        let dispatch: NodeDispatcher = {
+            let calls = calls.clone();
+            Arc::new(move |_task| {
+                let calls = calls.clone();
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    DispatchOutcome::Failed {
+                        note: "远端报错".to_string(),
+                        usage: Usage::default(),
+                    }
+                })
+            })
+        };
+        let binder: Arc<dyn AttemptBinder> = Arc::new(FakeBinder::ok());
+        let (worker, _cancel) = new_worker(1, binder, dispatch);
+        let outcome = worker
+            .run(sample_node(), sample_agent(), "做任务".to_string())
+            .await;
+        match outcome {
+            NodeOutcome::Failed { note, .. } => assert_eq!(note, "远端报错"),
+            other => panic!("应为 failed，实际 {}", describe(&other)),
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "执行失败应重试");
+
+        // 准备阶段失败不重试，也不把原因换成下一次的失败。
+        let calls = Arc::new(TestAtomicUsize::new(0));
+        let dispatch: NodeDispatcher = {
+            let calls = calls.clone();
+            Arc::new(move |_task| {
+                let calls = calls.clone();
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    DispatchOutcome::Done {
+                        result: String::new(),
+                        usage: Usage::default(),
+                    }
+                })
+            })
+        };
+        let binder = Arc::new(FakeBinder::begin_failing());
+        let (worker, _cancel) = new_worker(2, binder.clone(), dispatch);
+        let outcome = worker
+            .run(sample_node(), sample_agent(), "做任务".to_string())
+            .await;
+        match outcome {
+            NodeOutcome::Failed { note, .. } => {
+                assert!(note.contains("准备节点作用域"), "实际：{note}");
+                assert!(note.contains("节点套接字目录不可写"), "实际：{note}");
+            }
+            other => panic!("准备失败应落 failed，实际 {}", describe(&other)),
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "准备失败不应派发");
+        assert_eq!(
+            binder.recorded.load(Ordering::SeqCst),
+            1,
+            "准备失败只尝试一次"
+        );
+    }
+
+    #[tokio::test]
+    async fn 关闭不等待远端取消回应() {
+        let mut graph = Graph::new("g1", "目标", "验收");
+        let system = Actor::system();
+        let rev = graph.rev;
+        graph
+            .apply(
+                &system,
+                rev,
+                WriteOp::AddAgent {
+                    agent: sample_agent(),
+                },
+            )
+            .unwrap();
+        let rev = graph.rev;
+        let mut pending = sample_node();
+        pending.status = NodeStatus::Pending;
+        graph
+            .apply(
+                &system,
+                rev,
+                WriteOp::AddNode {
+                    node: Box::new(pending),
+                },
+            )
+            .unwrap();
+
+        let db = std::env::temp_dir().join(format!(
+            "khala-executor-shutdown-{}-{}.db",
+            std::process::id(),
+            graph.rev
+        ));
+        let _ = std::fs::remove_file(&db);
+        let store = GraphStore::open(&db).await.unwrap();
+
+        // 模拟远端不回应任何取消：派发 future 永远挂着。
+        let started = Arc::new(Notify::new());
+        let dispatch: NodeDispatcher = {
+            let started = started.clone();
+            Arc::new(move |_task| {
+                let started = started.clone();
+                Box::pin(async move {
+                    started.notify_one();
+                    std::future::pending::<()>().await;
+                    unreachable!()
+                })
+            })
+        };
+        let mut executor = Executor::new(graph, store, dispatch, 0, Arc::new(FakeBinder::ok()));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (started_nodes, error) = executor.start_frontier(&tx).await;
+        assert!(error.is_none(), "启动前沿不应出错");
+        assert_eq!(started_nodes, ["n1"]);
+        tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+            .await
+            .expect("节点任务应已派发");
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), executor.shutdown())
+            .await
+            .expect("关闭不应等待远端的 CancelTask 回应");
+
+        let node = executor.graph().node("n1").unwrap();
+        assert_eq!(node.status, NodeStatus::Cancelled);
+        assert_eq!(node.note.as_deref(), Some("图已关闭，在飞节点取消"));
+        let _ = std::fs::remove_file(&db);
     }
 }

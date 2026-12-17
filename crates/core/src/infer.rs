@@ -14,7 +14,7 @@
 //!
 //! 模型调用用 rig 的 `DynModel<Completion>`：厂商、传输、请求折叠全由 rig 负责。
 //! 工具用 rig 的 `DynamicTool`：定义、参数校验、执行、错误到模型反馈的转换都由它负责。
-//! 不复用的是 rig 的 agent 运行时：它的 `Agent` 自带消息历史，历史才是它的状态。
+//! 不复用通用 agent 运行时那套做法：那种 `Agent` 自带消息历史，历史才是它的状态。
 //! 本项目的约束相反，上下文是唯一状态，所以循环自己写。循环短，换来可审计、可重放。
 //!
 //! # 不变量
@@ -53,6 +53,11 @@
 //!
 //! 收手时上下文保持自洽：已完成的回复整块入栈，半截回复不入栈，
 //! 工具调用与工具结果数量相等。结束原因是 [`End::Cancelled`]。
+//!
+//! 取消时 drop 工具 future 不会等工具自己的收尾完成：例如 A2A 卡片工具会把
+//! `CancelTask` 交给 Drop 守卫在后台补发，不等远端回应；推理这边只给它补一条
+//! 中断结果。需要等取消确认时，直接调工具底层实现里的调用助手（见
+//! [`crate::a2a::call`]）。
 //!
 //! # 工具上下文
 //!
@@ -120,7 +125,8 @@ pub enum End {
     Answer,
     /// 模型要调工具，但这次推理没有注册任何工具。这些调用各写了一条错误结果。
     UnresolvedToolCalls,
-    /// 模型这一轮失败：被拒、被截断、被取消。这一轮不会重放。
+    /// 模型这一轮失败：被拒、被取消，或者输出被截断（[`StopReason::Length`]）
+    /// 且没有工具调用。这一轮不会重放。
     ///
     /// 这一轮里的工具调用不执行，但同样各写了一条错误结果。
     Failed(StopReason),
@@ -531,11 +537,16 @@ impl Inference {
                 .with_stop(stop.clone());
             self.context.push(Message::Assistant(assistant)).await;
 
-            // 这一轮结束、但回复里的调用不会执行：模型失败，或一个工具都没注册。
-            // 回复已经入栈，所以照样给每条调用写一条错误结果，调用与结果数量
-            // 才相等。
+            // 这一轮结束、但回复里的调用不会执行：模型失败，输出被截断且没有
+            // 工具调用，或一个工具都没注册。回复已经入栈，所以照样给每条调用
+            // 写一条错误结果，调用与结果数量才相等。
             let refused = if stop.is_failure() {
                 Some((End::Failed(stop.clone()), "模型这一轮失败，工具未执行"))
+            } else if matches!(stop, StopReason::Length) && calls.is_empty() {
+                Some((
+                    End::Failed(stop.clone()),
+                    "模型输出被截断（达到输出长度上限），工具未执行",
+                ))
             } else if self.tools.is_empty() && !calls.is_empty() {
                 Some((End::UnresolvedToolCalls, "这次推理没有可用工具"))
             } else {
@@ -703,11 +714,18 @@ fn cancelled_running() -> DispatchResult {
 }
 
 /// 上下文能不能立刻推理。返回 true 表示已经有回答，这次不用跑。
+///
+/// 失败停止（[`StopReason::Error`] / [`StopReason::Aborted`]）与被截断
+/// （[`StopReason::Length`]）的回复不算答案：那一轮已经写进上下文，但调用方
+/// 重试时应当再请求模型，而不是把半成品当成已完成。
 fn already_answered(ctx: &Context) -> Result<bool, InferError> {
     match ctx.messages().last() {
         None => Err(InferError::EmptyContext),
         Some(Message::User { .. }) => Ok(false),
-        Some(Message::Assistant(_)) => Ok(true),
+        Some(Message::Assistant(assistant)) => Ok(!matches!(
+            &assistant.stop,
+            Some(StopReason::Error(_) | StopReason::Aborted(_) | StopReason::Length)
+        )),
         Some(Message::System { .. }) => Err(InferError::MissingPrompt),
     }
 }
@@ -736,7 +754,7 @@ mod tests {
     use std::time::Duration;
 
     use rig_core::completion::message::{ToolName, ToolResultContent};
-    use rig_core::completion::{AssistantContent, Message, Usage};
+    use rig_core::completion::{AssistantContent, FinishReason, Message, Usage};
     use rig_core::operation::Finish;
     use rig_core::streaming::{PartKind, StreamEvent};
     use rig_core::test_utils::{MOCK_PROVIDER, MockCompletionModel, MockStreamEvent};
@@ -792,6 +810,15 @@ mod tests {
     /// 一轮流式回复，用量全空。
     fn turn(events: impl IntoIterator<Item = MockStreamEvent>) -> Vec<MockStreamEvent> {
         ending_with(events.into_iter().collect(), Usage::default())
+    }
+
+    /// 一轮被输出长度截断的流式回复：结束帧的停止原因是 `Length`。
+    fn truncated(mut events: Vec<MockStreamEvent>) -> Vec<MockStreamEvent> {
+        events.push(MockStreamEvent::FinalResponse(Finish {
+            reason: Some(FinishReason::Length),
+            ..Finish::default()
+        }));
+        events
     }
 
     /// 测试用：跑一次推理并收集回调收到的全部流项。
@@ -1050,6 +1077,77 @@ mod tests {
         assert_eq!(inference.context().len(), 2, "上下文原样不动");
         // 没有请求就没有流，也就没有回调。
         assert!(events.is_empty(), "幂等时不推任何事件：{events:?}");
+    }
+
+    #[tokio::test]
+    async fn 失败轮次不当作已回答且可以重试() {
+        for stop in [
+            StopReason::Error("厂商失败".into()),
+            StopReason::Aborted("调用方中止".into()),
+        ] {
+            let model = MockCompletionModel::from_stream_turns([turn([MockStreamEvent::text(
+                "重试的答案",
+            )])]);
+            let failed = Message::Assistant(
+                AssistantMessage::new(vec![AssistantContent::text("半截")]).with_stop(stop.clone()),
+            );
+            let context = Context::from_messages([Message::user("问"), failed]).await;
+
+            let (run, _ctx) = go(Inference::new(model.clone(), context)).await;
+            assert_eq!(run.end, End::Answer, "停止原因 {stop:?}");
+            assert_eq!(run.answer().unwrap(), "重试的答案");
+            assert_eq!(model.requests().len(), 1, "失败轮次应重新请求模型");
+        }
+    }
+
+    #[tokio::test]
+    async fn 被截断且没有工具调用算失败() {
+        let model =
+            MockCompletionModel::from_stream_turns([truncated(vec![MockStreamEvent::text(
+                "半截",
+            )])]);
+        let mut inference = Inference::new(
+            model.clone(),
+            Context::from_messages([Message::user("写长文")]).await,
+        );
+
+        let run = inference.run().await.unwrap();
+        assert_eq!(run.end, End::Failed(StopReason::Length));
+        assert_eq!(run.steps.len(), 1);
+        assert_eq!(run.steps[0].stop, StopReason::Length);
+        assert!(run.steps[0].tools.is_empty());
+        assert_eq!(model.requests().len(), 1, "截断算失败，不重放也不续跑");
+        let last = inference.context().messages().last().unwrap();
+        assert!(
+            matches!(last, Message::Assistant(message) if message.stop == Some(StopReason::Length)),
+            "截断的回复仍整块入栈"
+        );
+    }
+
+    #[tokio::test]
+    async fn 被截断但有工具调用时照常执行() {
+        let model = MockCompletionModel::from_stream_turns([
+            truncated(vec![MockStreamEvent::tool_call(
+                "call_1",
+                "add",
+                json!({"a": 1, "b": 2}),
+            )]),
+            turn([MockStreamEvent::text("等于 3。")]),
+        ]);
+        let (run, _ctx) = go(Inference::new(
+            model.clone(),
+            Context::from_messages([Message::user("加")]).await,
+        )
+        .with_tools([adder()]))
+        .await;
+
+        assert_eq!(run.end, End::Answer);
+        assert_eq!(run.steps.len(), 2);
+        assert!(!run.steps[0].tools[0].is_error);
+        assert_eq!(
+            run.steps[0].tools[0].content,
+            vec![ToolResultContent::text("3")]
+        );
     }
 
     #[tokio::test]

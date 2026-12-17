@@ -3,12 +3,13 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::Read as _;
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use base64::Engine as _;
-use rmcp::model::sha256_digest;
+use rmcp::model::{SKILL_MD, sha256_digest};
 use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
 
@@ -29,6 +30,7 @@ pub struct Library {
 struct Inner {
     config: Config,
     conn: tokio_rusqlite::Connection,
+    /// 只串行化「扫描/刷新索引」与整段写操作；只读查询在刷新完成后不占锁。
     lock: Mutex<()>,
 }
 
@@ -194,15 +196,12 @@ impl Library {
     }
 
     /// 如果根或技能的 mtime 变了，就刷新索引；没有变化时很快返回。
+    ///
+    /// 刷新在锁内完成（全量扫描、单技能重扫与写索引互斥），返回后锁已释放；
+    /// 调用方可以随后不持锁做只读 SQL（单个 `conn.call` 闭包在连接线程上原子执行）。
     pub async fn ensure_fresh(&self) -> Result<(), ToolError> {
         let _guard = self.inner.lock.lock().await;
         self.ensure_fresh_locked().await
-    }
-
-    async fn lock_fresh(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, ToolError> {
-        let guard = self.inner.lock.lock().await;
-        self.ensure_fresh_locked().await?;
-        Ok(guard)
     }
 
     async fn ensure_fresh_locked(&self) -> Result<(), ToolError> {
@@ -253,7 +252,7 @@ impl Library {
             }
             let mut stale = Vec::new();
             for info in &infos_check {
-                let skill_md = info.dir_path.join("SKILL.md");
+                let skill_md = info.dir_path.join(SKILL_MD);
                 let md_unchanged = match fs::metadata(&skill_md) {
                     Ok(meta) if meta.is_file() => {
                         meta.len() == info.size && mtime_ns(&meta) == info.mtime_ns
@@ -280,6 +279,7 @@ impl Library {
             return Ok(());
         }
 
+        let root_scope = scanner::RootScope::from_roots(&self.inner.config.roots);
         for info in stale {
             let Some((root_index, root)) = self
                 .inner
@@ -294,8 +294,9 @@ impl Library {
             let dir_rel = info.dir_rel.clone();
             let dir_path = info.dir_path.clone();
             let nested = info.nested;
+            let scope = root_scope.clone();
             let scan = tokio::task::spawn_blocking(move || {
-                scanner::scan_single(&root, root_index, rank, &dir_rel, &dir_path, nested)
+                scanner::scan_single(&root, root_index, rank, &scope, &dir_rel, &dir_path, nested)
             })
             .await
             .map_err(|error| ToolError::new("internal_error", format!("刷新任务失败：{error}")))?;
@@ -341,7 +342,7 @@ impl Library {
         query: Option<&str>,
         source: Option<&str>,
     ) -> Result<Vec<SkillRecord>, ToolError> {
-        let _guard = self.lock_fresh().await?;
+        self.ensure_fresh().await?;
         let query = query.map(str::to_lowercase);
         let source = source.map(str::to_string);
         let skills = self
@@ -374,7 +375,7 @@ impl Library {
         &self,
         include_nested: bool,
     ) -> Result<Vec<(SkillRecord, Vec<SkillFile>)>, ToolError> {
-        let _guard = self.lock_fresh().await?;
+        self.ensure_fresh().await?;
         Ok(self
             .inner
             .conn
@@ -387,7 +388,7 @@ impl Library {
         &self,
         uri_str: &str,
     ) -> Result<Option<(SkillRecord, Vec<SkillFile>)>, ToolError> {
-        let _guard = self.lock_fresh().await?;
+        self.ensure_fresh().await?;
         let uri_owned = uri_str.to_string();
         Ok(self
             .inner
@@ -407,7 +408,7 @@ impl Library {
         &self,
         uri_str: &str,
     ) -> Result<Option<SkillRecord>, ToolError> {
-        let _guard = self.lock_fresh().await?;
+        self.ensure_fresh().await?;
         let uri_owned = uri_str.to_string();
         Ok(self
             .inner
@@ -431,95 +432,69 @@ impl Library {
         uri_opt: Option<&str>,
         name_opt: Option<&str>,
     ) -> Result<(SkillRecord, Vec<SkillFile>), ToolError> {
-        let _guard = self.lock_fresh().await?;
-        let skill = self.resolve_skill_locked(uri_opt, name_opt).await?;
-        let id = skill.id;
-        let files = self
-            .inner
+        self.ensure_fresh().await?;
+        let uri_owned = uri_opt.map(str::to_string);
+        let name_owned = name_opt.map(str::to_string);
+        // 解析与文件清单在同一个连接调用里完成：并发写入替换技能会换 id，
+        // 分成两次查询会读到孤立的空文件清单。
+        self.inner
             .conn
-            .call(move |conn| Ok(index::load_files(conn, id)?))
-            .await?;
-        Ok((skill, files))
+            .call(move |conn| {
+                let skill = match resolve_skill_in_conn(
+                    conn,
+                    uri_owned.as_deref(),
+                    name_owned.as_deref(),
+                ) {
+                    Ok(skill) => skill,
+                    Err(error) => return Ok(Err(error)),
+                };
+                let files = index::load_files(conn, skill.id)?;
+                Ok(Ok((skill, files)))
+            })
+            .await?
     }
 
-    async fn resolve_skill_locked(
+    /// 按 uri 或 name 解析技能（单个连接调用）。
+    async fn resolve_skill(
         &self,
         uri_opt: Option<&str>,
         name_opt: Option<&str>,
     ) -> Result<SkillRecord, ToolError> {
-        if let Some(uri_str) = uri_opt.map(str::trim).filter(|uri| !uri.is_empty()) {
-            let uri_owned = uri_str.to_string();
-            let found = self
-                .inner
-                .conn
-                .call(move |conn| {
-                    if let Some(skill) = index::load_skill_by_uri(conn, &uri_owned)? {
-                        return Ok(Some(skill));
-                    }
-                    if !uri_owned.ends_with("/SKILL.md") {
-                        let with_md = format!("{}/SKILL.md", uri_owned.trim_end_matches('/'));
-                        if let Some(skill) = index::load_skill_by_uri(conn, &with_md)? {
-                            return Ok(Some(skill));
-                        }
-                    }
-                    Ok(None)
-                })
-                .await?;
-            return found
-                .ok_or_else(|| ToolError::new("not_found", format!("未找到技能 {uri_str}")));
-        }
-        if let Some(name) = name_opt.map(str::trim).filter(|name| !name.is_empty()) {
-            let name_owned = name.to_string();
-            let matches = self
-                .inner
-                .conn
-                .call(move |conn| Ok(index::load_skills_by_name(conn, &name_owned)?))
-                .await?;
-            return match matches.len() {
-                0 => Err(ToolError::new(
-                    "not_found",
-                    format!("未找到名为 {name:?} 的技能"),
-                )),
-                1 => Ok(matches.into_iter().next().expect("one skill")),
-                _ => {
-                    let candidates: Vec<Value> = matches
-                        .iter()
-                        .map(|skill| {
-                            json!({
-                                "name": skill.name,
-                                "uri": skill.uri,
-                                "source": skill.root_alias,
-                            })
-                        })
-                        .collect();
-                    Err(ToolError::new(
-                        "ambiguous_name",
-                        format!("有多个名为 {name:?} 的技能，请改用 uri"),
-                    )
-                    .with_details(json!({
-                        "name": name,
-                        "candidates": candidates,
-                    })))
-                }
-            };
-        }
-        Err(ToolError::new("invalid_arguments", "需要提供 uri 或 name"))
+        let uri_owned = uri_opt.map(str::to_string);
+        let name_owned = name_opt.map(str::to_string);
+        self.inner
+            .conn
+            .call(move |conn| {
+                Ok(resolve_skill_in_conn(
+                    conn,
+                    uri_owned.as_deref(),
+                    name_owned.as_deref(),
+                ))
+            })
+            .await?
     }
 
     /// 读取 `SKILL.md` 正文（已去掉 frontmatter）；正文不存库，直接读磁盘。
     pub async fn load_skill_body(&self, skill: &SkillRecord) -> Result<String, ToolError> {
         let (_root_cfg, root_path) = self.skill_root(skill)?;
         let dir_rel = skill.dir_rel.clone();
-        let path_display = skill.dir_path.join("SKILL.md").display().to_string();
+        let path_display = skill.dir_path.join(SKILL_MD).display().to_string();
         let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ToolError> {
             let root = safe_fs::open_root(&root_path).map_err(|error| {
                 ToolError::new("not_found", format!("读取 {path_display} 失败：{error}"))
             })?;
-            let dir = safe_fs::open_dir(&root, &dir_rel).map_err(|error| {
-                ToolError::new("not_found", format!("读取 {path_display} 失败：{error}"))
+            let dir = open_skill_dir_nofollow(&root, &dir_rel).map_err(|error| match error {
+                SafeError::Symlink => ToolError::new(
+                    "symlink_not_allowed",
+                    format!("技能目录 {dir_rel} 是 symlink，拒绝读取"),
+                ),
+                SafeError::Escape => {
+                    ToolError::new("path_escape", format!("技能目录 {dir_rel} 超出根目录范围"))
+                }
+                other => ToolError::new("not_found", format!("读取 {path_display} 失败：{other}")),
             })?;
             let mut file =
-                safe_fs::open_file_read(&dir, "SKILL.md").map_err(|error| match error {
+                safe_fs::open_file_read(&dir, SKILL_MD).map_err(|error| match error {
                     SafeError::IsDir | SafeError::NotRegular => {
                         ToolError::new("not_regular_file", "SKILL.md 不是普通文件")
                     }
@@ -588,15 +563,20 @@ impl Library {
                     format!("无法解析技能目录 {skill_dir_display}：{error}"),
                 )
             })?;
-            let skill_dir_fd = safe_fs::open_dir(&root, &dir_rel).map_err(|error| match error {
-                SafeError::Escape => {
-                    ToolError::new("path_escape", format!("技能目录 {dir_rel} 超出根目录范围"))
-                }
-                other => ToolError::new(
-                    "not_found",
-                    format!("无法解析技能目录 {skill_dir_display}：{other}"),
-                ),
-            })?;
+            let skill_dir_fd =
+                open_skill_dir_nofollow(&root, &dir_rel).map_err(|error| match error {
+                    SafeError::Symlink => ToolError::new(
+                        "symlink_not_allowed",
+                        format!("技能目录 {dir_rel} 是 symlink，拒绝列出目录"),
+                    ),
+                    SafeError::Escape => {
+                        ToolError::new("path_escape", format!("技能目录 {dir_rel} 超出根目录范围"))
+                    }
+                    other => ToolError::new(
+                        "not_found",
+                        format!("无法解析技能目录 {skill_dir_display}：{other}"),
+                    ),
+                })?;
             let dir_fd = if rel_dir.is_empty() {
                 skill_dir_fd
             } else {
@@ -667,7 +647,7 @@ impl Library {
 
     /// 全局扫描诊断。
     pub async fn global_diagnostics(&self) -> Result<Vec<Diagnostic>, ToolError> {
-        let _guard = self.lock_fresh().await?;
+        self.ensure_fresh().await?;
         Ok(self
             .inner
             .conn
@@ -677,7 +657,7 @@ impl Library {
 
     /// 所有技能（含禁用与嵌套），供校验汇总。
     pub async fn all_skills(&self) -> Result<Vec<SkillRecord>, ToolError> {
-        let _guard = self.lock_fresh().await?;
+        self.ensure_fresh().await?;
         Ok(self
             .inner
             .conn
@@ -691,8 +671,8 @@ impl Library {
         uri_opt: Option<&str>,
         name_opt: Option<&str>,
     ) -> Result<SkillRecord, ToolError> {
-        let _guard = self.lock_fresh().await?;
-        self.resolve_skill_locked(uri_opt, name_opt).await
+        self.ensure_fresh().await?;
+        self.resolve_skill(uri_opt, name_opt).await
     }
 
     // ---------- 写入接口 ----------
@@ -729,8 +709,12 @@ impl Library {
                     format!("无法解析可写根 {root_for_display}：{error}"),
                 )
             })?;
-            safe_fs::open_dir(&root_fd, &dir_rel).map_err(|error| match error {
-                SafeError::Escape | SafeError::Symlink => ToolError::new(
+            open_skill_dir_nofollow(&root_fd, &dir_rel).map_err(|error| match error {
+                SafeError::Symlink => ToolError::new(
+                    "symlink_not_allowed",
+                    format!("技能目录 {dir_rel} 是 symlink，拒绝写入"),
+                ),
+                SafeError::Escape => ToolError::new(
                     "symlink_escape",
                     format!(
                         "技能目录 {skill_for_display} 不在可写根 {root_for_display} 内，拒绝写入"
@@ -759,11 +743,13 @@ impl Library {
     ) -> Result<SkillRecord, ToolError> {
         let dir_rel = old.dir_rel.clone();
         let nested = old.nested;
+        let scope = scanner::RootScope::from_roots(&self.inner.config.roots);
         let scanned = tokio::task::spawn_blocking(move || {
             scanner::scan_single(
                 &root,
                 root_index,
                 rank,
+                &scope,
                 &dir_rel,
                 &canonical_skill_dir,
                 nested,
@@ -895,7 +881,7 @@ impl Library {
                         },
                     )?;
                 if let Err(error) =
-                    safe_fs::write_atomic_at(&dir_fd, "SKILL.md", content_for_write.as_bytes())
+                    safe_fs::write_atomic_at(&dir_fd, SKILL_MD, content_for_write.as_bytes())
                 {
                     let _ = safe_fs::remove_dir_tree_under(&root_fd, &name_for_dir);
                     return Err(ToolError::new(
@@ -919,11 +905,13 @@ impl Library {
         let root_for_scan = root.clone();
         let name_for_scan = name.clone();
         let dir_for_scan = canonical_skill_dir.clone();
+        let scope = scanner::RootScope::from_roots(&self.inner.config.roots);
         let scanned = tokio::task::spawn_blocking(move || {
             scanner::scan_single(
                 &root_for_scan,
                 root_index,
                 rank,
+                &scope,
                 &name_for_scan,
                 &dir_for_scan,
                 false,
@@ -967,7 +955,7 @@ impl Library {
         let _guard = self.inner.lock.lock().await;
         self.ensure_fresh_locked().await?;
         let skill = self
-            .resolve_skill_locked(args.uri.as_deref(), args.name.as_deref())
+            .resolve_skill(args.uri.as_deref(), args.name.as_deref())
             .await?;
         let (_root, root_path, skill_dir_path) = self.writable_target(&skill).await?;
         let dir_rel = skill.dir_rel.clone();
@@ -993,15 +981,20 @@ impl Library {
                     format!("无法解析可写根 {}：{error}", root_path.display()),
                 )
             })?;
-            let dir_fd = safe_fs::open_dir(&root_fd, &dir_rel).map_err(|error| match error {
-                SafeError::Escape => ToolError::new(
-                    "symlink_escape",
-                    format!("技能目录 {dir_rel} 超出可写根范围，拒绝写入"),
-                ),
-                other => ToolError::new("not_found", format!("无法解析技能目录：{other}")),
-            })?;
+            let dir_fd =
+                open_skill_dir_nofollow(&root_fd, &dir_rel).map_err(|error| match error {
+                    SafeError::Symlink => ToolError::new(
+                        "symlink_not_allowed",
+                        format!("技能目录 {dir_rel} 是 symlink，拒绝写入"),
+                    ),
+                    SafeError::Escape => ToolError::new(
+                        "symlink_escape",
+                        format!("技能目录 {dir_rel} 超出可写根范围，拒绝写入"),
+                    ),
+                    other => ToolError::new("not_found", format!("无法解析技能目录：{other}")),
+                })?;
             let mut file =
-                safe_fs::open_file_nofollow(&dir_fd, "SKILL.md").map_err(|error| match error {
+                safe_fs::open_file_nofollow(&dir_fd, SKILL_MD).map_err(|error| match error {
                     SafeError::Symlink => {
                         ToolError::new("symlink_not_allowed", "SKILL.md 是 symlink，拒绝写入")
                     }
@@ -1073,7 +1066,7 @@ impl Library {
                 &current_name,
             )
             .map_err(|error| ToolError::new("invalid_skill_md", error))?;
-            safe_fs::write_atomic_at(&dir_fd, "SKILL.md", new_content.as_bytes()).map_err(
+            safe_fs::write_atomic_at(&dir_fd, SKILL_MD, new_content.as_bytes()).map_err(
                 |error| ToolError::new("io_error", format!("写入 SKILL.md 失败：{error}")),
             )?;
             Ok(())
@@ -1095,7 +1088,7 @@ impl Library {
     /// 写入技能内的支持文件，路径逐段校验 symlink 与特殊文件。
     pub async fn write_file(&self, args: WriteFileArgs) -> Result<FileWriteResult, ToolError> {
         let rel = uri::validate_relative_path(&args.path)?;
-        if rel == "SKILL.md" {
+        if rel == SKILL_MD {
             return Err(ToolError::new(
                 "invalid_arguments",
                 "请用 skill_write 修改 SKILL.md",
@@ -1113,7 +1106,7 @@ impl Library {
         let _guard = self.inner.lock.lock().await;
         self.ensure_fresh_locked().await?;
         let skill = self
-            .resolve_skill_locked(args.uri.as_deref(), args.name.as_deref())
+            .resolve_skill(args.uri.as_deref(), args.name.as_deref())
             .await?;
         let (_root, root_path, skill_dir_path) = self.writable_target(&skill).await?;
         let dir_rel = skill.dir_rel.clone();
@@ -1129,13 +1122,18 @@ impl Library {
                     format!("无法解析可写根 {}：{error}", root_path.display()),
                 )
             })?;
-            let dir_fd = safe_fs::open_dir(&root_fd, &dir_rel).map_err(|error| match error {
-                SafeError::Escape => ToolError::new(
-                    "symlink_escape",
-                    format!("技能目录 {dir_rel} 超出可写根范围，拒绝写入"),
-                ),
-                other => ToolError::new("not_found", format!("无法解析技能目录：{other}")),
-            })?;
+            let dir_fd =
+                open_skill_dir_nofollow(&root_fd, &dir_rel).map_err(|error| match error {
+                    SafeError::Symlink => ToolError::new(
+                        "symlink_not_allowed",
+                        format!("技能目录 {dir_rel} 是 symlink，拒绝写入"),
+                    ),
+                    SafeError::Escape => ToolError::new(
+                        "symlink_escape",
+                        format!("技能目录 {dir_rel} 超出可写根范围，拒绝写入"),
+                    ),
+                    other => ToolError::new("not_found", format!("无法解析技能目录：{other}")),
+                })?;
             let parts: Vec<&str> = rel_for_task.split('/').collect();
             let mut current = dir_fd;
             for (index, part) in parts.iter().enumerate() {
@@ -1253,7 +1251,7 @@ impl Library {
         let _guard = self.inner.lock.lock().await;
         self.ensure_fresh_locked().await?;
         let skill = self
-            .resolve_skill_locked(args.uri.as_deref(), args.name.as_deref())
+            .resolve_skill(args.uri.as_deref(), args.name.as_deref())
             .await?;
         let (_root, root_path, _skill_dir_path) = self.writable_target(&skill).await?;
         let expected = args.expected_digest.clone();
@@ -1270,15 +1268,21 @@ impl Library {
                 )
             })?;
             let dir_fd =
-                safe_fs::open_dir(&root_fd, &dir_rel_for_task).map_err(|error| match error {
-                    SafeError::Escape => ToolError::new(
-                        "symlink_escape",
-                        format!("技能目录 {dir_rel_for_task} 超出可写根范围，拒绝删除"),
-                    ),
-                    other => ToolError::new("not_found", format!("无法解析技能目录：{other}")),
-                })?;
+                open_skill_dir_nofollow(&root_fd, &dir_rel_for_task).map_err(
+                    |error| match error {
+                        SafeError::Symlink => ToolError::new(
+                            "symlink_not_allowed",
+                            format!("技能目录 {dir_rel_for_task} 是 symlink，拒绝删除"),
+                        ),
+                        SafeError::Escape => ToolError::new(
+                            "symlink_escape",
+                            format!("技能目录 {dir_rel_for_task} 超出可写根范围，拒绝删除"),
+                        ),
+                        other => ToolError::new("not_found", format!("无法解析技能目录：{other}")),
+                    },
+                )?;
             let mut file =
-                safe_fs::open_file_read(&dir_fd, "SKILL.md").map_err(|error| match error {
+                safe_fs::open_file_read(&dir_fd, SKILL_MD).map_err(|error| match error {
                     SafeError::NotFound => {
                         ToolError::new("not_found", format!("读取 SKILL.md 失败：{error}"))
                     }
@@ -1336,6 +1340,73 @@ fn mtime_ns(meta: &fs::Metadata) -> i64 {
         .unwrap_or(0)
 }
 
+/// 从根 FD 逐段打开技能目录，拒绝任何 symlink 组件。
+///
+/// 扫描器允许根下指向已配置根的 symlink 技能；但读写工具一律不跟随
+/// 技能目录本身的 symlink，避免经由符号链接触写/读错目标。
+fn open_skill_dir_nofollow(root: &OwnedFd, dir_rel: &str) -> Result<OwnedFd, SafeError> {
+    let mut current = safe_fs::open_dir(root, "")?;
+    for part in dir_rel.split('/').filter(|part| !part.is_empty()) {
+        current = safe_fs::open_child_dir(&current, part)?;
+    }
+    Ok(current)
+}
+
+/// 在已打开连接上按 uri 或 name 解析技能；重名时返回候选列表。
+///
+/// 不依赖调用方的锁：读写路径共用，调用方只负责把整个解析放进一次
+/// `conn.call` 里。
+fn resolve_skill_in_conn(
+    conn: &rusqlite::Connection,
+    uri_opt: Option<&str>,
+    name_opt: Option<&str>,
+) -> Result<SkillRecord, ToolError> {
+    if let Some(uri_str) = uri_opt.map(str::trim).filter(|uri| !uri.is_empty()) {
+        if let Some(skill) = index::load_skill_by_uri(conn, uri_str)? {
+            return Ok(skill);
+        }
+        let suffix = format!("/{SKILL_MD}");
+        if !uri_str.ends_with(&suffix) {
+            let with_md = uri::skill_md_uri(uri_str.trim_end_matches('/'));
+            if let Some(skill) = index::load_skill_by_uri(conn, &with_md)? {
+                return Ok(skill);
+            }
+        }
+        return Err(ToolError::new("not_found", format!("未找到技能 {uri_str}")));
+    }
+    if let Some(name) = name_opt.map(str::trim).filter(|name| !name.is_empty()) {
+        let matches = index::load_skills_by_name(conn, name)?;
+        return match matches.len() {
+            0 => Err(ToolError::new(
+                "not_found",
+                format!("未找到名为 {name:?} 的技能"),
+            )),
+            1 => Ok(matches.into_iter().next().expect("one skill")),
+            _ => {
+                let candidates: Vec<Value> = matches
+                    .iter()
+                    .map(|skill| {
+                        json!({
+                            "name": skill.name,
+                            "uri": skill.uri,
+                            "source": skill.root_alias,
+                        })
+                    })
+                    .collect();
+                Err(ToolError::new(
+                    "ambiguous_name",
+                    format!("有多个名为 {name:?} 的技能，请改用 uri"),
+                )
+                .with_details(json!({
+                    "name": name,
+                    "candidates": candidates,
+                })))
+            }
+        };
+    }
+    Err(ToolError::new("invalid_arguments", "需要提供 uri 或 name"))
+}
+
 fn read_file_blocking(root_path: &Path, dir_rel: &str, rel: &str) -> Result<FileData, ToolError> {
     let root = safe_fs::open_root(root_path).map_err(|error| {
         ToolError::new(
@@ -1343,7 +1414,11 @@ fn read_file_blocking(root_path: &Path, dir_rel: &str, rel: &str) -> Result<File
             format!("无法解析技能目录 {}：{error}", root_path.display()),
         )
     })?;
-    let dir = safe_fs::open_dir(&root, dir_rel).map_err(|error| match error {
+    let dir = open_skill_dir_nofollow(&root, dir_rel).map_err(|error| match error {
+        SafeError::Symlink => ToolError::new(
+            "symlink_not_allowed",
+            format!("技能目录 {dir_rel} 是 symlink，拒绝读取"),
+        ),
         SafeError::Escape => {
             ToolError::new("path_escape", format!("技能目录 {dir_rel} 超出根目录范围"))
         }

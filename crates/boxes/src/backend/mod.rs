@@ -7,16 +7,20 @@
 //! 方式挂到容器 `/workspace`），容器与宿主看到同一份文件；路径安全由
 //! `core::safe_fs` 的目录 FD + `openat2` 保证（见 `crate::fs`）。这样避免了
 //! Podman archive API 的 tar 历史问题与整目录传输开销，也与
-//! `docs/research/toolbox.md` 推荐的 v1 主路径一致。
+//! `docs/research/toolbox.md` 的方案对比里「宿主直接操作租户工作目录」这条
+//! v1 主路径结论一致。
+//!
+//! exec 相关的数据形状直接用 bollard 的上游类型（`CreateExecOptions`、
+//! `LogOutput`、`ExecInspectResponse`），不在本地另造同名概念；mock 后端也按
+//! 同一套上游类型构造，保证单测覆盖的是生产同款接口。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::pin::Pin;
 
 use async_trait::async_trait;
-use futures::Stream;
+use bollard::exec::{CreateExecOptions, StartExecResults};
+use bollard::models::ExecInspectResponse;
 use thiserror::Error;
-use tokio::io::AsyncWrite;
 
 pub mod podman;
 
@@ -110,62 +114,17 @@ pub struct ContainerInfo {
     pub labels: HashMap<String, String>,
 }
 
-/// 一次 exec 请求。
-#[derive(Debug, Clone)]
-pub struct ExecRequest {
-    /// argv，直接传给 exec，不经宿主 shell 拼接。
-    pub cmd: Vec<String>,
-    /// 环境变量 `KEY=VALUE`。
-    pub env: Vec<String>,
-    /// 工作目录。
-    pub working_dir: Option<String>,
-    /// 是否接入标准输入。
-    pub stdin: bool,
-    /// 是否分配 TTY。
-    pub tty: bool,
-}
-
-impl ExecRequest {
-    /// 用给定 argv 构造默认 exec 请求。
-    pub fn new(cmd: Vec<String>) -> Self {
-        Self {
-            cmd,
-            env: Vec::new(),
-            working_dir: None,
-            stdin: false,
-            tty: false,
-        }
-    }
-}
-
-/// exec 输出块。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ExecChunk {
-    /// 标准输出。
-    Stdout(Vec<u8>),
-    /// 标准错误。
-    Stderr(Vec<u8>),
-}
-
-/// exec 状态。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ExecStatus {
-    /// 是否仍在运行。
-    pub running: bool,
-    /// 退出码（已退出时）。
-    pub exit_code: Option<i64>,
-    /// 容器内进程 id。
-    pub pid: Option<i64>,
-}
-
 /// 已启动的 exec 句柄。
+///
+/// 为什么要保留这一层而不是直接返回 bollard 的 [`StartExecResults`]：
+/// `StartExecResults` 本身只带输出流与输入流，不带 exec id，而之后查退出码
+/// 必须用 exec id 调 `inspect_exec`；这里只给它配一个 id，流与输入仍直接用
+/// bollard 上游类型，不自造 chunk/状态枚举。
 pub struct ExecHandle {
     /// exec id。
     pub exec_id: String,
-    /// 合并的 stdout/stderr 流。
-    pub output: Pin<Box<dyn Stream<Item = Result<ExecChunk, BackendError>> + Send>>,
-    /// 标准输入（仅在请求接入时提供）。
-    pub input: Option<Pin<Box<dyn AsyncWrite + Send>>>,
+    /// bollard 的 attach 结果（合并的 `LogOutput` 流与标准输入）。
+    pub results: StartExecResults,
 }
 
 impl std::fmt::Debug for ExecHandle {
@@ -173,7 +132,7 @@ impl std::fmt::Debug for ExecHandle {
         formatter
             .debug_struct("ExecHandle")
             .field("exec_id", &self.exec_id)
-            .field("has_input", &self.input.is_some())
+            .field("results", &self.results)
             .finish()
     }
 }
@@ -181,6 +140,12 @@ impl std::fmt::Debug for ExecHandle {
 /// 容器后端。
 ///
 /// 只暴露白名单操作；不提供任意镜像、挂载、特权参数入口。
+///
+/// 为什么保留这层 trait 而不是让调用方直接持有 bollard `Docker`：单测要用
+/// 内存 mock 跑容器生命周期与 exec，不连真 Podman；trait 的参数与返回值都用
+/// bollard 的上游类型（[`CreateExecOptions`]、[`StartExecResults`] 里的
+/// `LogOutput`、[`ExecInspectResponse`]），mock 只是同一接口的内存实现，
+/// 不重新定义 exec 请求/输出/状态语义。
 #[async_trait]
 pub trait ContainerBackend: Send + Sync + 'static {
     /// 确保租户容器存在且运行；配置指纹相同则复用，不同则重建。
@@ -197,10 +162,10 @@ pub trait ContainerBackend: Send + Sync + 'static {
     async fn start_exec(
         &self,
         container: &str,
-        request: ExecRequest,
+        options: CreateExecOptions<String>,
     ) -> Result<ExecHandle, BackendError>;
     /// 查询 exec 状态。
-    async fn inspect_exec(&self, exec_id: &str) -> Result<ExecStatus, BackendError>;
+    async fn inspect_exec(&self, exec_id: &str) -> Result<ExecInspectResponse, BackendError>;
     /// 根据容器内 pid 文件尽力杀掉进程组（wrapper 记录的 pid/pgid）。
     async fn kill_process_group(&self, container: &str, pid_file: &str)
     -> Result<(), BackendError>;

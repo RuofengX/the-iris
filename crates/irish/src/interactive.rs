@@ -62,11 +62,17 @@ impl IrisInput {
         let _ = shell.lock().await.add_to_history(line);
     }
 
-    /// 准备本轮要交给 infer 的 MCP 配置。
-    async fn prepare_mcp(&mut self, guide: Guide) -> Result<Vec<McpConfig>, String> {
+    /// 准备本轮要交给 infer 的 MCP 配置，以及需要告诉用户的话。
+    ///
+    /// 本机 MCP 退回私有目录时套接字只有当前 uid 能连（跨 UID 的 infer 连不上），
+    /// 这句要直接给用户看，不能只写 stderr。
+    async fn prepare_mcp(
+        &mut self,
+        guide: Guide,
+    ) -> Result<(Vec<McpConfig>, Option<String>), String> {
         match guide {
             Guide::Sandbox => chat::sandbox_mcp(&self.config.boxes)
-                .map(|mcp| vec![mcp])
+                .map(|mcp| (vec![mcp], None))
                 .map_err(|error| error.to_string()),
             Guide::Local => {
                 if self.host.is_none() {
@@ -79,14 +85,11 @@ impl IrisInput {
                     .map_err(|error| error.to_string())?;
                     self.host = Some(host);
                 }
-                let socket = self
-                    .host
-                    .as_ref()
-                    .expect("刚确认本机 MCP 已启动")
-                    .socket_path()
-                    .to_path_buf();
+                let host = self.host.as_ref().expect("刚确认本机 MCP 已启动");
+                let note = host.note().map(str::to_string);
+                let socket = host.socket_path().to_path_buf();
                 chat::local_mcp(&socket)
-                    .map(|mcp| vec![mcp])
+                    .map(|mcp| (vec![mcp], note))
                     .map_err(|error| error.to_string())
             }
         }
@@ -103,8 +106,8 @@ impl IrisInput {
             eprintln!("✗ {error}");
             return;
         }
-        let mcps = match self.prepare_mcp(guide).await {
-            Ok(mcps) => mcps,
+        let (mcps, note) = match self.prepare_mcp(guide).await {
+            Ok(prepared) => prepared,
             Err(error) => {
                 eprintln!("✗ {error}");
                 return;
@@ -112,7 +115,7 @@ impl IrisInput {
         };
         match guide {
             Guide::Sandbox => self.chat_sandbox(text, mcps).await,
-            Guide::Local => self.chat_local(text, mcps).await,
+            Guide::Local => self.chat_local(text, mcps, note).await,
         }
     }
 
@@ -142,7 +145,7 @@ impl IrisInput {
     }
 
     /// 双冒号本机：不进 raw mode，顺序流式输出，工具输出与模型文字自然交错。
-    async fn chat_local(&self, text: String, mcps: Vec<McpConfig>) {
+    async fn chat_local(&self, text: String, mcps: Vec<McpConfig>, note: Option<String>) {
         let cancel = Cancel::new();
         let guard = match CtrlCGuard::install() {
             Ok(guard) => Some(guard),
@@ -165,6 +168,10 @@ impl IrisInput {
         });
 
         let mut printer = SequentialPrinter::new(self.line.clone());
+        // 本机 MCP 退回私有目录时把原因先说给用户（不只写到 stderr）。
+        if let Some(note) = note {
+            printer.notice(&note);
+        }
         let result = {
             let mut chat = self.chat.lock().await;
             chat.ask_with_mcp(Guide::Local, &text, &mcps, &cancel, |update| {

@@ -1,19 +1,17 @@
 //! boxes 的 MCP 服务端：`shell` 与 `fs_*` 工具。
 //!
 //! 处理器在构造时绑定租户；工具参数里没有也不可能选租户，模型只能操作
-//! 绑定租户的容器与工作目录。工具失败返回 `CallToolResult::error` 文本，不抛
-//! JSON-RPC 协议错误。
+//! 绑定租户的容器与工作目录。工具执行失败返回 `CallToolResult::error` 文本，
+//! 不抛 JSON-RPC 协议错误；`call_tool` / `list_tools` 分派全部由 rmcp 的
+//! `#[tool_handler]` 宏生成（复用 `ToolRouter::call`），本文件不再手写分派或
+//! 匹配上游错误文案；参数反序列化失败沿用 rmcp 的 `CallToolResult::error`
+//! 文本，未知工具由上游返回 JSON-RPC `invalid_params` 错误。
 
 use std::sync::Arc;
 
-use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    ServerCapabilities, ServerConfig, Tool,
-};
-use rmcp::service::RequestContext;
-use rmcp::{ErrorData, RoleServer, ServerHandler, tool, tool_handler, tool_router};
+use rmcp::model::{Implementation, ServerCapabilities, ServerConfig, Tool};
+use rmcp::{ServerHandler, tool, tool_handler, tool_router};
 
 use crate::fs;
 use crate::service::Service;
@@ -181,47 +179,6 @@ impl ServerHandler for BoxesHandler {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("boxes", env!("CARGO_PKG_VERSION")))
     }
-
-    async fn call_tool(
-        &self,
-        request: CallToolRequestParams,
-        context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResponse, ErrorData> {
-        let name = request.name.to_string();
-        let router = Self::tool_router();
-        if !router.has_route(name.as_str()) {
-            let result = CallToolResult::error(vec![ContentBlock::text(tool_error(format!(
-                "未知工具: {name}"
-            )))]);
-            return Ok(CallToolResponse::Complete(result));
-        }
-        let tcc = ToolCallContext::new(self, request, context);
-        let response = router.call(tcc).await?;
-        Ok(normalize_deserialize_error(&name, response))
-    }
-}
-
-/// 把 rmcp 的参数反序列化错误换回本服务原来的「错误: <工具名> 参数不合法: ...」文本。
-fn normalize_deserialize_error(tool: &str, response: CallToolResponse) -> CallToolResponse {
-    let Some(detail) = deserialize_detail(&response) else {
-        return response;
-    };
-    CallToolResponse::Complete(CallToolResult::error(vec![ContentBlock::text(format!(
-        "错误: {tool} 参数不合法: {detail}"
-    ))]))
-}
-
-fn deserialize_detail(response: &CallToolResponse) -> Option<String> {
-    let CallToolResponse::Complete(result) = response else {
-        return None;
-    };
-    if result.is_error != Some(true) {
-        return None;
-    }
-    let text = result.content.first().and_then(ContentBlock::as_text)?;
-    text.text
-        .strip_prefix("failed to deserialize parameters: ")
-        .map(str::to_string)
 }
 
 #[cfg(test)]
@@ -444,20 +401,27 @@ mod tests {
     }
 
     /// 真实 rootless Podman 的 MCP 端到端测试：经 UDS Streamable HTTP 客户端
-    /// 跑一次 `shell` 与一次 `fs_write` + `fs_read`。默认忽略；手工运行方式：
+    /// 跑一次 `shell` 与一次 `fs_write` + `fs_read`。默认跳过（没设
+    /// `IRIS_BOXES_TEST_PODMAN=1` 就直接返回 ok），变量名与 `tests/podman.rs`、
+    /// `backend/podman.rs` 三处统一：
     ///
     /// ```sh
     /// podman pull docker.io/library/debian:12-slim
-    /// cargo test -p boxes -- --ignored 真实_podman_mcp_端到端
+    /// IRIS_BOXES_TEST_PODMAN=1 cargo test -p boxes 真实_podman_mcp_端到端 -- --nocapture
     ///
-    /// # 指定套接字或镜像：
-    /// BOXES_TEST_PODMAN_SOCKET=unix:///run/user/1000/podman/podman.sock \
-    /// BOXES_TEST_IMAGE=docker.io/library/debian:12-slim \
-    /// cargo test -p boxes -- --ignored 真实_podman_mcp_端到端 --nocapture
+    /// # 指定套接字、镜像或允许按需拉取：
+    /// IRIS_BOXES_TEST_PODMAN=1 \
+    /// IRIS_BOXES_TEST_PODMAN_SOCKET=unix:///run/user/1000/podman/podman.sock \
+    /// IRIS_BOXES_TEST_IMAGE=docker.io/library/debian:12-slim \
+    /// IRIS_BOXES_TEST_ALLOW_PULL=1 \
+    /// cargo test -p boxes 真实_podman_mcp_端到端 -- --nocapture
     /// ```
     #[tokio::test]
-    #[ignore = "需要本机 rootless Podman socket 与本地镜像；用法见 crates/boxes/README.md"]
     async fn 真实_podman_mcp_端到端() {
+        if std::env::var("IRIS_BOXES_TEST_PODMAN").ok().as_deref() != Some("1") {
+            eprintln!("跳过真实 Podman 测试：设置 IRIS_BOXES_TEST_PODMAN=1 后运行");
+            return;
+        }
         use std::collections::HashMap;
 
         use crate::backend::ContainerBackend;
@@ -468,14 +432,17 @@ mod tests {
         use crate::test_util::{TempDir, connect_mcp, tool_names};
 
         let dir = TempDir::new("podman-mcp-it");
-        let socket =
-            std::env::var("BOXES_TEST_PODMAN_SOCKET").unwrap_or_else(|_| default_podman_socket());
-        let image = std::env::var("BOXES_TEST_IMAGE")
+        let socket = std::env::var("IRIS_BOXES_TEST_PODMAN_SOCKET")
+            .or_else(|_| std::env::var("IRIS_BOXES__PODMAN_SOCKET"))
+            .unwrap_or_else(|_| default_podman_socket());
+        let image = std::env::var("IRIS_BOXES_TEST_IMAGE")
             .unwrap_or_else(|_| "docker.io/library/debian:12-slim".to_string());
+        let allow_image_pull =
+            std::env::var("IRIS_BOXES_TEST_ALLOW_PULL").ok().as_deref() == Some("1");
         let config = Config {
             podman_socket: socket,
             image,
-            allow_image_pull: false,
+            allow_image_pull,
             workspace_root: dir.0.join("workspaces").to_string_lossy().into_owned(),
             socket_path: dir.0.join("boxes.sock").to_string_lossy().into_owned(),
             idle_ttl_secs: 60,

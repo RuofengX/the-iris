@@ -93,6 +93,10 @@ impl A2aDispatcher {
         Ok(match reply {
             Ok(reply) => reply_outcome(reply, usage),
             Err(CallError::Cancelled) => DispatchOutcome::Cancelled { usage },
+            Err(error @ CallError::CancelUnconfirmed(_)) => DispatchOutcome::CancelUnconfirmed {
+                note: error.to_string(),
+                usage,
+            },
             Err(error) => DispatchOutcome::Failed {
                 note: error.to_string(),
                 usage,

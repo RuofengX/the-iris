@@ -4,13 +4,13 @@
 //! 挂载、特权参数。
 
 use std::collections::HashMap;
-use std::pin::Pin;
 
 use async_trait::async_trait;
 use bollard::Docker;
-use bollard::container::LogOutput;
 use bollard::exec::{CreateExecOptions, StartExecOptions, StartExecResults};
-use bollard::models::{ContainerCreateBody, ContainerSummaryStateEnum, HostConfig};
+use bollard::models::{
+    ContainerCreateBody, ContainerSummaryStateEnum, ExecInspectResponse, HostConfig,
+};
 use bollard::query_parameters::{
     CreateContainerOptionsBuilder, CreateImageOptionsBuilder, InspectContainerOptions,
     InspectImageOptions, ListContainersOptionsBuilder, RemoveContainerOptionsBuilder,
@@ -19,8 +19,7 @@ use bollard::query_parameters::{
 use futures::StreamExt;
 
 use super::{
-    BackendError, ContainerBackend, ContainerInfo, ContainerSpec, ExecChunk, ExecHandle,
-    ExecRequest, ExecStatus, WORKSPACE_MOUNT,
+    BackendError, ContainerBackend, ContainerInfo, ContainerSpec, ExecHandle, WORKSPACE_MOUNT,
 };
 use crate::tenant::{LABEL_MANAGED, LABEL_SPEC, LABEL_TENANT, MANAGED_VALUE};
 
@@ -41,8 +40,20 @@ fn bollard_timeout(timeout_secs: u64) -> u64 {
 ///
 /// `$1` 是 wrapper 记录的 pid 文件（shell 进程是 setsid 的会话首进程，pid 即
 /// pgid）；先 TERM 整组，等待片刻后 KILL，失败不影响调用方。
-const KILL_SCRIPT: &str = r#"p=$(cat "$1" 2>/dev/null) || exit 0
-case "$p" in *[!0-9]*|'') exit 0;; esac
+///
+/// wrapper 刚启动时可能还没写 pid 文件（特别是取消正好落在 start_exec 里），
+/// 所以读 pid 文件做有限重试：短间隔、有限次，最多等约 1 秒；仍读不到就放弃，
+/// 不无限循环，也不让 kill 调用永久挂起。
+const KILL_SCRIPT: &str = r#"p=
+i=0
+while [ "$i" -lt 20 ]; do
+  p=$(cat "$1" 2>/dev/null) || p=
+  case "$p" in *[!0-9]*|'') p=;; esac
+  if [ -n "$p" ]; then break; fi
+  sleep 0.05
+  i=$((i+1))
+done
+if [ -z "$p" ]; then exit 0; fi
 kill -TERM "-$p" 2>/dev/null || kill -TERM "$p" 2>/dev/null || true
 i=0
 while [ "$i" -lt 10 ]; do
@@ -148,6 +159,17 @@ impl PodmanBackend {
             BackendError::runtime(context, error)
         }
     }
+
+    /// 启动后用 inspect 确认容器确实在运行；不 running 或不存在给明确错误。
+    async fn confirm_running(&self, name: &str) -> Result<ContainerInfo, BackendError> {
+        match self.inspect_container(name).await? {
+            Some(info) if info.running => Ok(info),
+            Some(_) => Err(BackendError::Runtime(format!(
+                "容器 {name} 启动后未处于运行状态"
+            ))),
+            None => Err(BackendError::ContainerNotFound(name.to_string())),
+        }
+    }
 }
 
 /// 404 表示资源不存在。
@@ -156,6 +178,17 @@ fn is_not_found(error: &bollard::errors::Error) -> bool {
         error,
         bollard::errors::Error::DockerResponseServerError {
             status_code: 404,
+            ..
+        }
+    )
+}
+
+/// 304 表示容器已经停止。
+fn is_already_stopped(error: &bollard::errors::Error) -> bool {
+    matches!(
+        error,
+        bollard::errors::Error::DockerResponseServerError {
+            status_code: 304,
             ..
         }
     )
@@ -198,6 +231,7 @@ pub fn build_create_body(spec: &ContainerSpec) -> ContainerCreateBody {
 #[async_trait]
 impl ContainerBackend for PodmanBackend {
     async fn ensure_container(&self, spec: &ContainerSpec) -> Result<ContainerInfo, BackendError> {
+        let mut replace_existing = false;
         if let Some(existing) = self.inspect_container(&spec.name).await? {
             let managed =
                 existing.labels.get(LABEL_MANAGED).map(String::as_str) == Some(MANAGED_VALUE);
@@ -212,37 +246,31 @@ impl ContainerBackend for PodmanBackend {
             let same_spec = existing.labels.get(LABEL_SPEC).map(String::as_str)
                 == Some(spec.fingerprint.as_str());
             if same_tenant && same_spec {
-                if existing.running {
-                    return Ok(existing);
+                if !existing.running {
+                    self.start_container(&spec.name).await?;
                 }
-                self.start_container(&spec.name).await?;
-                return Ok(ContainerInfo {
-                    running: true,
-                    ..existing
-                });
+                return self.confirm_running(&spec.name).await;
             }
             // 同名容器是旧的 boxes 规格（例如镜像或限制变了）：重建容器，
-            // 保留宿主工作目录里的数据。
-            self.remove_container(&spec.name).await?;
+            // 保留宿主工作目录里的数据。先确保镜像可用再删旧容器，拉取失败时
+            // 旧容器还在，不会把租户搞成既没旧容器也没新镜像。
+            replace_existing = true;
         }
 
         self.ensure_image(&spec.image, spec.allow_pull).await?;
+        if replace_existing {
+            self.remove_container(&spec.name).await?;
+        }
         let body = build_create_body(spec);
         let options = CreateContainerOptionsBuilder::default()
             .name(&spec.name)
             .build();
-        let created = self
-            .docker
+        self.docker
             .create_container(Some(options), body)
             .await
             .map_err(|error| BackendError::runtime("创建容器", error))?;
         self.start_container(&spec.name).await?;
-        Ok(ContainerInfo {
-            name: spec.name.clone(),
-            id: created.id,
-            running: true,
-            labels: spec.labels.clone(),
-        })
+        self.confirm_running(&spec.name).await
     }
 
     async fn inspect_container(&self, name: &str) -> Result<Option<ContainerInfo>, BackendError> {
@@ -313,7 +341,8 @@ impl ContainerBackend for PodmanBackend {
         let options = StopContainerOptionsBuilder::default().t(5).build();
         match self.docker.stop_container(name, Some(options)).await {
             Ok(_) => Ok(()),
-            Err(error) if is_not_found(&error) => Ok(()),
+            // 容器不存在、或已经停止（304）都视为停止成功，保证重试不会卡住。
+            Err(error) if is_not_found(&error) || is_already_stopped(&error) => Ok(()),
             Err(error) => Err(BackendError::runtime("停止容器", error)),
         }
     }
@@ -333,24 +362,9 @@ impl ContainerBackend for PodmanBackend {
     async fn start_exec(
         &self,
         container: &str,
-        request: ExecRequest,
+        options: CreateExecOptions<String>,
     ) -> Result<ExecHandle, BackendError> {
-        let options = CreateExecOptions::<String> {
-            attach_stdin: Some(request.stdin),
-            attach_stdout: Some(true),
-            attach_stderr: Some(true),
-            tty: Some(request.tty),
-            detach_keys: None,
-            env: if request.env.is_empty() {
-                None
-            } else {
-                Some(request.env)
-            },
-            cmd: Some(request.cmd),
-            privileged: Some(false),
-            user: None,
-            working_dir: request.working_dir,
-        };
+        let tty = options.tty.unwrap_or(false);
         let exec = self
             .docker
             .create_exec(container, options)
@@ -362,50 +376,27 @@ impl ContainerBackend for PodmanBackend {
                 &exec.id,
                 Some(StartExecOptions {
                     detach: false,
-                    tty: request.tty,
+                    tty,
                     output_capacity: None,
                 }),
             )
             .await
             .map_err(|error| self.map_exec_error(container, "启动 exec", error))?;
-        match started {
-            StartExecResults::Attached { output, input } => {
-                let mapped = output.map(|item| match item {
-                    Ok(LogOutput::StdOut { message })
-                    | Ok(LogOutput::Console { message })
-                    | Ok(LogOutput::StdIn { message }) => Ok(ExecChunk::Stdout(message.to_vec())),
-                    Ok(LogOutput::StdErr { message }) => Ok(ExecChunk::Stderr(message.to_vec())),
-                    Err(error) => Err(BackendError::runtime("读取 exec 输出", error)),
-                });
-                let input = if request.stdin {
-                    Some(input)
-                } else {
-                    drop(input);
-                    None
-                };
-                let output: Pin<
-                    Box<dyn futures::Stream<Item = Result<ExecChunk, BackendError>> + Send>,
-                > = Box::pin(mapped);
-                Ok(ExecHandle {
-                    exec_id: exec.id,
-                    output,
-                    input,
-                })
-            }
-            StartExecResults::Detached => Err(BackendError::Runtime(
+        if matches!(started, StartExecResults::Detached) {
+            return Err(BackendError::Runtime(
                 "exec 意外地以 detach 模式启动".to_string(),
-            )),
+            ));
         }
+        Ok(ExecHandle {
+            exec_id: exec.id,
+            results: started,
+        })
     }
 
-    async fn inspect_exec(&self, exec_id: &str) -> Result<ExecStatus, BackendError> {
+    async fn inspect_exec(&self, exec_id: &str) -> Result<ExecInspectResponse, BackendError> {
         match self.docker.inspect_exec(exec_id).await {
-            Ok(response) => Ok(ExecStatus {
-                running: response.running.unwrap_or(false),
-                exit_code: response.exit_code,
-                pid: response.pid,
-            }),
-            Err(error) if is_not_found(&error) => Ok(ExecStatus::default()),
+            Ok(response) => Ok(response),
+            Err(error) if is_not_found(&error) => Ok(ExecInspectResponse::default()),
             Err(error) => Err(BackendError::runtime("查看 exec 状态", error)),
         }
     }
@@ -415,26 +406,34 @@ impl ContainerBackend for PodmanBackend {
         container: &str,
         pid_file: &str,
     ) -> Result<(), BackendError> {
-        let request = ExecRequest {
-            cmd: vec![
+        let options = CreateExecOptions::<String> {
+            attach_stdin: Some(false),
+            attach_stdout: Some(true),
+            attach_stderr: Some(true),
+            tty: Some(false),
+            detach_keys: None,
+            env: None,
+            cmd: Some(vec![
                 "/bin/sh".to_string(),
                 "-c".to_string(),
                 KILL_SCRIPT.to_string(),
                 "boxes".to_string(),
                 pid_file.to_string(),
-            ],
-            env: Vec::new(),
+            ]),
+            privileged: Some(false),
+            user: None,
             working_dir: Some(WORKSPACE_MOUNT.to_string()),
-            stdin: false,
-            tty: false,
         };
-        let mut handle = match self.start_exec(container, request).await {
+        let ExecHandle { results, .. } = match self.start_exec(container, options).await {
             Ok(handle) => handle,
             Err(BackendError::ContainerNotFound(_)) => return Ok(()),
             Err(error) => return Err(error),
         };
-        while let Some(item) = handle.output.next().await {
-            item?;
+        let StartExecResults::Attached { mut output, .. } = results else {
+            return Ok(());
+        };
+        while let Some(item) = output.next().await {
+            item.map_err(|error| BackendError::runtime("读取 kill 输出", error))?;
         }
         Ok(())
     }
@@ -556,9 +555,40 @@ mod tests {
         );
     }
 
+    /// 杀掉进程组脚本：pid 文件晚于 kill 调用出现时会有限重试，不会立刻静默
+    /// 退出。用假 pid（999999 不存在）验证脚本等到文件出现、合法退出且不真杀进程。
+    #[test]
+    fn 杀进程组脚本对_pid_文件有限重试() {
+        let dir = crate::test_util::TempDir::new("kill-script");
+        let pid_file = dir.0.join("pid");
+        let writer_path = pid_file.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            std::fs::write(writer_path, "999999").unwrap();
+        });
+        let start = std::time::Instant::now();
+        let status = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(KILL_SCRIPT)
+            .arg("boxes")
+            .arg(&pid_file)
+            .status()
+            .expect("运行 KILL_SCRIPT 失败");
+        writer.join().unwrap();
+        assert!(status.success(), "脚本应正常退出: {status}");
+        assert!(
+            start.elapsed() >= std::time::Duration::from_millis(120),
+            "脚本应等待 pid 文件出现，实际耗时 {:?}",
+            start.elapsed()
+        );
+    }
+
     #[tokio::test]
-    #[ignore = "需要本机 rootless Podman socket 与本地镜像；用法见 crates/boxes/README.md"]
     async fn 真实_podman_端到端() {
+        if std::env::var("IRIS_BOXES_TEST_PODMAN").ok().as_deref() != Some("1") {
+            eprintln!("跳过真实 Podman 测试：设置 IRIS_BOXES_TEST_PODMAN=1 后运行");
+            return;
+        }
         use std::sync::Arc;
 
         use crate::backend::ContainerBackend;
@@ -570,14 +600,17 @@ mod tests {
         use crate::test_util::TempDir;
 
         let dir = TempDir::new("podman-it");
-        let socket =
-            std::env::var("BOXES_TEST_PODMAN_SOCKET").unwrap_or_else(|_| default_podman_socket());
-        let image = std::env::var("BOXES_TEST_IMAGE")
+        let socket = std::env::var("IRIS_BOXES_TEST_PODMAN_SOCKET")
+            .or_else(|_| std::env::var("IRIS_BOXES__PODMAN_SOCKET"))
+            .unwrap_or_else(|_| default_podman_socket());
+        let image = std::env::var("IRIS_BOXES_TEST_IMAGE")
             .unwrap_or_else(|_| "docker.io/library/debian:12-slim".to_string());
+        let allow_image_pull =
+            std::env::var("IRIS_BOXES_TEST_ALLOW_PULL").ok().as_deref() == Some("1");
         let config = Config {
             podman_socket: socket,
             image,
-            allow_image_pull: false,
+            allow_image_pull,
             workspace_root: dir.0.join("workspaces").to_string_lossy().into_owned(),
             socket_path: dir.0.join("boxes.sock").to_string_lossy().into_owned(),
             idle_ttl_secs: 60,

@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""irisos 部署文件的静态回归检查（python3 -m unittest discover -s irisos/tests）。"""
+
+from __future__ import annotations
+
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+IRISOS = ROOT / "irisos"
+
+
+def read(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
+
+
+def directives(text: str) -> list[str]:
+    """去掉注释与空行，只留配置指令行（便于断言未被注释的指令）。"""
+    return [
+        line.strip()
+        for line in text.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+
+
+class DeployFilesTests(unittest.TestCase):
+    def test_tmpfiles_共享目录与_khala_nodes(self) -> None:
+        text = read(IRISOS / "tmpfiles" / "iris.conf")
+        lines = directives(text)
+        self.assertIn("d /run/iris/sockets 5775 root iris-services -", lines)
+        self.assertNotIn("3775", text)
+        # khala-nodes 属主是首次启动才创建的主用户，不能写在镜像里的 tmpfiles。
+        self.assertFalse(
+            any("/run/iris/sockets/khala-nodes" in line for line in lines)
+        )
+
+    def test_provision_共享目录权限与过时注释(self) -> None:
+        text = read(IRISOS / "provision.sh")
+        self.assertIn("install -d -m 5775 -o root -g iris-services /run/iris/sockets", text)
+        self.assertIn("chown root:iris-services /run/iris/sockets", text)
+        self.assertIn("chmod 5775 /run/iris/sockets", text)
+        self.assertNotIn("3775", text)
+        # 已存在的目录也要修正属主；infer 的 UDS 不是按 SO_PEERCRED 认证。
+        self.assertNotIn("按 SO_PEERCRED uid 认证", text)
+        self.assertIn("ensure_khala_node_socket_dir", text)
+        self.assertIn("ensure_primary_agents_dir", text)
+        # 验收命令不依赖 curl（镜像只显式装 python3）。
+        self.assertNotIn("curl ", text)
+        self.assertIn("socket.AF_UNIX", text)
+
+    def test_infer_单元加固与无未用运行目录(self) -> None:
+        text = read(IRISOS / "systemd/system/iris-infer.service")
+        for line in [
+            "UMask=0077",
+            "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK",
+            "SystemCallFilter=@system-service",
+            "ProtectClock=yes",
+            "ProtectHostname=yes",
+            "RestrictRealtime=yes",
+            "MemoryDenyWriteExecute=yes",
+            "StateDirectory=iris-infer",
+            "ReadWritePaths=/run/iris/sockets",
+        ]:
+            self.assertIn(line, text)
+        lines = directives(text)
+        self.assertNotIn("RuntimeDirectory=iris-infer", lines)
+        self.assertNotIn("PrivateNetwork=yes", lines)
+
+    def test_用户单元加固与_khala_socket(self) -> None:
+        for name, writable in [
+            ("iris-skill.service", "ReadWritePaths=-%h/.agents -/run/iris/sockets"),
+            (
+                "iris-khala.service",
+                "ReadWritePaths=-%h/.agents -/run/iris/sockets -/run/iris/sockets/khala-nodes",
+            ),
+        ]:
+            with self.subTest(unit=name):
+                text = read(IRISOS / "systemd/user" / name)
+                lines = directives(text)
+                self.assertIn("ProtectSystem=strict", lines)
+                self.assertIn("NoNewPrivileges=yes", lines)
+                self.assertIn(writable, lines)
+                self.assertNotIn("ProtectHome=yes", lines)
+        khala = read(IRISOS / "systemd/user" / "iris-khala.service")
+        self.assertIn("Environment=IRIS_KHALA__SOCKET=~/.agents/khala.sock", khala)
+
+    def test_containerfile_base_digest与_patchelf移除(self) -> None:
+        text = read(IRISOS / "Containerfile")
+        self.assertRegex(text, r"ARG BASE_IMAGE=quay\.io/fedora/fedora-bootc@sha256:[0-9a-f]{64}")
+        self.assertIn("*@sha256:*", text)
+        self.assertIn("dnf remove -y patchelf", text)
+        # patchelf 不再和长期运行需要的包一起装在基础层。
+        base_install = text.split("dnf -y install", 1)[1].split("&& dnf clean all", 1)[0]
+        self.assertNotIn("patchelf", base_install)
+
+    def test_flake_代理与工具(self) -> None:
+        text = read(ROOT / "flake.nix")
+        self.assertNotIn("export http_proxy=http://127.0.0.1:7890", text)
+        self.assertIn("NIX_ENV_PROXY", text)
+        self.assertIn("pkgs.skopeo", text)
+        self.assertIn("pkgs.jq", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

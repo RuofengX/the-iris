@@ -5,11 +5,20 @@
 //!
 //! 默认后台运行：`mode=background` 启动后立刻返回，输出写进日志文件，
 //! 之后可以读输出、写输入、结束会话。需要等待命令结果的调用方显式指定
-//! `mode=foreground`；可以用 `timeout_secs` 指定等待上限，不填就一直等。
+//! `mode=foreground`；可以用 `timeout_secs` 指定等待上限，不填或填 `0` 都
+//! 表示一直等。
+//!
+//! 后台会话日志按当前用户 uid 隔离在 `the-iris-shell-<uid>` 目录（只给当前
+//! 用户，日志文件 `O_NOFOLLOW` 打开），不共享别的用户的临时目录。每个 shell
+//! 在独立进程组里启动，kill 与前台超时杀整个进程组，不把孙进程留成孤儿。
+//! 已经退出的后台会话条目在下一次访问会话表时回收；`output` 仍先取到日志
+//! 路径再回收，所以那次调用依旧返回输出。
 //!
 //! 一个工具多个动作：`run` / `output` / `send` / `kill` / `list`。
 
 use std::collections::HashMap;
+use std::fs::File;
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -20,6 +29,7 @@ use rig_core::schemars::JsonSchema;
 use rig_core::tool::args_schema;
 use rig_core::tool::{DynamicTool, ToolExecutionError, ToolOutput};
 use rig_core::wasm_compat::WasmBoxedFuture;
+use rustix::fs::OFlags;
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
@@ -70,7 +80,7 @@ struct Args {
     /// 后台会话名，默认 default。
     #[serde(default)]
     session: Option<String>,
-    /// mode=foreground 时的等待上限，秒；不填就一直等。
+    /// mode=foreground 时的等待上限，秒；不填或填 0 都表示一直等。
     #[serde(default)]
     timeout_secs: Option<u64>,
     /// action=send 要写入的内容。
@@ -180,11 +190,15 @@ impl Shell {
         }
     }
 
-    /// 按这段脚本建一个待执行的命令。
+    /// 把这段脚本建一个待执行的命令。
     pub fn command(&self, script: &str) -> Command {
         let mut command = Command::new(self.path());
         command.args(self.flags()).arg(script);
         command.kill_on_drop(true);
+        // 每个 shell 进自己的进程组（pgid = 子进程 pid）：kill 与超时能
+        // 杀整个组，孙进程不会孤儿化继续跑。
+        #[cfg(unix)]
+        command.process_group(0);
         command
     }
 }
@@ -192,8 +206,35 @@ impl Shell {
 /// 后台进程的句柄。
 struct Background {
     child: Child,
-    stdin: Option<ChildStdin>,
+    /// 每个会话自己的 stdin 锁：写管道可能阻塞（子进程不读 stdin），
+    /// 不能在全局会话表的锁里等。
+    stdin: Option<Arc<Mutex<ChildStdin>>>,
     log: PathBuf,
+}
+
+impl Drop for Background {
+    fn drop(&mut self) {
+        // 会话从表里移除（工具被丢弃等）且子进程还在跑时，杀掉整个进程组，
+        // 不只杀直接子进程，避免孙进程成孤儿。
+        if matches!(self.child.try_wait(), Ok(None)) {
+            kill_group_of(&self.child);
+        }
+    }
+}
+
+/// 前台命令的进程组守卫：工具 future 被 drop（例如推理取消）时也杀整个进程组。
+struct ProcessGroupGuard(Option<u32>);
+
+impl ProcessGroupGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        kill_pid_group(self.0);
+    }
 }
 
 /// shell 工具本体。会话表在多个调用之间共享。
@@ -236,7 +277,6 @@ impl ShellTool {
                         .execute(args)
                         .await
                         .map(ToolOutput::text)
-                        .map_err(ToolExecutionError::other)
                 })
             },
         )
@@ -244,7 +284,7 @@ impl ShellTool {
 
     // -- 动作 --------------------------------------------------------------
 
-    async fn execute(&self, args: Args) -> Result<String, String> {
+    async fn execute(&self, args: Args) -> Result<String, ToolExecutionError> {
         match args.action {
             Action::Run => self.run(&args).await,
             Action::Output => self.output(&args).await,
@@ -254,29 +294,28 @@ impl ShellTool {
         }
     }
 
-    async fn run(&self, args: &Args) -> Result<String, String> {
+    async fn run(&self, args: &Args) -> Result<String, ToolExecutionError> {
         let script = args
             .command
             .as_deref()
-            .ok_or_else(|| "action=run 需要 command".to_string())?;
+            .ok_or_else(|| failure("action=run 需要 command"))?;
         let session = session_name(args)?;
+        let timeout = normalize_timeout(args.timeout_secs);
 
         match args.mode {
-            Mode::Foreground => {
-                let timeout = args.timeout_secs.map(Duration::from_secs);
-                Ok(self.run_foreground(script, timeout).await)
-            }
+            Mode::Foreground => self.run_foreground(script, timeout).await,
             Mode::Background => {
                 // 先查同名会话：同名且旧会话还在跑就拒绝，不静默顶掉旧句柄；
                 // 旧会话已结束才能用同一个名字重开。
                 // 锁一直握在手里，避免两个 run 同时看到同一个空名字。
                 let mut sessions = self.sessions.lock().await;
+                reap_ended(&mut sessions);
                 if let Some(existing) = sessions.get_mut(&session)
                     && running(existing)
                 {
-                    return Err(format!(
+                    return Err(failure(format!(
                         "会话 {session} 还在运行；先 action=kill 结束它，或换一个会话名"
-                    ));
+                    )));
                 }
                 let (child, stdin, log) = self.spawn_background(script, &session).await?;
                 sessions.insert(session.clone(), Background { child, stdin, log });
@@ -287,70 +326,78 @@ impl ShellTool {
         }
     }
 
-    async fn output(&self, args: &Args) -> Result<String, String> {
+    async fn output(&self, args: &Args) -> Result<String, ToolExecutionError> {
         let session = session_name(args)?;
 
-        let mut sessions = self.sessions.lock().await;
-        match sessions.get_mut(&session) {
-            Some(background) => {
-                let log = background.log.clone();
-                let text = match tokio::fs::read_to_string(&log).await {
-                    Ok(text) => text,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-                    Err(error) => return Err(format!("读日志失败: {error}")),
-                };
-                Ok(tail(&text, args.lines))
-            }
-            None => Err(format!("没有名为 {session} 的会话")),
-        }
+        // 锁内只取日志路径并顺手回收已结束条目；整读日志在锁外。
+        let log = {
+            let mut sessions = self.sessions.lock().await;
+            let log = match sessions.get(&session) {
+                Some(background) => background.log.clone(),
+                None => return Err(failure(format!("没有名为 {session} 的会话"))),
+            };
+            reap_ended(&mut sessions);
+            log
+        };
+        let text = match tokio::fs::read_to_string(&log).await {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => return Err(failure(format!("读日志失败: {error}"))),
+        };
+        Ok(tail(&text, args.lines))
     }
 
-    async fn send(&self, args: &Args) -> Result<String, String> {
+    async fn send(&self, args: &Args) -> Result<String, ToolExecutionError> {
         let session = session_name(args)?;
         let input = args
             .input
             .as_deref()
-            .ok_or_else(|| "action=send 需要 input".to_string())?;
+            .ok_or_else(|| failure("action=send 需要 input"))?;
 
-        let mut sessions = self.sessions.lock().await;
-        match sessions.get_mut(&session) {
-            Some(background) => {
-                let Some(stdin) = background.stdin.as_mut() else {
-                    return Err("这个后台会话没有标准输入".to_string());
-                };
-                stdin
-                    .write_all(input.as_bytes())
-                    .await
-                    .map_err(|error| format!("写标准输入失败: {error}"))?;
-                if !input.ends_with('\n') {
-                    stdin
-                        .write_all(b"\n")
-                        .await
-                        .map_err(|error| format!("写标准输入失败: {error}"))?;
-                }
-                Ok(format!("已向会话 {session} 写入 {input}"))
+        // 会话表的锁只用来取该会话的 stdin 句柄；写管道在锁外，子进程不读
+        // stdin 时阻塞在这里也不会卡住整个工具或其他会话。
+        let stdin = {
+            let mut sessions = self.sessions.lock().await;
+            reap_ended(&mut sessions);
+            match sessions.get(&session) {
+                Some(background) => background.stdin.clone(),
+                None => return Err(failure(format!("没有名为 {session} 的会话"))),
             }
-            None => Err(format!("没有名为 {session} 的会话")),
+        };
+        let Some(stdin) = stdin else {
+            return Err(failure("这个后台会话没有标准输入"));
+        };
+        let mut stdin = stdin.lock().await;
+        stdin
+            .write_all(input.as_bytes())
+            .await
+            .map_err(|error| failure(format!("写标准输入失败: {error}")))?;
+        if !input.ends_with('\n') {
+            stdin
+                .write_all(b"\n")
+                .await
+                .map_err(|error| failure(format!("写标准输入失败: {error}")))?;
         }
+        Ok(format!("已向会话 {session} 写入 {input}"))
     }
 
-    async fn kill(&self, args: &Args) -> Result<String, String> {
+    async fn kill(&self, args: &Args) -> Result<String, ToolExecutionError> {
         let session = session_name(args)?;
-        let Some(background) = self.sessions.lock().await.remove(&session) else {
-            return Err(format!("没有名为 {session} 的会话"));
+        let Some(mut background) = self.sessions.lock().await.remove(&session) else {
+            return Err(failure(format!("没有名为 {session} 的会话")));
         };
 
-        let mut child = background.child;
-        let _ = child.start_kill();
-        let status = child.wait().await;
+        kill_group_of(&background.child);
+        let status = background.child.wait().await;
         Ok(match status {
             Ok(status) => format!("已结束后台会话 {session}，{status}"),
             Err(error) => format!("已发出结束信号，等待失败: {error}"),
         })
     }
 
-    async fn list(&self) -> Result<String, String> {
+    async fn list(&self) -> Result<String, ToolExecutionError> {
         let mut sessions = self.sessions.lock().await;
+        reap_ended(&mut sessions);
         if sessions.is_empty() {
             return Ok("没有会话".to_string());
         }
@@ -371,31 +418,54 @@ impl ShellTool {
 
     // -- 运行方式 ----------------------------------------------------------
 
-    async fn run_foreground(&self, script: &str, timeout: Option<Duration>) -> String {
+    async fn run_foreground(
+        &self,
+        script: &str,
+        timeout: Option<Duration>,
+    ) -> Result<String, ToolExecutionError> {
         let mut command = self.shell.command(script);
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let running = command.output();
+        let child = command
+            .spawn()
+            .map_err(|error| failure(format!("命令启动失败: {error}")))?;
+        let pid = child.id();
+        let mut group_guard = ProcessGroupGuard(pid);
+        let mut waiting = Box::pin(child.wait_with_output());
         let report_output = |output: std::io::Result<std::process::Output>| match output {
-            Ok(output) => report(
+            Ok(output) => Ok(report(
                 output.status.code(),
                 &String::from_utf8_lossy(&output.stdout),
                 &String::from_utf8_lossy(&output.stderr),
-            ),
-            Err(error) => format!("命令启动失败: {error}"),
+            )),
+            Err(error) => Err(failure(format!("命令启动失败: {error}"))),
         };
         match timeout {
-            Some(timeout) => match tokio::time::timeout(timeout, running).await {
-                Ok(output) => report_output(output),
-                Err(_) => format!(
-                    "命令超过 {} 秒未结束，已终止。可以改用默认的后台模式，再用 action=output、action=send、action=kill 管理会话。",
-                    timeout.as_secs()
-                ),
+            Some(limit) => match tokio::time::timeout(limit, waiting.as_mut()).await {
+                Ok(output) => {
+                    group_guard.disarm();
+                    report_output(output)
+                }
+                Err(_) => {
+                    kill_pid_group(pid);
+                    group_guard.disarm();
+                    // 给回收留一点宽限（只是清理，不是任务预算），不让清理
+                    // 本身把调用方卡死。
+                    let _ = tokio::time::timeout(Duration::from_secs(2), waiting.as_mut()).await;
+                    Err(ToolExecutionError::timeout(format!(
+                        "命令超过 {} 秒未结束，已终止。可以改用默认的后台模式，再用 action=output、action=send、action=kill 管理会话。",
+                        limit.as_secs()
+                    )))
+                }
             },
-            None => report_output(running.await),
+            None => {
+                let output = waiting.await;
+                group_guard.disarm();
+                report_output(output)
+            }
         }
     }
 
@@ -403,14 +473,13 @@ impl ShellTool {
         &self,
         script: &str,
         session: &str,
-    ) -> Result<(Child, Option<ChildStdin>, PathBuf), String> {
-        let dir = session_dir().await?;
-        let log = dir.join(format!("{session}.log"));
-
-        let stdout = std::fs::File::create(&log).map_err(|error| format!("建日志失败: {error}"))?;
+    ) -> Result<(Child, Option<Arc<Mutex<ChildStdin>>>, PathBuf), ToolExecutionError> {
+        let (dir, dir_path) = session_dir().await?;
+        let log = dir_path.join(format!("{session}.log"));
+        let stdout = open_log_file(&dir, session)?;
         let stderr = stdout
             .try_clone()
-            .map_err(|error| format!("复制日志句柄失败: {error}"))?;
+            .map_err(|error| failure(format!("复制日志句柄失败: {error}")))?;
 
         let mut command = self.shell.command(script);
         command
@@ -420,8 +489,8 @@ impl ShellTool {
 
         let mut child = command
             .spawn()
-            .map_err(|error| format!("启动失败: {error}"))?;
-        let stdin = child.stdin.take();
+            .map_err(|error| failure(format!("启动失败: {error}")))?;
+        let stdin = child.stdin.take().map(|stdin| Arc::new(Mutex::new(stdin)));
         Ok((child, stdin, log))
     }
 }
@@ -431,38 +500,110 @@ fn running(background: &mut Background) -> bool {
     matches!(background.child.try_wait(), Ok(None))
 }
 
-/// 会话日志目录。
-///
-/// 日志里有命令输出，只给当前用户读写执行：每次建完都把权限收紧到 0700，
-/// 连之前没收紧过的旧目录也一起补上。
-async fn session_dir() -> Result<PathBuf, String> {
-    let dir = std::env::temp_dir().join("the-iris-shell");
-    tokio::fs::create_dir_all(&dir)
+/// 回收已经退出的会话条目，后台会话表不无限增长。
+fn reap_ended(sessions: &mut HashMap<String, Background>) {
+    sessions.retain(|_, background| running(background));
+}
+
+/// 统一的工具错误构造。
+fn failure(message: impl Into<String>) -> ToolExecutionError {
+    ToolExecutionError::other(message)
+}
+
+/// 超时秒数归一化：不填与 `0` 同义，都表示不设上限。
+fn normalize_timeout(secs: Option<u64>) -> Option<Duration> {
+    secs.filter(|secs| *secs > 0).map(Duration::from_secs)
+}
+
+/// 杀掉 shell 所在的进程组（子进程用 `process_group(0)` 启动，pgid 等于 pid）。
+fn kill_pid_group(pid: Option<u32>) {
+    let Some(pid) = pid.and_then(|pid| i32::try_from(pid).ok()) else {
+        return;
+    };
+    let Some(pid) = rustix::process::Pid::from_raw(pid) else {
+        return;
+    };
+    let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+}
+
+fn kill_group_of(child: &Child) {
+    kill_pid_group(child.id());
+}
+
+/// 会话日志目录名：按当前用户 uid 隔离。
+fn session_dir_name() -> String {
+    format!("the-iris-shell-{}", rustix::process::getuid().as_raw())
+}
+
+/// 会话日志目录：返回已校验的目录 FD 与路径。
+async fn session_dir() -> Result<(OwnedFd, PathBuf), ToolExecutionError> {
+    tokio::task::spawn_blocking(|| prepare_session_dir_under(&std::env::temp_dir()))
         .await
-        .map_err(|error| format!("建日志目录失败: {error}"))?;
-    tighten(&dir).map_err(|error| format!("收紧日志目录权限失败: {error}"))?;
-    Ok(dir)
+        .map_err(|error| failure(format!("准备日志目录失败: {error}")))?
+        .map_err(failure)
 }
 
-/// 把目录权限收到 0700。非 Unix 平台没有这个机制，不做任何事。
-#[cfg(unix)]
-fn tighten(dir: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+/// 建好并校验当前用户的日志目录，返回目录 FD 与路径。
+///
+/// 目录名按 uid 隔开；不存在时按 0700 创建，用 `O_NOFOLLOW | O_DIRECTORY`
+/// 打开并 `fstat` 校验确实是目录、属主是当前用户，再收到 0700。不沿用
+/// 别人占位的目录或符号链接。
+fn prepare_session_dir_under(base: &Path) -> Result<(OwnedFd, PathBuf), String> {
+    let dir = base.join(session_dir_name());
+    match rustix::fs::mkdir(&dir, rustix::fs::Mode::from(0o700)) {
+        Ok(()) => {}
+        Err(rustix::io::Errno::EXIST) => {}
+        Err(errno) => return Err(format!("建日志目录失败: {}", os_error(errno))),
+    }
+    let fd = rustix::fs::open(
+        &dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(|errno| format!("打开日志目录失败: {}", os_error(errno)))?;
+    let stat = rustix::fs::fstat(&fd)
+        .map_err(|errno| format!("读日志目录状态失败: {}", os_error(errno)))?;
+    if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::Directory {
+        return Err("日志目录不是目录".to_string());
+    }
+    let uid = rustix::process::getuid().as_raw();
+    if stat.st_uid != uid {
+        return Err(format!(
+            "日志目录属主不是当前用户（{} != {uid}）",
+            stat.st_uid
+        ));
+    }
+    rustix::fs::fchmod(&fd, rustix::fs::Mode::from(0o700))
+        .map_err(|errno| format!("收紧日志目录权限失败: {}", os_error(errno)))?;
+    Ok((fd, dir))
 }
 
-#[cfg(not(unix))]
-fn tighten(_dir: &Path) -> std::io::Result<()> {
-    Ok(())
+fn os_error(errno: rustix::io::Errno) -> std::io::Error {
+    std::io::Error::from_raw_os_error(errno.raw_os_error())
+}
+
+/// 在已校验的日志目录内以 `O_NOFOLLOW` 打开会话日志文件（不存在则按 0600 创建）。
+///
+/// 日志文件被换成符号链接时拒绝，不跟随链接写到目录外。
+fn open_log_file(dir: &OwnedFd, session: &str) -> Result<File, ToolExecutionError> {
+    let name = format!("{session}.log");
+    let fd = rustix::fs::openat(
+        dir,
+        name.as_str(),
+        OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        rustix::fs::Mode::from(0o600),
+    )
+    .map_err(|errno| failure(format!("建日志失败: {}", os_error(errno))))?;
+    Ok(File::from(fd))
 }
 
 /// 工具描述。
 const DESCRIPTION: &str = "\
 在系统外壳里执行命令、管理后台会话。\
 action=run 默认在后台启动并立刻返回，用 action=output 读输出、action=send 写输入、\
-action=kill 结束会话、action=list 列出会话；需要等待命令结束时可显式指定 mode=foreground（可用 timeout_secs 指定等待上限）。";
+action=kill 结束会话、action=list 列出会话；需要等待命令结束时可显式指定 mode=foreground（可用 timeout_secs 指定等待上限，0 或不填表示不限）。";
 
-fn session_name(args: &Args) -> Result<String, String> {
+fn session_name(args: &Args) -> Result<String, ToolExecutionError> {
     let name = args
         .session
         .as_deref()
@@ -475,9 +616,9 @@ fn session_name(args: &Args) -> Result<String, String> {
     if valid {
         Ok(name.to_string())
     } else {
-        Err(format!(
+        Err(ToolExecutionError::invalid_args(format!(
             "会话名不合法：{name}（只允许 ASCII 字母、数字、- 与 _）"
-        ))
+        )))
     }
 }
 
@@ -624,16 +765,130 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 前台超时会被终止() {
+    async fn 前台超时算超时错误且杀进程组() {
         let tool = ShellTool::new();
         let mut request = args(Action::Run);
         request.mode = Mode::Foreground;
         request.command = Some("tail -f /dev/null".to_string());
         request.timeout_secs = Some(1);
 
-        let text = tool.execute(request).await.unwrap();
+        let error = tool.execute(request).await.unwrap_err();
 
-        assert!(text.contains("超过 1 秒"), "实际: {text}");
+        assert_eq!(error.kind().as_str(), "timeout", "实际: {error:?}");
+        assert!(error.to_string().contains("超过 1 秒"), "实际: {error}");
+    }
+
+    /// 前台超时杀掉整个进程组，孙进程不孤儿化。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn 前台超时杀掉进程组里的孙进程() {
+        let tool = ShellTool::new();
+        let pid_file = std::env::temp_dir().join(format!(
+            "the-iris-shell-grandchild-{}.pid",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&pid_file);
+
+        let mut request = args(Action::Run);
+        request.mode = Mode::Foreground;
+        request.command = Some(format!("sleep 30 & echo $! > {}; wait", pid_file.display()));
+        request.timeout_secs = Some(1);
+        let error = tool.execute(request).await.unwrap_err();
+        assert_eq!(error.kind().as_str(), "timeout", "实际: {error:?}");
+
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let _ = std::fs::remove_file(&pid_file);
+        let mut gone = false;
+        for _ in 0..40 {
+            if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(gone, "孙进程 {pid} 应随进程组被杀掉，而不是成了孤儿");
+    }
+
+    #[tokio::test]
+    async fn 前台超时零与不填都表示不设上限() {
+        let tool = ShellTool::new();
+        let mut request = args(Action::Run);
+        request.mode = Mode::Foreground;
+        request.command = Some("echo 好".to_string());
+        request.timeout_secs = Some(0);
+        let text = tool.execute(request).await.unwrap();
+        assert_eq!(text.trim_end(), "好");
+
+        assert_eq!(normalize_timeout(None), None);
+        assert_eq!(normalize_timeout(Some(0)), None);
+        assert_eq!(normalize_timeout(Some(3)), Some(Duration::from_secs(3)));
+    }
+
+    /// 子进程不读 stdin 时，写管道会阻塞；不能因此卡住整个会话表。
+    #[tokio::test]
+    async fn 写输入阻塞时不卡住会话表() {
+        let tool = ShellTool::new();
+        let name = format!("iris-blocked-{}", std::process::id());
+        let mut start = args(Action::Run);
+        start.command = Some("sleep 30".to_string());
+        start.session = Some(name.clone());
+        tool.execute(start).await.unwrap();
+
+        let sender_tool = Arc::clone(&tool);
+        let sender_name = name.clone();
+        let sender = tokio::spawn(async move {
+            let mut send = args(Action::Send);
+            send.session = Some(sender_name);
+            // 1 MiB 超过管道缓冲，子进程不读就写不动。
+            send.input = Some("x".repeat(1 << 20));
+            sender_tool.execute(send).await
+        });
+
+        let list = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut list = args(Action::List);
+            list.action = Action::List;
+            tool.execute(list).await
+        })
+        .await
+        .expect("会话表不应被写输入的 await 锁住")
+        .unwrap();
+        assert!(list.contains(&name), "实际: {list}");
+
+        // 结束会话释放管道，发送任务随之收手。
+        let mut stop = args(Action::Kill);
+        stop.session = Some(name);
+        tool.execute(stop).await.unwrap();
+        sender.abort();
+    }
+
+    /// 已结束的后台会话条目在访问会话表时被回收。
+    #[tokio::test]
+    async fn 已结束的后台会话会被回收() {
+        let tool = ShellTool::new();
+        let name = format!("iris-reap-bg-{}", std::process::id());
+        let mut start = args(Action::Run);
+        start.command = Some("echo 完了".to_string());
+        start.session = Some(name.clone());
+        tool.execute(start).await.unwrap();
+
+        let text = wait_for(&tool, &name, "完了").await;
+        assert!(text.contains("完了"), "实际: {text}");
+
+        let mut gone = false;
+        for _ in 0..40 {
+            let mut list = args(Action::List);
+            list.action = Action::List;
+            if tool.execute(list).await.unwrap().trim() == "没有会话" {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(gone, "结束的会话应从会话表里回收");
     }
 
     #[tokio::test]
@@ -681,7 +936,7 @@ mod tests {
         second.command = Some("sleep 30".to_string());
         second.session = Some(name.clone());
         let error = tool.execute(second).await.unwrap_err();
-        assert!(error.contains("还在运行"), "实际: {error}");
+        assert!(error.to_string().contains("还在运行"), "实际: {error}");
 
         // 旧会话的句柄没被顶掉，还能正常 kill。
         let mut stop = args(Action::Kill);
@@ -712,13 +967,58 @@ mod tests {
         start.session = Some(name.clone());
         tool.execute(start).await.unwrap();
 
-        let dir = std::env::temp_dir().join("the-iris-shell");
+        let dir = std::env::temp_dir().join(session_dir_name());
         let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700, "目录权限应为 0700，实际 {mode:o}");
 
         let mut stop = args(Action::Kill);
         stop.session = Some(name);
         tool.execute(stop).await.unwrap();
+    }
+
+    /// 日志目录按 uid 隔离，并拒绝符号链接 / 非目录 / 别人的目录。
+    #[cfg(unix)]
+    #[test]
+    fn 日志目录校验目录类型属主且拒绝符号链接() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let base =
+            std::env::temp_dir().join(format!("the-iris-shell-dir-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        // 正常：新建目录 0700，属主是当前用户。
+        let (fd, dir) = prepare_session_dir_under(&base).unwrap();
+        assert_eq!(dir, base.join(session_dir_name()));
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+
+        // 日志文件 O_NOFOLLOW：符号链接被拒绝，不跟到目录外。
+        let outside = base.join("outside.txt");
+        std::fs::write(&outside, "x").unwrap();
+        symlink(&outside, dir.join("evil.log")).unwrap();
+        let error = open_log_file(&fd, "evil").unwrap_err();
+        assert!(error.to_string().contains("建日志失败"), "实际: {error}");
+        assert_eq!(
+            std::fs::read_to_string(&outside).unwrap(),
+            "x",
+            "不能跟随符号链接写到外面"
+        );
+        drop(fd);
+
+        // 目录路径是符号链接：拒绝。
+        let linked = base.join("linked");
+        std::fs::create_dir_all(linked.join("target")).unwrap();
+        symlink(linked.join("target"), linked.join(session_dir_name())).unwrap();
+        assert!(prepare_session_dir_under(&linked).is_err());
+
+        // 目录路径是普通文件：拒绝。
+        let plain = base.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::write(plain.join(session_dir_name()), "file").unwrap();
+        assert!(prepare_session_dir_under(&plain).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[tokio::test]

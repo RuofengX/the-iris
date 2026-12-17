@@ -20,8 +20,12 @@
 //!   一个答案，`append` 为真的 artifact 把文本续在上一个部件上。
 //! - 取消：调用方置位 [`Cancel`] 后中断并向远端显式发 `CancelTask`；远端确认
 //!   `Canceled` 才返回 [`CallError::Cancelled`]，否则返回
-//!   [`CallError::CancelUnconfirmed`]（任务可能还在跑）。调用 future 被 drop 时
-//!   由取消守护在后台补发（尽力而为，不看结果）。
+//!   [`CallError::CancelUnconfirmed`]（任务可能还在跑）。**只有直接调 [`call`]
+//!   才有这个取消确认**，因为确认要等远端对 `CancelTask` 的回应。
+//!   调用 future 被 drop（例如经 `Inference` 工具执行时收到取消，`Inference`
+//!   用 `select!` 抢先 drop 工具 future，走不到显式取消）时，等不到确认：
+//!   取消守护（`CancelGuard`）在后台补发 `CancelTask`（fire-and-forget，不等
+//!   回应），`Inference` 只给这次调用补一条中断结果，远端任务可能还在跑。
 //! - 何时收尾：终态，或者远端在等调用方输入/鉴权。
 //!
 //! 客户端不设深度、超时、步数预算，也不给取消 RPC 设等待上限。
@@ -70,6 +74,9 @@ pub enum CallError {
 
     /// 显式取消没能得到远端确认：`CancelTask` 失败、还没拿到 task id，或远端
     /// 返回的状态不是 `Canceled`。任务可能还在跑。
+    ///
+    /// 只在直接调 [`call`] 且取消检查点自己等到回应时才会返回；经 `Inference`
+    /// 取消时推理直接 drop 工具 future，走不到这里，只剩后台补发。
     #[error("取消没能确认，任务可能还在跑：{0}")]
     CancelUnconfirmed(String),
 
@@ -373,7 +380,7 @@ async fn sleep_or_cancel(duration: Duration, cancel: Option<&Cancel>) -> bool {
 }
 
 /// 取消守护：调用 future 被 drop（例如 `Inference` 的 `select!` 取消）时尽力发
-/// `CancelTask`。
+/// `CancelTask`，不等回应（fire-and-forget）。
 struct CancelGuard {
     client: Arc<A2AClient<Box<dyn Transport>>>,
     task_id: Option<String>,
@@ -406,18 +413,40 @@ impl Drop for CancelGuard {
         let Some(task_id) = self.task_id.take() else {
             return;
         };
+        let client = Arc::clone(&self.client);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let client = Arc::clone(&self.client);
-            handle.spawn(async move {
-                let request = CancelTaskRequest {
-                    id: task_id,
-                    metadata: None,
-                    tenant: None,
-                };
-                let _ = client.cancel_task(&request).await;
+            handle.spawn(send_cancel(client, task_id));
+            return;
+        }
+        // 不在 tokio runtime 里（例如在普通线程上 drop）：仍尽量补发，起一个
+        // 一次性线程跑 current-thread runtime；起不来只往 stderr 写一行，不 panic。
+        let spawned = std::thread::Builder::new()
+            .name("iris-a2a-cancel".to_string())
+            .spawn(move || {
+                match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => runtime.block_on(send_cancel(client, task_id)),
+                    Err(error) => {
+                        eprintln!("补发 A2A CancelTask 失败（建不了 runtime）：{error}")
+                    }
+                }
             });
+        if let Err(error) = spawned {
+            eprintln!("补发 A2A CancelTask 失败（起不了线程）：{error}");
         }
     }
+}
+
+/// 向远端补发一次 `CancelTask`，不看回应。
+async fn send_cancel(client: Arc<A2AClient<Box<dyn Transport>>>, task_id: String) {
+    let request = CancelTaskRequest {
+        id: task_id,
+        metadata: None,
+        tenant: None,
+    };
+    let _ = client.cancel_task(&request).await;
 }
 
 /// 显式取消：向远端发 `CancelTask`，按结果给出错误。
@@ -726,5 +755,39 @@ mod tests {
         assert_eq!(reply.reasoning, "想一下");
         assert_eq!(reply.context_id.as_deref(), Some("ctx"));
         assert_eq!(reply.task_id.as_deref(), Some("task"));
+    }
+
+    /// 没有 tokio runtime 时 drop 取消守护不 panic（仍会起线程尝试补发）。
+    #[tokio::test]
+    async fn 没有_runtime_时取消守护不_panic() {
+        let card = AgentCard {
+            name: "dead".into(),
+            description: String::new(),
+            version: "1".into(),
+            supported_interfaces: vec![::a2a::AgentInterface::new(
+                "http://127.0.0.1:1/jsonrpc",
+                ::a2a::TRANSPORT_PROTOCOL_JSONRPC,
+            )],
+            capabilities: ::a2a::AgentCapabilities::default(),
+            default_input_modes: vec!["text/plain".into()],
+            default_output_modes: vec!["text/plain".into()],
+            skills: Vec::new(),
+            provider: None,
+            documentation_url: None,
+            icon_url: None,
+            security_schemes: None,
+            security_requirements: None,
+            signatures: None,
+        };
+        let client: Arc<A2AClient<Box<dyn Transport>>> =
+            Arc::new(client_from_card(&card, None).await.unwrap());
+
+        let joined = std::thread::spawn(move || {
+            let mut guard = CancelGuard::new(client);
+            guard.arm("task-1".to_string());
+            drop(guard);
+        })
+        .join();
+        assert!(joined.is_ok(), "没有 tokio runtime 时 drop 也不应 panic");
     }
 }

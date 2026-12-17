@@ -30,6 +30,8 @@ pub struct ReconcileReport {
     pub adopted: usize,
     /// 删除的孤儿容器数。
     pub removed: usize,
+    /// 删除失败、留待下次启动重试的孤儿容器数。
+    pub failed: usize,
 }
 
 /// 一个租户的运行时状态。
@@ -286,6 +288,10 @@ impl Service {
             .ensure_container(&spec)
             .await
             .map_err(|error| error.to_string())?;
+        // 走到慢路径说明缓存认为容器不可用（首次、外部停/删或标签不符），
+        // ensure_container 会重新启动或重建容器；旧容器里的进程已不在，清掉
+        // 旧会话表，避免 action=output/kill 指向已死 exec。
+        state.clear_sessions();
         state.set_container(Some(info));
         state.touch();
         self.register_state(&state);
@@ -293,7 +299,8 @@ impl Service {
         Ok(state)
     }
 
-    /// 缓存说运行中时再向后端确认一次；容器不在了或已停止就清掉缓存。
+    /// 缓存说运行中时再向后端确认一次；容器不在了、已停止或标签不符合当前
+    /// 租户/规格（同名非 boxes 容器、旧规格）就清掉缓存。
     async fn container_running(&self, state: &TenantState) -> Result<bool, String> {
         let Some(cached) = state.container_info() else {
             return Ok(false);
@@ -301,13 +308,23 @@ impl Service {
         if !cached.running {
             return Ok(false);
         }
+        let tenant = state.tenant();
+        let fingerprint = self.container_spec(tenant)?.fingerprint;
         let live = self
             .backend
             .inspect_container(&cached.name)
             .await
             .map_err(|error| error.to_string())?;
         match live {
-            Some(info) if info.running => {
+            Some(info)
+                if info.running
+                    && info.name == cached.name
+                    && info.labels.get(LABEL_MANAGED).map(String::as_str)
+                        == Some(MANAGED_VALUE)
+                    && info.labels.get(LABEL_TENANT).map(String::as_str) == Some(tenant)
+                    && info.labels.get(LABEL_SPEC).map(String::as_str)
+                        == Some(fingerprint.as_str()) =>
+            {
                 state.set_container(Some(info));
                 Ok(true)
             }
@@ -386,13 +403,16 @@ impl Service {
                     state.touch_at(now);
                     report.adopted += 1;
                 }
-                None => {
-                    self.backend
-                        .remove_container(&info.name)
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    report.removed += 1;
-                }
+                None => match self.backend.remove_container(&info.name).await {
+                    Ok(()) => report.removed += 1,
+                    Err(error) => {
+                        eprintln!(
+                            "boxes：清理孤儿容器 {} 失败（继续启动）：{error}",
+                            info.name
+                        );
+                        report.failed += 1;
+                    }
+                },
             }
         }
         Ok(report)
@@ -431,10 +451,13 @@ impl Service {
             if state.container_info().is_some() {
                 let name = container_name(&tenant);
                 if let Err(error) = self.backend.stop_container(&name).await {
-                    eprintln!("boxes：停止空闲容器 {name} 失败：{error}");
+                    // 失败就保留租户状态与缓存，下一个周期再试；不计入 removed。
+                    eprintln!("boxes：停止空闲容器 {name} 失败，保留状态待下次重试：{error}");
+                    continue;
                 }
                 if let Err(error) = self.backend.remove_container(&name).await {
-                    eprintln!("boxes：删除空闲容器 {name} 失败：{error}");
+                    eprintln!("boxes：删除空闲容器 {name} 失败，保留状态待下次重试：{error}");
+                    continue;
                 }
             }
             state.clear_sessions();
@@ -786,6 +809,192 @@ mod tests {
         let service2 = make_service(&dir, &backend, changed);
         let alice2 = service2.container_spec("alice").unwrap();
         assert_ne!(alice.fingerprint, alice2.fingerprint);
+    }
+
+    #[tokio::test]
+    async fn 快路径校验标签_同名非管理容器不被_exec() {
+        let dir = TempDir::new("svc-fast-foreign");
+        let backend = Arc::new(MockBackend::new());
+        let service = make_service(&dir, &backend, test_config(&dir));
+        let state = service.ensure_ready("alice").await.unwrap();
+        assert_eq!(backend.creates(), 1);
+
+        // 外部把 ours 删了，换成一个同名但无管理标签的容器。
+        backend.remove_container("boxes-alice").await.unwrap();
+        backend.insert_container("boxes-alice", HashMap::new(), true);
+        let error = service.ensure_ready("alice").await.unwrap_err();
+        assert!(error.contains("非 boxes"), "实际: {error}");
+        assert_eq!(backend.creates(), 1, "不应接管非管理容器");
+        assert!(state.container_info().is_none(), "快路径应清掉旧缓存");
+
+        // 同理：同名但租户标签不符也不能直接 exec（应清缓存并走 ensure_container 重建）。
+        backend.remove_container("boxes-alice").await.unwrap();
+        backend.insert_container(
+            "boxes-alice",
+            MockBackend::labels_for("bob", &service.container_spec("bob").unwrap().fingerprint),
+            true,
+        );
+        let recovered = service.ensure_ready("alice").await.unwrap();
+        assert_eq!(backend.creates(), 2, "标签不符应重建为 alice 的容器");
+        assert_eq!(
+            recovered
+                .container_info()
+                .unwrap()
+                .labels
+                .get(LABEL_TENANT)
+                .map(String::as_str),
+            Some("alice")
+        );
+    }
+
+    #[tokio::test]
+    async fn 快路径标签过旧会清缓存并重建容器() {
+        let dir = TempDir::new("svc-fast-stale");
+        let backend = Arc::new(MockBackend::new());
+        let service = make_service(&dir, &backend, test_config(&dir));
+        let state = service.ensure_ready("alice").await.unwrap();
+        backend.remove_container("boxes-alice").await.unwrap();
+        backend.insert_container(
+            "boxes-alice",
+            MockBackend::labels_for("alice", "old-fp"),
+            true,
+        );
+
+        let recovered = service.ensure_ready("alice").await.unwrap();
+        assert_eq!(backend.creates(), 2, "旧规格容器应重建");
+        assert!(Arc::ptr_eq(&state, &recovered));
+        assert_eq!(
+            recovered
+                .container_info()
+                .unwrap()
+                .labels
+                .get(LABEL_SPEC)
+                .map(String::as_str),
+            Some(
+                service
+                    .container_spec("alice")
+                    .unwrap()
+                    .fingerprint
+                    .as_str()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn 空闲回收失败保留状态下周期重试() {
+        let dir = TempDir::new("svc-reap-fail");
+        let backend = Arc::new(MockBackend::new());
+        let mut config = test_config(&dir);
+        config.idle_ttl_secs = 10;
+        let service = make_service(&dir, &backend, config);
+        let state = service.ensure_ready("alice").await.unwrap();
+        backend.fail_next_remove("boxes-alice");
+
+        let now = Instant::now() + Duration::from_secs(100);
+        let removed = service.reap_idle(now).await;
+        assert!(removed.is_empty(), "删除失败不应计入 removed");
+        assert!(Arc::ptr_eq(&service.tenant_state("alice").unwrap(), &state));
+        assert!(state.container_info().is_some(), "失败时保留缓存状态");
+        assert!(backend.container("boxes-alice").is_some());
+
+        // 下一个周期重试成功才真正计入 removed。
+        let removed = service.reap_idle(now).await;
+        assert_eq!(removed, vec!["alice"]);
+        assert_eq!(backend.removes(), vec!["boxes-alice"]);
+        assert!(backend.container_names().is_empty());
+    }
+
+    #[tokio::test]
+    async fn 对账删除单个孤儿失败时继续启动() {
+        let dir = TempDir::new("svc-reconcile-fail");
+        let backend = Arc::new(MockBackend::new());
+        backend.insert_container(
+            "boxes-bob",
+            MockBackend::labels_for("bob", "old-fingerprint"),
+            true,
+        );
+        backend.insert_container(
+            "boxes-carol",
+            MockBackend::labels_for("carol", "old-fingerprint"),
+            true,
+        );
+        backend.fail_next_remove("boxes-bob");
+        let service = make_service(&dir, &backend, test_config(&dir));
+
+        let report = service.reconcile().await.unwrap();
+        assert_eq!(report.adopted, 0);
+        assert_eq!(report.removed, 1, "实际: {report:?}");
+        assert_eq!(report.failed, 1, "实际: {report:?}");
+        assert!(backend.container("boxes-bob").is_some());
+        assert!(backend.container("boxes-carol").is_none());
+    }
+
+    #[tokio::test]
+    async fn 重建或外部删除容器后清空旧会话表() {
+        use crate::shell::{self, ShellAction, ShellArgs, ShellMode};
+
+        let dir = TempDir::new("svc-clear-sessions");
+        let backend = Arc::new(MockBackend::new());
+        let service = make_service(&dir, &backend, test_config(&dir));
+        backend.add_plan("sleep 99", crate::backend::mock::MockPlan::hang());
+        let state = service.ensure_ready("alice").await.unwrap();
+        let args = ShellArgs {
+            action: ShellAction::Run,
+            command: Some("sleep 99".to_string()),
+            mode: ShellMode::Background,
+            session: Some("s".to_string()),
+            timeout_secs: None,
+            input: None,
+            raw: false,
+            lines: None,
+        };
+        shell::execute(&service, &state, args).await.unwrap();
+        let list = ShellArgs {
+            action: ShellAction::List,
+            command: None,
+            mode: ShellMode::Background,
+            session: None,
+            timeout_secs: None,
+            input: None,
+            raw: false,
+            lines: None,
+        };
+        assert!(
+            shell::execute(&service, &state, list.clone())
+                .await
+                .unwrap()
+                .contains("s\tbackground")
+        );
+
+        // 外部删除容器：ensure_ready 重建后旧会话表必须清空。
+        backend.remove_container("boxes-alice").await.unwrap();
+        let recovered = service.ensure_ready("alice").await.unwrap();
+        let listed = shell::execute(&service, &recovered, list).await.unwrap();
+        assert_eq!(listed, "没有会话");
+        assert_eq!(backend.creates(), 2);
+    }
+
+    #[tokio::test]
+    async fn 规格变化拉镜像失败时不删旧容器() {
+        let dir = TempDir::new("svc-image-rebuild");
+        let backend = Arc::new(MockBackend::new());
+        let mut config = test_config(&dir);
+        config.image = "docker.io/library/a:1".to_string();
+        let service = make_service(&dir, &backend, config.clone());
+        service.ensure_ready("alice").await.unwrap();
+        assert_eq!(backend.creates(), 1);
+
+        config.image = "docker.io/library/a:2".to_string();
+        backend.set_image_missing(&config.image);
+        let service2 = make_service(&dir, &backend, config);
+        let error = service2.ensure_ready("alice").await.unwrap_err();
+        assert!(error.contains("allow_image_pull"), "实际: {error}");
+        assert!(
+            backend.container("boxes-alice").is_some(),
+            "先 ensure_image 再删旧容器：镜像不可用时旧容器应还在"
+        );
+        assert!(backend.removes().is_empty());
+        assert_eq!(backend.creates(), 1);
     }
 
     #[tokio::test]

@@ -13,8 +13,8 @@ use rig_core::completion::Usage;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::graph::{
-    Actor, Applied, AttemptBinder, Executor, Graph, NodeDispatcher, NodeOutcome, Report, WriteOp,
-    add_usage,
+    Actor, Applied, AttemptBinder, Executor, Graph, GraphError, GraphStatus, NodeDispatcher,
+    NodeOutcome, Report, WriteOp, add_usage,
 };
 use crate::store::GraphStore;
 
@@ -255,15 +255,7 @@ async fn session_loop(
         match event {
             SessionEvent::Request(None) => break,
             SessionEvent::Request(Some(request)) => {
-                if handle_request(
-                    request,
-                    &mut executor,
-                    &mut state,
-                    &outcome_tx,
-                    &mut outcomes,
-                )
-                .await
-                {
+                if handle_request(request, &mut executor, &mut state, &outcome_tx).await {
                     closed = true;
                     break;
                 }
@@ -293,7 +285,7 @@ async fn session_loop(
         }
     }
     if !closed {
-        executor.shutdown(&mut outcomes).await;
+        executor.shutdown().await;
     }
 }
 
@@ -303,7 +295,6 @@ async fn handle_request(
     executor: &mut Executor,
     state: &mut SessionState,
     outcome_tx: &mpsc::UnboundedSender<NodeOutcome>,
-    outcomes: &mut mpsc::UnboundedReceiver<NodeOutcome>,
 ) -> bool {
     match request {
         GraphRequest::Write {
@@ -334,7 +325,10 @@ async fn handle_request(
             false
         }
         GraphRequest::Run { reply } => {
-            if state.step.is_some() {
+            if executor.graph().status != GraphStatus::Open {
+                // 已结束的图不再接受调度：直接告诉调用方状态，不把 auto 打开。
+                let _ = reply.send(Err(OpError::Graph(GraphError::AlreadyFinished)));
+            } else if state.step.is_some() {
                 let _ = reply.send(Err(OpError::Busy("step 正在进行，稍后再 run".to_string())));
             } else {
                 state.paused = false;
@@ -396,7 +390,7 @@ async fn handle_request(
         }
         GraphRequest::Shutdown { reply } => {
             state.auto = false;
-            executor.shutdown(outcomes).await;
+            executor.shutdown().await;
             state.in_flight = 0;
             if let Some(reply) = reply {
                 let _ = reply.send(());

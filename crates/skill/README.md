@@ -43,13 +43,13 @@ skill serve
 
 ### 端点与工具面
 
-工具按端点分成三个工具面，默认只有读端点：
+工具按端点分成三个工具面，默认绑定读端点与写端点（dangerous 端点默认关闭）：
 
 | 端点 | 套接字 | 注册的工具 |
 | --- | --- | --- |
-| 读（默认） | `IRIS_SKILL__SOCKET` | `skills_list`、`skill_load`、`skill_read`、`skill_validate` |
-| 写 | `<socket>.write` | 读工具加 `skill_create`、`skill_write`、`skill_write_file` |
-| dangerous | `<socket>.dangerous` | 读/写工具加 `skill_delete`（需 `IRIS_SKILL__DANGEROUS=true`） |
+| 读（默认绑定） | `IRIS_SKILL__SOCKET` | `skills_list`、`skill_load`、`skill_read`、`skill_validate` |
+| 写（默认绑定） | `<socket>.write` | 读工具加 `skill_create`、`skill_write`、`skill_write_file` |
+| dangerous（默认不绑定） | `<socket>.dangerous` | 读/写工具加 `skill_delete`（需 `IRIS_SKILL__DANGEROUS=true`） |
 
 - 读端点套接字只给读工具面；客户端要写工具就显式连 `<socket>.write`，要删技能
   就连 `<socket>.dangerous`。
@@ -104,7 +104,7 @@ IRIS_SKILL__ROOTS='[
 - 一个目录包含普通文件 `SKILL.md` 即被识别为一个技能。根目录自身的 `SKILL.md` 不作为技能（给 `root_skill_md_ignored` 诊断）。
 - 默认只列顶层技能：已位于某个技能目录内部（祖先目录有 `SKILL.md`）的技能记为 `nested = true`，不出现在默认列表里；仍会被索引，可通过 `skills_list(nested=true)`、`IRIS_SKILL__INCLUDE_NESTED=true` 或显式 uri 按需访问。父技能的文件清单仍包含其嵌套子树文件（与 SEP-2640 一致）。
 - 隐藏目录：`.git`、`node_modules` 始终跳过；其他 `.` 开头条目默认跳过，根的 `include_hidden: true` 时扫描（默认 `codex` 根打开，从而导入 `.codex/skills/.system` 下的技能）。
-- 跟随 symlink：根下的 symlink 目录会被解析到规范真实路径，并记录规范路径到 SQLite；断链记为 `dangling_symlink` 后跳过。根下指向其它根或仓库的 symlink 照旧跟随（真实语料需要），但技能目录内部的 symlink 用 `RESOLVE_BENEATH` 限定在该技能目录里，解析后必须仍位于该技能目录内，否则记 `symlink_escape` 后跳过、不跟随；目录环用已访问的 `(设备号, inode)` 防止死循环。
+- 跟随 symlink：根下的 symlink 目录会被解析到规范真实路径，并记录规范路径到 SQLite；断链记为 `dangling_symlink` 后跳过。根级 symlink（不在任何技能目录内部）解析后的真实路径必须落在**所有已配置根的 canonical 路径集合**内（真实语料里 `~/.pi/agent/skills` 的 symlink 指向另一个已配置根，照旧跟随），指向根外（例如 `/`）的 symlink 记 `symlink_outside_roots` 后跳过、不跟随，其下技能不会进入索引、列表与 MCP 表面。技能目录内部的 symlink 用 `RESOLVE_BENEATH` 限定在该技能目录里，解析后必须仍位于该技能目录内，否则记 `symlink_escape` 后跳过、不跟随；目录环用已访问的 `(设备号, inode)` 防止死循环。
 - 扫描全程从根 FD 出发（`core::safe_fs`，`openat2`）：目录列举、`SKILL.md` 与支持文件读取、摘要计算都作用在已打开的 FD 上，不在检查后按路径重开，扫描期间的 symlink 替换不会把技能外内容带进清单。
 - 非 UTF-8 名称、特殊文件（FIFO/设备等）跳过并记诊断；不设文件数、字节数或扫描深度上限，全量扫描。
 
@@ -121,7 +121,9 @@ IRIS_SKILL__ROOTS='[
 - 超长 description（>1024）、列表型 `allowed-tools`/`compatibility`、`metadata` 非字符串值、`name` 与目录名不一致等记为 warning，值按宽松方式保留。
 - 额外扩展字段原样保留在 frontmatter 中；原始 frontmatter 内部文本（`raw_frontmatter`）存入 SQLite，用于写回时保留原有排版与注释。
 - `disable-model-invocation: true`（或 `disable_model_invocation`、字符串 `"true"`）的技能从 `skills_list` 与 SEP-2640 `skills/list`、`resources/list` 中隐藏（仍可按 uri 直接加载用于诊断）。
-- 常见诊断码：`root_missing`、`root_unreadable`、`root_not_dir`、`dangling_symlink`、`symlink_escape`、`duplicate_skill`、`duplicate_name`、`duplicate_uri`、`duplicate_directory`、`missing_frontmatter`、`unclosed_frontmatter`、`invalid_frontmatter`、`frontmatter_not_mapping`、`missing_name`、`invalid_name`、`name_mismatch`、`missing_description`、`invalid_description`、`description_too_long`、`allowed_tools_not_string`、`compatibility_*`、`metadata_*`、`unreadable_file`、`unreadable_directory`、`unsupported_file`、`non_utf8_name`、`root_skill_md_ignored`。
+- 诊断码：
+  - 根与目录/文件扫描：`root_missing`、`root_unreadable`、`root_not_dir`、`root_skill_md_ignored`、`unreadable_skill_md`、`unreadable_directory`、`unreadable_entry`、`unreadable_file`、`non_utf8_name`、`unsupported_file`、`dangling_symlink`、`symlink_escape`、`symlink_outside_roots`、`symlink_cycle`、`duplicate_directory`、`duplicate_skill`、`duplicate_name`、`duplicate_uri`。
+  - frontmatter 解析与规范：`skill_md_not_utf8`、`missing_frontmatter`、`unclosed_frontmatter`、`invalid_frontmatter`、`frontmatter_not_mapping`、`missing_name`、`invalid_name`、`name_mismatch`、`missing_description`、`invalid_description`、`description_too_long`、`allowed_tools_not_string`、`compatibility_too_long`、`compatibility_not_string`、`metadata_non_string_values`、`metadata_not_mapping`。
 
 ## URI 约定
 
@@ -184,11 +186,11 @@ IRIS_SKILL__ROOTS='[
 | `skill_write_file` | `uri`/`name`、`path`、`content`、可选 `encoding`（`utf8` 默认或 `base64`）、可选 `expected_digest` | `{"written":true,"skill_uri","uri","path","size","digest"}`；不能写 `SKILL.md` |
 | `skill_delete` | `uri`/`name`、必填 `expected_digest` | `{"deleted":true,"name","uri","source"}`；递归删除技能目录并清理索引 |
 
-常见错误码：`invalid_arguments`、`invalid_name`、`invalid_path`、`path_escape`、`symlink_not_allowed`、`not_regular_file`、`not_found`、`ambiguous_name`、`already_exists`、`read_only_root`、`read_only`、`unknown_root`、`digest_mismatch`、`invalid_skill_md`、`db_error`、`io_error`、`internal_error`、`unknown_tool`。
+全部工具错误码（`{"error":{"code"}}`）：`already_exists`、`ambiguous_name`、`db_error`、`digest_mismatch`、`internal_error`、`invalid_arguments`、`invalid_frontmatter`、`invalid_name`、`invalid_path`、`invalid_skill_md`、`invalid_utf8`、`io_error`、`json_error`、`not_directory`、`not_found`、`not_regular_file`、`path_escape`、`read_only`、`read_only_root`、`symlink_escape`、`symlink_not_allowed`、`unknown_root`、`unknown_tool`。
 
 ## 写入安全与语义
 
-- 只允许写 `writable: true` 的根；技能目录的规范真实路径必须在可写根的规范路径之内（可写根里的 symlink 指向根外会被拒绝）。
+- 只允许写 `writable: true` 的根；从根 FD 逐段打开技能目录，技能目录本身（或路径上任何一段）是 symlink 时读写工具（`skill_load`/`skill_read`/`resources/*`/写工具/`skill_delete`）都拒绝 `symlink_not_allowed`，不跟随 symlink 读取或写入；技能目录超出根范围返回 `symlink_escape`/`path_escape`。
 - 路径校验逐段进行：拒绝绝对路径、Windows 盘符、`..`/`.`/空段、反斜杠、NUL、`.git`/`node_modules`；读取与写入都从可信根目录/技能目录 FD 出发用 `openat2`（`RESOLVE_BENEATH`/`NO_SYMLINKS`/`O_NOFOLLOW`）逐段打开，实际 I/O 作用在已打开的 FD 上，不在检查后按路径重开。`skill_write_file` 逐段拒绝任何已存在的 symlink，目标必须是普通文件（或不存在），拒绝目录与 FIFO/设备等特殊文件。
 - 原子写：同目录隐藏临时文件（`.<name>.tmp-<pid>-<纳秒时间戳>`）写入 + `sync_all` + `rename`；失败清理临时文件。
 - `expected_digest`：`skill_write` 与 `skill_delete` 必填，同时校验数据库摘要与实际磁盘 `SKILL.md` 摘要（以磁盘为准）；`skill_write_file` 可选，提供时校验目标文件当前摘要（目标不存在也视为不匹配）。不匹配返回 `digest_mismatch` 与 expected/actual 细节。
@@ -205,8 +207,8 @@ cargo test -p skill
 
 覆盖范围：
 
-- 单元测试：配置默认值与环境变量解析（含 `READ_ONLY`/`DANGEROUS` 互斥）、宽松 frontmatter 解析/写回补丁/YAML 转义、URI 编解码与路径校验、扫描（symlink、断链、隐藏目录、嵌套、去重、symlink 文件/目录逃逸不跟随、SKILL.md symlink 逃逸被拒、根下 symlink 仍跟随与重扫、坏文件仅诊断）、传输层（UDS HTTP MCP 握手与多客户端、套接字权限 0660、旧套接字清理、非 `/mcp` 路径 404）。
-- 集成测试：多根聚合与来源可见性、重名候选、嵌套默认隐藏与 `IRIS_SKILL__INCLUDE_NESTED`/参数开启、禁用技能隐藏、`skill_read` 文本/base64/穿越/绝对路径/symlink 逃逸、`skill_validate`、创建/写入/正文与 frontmatter patch/完整替换/`skill_write_file`/`skill_delete`、摘要冲突、只读根拒绝、原子写无临时文件残留、写后重读一致与索引更新、外部修改的 mtime 刷新、UDS HTTP MCP 上的 SEP-2640 方法（`skills/list`、`skills/get`、`resources/list`、`resources/read`、`resources/directory/read`）、工具面按端点裁剪（只读/写/dangerous）、工具面成功/失败文本、分页、`list_changed` 通知、环境变量 `IRIS_SKILL__INCLUDE_NESTED`。
+- 单元测试：配置默认值与环境变量解析（含 `READ_ONLY`/`DANGEROUS` 互斥）、宽松 frontmatter 解析/写回补丁/YAML 转义、URI 编解码与路径校验、扫描（symlink、断链、隐藏目录、嵌套、去重、symlink 文件/目录逃逸不跟随、SKILL.md symlink 逃逸被拒、根下指向已配置根的 symlink 仍跟随与重扫、根级 symlink 指向 `/` 或根外被拒并留 `symlink_outside_roots` 诊断、坏文件仅诊断）、传输层（UDS HTTP MCP 握手与多客户端、套接字权限 0660、旧套接字清理、非 `/mcp` 路径 404）。
+- 集成测试：多根聚合与来源可见性、重名候选、嵌套默认隐藏与 `IRIS_SKILL__INCLUDE_NESTED`/参数开启、禁用技能隐藏、`skill_read` 文本/base64/穿越/绝对路径/symlink 逃逸、`skill_validate`、创建/写入/正文与 frontmatter patch/完整替换/`skill_write_file`/`skill_delete`（含嵌套子技能与文件索引级联清理）、摘要冲突、只读根拒绝、symlink 技能目录被读写工具拒绝、根级 symlink 越界不暴露元数据、原子写无临时文件残留、写后重读一致与索引更新、外部修改的 mtime 刷新、UDS HTTP MCP 上的 SEP-2640 方法（`skills/list`、`skills/get`、`resources/list`、`resources/read`、`resources/directory/read`）、工具面按端点裁剪（只读/写/dangerous）、工具面成功/失败文本、分页、`list_changed` 通知、环境变量 `IRIS_SKILL__INCLUDE_NESTED`。
 - CLI 冒烟测试：真实启动 `skill serve`（Unix 套接字、0660 权限与清理）、经 UDS
 Streamable HTTP MCP 握手/列工具/调用、读/写/dangerous 端点权限与工具面、
 `IRIS_SKILL__READ_ONLY` 只绑定读端点、SIGTERM 优雅退出并删除套接字。

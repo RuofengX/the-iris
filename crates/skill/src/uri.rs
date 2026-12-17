@@ -7,6 +7,7 @@
 //! - 最后一个路径段总是技能名，满足 SEP-2640 对技能名的要求。
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
+use rmcp::model::SKILL_MD;
 
 use crate::model::ToolError;
 
@@ -76,7 +77,7 @@ pub fn build_base_uri(alias: &str, dir_rel: &str, name: &str) -> String {
 
 /// 技能 `SKILL.md` 的 URI。
 pub fn skill_md_uri(base_uri: &str) -> String {
-    format!("{base_uri}/SKILL.md")
+    format!("{base_uri}/{SKILL_MD}")
 }
 
 /// 技能内文件的 URI。

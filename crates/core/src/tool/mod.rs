@@ -45,37 +45,38 @@ impl Toolbox {
         Self::default()
     }
 
-    /// 加一个工具。工具名必须唯一；重名直接拒绝。
-    pub fn push(mut self, tool: DynamicTool) -> Result<Self, ToolboxError> {
+    /// 加一个工具。工具名必须唯一；重名直接拒绝，箱里已有的工具保留不动。
+    pub fn push(&mut self, tool: DynamicTool) -> Result<(), ToolboxError> {
         let name = tool.name().as_str();
         if self.tools.iter().any(|known| known.name().as_str() == name) {
             return Err(ToolboxError::Duplicate(name.to_string()));
         }
         self.tools.push(tool);
-        Ok(self)
+        Ok(())
     }
 
-    /// 加一批现成的工具。其中任何一个重名就整批拒绝，已经加进来的不动。
+    /// 加一批现成的工具。遇重名就停止并报错：重名的那个不入表，此前已装配的
+    /// 工具（包括批内已经加进去的）都保留，不丢。
     pub fn extend(
-        mut self,
+        &mut self,
         tools: impl IntoIterator<Item = DynamicTool>,
-    ) -> Result<Self, ToolboxError> {
+    ) -> Result<(), ToolboxError> {
         for tool in tools {
-            self = self.push(tool)?;
+            self.push(tool)?;
         }
-        Ok(self)
+        Ok(())
     }
 
     /// 连一个 MCP 服务器，把它上面的工具全部加进来。
     ///
     /// 工具各自持有连接，所以这里连完就把服务器句柄放下也没关系。
     /// 名字与已有工具撞上时返回 [`mcp::McpError::Duplicate`]。
-    pub async fn mcp(self, config: mcp::McpConfig) -> Result<Self, mcp::McpError> {
+    pub async fn mcp(mut self, config: mcp::McpConfig) -> Result<Self, mcp::McpError> {
         let prefix = config.prefix_tools;
         let server = mcp::McpServer::connect(config).await?;
         let tools = server.tools(prefix).await?;
         match self.extend(tools) {
-            Ok(toolbox) => Ok(toolbox),
+            Ok(()) => Ok(self),
             Err(ToolboxError::Duplicate(name)) => Err(mcp::McpError::Duplicate(name)),
         }
     }
@@ -98,7 +99,7 @@ impl Toolbox {
     }
 
     /// 用自定义选项（前缀、显式名、鉴权、自调用开关等）加一张 A2A 卡片工具。
-    pub async fn a2a_tool(self, builder: A2aCardBuilder) -> Result<Self, A2aToolError> {
+    pub async fn a2a_tool(mut self, builder: A2aCardBuilder) -> Result<Self, A2aToolError> {
         let taken: HashSet<String> = self
             .tools
             .iter()
@@ -107,7 +108,8 @@ impl Toolbox {
         let name = builder.unique_name(&taken);
         let tool = builder.with_name_override(name).build().await?;
         // unique_name 在所有已注册名之外挑名字，所以 push 不会撞名。
-        Ok(self.push(tool).expect("unique_name 已避开所有已注册名"))
+        self.push(tool).expect("unique_name 已避开所有已注册名");
+        Ok(self)
     }
 
     /// 取出全部工具。
@@ -144,22 +146,30 @@ mod tests {
     }
 
     #[test]
-    fn 重名工具在装配时就拒绝() {
-        let toolbox = Toolbox::new().push(named("dup")).expect("第一次加不撞名");
-        let error = toolbox.push(named("dup")).err().expect("重名应被拒绝");
+    fn 重名工具在装配时就拒绝且保留已装配的() {
+        let mut toolbox = Toolbox::new();
+        toolbox.push(named("dup")).expect("第一次加不撞名");
+        let error = toolbox.push(named("dup")).expect_err("重名应被拒绝");
         assert!(
             matches!(&error, ToolboxError::Duplicate(name) if name == "dup"),
             "实际: {error:?}"
         );
+        assert_eq!(toolbox.tools().len(), 1, "已装配的工具不能因报错丢掉");
 
-        let toolbox = Toolbox::new().push(named("add")).expect("第一次加不撞名");
+        let mut toolbox = Toolbox::new();
+        toolbox.push(named("add")).expect("第一次加不撞名");
         let error = toolbox
             .extend([named("sum"), named("add")])
-            .err()
-            .expect("批内有重名应被拒绝");
+            .expect_err("批内有重名应被拒绝");
         assert!(
             matches!(&error, ToolboxError::Duplicate(name) if name == "add"),
             "实际: {error:?}"
         );
+        let names: Vec<String> = toolbox
+            .tools()
+            .iter()
+            .map(|tool| tool.name().as_str().to_string())
+            .collect();
+        assert_eq!(names, ["add", "sum"], "已装配的工具与批内先加的都要保留");
     }
 }

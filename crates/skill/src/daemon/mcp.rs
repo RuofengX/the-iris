@@ -15,8 +15,8 @@ use rmcp::model::{
     GetSkillRequestParams, GetSkillResult, Implementation, ListResourcesResult, ListSkillsResult,
     MetaObject, PaginatedRequestParams, ReadResourceDirectoryRequestParams,
     ReadResourceDirectoryResult, ReadResourceRequestParams, ReadResourceResponse,
-    ReadResourceResult, Resource, ResourceContents, ServerCapabilities, ServerConfig, Skill,
-    SkillResource, SkillResources,
+    ReadResourceResult, Resource, ResourceContents, SKILL_MD, ServerCapabilities, ServerConfig,
+    Skill, SkillResource, SkillResources,
 };
 use rmcp::service::RequestContext;
 use rmcp::{RoleServer, ServerHandler, tool, tool_handler, tool_router};
@@ -27,7 +27,7 @@ use crate::model::{SkillFile, SkillRecord, ToolError};
 use crate::tools::{self, ToolSurface};
 use crate::uri;
 
-/// 技能库 MCP 服务端，持有共享的技能库。
+/// 技能库 MCP 服务端，持有共享的技能库与按工具面裁剪好的工具路由。
 ///
 /// `surface` 决定这个端点注册并允许哪些工具：守护进程按端点（读/写/
 /// dangerous）给不同的 surface；[`SkillHandler::new`] 保留全部工具供嵌入与
@@ -36,6 +36,8 @@ use crate::uri;
 pub struct SkillHandler {
     lib: Arc<Library>,
     surface: ToolSurface,
+    /// 构建一次后复用；`#[tool_handler]` 与 `call_tool` 都读它，不再每次重建。
+    tool_router: ToolRouter<Self>,
 }
 
 impl SkillHandler {
@@ -46,7 +48,11 @@ impl SkillHandler {
 
     /// 用共享技能库建服务端，并限定端点暴露的工具面。
     pub fn with_surface(lib: Arc<Library>, surface: ToolSurface) -> Self {
-        Self { lib, surface }
+        Self {
+            lib,
+            surface,
+            tool_router: Self::router_for_surface(surface),
+        }
     }
 
     /// 共享的技能库。
@@ -234,14 +240,17 @@ fn read_error(error: ToolError) -> ErrorData {
 }
 
 impl SkillHandler {
-    /// 当前端点工具面对应的路由：先拿全量路由，再按 `surface` 隐藏不允许的工具。
-    fn router(&self) -> ToolRouter<Self> {
+    /// 按 `surface` 裁剪后的工具路由：从全量路由出发，隐藏不允许的工具。
+    fn router_for_surface(surface: ToolSurface) -> ToolRouter<Self> {
         let mut router = Self::all_router();
-        let surface = self.surface;
-        for tool in Self::all_router().list_all() {
-            if !surface.allows(tool.name.as_ref()) {
-                router.disable_route(tool.name);
-            }
+        let disabled: Vec<String> = router
+            .list_all()
+            .iter()
+            .filter(|tool| !surface.allows(tool.name.as_ref()))
+            .map(|tool| tool.name.to_string())
+            .collect();
+        for name in disabled {
+            router.disable_route(name);
         }
         router
     }
@@ -358,7 +367,7 @@ impl SkillHandler {
     }
 }
 
-#[tool_handler(router = self.router())]
+#[tool_handler(router = self.tool_router)]
 impl ServerHandler for SkillHandler {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(
@@ -378,13 +387,12 @@ impl ServerHandler for SkillHandler {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let name = request.name.to_string();
-        let router = self.router();
-        if !router.has_route(name.as_str()) {
+        if !self.tool_router.has_route(name.as_str()) {
             let error = ToolError::new("unknown_tool", format!("未知工具 {name}"));
             return Ok(tool_error_response(&error));
         }
         let tcc = ToolCallContext::new(self, request, context);
-        let response = router.call(tcc).await?;
+        let response = self.tool_router.call(tcc).await?;
         Ok(normalize_deserialize_error(response))
     }
 
@@ -476,7 +484,7 @@ impl ServerHandler for SkillHandler {
                 return Err(ErrorData::resource_not_found(request.uri.clone(), None));
             };
             let rel = if request.uri == skill.uri {
-                "SKILL.md".to_string()
+                SKILL_MD.to_string()
             } else if let Some(suffix) = request.uri.strip_prefix(&format!("{}/", skill.base_uri)) {
                 uri::decode_rel_path(suffix)
                     .map_err(|message| ErrorData::invalid_params(message, None))?
@@ -616,5 +624,35 @@ mod tests {
             ["content", "path"]
         );
         assert!(write_file["properties"].get("encoding").is_some());
+    }
+
+    #[test]
+    fn 工具面路由按_surface_缓存裁剪() {
+        let names = |surface| {
+            let mut names: Vec<String> = SkillHandler::router_for_surface(surface)
+                .list_all()
+                .iter()
+                .map(|tool| tool.name.to_string())
+                .collect();
+            names.sort_unstable();
+            names
+        };
+        assert_eq!(
+            names(ToolSurface::Read),
+            ["skill_load", "skill_read", "skill_validate", "skills_list"]
+        );
+        assert_eq!(
+            names(ToolSurface::Write),
+            [
+                "skill_create",
+                "skill_load",
+                "skill_read",
+                "skill_validate",
+                "skill_write",
+                "skill_write_file",
+                "skills_list",
+            ]
+        );
+        assert_eq!(names(ToolSurface::Dangerous).len(), 8);
     }
 }

@@ -3,22 +3,38 @@
 //! # 语义
 //!
 //! - `contextId` 是会话（持久化到 infer 自己的 SQLite 库）；`taskId` 是一次推理。
+//! - 会话按「主体 + 智能体 + 上下文」隔离，见 [`session_key`]。主体由入口中间件
+//!   （[`crate::server`]）从可信来源算出：本机 UDS 用连接方 `SO_PEERCRED` 的 uid，
+//!   对外 HTTP 用 Bearer token 的摘要。同一个套接字上不同 uid 各有自己的会话空间，
+//!   拿别人的 `contextId` 接不上别人的会话，也不能把别人的任务当父任务或取消它。
+//!   没有主体头的调用（只可能来自不经入口、直接挂路由的测试）共享
+//!   [`NO_PRINCIPAL`] 空间；这不是漏洞，因为入口总在转发前清掉客户端自己送的
+//!   [`PRINCIPAL_HEADER`]。
 //! - 同一个会话同时只跑一个任务，第二个请求直接拒绝。
 //! - 子任务用新的 `contextId`；调用深度由服务端从请求 metadata 里的父任务 id
-//!   算，不信任调用方给的值，也不因为深度拒绝请求。父任务 id 必须存在，否则
-//!   报 `invalid_params`。
+//!   算，不信任调用方给的值，也不因为深度拒绝请求。父任务 id 必须存在且属于同一
+//!   主体，否则报 `invalid_params`。
 //! - 调用者按请求在 metadata 的 `iris.mcp` 里提供 HTTP MCP 服务器（`McpConfig`
 //!   JSON 数组，`url` + 可选 `socket` 走 UDS），与智能体默认加载的 `default_mcp`
-//!   工具合并。infer 不启动子进程，不会以自身身份执行 stdio 命令。凭据不进消息、
-//!   `Task.history`、`Task.metadata` 与日志；任务记录与流式 Task 快照都会清除
-//!   敏感 metadata。
+//!   工具一起构成本轮的有效工具。同名工具不静默取舍，本轮以 `Failed` 结束
+//!   （规则来自 `core::InferError::DuplicateTool`）。infer 不启动子进程，不会以
+//!   自身身份执行 stdio 命令。凭据不进消息、`Task.history`、`Task.metadata` 与
+//!   日志；任务记录与流式 Task 快照都会清除敏感 metadata。
+//! - 安全边界（已写入文档的设计，不做白名单）：能连上 infer 的任何入口，就等于
+//!   能以 `iris-infer` 进程的身份向任意可达的 HTTP 服务发起请求，并且能带上调用方
+//!   给的任意请求头（含 `authorization`）。套接字权限与入口鉴权是唯一的边界，
+//!   不要把本进程暴露给不受信任的调用方。
 //! - 取消：`CancelTask` 置位 `Cancel`，推理在下一个检查点收手，上下文照常写回。
-//!   取消时不拿旧的已完成 step 覆盖已经流出的半截答案。
+//!   流被调用方端掉（`send` 失败）等价于取消：a2a-server 在「任务已入 store、
+//!   `execute` 还没登记取消句柄」的窗口里收到 `CancelTask` 时会丢掉执行流，把发送
+//!   失败当作取消可以让那段窗口里的取消也不丢。取消时不拿旧的已完成 step 覆盖
+//!   已经流出的半截答案。
 //! - 流式事件：文本与思考的分片各走一个 artifact，结束时用完整答案替换文本
 //!   artifact（`append=false`），再发终态。
 //! - 持久化：会话上下文在接收提示时先存一次，每个完成的 step 之后再存一次，
 //!   任务结束时再存一次；任务记录本身由官方 `InMemoryTaskStore` 放在内存里，
-//!   只保证已完成任务的上下文恢复。
+//!   只保证已完成任务的上下文恢复。答案与终态事件先发给调用方，之后才等落库；
+//!   落库失败只在 stderr 告警，不把已经算出来的答案抹掉。
 //! - 用量：终态 status update 的 metadata 与终态答案 artifact 的 metadata 都带
 //!   `META_USAGE`（`iris.usage`），供 khala 等 A2A 客户端读回累计用量。
 
@@ -30,6 +46,7 @@ use a2a::{
     A2AError, AgentCard, Artifact, Message, Part, StreamResponse, Task, TaskArtifactUpdateEvent,
     TaskState, TaskStatus, TaskStatusUpdateEvent,
 };
+use a2a_server::middleware::ServiceParams;
 use a2a_server::{AgentExecutor, ExecutorContext};
 use futures::stream::BoxStream;
 use rig_core::DynModel;
@@ -40,12 +57,22 @@ use rig_core::operation::Completion;
 use rig_core::streaming::{Item, StreamEvent};
 use rig_core::tool::DynamicTool;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
 use core::protocol::{
     ARTIFACT_REASONING, ARTIFACT_RESPONSE, META_MCP, META_PARENT_TASK_ID, META_USAGE,
 };
 use core::{Cancel, Context, End, Inference, McpConfig, McpServer, SessionStore, TaskScope};
+
+/// 主体来源的请求头：入口中间件（[`crate::server`]）从可信来源算出后写进来。
+///
+/// 它在 [`crate::server`] 的转发处注入，客户端自己送的同一个头会被清掉，所以
+/// 执行器读到的值不可能由调用方伪造。
+pub const PRINCIPAL_HEADER: &str = "x-iris-principal";
+
+/// 没有主体头时的主体名：只可能来自不经入口、直接挂路由的调用（测试等）。
+pub const NO_PRINCIPAL: &str = "none";
 
 /// 一个智能体运行期的全部固定部件。
 pub struct AgentRuntime {
@@ -73,8 +100,8 @@ pub struct Shared {
     pub store: SessionStore,
     /// 任务 id 到服务端计算的调用深度。
     pub lineage: Mutex<HashMap<String, u32>>,
-    /// 已登记的任务 id。
-    pub task_owners: Mutex<HashSet<String>>,
+    /// 已登记的任务 id 到它所属的主体。
+    pub task_owners: Mutex<HashMap<String, String>>,
     /// 每个（智能体）任务存储保留多少条终态任务；`None` 不回收。
     pub terminal_task_limit: Option<usize>,
 }
@@ -101,8 +128,16 @@ pub struct InferExecutor {
     tools: Vec<DynamicTool>,
     /// 正在跑的会话键。
     sessions: Arc<Mutex<HashSet<String>>>,
-    /// 正在跑的任务的取消句柄。
-    cancels: Arc<Mutex<HashMap<String, Cancel>>>,
+    /// 正在跑的任务的取消句柄，带它所属的主体。
+    cancels: Arc<Mutex<HashMap<String, CancelEntry>>>,
+}
+
+/// 一个正在跑的任务的取消句柄与它的主体。
+///
+/// 带上主体是为了让 `CancelTask` 只能取消自己主体的任务：别人拿到 taskId 也停不了。
+struct CancelEntry {
+    principal: String,
+    cancel: Cancel,
 }
 
 impl InferExecutor {
@@ -131,10 +166,17 @@ impl AgentExecutor for InferExecutor {
         // 取消句柄在任何 await 之前就登记：早到的 CancelTask 不会丢。
         let cancel = Cancel::new();
         let task_id = ctx.task_id.clone();
+        let principal = request_principal(&ctx.service_params);
         self.cancels
             .lock()
-            .expect("取消表锁被毒化")
-            .insert(task_id.clone(), cancel.clone());
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(
+                task_id.clone(),
+                CancelEntry {
+                    principal: principal.clone(),
+                    cancel: cancel.clone(),
+                },
+            );
         // 生命周期守卫马上交给任务：早退、失败或 panic 都会清掉所有登记。
         let guard = TaskGuard {
             cancels: Arc::clone(&self.cancels),
@@ -153,6 +195,7 @@ impl AgentExecutor for InferExecutor {
                 base_tools,
                 sessions,
                 cancel,
+                principal,
                 guard,
             };
             if let Err(error) = run_task(task, ctx, sender).await {
@@ -163,12 +206,14 @@ impl AgentExecutor for InferExecutor {
     }
 
     fn cancel(&self, ctx: ExecutorContext) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
+        let principal = request_principal(&ctx.service_params);
         let cancel = self
             .cancels
             .lock()
-            .expect("取消表锁被毒化")
+            .unwrap_or_else(|error| error.into_inner())
             .get(&ctx.task_id)
-            .cloned();
+            .filter(|entry| entry.principal == principal)
+            .map(|entry| entry.cancel.clone());
         if let Some(cancel) = cancel {
             cancel.cancel();
         }
@@ -186,15 +231,16 @@ struct SessionGuard {
 
 impl Drop for SessionGuard {
     fn drop(&mut self) {
-        if let Ok(mut sessions) = self.sessions.lock() {
-            sessions.remove(&self.key);
-        }
+        self.sessions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&self.key);
     }
 }
 
 /// 任务生命周期守卫：任务正常结束、早退、失败或 panic 时清掉本任务的登记。
 struct TaskGuard {
-    cancels: Arc<Mutex<HashMap<String, Cancel>>>,
+    cancels: Arc<Mutex<HashMap<String, CancelEntry>>>,
     shared: Arc<Shared>,
     task_id: String,
 }
@@ -216,6 +262,8 @@ struct TaskInput {
     base_tools: Vec<DynamicTool>,
     sessions: Arc<Mutex<HashSet<String>>>,
     cancel: Cancel,
+    /// 调用主体：会话键、父任务校验与任务归属都按它分。
+    principal: String,
     guard: TaskGuard,
 }
 
@@ -230,6 +278,7 @@ async fn run_task(
         base_tools,
         sessions,
         cancel,
+        principal,
         guard,
     } = task;
     // 守卫在函数开头就绑住：下面任何 `?` 早退都会先清理再返回。
@@ -243,7 +292,7 @@ async fn run_task(
         .and_then(prompt_text)
         .ok_or_else(|| A2AError::invalid_params("消息里没有文本片段"))?;
 
-    // 父亲任务：非空时必须已经在服务端登记，而且属于当前主体；否则拒绝，不能
+    // 父任务：非空时必须已经在服务端登记，而且属于当前主体；否则拒绝，不能
     // 拿别人的任务当父亲来继承它的深度与工具。
     let parent_task_id = ctx
         .metadata
@@ -256,27 +305,36 @@ async fn run_task(
     // 任务归属、谱系与新增的任务登记在同一段里：子任务引用父亲时，父亲的
     // 归属与谱系都已经在。
     let depth = {
-        let mut owners = shared.task_owners.lock().expect("任务归属表锁被毒化");
-        let mut lineage = shared.lineage.lock().expect("谱系表锁被毒化");
+        let mut owners = shared
+            .task_owners
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut lineage = shared
+            .lineage
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let depth = match &parent_task_id {
             Some(parent) => {
-                if !owners.contains(parent) {
+                if owners.get(parent) != Some(&principal) {
                     return Err(A2AError::invalid_params(format!(
-                        "父任务（{META_PARENT_TASK_ID}）不存在: {parent}"
+                        "父任务（{META_PARENT_TASK_ID}）不存在或不属于当前主体: {parent}"
                     )));
                 }
                 lineage.get(parent).map(|depth| depth + 1).unwrap_or(0)
             }
             None => 0,
         };
-        owners.insert(task_id.clone());
+        owners.insert(task_id.clone(), principal.clone());
         lineage.insert(task_id.clone(), depth);
         depth
     };
 
-    // 会话键包含智能体：不同智能体互不串会话。
-    let key = session_key(&agent.id, &context_id);
-    let acquired = sessions.lock().expect("会话表锁被毒化").insert(key.clone());
+    // 会话键包含主体与智能体：不同主体、不同智能体互不串会话。
+    let key = session_key(&principal, &agent.id, &context_id);
+    let acquired = sessions
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(key.clone());
     if !acquired {
         return Err(A2AError::invalid_request(format!(
             "会话 {context_id} 已有任务在运行"
@@ -303,6 +361,7 @@ async fn run_task(
         _ = cancel.cancelled() => {
             send(
                 &sender,
+                &cancel,
                 status_update(&task_id, &context_id, TaskState::Canceled, None, None),
             );
             return Ok(());
@@ -319,7 +378,7 @@ async fn run_task(
 
     // 取消句柄已在 execute 里登记（早到的 CancelTask 也在）；这里已经拿到副本，
     // 清理由 run_task 开头的 TaskGuard 负责。
-    send(&sender, task_snapshot(&ctx));
+    send(&sender, &cancel, task_snapshot(&ctx));
 
     // 会话持久化队列：提示先存一次，每个完成的 step 再存一次，结束时再存一次。
     // 保存都在同一个后台任务里串行执行，避免并发写同一份 rig-memory 日志。
@@ -359,6 +418,7 @@ async fn run_task(
     let streamed_text = Arc::new(AtomicBool::new(false));
     let text_streamed = Arc::clone(&streamed_text);
     let event_sender = sender.clone();
+    let event_cancel = cancel.clone();
     let event_task = task_id.clone();
     let event_context = context_id.clone();
     let on_event = move |item: Item<StreamEvent>| {
@@ -392,11 +452,12 @@ async fn run_task(
             _ => None,
         };
         if let Some(update) = update {
-            let _ = event_sender.send(Ok(update));
+            send(&event_sender, &event_cancel, update);
         }
     };
 
     let tool_sender = sender.clone();
+    let tool_cancel = cancel.clone();
     let tool_task = task_id.clone();
     let tool_context = context_id.clone();
     let on_tool = move |result: &ToolResult| {
@@ -408,21 +469,21 @@ async fn run_task(
             Some(format!("工具 {} {state}", result.name)),
             None,
         );
-        let _ = tool_sender.send(Ok(update));
+        send(&tool_sender, &tool_cancel, update);
     };
 
     let outcome = inference.run_streaming_with_tools(on_event, on_tool).await;
     let context = inference.into_context();
-    // 最后一份上下文走同一个队列；关掉队列后等全部保存落盘。
+    // 最后一份上下文走同一个队列；关掉队列后由 saver 把队列排空并落盘。
     let _ = save_tx.send(context);
     drop(save_tx);
-    flush(saver).await?;
 
     let run = match outcome {
         Ok(run) => run,
         Err(error) => {
             send(
                 &sender,
+                &cancel,
                 status_update(
                     &task_id,
                     &context_id,
@@ -431,6 +492,7 @@ async fn run_task(
                     None,
                 ),
             );
+            flush(saver, &key).await;
             return Ok(());
         }
     };
@@ -445,11 +507,13 @@ async fn run_task(
             if !final_text.trim().is_empty() {
                 send(
                     &sender,
+                    &cancel,
                     final_artifact(&task_id, &context_id, final_text, &run.usage),
                 );
             }
             send(
                 &sender,
+                &cancel,
                 status_update(
                     &task_id,
                     &context_id,
@@ -466,11 +530,13 @@ async fn run_task(
             if !streamed_text.load(Ordering::Relaxed) && !final_text.trim().is_empty() {
                 send(
                     &sender,
+                    &cancel,
                     final_artifact(&task_id, &context_id, final_text, &run.usage),
                 );
             }
             send(
                 &sender,
+                &cancel,
                 status_update(
                     &task_id,
                     &context_id,
@@ -483,6 +549,7 @@ async fn run_task(
         End::Failed(stop) => {
             send(
                 &sender,
+                &cancel,
                 status_update(
                     &task_id,
                     &context_id,
@@ -495,6 +562,7 @@ async fn run_task(
         End::UnresolvedToolCalls => {
             send(
                 &sender,
+                &cancel,
                 status_update(
                     &task_id,
                     &context_id,
@@ -505,26 +573,69 @@ async fn run_task(
             );
         }
     }
+    // 答案与终态已经发出，现在才等落库：写盘失败不能把已经算出来的答案抹掉，
+    // 所以 flush 只告警，不用 `?` 把整轮变成错误。
+    flush(saver, &key).await;
     Ok(())
 }
 
-/// 会话键：`<主体><智能体><上下文>` 三段做长度前缀编码（每段 `<字节数>:<内容>`）。
+/// 会话键的最大字节数：与 rig-memory 新建日志名的上限一致。
+const MAX_SESSION_KEY_BYTES: usize = rig_memory::MAX_NEW_LOG_NAME;
+
+/// 会话键的段分隔符；它不在转义后的安全字符集里，所以只在段与段之间出现。
+const SESSION_KEY_SEPARATOR: char = '!';
+
+/// 会话键：`<主体>!<智能体>!<上下文>`，每段各自转义（见 [`escape_key_part`]）。
 ///
-/// 直接拿 `:` 拼三段有歧义：主体名或客户端给的 contextId 里带 `:` 时，
-/// 两组不同的（主体, 上下文）会算出同一个键（例如主体 `a` + 上下文 `x:agent:y`
-/// 与主体 `a:agent:x` + 上下文 `y`）。长度前缀让键自定界、可逆、无歧义，
-/// 同时不引入 `/`（rig-memory 的日志名不允许 `/`）。
+/// 直拼三段有歧义：客户端给的 contextId 里带分隔符时，两组不同的（主体, 智能体,
+/// 上下文）会算出同一个键。转义把安全字符集外的字节（包括分隔符、`%`、`/`、`\`）
+/// 全写成 `%XX`，所以键自定界、无歧义、可逆，而且键里不会有 rig-memory 日志名
+/// 不允许的 `/`。整键超过 [`MAX_SESSION_KEY_BYTES`] 时改用整键的 sha256 摘要：
+/// 客户端可以给任意长的 contextId，而太长的日志名会让该会话永久失败。
 ///
-/// 旧键（`主体:智能体:上下文`）不迁移：升级后旧会话看起来像新会话，
+/// 旧键（不含主体、长度前缀的两种旧格式）不迁移：升级后旧会话看起来像新会话，
 /// 历史需要重新累积。
-fn session_key(agent: &str, context_id: &str) -> String {
-    let mut key = String::new();
-    for part in [agent, context_id] {
-        key.push_str(&part.len().to_string());
-        key.push(':');
-        key.push_str(part);
+pub fn session_key(principal: &str, agent: &str, context_id: &str) -> String {
+    let raw = format!(
+        "{}{SESSION_KEY_SEPARATOR}{}{SESSION_KEY_SEPARATOR}{}",
+        escape_key_part(principal),
+        escape_key_part(agent),
+        escape_key_part(context_id),
+    );
+    if raw.len() <= MAX_SESSION_KEY_BYTES {
+        return raw;
     }
-    key
+    // 摘要不可逆，但能保证不同（主体, 智能体, 上下文）仍落到不同的日志名。
+    format!("h{}", hex::encode(Sha256::digest(raw.as_bytes())))
+}
+
+/// 把一段转成能放进会话键的形式：`A-Za-z0-9-_` 原样，其余字节写成 `%XX`。
+///
+/// 转义可逆，测试与排查能从键还原主体、智能体与上下文。
+fn escape_key_part(part: &str) -> String {
+    let mut out = String::with_capacity(part.len());
+    for byte in part.bytes() {
+        if byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' {
+            out.push(char::from(byte));
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+/// 从请求头里取调用主体（[`PRINCIPAL_HEADER`]）。
+///
+/// 这个头只由 [`crate::server`] 的入口层写入；找不到时归到 [`NO_PRINCIPAL`]。
+fn request_principal(params: &ServiceParams) -> String {
+    params
+        .get(PRINCIPAL_HEADER)
+        .and_then(|values| values.first())
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .unwrap_or(NO_PRINCIPAL)
+        .to_string()
 }
 
 /// 把一条 A2A 消息里的全部文本片段拼成提示词。
@@ -535,8 +646,11 @@ fn prompt_text(message: &Message) -> Option<String> {
 
 /// 本次任务的有效工具：智能体基础工具加请求 metadata 里的 `iris.mcp`。
 ///
-/// infer 对本机开放，调用者可以给任意 HTTP MCP 服务（可经 UDS）；这里只做
-/// `McpConfig` 反序列化与连接，不维护白名单或特殊形状，也不启动子进程。
+/// 安全边界（设计如此，不做白名单）：infer 对本机开放，调用者可以给任意 HTTP MCP
+/// 服务（可经 UDS，不限 host）；能连上 infer 的入口就等于能以 `iris-infer` 的身份
+/// 向任意可达地址发请求并带任意请求头。这里只做 `McpConfig` 反序列化与连接，不维护
+/// 白名单或特殊形状，也不启动子进程。工具直接按名字并入同一张表：与基础工具重名时
+/// 本轮推理会因工具重名而失败（`core::InferError::DuplicateTool`），不静默取舍。
 async fn effective_tools(
     ctx: &ExecutorContext,
     base: &[DynamicTool],
@@ -570,8 +684,21 @@ fn store_error(error: core::StoreError) -> A2AError {
     A2AError::internal(format!("会话存储失败: {error}"))
 }
 
-fn send(sender: &mpsc::UnboundedSender<Result<StreamResponse, A2AError>>, event: StreamResponse) {
-    let _ = sender.send(Ok(event));
+/// 往流里发一个事件；接收端已经不在（流被丢掉）时置位取消。
+///
+/// 流被端掉等价于取消：a2a-server 在「任务已入 store、`execute` 还没登记取消句柄」
+/// 的窗口里收到 `CancelTask` 时会丢掉执行流，此时 `CancelTask` 找不到取消句柄，
+/// 但 `send` 从此一定失败。把发送失败当作取消，推理立即在下一个检查点收手。
+///
+/// 调用方自己的流被端掉时这里没有别的后果。
+fn send(
+    sender: &mpsc::UnboundedSender<Result<StreamResponse, A2AError>>,
+    cancel: &Cancel,
+    event: StreamResponse,
+) {
+    if sender.send(Ok(event)).is_err() {
+        cancel.cancel();
+    }
 }
 
 fn task_snapshot(ctx: &ExecutorContext) -> StreamResponse {
@@ -579,12 +706,18 @@ fn task_snapshot(ctx: &ExecutorContext) -> StreamResponse {
     // handler 刚写进去的用户消息、已有 artifacts 与 metadata 清掉。所以保留
     // `ctx.stored_task` 的内容；流式新任务官方不给 stored_task，就从本次
     // 请求消息拼一条只含用户消息的 history。
+    //
+    // 续接轮次（流式路径下）`stored_task` 是入队前的旧任务，它的 history 不含本
+    // 轮的用户消息，而 handler 刚推过的那份又不传给执行器。所以不按「history
+    // 非空就信任」判断，而是按 `message_id` 看本轮消息是不是已经在里面。
     let stored = ctx.stored_task.as_ref();
     let mut history = stored
         .and_then(|task| task.history.clone())
         .unwrap_or_default();
-    if history.is_empty()
-        && let Some(message) = &ctx.message
+    if let Some(message) = &ctx.message
+        && !history
+            .iter()
+            .any(|seen| seen.message_id == message.message_id)
     {
         history.push(message.clone());
     }
@@ -692,10 +825,16 @@ fn usage_metadata(usage: &Usage) -> Option<HashMap<String, Value>> {
 }
 
 /// 等串行保存任务把队列里的上下文全部写盘。
-async fn flush(saver: tokio::task::JoinHandle<Result<(), A2AError>>) -> Result<(), A2AError> {
-    match saver.await {
+///
+/// 失败只在 stderr 告警：调用方已经拿到答案与终态，不能因为落库失败把这一轮
+/// 变成错误，也不能把已经算出来的答案丢掉。
+async fn flush(saver: tokio::task::JoinHandle<Result<(), A2AError>>, key: &str) {
+    let result = match saver.await {
         Ok(result) => result,
         Err(error) => Err(A2AError::internal(format!("会话保存任务失败: {error}"))),
+    };
+    if let Err(error) = result {
+        eprintln!("infer：会话 {key} 保存失败（本轮答案已返回）：{error}");
     }
 }
 
@@ -821,57 +960,121 @@ impl<S: a2a_server::TaskStore> a2a_server::TaskStore for SanitizingTaskStore<S> 
 
 #[cfg(test)]
 mod tests {
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
 
-    use a2a::{Message, Part, StreamResponse};
-    use a2a_server::{AgentExecutor, ExecutorContext};
+    use a2a::{ListTasksRequest, Message, Part, StreamResponse, Task, TaskState, TaskStatus};
+    use a2a_server::task_store::TaskVersion;
+    use a2a_server::{AgentExecutor, ExecutorContext, InMemoryTaskStore, TaskStore};
     use futures::StreamExt;
     use rig_core::DynModel;
     use rig_core::completion::Usage;
+    use rig_core::completion::message::ToolName;
     use rig_core::operation::Completion;
     use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+    use rig_core::tool::{ToolContext, ToolExecutionError, ToolOutput};
     use serde_json::json;
 
     use super::*;
     use crate::config::InferAgent;
 
-    fn parse(key: &str) -> Vec<String> {
-        let mut rest = key;
-        let mut parts = Vec::new();
-        while !rest.is_empty() {
-            let (len, tail) = rest.split_once(':').expect("每段都有长度前缀");
-            let len: usize = len.parse().expect("长度是数字");
-            parts.push(tail[..len].to_string());
-            rest = &tail[len..];
+    const AGENT: &str = "test";
+
+    /// 把会话键拆回三段：转义可逆，拆得回来才证明键没有歧义。
+    fn split_key(key: &str) -> Vec<String> {
+        key.split(SESSION_KEY_SEPARATOR)
+            .map(unescape_key_part)
+            .collect()
+    }
+
+    fn unescape_key_part(part: &str) -> String {
+        let bytes = part.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut index = 0;
+        while index < bytes.len() {
+            if bytes[index] == b'%' {
+                let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).expect("转义是 ASCII");
+                out.push(u8::from_str_radix(hex, 16).expect("转义是十六进制"));
+                index += 3;
+            } else {
+                out.push(bytes[index]);
+                index += 1;
+            }
         }
-        parts
+        String::from_utf8(out).expect("转义能还原成 UTF-8")
     }
 
     #[test]
     fn 会话键可逆且不受分隔符影响() {
-        let key = session_key("agent", "x:agent:y");
-        assert_eq!(parse(&key), vec!["agent", "x:agent:y"]);
-        assert_eq!(parse(&session_key("test", "ctx-1")), vec!["test", "ctx-1"]);
+        let key = session_key("uid:1000", AGENT, "x!agent/y");
+        assert_eq!(split_key(&key), vec!["uid:1000", AGENT, "x!agent/y"]);
+        assert!(!key.contains('/'), "rig-memory 的日志名不能带 /：{key}");
+        // 两组不同的（主体, 智能体, 上下文）不会撞到同一个键。
+        assert_ne!(
+            session_key("a", "agent", "x!y"),
+            session_key("a", "agent!x", "y")
+        );
+        assert_ne!(
+            session_key("a", "agent", "x:y"),
+            session_key("a:agent", "", "x:y")
+        );
+    }
+
+    #[test]
+    fn 超长上下文键改用摘要且始终是合法日志名() {
+        // 短键保留可逆形态，且都必须是 rig-memory 接受的新日志名。
+        for (principal, agent, context_id) in [
+            ("uid:1000", AGENT, "ctx-1"),
+            (NO_PRINCIPAL, AGENT, "会话/一:二"),
+        ] {
+            let key = session_key(principal, agent, context_id);
+            assert!(!key.starts_with('h'), "短键不该退成摘要: {key}");
+            assert!(
+                rig_memory::check_new_log_name(&key).is_ok(),
+                "键不是合法日志名: {key}"
+            );
+        }
+
+        // 客户端可以给任意长的 contextId：键必须落在日志名上限内，且不同上下文不撞。
+        let long = "上下文/".repeat(200);
+        let key = session_key("uid:1000", AGENT, &long);
+        assert!(key.starts_with('h'), "超长键应改成摘要: {key}");
+        assert!(
+            rig_memory::check_new_log_name(&key).is_ok(),
+            "摘要后应是合法日志名: {key}"
+        );
+        assert_ne!(key, session_key("uid:1000", AGENT, &format!("{long}!")));
+        assert_ne!(key, session_key("uid:1001", AGENT, &long));
     }
 
     static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
 
-    async fn shared() -> Arc<Shared> {
+    /// 建一个临时目录，里面放一个空的会话库。
+    fn temp_dir(label: &str) -> PathBuf {
         let index = NEXT_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "infer-executor-unit-{}-{index}",
+            "infer-executor-unit-{}-{index}-{label}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).expect("建临时目录");
+        dir
+    }
+
+    async fn shared_at(dir: &Path) -> Arc<Shared> {
         let store = SessionStore::open(dir.join("infer.db"))
             .await
             .expect("打开会话库");
         Arc::new(Shared {
             store,
             lineage: Mutex::new(HashMap::new()),
-            task_owners: Mutex::new(HashSet::new()),
+            task_owners: Mutex::new(HashMap::new()),
             terminal_task_limit: Some(256),
         })
+    }
+
+    async fn shared() -> Arc<Shared> {
+        shared_at(&temp_dir("shared")).await
     }
 
     fn turn(text: &str) -> Vec<MockStreamEvent> {
@@ -881,27 +1084,43 @@ mod tests {
         ]
     }
 
-    fn runtime(turns: Vec<Vec<MockStreamEvent>>) -> Arc<AgentRuntime> {
+    fn runtime_with_tools(
+        turns: Vec<Vec<MockStreamEvent>>,
+        tools: Vec<DynamicTool>,
+    ) -> Arc<AgentRuntime> {
         let spec = InferAgent {
-            id: "test".to_string(),
+            id: AGENT.to_string(),
             name: "测试".to_string(),
             description: "测试".to_string(),
             ..Default::default()
         };
-        let card = crate::cards::build_card(&spec, "http://localhost", "test");
+        let card = crate::cards::build_card(&spec, "http://localhost", AGENT);
         let model: DynModel<Completion> = MockCompletionModel::from_stream_turns(turns).into();
         Arc::new(AgentRuntime {
-            id: "test".to_string(),
+            id: AGENT.to_string(),
             card,
             model,
-            tools: Vec::new(),
+            tools,
             self_tool: None,
             system_prompt: "你是测试智能体。".to_string(),
             temperature: None,
         })
     }
 
+    fn runtime(turns: Vec<Vec<MockStreamEvent>>) -> Arc<AgentRuntime> {
+        runtime_with_tools(turns, Vec::new())
+    }
+
     fn context(
+        task_id: &str,
+        text: Option<&str>,
+        metadata: Option<HashMap<String, Value>>,
+    ) -> ExecutorContext {
+        context_in(&format!("ctx-{task_id}"), task_id, text, metadata)
+    }
+
+    fn context_in(
+        context_id: &str,
         task_id: &str,
         text: Option<&str>,
         metadata: Option<HashMap<String, Value>>,
@@ -911,7 +1130,7 @@ mod tests {
                 .map(|text| Message::new(a2a::Role::User, vec![Part::text(text.to_string())])),
             task_id: task_id.to_string(),
             stored_task: None,
-            context_id: format!("ctx-{task_id}"),
+            context_id: context_id.to_string(),
             metadata,
             user: None,
             service_params: HashMap::new(),
@@ -919,10 +1138,102 @@ mod tests {
         }
     }
 
+    /// 取消用的上下文：只要 task_id 与主体（主体在 `service_params` 里）。
+    fn cancel_context(context_id: &str, task_id: &str) -> ExecutorContext {
+        context_in(context_id, task_id, None, None)
+    }
+
     async fn drain(
         stream: futures::stream::BoxStream<'static, Result<StreamResponse, A2AError>>,
     ) -> Vec<Result<StreamResponse, A2AError>> {
         stream.collect().await
+    }
+
+    /// 等一个条件成立；只是等后台任务收手，不是等推理完成。
+    async fn wait_until(mut done: impl FnMut() -> bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "等太久：条件一直不成立"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// 事件里的终态（最后一个状态类事件的状态）。
+    fn state_of(events: &[StreamResponse]) -> Option<TaskState> {
+        events.iter().rev().find_map(|event| match event {
+            StreamResponse::StatusUpdate(update) => Some(update.status.state.clone()),
+            StreamResponse::Task(task) => Some(task.status.state.clone()),
+            _ => None,
+        })
+    }
+
+    /// 事件里流动的答案文本（按 append 语义拼起来）。
+    fn text_of(events: &[StreamResponse]) -> String {
+        let mut text = String::new();
+        for event in events {
+            if let StreamResponse::ArtifactUpdate(update) = event
+                && update.artifact.artifact_id == ARTIFACT_RESPONSE
+            {
+                for part in &update.artifact.parts {
+                    if let Some(part_text) = part.as_text() {
+                        if update.append.unwrap_or(false) {
+                            text.push_str(part_text);
+                        } else {
+                            text = part_text.to_string();
+                        }
+                    }
+                }
+            }
+        }
+        text
+    }
+
+    fn ok_events(events: Vec<Result<StreamResponse, A2AError>>) -> Vec<StreamResponse> {
+        events
+            .into_iter()
+            .map(|event| event.unwrap_or_else(|error| panic!("不该报错: {error}")))
+            .collect()
+    }
+
+    /// 一个会阻塞的工具：没取消就永远不返回。
+    fn blocking_tool(name: &str) -> DynamicTool {
+        DynamicTool::new(
+            ToolName::new(name).unwrap(),
+            "阻塞到任务被取消",
+            json!({"type": "object"}),
+            |_arguments: serde_json::Value| {
+                Box::pin(async {
+                    std::future::pending::<()>().await;
+                    Ok(ToolOutput::text("永不到达"))
+                })
+            },
+        )
+    }
+
+    /// 一个把调用现场看到的上下文记下来再返回的工具。
+    fn observe_tool(name: &str, seen: Arc<Mutex<Option<(TaskScope, bool)>>>) -> DynamicTool {
+        DynamicTool::new_with_context(
+            ToolName::new(name).unwrap(),
+            "记录工具上下文",
+            json!({"type": "object"}),
+            move |context: &mut ToolContext, _arguments: serde_json::Value| {
+                let seen = Arc::clone(&seen);
+                Box::pin(async move {
+                    let scope = context
+                        .require::<TaskScope>()
+                        .map_err(ToolExecutionError::from)?;
+                    let cancelled = context
+                        .scope::<Cancel>()
+                        .is_some_and(|cancel| cancel.is_cancelled());
+                    *seen.lock().unwrap_or_else(|error| error.into_inner()) =
+                        Some((scope, cancelled));
+                    Ok(ToolOutput::text("看过了"))
+                })
+            },
+        )
     }
 
     #[tokio::test]
@@ -967,5 +1278,473 @@ mod tests {
         assert!(executor.cancels.lock().unwrap().is_empty());
         assert!(shared.task_owners.lock().unwrap().is_empty());
         assert!(shared.lineage.lock().unwrap().is_empty());
+    }
+
+    /// C-4：流被端掉等价于取消。
+    ///
+    /// a2a-server 在「任务已入 store、`execute` 还没登记取消句柄」的窗口里收到
+    /// `CancelTask` 时会把执行流丢掉，那边的取消就落不到这里；丢掉流之后每次发送
+    /// 都失败，把发送失败当作取消，推理立即收手且不请求模型。
+    #[tokio::test]
+    async fn 流被端掉等价于取消_不请求模型也不留半截答案() {
+        let shared = shared().await;
+        let executor = InferExecutor::new(runtime(vec![turn("不该算出来")]), Arc::clone(&shared));
+        let stream = executor.execute(context("t-window", Some("在吗"), None));
+        // 拿到流就丢掉：就是取消窗口里 a2a-server 丢掉执行流的形状。
+        drop(stream);
+        wait_until(|| executor.cancels.lock().unwrap().is_empty()).await;
+
+        let key = session_key(NO_PRINCIPAL, AGENT, "ctx-t-window");
+        let stored = shared.store.load(&key).await.expect("读回上下文");
+        let messages = stored.messages();
+        assert_eq!(
+            messages.len(),
+            2,
+            "只该有系统提示与用户提问，不该有模型回答"
+        );
+        assert_eq!(messages[1], RigMessage::user("在吗"));
+        assert!(shared.task_owners.lock().unwrap().is_empty());
+    }
+
+    /// `End::Cancelled` 分支：工具里置位取消，终态是 `Canceled` 且不再走下一条。
+    #[tokio::test]
+    async fn 取消后发_canceled_终态且不再请求模型() {
+        let shared = shared().await;
+        let cancel_tool = DynamicTool::new_with_context(
+            ToolName::new("stop_now").unwrap(),
+            "取消当前任务",
+            json!({"type": "object"}),
+            |context: &mut ToolContext, _arguments: serde_json::Value| {
+                Box::pin(async move {
+                    let cancel = context
+                        .scope::<Cancel>()
+                        .ok_or_else(|| ToolExecutionError::other("缺少取消句柄"))?;
+                    cancel.cancel();
+                    Ok(ToolOutput::text("已置位取消"))
+                })
+            },
+        );
+        let runtime = runtime_with_tools(
+            vec![
+                vec![
+                    MockStreamEvent::tool_call("call_1", "stop_now", json!({})),
+                    MockStreamEvent::final_response(Usage::default()),
+                ],
+                turn("不应到达"),
+            ],
+            vec![cancel_tool],
+        );
+        let executor = InferExecutor::new(runtime, Arc::clone(&shared));
+        let events =
+            ok_events(drain(executor.execute(context("t-stop", Some("在吗"), None))).await);
+        assert_eq!(state_of(&events), Some(TaskState::Canceled));
+        assert!(
+            !text_of(&events).contains("不应到达"),
+            "取消后不该再请求模型: {events:?}"
+        );
+        assert!(executor.cancels.lock().unwrap().is_empty());
+    }
+
+    /// 选工具（连按请求 MCP）也会被取消收手，而且不把会话键占住。
+    #[tokio::test]
+    async fn 选工具期间取消也收手且不占会话() {
+        let shared = shared().await;
+        // 一个只接受连接、从不回应的 MCP 桩：建连会一直挂着。
+        let socket = temp_dir("mcp").join("silent.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("绑定 MCP 桩");
+        let stub = tokio::spawn(async move {
+            // 收下连接就一直拿着，不回应也不关闭。
+            if let Ok(stream) = listener.accept().await {
+                let _held = stream;
+                std::future::pending::<()>().await;
+            }
+        });
+
+        let mcp = HashMap::from([(
+            META_MCP.to_string(),
+            json!([{"name": "silent", "url": "http://localhost/mcp", "socket": socket.display().to_string()}]),
+        )]);
+        let executor = InferExecutor::new(runtime(vec![turn("不该卡住")]), Arc::clone(&shared));
+        let stream = executor.execute(context("t-mcp", Some("在吗"), Some(mcp)));
+        // execute 同步登记了取消句柄，此时取消一定命中。
+        let _ = drain(executor.cancel(cancel_context("ctx-t-mcp", "t-mcp"))).await;
+        let events = tokio::time::timeout(Duration::from_secs(5), drain(stream))
+            .await
+            .expect("取消该让建连阶段立刻收手");
+        let events = ok_events(events);
+        assert_eq!(state_of(&events), Some(TaskState::Canceled));
+        assert!(executor.cancels.lock().unwrap().is_empty());
+        assert!(
+            executor.sessions.lock().unwrap().is_empty(),
+            "取消后不该占着会话键"
+        );
+
+        // 同一个会话再问一句能跑：上一轮没把键占住，也没把模型的轮次用掉。
+        let events = ok_events(
+            drain(executor.execute(context_in("ctx-t-mcp", "t-mcp-2", Some("再来"), None))).await,
+        );
+        assert_eq!(state_of(&events), Some(TaskState::Completed));
+        stub.abort();
+    }
+
+    /// 同一个会话同时只能跑一个任务。
+    #[tokio::test]
+    async fn 同会话并发被拒() {
+        let shared = shared().await;
+        let runtime = runtime_with_tools(
+            vec![
+                vec![
+                    MockStreamEvent::tool_call("call_1", "block", json!({})),
+                    MockStreamEvent::final_response(Usage::default()),
+                ],
+                turn("不该到达"),
+            ],
+            vec![blocking_tool("block")],
+        );
+        let executor = InferExecutor::new(runtime, Arc::clone(&shared));
+        let first = executor.execute(context_in("ctx-same", "t-1", Some("先跑"), None));
+        wait_until(|| !executor.sessions.lock().unwrap().is_empty()).await;
+
+        let second = executor.execute(context_in("ctx-same", "t-2", Some("插队"), None));
+        let events = drain(second).await;
+        assert!(
+            events.iter().any(|event| event
+                .as_ref()
+                .err()
+                .is_some_and(|error| error.message.contains("已有任务在运行"))),
+            "并发请求该被拒: {}",
+            events.len()
+        );
+
+        // 收尾：取消第一个任务，把它从会话表里放出来。
+        let _ = drain(executor.cancel(cancel_context("ctx-same", "t-1"))).await;
+        let events = tokio::time::timeout(Duration::from_secs(5), drain(first))
+            .await
+            .expect("第一个任务该收手");
+        assert_eq!(state_of(&ok_events(events)), Some(TaskState::Canceled));
+        wait_until(|| executor.sessions.lock().unwrap().is_empty()).await;
+    }
+
+    /// 父任务校验：必须登记过且属于同一主体；深度按父任务递增。
+    #[tokio::test]
+    async fn 父任务必须属于同一主体且深度递增() {
+        let shared = shared().await;
+        // 预先登记一个属于本主体的父任务，谱系里给深度 2。
+        shared
+            .task_owners
+            .lock()
+            .unwrap()
+            .insert("parent".to_string(), NO_PRINCIPAL.to_string());
+        shared
+            .lineage
+            .lock()
+            .unwrap()
+            .insert("parent".to_string(), 2);
+        // 另一个主体的任务：不能当父任务。
+        shared
+            .task_owners
+            .lock()
+            .unwrap()
+            .insert("other".to_string(), "uid:999".to_string());
+        shared
+            .lineage
+            .lock()
+            .unwrap()
+            .insert("other".to_string(), 0);
+
+        let seen = Arc::new(Mutex::new(None));
+        let runtime = runtime_with_tools(
+            vec![
+                vec![
+                    MockStreamEvent::tool_call("call_1", "observe", json!({})),
+                    MockStreamEvent::final_response(Usage::default()),
+                ],
+                turn("好"),
+            ],
+            vec![observe_tool("observe", Arc::clone(&seen))],
+        );
+        let executor = InferExecutor::new(runtime, Arc::clone(&shared));
+
+        // 不存在的父任务：拒绝。
+        let unknown = HashMap::from([(META_PARENT_TASK_ID.to_string(), json!("missing"))]);
+        let events = drain(executor.execute(context("t-x", Some("继承"), Some(unknown)))).await;
+        assert!(
+            events.iter().any(|event| event
+                .as_ref()
+                .err()
+                .is_some_and(|error| error.message.contains("父任务"))),
+            "未知父任务该报错"
+        );
+
+        // 别的主体的父任务：同样拒绝，不能靠别人的任务继承深度。
+        let foreign = HashMap::from([(META_PARENT_TASK_ID.to_string(), json!("other"))]);
+        let events = drain(executor.execute(context("t-f", Some("继承"), Some(foreign)))).await;
+        assert!(
+            events.iter().any(|event| event
+                .as_ref()
+                .err()
+                .is_some_and(|error| error.message.contains("父任务"))),
+            "别人主体的父任务该报错"
+        );
+        seen.lock().unwrap().take();
+
+        // 自己主体的父任务：跑得起来，深度是父任务 + 1，并带上父任务 id。
+        let own = HashMap::from([(META_PARENT_TASK_ID.to_string(), json!("parent"))]);
+        let events =
+            ok_events(drain(executor.execute(context("t-ok", Some("继承"), Some(own)))).await);
+        assert_eq!(state_of(&events), Some(TaskState::Completed));
+        let (scope, cancelled) = seen
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("工具应被调用，能看到任务作用域");
+        assert_eq!(scope.depth, 3);
+        assert_eq!(scope.parent_task_id.as_deref(), Some("parent"));
+        assert_eq!(scope.task_id.as_deref(), Some("t-ok"));
+        assert!(!cancelled);
+    }
+
+    /// 任务存储包装：`get`/`list`/`begin_cancel` 读出时也要清掉敏感 metadata。
+    #[tokio::test]
+    async fn 任务存储包装在读出时也清掉敏感_metadata() {
+        /// 不做清理的内层存储：用来验证包装器在读出时的清理。
+        struct Raw(Arc<InMemoryTaskStore>);
+
+        #[async_trait::async_trait]
+        impl TaskStore for Raw {
+            async fn create(&self, task: Task) -> Result<TaskVersion, A2AError> {
+                self.0.create(task).await
+            }
+
+            async fn update(&self, task: Task) -> Result<TaskVersion, A2AError> {
+                self.0.update(task).await
+            }
+
+            async fn get(&self, task_id: &str) -> Result<Option<Task>, A2AError> {
+                self.0.get(task_id).await
+            }
+
+            async fn list(
+                &self,
+                req: &ListTasksRequest,
+            ) -> Result<a2a::ListTasksResponse, A2AError> {
+                self.0.list(req).await
+            }
+
+            async fn begin_cancel(&self, task_id: &str) -> Result<Task, A2AError> {
+                self.0.begin_cancel(task_id).await
+            }
+        }
+
+        let raw = Arc::new(InMemoryTaskStore::new());
+        let store = SanitizingTaskStore::new(Raw(Arc::clone(&raw)));
+        let mut message = Message::new(a2a::Role::User, vec![Part::text("你好")]);
+        message.metadata = Some(HashMap::from([
+            ("authorization".to_string(), json!("Bearer secret")),
+            ("保留".to_string(), json!(1)),
+        ]));
+        let task = Task {
+            id: "t-1".to_string(),
+            context_id: "c-1".to_string(),
+            status: TaskStatus {
+                state: TaskState::Submitted,
+                message: None,
+                timestamp: None,
+            },
+            artifacts: None,
+            history: Some(vec![message]),
+            metadata: Some(HashMap::from([
+                (META_MCP.to_string(), json!([])),
+                ("保留".to_string(), json!(2)),
+            ])),
+        };
+        // 直接写进内层，绕过包装器的 create 清理。
+        raw.create(task).await.expect("写入内层任务");
+
+        let assert_clean = |task: &Task, where_: &str| {
+            let encoded = serde_json::to_string(task).expect("序列化任务");
+            assert!(
+                !encoded.contains(META_MCP),
+                "{where_} 不该带 iris.mcp: {encoded}"
+            );
+            assert!(
+                !encoded.contains("secret"),
+                "{where_} 不该带凭据: {encoded}"
+            );
+            let metadata = task.metadata.as_ref().expect("保留普通 metadata");
+            assert!(!metadata.contains_key(META_MCP));
+            assert!(!metadata.contains_key("authorization"));
+            assert_eq!(
+                metadata.get("保留"),
+                Some(&json!(2)),
+                "{where_} 不该改动普通 metadata"
+            );
+        };
+
+        let got = store.get("t-1").await.expect("get").expect("应有任务");
+        assert_clean(&got, "get");
+        assert!(store.get("不存在的").await.expect("get").is_none());
+
+        let listed = store
+            .list(&ListTasksRequest {
+                context_id: None,
+                status: None,
+                page_size: None,
+                page_token: None,
+                history_length: None,
+                status_timestamp_after: None,
+                include_artifacts: None,
+                tenant: None,
+            })
+            .await
+            .expect("list");
+        assert_eq!(listed.tasks.len(), 1);
+        assert_clean(&listed.tasks[0], "list");
+
+        let canceled = store.begin_cancel("t-1").await.expect("begin_cancel");
+        assert_eq!(canceled.status.state, TaskState::Canceled);
+        assert_clean(&canceled, "begin_cancel");
+    }
+
+    /// C-8：续接轮次的用户消息要补进 `Task.history`，已存在时不重复补。
+    #[test]
+    fn 续接快照按消息_id_补当前用户消息() {
+        let first = Message::new(a2a::Role::User, vec![Part::text("第一问")]);
+        let current = Message::new(a2a::Role::User, vec![Part::text("第二问")]);
+        let stored = Task {
+            id: "t-1".to_string(),
+            context_id: "c-1".to_string(),
+            status: TaskStatus {
+                state: TaskState::InputRequired,
+                message: None,
+                timestamp: None,
+            },
+            artifacts: None,
+            history: Some(vec![first]),
+            metadata: None,
+        };
+        let mut ctx = context_in("c-1", "t-1", None, None);
+        ctx.message = Some(current.clone());
+        ctx.stored_task = Some(stored.clone());
+
+        let StreamResponse::Task(snapshot) = task_snapshot(&ctx) else {
+            panic!("快照应是 Task");
+        };
+        let history = snapshot.history.expect("快照要带 history");
+        assert_eq!(history.len(), 2, "续接轮次的用户消息不能丢");
+        assert_eq!(history[1].message_id, current.message_id);
+
+        // 本轮消息已经在 stored history 里（非流式路径给了含新消息的 stored_task）：
+        // 不能重复追加同一条。
+        let mut already = stored;
+        already
+            .history
+            .as_mut()
+            .expect("已有 history")
+            .push(current.clone());
+        ctx.stored_task = Some(already);
+        let StreamResponse::Task(snapshot) = task_snapshot(&ctx) else {
+            panic!("快照应是 Task");
+        };
+        assert_eq!(snapshot.history.expect("快照要带 history").len(), 2);
+    }
+
+    /// C-9：会话落库失败不能把已经算出来的答案抹掉。
+    #[tokio::test]
+    async fn 会话落库失败不丢已经算出来的答案() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = temp_dir("unwritable");
+        let shared = shared_at(&dir).await;
+        // 把会话库目录设成不可写：SQLite 建不了回滚日志，接下来所有写入都会失败。
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555))
+            .expect("把会话库目录设成不可写");
+
+        let executor = InferExecutor::new(runtime(vec![turn("算出来的答案")]), Arc::clone(&shared));
+        let events =
+            ok_events(drain(executor.execute(context("t-save", Some("在吗"), None))).await);
+        assert_eq!(state_of(&events), Some(TaskState::Completed));
+        assert_eq!(text_of(&events), "算出来的答案", "落库失败也要把答案发出去");
+
+        // 落库确实失败了：库里没有这一轮的会话。
+        let key = session_key(NO_PRINCIPAL, AGENT, "ctx-t-save");
+        let stored = shared.store.load(&key).await.expect("读回上下文");
+        assert!(stored.is_empty(), "写入本该失败");
+    }
+
+    /// 主体隔离：会话键与父任务归属都按主体分开。
+    #[tokio::test]
+    async fn 不同主体不共享会话空间() {
+        let shared = shared().await;
+        let executor =
+            InferExecutor::new(runtime(vec![turn("甲"), turn("乙")]), Arc::clone(&shared));
+        let with_principal = |task_id: &str, principal: &str| {
+            let mut ctx = context_in("ctx-shared", task_id, Some("在吗"), None);
+            ctx.service_params =
+                ServiceParams::from([(PRINCIPAL_HEADER.to_string(), vec![principal.to_string()])]);
+            ctx
+        };
+        let first = ok_events(drain(executor.execute(with_principal("t-a", "uid:1000"))).await);
+        assert_eq!(state_of(&first), Some(TaskState::Completed));
+        let second = ok_events(drain(executor.execute(with_principal("t-b", "uid:1001"))).await);
+        assert_eq!(state_of(&second), Some(TaskState::Completed));
+
+        // 两个主体各自一个会话日志，互不覆盖。
+        for (principal, expected) in [("uid:1000", "甲"), ("uid:1001", "乙")] {
+            let key = session_key(principal, AGENT, "ctx-shared");
+            let stored = shared.store.load(&key).await.expect("读回上下文");
+            let messages = stored.messages();
+            assert_eq!(messages.len(), 3, "{principal} 该有自己的完整会话");
+            assert_eq!(messages[2].final_answer().as_deref(), Some(expected));
+        }
+    }
+
+    /// 别的主体不能取消别人的任务。
+    #[tokio::test]
+    async fn 取消只对同一主体生效() {
+        let shared = shared().await;
+        let runtime = runtime_with_tools(
+            vec![
+                vec![
+                    MockStreamEvent::tool_call("call_1", "block", json!({})),
+                    MockStreamEvent::final_response(Usage::default()),
+                ],
+                turn("好"),
+            ],
+            vec![blocking_tool("block")],
+        );
+        let executor = InferExecutor::new(runtime, Arc::clone(&shared));
+        let mut ctx = context("t-owner", Some("先跑"), None);
+        ctx.service_params =
+            ServiceParams::from([(PRINCIPAL_HEADER.to_string(), vec!["uid:1000".to_string()])]);
+        let task_id = ctx.task_id.clone();
+        let context_id = ctx.context_id.clone();
+        let first = executor.execute(ctx);
+        wait_until(|| !executor.cancels.lock().unwrap().is_empty()).await;
+
+        // 别的主体发的 CancelTask 不生效。
+        let mut foreign = cancel_context(&context_id, &task_id);
+        foreign.service_params =
+            ServiceParams::from([(PRINCIPAL_HEADER.to_string(), vec!["uid:999".to_string()])]);
+        let _ = drain(executor.cancel(foreign)).await;
+        assert!(
+            executor
+                .cancels
+                .lock()
+                .unwrap()
+                .values()
+                .all(|entry| !entry.cancel.is_cancelled()),
+            "别的主体不该能停掉这个任务"
+        );
+
+        // 自己的主体可以。
+        let mut own = cancel_context(&context_id, &task_id);
+        own.service_params =
+            ServiceParams::from([(PRINCIPAL_HEADER.to_string(), vec!["uid:1000".to_string()])]);
+        let _ = drain(executor.cancel(own)).await;
+        let events = tokio::time::timeout(Duration::from_secs(5), drain(first))
+            .await
+            .expect("自己的取消该收手");
+        assert_eq!(state_of(&ok_events(events)), Some(TaskState::Canceled));
     }
 }

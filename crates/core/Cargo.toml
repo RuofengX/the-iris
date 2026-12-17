@@ -29,8 +29,10 @@ reqwest.workspace = true
 base64.workspace = true
 sha2.workspace = true
 hex.workspace = true
-# 安全文件操作用 openat2/RESOLVE_BENEATH。
-rustix.workspace = true
+# 安全文件操作用 openat2/RESOLVE_BENEATH，进程组与文件属主/权限用 process 扩展。
+rustix = { workspace = true, features = ["process"] }
+# A2A 自调用判定按 URL 语义比较（origin、默认端口、大小写）。
+url.workspace = true
 
 [dev-dependencies]
 rig-core = { workspace = true, features = ["test-utils"] }

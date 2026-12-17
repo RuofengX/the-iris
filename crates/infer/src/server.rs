@@ -6,6 +6,15 @@
 //! - 对外 HTTP（配置了 `http.listen` 才开启）：Bearer 鉴权、卡片增删改查
 //!   （`/cards`），并给没自带 `iris.mcp` 的推理请求注入 boxes 沙箱工具。
 //!
+//! 两个入口各自从可信来源算出调用主体，写进 [`PRINCIPAL_HEADER`] 再交给执行器
+//! （见 [`dispatch`]）：本机套接字用连接方 `SO_PEERCRED` 的 uid（由 axum 的
+//! `ConnectInfo` 直接从监听套接字读），对外 HTTP 用 Bearer token 的摘要。客户端
+//! 自己送的同一个头在转发前就被清掉，伪造不了。
+//!
+//! 安全边界（设计如此，不做白名单）：本机套接字不做鉴权，对外 HTTP 只有一个
+//! token；能连上任一入口的调用方就等同于 `iris-infer` 进程本身，包括让这个进程
+//! 向任意可达的 HTTP 服务发请求并带任意请求头。
+//!
 //! 路由布局（两个入口相同，base 由 `Config::base_url` 给出）：
 //!
 //! ```text
@@ -23,7 +32,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
-use axum::extract::{Path as AxumPath, Request, State};
+use axum::extract::connect_info::Connected;
+use axum::extract::{ConnectInfo, Path as AxumPath, Request, State};
 use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -31,6 +41,7 @@ use axum::routing::{any, get};
 use axum::{Json, Router};
 use rig_core::tool::DynamicTool;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tower::ServiceExt;
 
@@ -40,7 +51,7 @@ use core::{McpConfig, McpServer, SessionStore};
 
 use crate::cards::{CardError, ModelFactory, Registry, RegistryOptions, validate_agent_id};
 use crate::config::{Config, InferAgent};
-use crate::executor::Shared;
+use crate::executor::{PRINCIPAL_HEADER, Shared};
 
 /// infer 启动或运行时的错误。
 #[derive(Debug, Error)]
@@ -81,10 +92,58 @@ pub enum InferError {
 }
 
 /// 构建好的 infer 服务。
+///
+/// 两个入口的总边界：能连上任一入口的调用方就等同于 `iris-infer` 进程本身——
+/// 它可以按请求指定任意 HTTP MCP（任意 host 与任意请求头），所以不要把这个进程
+/// 暴露给不受信任的调用方。
 pub struct InferServer {
     socket: PathBuf,
     uds: Router,
     http: Option<HttpEndpoint>,
+}
+
+/// 连接方进程的 Unix 用户 id（来自 `SO_PEERCRED`），用作本机入口的调用主体。
+///
+/// 值由 axum 的 `ConnectInfo` 直接从监听套接字读，看不到 URL 也看不到请求头；
+/// 读不到时归到固定名，与任何真实 uid 的主体空间互不串。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerUid(pub Option<u32>);
+
+impl Connected<axum::serve::IncomingStream<'_, tokio::net::UnixListener>> for PeerUid {
+    fn connect_info(stream: axum::serve::IncomingStream<'_, tokio::net::UnixListener>) -> Self {
+        Self(stream.io().peer_cred().ok().map(|cred| cred.uid()))
+    }
+}
+
+/// 入口算出的调用主体，放在请求扩展里，由 [`dispatch`] 写进 [`PRINCIPAL_HEADER`]。
+#[derive(Debug, Clone)]
+struct Principal(String);
+
+/// 本机入口的主体名：`uid:<n>`；读不到 peer 凭据时是 `uid:unknown`。
+fn uid_principal(peer: Option<PeerUid>) -> Principal {
+    Principal(match peer.and_then(|peer| peer.0) {
+        Some(uid) => format!("uid:{uid}"),
+        None => "uid:unknown".to_string(),
+    })
+}
+
+/// 对外 HTTP 入口的主体名：token 的摘要。
+///
+/// 只有一个 token，所以对外入口只有一个主体；用摘要而不是明文，是为了不让
+/// 主体名（会出现在会话键与错误文本里）带出 token。
+fn token_principal(token: &[u8]) -> Principal {
+    let digest = Sha256::digest(token);
+    Principal(format!("token:{}", hex::encode(&digest[..8])))
+}
+
+/// 本机入口中间件：把连接方的 uid 记进请求扩展。
+async fn uds_principal(mut request: Request<Body>, next: Next) -> Response {
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<PeerUid>>()
+        .map(|info| info.0);
+    request.extensions_mut().insert(uid_principal(peer));
+    next.run(request).await
 }
 
 struct HttpEndpoint {
@@ -116,6 +175,9 @@ impl InferServer {
     /// 启动服务，收到 Ctrl-C 或 SIGTERM 时优雅退出。
     ///
     /// 套接字固定 `0660`，属组依赖父目录的 setgid 继承，不再做可调配置。
+    ///
+    /// 本机入口必须带 `ConnectInfo<PeerUid>` 起服务，否则取不到调用方的 uid，
+    /// 所有本机请求会落到同一个 `uid:unknown` 主体。
     pub async fn run(self) -> Result<(), InferError> {
         let tcp = match &self.http {
             Some(http) => Some((
@@ -138,8 +200,11 @@ impl InferServer {
         )
         .await?;
 
-        let uds = axum::serve(listener, self.uds.into_make_service())
-            .with_graceful_shutdown(shutdown_signal("infer"));
+        let uds = axum::serve(
+            listener,
+            self.uds.into_make_service_with_connect_info::<PeerUid>(),
+        )
+        .with_graceful_shutdown(shutdown_signal("infer"));
         let Some(http) = self.http else {
             return uds.await.map_err(InferError::Serve);
         };
@@ -158,6 +223,9 @@ const TERMINAL_TASK_LIMIT: usize = 256;
 
 /// 按配置构建服务。启动时允许一张卡片都没有（可以后续经对外 HTTP 的 `/cards`
 /// 创建）；配置里的 `agents` 只在卡片库里缺该 id 时作为种子写入。
+///
+/// `IRIS_INFER__SOCKET` 为空串时用默认路径（`Config::socket_path`）：本机 UDS
+/// 入口是必需的，没有关掉它的配置项，所以这里也不做空串检查。
 pub async fn build(config: &Config) -> Result<InferServer, InferError> {
     check_agents(&config.agents)?;
     let socket = config.socket_path();
@@ -165,7 +233,7 @@ pub async fn build(config: &Config) -> Result<InferServer, InferError> {
     let shared = Arc::new(Shared {
         store,
         lineage: Mutex::new(HashMap::new()),
-        task_owners: Mutex::new(HashSet::new()),
+        task_owners: Mutex::new(HashMap::new()),
         terminal_task_limit: Some(TERMINAL_TASK_LIMIT),
     });
     let tools = connect_default_mcp(config).await?;
@@ -194,10 +262,7 @@ pub async fn build(config: &Config) -> Result<InferServer, InferError> {
                 path.display()
             )));
         }
-        Some(Arc::new(ExternalAuth {
-            token: token.into_bytes(),
-            boxes: config.boxes_mcp(),
-        }))
+        Some(Arc::new(ExternalAuth::new(token, config.boxes_mcp())))
     };
 
     let model_config = config.clone();
@@ -217,7 +282,9 @@ pub async fn build(config: &Config) -> Result<InferServer, InferError> {
     })
     .await?;
 
-    let uds = agents_router(Arc::clone(&registry)).route("/healthz", get(|| async { "ok" }));
+    let uds = agents_router(Arc::clone(&registry))
+        .route("/healthz", get(|| async { "ok" }))
+        .layer(middleware::from_fn(uds_principal));
     let http = auth.map(|auth| HttpEndpoint {
         listen: config.http.listen.trim().to_string(),
         router: external_router(registry, auth),
@@ -240,6 +307,9 @@ async fn connect_default_mcp(config: &Config) -> Result<Vec<DynamicTool>, InferE
 ///
 /// `/agents/{id}/...` 按 id 交给该卡片自己的单智能体路由：剩余路径原样转发，
 /// 所以官方 `jsonrpc_router` 与 `agent_card_router` 不用重写。
+///
+/// 主体不由这层行：本路由只从请求扩展里取入口中间件算好的 [`Principal`]，没经过
+/// 入口（直接挂本路由调用）就没有主体，全部归到 `NO_PRINCIPAL`。
 pub fn agents_router(registry: Arc<Registry>) -> Router {
     Router::new()
         .route("/agents/{id}/{*rest}", any(dispatch))
@@ -250,6 +320,9 @@ pub fn agents_router(registry: Arc<Registry>) -> Router {
 /// 对外 HTTP 路由：卡片增删改查加同一套 A2A 路由，统一 Bearer 鉴权。
 ///
 /// `/healthz` 不在这层鉴权里。
+///
+/// 鉴权只有一个 token：它既是调用资格，也是对外入口的主体名（见
+/// [`token_principal`]）；能拿到 token 的调用方彼此不隔离。
 pub fn external_router(registry: Arc<Registry>, auth: Arc<ExternalAuth>) -> Router {
     Router::new()
         .route("/cards", get(list_cards).post(create_card))
@@ -264,9 +337,15 @@ pub fn external_router(registry: Arc<Registry>, auth: Arc<ExternalAuth>) -> Rout
 }
 
 /// 对外 HTTP 入口的鉴权与 boxes 注入。
+///
+/// 安全边界：能连上开了的对外入口（拿到 token）就等于能连上本机入口，也就等于
+/// 能以 `iris-infer` 的身份向任意可达的 HTTP 服务发请求（按请求 MCP）并带任意
+/// 请求头。token 只能当一道门，不是把入口变成沙箱。
 pub struct ExternalAuth {
     /// Bearer token 的明文。
     token: Vec<u8>,
+    /// 这个入口的主体名（token 的摘要）。
+    principal: String,
     /// 推理请求没自带 `iris.mcp` 时默认注入的 boxes 沙箱工具。
     boxes: Option<McpConfig>,
 }
@@ -274,17 +353,27 @@ pub struct ExternalAuth {
 impl ExternalAuth {
     /// 用一个 token 与可选的 boxes MCP 配置建鉴权上下文。
     pub fn new(token: impl Into<String>, boxes: Option<McpConfig>) -> Self {
+        let token = token.into().into_bytes();
+        let principal = token_principal(&token).0;
         Self {
-            token: token.into().into_bytes(),
+            token,
+            principal,
             boxes,
         }
+    }
+
+    /// 对外入口的主体名：会话键、任务归属与取消权限都按它分。
+    ///
+    /// 只有一个 token，所以对外入口只有一个主体；拿到 token 的调用方彼此不隔离。
+    pub fn principal(&self) -> &str {
+        &self.principal
     }
 }
 
 /// 验 Bearer token；过了就转给下游，有 boxes 配置时顺便注入 `iris.mcp`。
 async fn guard(
     State(auth): State<Arc<ExternalAuth>>,
-    request: Request<Body>,
+    mut request: Request<Body>,
     next: Next,
 ) -> Response {
     if !authorized(request.headers(), &auth.token) {
@@ -295,6 +384,10 @@ async fn guard(
         );
         return response;
     }
+    // 主体只认 token：后面 [`dispatch`] 会用这个值盖写请求头。
+    request
+        .extensions_mut()
+        .insert(Principal(auth.principal.clone()));
     let Some(boxes) = &auth.boxes else {
         return next.run(request).await;
     };
@@ -365,6 +458,10 @@ fn inject_boxes(body: &[u8], mcp: &Value) -> Option<Vec<u8>> {
 }
 
 /// 按 id 把 `/agents/{id}/...` 交给该卡片自己的路由。
+///
+/// 所有 A2A 请求都要过这里，包括两个入口。这里是主体头的唯一入口：先清掉调用方
+/// 自己送的 [`PRINCIPAL_HEADER`]，再把入口中间件放进请求扩展的 [`Principal`]
+/// 写成请求头，执行器从头的值算会话键、任务归属与取消权限（见 [`crate::executor`]）。
 async fn dispatch(
     State(registry): State<Arc<Registry>>,
     AxumPath((id, rest)): AxumPath<(String, String)>,
@@ -374,6 +471,12 @@ async fn dispatch(
         return (StatusCode::NOT_FOUND, "未知智能体").into_response();
     };
     let (mut parts, body) = request.into_parts();
+    parts.headers.remove(PRINCIPAL_HEADER);
+    if let Some(principal) = parts.extensions.get::<Principal>()
+        && let Ok(value) = header::HeaderValue::from_str(&principal.0)
+    {
+        parts.headers.insert(PRINCIPAL_HEADER, value);
+    }
     let target = match parts.uri.query() {
         Some(query) => format!("/{rest}?{query}"),
         None => format!("/{rest}"),
@@ -487,8 +590,14 @@ fn check_defaults(agents: &[InferAgent]) -> Result<(), InferError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_defaults, constant_time_eq, inject_boxes};
-    use crate::config::InferAgent;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::{
+        PeerUid, build, check_defaults, constant_time_eq, inject_boxes, token_principal,
+        uid_principal,
+    };
+    use crate::config::{Config, InferAgent};
     use core::protocol::META_MCP;
     use serde_json::{Value, json};
 
@@ -497,6 +606,27 @@ mod tests {
             id: id.to_string(),
             default,
             ..Default::default()
+        }
+    }
+
+    /// 一个把状态文件都放在临时目录里的配置：`build` 不会碰到真实路径。
+    fn config_in(label: &str) -> Config {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let index = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir: PathBuf = std::env::temp_dir().join(format!(
+            "infer-server-unit-{}-{index}-{label}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        config_at(&dir)
+    }
+
+    fn config_at(dir: &Path) -> Config {
+        Config {
+            db: dir.join("infer.db").display().to_string(),
+            cards_db: dir.join("cards.db").display().to_string(),
+            socket: dir.join("infer.sock").display().to_string(),
+            ..Config::default()
         }
     }
 
@@ -560,5 +690,199 @@ mod tests {
         .unwrap();
         assert!(inject_boxes(&other, &mcp).is_none());
         assert!(inject_boxes(b"not json", &mcp).is_none());
+    }
+
+    #[test]
+    fn 主体名带上_uid_且对外入口用_token_摘要() {
+        assert_eq!(uid_principal(Some(PeerUid(Some(1000)))).0, "uid:1000");
+        assert_eq!(uid_principal(Some(PeerUid(None))).0, "uid:unknown");
+        assert_eq!(uid_principal(None).0, "uid:unknown");
+
+        // 同一个 token 总是同一个主体，不同 token 不会撞；且主体名不带 token 明文。
+        let token = b"s3cret-token";
+        let principal = token_principal(token).0;
+        assert_eq!(principal, token_principal(token).0);
+        assert_ne!(principal, token_principal(b"other-token").0);
+        assert!(principal.starts_with("token:"), "{principal}");
+        assert!(
+            !principal.contains("s3cret"),
+            "主体名不能带出 token: {principal}"
+        );
+    }
+
+    /// `build` 的结果只要错误文本（`InferServer` 不实现 `Debug`，不用 `expect_err`）。
+    fn error_of(result: Result<super::InferServer, super::InferError>) -> String {
+        match result {
+            Ok(_) => panic!("本该报错"),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn 启动时拒绝非法与重复的智能体_id() {
+        let mut config = config_in("bad-id");
+        config.agents = vec![agent("Bad Id", false)];
+        let error = error_of(build(&config).await);
+        assert!(error.contains("智能体 id 不合法"), "实际: {error}");
+
+        config.agents = vec![agent("same", false), agent("same", false)];
+        let error = error_of(build(&config).await);
+        assert!(error.contains("智能体 id 重复"), "实际: {error}");
+    }
+
+    #[tokio::test]
+    async fn 开了对外入口就必须有非空的_token_文件() {
+        let mut config = config_in("token-missing");
+        config.http.listen = "127.0.0.1:0".to_string();
+        // 没配 token 文件。
+        let error = error_of(build(&config).await);
+        assert!(error.contains("TOKEN_FILE"), "实际: {error}");
+
+        // 文件不存在。
+        let dir = config_in("token-file");
+        config.http.token_file = config.db.replace("infer.db", "没有这个文件");
+        let error = error_of(build(&config).await);
+        assert!(error.contains("读对外 HTTP token 文件"), "实际: {error}");
+
+        // 文件是空的（只有空白）。
+        let token_path = dir.db.replace("infer.db", "token");
+        std::fs::write(&token_path, " \n\t").expect("写空 token 文件");
+        config.http.token_file = token_path;
+        let error = error_of(build(&config).await);
+        assert!(error.contains("是空的"), "实际: {error}");
+    }
+
+    #[tokio::test]
+    async fn 没开对外入口时不读_token_文件() {
+        let config = config_in("no-http");
+        let server = build(&config).await.expect("只开本机入口不该看 token 文件");
+        assert!(server.http_listen().is_none());
+        assert!(server.http_router().is_none());
+        assert!(server.socket_path().ends_with("infer.sock"));
+    }
+
+    /// 本机入口按连接方 uid 分主体：同一个 contextId 在不同 uid 下是两段会话。
+    #[tokio::test]
+    async fn 本机入口按连接方_uid_分主体() {
+        use axum::body::Body;
+        use axum::extract::{ConnectInfo, Request};
+        use axum::http::{Method, StatusCode};
+        use rig_core::DynModel;
+        use rig_core::completion::Usage;
+        use rig_core::operation::Completion;
+        use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+        use tower::ServiceExt;
+
+        use super::{middleware, uds_principal};
+        use crate::cards::{Registry, RegistryOptions};
+        use crate::config::InferAgent;
+        use crate::executor::Shared;
+        use core::SessionStore;
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+
+        let dir = config_in("uds-principal");
+        let turns = (0..2)
+            .map(|_| {
+                vec![
+                    MockStreamEvent::text("答"),
+                    MockStreamEvent::final_response(Usage::default()),
+                ]
+            })
+            .collect::<Vec<_>>();
+        let model: DynModel<Completion> = MockCompletionModel::from_stream_turns(turns).into();
+        let store = SessionStore::open(dir.db_path()).await.expect("打开会话库");
+        let shared = Arc::new(Shared {
+            store,
+            lineage: Mutex::new(HashMap::new()),
+            task_owners: Mutex::new(HashMap::new()),
+            terminal_task_limit: Some(256),
+        });
+        let registry = Registry::open(RegistryOptions {
+            store_path: dir.cards_db_path(),
+            seed: vec![InferAgent {
+                id: "test".to_string(),
+                ..InferAgent::default()
+            }],
+            base: "http://localhost".to_string(),
+            socket: dir.socket_path(),
+            tools: Vec::new(),
+            model: Arc::new(move |_reference: &str| Ok(model.clone())),
+            shared: Arc::clone(&shared),
+        })
+        .await
+        .expect("打开卡片注册表");
+
+        // 与 `build` 里的本机路由同形：同一个中间件 + `dispatch`。
+        let router = super::agents_router(registry).layer(middleware::from_fn(uds_principal));
+        let send = |uid: u32| {
+            let body = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "SendMessage",
+                "params": {
+                    "message": {
+                        "messageId": format!("m-{uid}"),
+                        "role": "ROLE_USER",
+                        "parts": [{"text": "在吗"}],
+                        "contextId": "ctx-uds",
+                    }
+                }
+            });
+            let mut request = Request::builder()
+                .method(Method::POST)
+                .uri("/agents/test/jsonrpc")
+                .header("a2a-version", "1.0")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .expect("构造请求");
+            // axum 的 `into_make_service_with_connect_info` 就是这样把 peer uid
+            // 放进请求扩展的。
+            request
+                .extensions_mut()
+                .insert(ConnectInfo(PeerUid(Some(uid))));
+            let router = router.clone();
+            async move { router.oneshot(request).await.expect("发请求") }
+        };
+
+        for uid in [1000, 1001] {
+            let response = send(uid).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("读响应体");
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(text.contains("答"), "uid {uid} 应拿到回答: {text}");
+        }
+
+        // 同一个 contextId，两个 uid 各一段会话，不串。
+        for uid in [1000, 1001] {
+            let key = crate::executor::session_key(&format!("uid:{uid}"), "test", "ctx-uds");
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let stored = shared.store.load(&key).await.expect("读回上下文");
+                if stored.len() == 3 {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "uid {uid} 的会话没落库"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
+        assert!(
+            shared
+                .store
+                .load(&crate::executor::session_key(
+                    crate::executor::NO_PRINCIPAL,
+                    "test",
+                    "ctx-uds"
+                ))
+                .await
+                .expect("读回上下文")
+                .is_empty(),
+            "有 peer uid 时不该落到没主体的那一格"
+        );
     }
 }

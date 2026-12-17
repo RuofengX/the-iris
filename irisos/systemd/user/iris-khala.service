@@ -11,6 +11,7 @@ Description=irisOS khala 图谱 MCP 服务（用户级）
 
 [Service]
 Type=simple
+Environment=IRIS_KHALA__SOCKET=~/.agents/khala.sock
 Environment=IRIS_KHALA__DB_DIR=~/.agents/khala
 Environment=IRIS_KHALA__SOCKET_DIR=/run/iris/sockets
 Environment=IRIS_KHALA__NODE_SOCKET_DIR=/run/iris/sockets/khala-nodes
@@ -19,6 +20,21 @@ ExecStart=/usr/bin/khala serve
 Restart=on-failure
 RestartSec=2
 TimeoutStopSec=15
+
+# 用户级加固：ProtectSystem=strict 把根文件系统设为只读，只显式放开服务要写的
+# 路径：~/.agents（SQLite 三库与可能的 ~/.agents/khala.sock）、共享套接字目录
+# /run/iris/sockets 与节点作用域套接字目录 /run/iris/sockets/khala-nodes
+# （后两个由 provision.sh/tmpfiles 创建；前缀 - 避免目录缺失时单元无法启动）。
+# 不设 ProtectHome=yes，否则读不到 ~/.agents。
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=-%h/.agents -/run/iris/sockets -/run/iris/sockets/khala-nodes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
 
 [Install]
 WantedBy=default.target

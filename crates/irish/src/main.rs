@@ -137,7 +137,14 @@ async fn ask_once(prompt: String, guide: Guide) -> i32 {
             };
             let shell = Arc::new(tokio::sync::Mutex::new(shell));
             match HostMcp::start(shell, &config.host, line.clone()).await {
-                Ok(started) => host = Some(started),
+                Ok(started) => {
+                    // `-p` 的标准输出只给答案，提示写 stderr；交互模式把同一句画在
+                    // 回答前（见 `interactive::chat_local`）。
+                    if let Some(note) = started.note() {
+                        eprintln!("irish：{note}");
+                    }
+                    host = Some(started);
+                }
                 Err(error) => {
                     eprintln!("✗ {error}");
                     return 1;
@@ -177,7 +184,7 @@ async fn ask_once(prompt: String, guide: Guide) -> i32 {
             Update::Text(delta) => out.text(&delta),
             Update::Replace(text) => out.replace(&text),
             // 标准输出只有最终回答：思考与进度不写进去。
-            Update::Reasoning(_) | Update::Progress(_) => {}
+            Update::Reasoning(_) | Update::ReplaceReasoning(_) | Update::Progress(_) => {}
         })
         .await;
     watcher.abort();

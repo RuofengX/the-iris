@@ -5,7 +5,15 @@
 #   systemd drop-in（/etc/systemd/.../10-config.conf）与 irish 的
 #   /etc/profile.d/60-iris-irish.sh；provision.sh 在首次启动时执行。
 # - [provider].api_key 只给本地测试 VM 脚本与 provision 写 systemd 加密凭证；
-#   不会进入生成的 drop-in、无密钥副本或镜像。
+#   不会进入生成的 drop-in、无密钥副本或镜像。命名 provider（[providers.<name>]）
+#   不支持 api_key（多 provider 多密钥未实现，渲染器会直接报错），密钥请用
+#   api_key_file / api_key_env。
+# - 命名 provider 名字只允许小写 ASCII 字母、数字、_ 和 -（且不能含 __）；
+#   运行期 figment 会把名字转小写，模型引用写小写（如 fast/模型名），
+#   写成 Fast/模型名不会命中。
+# - 省略 [boxes.tenants] 时，渲染器注入默认租户
+#   {<primary_user>:{"uids":[<primary_uid>,<infer_uid>]}}（boxes 自身默认是 {}）；
+#   要显式不给任何默认授权，写一个空的 [boxes.tenants] 表。
 
 # ============================================================================
 # infer（IRIS_INFER__*）：默认只监听本机 UDS、免鉴权；对外 HTTP 需显式开启
@@ -18,11 +26,13 @@ api_key_env = "OPENAI_API_KEY"
 api_key_file = "iris-infer-api-key"
 timeout_secs = 0
 
-# 命名 provider（模型写 "<name>/<model>" 时使用）
+# 命名 provider（模型写 "<name>/<model>" 时使用；<name> 只能小写 [a-z0-9_-]+，
+# 模型引用里也必须写小写，如 fast/deepseek-chat；这里不能写 api_key）
 # [providers.fast]
 # model = "deepseek-chat"
 # base_url = "https://api.deepseek.com/v1"
 # api_key_env = "OPENAI_API_KEY"
+# api_key_file = "fast-api-key"
 # timeout_secs = 0
 
 [infer]
@@ -97,7 +107,8 @@ socket_dir = "/run/iris/sockets"
 [boxes]
 socket_path = "~/.agents/boxes.sock"
 socket_dir = "/run/iris/sockets"
-# ${primary_uid} 在渲染时替换成主用户实际 uid
+# ${primary_uid} 在渲染时替换成主用户实际 uid。
+# PODMAN_SOCKET 只接受 unix://... 或绝对路径，不能含空白或控制字符。
 podman_socket = "unix:///run/user/${primary_uid}/podman/podman.sock"
 podman_timeout_secs = 0
 image = "docker.io/library/debian:12-slim"
@@ -106,19 +117,25 @@ workspace_root = "~/.agents/boxes/workspaces"
 idle_ttl_secs = 1800
 reaper_interval_secs = 60
 read_only_root = true
+# NETWORK_MODE 不能为空、禁止 host，只允许字母/数字/_/-/.（默认 none）。
 network_mode = "none"
 selinux_relabel = true
 
 [boxes.shell]
 default_timeout_secs = 0
 
-# 租户授权：uids 支持符号 "root"/"primary"/"breakglass"/"infer"
+# 租户授权：uids 支持符号 "root"/"primary"/"breakglass"/"infer"；租户 id 按
+# boxes 规则校验（首字符 ASCII 字母/数字，其余只允许字母、数字、_、-；
+# 拒绝 . / 空白）。省略整个 [boxes.tenants] 时渲染器注入默认租户
+# {<primary_user>:{"uids":[primary,infer]}}；显式写一个空的 [boxes.tenants] 表则不注入。
 [boxes.tenants.iris]
 uids = ["primary", "infer"]
 
 # ============================================================================
 # skill（IRIS_SKILL__*）：技能库 MCP 服务（主用户 systemd --user）
 # ============================================================================
+# 字段全集：socket / socket_dir / db / include_nested / cache_ttl_ms / page_size /
+# read_only / dangerous 与 roots（alias / path / writable / include_hidden）。
 [skill]
 socket = "~/.agents/skill.sock"
 socket_dir = "/run/iris/sockets"
@@ -156,6 +173,7 @@ include_hidden = true
 # ============================================================================
 # khala（IRIS_KHALA__*）：图谱 MCP 服务（主用户 systemd --user）
 # ============================================================================
+# 字段全集：socket / db_dir / socket_dir / node_socket_dir / retries / a2a.socket。
 [khala]
 socket = "~/.agents/khala.sock"
 db_dir = "~/.agents/khala"

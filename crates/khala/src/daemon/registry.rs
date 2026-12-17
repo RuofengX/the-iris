@@ -6,6 +6,8 @@
 //! 可变状态。
 
 use std::collections::HashMap;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use rig_core::completion::Usage;
@@ -247,16 +249,7 @@ impl App {
 
     /// 启动时清掉上次进程遗留的节点套接字文件（此时没有任何活动尝试）。
     fn cleanup_stale_node_sockets(&self) {
-        let dir = self.khala.node_socket_dir();
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|ext| ext.to_str()) == Some("sock") {
-                let _ = std::fs::remove_file(path);
-            }
-        }
+        cleanup_stale_sockets_in(&self.khala.node_socket_dir());
     }
 
     fn spawn_for(&self, graph: Graph) -> GraphHandle {
@@ -298,5 +291,106 @@ impl App {
             self.registry.insert(handle);
         }
         Ok(())
+    }
+}
+
+/// 清理 `dir` 里属于当前进程且连不上的残留节点套接字，返回删掉的文件数。
+///
+/// 只删「是套接字、属主是当前有效用户、连接被拒」的 `*.sock`；别的服务的套接字、
+/// 仍可连接的套接字与普通文件都不动。
+fn cleanup_stale_sockets_in(dir: &Path) -> usize {
+    let me = rustix::process::geteuid().as_raw();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("sock") {
+            continue;
+        }
+        if !is_own_stale_socket(&path, me) {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// 是不是「属主为 `euid` 且连不上」的残留套接字。仍能连上的不动。
+fn is_own_stale_socket(path: &Path, euid: u32) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_socket() || meta.uid() != euid {
+        return false;
+    }
+    std::os::unix::net::UnixStream::connect(path).is_err()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::net::UnixListener;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+            let dir = PathBuf::from(format!(
+                "/tmp/khala-registry-{}-{label}-{id}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn 启动清理只删连不上且属主是自己的套接字() {
+        let dir = TempDir::new("cleanup");
+        // 监听器已关闭但套接字文件还在：连不上，属于残留。
+        let stale = dir.0.join("stale.sock");
+        {
+            let _listener = UnixListener::bind(&stale).unwrap();
+        }
+        assert!(stale.exists());
+        // 还活着的套接字不能删。
+        let live = dir.0.join("live.sock");
+        let live_listener = UnixListener::bind(&live).unwrap();
+        // 普通文件即使叫 .sock 也不能删。
+        let plain = dir.0.join("other.sock");
+        std::fs::write(&plain, b"not a socket").unwrap();
+        let text = dir.0.join("note.txt");
+        std::fs::write(&text, b"x").unwrap();
+
+        let me = rustix::process::geteuid().as_raw();
+        assert!(
+            !is_own_stale_socket(&stale, me.wrapping_add(1)),
+            "属主不是自己不应删"
+        );
+        assert!(is_own_stale_socket(&stale, me));
+
+        assert_eq!(cleanup_stale_sockets_in(&dir.0), 1);
+        assert!(!stale.exists(), "连不上的自己的套接字应被删");
+        assert!(live.exists(), "还活着的套接字不能删");
+        assert!(plain.exists(), "普通文件不能删");
+        assert!(text.exists());
+        drop(live_listener);
     }
 }

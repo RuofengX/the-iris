@@ -1665,3 +1665,309 @@ async fn 节点套接字目录_2710_组内不可列目录且已知路径可连()
     .expect("等节点做完超时");
     app.shutdown_all().await;
 }
+
+#[tokio::test]
+async fn 验收结束删除图与结束后_run_返回明确状态() {
+    let dir = TempDir::new("lifecycle");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let app = Arc::new(
+        App::new(base_khala(&dir.0), immediate_dispatcher(recorded))
+            .await
+            .expect("构造 App 失败"),
+    );
+    let created = wr(
+        &app,
+        "create_graph",
+        json!({"goal": "验收测试", "criteria": "文档一致"}),
+    )
+    .await;
+    let graph = created["graph"].as_str().unwrap().to_string();
+    let rev = created["rev"].as_u64().unwrap();
+
+    // accept_graph：记录通过者；重复通过报 already_accepted。
+    let accepted = wr(&app, "accept_graph", json!({"graph": graph, "rev": rev})).await;
+    let rev = accepted["rev"].as_u64().unwrap();
+    let got = rd(&app, "get_graph", json!({"graph": graph})).await;
+    assert_eq!(got["criteria"]["passed"], true);
+    assert_eq!(got["criteria"]["by"], "system");
+    let again = wr_err(&app, "accept_graph", json!({"graph": graph, "rev": rev})).await;
+    assert_eq!(again.code(), "already_accepted");
+
+    // finish_graph：图静止即可结束（goal 还是 pending），验收通过时日志写固定说明。
+    let finished = wr(&app, "finish_graph", json!({"graph": graph, "rev": rev})).await;
+    let rev = finished["rev"].as_u64().unwrap();
+    let got = rd(&app, "get_graph", json!({"graph": graph})).await;
+    assert_eq!(got["status"], "finished");
+    let last_log = got["log"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(last_log["op"], "finish");
+    assert_eq!(last_log["detail"], "验收通过后结束");
+    let write_after_finish = wr_err(
+        &app,
+        "add_agent",
+        json!({"graph": graph, "rev": rev, "id": "w", "role": "worker"}),
+    )
+    .await;
+    assert_eq!(write_after_finish.code(), "already_finished");
+
+    // C-11：结束后的图 run_graph 直接返回明确状态，auto 不会永久卡在 true。
+    let run_after_finish = wr_err(&app, "run_graph", json!({"graph": graph})).await;
+    assert_eq!(run_after_finish.code(), "already_finished");
+    let ready = rd(&app, "graph_ready", json!({"graph": graph})).await;
+    assert_eq!(ready["auto"], false);
+    assert_eq!(
+        ready["ready"].as_array().unwrap().len(),
+        0,
+        "已结束的图没有前沿：{ready}"
+    );
+    let stats = rd(&app, "graph_stats", json!({"graph": graph})).await;
+    assert_eq!(stats["status"], "finished");
+    assert_eq!(stats["auto"], false);
+
+    // 验收未通过时 finish_graph 也能结束（写端点就是 system），日志记「system 越过验收」。
+    let bypass = wr(&app, "create_graph", json!({"goal": "越过验收"})).await;
+    let bypass_graph = bypass["graph"].as_str().unwrap().to_string();
+    let bypass_rev = bypass["rev"].as_u64().unwrap();
+    wr(
+        &app,
+        "finish_graph",
+        json!({"graph": bypass_graph, "rev": bypass_rev}),
+    )
+    .await;
+    let got = rd(&app, "get_graph", json!({"graph": bypass_graph})).await;
+    assert_eq!(got["status"], "finished");
+    assert_eq!(got["criteria"]["passed"], false);
+    let last_log = got["log"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(last_log["detail"], "system 越过验收");
+
+    // delete_graph：读不到了，列表里也没有。
+    let deleted = wr(&app, "delete_graph", json!({"graph": graph})).await;
+    assert_eq!(deleted["deleted"], true);
+    let missing = rd_err(&app, "get_graph", json!({"graph": graph})).await;
+    assert_eq!(missing.code(), "graph_not_found");
+    let listed = rd(&app, "list_graphs", json!({})).await;
+    assert!(
+        !listed["graphs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["id"] == graph)
+    );
+    app.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn 修订节点重连下游依赖并被写端点拒绝的情况() {
+    let dir = TempDir::new("revise");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let app = Arc::new(
+        App::new(base_khala(&dir.0), immediate_dispatcher(recorded))
+            .await
+            .expect("构造 App 失败"),
+    );
+    let created = wr(&app, "create_graph", json!({"goal": "修订测试"})).await;
+    let graph = created["graph"].as_str().unwrap().to_string();
+    let rev = created["rev"].as_u64().unwrap();
+    let rev = wr(
+        &app,
+        "add_node",
+        json!({"graph": graph, "rev": rev, "id": "a", "agent": "planner", "needs": ["goal"]}),
+    )
+    .await["rev"]
+        .as_u64()
+        .unwrap();
+    let rev = wr(
+        &app,
+        "add_node",
+        json!({"graph": graph, "rev": rev, "id": "b", "agent": "planner", "needs": ["a"]}),
+    )
+    .await["rev"]
+        .as_u64()
+        .unwrap();
+
+    let revised = wr(
+        &app,
+        "revise_node",
+        json!({
+            "graph": graph,
+            "rev": rev,
+            "node": "a",
+            "replacement": {"id": "a2", "agent": "planner", "needs": ["goal"], "payload": "重做"}
+        }),
+    )
+    .await;
+    let rev = revised["rev"].as_u64().unwrap();
+    let got = rd(&app, "get_graph", json!({"graph": graph})).await;
+    let nodes = got["nodes"].as_array().unwrap();
+    let old = nodes.iter().find(|node| node["id"] == "a").unwrap();
+    assert_eq!(old["status"], "superseded");
+    assert_eq!(old["note"], "被 a2 取代");
+    let replacement = nodes.iter().find(|node| node["id"] == "a2").unwrap();
+    assert_eq!(replacement["status"], "pending");
+    let downstream = nodes.iter().find(|node| node["id"] == "b").unwrap();
+    assert_eq!(downstream["needs"], json!(["a2"]));
+    let edges = got["edges"].as_array().unwrap();
+    assert!(
+        edges
+            .iter()
+            .any(|edge| edge["from"] == "a2" && edge["to"] == "b" && edge["kind"] == "needs")
+    );
+    assert!(!edges.iter().any(|edge| edge["from"] == "a"));
+
+    // 已 superseded 的节点不能再修订。
+    let error = wr_err(
+        &app,
+        "revise_node",
+        json!({"graph": graph, "rev": rev, "node": "a", "replacement": {"id": "a3", "agent": "planner"}}),
+    )
+    .await;
+    assert_eq!(error.code(), "invalid_transition");
+    // 有下游 needs 的节点不能 supersede。
+    let error = wr_err(
+        &app,
+        "supersede_node",
+        json!({"graph": graph, "rev": rev, "node": "a2", "note": "放弃"}),
+    )
+    .await;
+    assert_eq!(error.code(), "invalid");
+    // 替代节点不能依赖被修订的旧节点。
+    let error = wr_err(
+        &app,
+        "revise_node",
+        json!({"graph": graph, "rev": rev, "node": "b", "replacement": {"id": "b2", "agent": "planner", "needs": ["b"]}}),
+    )
+    .await;
+    assert_eq!(error.code(), "invalid");
+    app.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn 已存在节点套接字目录权限不符时报错且不改共享目录() {
+    let dir = TempDir::new("sharednodesock");
+    let nodes_dir = dir.0.join("node-sockets");
+    std::fs::create_dir_all(&nodes_dir).unwrap();
+    std::fs::set_permissions(&nodes_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let app = Arc::new(
+        App::new(base_khala(&dir.0), immediate_dispatcher(recorded.clone()))
+            .await
+            .expect("构造 App 失败"),
+    );
+    let created = wr(&app, "create_graph", json!({"goal": "共享目录"})).await;
+    let graph = created["graph"].as_str().unwrap().to_string();
+    wr(&app, "run_graph", json!({"graph": graph})).await;
+    let view = wait_for("节点准备失败", || {
+        let app = &app;
+        let graph = graph.clone();
+        async move {
+            let view = app.snapshot(&graph).await.ok()?;
+            (view.graph.node("goal").map(|node| node.status) == Some(NodeStatus::Failed))
+                .then_some(view)
+        }
+    })
+    .await;
+    let node = view.graph.node("goal").unwrap();
+    let note = node.note.as_deref().unwrap_or_default();
+    assert!(note.contains("已存在且权限"), "实际：{note}");
+    assert!(note.contains("0755"), "实际：{note}");
+    assert!(
+        recorded.lock().await.is_empty(),
+        "准备失败不应派发 A2A 任务"
+    );
+    let mode = std::fs::metadata(&nodes_dir).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode, 0o755, "不能修改已有共享目录的权限");
+    app.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn 重试配置下准备阶段失败只尝试一次() {
+    let dir = TempDir::new("preparefail");
+    // 节点套接字目录位置放一个普通文件：创建目录失败，尝试停在准备阶段。
+    std::fs::write(dir.0.join("node-sockets"), b"not a directory").unwrap();
+    let mut config = base_khala(&dir.0);
+    config.retries = 2;
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let app = Arc::new(
+        App::new(config, immediate_dispatcher(recorded.clone()))
+            .await
+            .expect("构造 App 失败"),
+    );
+    let created = wr(&app, "create_graph", json!({"goal": "准备失败"})).await;
+    let graph = created["graph"].as_str().unwrap().to_string();
+    wr(&app, "run_graph", json!({"graph": graph})).await;
+    let view = wait_for("节点准备失败", || {
+        let app = &app;
+        let graph = graph.clone();
+        async move {
+            let view = app.snapshot(&graph).await.ok()?;
+            (view.graph.node("goal").map(|node| node.status) == Some(NodeStatus::Failed))
+                .then_some(view)
+        }
+    })
+    .await;
+    let node = view.graph.node("goal").unwrap();
+    let note = node.note.as_deref().unwrap_or_default();
+    assert!(note.contains("准备节点作用域 MCP 端点失败"), "实际：{note}");
+    assert!(note.contains("不是目录"), "应保留真实失败原因：{note}");
+    assert!(
+        recorded.lock().await.is_empty(),
+        "准备失败不应派发 A2A 任务"
+    );
+    let attempts = view
+        .graph
+        .log
+        .iter()
+        .filter(|entry| entry.op == "begin_attempt")
+        .count();
+    assert_eq!(
+        attempts, 1,
+        "准备失败不应重试（RETRIES=2 也只尝试一次）：{:?}",
+        view.graph.log
+    );
+    assert_eq!(view.in_flight, 0);
+    app.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn 方法读端点遮蔽来源运行图_id() {
+    let dir = TempDir::new("maskruns");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let app = Arc::new(
+        App::new(base_khala(&dir.0), immediate_dispatcher(recorded))
+            .await
+            .expect("构造 App 失败"),
+    );
+    let created = wr(&app, "create_graph", json!({"goal": "来源图"})).await;
+    let graph = created["graph"].as_str().unwrap().to_string();
+    let method = wr(
+        &app,
+        "create_method",
+        json!({"name": "带来源", "source_runs": [graph.clone()]}),
+    )
+    .await;
+    let method_id = method["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        method["source_runs"][0], graph,
+        "写端点返回调用方刚写的原值"
+    );
+
+    let got = rd(&app, "get_method", json!({"id": method_id})).await;
+    let masked = got["source_runs"][0].as_str().unwrap();
+    assert_ne!(masked, graph, "读端点不能原样给出图 id");
+    assert!(
+        masked.starts_with(&graph[..4]),
+        "应保留可对比前缀：{masked}"
+    );
+    assert_eq!(masked.chars().count(), 4 + 1 + 8, "实际：{masked}");
+    assert!(masked.contains('…'), "实际：{masked}");
+
+    // 遮蔽只作用于读端点输出，库里存的仍是原值。
+    let stored = app
+        .stores()
+        .methods
+        .get(&method_id)
+        .await
+        .unwrap()
+        .expect("方法应存在");
+    assert_eq!(stored.source_runs, vec![graph]);
+    app.shutdown_all().await;
+}

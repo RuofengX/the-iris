@@ -5,21 +5,21 @@
 //! 是会话首进程，pid 即 pgid），超时、取消或 kill 时按进程组终止，避免泄漏。
 //! 会话表按租户共享，不同 MCP 连接看到同一批后台会话。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use bollard::container::LogOutput;
+use bollard::exec::{CreateExecOptions, StartExecResults};
 use futures::StreamExt;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
 
-use crate::backend::{
-    BackendError, ContainerBackend, ExecChunk, ExecHandle, ExecRequest, WORKSPACE_MOUNT,
-};
+use crate::backend::{BackendError, ContainerBackend, ExecHandle, WORKSPACE_MOUNT};
 use crate::service::{ActiveExecGuard, Service, TenantState};
 
 /// shell 动作。
@@ -87,6 +87,57 @@ pub enum SessionStatus {
     Exited(Option<i32>),
 }
 
+/// 单个会话（或一次前台调用）保留的输出内存上限。
+///
+/// 这是给共享的 boxes 守护进程一个固定的内存上界，防止单个租户无限输出
+/// （如 `yes`）把守护进程 OOM；不是推理类限制：不限制命令、时长、输出
+/// 行数或推理步数。超过上限时环形缓冲只保留尾部，并在输出里明确标注丢弃了
+/// 多少字节（调用方可以自己把命令输出重定向到工作目录文件）。
+const OUTPUT_MEMORY_LIMIT_BYTES: usize = 1024 * 1024;
+
+/// 有界输出缓冲：超过上限丢弃最早的字节，保留尾部。
+struct BoundedOutput {
+    data: VecDeque<u8>,
+    dropped: u64,
+}
+
+impl BoundedOutput {
+    fn new() -> Self {
+        Self {
+            data: VecDeque::new(),
+            dropped: 0,
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        if bytes.len() >= OUTPUT_MEMORY_LIMIT_BYTES {
+            let keep_from = bytes.len() - OUTPUT_MEMORY_LIMIT_BYTES;
+            self.dropped += (self.data.len() + keep_from) as u64;
+            self.data.clear();
+            self.data.extend(&bytes[keep_from..]);
+            return;
+        }
+        let over = (self.data.len() + bytes.len()).saturating_sub(OUTPUT_MEMORY_LIMIT_BYTES);
+        if over > 0 {
+            self.data.drain(..over);
+            self.dropped += over as u64;
+        }
+        self.data.extend(bytes);
+    }
+
+    fn snapshot(&self) -> Vec<u8> {
+        let (first, second) = self.data.as_slices();
+        let mut out = Vec::with_capacity(first.len() + second.len());
+        out.extend_from_slice(first);
+        out.extend_from_slice(second);
+        out
+    }
+
+    fn dropped(&self) -> u64 {
+        self.dropped
+    }
+}
+
 /// 取输出尾部 `lines` 行；`None` 返回全部。
 fn render_tail(data: &[u8], lines: Option<usize>) -> String {
     let text = String::from_utf8_lossy(data);
@@ -98,12 +149,22 @@ fn render_tail(data: &[u8], lines: Option<usize>) -> String {
     all[start..].join("\n")
 }
 
+/// 丢弃提示行（仅在超过内存上限时出现）。
+fn drop_note(dropped: u64) -> Option<String> {
+    if dropped == 0 {
+        return None;
+    }
+    Some(format!(
+        "[输出超过内存上限 {OUTPUT_MEMORY_LIMIT_BYTES} 字节，已丢弃最早的 {dropped} 字节，只保留尾部]"
+    ))
+}
+
 /// 一个后台会话。
 struct Session {
     name: String,
     container: String,
     pid_file: String,
-    output: Mutex<Vec<u8>>,
+    output: Mutex<BoundedOutput>,
     status: Mutex<SessionStatus>,
     stdin_tx: Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>,
     finished_tx: watch::Sender<bool>,
@@ -121,7 +182,7 @@ impl Session {
             name,
             container,
             pid_file,
-            output: Mutex::new(Vec::new()),
+            output: Mutex::new(BoundedOutput::new()),
             status: Mutex::new(SessionStatus::Running),
             stdin_tx: Mutex::new(Some(stdin_tx)),
             finished_tx,
@@ -253,13 +314,42 @@ fn wrapper_cmd(dir: &str, script: &str) -> Vec<String> {
     ]
 }
 
-fn exec_request(cmd: Vec<String>, stdin: bool) -> ExecRequest {
-    ExecRequest {
-        cmd,
-        env: vec!["HOME=/workspace".to_string()],
+fn exec_request(cmd: Vec<String>, stdin: bool) -> CreateExecOptions<String> {
+    CreateExecOptions {
+        attach_stdin: Some(stdin),
+        attach_stdout: Some(true),
+        attach_stderr: Some(true),
+        tty: Some(false),
+        detach_keys: None,
+        env: Some(vec!["HOME=/workspace".to_string()]),
+        cmd: Some(cmd),
+        privileged: Some(false),
+        user: None,
         working_dir: Some(WORKSPACE_MOUNT.to_string()),
-        stdin,
-        tty: false,
+    }
+}
+
+/// 启动 exec；遇到 `ContainerNotFound` 时按租户重新 ensure_ready 后重试一次。
+///
+/// 这是为了兜住「ensure_ready 快路径刚确认运行，reaper 或外部操作随即停/删了
+/// 容器」的竞态；只重试一次，避免在容器反复消失时死循环。
+async fn start_exec_with_retry(
+    service: &Service,
+    state: &Arc<TenantState>,
+    options: CreateExecOptions<String>,
+) -> Result<ExecHandle, String> {
+    let backend = service.backend();
+    let container = state.container_name();
+    match backend.start_exec(&container, options.clone()).await {
+        Ok(handle) => Ok(handle),
+        Err(BackendError::ContainerNotFound(_)) => {
+            let refreshed = service.ensure_ready(state.tenant()).await?;
+            backend
+                .start_exec(&refreshed.container_name(), options)
+                .await
+                .map_err(|error| format!("启动命令失败: {error}"))
+        }
+        Err(error) => Err(format!("启动命令失败: {error}")),
     }
 }
 
@@ -284,7 +374,7 @@ pub async fn execute_cancellable(
     }
     match args.action {
         ShellAction::Run => match args.mode {
-            ShellMode::Background => run_background(service, state, &args).await,
+            ShellMode::Background => run_background(service, state, &args, cancel).await,
             ShellMode::Foreground => run_foreground(service, state, &args, cancel).await,
         },
         ShellAction::Output => output(state, &args),
@@ -324,6 +414,7 @@ async fn run_background(
     service: &Service,
     state: &Arc<TenantState>,
     args: &ShellArgs,
+    cancel: &core::Cancel,
 ) -> Result<String, String> {
     let script = require_command(args)?;
     let name = session_name(args)?;
@@ -341,18 +432,22 @@ async fn run_background(
     let pid_file = format!("{dir}/pid");
     let container = state.container_name();
     let request = exec_request(wrapper_cmd(&dir, script), true);
-    let handle = service
-        .backend()
-        .start_exec(&container, request)
-        .await
-        .map_err(|error| format!("启动后台命令失败: {error}"))?;
-    let ExecHandle {
-        exec_id,
-        output,
-        input,
-    } = handle;
-    let Some(input) = input else {
-        return Err("后端没有提供标准输入".to_string());
+    // start_exec 也进 select：启动期间收到取消就竞态杀掉进程组（pid 文件可能
+    // 还没写，KILL_SCRIPT 会有限重试）。
+    let handle = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            let _ = service
+                .backend()
+                .kill_process_group(&container, &pid_file)
+                .await;
+            return Err("命令已取消".to_string());
+        }
+        result = start_exec_with_retry(service, state, request) => result?,
+    };
+    let ExecHandle { exec_id, results } = handle;
+    let StartExecResults::Attached { mut output, input } = results else {
+        return Err("exec 意外地以 detach 模式启动".to_string());
     };
 
     let active: ActiveExecGuard = state.begin_exec();
@@ -385,15 +480,17 @@ async fn run_background(
     let reader_exec_id = exec_id;
     tokio::spawn(async move {
         let _active = active;
-        let mut output = output;
         while let Some(item) = output.next().await {
             match item {
-                Ok(ExecChunk::Stdout(bytes)) | Ok(ExecChunk::Stderr(bytes)) => {
+                Ok(LogOutput::StdOut { message })
+                | Ok(LogOutput::Console { message })
+                | Ok(LogOutput::StdIn { message })
+                | Ok(LogOutput::StdErr { message }) => {
                     reader_session
                         .output
                         .lock()
                         .unwrap_or_else(|error| error.into_inner())
-                        .extend_from_slice(&bytes);
+                        .push(&message);
                 }
                 Err(error) => {
                     let note = format!("\n[读取输出失败: {error}]\n");
@@ -401,12 +498,12 @@ async fn run_background(
                         .output
                         .lock()
                         .unwrap_or_else(|error| error.into_inner())
-                        .extend_from_slice(note.as_bytes());
+                        .push(note.as_bytes());
                     break;
                 }
             }
         }
-        let code = match inspect_exit(backend.as_ref(), &reader_exec_id).await {
+        let code = match inspect_exit(backend.as_ref(), &reader_exec_id, None).await {
             Ok(code) => code,
             Err(error) => {
                 let note = format!("\n[查询退出码失败: {error}]\n");
@@ -414,7 +511,7 @@ async fn run_background(
                     .output
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
-                    .extend_from_slice(note.as_bytes());
+                    .push(note.as_bytes());
                 None
             }
         };
@@ -502,10 +599,6 @@ async fn run_foreground(
     let container = state.container_name();
     let backend = service.backend();
     let request = exec_request(wrapper_cmd(&dir, script), false);
-    let handle = backend
-        .start_exec(&container, request)
-        .await
-        .map_err(|error| format!("启动前台命令失败: {error}"))?;
     let _active = state.begin_exec();
     let mut kill_guard = KillGuard {
         backend: Arc::clone(&backend),
@@ -513,19 +606,41 @@ async fn run_foreground(
         pid_file: pid_file.clone(),
         armed: true,
     };
+    // start_exec 与取消竞争：取消落在启动期间也能杀进程组（KILL_SCRIPT 会
+    // 有限重试等 pid 文件出现）。
+    let handle = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            return cancel_foreground(backend.as_ref(), &container, &pid_file, &mut kill_guard)
+                .await;
+        }
+        result = start_exec_with_retry(service, state, request) => match result {
+            Ok(handle) => handle,
+            Err(error) => {
+                kill_guard.disarm();
+                return Err(error);
+            }
+        },
+    };
+    let ExecHandle { exec_id, results } = handle;
+    let StartExecResults::Attached { mut output, input } = results else {
+        kill_guard.disarm();
+        return Err("exec 意外地以 detach 模式启动".to_string());
+    };
+    drop(input);
 
-    let exec_id = handle.exec_id.clone();
-    let mut stdout_buf = Vec::new();
-    let mut stderr_buf = Vec::new();
+    let mut stdout_buf = BoundedOutput::new();
+    let mut stderr_buf = BoundedOutput::new();
 
-    let mut output = handle.output;
     let drain = async {
         while let Some(item) = output.next().await {
             match item {
-                Ok(ExecChunk::Stdout(bytes)) => stdout_buf.extend_from_slice(&bytes),
-                Ok(ExecChunk::Stderr(bytes)) => stderr_buf.extend_from_slice(&bytes),
+                Ok(LogOutput::StdErr { message }) => stderr_buf.push(&message),
+                Ok(LogOutput::StdOut { message })
+                | Ok(LogOutput::Console { message })
+                | Ok(LogOutput::StdIn { message }) => stdout_buf.push(&message),
                 Err(error) => {
-                    stderr_buf.extend_from_slice(format!("读取输出失败: {error}").as_bytes());
+                    stderr_buf.push(format!("读取输出失败: {error}").as_bytes());
                     break;
                 }
             }
@@ -554,8 +669,11 @@ async fn run_foreground(
         kill_guard.disarm();
         return Ok(format_timeout(timeout_secs, &stdout_buf, &stderr_buf));
     }
+    let code = inspect_exit(backend.as_ref(), &exec_id, Some(cancel)).await;
+    if cancel.is_cancelled() {
+        return cancel_foreground(backend.as_ref(), &container, &pid_file, &mut kill_guard).await;
+    }
     kill_guard.disarm();
-    let code = inspect_exit(backend.as_ref(), &exec_id).await;
     Ok(report_foreground(code, &stdout_buf, &stderr_buf))
 }
 
@@ -573,17 +691,30 @@ async fn cancel_foreground(
     Err("命令已取消".to_string())
 }
 
-/// 轮询 exec 直到明确终态；只在后端确认终态或报错时返回，不设轮询次数。
+/// 轮询 exec 直到明确终态；只在后端确认终态或报错时返回，不设轮询次数；
+/// 传入取消令牌时轮询响应取消。`cancel` 为 `None` 表示后台会话没外部取消者。
 async fn inspect_exit(
     backend: &dyn ContainerBackend,
     exec_id: &str,
+    cancel: Option<&core::Cancel>,
 ) -> Result<Option<i32>, BackendError> {
     loop {
         let status = backend.inspect_exec(exec_id).await?;
-        if !status.running {
+        if !status.running.unwrap_or(false) {
             return Ok(status.exit_code.map(|code| code as i32));
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        match cancel {
+            Some(cancel) => {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        return Err(BackendError::Runtime("命令已取消".to_string()));
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+                }
+            }
+            None => tokio::time::sleep(Duration::from_millis(25)).await,
+        }
     }
 }
 
@@ -610,27 +741,47 @@ fn append_stream_sections(text: &mut String, stdout: &[u8], stderr: &[u8]) {
 
 fn report_foreground(
     code: Result<Option<i32>, BackendError>,
-    stdout: &[u8],
-    stderr: &[u8],
+    stdout: &BoundedOutput,
+    stderr: &BoundedOutput,
 ) -> String {
+    let stdout_data = stdout.snapshot();
+    let stderr_data = stderr.snapshot();
     let mut text = match code {
         Ok(Some(code)) => format!("退出码: {code}\n"),
         Ok(None) => "退出码: 未知\n".to_string(),
         Err(error) => format!("退出码: 未知（查询失败: {error}）\n"),
     };
-    if stdout.is_empty() && stderr.is_empty() {
+    if let Some(note) = drop_note(stdout.dropped()) {
+        text.push_str(&note);
+        text.push('\n');
+    }
+    if let Some(note) = drop_note(stderr.dropped()) {
+        text.push_str(&note);
+        text.push('\n');
+    }
+    if stdout_data.is_empty() && stderr_data.is_empty() {
         text.push_str("没有输出\n");
     } else {
-        append_stream_sections(&mut text, stdout, stderr);
+        append_stream_sections(&mut text, &stdout_data, &stderr_data);
     }
     text
 }
 
-fn format_timeout(timeout_secs: u64, stdout: &[u8], stderr: &[u8]) -> String {
+fn format_timeout(timeout_secs: u64, stdout: &BoundedOutput, stderr: &BoundedOutput) -> String {
+    let stdout_data = stdout.snapshot();
+    let stderr_data = stderr.snapshot();
     let mut text =
         format!("命令超过 {timeout_secs} 秒未结束，已终止。可以改用 mode=background。\n");
-    if !stdout.is_empty() || !stderr.is_empty() {
-        append_stream_sections(&mut text, stdout, stderr);
+    if let Some(note) = drop_note(stdout.dropped()) {
+        text.push_str(&note);
+        text.push('\n');
+    }
+    if let Some(note) = drop_note(stderr.dropped()) {
+        text.push_str(&note);
+        text.push('\n');
+    }
+    if !stdout_data.is_empty() || !stderr_data.is_empty() {
+        append_stream_sections(&mut text, &stdout_data, &stderr_data);
     }
     text
 }
@@ -643,13 +794,21 @@ fn output(state: &Arc<TenantState>, args: &ShellArgs) -> Result<String, String> 
         .ok_or_else(|| format!("没有名为 {name} 的会话"))?;
     let lines = args.lines;
     let status = session.status();
-    let mut text = {
-        let data = session
+    let (data, dropped) = {
+        let buffer = session
             .output
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        render_tail(&data, lines)
+        (buffer.snapshot(), buffer.dropped())
     };
+    let mut text = render_tail(&data, lines);
+    if let Some(note) = drop_note(dropped) {
+        if text.is_empty() {
+            text = note;
+        } else {
+            text = format!("{note}\n{text}");
+        }
+    }
     if text.trim().is_empty() {
         text = match status {
             SessionStatus::Running => "（暂无输出，会话仍在运行）".to_string(),
@@ -951,7 +1110,12 @@ mod tests {
         let exec_id = backend.last_exec_id().unwrap();
         assert_eq!(backend.running_execs(), 1);
 
-        assert!(backend.push_output(&exec_id, ExecChunk::Stdout(b"one\ntwo\n".to_vec())));
+        assert!(backend.push_output(
+            &exec_id,
+            LogOutput::StdOut {
+                message: b"one\ntwo\n".to_vec().into()
+            }
+        ));
         let out = wait_output(&service, &state, "s1", "two").await;
         assert!(out.contains("one"), "实际: {out}");
         assert!(out.contains("two"), "实际: {out}");
@@ -1007,7 +1171,12 @@ mod tests {
         start.session = Some("job".to_string());
         execute(&service, &state, start.clone()).await.unwrap();
         let exec_id = backend.last_exec_id().unwrap();
-        assert!(backend.push_output(&exec_id, ExecChunk::Stdout(b"done\n".to_vec())));
+        assert!(backend.push_output(
+            &exec_id,
+            LogOutput::StdOut {
+                message: b"done\n".to_vec().into()
+            }
+        ));
         backend.finish_exec(&exec_id, 7);
 
         let out = wait_output(&service, &state, "job", "退出码 7").await;
@@ -1039,6 +1208,136 @@ mod tests {
         let all = render_tail(many.as_bytes(), None);
         assert_eq!(all.lines().count(), 300);
         assert!(all.ends_with("line-299"));
+    }
+
+    #[test]
+    fn 输出缓冲有界只保留尾部() {
+        let mut buffer = BoundedOutput::new();
+        buffer.push(&vec![b'a'; OUTPUT_MEMORY_LIMIT_BYTES]);
+        assert_eq!(buffer.dropped(), 0);
+        buffer.push(b"TAIL");
+        let kept = buffer.snapshot();
+        assert_eq!(kept.len(), OUTPUT_MEMORY_LIMIT_BYTES);
+        assert_eq!(buffer.dropped(), 4);
+        assert!(kept.ends_with(b"TAIL"));
+        // 一次塞入超过上限的数据，也只保留尾部。
+        let mut buffer = BoundedOutput::new();
+        let mut big = vec![b'x'; OUTPUT_MEMORY_LIMIT_BYTES + 10];
+        big[OUTPUT_MEMORY_LIMIT_BYTES..].copy_from_slice(b"0123456789");
+        buffer.push(&big);
+        assert_eq!(buffer.dropped(), 10);
+        let kept = buffer.snapshot();
+        assert_eq!(kept.len(), OUTPUT_MEMORY_LIMIT_BYTES);
+        assert!(kept.ends_with(b"0123456789"));
+    }
+
+    #[tokio::test]
+    async fn 后台输出超过内存上限时只保留尾部并标注丢弃() {
+        let (_dir, backend, service, state) = setup().await;
+        backend.add_plan("noisy", MockPlan::hang());
+        let mut start = args(ShellAction::Run);
+        start.command = Some("noisy".to_string());
+        start.session = Some("big".to_string());
+        execute(&service, &state, start).await.unwrap();
+        let exec_id = backend.last_exec_id().unwrap();
+        assert!(backend.push_output(
+            &exec_id,
+            LogOutput::StdOut {
+                message: vec![b'a'; OUTPUT_MEMORY_LIMIT_BYTES + 10].into()
+            }
+        ));
+        assert!(backend.push_output(
+            &exec_id,
+            LogOutput::StdOut {
+                message: b"TAIL-END".to_vec().into()
+            }
+        ));
+        let mut request = args(ShellAction::Output);
+        request.session = Some("big".to_string());
+        let out = wait_output(&service, &state, "big", "TAIL-END").await;
+        assert!(out.contains("内存上限"), "实际: {out}");
+        assert!(out.ends_with("TAIL-END"), "实际: {out}");
+    }
+
+    #[tokio::test]
+    async fn 检退出码轮询响应取消() {
+        let (_dir, backend, _service, _state) = setup().await;
+        backend.add_plan("sleep 100", MockPlan::hang());
+        let handle = backend
+            .start_exec(
+                "boxes-alice",
+                exec_request(vec!["sleep 100".to_string()], false),
+            )
+            .await
+            .unwrap();
+        let cancel = core::Cancel::new();
+        cancel.cancel();
+        let started = std::time::Instant::now();
+        let error = tokio::time::timeout(
+            Duration::from_secs(1),
+            inspect_exit(backend.as_ref(), &handle.exec_id, Some(&cancel)),
+        )
+        .await
+        .expect("取消后 inspect_exit 应尽快返回")
+        .unwrap_err();
+        assert!(error.to_string().contains("取消"), "实际: {error}");
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn 取消落在_start_exec_期间也会杀进程组() {
+        for mode in [ShellMode::Foreground, ShellMode::Background] {
+            let (_dir, backend, service, state) = setup().await;
+            backend.add_plan("slow-start", MockPlan::start_hang());
+            let mut request = args(ShellAction::Run);
+            request.command = Some("slow-start".to_string());
+            request.mode = mode;
+            let cancel = core::Cancel::new();
+            let trigger = cancel.clone();
+            let watch = Arc::clone(&backend);
+            tokio::spawn(async move {
+                for _ in 0..200 {
+                    if watch.start_attempts() >= 1 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                trigger.cancel();
+            });
+            let error = execute_cancellable(&service, &state, request, &cancel)
+                .await
+                .unwrap_err();
+            assert!(error.contains("取消"), "模式 {mode:?}: {error}");
+            wait_until(|| !backend.kill_calls().is_empty()).await;
+            assert_eq!(backend.kill_calls().len(), 1);
+            assert_eq!(backend.running_execs(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn 容器消失时_exec_重试一次_ensure_ready() {
+        let (_dir, backend, service, state) = setup().await;
+        backend.add_plan("echo retry", MockPlan::stdout("ok\n", 0));
+        backend.add_plan("worker", MockPlan::hang());
+
+        // 竞态：ensure_ready 快路径刚确认容器运行，容器就被外部删除。
+        backend.remove_container("boxes-alice").await.unwrap();
+        let mut request = args(ShellAction::Run);
+        request.command = Some("echo retry".to_string());
+        request.mode = ShellMode::Foreground;
+        let text = execute(&service, &state, request).await.unwrap();
+        assert!(text.contains("退出码: 0"), "实际: {text}");
+        assert!(text.contains("ok"), "实际: {text}");
+        assert_eq!(backend.creates(), 2);
+
+        backend.remove_container("boxes-alice").await.unwrap();
+        let mut start = args(ShellAction::Run);
+        start.command = Some("worker".to_string());
+        start.session = Some("job".to_string());
+        let reply = execute(&service, &state, start).await.unwrap();
+        assert!(reply.contains("会话 job"), "实际: {reply}");
+        assert_eq!(backend.creates(), 3);
+        assert_eq!(backend.running_execs(), 1);
     }
 
     #[tokio::test]

@@ -1,6 +1,6 @@
 # irisOS 部署指南
 
-irisOS 基于 Fedora bootc 45：服务二进制放 `/usr/bin`，由 systemd 把各进程编排在一起；每个 crate 一个进程，只从自己的环境变量读配置。部署配置的唯一来源是仓库根的 `irisos.toml`（字段全集见 `irisos.example.toml`）；`provision.sh` 调用 `irisos/render-config.py` 把它渲染成各服务的 `/etc/systemd/.../10-config.conf` 与 `irish` 的 `/etc/profile.d/60-iris-irish.sh`，改配置 = 改 `irisos.toml` 后重跑 `provision.sh --config-file <path>` 或重新构建镜像。API key 只通过 systemd credentials 交给系统服务 `iris-infer.service`；主用户 `iris` 与 `root` 的登录 shell 都是 `/usr/bin/irish`，break-glass 管理员 `iris-admin` 保留 `/bin/bash`。
+irisOS 基于 Fedora bootc 45：服务二进制放 `/usr/bin`，由 systemd 把各进程编排在一起；每个 crate 一个进程，只从自己的环境变量读配置。部署配置的唯一来源是仓库根的 `irisos.toml`（字段全集见 `irisos.example.toml`）；`provision.sh` 调用 `irisos/render-config.py` 把它渲染成各服务的 `/etc/systemd/.../10-config.conf` 与 `irish` 的 `/etc/profile.d/60-iris-irish.sh`，改配置 = 改 `irisos.toml` 后重跑 `provision.sh --config-file <path>` 或重新构建镜像。首次启动在注入 provider API key 前 `iris-infer.service` 会因缺少加密凭证启动失败，先运行 `provision.sh` 并按密钥注入流程写凭证；API key 只通过 systemd credentials 交给系统服务 `iris-infer.service`；主用户 `iris` 与 `root` 的登录 shell 都是 `/usr/bin/irish`，break-glass 管理员 `iris-admin` 保留 `/bin/bash`。
 
 部署文件都在 [`irisos/`](../../irisos/README.md)：
 

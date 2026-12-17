@@ -1,14 +1,12 @@
 //! 小工具：随机秘密令牌。
 
-use rand::RngCore;
-use rand::rngs::OsRng;
-
 /// 生成 `bytes` 字节的 OS 随机数，用小写十六进制表示。
 ///
 /// 用于秘密图 id 与节点作用域凭据：结果不可枚举、可放进文件名。
 pub fn random_hex(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
-    OsRng.fill_bytes(&mut buf);
+    // OS 随机数取不到就 panic：秘密凭据不能用弱随机数凑合。
+    getrandom::fill(&mut buf).expect("读取操作系统随机数失败");
     hex::encode(buf)
 }
 

@@ -2,7 +2,7 @@
 //! 鉴权、卡片增删改查与 boxes 注入（测试用临时 TCP，产品运行时本机入口只监听
 //! UDS、不做鉴权）。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -29,6 +29,7 @@ use core::SessionStore;
 use core::protocol::META_MCP;
 use infer::cards::RegistryOptions;
 use infer::config::InferAgent;
+use infer::executor::{NO_PRINCIPAL, session_key};
 use infer::{ExternalAuth, Registry, Shared, agents_router, external_router};
 
 const AGENT: &str = "test";
@@ -71,6 +72,7 @@ fn spec() -> InferAgent {
 struct Running {
     base: String,
     shared: Arc<Shared>,
+    router: Router,
     handle: tokio::task::JoinHandle<()>,
 }
 
@@ -94,7 +96,7 @@ async fn open_registry(
     let shared = Arc::new(Shared {
         store,
         lineage: Mutex::new(HashMap::new()),
-        task_owners: Mutex::new(HashSet::new()),
+        task_owners: Mutex::new(HashMap::new()),
         terminal_task_limit: Some(256),
     });
     let model = Arc::new(move |_reference: &str| Ok(model.clone()));
@@ -122,12 +124,14 @@ async fn start(model: DynModel<Completion>, tools: Vec<DynamicTool>) -> Running 
     let dir = temp_dir("local");
     let (registry, shared) = open_registry(&dir, &base, model, tools, vec![spec()]).await;
     let router = agents_router(registry).route("/healthz", axum::routing::get(|| async { "ok" }));
+    let served = router.clone();
     let handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, router).await;
+        let _ = axum::serve(listener, served).await;
     });
     Running {
         base,
         shared,
+        router,
         handle,
     }
 }
@@ -248,11 +252,29 @@ async fn 一次流式推理并把上下文落库() {
             StreamResponse::Message(_) => None,
         })
         .expect("要有 context_id");
-    // 会话键是 <agent><context_id> 两段长度前缀编码。
-    let key = format!("{}:{AGENT}{}:{context_id}", AGENT.len(), context_id.len());
+    // 这个测试直挂 `agents_router`（不经过入口中间件）：主体是 `NO_PRINCIPAL`。
+    let key = session_key(NO_PRINCIPAL, AGENT, &context_id);
+    wait_saved(&running.shared, &key, 3).await;
     let context = running.shared.store.load(&key).await.expect("读回上下文");
     assert_eq!(context.len(), 3);
     assert_eq!(context[1], rig_core::completion::Message::user("在吗"));
+}
+
+/// 等会话落库完成：答案与终态先发给客户端，落库在之后完成。
+async fn wait_saved(shared: &Shared, key: &str, expected: usize) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let stored = shared.store.load(key).await.expect("读回上下文");
+        if stored.len() == expected {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "等太久了：会话里只有 {} 条消息",
+            stored.len()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
 }
 
 #[tokio::test]
@@ -619,4 +641,235 @@ async fn 对外入口给没带_iris_mcp_的请求注入_boxes() {
         body.contains("回答。"),
         "自带 iris.mcp 时不应被注入 boxes，应正常得到答案: {body}"
     );
+}
+
+/// 发一个 JSON-RPC `SendMessage`（非流式）到指定路由，可带任意请求头。
+async fn send_message(
+    router: &Router,
+    headers: &[(&str, &str)],
+    context_id: &str,
+    text: &str,
+) -> (StatusCode, String) {
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "SendMessage",
+        "params": {
+            "message": {
+                "messageId": format!("m-{text}"),
+                "role": "ROLE_USER",
+                "parts": [{"text": text}],
+                "contextId": context_id,
+            }
+        }
+    });
+    let mut builder = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/agents/{AGENT}/jsonrpc"))
+        .header("a2a-version", "1.0")
+        .header("content-type", "application/json");
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    let request = builder
+        .body(Body::from(serde_json::to_vec(&body).expect("序列化请求体")))
+        .expect("构造请求");
+    let response = router.clone().oneshot(request).await.expect("发请求");
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("读响应体");
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// 客户端自己送的 `x-iris-principal` 在转发前就被清掉：直接挂本机路由时全落到
+/// 没主体的那一格，伪造的头不会把会话分到别处。
+#[tokio::test]
+async fn 本机路由忽略客户端伪造的主体头() {
+    let running = start(model([turn([MockStreamEvent::text("答一")])]), vec![]).await;
+
+    let (status, body) = send_message(
+        &running.router,
+        &[("x-iris-principal", "uid:999")],
+        "ctx-spoof",
+        "第一问",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("答一"), "{body}");
+    // 会话只能落在没主体的那一格：客户端送的主体头在转发前就被清掉了。
+    let key = session_key(NO_PRINCIPAL, AGENT, "ctx-spoof");
+    wait_saved(&running.shared, &key, 3).await;
+    assert!(
+        running
+            .shared
+            .store
+            .load(&session_key("uid:999", AGENT, "ctx-spoof"))
+            .await
+            .expect("读回上下文")
+            .is_empty(),
+        "伪造的主体头不该凭空开一个会话"
+    );
+}
+
+/// 对外入口的主体是 token 摘要：会话落在它名下，且伪造的头不起作用。
+#[tokio::test]
+async fn 对外入口的会话记在_token_主体下() {
+    let dir = temp_dir("principal-http");
+    let (registry, shared) = open_registry(
+        &dir,
+        "http://localhost",
+        model([turn([MockStreamEvent::text("答")])]),
+        vec![],
+        vec![spec()],
+    )
+    .await;
+    let auth = Arc::new(ExternalAuth::new(TOKEN, None));
+    let router = external_router(registry, Arc::clone(&auth));
+    let bearer = format!("Bearer {TOKEN}");
+    let (status, body) = send_message(
+        &router,
+        &[
+            ("authorization", bearer.as_str()),
+            ("x-iris-principal", "uid:999"),
+        ],
+        "ctx-http",
+        "在吗",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("答"), "{body}");
+
+    let key = session_key(auth.principal(), AGENT, "ctx-http");
+    wait_saved(&shared, &key, 3).await;
+    let stored = shared.store.load(&key).await.expect("读回上下文");
+    assert_eq!(stored.len(), 3, "会话应记在 token 主体下");
+}
+
+/// 测试用的 HTTP MCP 桩：只提供一个 `echo` 工具，并把收到的参数记下来。
+#[derive(Clone)]
+struct EchoMcp {
+    calls: Arc<Mutex<Vec<String>>>,
+}
+
+impl rmcp::ServerHandler for EchoMcp {
+    fn get_info(&self) -> rmcp::model::ServerConfig {
+        rmcp::model::ServerConfig::new(
+            rmcp::model::ServerCapabilities::builder()
+                .enable_tools()
+                .build(),
+        )
+    }
+
+    fn list_tools(
+        &self,
+        _request: Option<rmcp::model::PaginatedRequestParams>,
+        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> impl std::future::Future<Output = Result<rmcp::model::ListToolsResult, rmcp::ErrorData>>
+    + Send
+    + '_ {
+        let schema = json!({
+            "type": "object",
+            "properties": {"text": {"type": "string"}},
+            "required": ["text"],
+        });
+        std::future::ready(Ok(rmcp::model::ListToolsResult::with_all_items(vec![
+            rmcp::model::Tool::new(
+                "echo",
+                "回声",
+                Arc::new(schema.as_object().cloned().unwrap_or_default()),
+            ),
+        ])))
+    }
+
+    fn call_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> impl std::future::Future<Output = Result<rmcp::model::CallToolResponse, rmcp::ErrorData>>
+    + Send
+    + '_ {
+        let text = request
+            .arguments
+            .as_ref()
+            .and_then(|arguments| arguments.get("text"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        self.calls
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(text.clone());
+        std::future::ready(Ok(rmcp::model::CallToolResponse::Complete(
+            rmcp::model::CallToolResult::success(vec![rmcp::model::ContentBlock::text(format!(
+                "回声: {text}"
+            ))]),
+        )))
+    }
+}
+
+/// 按请求 `iris.mcp` 的成功路径：连上调用方给的 HTTP MCP，工具真的被调到。
+#[tokio::test]
+async fn 按请求_iris_mcp_能调用远端工具() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let service = rmcp::transport::streamable_http_server::StreamableHttpService::new(
+        {
+            let calls = Arc::clone(&calls);
+            move || {
+                Ok(EchoMcp {
+                    calls: Arc::clone(&calls),
+                })
+            }
+        },
+        Arc::new(
+            rmcp::transport::streamable_http_server::session::local::LocalSessionManager::default(),
+        ),
+        rmcp::transport::streamable_http_server::StreamableHttpServerConfig::default(),
+    );
+    let mcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("绑定 MCP 桩");
+    let mcp_addr = mcp_listener.local_addr().expect("MCP 桩地址");
+    let mcp_router = Router::new().route_service("/mcp", service);
+    let mcp_handle = tokio::spawn(async move {
+        let _ = axum::serve(mcp_listener, mcp_router).await;
+    });
+
+    let running = start(
+        model([
+            turn([MockStreamEvent::tool_call(
+                "call_1",
+                "echo",
+                json!({"text": "喂"}),
+            )]),
+            turn([MockStreamEvent::text("调过了")]),
+        ]),
+        vec![],
+    )
+    .await;
+    let card = AgentCardResolver::new(None)
+        .resolve(&format!("{}/agents/{AGENT}", running.base))
+        .await
+        .expect("能读到卡片");
+    let client = client(&card).await;
+
+    let mut ask = request("用工具");
+    ask.metadata = Some(HashMap::from([(
+        META_MCP.to_string(),
+        json!([{"name": "remote", "url": format!("http://{mcp_addr}/mcp")}]),
+    )]));
+    let mut stream = client.send_streaming_message(&ask).await.expect("开始");
+    let mut events = Vec::new();
+    while let Some(event) = stream.next().await {
+        events.push(event.expect("流事件"));
+    }
+    let (_, state, text) = summarize(&events);
+    assert_eq!(state, Some(TaskState::Completed));
+    assert_eq!(text, "调过了");
+    assert_eq!(
+        *calls.lock().unwrap_or_else(|error| error.into_inner()),
+        vec!["喂".to_string()],
+        "模型要求调用的工具应真的打到调用方给的 MCP"
+    );
+    mcp_handle.abort();
 }

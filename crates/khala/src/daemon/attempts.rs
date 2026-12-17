@@ -17,12 +17,13 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use rmcp::handler::server::tool::ToolCallContext;
+use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, Implementation, JsonObject,
@@ -149,6 +150,77 @@ fn stop(attempt: ActiveAttempt) {
     let _ = std::fs::remove_file(&attempt.socket);
 }
 
+/// 同一进程内的目录创建互斥：多个节点并行启动时不会互相看到半初始化的目录。
+static SOCKET_DIR_LOCK: Mutex<()> = Mutex::new(());
+
+/// 已存在目录的权限/属组重读次数：容忍另一个进程刚 mkdir 还没 fchmod 的瞬间窗口。
+const DIR_CHECK_ATTEMPTS: usize = 5;
+const DIR_CHECK_INTERVAL: Duration = Duration::from_millis(10);
+
+/// 确保节点套接字目录可用。
+///
+/// 只在本次真正新建目录时才设权限与属组，而且作用在已打开的目录 FD 上
+/// （`fchmod`/`fchown`）；目录已存在则只校验权限与属组，不符就报错，
+/// 不去改可能是别的服务共享的目录。
+fn ensure_socket_dir(dir: &Path, mode: u32, group: Option<u32>) -> Result<(), String> {
+    let _guard = SOCKET_DIR_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let created = create_dir_if_needed(dir)?;
+    let mut last = (0u32, 0u32);
+    for attempt in 0..DIR_CHECK_ATTEMPTS {
+        let file =
+            std::fs::File::open(dir).map_err(|error| format!("打开节点套接字目录失败：{error}"))?;
+        let meta = file
+            .metadata()
+            .map_err(|error| format!("读取节点套接字目录属性失败：{error}"))?;
+        if !meta.is_dir() {
+            return Err(format!("节点套接字路径 {} 不是目录", dir.display()));
+        }
+        if created {
+            rustix::fs::fchown(&file, None, group.map(rustix::process::Gid::from_raw))
+                .map_err(|error| format!("设置节点套接字目录属组失败：{error}"))?;
+            rustix::fs::fchmod(&file, rustix::fs::Mode::from_raw_mode(mode))
+                .map_err(|error| format!("设置节点套接字目录权限失败：{error}"))?;
+            return Ok(());
+        }
+        let actual_mode = meta.permissions().mode() & 0o7777;
+        let actual_gid = meta.gid();
+        last = (actual_mode, actual_gid);
+        if actual_mode == mode && group.is_none_or(|gid| actual_gid == gid) {
+            return Ok(());
+        }
+        if attempt + 1 < DIR_CHECK_ATTEMPTS {
+            std::thread::sleep(DIR_CHECK_INTERVAL);
+        }
+    }
+    let (actual_mode, actual_gid) = last;
+    let expected_group = group.map_or_else(|| "继承父目录".to_string(), |gid| gid.to_string());
+    Err(format!(
+        "节点套接字目录 {} 已存在且权限 {actual_mode:04o}、属组 {actual_gid} 与期望 {mode:04o}、{expected_group} 不符；拒绝修改已有目录",
+        dir.display()
+    ))
+}
+
+/// 创建节点套接字目录（连同父目录）；返回是否由本次调用新建了这一层。
+fn create_dir_if_needed(dir: &Path) -> Result<bool, String> {
+    match std::fs::create_dir(dir) {
+        Ok(()) => return Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("创建节点套接字目录失败：{error}")),
+    }
+    if let Some(parent) = dir.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("创建节点套接字目录失败：{error}"))?;
+    }
+    match std::fs::create_dir(dir) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(format!("创建节点套接字目录失败：{error}")),
+    }
+}
+
 /// 为一张图绑定节点作用域：起每尝试的 MCP 端点并登记活动尝试。
 pub struct NodeScoper {
     handle: GraphHandle,
@@ -226,17 +298,7 @@ impl AttemptBinder for NodeScoper {
                 self.handle.id()
             ));
         }
-        std::fs::create_dir_all(&self.socket_dir)
-            .map_err(|error| format!("创建节点套接字目录失败：{error}"))?;
-        if let Some(gid) = self.socket_group {
-            std::os::unix::fs::chown(&self.socket_dir, None, Some(gid))
-                .map_err(|error| format!("设置节点套接字目录组失败：{error}"))?;
-        }
-        std::fs::set_permissions(
-            &self.socket_dir,
-            std::fs::Permissions::from_mode(self.dir_mode),
-        )
-        .map_err(|error| format!("设置节点套接字目录权限失败：{error}"))?;
+        ensure_socket_dir(&self.socket_dir, self.dir_mode, self.socket_group)?;
         let token = attempt_token();
         let socket = self.socket_dir.join(format!("{token}.sock"));
         let listener = std::os::unix::net::UnixListener::bind(&socket)
@@ -339,12 +401,17 @@ pub(crate) struct NodeCancelParams {
 pub struct NodeScopedHandler {
     registry: Arc<AttemptRegistry>,
     token: String,
+    tool_router: ToolRouter<Self>,
 }
 
 impl NodeScopedHandler {
-    /// 用活动尝试注册表与本次尝试 token 建处理器。
+    /// 用活动尝试注册表与本次尝试 token 建处理器；路由只建一次。
     pub fn new(registry: Arc<AttemptRegistry>, token: String) -> Self {
-        Self { registry, token }
+        Self {
+            registry,
+            token,
+            tool_router: Self::tool_router(),
+        }
     }
 
     fn active(&self) -> Result<ActiveAttempt, OpError> {
@@ -441,7 +508,7 @@ impl NodeScopedHandler {
     }
 }
 
-#[tool_handler(router = Self::tool_router())]
+#[tool_handler(router = self.tool_router)]
 impl ServerHandler for NodeScopedHandler {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
@@ -453,14 +520,6 @@ impl ServerHandler for NodeScopedHandler {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        let name = request.name.to_string();
-        let router = Self::tool_router();
-        if !router.has_route(name.as_str()) {
-            let result = tool_result(Err(OpError::UnknownTool(name)));
-            return Ok(CallToolResponse::Complete(result));
-        }
-        let tcc = ToolCallContext::new(self, request, context);
-        let response = router.call(tcc).await?;
-        Ok(super::mcp::normalize_deserialize_error(response))
+        super::mcp::call_routed_tool(self, &self.tool_router, request, context).await
     }
 }

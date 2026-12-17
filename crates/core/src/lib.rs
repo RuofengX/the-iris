@@ -2,8 +2,9 @@
 //!
 //! 上下文 `Context`、推理 `Inference`、会话存储 `SessionStore`、工具与 MCP 客户端、
 //! A2A 卡片工具与调用助手（[`a2a`]）、模型提供方与模型构造。`infer`（A2A 推理
-//! 服务）、`irish`（交互 shell）与 `khala`（图推理框架）都建立在这层之上，
-//! `irish` 与 `khala` 互不依赖；操作系统/裸金属层面的集成留给 the-iris OS 项目。
+//! 服务）、`irish`（交互 shell）、`khala`（图推理框架）、`skill`（技能库 MCP
+//! 服务）与 `boxes`（沙箱执行 MCP 服务）都建立在这层之上，`irish` 与 `khala`
+//! 互不依赖；操作系统/裸金属层面的集成留给 the-iris OS 项目。
 //!
 //! # 为什么这里要转出 sysroot 的 `core`
 //!

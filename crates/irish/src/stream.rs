@@ -197,7 +197,7 @@ impl SequentialPrinter {
             Update::Text(delta) => self.printed.text(&delta),
             Update::Replace(text) => self.printed.replace(&text),
             // 思考不占主输出；需要看思考时用 `-p` 以外的界面。
-            Update::Reasoning(_) => {}
+            Update::Reasoning(_) | Update::ReplaceReasoning(_) => {}
             Update::Progress(text) => {
                 let text = progress_text(&text);
                 if !text.is_empty() {
@@ -205,6 +205,11 @@ impl SequentialPrinter {
                 }
             }
         }
+    }
+
+    /// 写一行给用户看的提示（不是模型输出）。
+    pub fn notice(&self, text: &str) {
+        self.line.write_line(text);
     }
 
     /// 收尾：按最终回答对齐。

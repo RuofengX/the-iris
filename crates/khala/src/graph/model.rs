@@ -797,8 +797,13 @@ impl Graph {
 
     /// 前沿：`pending` 且 `needs` 全部 `done` 的节点，按节点声明顺序。
     ///
-    /// `joins` 只并入输入，不阻塞，所以不算进这里。
+    /// `joins` 只并入输入，不阻塞，所以不算进这里。图已结束（`finished`）时
+    /// 没有前沿：返回空，与执行器的调度判定保持一致（不会把已结束的图当成还有
+    /// 可启动节点）。
     pub fn frontier(&self) -> Vec<&Node> {
+        if self.status != GraphStatus::Open {
+            return Vec::new();
+        }
         let done: HashSet<&str> = self
             .nodes
             .iter()
@@ -1612,5 +1617,335 @@ impl Graph {
                 .map(|edge| (edge.from.as_str(), edge.to.as_str())),
         );
         visited.len() != self.nodes.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 一张最小的合法图：planner 智能体 + goal 节点。
+    fn base_graph() -> Graph {
+        let mut graph = Graph::new("g1", "目标", "验收");
+        let system = Actor::system();
+        let rev = graph.rev;
+        graph
+            .apply(
+                &system,
+                rev,
+                WriteOp::AddAgent {
+                    agent: Agent {
+                        id: "planner".to_string(),
+                        role: Role::Planner,
+                        card_url: String::new(),
+                    },
+                },
+            )
+            .unwrap();
+        let rev = graph.rev;
+        graph
+            .apply(
+                &system,
+                rev,
+                WriteOp::AddNode {
+                    node: Box::new(Node {
+                        id: "goal".to_string(),
+                        title: String::new(),
+                        agent: "planner".to_string(),
+                        payload: String::new(),
+                        needs: Vec::new(),
+                        context: Vec::new(),
+                        status: NodeStatus::Pending,
+                        result: None,
+                        note: None,
+                        attempt: 0,
+                        attempt_session: String::new(),
+                        usage: Usage::default(),
+                    }),
+                },
+            )
+            .unwrap();
+        graph
+    }
+
+    /// 在 `base_graph` 上追加一个 needs 指向 goal 的节点 t1。
+    fn graph_with_edge() -> Graph {
+        let mut graph = base_graph();
+        let rev = graph.rev;
+        graph
+            .apply(
+                &Actor::system(),
+                rev,
+                WriteOp::AddNode {
+                    node: Box::new(Node {
+                        id: "t1".to_string(),
+                        title: String::new(),
+                        agent: "planner".to_string(),
+                        payload: String::new(),
+                        needs: vec!["goal".to_string()],
+                        context: Vec::new(),
+                        status: NodeStatus::Pending,
+                        result: None,
+                        note: None,
+                        attempt: 0,
+                        attempt_session: String::new(),
+                        usage: Usage::default(),
+                    }),
+                },
+            )
+            .unwrap();
+        graph
+    }
+
+    #[test]
+    fn 合法图通过校验_空图也合法() {
+        base_graph().validate().expect("最小图应当合法");
+        Graph::new("empty", "", "")
+            .validate()
+            .expect("空图应当合法");
+    }
+
+    #[test]
+    fn 校验拒绝_system_角色与重复标识() {
+        let mut graph = base_graph();
+        graph.agents[0].role = Role::System;
+        assert!(
+            matches!(graph.validate(), Err(GraphError::Invalid(msg)) if msg.contains("system 角色"))
+        );
+
+        let mut graph = base_graph();
+        let agent = graph.agents[0].clone();
+        graph.agents.push(agent);
+        assert!(matches!(graph.validate(), Err(GraphError::DuplicateAgent(id)) if id == "planner"));
+
+        let mut graph = base_graph();
+        let node = graph.nodes[0].clone();
+        graph.nodes.push(node);
+        assert!(matches!(graph.validate(), Err(GraphError::DuplicateNode(id)) if id == "goal"));
+
+        let mut graph = base_graph();
+        let entry = Entry::new("e1", "goal", "note", "文本");
+        graph.contexts.push(entry.clone());
+        graph.contexts.push(entry);
+        assert!(matches!(graph.validate(), Err(GraphError::DuplicateEntry(id)) if id == "e1"));
+    }
+
+    #[test]
+    fn 校验拒绝_条目摘要与引用() {
+        let mut graph = base_graph();
+        graph.contexts.push(Entry {
+            id: "e1".to_string(),
+            sha: "坏摘要".to_string(),
+            text: "文本".to_string(),
+            owner: "goal".to_string(),
+            kind: String::new(),
+        });
+        assert!(matches!(graph.validate(), Err(GraphError::BadHash(id)) if id == "e1"));
+
+        let mut graph = base_graph();
+        let entry = Entry::new("e1", "goal", "note", "同一段文本");
+        graph.contexts.push(entry);
+        graph
+            .contexts
+            .push(Entry::new("e2", "goal", "note", "同一段文本"));
+        assert!(
+            matches!(graph.validate(), Err(GraphError::Invalid(msg)) if msg.contains("上下文哈希重复"))
+        );
+
+        let mut graph = base_graph();
+        graph
+            .contexts
+            .push(Entry::new("e1", "ghost", "note", "文本"));
+        assert!(matches!(graph.validate(), Err(GraphError::UnknownNode(id)) if id == "ghost"));
+
+        let mut graph = base_graph();
+        graph.nodes[0].agent = "ghost".to_string();
+        assert!(matches!(graph.validate(), Err(GraphError::UnknownAgent(id)) if id == "ghost"));
+
+        let mut graph = base_graph();
+        graph.nodes[0].context = vec!["missing".to_string()];
+        assert!(matches!(graph.validate(), Err(GraphError::UnknownEntry(id)) if id == "missing"));
+
+        let mut graph = base_graph();
+        let entry = Entry::new("e1", "goal", "note", "文本");
+        graph.contexts.push(entry);
+        graph.nodes[0].context = vec!["e1".to_string(), "e1".to_string()];
+        assert!(
+            matches!(graph.validate(), Err(GraphError::Invalid(msg)) if msg.contains("context 有重复"))
+        );
+    }
+
+    #[test]
+    fn 校验拒绝_needs_与边() {
+        // 自依赖。
+        let mut graph = base_graph();
+        graph.nodes[0].needs = vec!["goal".to_string()];
+        assert!(matches!(graph.validate(), Err(GraphError::Cycle(_))));
+
+        // 重复 needs。
+        let mut graph = graph_with_edge();
+        graph.edges.clear();
+        graph.nodes[1].needs = vec!["goal".to_string(), "goal".to_string()];
+        assert!(
+            matches!(graph.validate(), Err(GraphError::Invalid(msg)) if msg.contains("needs 有重复"))
+        );
+
+        // needs 引用不存在的节点。
+        let mut graph = base_graph();
+        graph.nodes[0].needs = vec!["ghost".to_string()];
+        assert!(matches!(graph.validate(), Err(GraphError::UnknownNode(id)) if id == "ghost"));
+
+        // 边的端点不存在。
+        let mut graph = base_graph();
+        graph.edges.push(Edge {
+            from: "ghost".to_string(),
+            to: "goal".to_string(),
+            kind: EdgeKind::Joins,
+        });
+        assert!(matches!(graph.validate(), Err(GraphError::UnknownNode(id)) if id == "ghost"));
+
+        let mut graph = base_graph();
+        graph.edges.push(Edge {
+            from: "goal".to_string(),
+            to: "ghost".to_string(),
+            kind: EdgeKind::Joins,
+        });
+        assert!(matches!(graph.validate(), Err(GraphError::UnknownNode(id)) if id == "ghost"));
+
+        // 自环边。
+        let mut graph = base_graph();
+        graph.edges.push(Edge {
+            from: "goal".to_string(),
+            to: "goal".to_string(),
+            kind: EdgeKind::Joins,
+        });
+        assert!(matches!(graph.validate(), Err(GraphError::Cycle(_))));
+
+        // 重复边。
+        let mut graph = graph_with_edge();
+        graph.edges.push(Edge {
+            from: "goal".to_string(),
+            to: "t1".to_string(),
+            kind: EdgeKind::Needs,
+        });
+        assert!(
+            matches!(graph.validate(), Err(GraphError::DuplicateEdge { from, to }) if from == "goal" && to == "t1")
+        );
+
+        // 节点 needs 缺少对应边。
+        let mut graph = graph_with_edge();
+        graph.edges.clear();
+        assert!(
+            matches!(graph.validate(), Err(GraphError::Invalid(msg)) if msg.contains("needs 缺少对应边"))
+        );
+
+        // 边存在但节点 needs 没写。
+        let mut graph = graph_with_edge();
+        graph.nodes[1].needs.clear();
+        assert!(
+            matches!(graph.validate(), Err(GraphError::Invalid(msg)) if msg.contains("needs 与边不一致"))
+        );
+
+        // needs 互相依赖成环。
+        let mut graph = graph_with_edge();
+        let rev = graph.rev;
+        graph
+            .apply(
+                &Actor::system(),
+                rev,
+                WriteOp::AddNode {
+                    node: Box::new(Node {
+                        id: "t2".to_string(),
+                        title: String::new(),
+                        agent: "planner".to_string(),
+                        payload: String::new(),
+                        needs: vec!["t1".to_string()],
+                        context: Vec::new(),
+                        status: NodeStatus::Pending,
+                        result: None,
+                        note: None,
+                        attempt: 0,
+                        attempt_session: String::new(),
+                        usage: Usage::default(),
+                    }),
+                },
+            )
+            .unwrap();
+        // 手工把边反向连成环（绕过写操作的成环检查）。
+        graph.edges.push(Edge {
+            from: "t2".to_string(),
+            to: "goal".to_string(),
+            kind: EdgeKind::Needs,
+        });
+        graph.nodes[0].needs.push("t2".to_string());
+        assert!(matches!(graph.validate(), Err(GraphError::Cycle(_))));
+    }
+
+    #[test]
+    fn 校验拒绝_版本与日志不变量() {
+        // rev 与 seq 不一致。
+        let mut graph = base_graph();
+        graph.rev += 1;
+        assert!(
+            matches!(graph.validate(), Err(GraphError::Invalid(msg)) if msg.contains("rev") && msg.contains("seq"))
+        );
+
+        // 日志条目自身 seq != rev。
+        let mut graph = base_graph();
+        graph.log.push(LogEntry {
+            seq: graph.seq + 1,
+            rev: graph.rev + 2,
+            role: Role::System,
+            op: "test".to_string(),
+            detail: String::new(),
+        });
+        assert!(
+            matches!(graph.validate(), Err(GraphError::Invalid(msg)) if msg.contains("日志条目"))
+        );
+
+        // 日志序号不严格递增。
+        let mut graph = base_graph();
+        let last = graph.log.last().cloned().unwrap();
+        graph.log.push(last);
+        assert!(
+            matches!(graph.validate(), Err(GraphError::Invalid(msg)) if msg.contains("严格递增"))
+        );
+
+        // 日志为空但 seq 非零。
+        let mut graph = base_graph();
+        graph.log.clear();
+        assert!(
+            matches!(graph.validate(), Err(GraphError::Invalid(msg)) if msg.contains("日志为空"))
+        );
+
+        // 最后一条日志与图版本不一致。
+        let mut graph = base_graph();
+        graph.log.push(LogEntry {
+            seq: graph.seq + 1,
+            rev: graph.rev + 1,
+            role: Role::System,
+            op: "test".to_string(),
+            detail: String::new(),
+        });
+        assert!(
+            matches!(graph.validate(), Err(GraphError::Invalid(msg)) if msg.contains("最后一条日志"))
+        );
+    }
+
+    #[test]
+    fn 已结束的图没有前沿() {
+        let mut graph = base_graph();
+        let rev = graph.rev;
+        graph.apply(&Actor::system(), rev, WriteOp::Accept).unwrap();
+        let rev = graph.rev;
+        graph.apply(&Actor::system(), rev, WriteOp::Finish).unwrap();
+        assert_eq!(graph.status, GraphStatus::Finished);
+        assert!(graph.frontier().is_empty(), "已结束的图不应再有可启动节点");
+        graph.validate().expect("结束后的图仍然合法");
+        let rev = graph.rev;
+        assert!(matches!(
+            graph.apply(&Actor::system(), rev, WriteOp::Accept),
+            Err(GraphError::AlreadyFinished)
+        ));
     }
 }

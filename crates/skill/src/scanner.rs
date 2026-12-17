@@ -6,9 +6,11 @@
 //!
 //! 扫描全程从可信根目录 FD 出发（经 [`core::safe_fs`]）：目录与文件都用
 //! `openat2` 相对已打开的 FD 解析，实际读取都作用在 FD 上，不在检查后按路径
-//! 重开。根级别允许 symlink 指向别处（真实语料里 `~/.pi/agent/skills` 的
-//! symlink 指向其它根或仓库），但技能目录内部一律用 `RESOLVE_BENEATH` 限定在
-//! 该技能目录里：逃逸的 symlink 记 `symlink_escape` 后跳过，不跟随。
+//! 重开。根级别允许 symlink 指向别的已配置根（真实语料里 `~/.pi/agent/skills`
+//! 的 symlink 指向其它根或仓库），但解析后的真实路径必须落在所有已配置根的
+//! 规范路径集合（[`RootScope`]）内，否则记 `symlink_outside_roots` 后跳过、
+//! 不跟随。技能目录内部一律用 `RESOLVE_BENEATH` 限定在该技能目录里：逃逸的
+//! symlink 记 `symlink_escape` 后跳过，不跟随。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
@@ -18,7 +20,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use rmcp::model::{SkillFrontmatter, sha256_digest};
+use rmcp::model::{SKILL_MD, SkillFrontmatter, sha256_digest};
 use sha2::{Digest, Sha256};
 
 use crate::config::Root;
@@ -77,13 +79,53 @@ pub fn root_priority_rank(root: &Root, index: usize, total: usize) -> usize {
     if root.writable { index } else { total + index }
 }
 
+/// 已配置根的规范路径集合：根级 symlink 的解析结果必须落在这个集合内。
+///
+/// 根不存在或打不开时跳过（扫描时会各自记 `root_missing` 等诊断）。
+#[derive(Debug, Clone, Default)]
+pub struct RootScope {
+    canonical_roots: Vec<PathBuf>,
+}
+
+impl RootScope {
+    /// 计算所有已配置根的规范路径。
+    pub fn from_roots(roots: &[Root]) -> Self {
+        let mut canonical_roots: Vec<PathBuf> = Vec::new();
+        for root in roots {
+            let canonical = safe_fs::open_root(&root.path)
+                .ok()
+                .and_then(|fd| safe_fs::fd_path(&fd))
+                .or_else(|| fs::canonicalize(&root.path).ok());
+            if let Some(path) = canonical
+                && !canonical_roots.contains(&path)
+            {
+                canonical_roots.push(path);
+            }
+        }
+        Self { canonical_roots }
+    }
+
+    /// 路径是否等于某个已配置根的规范路径或在其之下。
+    pub fn contains(&self, path: &Path) -> bool {
+        self.canonical_roots
+            .iter()
+            .any(|root| path.starts_with(root))
+    }
+
+    /// 已打开目录 FD 的真实路径是否落在集合内；读不到真实路径时按集合外处理。
+    pub fn contains_fd(&self, fd: &OwnedFd) -> bool {
+        safe_fs::fd_path(fd).is_some_and(|path| self.contains(&path))
+    }
+}
+
 /// 扫描所有配置根并完成去重。
 pub fn scan_all_roots(roots: &[Root]) -> ScanOutput {
+    let scope = RootScope::from_roots(roots);
     let mut cache: DigestCache = HashMap::new();
     let mut scans = Vec::with_capacity(roots.len());
     for (index, root) in roots.iter().enumerate() {
         let rank = root_priority_rank(root, index, roots.len());
-        scans.push(scan_root(root, index, rank, &mut cache));
+        scans.push(scan_root(root, index, rank, &scope, &mut cache));
     }
     finalize(scans)
 }
@@ -91,11 +133,13 @@ pub fn scan_all_roots(roots: &[Root]) -> ScanOutput {
 /// 只重新扫描一个已知技能（用于 mtime 刷新与写入后更新索引）。
 ///
 /// `dir_path` 是上次扫描记录的规范路径，只在读不到 FD 真实路径时作回退；
-/// 目录本身从根 FD 按 `dir_rel` 打开，不按路径重开。
+/// 目录本身从根 FD 按 `dir_rel` 打开，不按路径重开。根级 symlink 与全量扫描
+/// 同一规则：解析结果必须在 `scope`（所有已配置根的规范路径）内。
 pub fn scan_single(
     root: &Root,
     root_index: usize,
     root_priority: usize,
+    scope: &RootScope,
     dir_rel: &str,
     dir_path: &Path,
     nested: bool,
@@ -103,7 +147,7 @@ pub fn scan_single(
     let mut cache: DigestCache = HashMap::new();
     let root_fd = safe_fs::open_root(&root.path)
         .map_err(|error| format!("无法打开根目录 {}：{error}", root.path.display()))?;
-    let dir_fd = open_skill_dir(&root_fd, dir_rel)?;
+    let dir_fd = open_skill_dir(&root_fd, dir_rel, scope)?;
     let resolved = safe_fs::fd_path(&dir_fd).unwrap_or_else(|| dir_path.to_path_buf());
     build_skill_at(
         root,
@@ -120,16 +164,23 @@ pub fn scan_single(
 /// 从根 FD 按相对路径打开一个已索引的技能目录。
 ///
 /// 与全量扫描同一规则：技能目录内的组件用 `RESOLVE_BENEATH` 限定；根下指向
-/// 别处的 symlink（例如 `~/.pi/agent/skills/x -> ~/.agents/skills/x`）照旧跟随。
-fn open_skill_dir(root_fd: &OwnedFd, dir_rel: &str) -> Result<OwnedFd, String> {
+/// 另一个已配置根的 symlink（例如 `~/.pi/agent/skills/x -> ~/.agents/skills/x`）
+/// 照旧跟随，但跟随后的真实路径必须落在 `scope` 内，否则拒绝。
+fn open_skill_dir(root_fd: &OwnedFd, dir_rel: &str, scope: &RootScope) -> Result<OwnedFd, String> {
     let mut current =
         safe_fs::open_dir(root_fd, "").map_err(|error| format!("无法打开根目录：{error}"))?;
     for part in dir_rel.split('/').filter(|part| !part.is_empty()) {
         current = match safe_fs::open_dir(&current, part) {
             Ok(fd) => fd,
             Err(SafeError::Escape | SafeError::Symlink | SafeError::NotDir) => {
-                safe_fs::open_child_dir_follow(&current, part)
-                    .map_err(|error| format!("无法打开技能目录 {dir_rel}：{error}"))?
+                let fd = safe_fs::open_child_dir_follow(&current, part)
+                    .map_err(|error| format!("无法打开技能目录 {dir_rel}：{error}"))?;
+                if !scope.contains_fd(&fd) {
+                    return Err(format!(
+                        "无法打开技能目录 {dir_rel}：symlink 指向已配置根之外"
+                    ));
+                }
+                fd
             }
             Err(error) => return Err(format!("无法打开技能目录 {dir_rel}：{error}")),
         };
@@ -137,7 +188,13 @@ fn open_skill_dir(root_fd: &OwnedFd, dir_rel: &str) -> Result<OwnedFd, String> {
     Ok(current)
 }
 
-fn scan_root(root: &Root, root_index: usize, rank: usize, cache: &mut DigestCache) -> RootScan {
+fn scan_root(
+    root: &Root,
+    root_index: usize,
+    rank: usize,
+    scope: &RootScope,
+    cache: &mut DigestCache,
+) -> RootScan {
     let mut diagnostics = Vec::new();
     let mut row = RootRow {
         alias: root.alias.clone(),
@@ -229,6 +286,7 @@ fn scan_root(root: &Root, root_index: usize, rank: usize, cache: &mut DigestCach
         rank,
         include_hidden: root.include_hidden,
         canonical_root,
+        root_scope: scope,
         cache,
         skills: &mut skills,
         diagnostics: &mut diagnostics,
@@ -250,6 +308,8 @@ struct WalkCtx<'a> {
     include_hidden: bool,
     /// 根的规范真实路径，给读不到 FD 路径时拼回退路径用。
     canonical_root: PathBuf,
+    /// 所有已配置根的规范路径集合，限定根级 symlink 的解析结果。
+    root_scope: &'a RootScope,
     cache: &'a mut DigestCache,
     skills: &'a mut Vec<ScannedSkill>,
     diagnostics: &'a mut Vec<Diagnostic>,
@@ -279,7 +339,7 @@ impl WalkCtx<'_> {
                         "根目录下的 SKILL.md 不作为技能，技能需要放在子目录里",
                     )
                     .with_root(&self.root.alias)
-                    .with_path("SKILL.md"),
+                    .with_path(SKILL_MD),
                 );
             } else {
                 let dir_path =
@@ -364,7 +424,7 @@ impl WalkCtx<'_> {
                     let child_rel = join_rel(prefix, name_str);
                     safe_fs::open_dir(skill_dir, &child_rel)
                 }
-                // 根级别的 symlink：允许指向别处（别的根或仓库）。
+                // 根级别的 symlink：允许指向别的已配置根；解析结果在下面校验。
                 (EntryKind::Symlink, None) => safe_fs::open_child_dir_follow(dir, name_str),
                 // 根下的普通文件与特殊文件不参与技能发现；支持文件在 build_skill_at 里扫描。
                 _ => continue,
@@ -408,6 +468,21 @@ impl WalkCtx<'_> {
                     continue;
                 }
             };
+            // 根级 symlink 的解析结果必须落在已配置根的规范路径集合内。
+            if kind == EntryKind::Symlink
+                && next_containment.is_none()
+                && !self.root_scope.contains_fd(&child)
+            {
+                self.diagnostics.push(
+                    Diagnostic::warning(
+                        "symlink_outside_roots",
+                        format!("跳过指向已配置根之外的 symlink {rel}"),
+                    )
+                    .with_root(&self.root.alias)
+                    .with_path(&rel),
+                );
+                continue;
+            }
             let meta = match safe_fs::fd_meta(&child) {
                 Ok(meta) => meta,
                 Err(error) => {
@@ -443,9 +518,9 @@ impl WalkCtx<'_> {
 /// 断链、指向目录或特殊文件都不算技能；逃逸或成环留给 `build_skill_at`
 /// 报 `unreadable_skill_md` 诊断。
 fn has_skill_md(dir: &OwnedFd) -> bool {
-    match safe_fs::stat_named_nofollow(dir, "SKILL.md") {
+    match safe_fs::stat_named_nofollow(dir, SKILL_MD) {
         Ok((EntryKind::File, _)) => true,
-        Ok((EntryKind::Symlink, _)) => match safe_fs::open_file_read(dir, "SKILL.md") {
+        Ok((EntryKind::Symlink, _)) => match safe_fs::open_file_read(dir, SKILL_MD) {
             Ok(_) => true,
             Err(SafeError::NotFound | SafeError::IsDir | SafeError::NotRegular) => false,
             Err(_) => true,
@@ -467,7 +542,7 @@ fn build_skill_at(
     cache: &mut DigestCache,
 ) -> Result<ScannedSkill, String> {
     let dir_meta = safe_fs::fd_meta(dir).map_err(|error| format!("无法访问技能目录：{error}"))?;
-    let mut file = safe_fs::open_file_read(dir, "SKILL.md").map_err(|error| match error {
+    let mut file = safe_fs::open_file_read(dir, SKILL_MD).map_err(|error| match error {
         SafeError::Escape | SafeError::Symlink => "SKILL.md 指向技能目录外".to_string(),
         other => format!("无法读取 SKILL.md：{other}"),
     })?;
@@ -1123,29 +1198,66 @@ mod tests {
     }
 
     #[test]
-    fn 根下的_symlink_目录仍被跟随() {
+    fn 根下的_symlink_指向另一个已配置根时仍被跟随() {
         let tmp = TempDir::new("root-link");
         let root_dir = tmp.0.join("root");
         fs::create_dir_all(&root_dir).unwrap();
-        // 模拟真实语料：根下的 symlink 指向别的根或仓库里的技能。
+        // 模拟真实语料：根下的 symlink 指向另一个已配置根里的技能。
         let elsewhere = tmp.0.join("elsewhere");
         write_skill(&elsewhere, "linked", "linked");
         std::os::unix::fs::symlink(elsewhere.join("linked"), root_dir.join("linked")).unwrap();
 
         let root_cfg = root("r", root_dir, true, false);
-        let output = scan_all_roots(std::slice::from_ref(&root_cfg));
+        let other_cfg = root("other", elsewhere, false, false);
+        let roots = vec![root_cfg.clone(), other_cfg];
+        let output = scan_all_roots(&roots);
         let linked = output
             .skills
             .iter()
             .find(|skill| skill.name == "linked")
-            .expect("根下的 symlink 技能应被发现");
+            .expect("指向已配置根的 symlink 技能应被发现");
         assert_eq!(linked.dir_rel, "linked");
+        assert_eq!(linked.root_alias, "r");
         assert!(!linked.files.is_empty());
 
-        // 这个技能也能从根 FD 重新扫描（根下 symlink 照旧跟随）。
-        let rescan = scan_single(&root_cfg, 0, 0, "linked", &linked.dir_path, false)
+        // 这个技能也能从根 FD 重新扫描（指向已配置根的 symlink 照旧跟随）。
+        let scope = RootScope::from_roots(&roots);
+        let rescan = scan_single(&root_cfg, 0, 0, &scope, "linked", &linked.dir_path, false)
             .expect("重扫 symlink 技能");
         assert_eq!(rescan.uri, linked.uri);
         assert_eq!(rescan.dir_id, linked.dir_id);
+    }
+
+    #[test]
+    fn 根下的_symlink_越出已配置根被拒绝() {
+        let tmp = TempDir::new("root-link-outside");
+        let root_dir = tmp.0.join("root");
+        fs::create_dir_all(&root_dir).unwrap();
+        // 指向根外目录：里面的技能不能被扫进来。
+        let outside = tmp.0.join("outside");
+        write_skill(&outside, "leaked", "leaked");
+        std::os::unix::fs::symlink(&outside, root_dir.join("out")).unwrap();
+        // 指向根目录：不能被当成技能根递归扫描。
+        std::os::unix::fs::symlink("/", root_dir.join("slash")).unwrap();
+
+        let root_cfg = root("r", root_dir, true, false);
+        let roots = vec![root_cfg.clone()];
+        let output = scan_all_roots(&roots);
+        let names: Vec<&str> = output.skills.iter().map(|s| s.name.as_str()).collect();
+        assert!(!names.contains(&"leaked"), "{names:?}");
+        let diag_paths: Vec<&str> = output
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == "symlink_outside_roots")
+            .filter_map(|diagnostic| diagnostic.path.as_deref())
+            .collect();
+        assert!(diag_paths.contains(&"out"), "{diag_paths:?}");
+        assert!(diag_paths.contains(&"slash"), "{diag_paths:?}");
+
+        // 重扫同一路径也要拒绝。
+        let scope = RootScope::from_roots(&roots);
+        let error = scan_single(&root_cfg, 0, 0, &scope, "out", &outside, false)
+            .expect_err("越界的 symlink 技能目录不应重扫成功");
+        assert!(error.contains("已配置根之外"), "{error}");
     }
 }

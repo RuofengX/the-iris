@@ -7,8 +7,9 @@
 //! 租户在 URL 路径里区分：`/tenants/{tenant}/mcp`。每个 HTTP 请求都先按
 //! [`validate_tenant`] 校验路径里的租户 id，再用连接方的 Unix peer credentials
 //! （`SO_PEERCRED` 里的 uid）按 [`TenantAccess`] 判定能不能访问该租户；拒绝时分别
-//! 返回 400 与 403。uid 由 axum 的 `ConnectInfo` 直接从监听套接字读取，不能用
-//! URL 或请求头伪造；每个请求都要校验，不是只在 `initialize` 时校验。
+//! 返回 400 与 403。uid 由每条已接受的连接套接字通过 `SO_PEERCRED` 读取（axum 的
+//! `ConnectInfo`），不能用 URL 或请求头伪造；每个请求都要校验，不是只在
+//! `initialize` 时校验。
 //!
 //! 租户默认只允许守护进程自身的 uid 访问（即每用户只能用自己的租户），跨 UID
 //! 接入要把对端 uid 写进配置的 `[tenants.<id>] uids = [...]`。套接字权限固定
@@ -18,6 +19,9 @@
 //! 每个租户一套 `StreamableHttpService` 与 `LocalSessionManager`：会话 id 只在
 //! 所属租户内有效，不能拿 A 租户的会话访问 B 租户。路由、HTTP 与协议全部复用
 //! 上游 `rmcp` 与 `axum`；这里只补 `SO_PEERCRED` 取值与租户授权。
+//!
+//! Streamable HTTP 的请求体上限由本模块显式写死在 [`MAX_REQUEST_BODY_BYTES`]，
+//! 不依赖 `rmcp` 默认常量的漂移；超限返回 413。
 
 use std::collections::HashMap;
 use std::io;
@@ -50,6 +54,19 @@ impl Connected<axum::serve::IncomingStream<'_, UnixListener>> for PeerUid {
     fn connect_info(stream: axum::serve::IncomingStream<'_, UnixListener>) -> Self {
         Self(stream.io().peer_cred().ok().map(|cred| cred.uid()))
     }
+}
+
+/// 单个 Streamable HTTP POST 请求体的内存上限。
+///
+/// 显式写死在这里，不跟 `rmcp` 的默认常量漂移；这是保护共享守护进程的
+/// 固定内存上界，不是推理类限制（工具参数与大文件内容走分页/文件接口）。
+pub const MAX_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+/// 本次监听使用的 Streamable HTTP 服务配置：显式固定请求体上限与 Host 白名单。
+fn server_config() -> StreamableHttpServerConfig {
+    StreamableHttpServerConfig::default()
+        .with_max_request_body_bytes(MAX_REQUEST_BODY_BYTES)
+        .with_allowed_hosts(["localhost", "127.0.0.1", "::1"])
 }
 
 type TenantMcpService = StreamableHttpService<BoxesHandler, LocalSessionManager>;
@@ -86,7 +103,7 @@ impl AppState {
                     .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
             },
             Arc::new(LocalSessionManager::default()),
-            StreamableHttpServerConfig::default(),
+            server_config(),
         );
         routes.insert(tenant.to_string(), mcp.clone());
         Ok(mcp)
@@ -268,7 +285,7 @@ mod tests {
     #[tokio::test]
     async fn 超大请求体被拒绝() {
         let env = TestEnv::new("daemon-body-limit").await;
-        let oversized = vec![b'x'; 4 * 1024 * 1024 + 1];
+        let oversized = vec![b'x'; MAX_REQUEST_BODY_BYTES + 1];
         let response = http_client(&env.socket)
             .post(request_url("alice"))
             .header("accept", "application/json, text/event-stream")

@@ -6,7 +6,7 @@
 //! rmcp 宏生成；工具失败返回结构化错误 JSON，不抛 JSON-RPC 协议错误。
 
 use base64::Engine as _;
-use rmcp::model::JsonObject;
+use rmcp::model::{JsonObject, SKILL_MD};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -221,7 +221,7 @@ pub(crate) async fn skill_load(lib: &Library, params: SkillLoadParams) -> Result
     let body = lib.load_skill_body(&skill).await?;
     let support_files: Vec<Value> = files
         .iter()
-        .filter(|file| file.path != "SKILL.md")
+        .filter(|file| file.path != SKILL_MD)
         .map(|file| {
             json!({
                 "path": file.path,

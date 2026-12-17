@@ -11,18 +11,38 @@
 //! - 逐段打开目录用 `open_dir_component`（拒绝符号链接）；
 //! - 逃逸（XDEV / `..`）归 [`SafeError::Escape`]，禁止的符号链接归
 //!   [`SafeError::Symlink`]。
+//!
+//! # 权限语义
+//!
+//! 新建目录用 0755、新建文件用 0644（见 [`DIR_MODE`] / [`FILE_MODE`]），不直接
+//! 给 0777/0666 靠进程 umask 收紧：umask 宽松时结果也不会世界可写，umask 更严
+//! 时只会在它基础上继续收紧。已有目录与文件的权限不主动改写。
+//!
+//! # 为什么自研而不是 cap-std
+//!
+//! 评估过 `cap-std`：它以能力目录为边界，策略粒度是对整个目录树统一限制路径
+//! 解析方式，没法在同一次使用里区分「根级扫描需要跟随 symlink 到其它根」
+//! （[`open_child_dir_follow`]）与「写入/删除必须拒绝一切 symlink」，也不能
+//! 按操作切换 `openat2` 的 `RESOLVE_BENEATH` / `RESOLVE_NO_SYMLINKS`。本模块
+//! 直接用 `rustix` 的 `openat2` 组合这几条语义，并且只做胶水，不重造文件系统
+//! 抽象。
 
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Component, Path, PathBuf};
 
 use rustix::fs::{
     AtFlags, Dir, FileType, Mode, OFlags, ResolveFlags, fstat, mkdirat, openat2, statat, unlinkat,
 };
 use rustix::io::Errno;
+
+/// 新建目录的权限位（实际结果受进程 umask 再收紧）。
+pub const DIR_MODE: u32 = 0o755;
+/// 新建文件的权限位（实际结果受进程 umask 再收紧）。
+pub const FILE_MODE: u32 = 0o644;
 
 /// 条目类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -267,7 +287,7 @@ pub fn open_child_dir_create(parent: &OwnedFd, name: &str) -> Result<OwnedFd, Sa
     match open_dir_component(parent, OsStr::new(name)) {
         Ok(fd) => Ok(fd),
         Err(SafeError::NotFound) => {
-            match mkdirat(parent, OsStr::new(name), Mode::from(0o777)) {
+            match mkdirat(parent, OsStr::new(name), Mode::from(DIR_MODE)) {
                 Ok(()) => {}
                 Err(Errno::EXIST) => {}
                 Err(errno) => return Err(classify(errno)),
@@ -280,7 +300,7 @@ pub fn open_child_dir_create(parent: &OwnedFd, name: &str) -> Result<OwnedFd, Sa
 
 /// 新建目录并返回目录 FD；已存在返回 [`SafeError::Exists`]。
 pub fn create_dir_new(parent: &OwnedFd, name: &str) -> Result<OwnedFd, SafeError> {
-    match mkdirat(parent, OsStr::new(name), Mode::from(0o777)) {
+    match mkdirat(parent, OsStr::new(name), Mode::from(DIR_MODE)) {
         Ok(()) => {}
         Err(Errno::EXIST) => return Err(SafeError::Exists),
         Err(errno) => return Err(classify(errno)),
@@ -295,7 +315,7 @@ fn open_dir_parts(root: &OwnedFd, parts: &[&OsStr], create: bool) -> Result<Owne
         match open_dir_component(&current, part) {
             Ok(fd) => current = fd,
             Err(SafeError::NotFound) if create => {
-                match mkdirat(&current, *part, Mode::from(0o777)) {
+                match mkdirat(&current, *part, Mode::from(DIR_MODE)) {
                     Ok(()) => {}
                     Err(Errno::EXIST) => {}
                     Err(errno) => return Err(classify(errno)),
@@ -325,7 +345,7 @@ pub fn mkdir_all(root: &OwnedFd, rel: impl AsRef<Path>) -> Result<bool, SafeErro
         match open_dir_component(&current, part) {
             Ok(fd) => current = fd,
             Err(SafeError::NotFound) => {
-                match mkdirat(&current, *part, Mode::from(0o777)) {
+                match mkdirat(&current, *part, Mode::from(DIR_MODE)) {
                     Ok(()) => {}
                     Err(Errno::EXIST) => {}
                     Err(errno) => return Err(classify(errno)),
@@ -540,7 +560,7 @@ pub fn open_file_write(root: &OwnedFd, rel: impl AsRef<Path>) -> Result<File, Sa
         &parent,
         name,
         OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
-        Mode::from(0o666),
+        Mode::from(FILE_MODE),
         ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
     ) {
         Ok(fd) => fd,
@@ -573,7 +593,7 @@ pub fn write_atomic_at(dir: &OwnedFd, file_name: &str, bytes: &[u8]) -> Result<(
             dir,
             OsStr::new(&tmp),
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW,
-            Mode::from(0o666),
+            Mode::from(FILE_MODE),
             ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
         )?;
         let mut file = File::from(fd);
@@ -616,22 +636,16 @@ pub fn remove(root: &OwnedFd, rel: impl AsRef<Path>, recursive: bool) -> Result<
 }
 
 /// 删除根下的目录树；目录本身是符号链接时拒绝，内部符号链接只删链接本身。
+///
+/// 父路径逐段用 [`open_dir_component`] 打开，与 [`remove`] 一致：中间出现
+/// 符号链接就拒绝（[`SafeError::Symlink`]），不跟着它跑到根外去删。
 pub fn remove_dir_tree_under(root: &OwnedFd, rel: impl AsRef<Path>) -> Result<(), SafeError> {
     let rel = rel.as_ref();
     let parts = components(rel)?;
     let Some((name, parent_parts)) = parts.split_last() else {
         return Err(SafeError::IsDir);
     };
-    let mut parent = dup(root)?;
-    for part in parent_parts {
-        parent = open_beneath(
-            &parent,
-            part,
-            OFlags::RDONLY | OFlags::DIRECTORY,
-            Mode::empty(),
-            ResolveFlags::BENEATH,
-        )?;
-    }
+    let parent = open_dir_parts(root, parent_parts, false)?;
     let stat = statat(&parent, *name, AtFlags::SYMLINK_NOFOLLOW).map_err(classify)?;
     match FileType::from_raw_mode(stat.st_mode) {
         FileType::Symlink => return Err(SafeError::Symlink),
@@ -642,36 +656,74 @@ pub fn remove_dir_tree_under(root: &OwnedFd, rel: impl AsRef<Path>) -> Result<()
     Ok(())
 }
 
+/// 删除 `parent` 下名为 `name` 的条目树，用显式栈而不递归（深目录不爆调用栈）。
+///
+/// 条目已不在（`NotFound`）视为已删除；不是目录（`ENOTDIR`，例如被换成文件或
+/// 符号链接）按普通条目删掉链接/文件本身。
 fn remove_tree_at(parent: &OwnedFd, name: &OsStr) -> Result<(), SafeError> {
-    let dir_fd = open_dir_component(parent, name)?;
-    let mut names = Vec::new();
-    {
-        let mut reader = Dir::read_from(&dir_fd).map_err(classify)?;
-        while let Some(entry) = reader.read() {
-            let entry = entry.map_err(classify)?;
-            let bytes = entry.file_name().to_bytes();
-            if bytes == b"." || bytes == b".." {
-                continue;
+    enum Step {
+        /// 打开目录读条目，把它们压栈。
+        Enter { parent: OwnedFd, name: OsString },
+        /// 子项都删完后再删目录自身。
+        Rmdir { parent: OwnedFd, name: OsString },
+    }
+
+    let mut stack = vec![Step::Enter {
+        parent: dup(parent)?,
+        name: name.to_os_string(),
+    }];
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Rmdir { parent, name } => match unlinkat(&parent, &name, AtFlags::REMOVEDIR) {
+                Ok(()) => {}
+                Err(Errno::NOENT) => {}
+                Err(errno) => return Err(classify(errno)),
+            },
+            Step::Enter { parent, name } => {
+                let dir = match open_dir_component(&parent, &name) {
+                    Ok(dir) => dir,
+                    Err(SafeError::NotFound) => continue,
+                    // ENOTDIR / 符号链接：按普通条目删除，不跟进目录。
+                    Err(SafeError::NotDir | SafeError::Symlink) => {
+                        match unlinkat(&parent, &name, AtFlags::empty()) {
+                            Ok(()) => {}
+                            Err(Errno::NOENT) => {}
+                            Err(errno) => return Err(classify(errno)),
+                        }
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                stack.push(Step::Rmdir { parent, name });
+                for child in dir_entry_names(&dir)? {
+                    let stat = match statat(&dir, &child, AtFlags::SYMLINK_NOFOLLOW) {
+                        Ok(stat) => stat,
+                        Err(Errno::NOENT) => continue,
+                        Err(errno) => return Err(classify(errno)),
+                    };
+                    if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
+                        stack.push(Step::Enter {
+                            parent: dup(&dir)?,
+                            name: child,
+                        });
+                    } else {
+                        match unlinkat(&dir, &child, AtFlags::empty()) {
+                            Ok(()) => {}
+                            Err(Errno::NOENT) => {}
+                            Err(errno) => return Err(classify(errno)),
+                        }
+                    }
+                }
             }
-            names.push(entry.file_name().to_owned());
         }
     }
-    for child in names {
-        let stat = statat(&dir_fd, &child, AtFlags::SYMLINK_NOFOLLOW).map_err(classify)?;
-        match FileType::from_raw_mode(stat.st_mode) {
-            FileType::Directory => remove_tree_at(&dir_fd, OsStr::from_bytes(child.as_bytes()))?,
-            _ => unlinkat(&dir_fd, &child, AtFlags::empty()).map_err(classify)?,
-        }
-    }
-    drop(dir_fd);
-    unlinkat(parent, name, AtFlags::REMOVEDIR).map_err(classify)?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use std::io::{Read as _, Write as _};
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{PermissionsExt, symlink};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
@@ -840,5 +892,91 @@ mod tests {
             "real"
         );
         assert!(!dir.0.join("link.txt").exists());
+    }
+
+    #[test]
+    fn 新建目录与文件不依赖宽松_umask() {
+        let dir = TempDir::new("perm");
+        let root = open_root(&dir.0).unwrap();
+
+        mkdir_all(&root, "perm/sub").unwrap();
+        let mode = std::fs::symlink_metadata(dir.0.join("perm"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode & !(DIR_MODE & 0o777),
+            0,
+            "目录只应有 0755 内的位: {mode:o}"
+        );
+        assert_eq!(mode & 0o022, 0, "目录不应组/其他可写: {mode:o}");
+        assert_eq!(mode & 0o700, 0o700, "目录属主应可读写执行: {mode:o}");
+
+        drop(open_file_write(&root, "perm/sub/f.txt").unwrap());
+        let mode = std::fs::symlink_metadata(dir.0.join("perm/sub/f.txt"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode & !(FILE_MODE & 0o777),
+            0,
+            "文件只应有 0644 内的位: {mode:o}"
+        );
+        assert_eq!(mode & 0o022, 0, "文件不应组/其他可写: {mode:o}");
+        assert_eq!(mode & 0o600, 0o600, "文件属主应可读写: {mode:o}");
+
+        let sub = open_dir(&root, "perm/sub").unwrap();
+        write_atomic_at(&sub, "atom.txt", b"x").unwrap();
+        let mode = std::fs::symlink_metadata(dir.0.join("perm/sub/atom.txt"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode & !(FILE_MODE & 0o777),
+            0,
+            "原子写文件只应有 0644 内的位: {mode:o}"
+        );
+    }
+
+    #[test]
+    fn 删除目录树兼容缺失与普通文件条目() {
+        let dir = TempDir::new("tree");
+        let root = open_root(&dir.0).unwrap();
+
+        // 深层嵌套：递归实现容易在深树上爆调用栈。
+        let nested = (0..64)
+            .map(|index| format!("d{index}"))
+            .collect::<Vec<_>>()
+            .join("/");
+        mkdir_all(&root, &nested).unwrap();
+        remove_dir_tree_under(&root, "d0").unwrap();
+        assert!(matches!(open_dir(&root, "d0"), Err(SafeError::NotFound)));
+
+        // 已经不存在的目录：视为已删除。
+        remove_tree_at(&root, OsStr::new("missing")).unwrap();
+        // ENOTDIR（普通文件）：按普通条目删除。
+        write_atomic_at(&root, "plain.txt", b"x").unwrap();
+        remove_tree_at(&root, OsStr::new("plain.txt")).unwrap();
+        assert!(matches!(
+            open_file_read(&root, "plain.txt"),
+            Err(SafeError::NotFound)
+        ));
+    }
+
+    #[test]
+    fn 目录树删除的父路径也拒符号链接() {
+        let dir = TempDir::new("tree-link");
+        std::fs::create_dir_all(dir.0.join("real/inner")).unwrap();
+        symlink("real", dir.0.join("link")).unwrap();
+        let root = open_root(&dir.0).unwrap();
+
+        assert!(matches!(
+            remove_dir_tree_under(&root, "link/inner"),
+            Err(SafeError::Symlink)
+        ));
+        assert!(dir.0.join("real/inner").exists(), "目标目录不能被删掉");
     }
 }
