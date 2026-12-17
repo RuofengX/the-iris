@@ -25,7 +25,7 @@ impl TempDir {
     /// 新建临时目录。
     pub fn new(label: &str) -> Self {
         let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
+        let dir = PathBuf::from("/tmp").join(format!(
             "the-iris-boxes-{}-{label}-{id}",
             std::process::id()
         ));

@@ -28,7 +28,7 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new(label: &str) -> Self {
         let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
+        let dir = PathBuf::from("/tmp").join(format!(
             "the-iris-skill-cli-{}-{label}-{id}",
             std::process::id()
         ));

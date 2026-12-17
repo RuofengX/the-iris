@@ -103,7 +103,8 @@ fn json_args(value: Value) -> Map<String, Value> {
 /// 建一个本次调用专用的临时套接字路径。
 fn temp_socket(label: &str) -> PathBuf {
     let id = NEXT_SOCKET.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!("khala-{}-{label}-{id}.sock", std::process::id()));
+    let path =
+        PathBuf::from("/tmp").join(format!("khala-{}-{label}-{id}.sock", std::process::id()));
     let _ = std::fs::remove_file(&path);
     path
 }

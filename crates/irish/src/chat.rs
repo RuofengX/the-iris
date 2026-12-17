@@ -742,7 +742,7 @@ mod tests {
         executor: MockExecutor,
         streaming: bool,
     ) -> (String, Arc<MockState>, JoinHandle<()>) {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = PathBuf::from("/tmp").join(format!(
             "irish-uds-{}-{:?}-{}",
             std::process::id(),
             std::thread::current().id(),
@@ -1106,7 +1106,7 @@ mod tests {
     async fn 单冒号请求只在请求顶层带_boxes_mcp_metadata() {
         let (base, state, handle) = spawn_server(MockExecutor::new(), true).await;
         let mut chat = chat_for(&base);
-        let dir = std::env::temp_dir().join(format!(
+        let dir = PathBuf::from("/tmp").join(format!(
             "irish-boxes-sock-{}-{:?}",
             std::process::id(),
             std::thread::current().id()

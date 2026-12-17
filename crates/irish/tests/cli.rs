@@ -14,7 +14,7 @@ struct Home {
 
 impl Home {
     fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = PathBuf::from("/tmp").join(format!(
             "irish-it-{name}-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
