@@ -1,15 +1,15 @@
-//! MCP 适配：按配置连上服务器，把它的工具接成本项目的工具。
+//! MCP 适配：按配置连上 HTTP MCP 服务器，把它的工具接成本项目的工具。
 //!
 //! 协议本身由官方 Rust SDK `rmcp` 实现，连接后的工具适配由 `rig-rmcp` 的
 //! `McpConnection` 与 `McpTool` 实现。这里只做三件上游不接管的事：
-//! 读配置、按配置选传输（stdio 子进程或 streamable HTTP）、把
+//! 读配置、构造 streamable HTTP 客户端（直连 URL 或经 Unix 域套接字）、把
 //! `RunningService` 交给 `McpConnection`。
 //!
-//! 沙箱与系统调用边界不在这里做。MCP 服务器所在的环境就是智能体运行的环境；
-//! stdio 子进程不继承本进程的环境变量，只拿 `PATH`/`HOME` 与配置里显式允许的
-//! 变量，凭据与加载器变量（`LD_*`、`IRIS_API_KEY_FILE`、`CREDENTIALS_DIRECTORY`、
-//! `IRIS_INFER__*`）一律拒绝。HTTP 客户端不跟随重定向，避免跨 origin 与绕过
-//! URL 白名单。
+//! 这里不启动子进程：调用者只能传入一个 HTTP MCP 服务（`url`，可选 `socket`），
+//! infer 不会以自身身份执行任意 stdio 命令。
+//!
+//! HTTP 客户端不跟随重定向，避免跨 origin 把 Authorization 等敏感头带到别的
+//! 主机。
 //!
 //! 取消：`rig-rmcp` 0.47.2 的 `McpTool` 在调用 future 被 drop 时只丢掉响应句柄，
 //! 不发 `notifications/cancelled`；这里改用 `rmcp` 现成的
@@ -27,45 +27,38 @@ use rig_rmcp::{McpCallToolResult, McpConnection, McpMeta, mcp_result_output};
 use rmcp::model::{CallToolRequestParams, CallToolResponse};
 use rmcp::service::{RunningService, Service};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
-use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
+use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::{RoleClient, ServiceExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
-/// 连接方式。
+/// 连接方式。只支持 streamable HTTP；保留该字段让旧配置里的 `"transport":"http"`
+/// 继续可读，而 `stdio` 会直接报错。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Transport {
-    /// 启动子进程，走标准输入输出。
-    #[default]
-    Stdio,
     /// 连一个 streamable HTTP 端点。
+    #[default]
     Http,
 }
 
 /// 一个 MCP 服务器的连接配置。
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct McpConfig {
     /// 服务器名。工具加前缀时也用它。
     pub name: String,
-    /// 连接方式，默认 stdio。
+    /// 连接方式，只支持 `http`（默认）。`stdio` 会被拒绝。
     pub transport: Transport,
-    /// HTTP 端点的 URL，`transport = "http"` 时必填。
+    /// HTTP 端点的 URL（`http://localhost/...` 或远端地址）。
     pub url: Option<String>,
-    /// 附加请求头，HTTP 模式用。
+    /// 可选的 Unix 域套接字路径：给定时 HTTP 客户端通过该 UDS 连接，忽略 URL 的 host。
+    pub socket: Option<String>,
+    /// 附加请求头。
     pub headers: HashMap<String, String>,
-    /// Authorization 头的值，HTTP 模式用。
+    /// Authorization 头的值（原样发送）。
     pub authorization: Option<String>,
-    /// 启动命令。
-    pub command: String,
-    /// 命令参数。
-    pub args: Vec<String>,
-    /// 环境变量。
-    pub env: HashMap<String, String>,
-    /// 工作目录。
-    pub cwd: Option<String>,
     /// 工具名加 `<服务器名>__` 前缀，避免多个服务器撞名。
     pub prefix_tools: bool,
     /// 单次调用上限，秒。不填就不设超时。
@@ -100,8 +93,11 @@ impl McpConfig {
             ConfigList::BadServers { servers } => serde_json::from_value::<Vec<McpConfig>>(servers)
                 .map_err(|error| McpError::Config(error.to_string())),
             ConfigList::Other(value) => Err(McpError::Config(match &value {
-                // 数组形状对但里面某项不合法：把具体解析错误报出来。
+                // 对象或数组形状对但里面某项不合法：把具体解析错误报出来。
                 Value::Array(_) => serde_json::from_value::<Vec<McpConfig>>(value)
+                    .err()
+                    .map_or_else(|| "配置不合法".to_string(), |error| error.to_string()),
+                Value::Object(_) => serde_json::from_value::<McpConfig>(value)
                     .err()
                     .map_or_else(|| "配置不合法".to_string(), |error| error.to_string()),
                 other => format!("配置应当是对象或数组，实得 {other}"),
@@ -109,7 +105,7 @@ impl McpConfig {
         }
     }
 
-    /// 是否是 HTTP 模式。
+    /// 是否是 HTTP 模式（现在总是）。
     pub fn is_http(&self) -> bool {
         self.transport == Transport::Http
     }
@@ -176,37 +172,22 @@ pub struct McpServer {
 }
 
 impl McpServer {
-    /// 起进程、握手，拿到可用的服务器。
+    /// 连接 HTTP MCP 端点并握手，拿到可用的服务器。
     pub async fn connect(config: McpConfig) -> Result<Self, McpError> {
         let name = server_name(&config);
         let timeout = config.timeout_secs.map(Duration::from_secs);
         let client = rig_rmcp::client_config(name.clone(), env!("CARGO_PKG_VERSION"));
-
-        let service = match config.transport {
-            Transport::Stdio => {
-                let transport = stdio_transport(&config, &name)?;
-                client
-                    .serve(transport)
-                    .await
-                    .map_err(|error| McpError::Handshake {
-                        server: name.clone(),
-                        message: error.to_string(),
-                    })?
-            }
-            Transport::Http => {
-                let transport = StreamableHttpClientTransport::with_client(
-                    http_client()?,
-                    http_config(&config)?,
-                );
-                client
-                    .serve(transport)
-                    .await
-                    .map_err(|error| McpError::Handshake {
-                        server: name.clone(),
-                        message: error.to_string(),
-                    })?
-            }
-        };
+        let transport = StreamableHttpClientTransport::with_client(
+            http_client(&config)?,
+            http_config(&config)?,
+        );
+        let service = client
+            .serve(transport)
+            .await
+            .map_err(|error| McpError::Handshake {
+                server: name.clone(),
+                message: error.to_string(),
+            })?;
 
         Ok(Self {
             name,
@@ -374,76 +355,30 @@ fn tool_annotations(definition: &rmcp::model::Tool) -> ToolAnnotations {
     }
 }
 
-/// 服务器名。没写就用命令或 URL。
+/// 服务器名。没写就用 URL。
 fn server_name(config: &McpConfig) -> String {
     if !config.name.trim().is_empty() {
         return config.name.clone();
     }
-    if config.transport == Transport::Http {
-        return config.url.clone().unwrap_or_else(|| "mcp".to_string());
-    }
-    config.command.clone()
+    config.url.clone().unwrap_or_else(|| "mcp".to_string())
 }
 
-/// stdio 子进程允许继承的最小环境变量白名单。
-const MINIMAL_CHILD_ENV: &[&str] = &["PATH", "HOME"];
-
-/// 绝不能传给 stdio 子进程的环境变量：加载器注入、infer 凭据与 infer 配置。
-fn forbidden_child_env(key: &str) -> bool {
-    let upper = key.to_ascii_uppercase();
-    upper.starts_with("LD_")
-        || upper == "IRIS_API_KEY_FILE"
-        || upper == "CREDENTIALS_DIRECTORY"
-        || upper.starts_with("IRIS_INFER__")
-}
-
-/// 拼 stdio 子进程命令：`env_clear` 后只放最小白名单与显式允许的 MCP 环境变量。
-fn stdio_command(config: &McpConfig) -> Result<tokio::process::Command, McpError> {
-    if config.command.trim().is_empty() {
-        return Err(McpError::Config("stdio 模式需要 command".to_string()));
-    }
-    for key in config.env.keys() {
-        if forbidden_child_env(key) {
-            return Err(McpError::Config(format!(
-                "stdio MCP 子进程不接受环境变量 {key}（凭据与加载器变量不传给子进程）"
-            )));
-        }
-    }
-
-    let mut command = tokio::process::Command::new(&config.command);
-    command.args(&config.args);
-    if let Some(cwd) = &config.cwd {
-        command.current_dir(cwd);
-    }
-    // 不继承 infer 的环境：provider 凭据目录与 IRIS_INFER__* 都不能漏给子进程。
-    command.env_clear();
-    for key in MINIMAL_CHILD_ENV {
-        if let Some(value) = std::env::var_os(key) {
-            command.env(key, value);
-        }
-    }
-    for (key, value) in &config.env {
-        command.env(key, value);
-    }
-    Ok(command)
-}
-
-/// stdio：起子进程当传输。
-fn stdio_transport(config: &McpConfig, name: &str) -> Result<TokioChildProcess, McpError> {
-    let command = stdio_command(config)?;
-    TokioChildProcess::new(command).map_err(|error| McpError::Spawn {
-        server: name.to_string(),
-        message: error.to_string(),
-    })
-}
-
-/// HTTP 客户端：不跟随重定向。
+/// HTTP 客户端：不跟随重定向；配置了 `socket` 时走该 Unix 域套接字。
 ///
-/// 跨 origin 重定向会把 Authorization 等敏感头带到别的主机；同 origin 重定向也
-/// 可能跳出调用方（infer）的 URL 白名单。直接拿原响应，让上层按失败处理。
-fn http_client() -> Result<reqwest::Client, McpError> {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
+/// 跨 origin 重定向会把 Authorization 等敏感头带到别的主机；直接拿原响应，
+/// 让上层按失败处理。
+fn http_client(config: &McpConfig) -> Result<reqwest::Client, McpError> {
+    let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+    if let Some(socket) = config
+        .socket
+        .as_deref()
+        .map(str::trim)
+        .filter(|socket| !socket.is_empty())
+    {
+        let socket = crate::config::expand_home(socket);
+        builder = builder.unix_socket(socket);
+    }
+    builder
         .build()
         .map_err(|error| McpError::HttpClient(error.to_string()))
 }
@@ -454,18 +389,30 @@ fn http_config(config: &McpConfig) -> Result<StreamableHttpClientTransportConfig
         .url
         .as_deref()
         .filter(|url| !url.trim().is_empty())
-        .ok_or_else(|| McpError::Config("http 模式需要 url".to_string()))?;
+        .ok_or_else(|| McpError::Config("HTTP MCP 需要 url".to_string()))?;
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err(McpError::Config(format!(
+            "HTTP MCP 的 url 必须是 http:// 或 https:// 开头: {url}"
+        )));
+    }
 
     let mut transport = StreamableHttpClientTransportConfig::with_uri(url);
-    if let Some(authorization) = &config.authorization {
-        transport.auth_header = Some(authorization.clone());
-    }
     for (name, value) in &config.headers {
         let header = HeaderName::from_bytes(name.as_bytes())
             .map_err(|error| McpError::Config(format!("请求头名不合法 {name}: {error}")))?;
         let value = HeaderValue::from_str(value)
             .map_err(|error| McpError::Config(format!("请求头值不合法 {name}: {error}")))?;
         transport.custom_headers.insert(header, value);
+    }
+    if let Some(authorization) = &config.authorization {
+        // 原样写 Authorization 头；不走 rmcp 的 bearer_auth，避免把调用方已经写好的
+        // `Bearer xxx` 变成 `Bearer Bearer xxx`。
+        let value = HeaderValue::from_str(authorization)
+            .map_err(|error| McpError::Config(format!("authorization 值不合法: {error}")))?;
+        transport.custom_headers.insert(
+            HeaderName::from_static("authorization"),
+            value,
+        );
     }
 
     Ok(transport)
@@ -489,70 +436,6 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn stdio_子进程不继承凭据与加载器环境() {
-        // 找一个父进程里有、但不在白名单里的环境变量，证明子进程确实拿不到它。
-        let sentinel = std::env::vars_os().find_map(|(key, _)| {
-            let key = key.into_string().ok()?;
-            if key == "PATH" || key == "HOME" {
-                return None;
-            }
-            let valid = !key.is_empty()
-                && key
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
-            valid.then_some(key)
-        });
-        let script = match &sentinel {
-            Some(key) => format!(
-                "printf '%s' \"${{{key}-unset}}|${{ALLOWED-unset}}|${{PATH:+has-path}}|${{CREDENTIALS_DIRECTORY-unset}}\""
-            ),
-            None => {
-                "printf '%s' \"${ALLOWED-unset}|${PATH:+has-path}|${CREDENTIALS_DIRECTORY-unset}\""
-                    .to_string()
-            }
-        };
-        let config = McpConfig {
-            command: "/bin/sh".to_string(),
-            args: vec!["-c".to_string(), script],
-            env: HashMap::from([("ALLOWED".to_string(), "from-config".to_string())]),
-            ..McpConfig::default()
-        };
-        let output = stdio_command(&config)
-            .expect("构造命令")
-            .output()
-            .await
-            .expect("跑子进程");
-        assert!(output.status.success(), "子进程退出异常: {output:?}");
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let prefix = if sentinel.is_some() { "unset|" } else { "" };
-        assert_eq!(
-            stdout,
-            format!("{prefix}from-config|has-path|unset"),
-            "子进程只该看到白名单与显式允许的环境变量"
-        );
-    }
-
-    #[test]
-    fn 拒绝把凭据与加载器变量传给_stdio_子进程() {
-        for key in [
-            "LD_PRELOAD",
-            "LD_LIBRARY_PATH",
-            "IRIS_API_KEY_FILE",
-            "CREDENTIALS_DIRECTORY",
-            "IRIS_INFER__LISTEN",
-        ] {
-            let config = McpConfig {
-                command: "/bin/sh".to_string(),
-                env: HashMap::from([(key.to_string(), "x".to_string())]),
-                ..McpConfig::default()
-            };
-            let error = stdio_command(&config).expect_err("应拒绝敏感环境变量");
-            let message = error.to_string();
-            assert!(message.contains(key), "错误要指出变量名: {message}");
-        }
-    }
-
-    #[tokio::test]
     async fn http_客户端不跟随重定向也不把鉴权头带给跳转目标() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -573,7 +456,7 @@ mod tests {
             request
         });
 
-        let response = http_client()
+        let response = http_client(&McpConfig::default())
             .unwrap()
             .get(format!("http://{origin_addr}/mcp"))
             .header("authorization", "Bearer test-secret")
@@ -819,19 +702,25 @@ mod tests {
     }
 
     #[test]
-    fn 解析传输配置() {
+    fn 解析_http_配置并拒绝_stdio() {
         // 单个对象、数组、带 servers 的包装都能读。
-        let one = McpConfig::list(r#"{"name":"a","command":"npx"}"#).unwrap();
+        let one = McpConfig::list(r#"{"name":"a","url":"http://localhost/mcp"}"#).unwrap();
         assert_eq!(one.len(), 1);
         assert_eq!(one[0].name, "a");
 
-        let many = McpConfig::list(r#"[{"name":"a"},{"name":"b"}]"#).unwrap();
+        let many = McpConfig::list(
+            r#"[{"name":"a","url":"http://localhost/a"},{"name":"b","url":"http://localhost/b","socket":"/tmp/mcp.sock"}]"#,
+        )
+        .unwrap();
         assert_eq!(many.len(), 2);
+        assert_eq!(many[1].socket.as_deref(), Some("/tmp/mcp.sock"));
 
-        let wrapped = McpConfig::list(r#"{"servers":[{"name":"c"}]}"#).unwrap();
+        let wrapped = McpConfig::list(
+            r#"{"servers":[{"name":"c","url":"http://localhost/c"}]}"#,
+        )
+        .unwrap();
         assert_eq!(wrapped[0].name, "c");
 
-        // http 传输带 url、授权与额外请求头；没有 url 就是 stdio。
         let configs = McpConfig::list(
             r#"[{"name":"remote","transport":"http","url":"https://example.com/mcp",
                  "authorization":"Bearer token",
@@ -846,7 +735,37 @@ mod tests {
             Some("abc")
         );
 
-        let stdio = McpConfig::list(r#"{"command":"npx"}"#).unwrap();
-        assert!(!stdio[0].is_http());
+        // 旧的 stdio 配置被明确拒绝。
+        for text in [
+            r#"{"name":"a","command":"npx"}"#,
+            r#"{"name":"a","transport":"stdio","command":"npx"}"#,
+        ] {
+            let error = McpConfig::list(text).expect_err("stdio 配置应被拒绝");
+            let message = error.to_string();
+            assert!(
+                message.contains("command") || message.contains("stdio") || message.contains("unknown"),
+                "错误应指出不支持的字段/传输: {message}"
+            );
+        }
     }
+
+    #[tokio::test]
+    async fn http_配置拒绝空_url_并支持_uds_路径解析() {
+        let config = McpConfig::default();
+        let error = http_config(&config).expect_err("缺少 url 应报错");
+        assert!(error.to_string().contains("url"));
+        let config = McpConfig {
+            url: Some("http://localhost/mcp".to_string()),
+            socket: Some("/tmp/nonexistent-mcp.sock".to_string()),
+            ..McpConfig::default()
+        };
+        let client = http_client(&config).expect("UDS 客户端应能构造");
+        drop(client);
+        let config = McpConfig {
+            url: Some("ftp://example.com".to_string()),
+            ..McpConfig::default()
+        };
+        assert!(http_config(&config).is_err());
+    }
+
 }

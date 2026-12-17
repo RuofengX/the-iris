@@ -92,11 +92,15 @@ fn error_json(error: &ToolExecutionError) -> Value {
 }
 
 async fn connect(env: &[(String, String)], args: &[&str]) -> McpServer {
+    let _ = args;
+    let socket = env
+        .iter()
+        .find(|(key, _)| key == "IRIS_KHALA__SOCKET")
+        .map(|(_, value)| value.clone());
     let mcp_config = McpConfig {
         name: "khala".to_string(),
-        command: env!("CARGO_BIN_EXE_khala").to_string(),
-        args: args.iter().map(|arg| arg.to_string()).collect(),
-        env: env.iter().cloned().collect(),
+        url: Some("http://localhost/mcp".to_string()),
+        socket,
         ..McpConfig::default()
     };
     tokio::time::timeout(Duration::from_secs(10), McpServer::connect(mcp_config))

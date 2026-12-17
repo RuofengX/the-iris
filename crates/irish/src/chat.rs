@@ -242,7 +242,7 @@ fn metadata_for(mcps: &[McpConfig]) -> Option<HashMap<String, serde_json::Value>
     Some(metadata)
 }
 
-/// 单冒号沙盒的 boxes MCP 配置；套接字不存在时明确报错，不静默降级。
+/// 单冒号沙盒的 boxes HTTP MCP 配置；套接字不存在时明确报错，不静默降级。
 pub fn sandbox_mcp(boxes: &Boxes) -> Result<McpConfig, ChatError> {
     let socket = boxes.socket_path();
     if !socket.exists() {
@@ -251,41 +251,25 @@ pub fn sandbox_mcp(boxes: &Boxes) -> Result<McpConfig, ChatError> {
             socket.display()
         )));
     }
-    let mut env = HashMap::new();
-    env.insert(
-        "IRIS_BOXES__SOCKET_PATH".to_string(),
-        socket.to_string_lossy().into_owned(),
-    );
+    let tenant = boxes.tenant.trim();
     Ok(McpConfig {
         name: "boxes".to_string(),
-        transport: core::tool::mcp::Transport::Stdio,
-        command: boxes.command.trim().to_string(),
-        args: vec![
-            "mcp".to_string(),
-            "--tenant".to_string(),
-            boxes.tenant.trim().to_string(),
-        ],
-        env,
+        transport: core::tool::mcp::Transport::Http,
+        url: Some(format!("http://localhost/tenants/{tenant}/mcp")),
+        socket: Some(socket.to_string_lossy().into_owned()),
         prefix_tools: false,
         ..McpConfig::default()
     })
 }
 
-/// 双冒号本机的 irish MCP 配置：通过 `irish mcp --socket <路径>` 代理到本机服务。
+/// 双冒号本机的 irish HTTP MCP 配置：infer 直接连本机服务在随机 UDS 上开的
+/// streamable HTTP 端点。
 pub fn local_mcp(socket: &Path) -> Result<McpConfig, ChatError> {
-    let command = std::env::current_exe()
-        .map_err(|error| ChatError::McpSetup(format!("找不到 irish 可执行文件：{error}")))?
-        .to_string_lossy()
-        .into_owned();
     Ok(McpConfig {
         name: "irish".to_string(),
-        transport: core::tool::mcp::Transport::Stdio,
-        command,
-        args: vec![
-            "mcp".to_string(),
-            "--socket".to_string(),
-            socket.to_string_lossy().into_owned(),
-        ],
+        transport: core::tool::mcp::Transport::Http,
+        url: Some("http://localhost/mcp".to_string()),
+        socket: Some(socket.to_string_lossy().into_owned()),
         prefix_tools: false,
         ..McpConfig::default()
     })

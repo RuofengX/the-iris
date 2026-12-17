@@ -12,7 +12,7 @@ rig-reqwest.workspace = true
 rig-memory.workspace = true
 rig-sqlite.workspace = true
 rig-rmcp.workspace = true
-rmcp = { workspace = true, features = ["server", "transport-async-rw", "transport-io"] }
+rmcp = { workspace = true, features = ["server", "transport-async-rw", "transport-io", "transport-streamable-http-server"] }
 http.workspace = true
 serde.workspace = true
 serde_json.workspace = true
