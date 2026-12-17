@@ -1,0 +1,22 @@
+[package]
+name = "e2e"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+a2a-lf.workspace = true
+axum.workspace = true
+core = { path = "../core" }
+infer = { path = "../infer" }
+irish = { path = "../irish" }
+khala = { path = "../khala" }
+# 推理模型用 rig 自带的脚本化 mock（`test-utils`），不自己造模型类型。
+rig-core = { workspace = true, features = ["test-utils"] }
+serde_json.workspace = true
+skill = { path = "../skill" }
+tokio.workspace = true
+
+[dev-dependencies]
+# 对外 HTTP 入口的真实 TCP 调用。
+reqwest.workspace = true

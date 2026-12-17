@@ -29,6 +29,7 @@ irisOS 用 systemd 把各进程编排在一起：每个 crate 一个进程、一
 | 仓库路径 | 镜像内路径 | 说明 |
 | --- | --- | --- |
 | `irisos/Containerfile` | - | Fedora bootc 45 派生镜像定义；构建上下文为 `irisos/` |
+| `irisos/vm-verify/*` | -（宿主机运行，不进镜像） | 纯 qemu 本机验证机工具链（stage/serve/launch/run 与 cloud-init 模板），见 §12 与 [`irisos/vm-verify/README.md`](vm-verify/README.md) |
 | `irisos/dist/*`（构建时生成，不入库） | `/usr/bin/{irish,khala,infer,skill,boxes}` | 五个服务/工具二进制 |
 | `irisos/systemd/system/iris-infer.service` | `/usr/lib/systemd/system/iris-infer.service` | 系统服务；唯一持有 provider API key |
 | `irisos/systemd/user/iris-skill.service` | `/usr/lib/systemd/user/iris-skill.service` | 用户服务（`systemd --user`） |
@@ -79,7 +80,7 @@ cp irisos.example.toml irisos.toml
 ```
 
 - 构建镜像时，`.agents/skills/irisos-build`（或手动 `irisos/render-config.py --config irisos.toml --strip-secrets irisos/dist/irisos.toml`）会校验它并生成**不含 `api_key`** 的副本，Containerfile 把这个副本装进 `/usr/libexec/irisos/irisos.toml`。
-- 本地测试 VM：本地脚本（`irisos/dist/vm/boot.sh`，不入库）读取 `provider.api_key` 写成 `vm-api-key.txt`，同时把剥离 `api_key` 的 `vm-config.toml` 送进 VM；VM 里的 `provision.sh --config-file /root/irisos.toml` 先安装无密钥副本，再渲染所有 systemd drop-in，并用 `systemd-creds encrypt` 注入 key。
+- 本地测试 VM（纯 qemu 验证机）：`irisos/vm-verify/launch.sh` 把剥离 `api_key` 的 `vm-config.toml`、由 `VM_API_KEY_FILE` 指定的真实 key 文件（写成 `vm-api-key.txt`）与随机 HTTP token 经宿主 `serve.py` 送进 VM（均不入库）；VM 里的 `provision.sh --config-file /root/irisos.toml` 先安装无密钥副本，再渲染所有 systemd drop-in，并用 `systemd-creds encrypt` 注入 key。完整步骤见 [`irisos/vm-verify/README.md`](vm-verify/README.md) 与 §12。
 - 没有 `irisos.toml` 时 `provision.sh` 退回单元内置默认配置；镜像构建则在 `COPY dist/irisos.toml` 这一步要求先由构建 skill 生成。密钥不进 git、镜像、staging 包或二进制。
 
 **glibc/架构风险**：nix devShell 产出的动态链接二进制使用 nix 的 glibc/动态库，可能无法在 Fedora bootc 45 上运行。`Containerfile` 在改解释器的同一个 `RUN` 里临时 `dnf install patchelf`，按构建容器架构（`uname -m`）把五个二进制的解释器与 RPATH 改回系统路径（x86_64 用 `/lib64/ld-linux-x86-64.so.2`，aarch64 用 `/lib64/ld-linux-aarch64.so.1`，其他架构构建直接报错；RPATH 统一 `/lib64:/usr/lib64`），然后立即 `dnf remove -y patchelf` 并清理缓存，最终镜像不包含 patchelf（2026-12-16 在 Fedora 45 容器里验证 x86_64 可运行）。
@@ -285,15 +286,16 @@ sudo systemctl restart iris-infer.service
 
 | 检查项 | 命令 | 期望 |
 | --- | --- | --- |
+| 验证机（可选） | 在仓库根依次跑 `irisos/vm-verify/stage.sh`、`serve.py`、`launch.sh`，看 `irisos/dist/report.log` | 报告逐条 `PASS:`，末行 `=== ALL DONE ===`（见 §12） |
 | bootc 状态 | `bootc status`（或 `bootc status --format=json`） | 当前部署与镜像来源正常；升级/回滚后可看到对应部署 |
 | 主用户与 shell | `getent passwd iris iris-admin root` | `iris` 与 `root` 的 shell 均为 `/usr/bin/irish`；`iris-admin` 为 `/bin/bash` |
 | 合法 shell | `grep -x /usr/bin/irish /etc/shells` | 输出 `/usr/bin/irish` |
 | SELinux 标签 | `ls -lZ /usr/bin/irish /etc/shells /usr/lib/systemd/system/iris-infer.service` | `/usr/bin/irish` 为可执行文件标签（如 `bin_t`）；未被错误标成 `default_t` |
 | linger | `loginctl show-user iris -p Linger` | `Linger=yes` |
-| infer 服务 | `systemctl status iris-infer.service --no-pager`、`systemctl is-enabled iris-infer.service` | enabled 且 active（密钥与模型配置就绪后；libvirt VM 验证里为 active） |
+| infer 服务 | `systemctl status iris-infer.service --no-pager`、`systemctl is-enabled iris-infer.service` | enabled 且 active（密钥与模型配置就绪后；验证机里为 active） |
 | infer 日志 | `journalctl -u iris-infer.service -b --no-pager` | 无启动失败；密钥不被打印 |
 | 凭证权限 | `ls -ld /var/lib/iris /var/lib/iris/credstore; ls -l /var/lib/iris/credstore/iris-infer-api-key` | 目录 0755/0700 root:root；密文 0600 root:root；credstore 下只有 `iris-infer-api-key`，没有客户端 token 密文 |
-| 用户服务 | `runuser -u iris -- env XDG_RUNTIME_DIR=/run/user/$(id -u iris) systemctl --user status podman.socket iris-skill.service iris-khala.service iris-boxes.service --no-pager` | `podman.socket` 与三个用户服务均 active（libvirt VM 验证里均 active） |
+| 用户服务 | `runuser -u iris -- env XDG_RUNTIME_DIR=/run/user/$(id -u iris) systemctl --user status podman.socket iris-skill.service iris-khala.service iris-boxes.service --no-pager` | `podman.socket` 与三个用户服务均 active（验证机里均 active） |
 | 跨 UID 通道 | `ls -ld /run/iris/sockets; ls -l /run/iris/sockets; getent group iris-services; id iris-infer` | `/run/iris/sockets` 存在且属组 `iris-services`；`infer.sock`/`boxes.sock`/`skill.sock`/`khala.sock` 都在、权限 0660 属组 `iris-services`；`iris` 与 `iris-infer` 都在该组 |
 | 本机 A2A（无需 token） | `runuser -u iris -- irish -p '你好'`（默认走 `:` 沙盒智能体；本机用 `irish -p --local '你好'`）、`ls -l /run/iris/sockets/infer.sock` | 不用任何 token 就返回模型回答；`infer.sock` 为 `srw-rw----` |
 | 用户日志 | `runuser -u iris -- env XDG_RUNTIME_DIR=/run/user/$(id -u iris) journalctl --user -u iris-khala.service -b --no-pager` | 无启动失败 |
@@ -309,7 +311,7 @@ sudo systemctl restart iris-infer.service
 说明：
 
 - 本机 A2A 只走 UDS（`/run/iris/sockets/infer.sock`，免鉴权、无 token；对外 HTTP 默认关闭）；`irisos.toml` 渲染各服务配置，旧的 `/etc/iris/*.env`、`/etc/profile.d/iris-a2a.sh` 与 `iris-infer-client-iris` 不再生成（重跑 provision 时删除）。
-- 各服务已实现，且相关链路已在 Fedora Cloud 45 的 libvirt VM（非 bootc 镜像）里验证过；上表涉及 bootc 启动、SSH 交互、UDS 权限与 uid 认证、SELinux、`podman.socket` 与 boxes 沙箱的项需上机复核。`sftp`/`scp` 仍需上机实测。
+- 各服务已实现，且相关链路已在 Fedora Cloud 45 的纯 qemu 验证机（非 bootc 镜像，见 §12）里验证过；上表涉及 bootc 启动、SSH 交互、UDS 权限与 uid 认证、SELinux、`podman.socket` 与 boxes 沙箱的项需上机复核。`sftp`/`scp` 仍需上机实测。
 
 ## 9. 与各服务的对接约定
 
@@ -370,10 +372,10 @@ sudo systemctl restart iris-infer.service
 
 | 项 | 影响 | 现状/后续 |
 | --- | --- | --- |
-| 服务已实现，bootc 镜像未启动验证 | 在 Fedora Cloud 45 的 libvirt VM（非 bootc 镜像）里验证过 provision、四个服务 active、agent-card 与真实模型端点下的 A2A 推理；bootc 镜像本身未启动验证 | 代码已落地并有单测；配置由 `irisos.toml` 渲染到 `10-config.conf`（无 `irisos.toml` 时退回单元默值与 boxes 的 `10-tenants.conf`），`provision.sh` 只写 provider API key 密文、`10-user-manager.conf` 与用户级 drop-in |
-| `irish` 登录 shell 场景未在 bootc 主机验证 | getty/sshd、scp/sftp、脚本、非 TTY 需上机实测 | 已 shell 化（brush）：普通命令直接执行，行首 `:`/`::` 走 A2A 聊天；libvirt VM 验证过 `irish -c` 与 `irish -p '你好'` |
+| 服务已实现，bootc 镜像未启动验证 | 在 Fedora Cloud 45 的纯 qemu 验证机（非 bootc 镜像，见 §12）里验证过 provision、四个服务 active、agent-card 与真实模型端点下的 A2A 推理；bootc 镜像本身未启动验证 | 代码已落地并有单测；配置由 `irisos.toml` 渲染到 `10-config.conf`（无 `irisos.toml` 时退回单元默值与 boxes 的 `10-tenants.conf`），`provision.sh` 只写 provider API key 密文、`10-user-manager.conf` 与用户级 drop-in |
+| `irish` 登录 shell 场景未在 bootc 主机验证 | getty/sshd、scp/sftp、脚本、非 TTY 需上机实测 | 已 shell 化（brush）：普通命令直接执行，行首 `:`/`::` 走 A2A 聊天；纯 qemu 验证机验证过 `irish -c` 与 `irish -p '你好'` |
 | 凭证读取已实现 | `Provider::api_key` 按 `api_key_file` → `IRIS_API_KEY_FILE` → `$CREDENTIALS_DIRECTORY/iris-infer-api-key` → `api_key_env` 顺序找密钥 | 已实现并有单测；infer 从 `IRIS_API_KEY_FILE` / `$CREDENTIALS_DIRECTORY/iris-infer-api-key` 读密钥 |
-| `khala` 已改为 A2A 交给 infer | 图存储改 SQLite 三库；只需 `IRIS_KHALA__A2A__SOCKET` 走 UDS（无 token） | 已实现并有单测；libvirt VM 用真实模型端点跑过 A2A 链路 |
+| `khala` 已改为 A2A 交给 infer | 图存储改 SQLite 三库；只需 `IRIS_KHALA__A2A__SOCKET` 走 UDS（无 token） | 已实现并有单测；纯 qemu 验证机用真实模型端点跑过 A2A 链路 |
 | `iris-infer` 系统服务与用户级 MCP 端点互通 | `ProtectHome=yes` 隐藏 `/home`、`/root`、`/run/user`，infer 读不到用户家目录与 `$XDG_RUNTIME_DIR` 下的 socket | 已建跨 UID 通道：共享组 `iris-services` + `/run/iris/sockets`（3775 setgid+sticky），各服务单元配 `SOCKET_DIR` 等路径（套接字权限固定 0660、属组由 setgid 目录继承，见 §4.2）；infer 的本机 A2A 入口 `infer.sock` 也在同一目录；工具由调用者在请求 metadata 的 `iris.mcp` 里按请求提供（irish 每轮按引导符给 `boxes` 或当前 shell MCP），智能体配置不挂固定 MCP |
 | `/etc/passwd` 与 rollback | 人类用户在 provisioning 创建于 `/etc/passwd`；rollback 可能回退 `/etc` 改动（shell、用户、`/etc/shells`、两个 drop-in 目录 `/etc/systemd/system/iris-infer.service.d/` 与 `/etc/systemd/user/iris-boxes.service.d/`） | `/var` 中的密钥和 linger 不受影响；升级/回滚后重跑 `provision.sh` 并核对。不要在镜像里创建人类用户 |
 | 单元配置与升级覆盖 | bootc 升级会原子更新 `/usr` 里的单元文件，直接改过的 `Environment=` 会被新镜像的默认值覆盖 | 机器本地改配置用 `systemctl edit` / `systemctl --user edit` 写 drop-in（在 `/etc` 下，不受 `/usr` 更新覆盖）；升级后核对 `systemctl cat` |
@@ -393,7 +395,7 @@ sudo systemctl restart iris-infer.service
 
 - 配置来源：仓库根 `irisos.toml`（gitignore）由 `irisos/render-config.py` 校验并渲染为 `/etc/systemd/.../10-config.conf` 与 `/etc/profile.d/60-iris-irish.sh`；镜像里烘焙的是剥离 `api_key` 的副本；没有内核启动参数。渲染器校验租户 id（ASCII 字母数字、`_`、`-`，首字符字母数字，拒 `.`/`/`/空白）、uid 范围（0..=4294967295）、命名 provider 名字（`[a-z0-9_-]+`，无 `__`）、拒绝 `providers.*.api_key` 与 `default_mcp` 的 `authorization`/`headers`；省略 `[boxes.tenants]` 时注入默认租户；空环境变量时删除对应 drop-in/profile。
 - 单元变量对表（本次重跑）：单元与 drop-in 里的 `IRIS_*__*` 以 `docs/design/config.md` 为变量表；infer 的本机 UDS 入口免鉴权，对外 HTTP 入口默认关闭（`IRIS_INFER__HTTP__LISTEN` 为空），不再有 `CLIENTS`/`MCP_COMMANDS`/`MCP_URLS`/`TASK_MCP_COMMANDS` 这类调用方侧配置；各模块不再有 `SOCKET_MODE`/`SOCKET_GROUP`/`NODE_SOCKET_MODE`/`NODE_SOCKET_GROUP` 这类可调项。
-- shell（本次重跑）：`bash -n irisos/provision.sh` 通过。渲染器与部署文件静态检查见 `python3 -m unittest discover -s irisos/tests -v`（27 项：`test_render_config.py` 21 项 + `test_deploy_files.py` 6 项）。
+- shell（本次重跑）：`bash -n irisos/provision.sh` 与 `bash -n irisos/vm-verify/{stage,launch,run}.sh` 通过。渲染器、部署文件与验证机脚本静态检查见 `python3 -m unittest discover -s irisos/tests -v`（37 项：`test_render_config.py` 21 项 + `test_deploy_files.py` 6 项 + `test_vm_verify.py` 10 项）。
 - systemd unit：四单元里的 JSON（`IRIS_INFER__AGENTS`）与渲染出的 `10-config.conf` 由渲染器测试覆盖；`iris-khala.service` 补上了 `IRIS_KHALA__SOCKET` 默认值；`iris-infer.service` 去掉未使用的 `RuntimeDirectory=` 并补充加固项。
 - sysusers（本次重跑）：在临时 root 中用 `systemd-sysusers --root=<temp>` 应用 `irisos/sysusers/iris.conf`，退出码 0，创建 `iris-services` 组（验证环境 GID 999）与 `iris-infer` 用户/组（UID/GID 998，home `/var/lib/iris-infer`，`iris-services` 成员包含 `iris-infer`）。
 - tmpfiles：`irisos/tmpfiles/iris.conf` 由 `systemd-tmpfiles` 解析并创建 `/var/lib/iris`（0755）与 `/var/lib/iris/credstore`（0700）；`/run/iris/sockets` 行改为 `d /run/iris/sockets 3775 root iris-services -`（setgid + sticky），与 `provision.sh` 对齐：套接字由 `iris` / `iris-infer` 在该目录里自己创建，0755 时绑不上，setgid 让新建套接字属组为 `iris-services`，sticky 阻止同组进程删除/顶替别人的套接字。原来的 `/run/iris/sockets/khala-nodes` 行（属主 `iris`，镜像里不存在）已删除，改由 `provision.sh` 的 `ensure_khala_node_socket_dir` 创建。本次环境仍无 `systemd-tmpfiles`，未用工具复核，待上机用 `ls -ld /run/iris/sockets /run/iris/sockets/khala-nodes` 复核。
@@ -407,7 +409,38 @@ sudo systemctl restart iris-infer.service
 - 没有验证 rootless Podman 的 boxes 沙箱、SELinux、SSH 交互/scp/sftp，以及 `khala`/`irish` 与本机 UDS 链路的运行期权限组合。
 - 没有在 bootc 主机的 glibc 与 aarch64 上验证 `irisos/dist/` 的二进制（只在 Fedora 45 x86_64 容器里验证过 patchelf 后能跑）。
 
-## 12. 参考
+## 12. 本机端到端验证：纯 qemu 验证机
+
+本仓库自带 `irisos/vm-verify/`，用纯 `qemu-system-x86_64`（叠加盘 + cloud-init NoCloud + qemu user 网络，不经过 libvirt）起一台临时 Fedora Cloud 45 验证机，自动跑 provision 与端到端断言。完整步骤、环境变量与逐项说明见 [`irisos/vm-verify/README.md`](vm-verify/README.md)。
+
+它验证什么：
+
+- staging 包解包后 `provision.sh` 返回 0（`PROVISION_RC=0`）；`/etc/irisos/irisos.toml` 为 0600 且不含 `api_key`；
+- `/run/iris/sockets` 为 3775（setgid+sticky）、属组 `iris-services`，四个套接字属组与 0660；
+- 系统服务 `iris-infer`、用户级 `podman.socket` 与 `iris-skill`/`iris-khala`/`iris-boxes` 均 active；
+- UDS 入口的 `/healthz`、根 agent-card、A2A；对外 HTTP 的 401 鉴权、Bearer token、`/cards` 增删改查（200/201/204/400/409）、卡片更新同步到 A2A agent-card、重启后卡片持久化；
+- `irish -c` 与 `irish -p`、`sshd` active。
+
+它不做什么：
+
+- 不验证 bootc 镜像本身的启动/升级/回滚（验证机是 Fedora Cloud 45 + cloud-init，不是 bootc 镜像）；不替代真实 Podman 沙箱、SELinux、SSH 交互与 scp/sftp 测试；
+- 模型调用可能因测试占位 key 或上游不可达失败，这类项在报告里标为 `INFO` 而不是 `FAIL`。
+
+快速用法（完整参数见工具链自己的 README）：
+
+```sh
+bash irisos/vm-verify/stage.sh
+python3 irisos/vm-verify/serve.py --port 8001 --report irisos/dist/report.log
+# 另开一个终端：
+bash irisos/vm-verify/launch.sh
+tail -f irisos/dist/report.log
+# 收尾：
+kill "$(cat irisos/dist/vm-verify/qemu.pid)"
+```
+
+注意：**不要用 libvirt session 域**（`qemu:///session`）来跑验证机。libvirt session 域会与用户正在使用的虚拟机共用同一个 `virtqemud`，空闲超时会停掉该会话下的所有域（包括正在使用的 Windows 虚拟机）。`irisos/vm-verify/launch.sh` 只用纯 `qemu-system-x86_64`，不依赖 libvirt，也不碰已有 libvirt 域；端口 `VM_SSH_PORT`/`VM_HTTP_PORT`/`VM_SERVE_PORT` 等都能用环境变量改。
+
+## 13. 参考
 
 - 决策记录：`docs/research/overview.md`
 - irisOS 调研与风险：`docs/research/irisos.md`

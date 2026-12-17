@@ -7,19 +7,21 @@ the-iris 项目的 Rust 工作区：以上下文为中心的 agent 基础件，�
 ```text
 crates/
   core/    公用抽象：Context、Inference、TextStore、工具与 MCP 客户端、A2A 卡片工具、模型构造
-  infer/   A2A 推理服务：单进程多智能体（/agents/<id>/jsonrpc），会话落 rig-sqlite；独占模型密钥
+  infer/   A2A 推理服务：单进程多智能体，每张卡片同时提供 JSON-RPC（/agents/<id>/jsonrpc）与官方 HTTP+JSON/REST（/agents/<id>/rest），会话落 rig-sqlite、卡片落 cards_db（可经对外 HTTP 的 /cards 增删改查）；独占模型密钥
   irish/   人机对话：brush 交互 shell，普通命令本地执行，AI 聊天走 A2A 调 infer
   khala/   图推理框架：SQLite 三库（图/经验/方法）、秘密图 id、读/写/节点三套 MCP 端点，节点经 A2A 交 infer
-  skill/   技能库 MCP 服务端：聚合常见 skills 目录，底层 SQLite 索引
-  boxes/   rootless Podman 沙盒 MCP 服务（原 agentbox）
+  skill/   技能库 MCP 服务端：聚合常见 skills 目录，底层 SQLite 索引；读/写/dangerous 三端点按配置绑定
+  boxes/   rootless Podman 沙盒 MCP 服务（原 toolbox）
 ```
 
-- 各服务都依赖 `core`（公用配置解析、安全文件、MCP 客户端与模型构造）；`skill` 与 `boxes` 另外直接用 `rmcp` 提供自己的 MCP 服务端。
-  `irish` 与 `khala` 互不依赖。
+- 各服务都依赖 `core`（公用配置解析、安全文件、MCP 客户端与模型构造）；提供本机 MCP
+  服务的 `skill`、`boxes`、`khala` 与 `irish` 本机 shell 都直接基于 `rmcp` 的
+  Streamable HTTP 服务端。`irish` 与 `khala` 互不依赖。
 - `irish` 是交互 shell，AI 聊天经 A2A 调 `infer`，不持有模型密钥；节点推理也由
-  `khala` 经 A2A 交给 `infer`。`infer` 是纯推理服务：智能体配置不挂固定 MCP，
-  工具由调用者在 A2A 请求 metadata 的 `iris.mcp`（`McpConfig` JSON 数组）里按
-  请求提供 HTTP MCP 服务（例如 `{"name":"boxes","url":"http://localhost/tenants/iris/mcp","socket":"/run/iris/sockets/boxes.sock"}`）；
+  `khala` 经 A2A 交给 `infer`。`infer` 是纯推理服务：全局 `IRIS_INFER__DEFAULT_MCP` 与每张
+  卡片自带的 `mcp` 在建卡时加载（卡片 `mcp` 连接失败使建卡失败、`/cards` 返回 400），
+  工具也由调用者在 A2A 请求 metadata 的 `iris.mcp`（`McpConfig` JSON 数组）里按
+  请求追加 HTTP MCP 服务（例如 `{"name":"boxes","url":"http://localhost/tenants/iris/mcp","socket":"/run/iris/sockets/boxes.sock"}`）；
   `infer` 不设 MCP 白名单或形状限制，但只接受 HTTP MCP，不接受 stdio 子进程。
   `infer` 默认只监听本机 UDS、免鉴权；`IRIS_INFER__HTTP__LISTEN` 非空时另开对外 HTTP
   入口（默认关闭，除 `/healthz` 外要 Bearer token），卡片存在 SQLite 的 `cards_db` 里，
@@ -29,7 +31,12 @@ crates/
   各本机服务（boxes、skill、khala、irish 本机 shell）都在自己的 UDS 上提供 Streamable HTTP MCP。
 - 不设步数、回合数、深度、上下文窗口、token 预算、单任务超时之类硬上限，只做取消
   （`CancelTask`）。
-- 操作系统/裸金属层面的集成留给 the-iris OS 项目（见 [`irisos/README.md`](irisos/README.md)）。
+- 操作系统层集成在 `irisos/`：bootc 镜像定义（`Containerfile`，`BASE_IMAGE` 固定
+  digest）、四个 systemd 单元（`iris-infer` 系统服务加 `iris-boxes`/`iris-skill`/
+  `iris-khala` 用户单元）、首次启动的 `provision.sh`、把 `irisos.toml` 渲染成 drop-in
+  与 irish profile 脚本的 `render-config.py`，以及渲染器与部署文件的静态测试
+  （`python3 -m unittest discover -s irisos/tests`）。部署说明见
+  [`irisos/README.md`](irisos/README.md) 与 [`docs/guide/irisos.md`](docs/guide/irisos.md)。
 
 ## 配置
 
@@ -61,12 +68,19 @@ nix develop
 cargo build --locked
 cargo test --locked
 
+# irisOS 的配置渲染器与部署文件静态测试（不需要 VM；当前 27 项）
+python3 -m unittest discover -s irisos/tests -v
+
 cargo run -p infer --bin infer -- serve
 cargo run -p khala --bin khala -- serve
 cargo run -p irish --bin irish
 cargo run -p skill --bin skill -- serve
 cargo run -p boxes --bin boxes -- serve
 ```
+
+构建必须进 nix devShell（容器里没有 `cc`）。一键验证脚本见仓库（若已在当前工作
+树中，文件名是 `scripts/verify.sh` 与 `irisos/vm-verify`；未入仓时按上面的命令逐条
+跑，配置检查用 `irisos/render-config.py --check`）。
 
 ## 文档
 
@@ -75,7 +89,7 @@ cargo run -p boxes --bin boxes -- serve
 - [`docs/plan/final-state.md`](docs/plan/final-state.md)：终态目标（不拆简化版 v1）、已
 有与还差的能力、直接构建它需要的东西与验收方式。
 - [`docs/plan/khala.md`](docs/plan/khala.md)：多图守护进程与 MCP 接口计划（早期草案，文首有现状说明）。
-- [`docs/audit/current-version.md`](docs/audit/current-version.md)：当前版本审计（基线 35dd6ec）与修复记录。
+- [`docs/audit/current-version.md`](docs/audit/current-version.md)：当前版本审计（基线 35dd6ec）、两批修复记录与本机 qemu VM 冒烟结果。
 - [`docs/design/khala-concepts.md`](docs/design/khala-concepts.md)：从同名 khala 项目合并的概念（共享经验库）。
 - [`docs/design/config.md`](docs/design/config.md)：配置契约（环境变量命名、各进程的变量表、systemd 写法）。
 - [`.agents/skills/irisos-build/SKILL.md`](.agents/skills/irisos-build/SKILL.md)：用 `irisos.toml` 构建 irisOS 镜像的 skill（配置渲染、二进制与镜像打包）。

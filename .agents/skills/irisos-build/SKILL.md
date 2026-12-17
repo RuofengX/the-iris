@@ -23,13 +23,13 @@ description: 用仓库根的 irisos.toml 生成 systemd 配置并构建 irisOS b
 
    可选环境变量：
    - `TAG`：镜像标签，默认 `irisos:dev`。
-   - `BASE_IMAGE`：固定 digest 的 bootc 基础镜像；默认用 Containerfile 里的 tag。
-   - `IRISOS_SKIP_CARGO=1`：跳过 `cargo build --release`（复用已有产物）。
+   - `BASE_IMAGE`：固定 digest 的 bootc 基础镜像；默认用 Containerfile 里固定的 digest（非 `@sha256:` 形式会被构建期拒绝）。
+   - `IRISOS_SKIP_CARGO=1`：跳过 `cargo build --release --locked`（复用已有产物）。
    - `IRISOS_SKIP_PODMAN=1`：只生成配置、构建二进制与 staging 文件，不执行 `podman build`。
 
 2. 脚本会：
    - 校验 `irisos.toml` 并生成无密钥副本 `irisos/dist/irisos.toml`（经 `irisos/render-config.py --strip-secrets`）；
-   - 执行 `cargo build --release`，把 `irish`/`khala`/`infer`/`skill`/`boxes` 安装到 `irisos/dist/`；
+   - 执行 `cargo build --release --locked`，把 `irish`/`khala`/`infer`/`skill`/`boxes` 安装到 `irisos/dist/`；
    - 执行 `podman build -f irisos/Containerfile -t "$TAG" irisos/`。
 
 3. 镜像首次启动后，由管理员运行 provisioning 完成本机用户/系统服务创建与配置渲染：

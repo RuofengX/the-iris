@@ -3,16 +3,29 @@
 //! 卡片就是智能体定义，字段与 `IRIS_INFER__AGENTS` 的元素一致。定义落在 infer 自己
 //! 的 SQLite 库（`cards_db`）：启动时把配置里的智能体按 id 补种进去（库里已有的
 //! 保持原样），之后以库里的卡片为准。每张卡片一套独立的 `DefaultRequestHandler`
-//! 与 `InMemoryTaskStore`，路由由官方的 `jsonrpc_router` 与 `agent_card_router`
-//! 组成；这里只做按 id 的动态分发。
+//! 与 `InMemoryTaskStore`，路由由官方的 `jsonrpc_router`、`rest::rest_router` 与
+//! `agent_card_router` 组成；这里只做按 id 的动态分发。
+//!
+//! 每张卡片的 `mcp` 列表在建卡时连接：工具追加在所有卡片共享的 `default_mcp`
+//! 工具之后，与调用者按请求提供的 `iris.mcp` 一起交给执行器；工具名重复不在这里
+//! 静默取舍（由执行期的重名规则处理）。连接或列工具失败会让建卡失败：
+//! [`CardError::Invalid`]，对外 HTTP 的 `/cards` 返回 400。
+//!
+//! 卡片的 `supportedInterfaces` 保留 `JSONRPC` 在第 0 位（`<base>/agents/<id>/jsonrpc`），
+//! 追加 `HTTP+JSON` 在第 1 位（`<base>/agents/<id>/rest`，挂在同一单卡片路由的 `/rest`
+//! 下）。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use a2a::{AgentCapabilities, AgentCard, AgentInterface, AgentSkill, TRANSPORT_PROTOCOL_JSONRPC};
+use a2a::{
+    AgentCapabilities, AgentCard, AgentInterface, AgentSkill, TRANSPORT_PROTOCOL_HTTP_JSON,
+    TRANSPORT_PROTOCOL_JSONRPC,
+};
 use a2a_server::agent_card::agent_card_router;
 use a2a_server::jsonrpc::jsonrpc_router;
+use a2a_server::rest::rest_router;
 use a2a_server::{DefaultRequestHandler, InMemoryTaskStore, StaticAgentCard};
 use axum::Router;
 use rig_core::DynModel;
@@ -58,7 +71,7 @@ pub struct RegistryOptions {
     pub base: String,
     /// infer 本机 UDS 路径（自调用工具走它）。
     pub socket: PathBuf,
-    /// 所有卡片共用的默认工具（`default_mcp`）。
+    /// 所有卡片共用的默认工具（`default_mcp`）；建卡时再追加卡片自带的 `mcp` 工具。
     pub tools: Vec<DynamicTool>,
     /// 模型构造工厂。
     pub model: ModelFactory,
@@ -81,7 +94,7 @@ pub struct Registry {
 pub struct AgentEntry {
     spec: InferAgent,
     card: AgentCard,
-    /// `jsonrpc_router` + `agent_card_router` 组成的单智能体路由。
+    /// `jsonrpc_router`、`rest_router` 与 `agent_card_router` 组成的单智能体路由。
     router: Router,
 }
 
@@ -318,11 +331,26 @@ pub(crate) fn validate_agent_id(id: &str) -> Result<(), String> {
 }
 
 /// 按卡片定义构造运行期部件：模型、工具、系统提示词、执行器与单智能体路由。
+///
+/// 工具顺序：全局 `default_mcp` 工具在前，卡片自带的 `mcp` 工具按配置顺序跟在
+/// 后面（各 MCP 的 `prefix_tools` 照常生效）。卡片 `mcp` 连接或列工具失败直接让
+/// 建卡失败（[`CardError::Invalid`]），不静默降级成「没有工具」。
 async fn build_entry(registry: &Registry, spec: InferAgent) -> Result<AgentEntry, CardError> {
     let id = spec.id.clone();
     let card = build_card(&spec, &registry.base, &id);
     let model = (registry.model)(&spec.model).map_err(CardError::Invalid)?;
-    let tools = registry.tools.clone();
+    let mut tools = registry.tools.clone();
+    for mcp in &spec.mcp {
+        let prefix = mcp.prefix_tools;
+        let server = core::McpServer::connect(mcp.clone())
+            .await
+            .map_err(|error| CardError::Invalid(format!("卡片 mcp 连接失败: {error}")))?;
+        let extra = server
+            .tools(prefix)
+            .await
+            .map_err(|error| CardError::Invalid(format!("卡片 mcp 连接失败: {error}")))?;
+        tools.extend(extra);
+    }
 
     let mut self_tool = None;
     if spec.allow_self {
@@ -365,7 +393,8 @@ async fn build_entry(registry: &Registry, spec: InferAgent) -> Result<AgentEntry
             .with_capabilities(card.capabilities.clone()),
     );
     let router = Router::new()
-        .nest("/jsonrpc", jsonrpc_router(handler))
+        .nest("/jsonrpc", jsonrpc_router(Arc::clone(&handler)))
+        .nest("/rest", rest_router(handler))
         .merge(agent_card_router(Arc::new(StaticAgentCard::new(
             card.clone(),
         ))));
@@ -388,11 +417,15 @@ pub fn build_card(spec: &InferAgent, base: &str, id: &str) -> AgentCard {
         spec.version.clone()
     };
     let jsonrpc = format!("{base}/agents/{id}/jsonrpc");
+    let rest = format!("{base}/agents/{id}/rest");
     AgentCard {
         name: name.clone(),
         description: spec.description.clone(),
         version,
-        supported_interfaces: vec![AgentInterface::new(jsonrpc, TRANSPORT_PROTOCOL_JSONRPC)],
+        supported_interfaces: vec![
+            AgentInterface::new(jsonrpc, TRANSPORT_PROTOCOL_JSONRPC),
+            AgentInterface::new(rest, TRANSPORT_PROTOCOL_HTTP_JSON),
+        ],
         capabilities: AgentCapabilities {
             streaming: Some(true),
             ..Default::default()

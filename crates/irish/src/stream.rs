@@ -2,7 +2,9 @@
 //!
 //! `-p/--print` 与双冒号本机模式都不进 raw mode，模型文本直接写到 stdout；
 //! [`LineWriter`] 记录当前是否停在行首，让模型输出、本机 shell 命令输出与进度行
-//! 之间不会粘在一起。
+//! 之间不会粘在一起。`-p` 模式的标准输出只留最终回答，本机 shell 的命令回显与
+//! 输出走 [`LineWriter::stderr`]，不混进 stdout；交互 `::` 两者共用同一个 stdout
+//! 写出器，才能在终端上按时间顺序交错。
 
 use std::io::Write;
 use std::sync::{Arc, Mutex};
@@ -28,6 +30,18 @@ impl LineWriter {
             let mut out = std::io::stdout().lock();
             let _ = out.write_all(bytes);
             let _ = out.flush();
+        })
+    }
+
+    /// 写标准错误，每次写完都 flush。
+    ///
+    /// 给 `-p/--print` 的本机 shell MCP 用：命令回显与命令输出写 stderr，stdout
+    /// 只留最终回答。
+    pub fn stderr() -> Self {
+        Self::with_sink(|bytes| {
+            let mut err = std::io::stderr().lock();
+            let _ = err.write_all(bytes);
+            let _ = err.flush();
         })
     }
 

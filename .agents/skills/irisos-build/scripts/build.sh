@@ -31,8 +31,8 @@ fi
 
 if [ "$SKIP_CARGO" != "1" ]; then
     command -v cargo >/dev/null 2>&1 || die "需要 cargo；请在仓库的 nix devShell 中运行"
-    log "构建五个二进制（cargo build --release）"
-    ( cd "$ROOT" && cargo build --release )
+    log "构建五个二进制（cargo build --release --locked）"
+    ( cd "$ROOT" && cargo build --release --locked )
 fi
 
 for bin in irish khala infer skill boxes; do

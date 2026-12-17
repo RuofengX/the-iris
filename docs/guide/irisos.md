@@ -9,6 +9,7 @@ irisOS 基于 Fedora bootc 45：服务二进制放 `/usr/bin`，由 systemd 把�
 - 配置渲染与镜像构建：`irisos/render-config.py`、`.agents/skills/irisos-build/SKILL.md`（用户只提供仓库根的 `irisos.toml`）
 - 系统用户/目录：`irisos/sysusers/iris.conf`、`irisos/tmpfiles/iris.conf`
 - 首次启动 provisioning：`irisos/provision.sh`
+- 本机端到端验证机（纯 qemu，不依赖 libvirt）：`irisos/vm-verify/`（步骤见 [`irisos/vm-verify/README.md`](../../irisos/vm-verify/README.md)，说明见 [`irisos/README.md`](../../irisos/README.md) §12）
 
 完整的构建/安装步骤、A2A 接线与 boxes 租户授权、改配置（systemd 单元）、密钥注入与轮换、升级回滚、验收检查清单、与各服务的对接约定与已知风险，见 [`irisos/README.md`](../../irisos/README.md)。
 
@@ -17,5 +18,5 @@ irisOS 基于 Fedora bootc 45：服务二进制放 `/usr/bin`，由 systemd 把�
 当前状态：
 
 - 工作区的六个 crate（`core`、`infer`、`irish`、`khala`、`skill`、`boxes`）已实现，不是空桩；配置来自 `irisos.toml`，由 provision 渲染成 systemd drop-in；crate 仍只读环境变量。
-- 部署文件做过静态校验；用 Fedora Cloud 45 镜像在 libvirt VM 里跑过 `provision.sh`，`iris-infer` 与三个用户服务 active，`irish -c` 可用；用真实模型端点跑通本机 A2A 推理链路。
+- 部署文件做过静态校验；用 Fedora Cloud 45 镜像在 `irisos/vm-verify` 的纯 qemu 验证机里跑过 `provision.sh`，`iris-infer` 与三个用户服务 active，`irish -c` 可用；用真实模型端点跑通本机 A2A 推理链路。验证机不依赖 libvirt，也不要用 libvirt session 域（会与正在使用的虚拟机共用 `virtqemud`，空闲超时会停掉全部域）。
 - **bootc 镜像本身尚未实际启动验证**（构建与 lint 已在容器里做过，bootc-image-builder 在当前环境跑不了）；rootless Podman 的 boxes 沙箱、SELinux、SSH 交互与 scp/sftp 也尚未上机验证。详见 [`irisos/README.md`](../../irisos/README.md) 的「校验与未验证项」。

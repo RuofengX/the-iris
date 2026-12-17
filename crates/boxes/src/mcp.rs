@@ -102,7 +102,7 @@ impl BoxesHandler {
 
     #[tool(
         name = "fs_read",
-        description = "读取工作目录 /workspace 内的文件（path 为相对路径，也接受 /workspace/...）。文本按行返回（offset 行偏移，默认 0；limit 行数，不给就读到文件末尾）；二进制内容自动用 base64 返回（offset/limit 为字节），也可显式指定 encoding。不能读工作目录外的路径，符号链接逃逸会被拒绝。"
+        description = "读取工作目录 /workspace 内的文件（path 为相对路径，也接受 /workspace/...）。文本按行返回（offset 行偏移，默认 0；limit 行数，不给就读到文件末尾），内容保留原始换行符（\n 或 \r\n），分页拼接后与文件一致；二进制内容自动用 base64 返回（offset/limit 为字节），也可显式指定 encoding。不能读工作目录外的路径，符号链接逃逸会被拒绝。"
     )]
     async fn fs_read(&self, Parameters(args): Parameters<fs::ReadArgs>) -> Result<String, String> {
         let state = self.tenant_state().await?;
@@ -123,7 +123,7 @@ impl BoxesHandler {
 
     #[tool(
         name = "fs_list",
-        description = "列出工作目录 /workspace 内的目录内容（path 默认根目录）。recursive=false 只列一层；recursive=true 默认遍历全部层级，可用 max_depth 指定。不跟随符号链接。"
+        description = "列出工作目录 /workspace 内的目录内容（path 默认根目录）。recursive=false 只列目标目录自身一层（等价于 max_depth=0）；recursive=true 默认遍历全部层级，max_depth 指定最多进入的子目录层数（0 只列一层，1 再进入一层子目录）。不跟随符号链接。"
     )]
     async fn fs_list(&self, Parameters(args): Parameters<fs::ListArgs>) -> Result<String, String> {
         let state = self.tenant_state().await?;

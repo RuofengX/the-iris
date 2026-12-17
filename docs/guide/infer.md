@@ -1,0 +1,324 @@
+# infer 用户指南
+
+infer 是 the-iris 的 A2A 推理服务（协议版本 A2A v1.0.1，JSON-RPC 2.0 与 SSE 绑定）：一个进程里跑多张智能体卡片，每张卡片有独立的 A2A 端点、模型句柄与会话集合。模型 provider 与 API key 只由 infer 持有，irish、khala 等调用方不读模型密钥。
+
+工具由调用方在 A2A 请求 metadata 的 `iris.mcp` 里按请求提供（`McpConfig` JSON 数组，只接受 Streamable HTTP MCP），智能体配置本身不挂固定 MCP；所有智能体共享的默认 MCP 用 `IRIS_INFER__DEFAULT_MCP` 配置。
+
+入口有两个：
+
+- **本机 Unix 域套接字**：必须开启，`SO_PEERCRED` uid 分主体，免鉴权；供 irish、khala 等本机客户端使用。
+- **可选的对外 TCP HTTP 入口**：`IRIS_INFER__HTTP__LISTEN` 非空才开启；除 `/healthz` 外都要 Bearer token，额外提供 `/cards` 卡片增删改查，并给没自带 `iris.mcp` 的推理请求注入 boxes 沙箱工具。
+
+安全边界（设计如此，不做白名单）：能连上任一入口的调用方就等同于 `iris-infer` 进程本身，可以以它的身份向任意可达的 HTTP 服务发请求并带任意请求头（含 `authorization`）。入口的套接字权限与对外 HTTP 的 token 是唯一的边界，不要把这个进程暴露给不受信任的调用方。
+
+本文按当前代码整理。配置变量全集见 [`docs/design/config.md`](../design/config.md)，这里只列最常用的。
+
+## 路由总表
+
+两个入口共用同一套 A2A 路由（`crates/infer/src/server.rs`、`crates/infer/src/cards.rs`）；base 地址由 `Config::base_url` 给出：配了 `HTTP__PUBLIC_URL` 用它，否则配了 `HTTP__LISTEN` 用 `http://<listen>`，都只配本机 UDS 时用 `http://localhost`（UDS 客户端忽略 URL 的 host）。
+
+| 路径 | 方法 | 入口 | 鉴权 | 说明 |
+| --- | --- | --- | --- | --- |
+| `/agents/<id>/.well-known/agent-card.json` | GET | UDS、对外 HTTP | HTTP 要 Bearer | 该卡片的 `AgentCard`；`<id>` 不存在返回 404 `未知智能体`。 |
+| `/agents/<id>/jsonrpc` | POST | UDS、对外 HTTP | HTTP 要 Bearer | A2A JSON-RPC 2.0 端点，挂官方 `jsonrpc_router`；卡片 `supportedInterfaces` 指向 `<base>/agents/<id>/jsonrpc`。 |
+| `/.well-known/agent-card.json` | GET | UDS、对外 HTTP | HTTP 要 Bearer | 根卡片：标了 `default` 的卡片；没有就取 id 最小的卡片；一张卡片都没有时 404 `没有可用卡片`。 |
+| `/healthz` | GET | UDS、对外 HTTP | 不鉴权 | 返回文本 `ok`。对外 HTTP 的 `/healthz` 加在鉴权层之外。 |
+| `/cards` | GET、POST | 仅对外 HTTP | HTTP 要 Bearer | 列出全部卡片（按 id 排序，200）／新建卡片（201）。 |
+| `/cards/{id}` | GET、PUT、DELETE | 仅对外 HTTP | HTTP 要 Bearer | 读（200）／覆盖（200）／删除（204）。 |
+
+要点：
+
+- **没有 `/rest` 绑定**：代码只在每张卡片的子路由里 `nest("/jsonrpc", jsonrpc_router(..))` 并合并 `agent_card_router`；上游的 `rest_router` 没有挂载，卡片也不声明 REST 接口。A2A 客户端库能协商 REST 传输，但这个服务只提供 JSON-RPC 与 AgentCard 路由。
+- **A2A 方法**：由官方 `jsonrpc_router` 按 `method` 分派，主要方法名是 `SendMessage`、`SendStreamingMessage`、`GetTask`、`ListTasks`、`CancelTask`、`SubscribeToTask`；push 通知相关方法因没有配置 push 存储而返回不支持。`SendStreamingMessage` 与 `SubscribeToTask` 走 SSE（SSE 每 15 秒发一个 keep-alive 注释帧）。
+- **版本头**：官方版本检查读取 `A2A-Version`（也可用查询参数 `A2A-Version=1.0`，头优先）。缺失时规范按 `0.3` 处理并被拒绝（JSON-RPC 错误码 `VERSION_NOT_SUPPORTED`）；必须发 `A2A-Version: 1.0`（或 `1.x`）。AgentCard、`/healthz`、`/cards` 不走这个检查。
+- **HTTP 状态码**：JSON-RPC 的业务错误（含版本不被支持、参数错误）仍是 HTTP 200，错误在 JSON-RPC `error` 对象里；401 只来自对外入口的 Bearer 鉴权（`WWW-Authenticate: Bearer`，正文 `需要 Bearer token`），413 来自请求体上限（见下）。
+- **请求体上限**：`a2a_server::jsonrpc::MAX_REQUEST_BODY_BYTES` 为 10 MiB。对外 HTTP 开启且配置了 boxes 时，鉴权中间件（`guard`）会先读出整个请求体再注入，超过 10 MiB 返回 413 `请求体过大`；不配置 boxes 时由 JSON-RPC 路由的 body limit 限制。
+- **404/405**：未知的 `<id>` 由 `dispatch` 直接返回 404 `未知智能体`；卡片内未匹配的路径/方法由卡片路由决定。
+
+对外入口的 token 是单个字符串：启动时从 `IRIS_INFER__HTTP__TOKEN_FILE` 读取并去掉首尾空白；`LISTEN` 非空时文件必须可读且非空，否则启动失败。`LISTEN` 为空时根本不读 token 文件。
+
+## 卡片（智能体定义）
+
+卡片即智能体定义，`/cards` 载荷、`IRIS_INFER__AGENTS` 元素与 `cards_db` 里存的都是同一个 `InferAgent` 结构（`crates/infer/src/config.rs`）。当前字段全集：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `id` | 字符串 | 路由 id：非空、小写 ASCII 字母/数字/连字符，不能以连字符开头或结尾；卡片地址是 `<base>/agents/<id>`。启动时拒绝非法与重复 id。 |
+| `name` | 字符串 | 卡片名；空串用 `id`。 |
+| `description` | 字符串 | 卡片描述，也写进技能描述与默认系统提示。 |
+| `version` | 字符串 | 卡片版本；空串用 `1.0`。 |
+| `model` | 字符串 | 模型引用。规则同 `core::config::resolve_model`：`provider/model` 用命名 provider（按第一个 `/` 切开）；`model` 用默认 provider；空串用默认 provider 的 `model`；`provider/` 用该 provider 自己的 `model`；`/model` 按默认 provider 处理。 |
+| `system_prompt` | 字符串 | 系统提示词；空串时按实际工具生成（列出 `default_mcp` 工具与开启时的自调用工具；完全没有工具时说明工具由调用者按请求提供）。 |
+| `temperature` | 可空浮点 | 采样温度；不填不传。 |
+| `allow_self` | 布尔 | 允许这个智能体通过 A2A 调自己的卡片，默认 `false`；开启时构造一个走本机 UDS 的 A2A 卡片工具（工具名按 `a2a_<卡片名>` 规范）。 |
+| `default` | 布尔 | 根 `/.well-known/agent-card.json` 指向这张卡片；最多一张卡片为 `true`。 |
+
+对外 `AgentCard` 由这些字段派生（`cards.rs::build_card`）：`name`（空则 `id`）、`description`、`version`（空则 `1.0`）、`supportedInterfaces` 一个 JSON-RPC 接口指向 `<base>/agents/<id>/jsonrpc`、`capabilities.streaming=true`、`defaultInputModes`/`defaultOutputModes` 均为 `text/plain`、一个技能（id `chat`，名字取卡片名，描述取卡片描述，tags 为 `chat`）；卡片不声明任何鉴权方案，对外 HTTP 的 Bearer token 由调用方自己加在请求头里。
+
+**没有 `mcp` 字段**：当前 `InferAgent` 没有卡片级工具配置，卡片 `mcp`/技能/图 id/租户字段仍在 `docs/plan/final-state.md` 的待办里。另外 `InferAgent` 没有 `deny_unknown_fields`，未知字段（例如误写的 `mcp`）会被忽略而不是报错。工具合并规则见下文「工具」。
+
+### 卡片库与种子
+
+- 卡片持久化在 `IRIS_INFER__CARDS_DB`（默认 `~/.local/share/iris/cards.db`）的 SQLite 表 `cards(id TEXT PRIMARY KEY, spec TEXT NOT NULL)`，`spec` 是 `InferAgent` 的 JSON。
+- 启动时先读库里的全部卡片并逐张构造运行期部件；`IRIS_INFER__AGENTS` 里的元素只在库里缺该 `id` 时作为种子写入，已在库里的卡片保持原样。因此：改 `IRIS_INFER__AGENTS` 不会覆盖已有卡片；用 `DELETE /cards/<id>` 删掉一张同时还在 `IRIS_INFER__AGENTS` 里的卡片，下次重启会重新补种。要改已有卡片请用 `PUT /cards/<id>` 或直接改 `cards_db`。
+- 启动允许一张卡片都没有（之后可经对外 HTTP 的 `/cards` 创建）；启动阶段也会校验 `IRIS_INFER__AGENTS` 的 id 不重复、非法，以及 `default` 最多一个。
+- 每张卡片按配置构造模型句柄；模型引用解析失败或 provider 读不到密钥会使整个启动失败（`build_entry` 返回 `CardError::Invalid`）。
+
+### 运行时增删改查（仅对外 HTTP）
+
+- `GET /cards`：返回卡片数组（按 `id` 排序）。
+- `POST /cards`：校验 id 与 `default` 冲突后新建，返回 201 和规范化后的卡片；id 已存在返回 409。
+- `GET /cards/{id}`：200 或 404。
+- `PUT /cards/{id}`：整条覆盖已有卡片（不是局部更新，没写的字段按默认值；**载荷里的 `id` 会被路径 id 覆盖**），返回 200；不存在 404；`default` 冲突 409。
+- `DELETE /cards/{id}`：成功返回 204；不存在 404。
+- 错误响应体是 `{"error": "说明"}`：400（载荷不合法，如 id 格式）、404（不存在）、409（id 重复或已有默认卡片）、500（构造运行部件或卡片库出错）。
+
+**改/删立即生效**：新建或覆盖卡片会重新构造该条目的运行期部件（`AgentCard`、模型、`AgentRuntime`、执行器、`DefaultRequestHandler` 与每卡片的内存 `InMemoryTaskStore`），删除会直接移除条目，新请求立刻走新卡片（或返回 404）。被替换或删除的卡片在内存里的任务记录会丢（`GetTask`/`ListTasks`/`SubscribeToTask` 看不到旧任务）；会话上下文仍在 `infer.db` 里，只要主体、智能体 id 与 `contextId` 相同，重建同 id 的卡片后仍能续上历史。改/删时已经在运行的旧任务是否继续跑完并写回会话，代码里没有显式取消或断言，**待确认**。
+
+根卡片的选择：`Registry::default_card` 先取 `default=true` 的卡片（按 id 最小），没有则取全部卡片里 id 最小的；没有卡片时 `/` 根卡片返回 404。
+
+## 会话与任务
+
+（实现见 `crates/infer/src/executor.rs`、`crates/core/src/store.rs`、`crates/core/src/a2a.rs`）
+
+### 映射
+
+- **`contextId` 是会话**：落到 infer 自己的 SQLite 库（`IRIS_INFER__DB`，默认 `~/.local/share/iris/infer.db`），底层是 `rig-memory` 的会话日志落在 `rig-sqlite` 上（`core::SessionStore`）。会话里是完整的 `core::Context` 消息列表（system 提示、用户消息、模型回复、工具调用与工具结果），上下文是推理的唯一状态。
+- **`taskId` 是一次推理**：任务记录由官方 `DefaultRequestHandler` 与每卡片的 `InMemoryTaskStore` 管理，存在内存里；每个智能体的终态任务记录最多保留 256 条（`Shared.terminal_task_limit = 256`，只是内存回收，不是推理上限）。
+- 新 `contextId` 的会话是空的，首次推理会先放入系统提示再追加用户提示；续聊同一 `contextId` 时直接从库里读已有上下文继续追加。
+- 客户端给 `taskId` 走续接：上游先要求该 `taskId` 存在（否则 `task_not_found`），终态任务不能再续（`UNSUPPORTED_OPERATION`），且若同时给 `contextId` 必须与任务所属 context 一致；续接时上游把上一条状态消息与本轮用户消息追加进 `Task.history`。infer 的 `task_snapshot` 再按 `messageId` 判断本轮用户消息是否已经在 history 里，不在才补进去（避免旧 `stored_task` 丢掉本轮消息）。
+
+### 主体隔离
+
+两个入口各自从可信来源算出主体，写进请求头 `x-iris-principal` 再交给卡片路由；客户端自己送的同一个头会在转发前被清掉（`server.rs::dispatch`）。
+
+- 本机 UDS：连接方 `SO_PEERCRED` 的 uid，主体名 `uid:<n>`；读不到 peer 凭据时为 `uid:unknown`。
+- 对外 HTTP：Bearer token 的 SHA-256 摘要前 8 字节的小写十六进制，主体名 `token:<16 位十六进制>`；因为只有一个 token，对外入口只有一个主体，拿到同一 token 的调用方彼此不隔离。
+- 没有主体头（不经入口、直接挂路由的测试）归到 `none`。
+
+会话键把「主体 + 智能体 + 上下文」编码成 rig-memory 的日志名（`executor.rs::session_key`）：
+
+- 三段分别做可逆转义：`A-Za-z0-9-_` 原样，其余字节写成 `%XX`；段之间用 `!` 连接。键里因此不会有 `/`，且不会因为段里自带分隔符而撞键。
+- 编码后的键超过 `rig_memory::MAX_NEW_LOG_NAME`（200 字节）时，改用 `h` + 整键 SHA-256 的十六进制摘要，保证客户端给任意长的 `contextId` 也不会让该会话永久失败。
+- 旧的会话键（不含主体或长度前缀的旧格式）不迁移：升级后旧会话看起来像新会话，历史需要重新累积。
+
+隔离效果：同一 UDS 上的不同 uid（或不同 token 的主体）拿别人的 `contextId` 接不上别人的会话（键不同）；请求 metadata 的 `iris.parent_task_id` 必须是服务端登记过且属于当前主体的任务，否则报 `invalid_params`；父任务深度由服务端按父任务记录计算（父任务深度 + 1），只注入推理的 `TaskScope` 给工具，不因深度拒绝请求；执行器里的取消句柄按任务 id 登记并记录所属主体，`CancelTask` 只置位同主体的取消句柄。
+
+**注意任务记录的边界**：上游 `DefaultRequestHandler` 没有安装 `RequestAuthorizer`，infer 也没有装自己的实现；任务记录（`GetTask`、`ListTasks`、`SubscribeToTask`）与 `CancelTask` 在 `TaskStore` 层只按 `taskId` 访问，没有按主体过滤。同一张卡片下知道 `taskId` 的请求可以读到任务记录；对所有任务调用 `ListTasks` 也会列出该卡片下全部主体的任务。向别的主体的任务发 `CancelTask` 时，handler 会先把 `TaskStore` 里的任务标成 `CANCELED`，并向该任务的执行流发布取消终态；原调用方的订阅流会结束，下一次事件到达时执行流也会断开，从而触发「流断开等价于取消」（见下）。执行器虽然忽略异主体的取消句柄，实际推理仍可能停下。这是当前实现与「不同主体取消不了别人的任务」说法之间的已知缺口，**待补齐或明确接受**。
+
+### 并发
+
+- 同一主体、同一智能体、同一 `contextId` 同时只跑一个任务：第二个请求被拒，错误文本 `会话 <contextId> 已有任务在运行`（`invalid_request`）。不同 `contextId` 之间可以并发。
+- 会话键由 `SessionGuard` 持有，任务正常结束、失败、早退、取消或 panic 都会释放（`Drop`）。
+
+### 取消
+
+- 客户端发 `CancelTask` 是服务端协议上的取消入口。官方 handler 先把任务在 `TaskStore` 里原子置为 `CANCELED`（幂等；其他终态返回 `TASK_NOT_CANCELABLE`），再调执行器的 `cancel`。
+- 执行器在 `execute` 一开始（第一次 `await` 之前）就登记取消句柄，早到的 `CancelTask` 不会丢；建连/列工具阶段也用 `select!` 监听取消，所以调用方提供的 MCP 不响应时，取消能让任务立刻收手且释放会话键。
+- 推理在下一个检查点收手（每步开始、流每收到一项、工具执行前后、工具执行期间），半截流式回复不入上下文，上下文照常写回；终态发 `Canceled` status update（带 `iris.usage`）。取消时如果已经有文本流出去过，不再用旧答案替换文本 artifact；一个字都没流出去时才补发最终答案。
+- **流被端掉等价于取消**：发给调用方的流发送失败时置位取消（覆盖「任务已入 store、执行器还没登记取消句柄」的窗口里 a2a-server 丢掉执行流的情况）。
+- **取消确认的边界**：`core::a2a::call` 直接调用时，调用方会等远端对 `CancelTask` 的回应，远端确认任务到 `Canceled` 才返回 `CallError::Cancelled`，否则返回 `CallError::CancelUnconfirmed`（任务可能还在跑）；但经 `Inference` 执行工具时收到取消，推理用 `select!` 抢先 drop 工具 future，走不到显式确认，只剩 Drop 守卫在后台 fire-and-forget 补发 `CancelTask`，远端任务可能还在跑。客户端（如 khala）要把这两种情况区分对待。
+
+### 流式事件与持久化
+
+- 任务开始后先发一条 `Task` 快照（状态 `Working`，带 `history`、已有 artifacts 与清理后的 metadata），之后发事件：
+  - 模型文本分片进 artifact id `response`（第一片 `append=false`，之后 `append=true`）；
+  - 思考分片进独立的 artifact id `reasoning`（不算答案正文）；
+  - 工具执行结果发 `Working` status update（文本 `工具 <名字> 完成` 或 `失败`）；
+  - 结束时用完整答案替换 `response` artifact（`append=false`、`last_chunk=true`），然后发终态 status update。
+- 终态 status update 与终态答案 artifact 的 metadata 都带 `iris.usage`（rig `Usage` 的 JSON），供 khala 等客户端读回用量。失败原因文本覆盖模型停止原因（如 `模型输出被长度截断`、`模型调用失败: ...`）以及模型要调用工具但没有可用工具的情况；`iris.mcp` 非法或连不上时任务以 `Failed` 或流错误结束。
+- **先发答案再落库**：会话保存队列由一个后台任务串行执行，避免并发写同一份 rig-memory 日志；提示在发送任务快照后先存一次，每个完成的 step 再存一次，推理结束再存一次。最终答案与终态事件先发给调用方，然后才 `flush` 等落库；落库失败只在 stderr 打印 `infer：会话 <key> 保存失败（本轮答案已返回）`，不会把已经算出来的答案抹掉。
+- 敏感 metadata 清理：任务顶层 metadata、history 每条消息与其 part 的 metadata、状态消息的 metadata 都按不区分大小写的键名过滤 `iris.mcp`、`authorization`、`headers`、`secret`、`token`、`khala.node_mcp`、`khala.graph_token`；任务存储包装 `SanitizingTaskStore` 在 create/update/get/list/begin_cancel 都清理，流式 `Task` 快照也清理。凭据不进消息、`Task.history`、`Task.metadata` 与日志；`iris.mcp` 只放在请求顶层 `params.metadata`（irish 与 khala 都这样做），不要放进 `message.metadata`。
+
+## 工具（MCP）
+
+### 来源与合并规则
+
+每轮推理的有效工具是三者合并（`crates/infer/src/executor.rs::effective_tools`、`cards.rs::build_entry`）：
+
+1. `IRIS_INFER__DEFAULT_MCP` 连接得到的工具（启动时连接一次，所有卡片共享；`prefix_tools` 按各自配置生效）；
+2. `allow_self=true` 时的自调用 A2A 卡片工具；
+3. 请求 `params.metadata` 里 `iris.mcp` 的 `McpConfig` JSON 数组连接得到的工具（每轮建立连接、列工具，受取消控制）。现有实现**没有**卡片级 `mcp` 字段；请求 `iris.mcp` 也不替换前两项，只会追加工具。
+
+合并后工具名必须唯一：重名不静默取舍，`Inference` 在开始前检查并返回 `InferError::DuplicateTool`，本轮以 `Failed` 结束（状态消息 `推理失败: 工具重名: <名字>`）。`prefix_tools=true` 时模型看到的工具名加 `<服务器名>__` 前缀，调用时仍发给服务器它自己的工具名。
+
+`McpConfig` 字段（`crates/core/src/tool/mcp.rs`，`deny_unknown_fields`）：`name`、`transport`（只接受 `http`，也是默认）、`url`（必填，HTTP 端点地址）、`socket`（可选 Unix 域套接字路径；给定时 HTTP 客户端经该 UDS 连接并忽略 URL 的 host，适合本机 `http://localhost/...` 服务）、`headers`、`authorization`、`prefix_tools`、`timeout_secs`（不填或 `0` 表示不设超时）。旧的 `command`/`args`/`env`/`cwd` 与 `transport: "stdio"` 会被反序列化直接拒绝，infer 不启动任何子进程。
+
+### 安全边界
+
+- **只接受 HTTP MCP，不设 host/形状白名单**：本机服务（boxes、skill、khala、irish 本机 shell）都在各自的 UDS 上提供 Streamable HTTP MCP；调用方可以给任意可达的 HTTP(S) MCP 地址与任意 `headers`/`authorization`。
+- 能连上 infer 任一入口的调用方就等同于 `iris-infer` 进程本身，可以以它的身份出网并带任意请求头；入口的套接字权限与对外 HTTP 的 token 是唯一边界。`IRIS_INFER__DEFAULT_MCP` 会写进部署配置，`irisos/render-config.py` 在校验处拒绝其中的 `authorization` / `headers`，需要凭据的 MCP 由调用方按请求在 `iris.mcp` 里提供。
+- 凭据与按请求 MCP 配置不进消息、`Task.history`、`Task.metadata` 与日志（清理键集合见上文）；`McpConfig` 的 `Debug` 也脱敏。
+
+### 对外 HTTP 的 boxes 注入
+
+只有**对外 HTTP 入口**的鉴权中间件做这件事，本机 UDS 入口不注入（irish/khala 自己带 `iris.mcp`）：
+
+- 只处理 JSON-RPC 方法名为 `SendMessage` 或 `SendStreamingMessage` 的请求；请求体不是合法 JSON、`method` 不是这两种、`params` 不是对象时原样放行。
+- 只在顶层 `params.metadata` 里没有 `iris.mcp` 键时插入：若 `params.metadata` 缺失则新建对象；若它存在但不是对象（例如 `null`）则原样放行；已有 `iris.mcp`（哪怕是空数组）则以调用方为准。
+- 注入的 `McpConfig` 形状：`{"name":"boxes","url":"http://localhost/tenants/<tenant>/mcp","socket":"<boxes.sock>"}`，`prefix_tools=false`；套接字路径展开 `~`。
+- 配置来自 `IRIS_INFER__HTTP__BOXES__SOCKET`（默认 `/run/iris/sockets/boxes.sock`）与 `IRIS_INFER__HTTP__BOXES__TENANT`（默认 `iris`）；任一为空时不注入 boxes。
+- 中间件会在注入时缓冲请求体，上限 10 MiB（超过返回 413 `请求体过大`）；未配置 boxes 时不做缓冲。
+
+## 配置（最常用）
+
+完整变量表、provider 语义与部署契约见 [`docs/design/config.md`](../design/config.md)。infer 只读环境变量，不读配置文件，没有 `--config`。
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `IRIS_INFER__PROVIDER__MODEL` | 空 | 默认 provider 的模型名。 |
+| `IRIS_INFER__PROVIDER__BASE_URL` | 空（官方地址） | OpenAI 兼容接口地址（填到 `/v1`）；所有 provider 都走 `/chat/completions`。 |
+| `IRIS_INFER__PROVIDER__API_KEY_ENV` | `OPENAI_API_KEY` | 从哪个环境变量读密钥。 |
+| `IRIS_INFER__PROVIDER__API_KEY_FILE` | 空 | 密钥文件路径或 systemd 凭证名。 |
+| `IRIS_INFER__PROVIDER__TIMEOUT_SECS` | `0` | 单次模型请求的连接与无响应等待上限（秒），0 不设上限。 |
+| `IRIS_INFER__PROVIDERS__<NAME>__*` | 空 | 命名 provider，字段同上；模型引用写 `fast/模型名` 时查它（名字运行期小写，必须写小写）。 |
+| `IRIS_INFER__SOCKET` | `/run/iris/sockets/infer.sock` | 本机 UDS 路径；空串回退默认值，本机入口不可关。套接字固定 `0660`，属组继承父目录 setgid。 |
+| `IRIS_INFER__DB` | `~/.local/share/iris/infer.db` | 会话库（SQLite；新建目录 0700、新库文件 0600）。 |
+| `IRIS_INFER__CARDS_DB` | `~/.local/share/iris/cards.db` | 卡片库（SQLite）。 |
+| `IRIS_INFER__AGENTS` | `[]` | 智能体 JSON 数组；只在卡片库缺该 `id` 时作为种子写入。 |
+| `IRIS_INFER__DEFAULT_MCP` | `[]` | 所有智能体默认加载的 MCP 服务器（`McpConfig` JSON 数组）。 |
+| `IRIS_INFER__HTTP__LISTEN` | 空 | 对外 HTTP 监听地址（如 `127.0.0.1:8080`）；空表示不开对外入口。 |
+| `IRIS_INFER__HTTP__TOKEN_FILE` | 空 | Bearer token 文件路径；`LISTEN` 非空时必须可读且非空，否则启动报错。 |
+| `IRIS_INFER__HTTP__PUBLIC_URL` | 空 | 写进卡片 `supportedInterfaces` 的外部地址；空则用 `http://<LISTEN>`。 |
+| `IRIS_INFER__HTTP__BOXES__SOCKET` | `/run/iris/sockets/boxes.sock` | boxes MCP 的 UDS 路径；空时不注入 boxes。 |
+| `IRIS_INFER__HTTP__BOXES__TENANT` | `iris` | boxes 租户 id；空时不注入 boxes。 |
+
+密钥不是配置：`Provider::api_key` 依次尝试 `api_key_file`、`IRIS_API_KEY_FILE`、`$CREDENTIALS_DIRECTORY/iris-infer-api-key`、`api_key_env` 指名的环境变量；环境变量里只放名字或路径，不放密钥值。
+
+## 客户端接入
+
+### irish：`:` 与 `::`
+
+irish 的交互壳把行首冒号的行交给 infer，其余行原样交回 shell（`crates/irish/src/route.rs`）：
+
+- `:`（单个冒号，含全角 `：`）→ `Guide::Sandbox`：本轮请求顶层 `params.metadata.iris.mcp` 带一个 boxes 的 `McpConfig`（`name=boxes`，`url=http://localhost/tenants/<tenant>/mcp`，`socket` 来自 `IRIS_IRISH__BOXES__SOCKET`，tenant 来自 `IRIS_IRISH__BOXES__TENANT`）。套接字不存在时在发请求前直接报错，不静默降级。
+- `::`（两个冒号，半角/全角任意组合，如 `:：`、`：:`、`：：`）→ `Guide::Local`：懒启动把当前交互 shell 包装成 Streamable HTTP MCP 的本机服务（随机 UDS），请求顶层 `metadata.iris.mcp` 带 `{"name":"irish","url":"http://localhost/mcp","socket":"<随机 sock>"}`。
+- 只看行首；引导符与问题之间不需要空白；问题里的冒号保留。其余行（包括前面有空白的 ` : 问题`）都是 shell 命令。
+- 两端 AI 都走 `IRIS_IRISH__A2A__SOCKET`（默认 `/run/iris/sockets/infer.sock`）上的 UDS，先取根卡片 `http://localhost`；卡片支持流式就走流式，否则 `SendMessage` + `returnImmediately=true` 再每 100ms 轮询 `GetTask`。会话在成功后被记住：`contextId` 只在服务端给出时覆盖，`taskId` 只在服务端处于 `InputRequired`/`AuthRequired` 时记下并用于下一句续接（其他状态清掉 `taskId`）。每侧一个会话，取消保留在飞内容并向远端发 `CancelTask`。
+- `IRIS_IRISH__*` 配置与 `-p`/`--local` 用法见 [`docs/design/config.md`](../design/config.md)。
+
+### khala：节点 A2A
+
+khala 把每次节点尝试当成一个 A2A 任务发给 infer（`crates/khala/src/daemon/a2a.rs`）：
+
+- 只走 `IRIS_KHALA__A2A__SOCKET`（默认 `/run/iris/sockets/infer.sock`）的 UDS；按节点绑定智能体的 `card_url` 取卡片（空串用 `http://localhost`，卡片按 URL 缓存在内存里）；卡片 `capabilities.streaming == true` 走流式，否则 `SendMessage` + `returnImmediately=true` + 100ms `GetTask` 轮询。
+- `contextId` 是本次尝试的随机 `attempt_session`（32 位十六进制，持久化在节点状态里，不含图 id）；消息 metadata 只放非敏感谱系；请求 metadata 另带节点作用域凭据与 `iris.mcp`：
+
+```json
+{
+  "khala.node_id": "research",
+  "khala.attempt": 1,
+  "khala.agent_id": "worker",
+  "khala.role": "worker",
+  "khala.node_mcp": {
+    "transport": "http",
+    "url": "http://localhost/mcp",
+    "socket": "/run/iris/sockets/khala-nodes/<token>.sock",
+    "token": "<token>",
+    "tools": ["submit", "fail", "cancel"]
+  },
+  "khala.graph_token": "<token>",
+  "iris.mcp": [
+    {
+      "name": "khala-node",
+      "transport": "http",
+      "url": "http://localhost/mcp",
+      "socket": "/run/iris/sockets/khala-nodes/<token>.sock"
+    }
+  ]
+}
+```
+
+- infer 侧合并后的工具仍包含 `default_mcp`（若配置）与 `allow_self` 自调用工具，再加 `khala-node` 这三个节点作用域工具；`khala-node` 的 `iris.mcp` 不会排除默认工具。
+- infer 的终态映射由 khala 侧处理：`Completed`（或没有状态）→ 节点 `done`，`Canceled` → `cancelled`，其他终态或 A2A 错误 → `failed`；用量从 `iris.usage` 读回。取消由 `core::a2a::call` 的取消守护向远端发 `CancelTask`；取消没能确认（`CancelUnconfirmed`）时节点落 `failed` 并保留说明。
+- khala 自己的概念与状态机见 [`docs/guide/khala.md`](khala.md) 与 [`docs/design/khala-concepts.md`](../design/khala-concepts.md)。
+
+### 外部 HTTP：curl 最小示例
+
+对外 HTTP 入口需要 Bearer token；JSON-RPC 请求还必须带 `A2A-Version: 1.0`（缺了会被按 0.3 拒绝）。`Content-Type: application/json`。
+
+先看卡片与健康检查：
+
+```sh
+curl -sS http://127.0.0.1:8080/healthz
+curl -sS \
+  -H 'Authorization: Bearer <token>' \
+  http://127.0.0.1:8080/agents/iris/.well-known/agent-card.json
+```
+
+同步发送一条消息（请求形状来自本仓库测试与上游 ProtoJSON 映射：`params.message` 必填，`messageId`、`role`、`parts` 必填；`contextId` 可省略，省略时服务端生成新的）：
+
+```sh
+curl -sS -X POST http://127.0.0.1:8080/agents/iris/jsonrpc \
+  -H 'Authorization: Bearer <token>' \
+  -H 'Content-Type: application/json' \
+  -H 'A2A-Version: 1.0' \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "SendMessage",
+    "params": {
+      "message": {
+        "messageId": "m-1",
+        "role": "ROLE_USER",
+        "parts": [{"text": "你好"}],
+        "contextId": "ctx-demo"
+      }
+    }
+  }'
+```
+
+响应是 JSON-RPC 信封，成功时 `result` 是上游 `SendMessageResponse` 的形状：`{"task": {...}}` 或 `{"message": {...}}`；infer 走任务路径，通常是终态 `task`（含 `id`、`contextId`、`status`、`artifacts`、`history`）。`configuration.returnImmediately` 可让调用方拿任务 id 后自己轮询 `GetTask`。
+
+流式发送：把方法名换成 `SendStreamingMessage`，加 `-H 'Accept: text/event-stream'` 与 `-N`，响应是 SSE，每帧 `data:` 是一个 JSON-RPC 响应（`result` 为 `task`/`statusUpdate`/`artifactUpdate`），每 15 秒可能有 keep-alive 注释帧；答案正文看 artifact id `response`，思考看 `reasoning`，终态 status update 的 metadata 带 `iris.usage`。
+
+对外 HTTP 的 `SendMessage`/`SendStreamingMessage` 若没有自带 `params.metadata.iris.mcp`，会自动注入 boxes（见上文「对外 HTTP 的 boxes 注入」）；想用自己的工具就显式给出：
+
+```json
+"metadata": {
+  "iris.mcp": [
+    {"name": "khala", "url": "http://localhost/mcp", "socket": "/run/iris/sockets/khala.sock", "prefix_tools": true}
+  ]
+}
+```
+
+卡片增删改查也只在对外 HTTP：
+
+```sh
+curl -sS -H 'Authorization: Bearer <token>' http://127.0.0.1:8080/cards
+curl -sS -X POST http://127.0.0.1:8080/cards \
+  -H 'Authorization: Bearer <token>' \
+  -H 'Content-Type: application/json' \
+  -d '{"id":"helper","name":"助手","description":"测试卡片","model":""}'
+curl -sS -X PUT http://127.0.0.1:8080/cards/helper \
+  -H 'Authorization: Bearer <token>' \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"助手2","system_prompt":"你是助手。"}'
+curl -sS -X DELETE -o /dev/null -w '%{http_code}\n' \
+  -H 'Authorization: Bearer <token>' http://127.0.0.1:8080/cards/helper
+```
+
+本机 UDS 也可以用 `curl --unix-socket` 访问，免鉴权但仍要 `A2A-Version`：
+
+```sh
+curl -sS --unix-socket /run/iris/sockets/infer.sock \
+  -X POST http://localhost/agents/iris/jsonrpc \
+  -H 'Content-Type: application/json' \
+  -H 'A2A-Version: 1.0' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"messageId":"m-1","role":"ROLE_USER","parts":[{"text":"你好"}]}}}'
+```
+
+## 已知边界与限制
+
+- **任务记录在内存里**：任务由每卡片的 `InMemoryTaskStore` 存内存，重启后 `GetTask`/`ListTasks`/`SubscribeToTask` 看不到历史任务；每卡片终态任务只保留最近 256 条用于回收（不是推理上限）。会话上下文在 `infer.db` 里，重启后同一 `contextId` 可以续聊（会话键相同）。
+- **主体隔离的缺口**：会话、父任务归属与执行器取消句柄按主体隔离；任务记录（`GetTask`/`ListTasks`/`SubscribeToTask`）与 `CancelTask` 的 TaskStore 状态位没有主体过滤（上游 handler 未装 authorizer，infer 未加自己的实现），详见「会话与任务 · 主体隔离」。跨主体拿到 `taskId` 可读任务记录，`CancelTask` 可能经「流断开等价取消」停下别人的任务；这条边界**待补齐或明确接受**。
+- **`subscribe`（`SubscribeToTask`）**：支持。上游的实现是：活动任务的首帧从执行中的内存任务快照发出，随后是 broadcast 事件；订阅者落在 32 条事件缓冲后面时收到错误并结束流（`subscription fell behind active execution`）；对已经终态的任务订阅返回 `UNSUPPORTED_OPERATION`；任务处于两轮之间时先发存储里的任务快照再跟随下一次执行。快照与广播事件不走 `SanitizingTaskStore::get` 的读清理，敏感 metadata 的清理依赖执行器发出的 Task 快照（infer 的 `task_snapshot`）与存储写入时的清理；`docs/plan/final-state.md` 仍把「subscribe 快照可能带未清理 metadata」列为待确认的上游缺口。
+- **不设推理硬上限**：不设步数、回合数、深度、上下文窗口、token 预算或单任务超时的硬上限；只有显式取消。服务端会算调用深度并注入工具作用域，但不按深度拒绝；上下文随会话持续累积到 `infer.db`，窗口由模型侧处理，infer 不截断。
+- **只绑定 JSON-RPC**：没有挂 REST 绑定；push 通知未配置存储；`GetExtendedAgentCard` 没有配置扩展卡片来源（按上游行为报错）。
+- **卡片没有工具字段**：`InferAgent` 没有 `mcp`（也没有未知字段拒绝）；工具只来自 `default_mcp`、自调用工具与请求 `iris.mcp`。改/删卡片会重建内存任务存储（旧任务记录丢），已落库会话保留；改/删时正在运行的任务行为待确认。
+- **种子只补缺**：`IRIS_INFER__AGENTS` 只在库里缺该 id 时写入；删掉种子卡片后重启会重新出现；改环境里的种子不会覆盖已有卡片。
+- **自调用与主体**：`allow_self` 的自调用工具走本机 UDS 回连 infer，子任务请求的主体是连接方 uid（即 `iris-infer` 进程自己的 uid），而 `iris.parent_task_id` 校验要求父任务属于同一主体；当调用方 uid 与 `iris-infer` 不同时，自调用子任务很可能被判定父任务不属于当前主体（现有测试只覆盖执行器层的父子校验，端到端未见测试，**待确认**）。
+- **对外入口只有一个主体**：只有一个 Bearer token，拿到同一 token 的调用方互相不隔离（会话、任务记录、取消权限都按同一个 token 主体算）；换 token 要到文件里改并重启。
+- **入口与权限**：UDS 套接字固定 `0660`，属组靠父目录 setgid 继承，没有 mode/group 配置；对外 HTTP `/healthz` 不鉴权；`/cards` 只在对外 HTTP 提供，UDS 没有卡片增删改查。
+- **请求与模型限制**：JSON-RPC 与 boxes 注入缓冲上限 10 MiB；provider 按 OpenAI 兼容协议只走 `/chat/completions`；`timeout_secs` 0 不设上限；MCP 的 `timeout_secs` 不填或 0 也不设超时，HTTP 传输沿用上游默认的响应上限与控制超时。
+- **MCP 安全边界**：没有 MCP host/形状白名单，只接受 HTTP（含经任意 UDS 路径），不启动子进程；能连上入口等于以 `iris-infer` 身份出网并能带任意请求头。

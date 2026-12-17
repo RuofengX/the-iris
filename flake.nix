@@ -90,6 +90,31 @@
         }
       );
 
+      # nix flake check 只跑不依赖网络的离线检查：python 单测、provision.sh 语法、
+      # render-config 校验与 rustfmt 排版检查。完整的仓库门禁是 scripts/verify.sh；
+      # 其中 cargo test / clippy 要联网取依赖 crate 与 target 缓存，nix 沙箱里跑
+      # 不了，所以这里用 VERIFY_SKIP_CARGO=1 复用同一份离线步骤。
+      checks = eachSystem (
+        { pkgs, toolsPkgs }:
+        {
+          verify = pkgs.runCommand "the-iris-verify" {
+            nativeBuildInputs = [
+              pkgs.python3
+              toolsPkgs.rustfmt
+            ];
+          } ''
+            cp -r ${self} repo
+            chmod -R u+w repo
+            cd repo
+            VERIFY_SKIP_CARGO=1 bash scripts/verify.sh
+            # 等价于 cargo fmt --check：按工作区 edition 逐个文件检查排版，
+            # 避开 cargo fmt 在沙箱里解析依赖时要联网的问题。
+            find crates -name '*.rs' -print0 | xargs -0 rustfmt --edition 2024 --check
+            touch $out
+          '';
+        }
+      );
+
       formatter = nixpkgs.lib.genAttrs systems (system: nixpkgs.legacyPackages.${system}.nixfmt);
     };
 }

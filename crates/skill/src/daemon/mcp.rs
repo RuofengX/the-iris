@@ -22,6 +22,8 @@ use rmcp::service::RequestContext;
 use rmcp::{RoleServer, ServerHandler, tool, tool_handler, tool_router};
 use serde_json::{Map, Value};
 
+use core::tool::mcp_result::{format_value, normalize_deserialize_error};
+
 use crate::library::{DirEntry, FileData, Library};
 use crate::model::{SkillFile, SkillRecord, ToolError};
 use crate::tools::{self, ToolSurface};
@@ -64,10 +66,6 @@ impl SkillHandler {
     pub fn surface(&self) -> ToolSurface {
         self.surface
     }
-}
-
-fn format_value(value: &Value) -> String {
-    serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
 }
 
 fn meta_for(skill: &SkillRecord) -> MetaObject {
@@ -184,27 +182,6 @@ fn tool_error_response(error: &ToolError) -> CallToolResponse {
     CallToolResponse::Complete(CallToolResult::error(vec![ContentBlock::text(
         format_value(&error.to_json()),
     )]))
-}
-
-/// 把 rmcp 的参数反序列化错误换回原来的 `invalid_arguments` 工具错误 JSON。
-fn normalize_deserialize_error(response: CallToolResponse) -> CallToolResponse {
-    let Some(detail) = deserialize_detail(&response) else {
-        return response;
-    };
-    tool_error_response(&ToolError::new("invalid_arguments", detail))
-}
-
-fn deserialize_detail(response: &CallToolResponse) -> Option<String> {
-    let CallToolResponse::Complete(result) = response else {
-        return None;
-    };
-    if result.is_error != Some(true) {
-        return None;
-    }
-    let text = result.content.first().and_then(ContentBlock::as_text)?;
-    text.text
-        .strip_prefix("failed to deserialize parameters: ")
-        .map(str::to_string)
 }
 
 fn value_response(result: Result<Value, ToolError>) -> CallToolResponse {
@@ -393,7 +370,10 @@ impl ServerHandler for SkillHandler {
         }
         let tcc = ToolCallContext::new(self, request, context);
         let response = self.tool_router.call(tcc).await?;
-        Ok(normalize_deserialize_error(response))
+        // 把 rmcp 的参数反序列化错误换回原来的 `invalid_arguments` 工具错误 JSON。
+        Ok(normalize_deserialize_error(response, |detail| {
+            tool_error_response(&ToolError::new("invalid_arguments", detail))
+        }))
     }
 
     fn list_skills(

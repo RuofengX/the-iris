@@ -15,8 +15,9 @@
 //!   算，不信任调用方给的值，也不因为深度拒绝请求。父任务 id 必须存在且属于同一
 //!   主体，否则报 `invalid_params`。
 //! - 调用者按请求在 metadata 的 `iris.mcp` 里提供 HTTP MCP 服务器（`McpConfig`
-//!   JSON 数组，`url` + 可选 `socket` 走 UDS），与智能体默认加载的 `default_mcp`
-//!   工具一起构成本轮的有效工具。同名工具不静默取舍，本轮以 `Failed` 结束
+//!   JSON 数组，`url` + 可选 `socket` 走 UDS），与全局 `default_mcp` 工具、
+//!   卡片自带的 `mcp` 工具（建卡时连接并追加在 `default_mcp` 之后）一起构成本轮
+//!   的有效工具。同名工具不静默取舍，本轮以 `Failed` 结束
 //!   （规则来自 `core::InferError::DuplicateTool`）。infer 不启动子进程，不会以
 //!   自身身份执行 stdio 命令。凭据不进消息、`Task.history`、`Task.metadata` 与
 //!   日志；任务记录与流式 Task 快照都会清除敏感 metadata。
@@ -83,8 +84,8 @@ pub struct AgentRuntime {
     /// 模型句柄。
     pub model: DynModel<Completion>,
     /// 基础工具，普通任务都带上（节点作用域任务与自调用子任务受交集约束）。
-    /// 智能体配置不挂固定 MCP，从配置构建时为空；工具由调用者在 `iris.mcp`
-    /// 里按请求提供。测试可以直接构造它。
+    /// 从配置构建时先放全局 `default_mcp` 工具、再追加卡片自带的 `mcp` 工具；
+    /// 调用者还可以在 `iris.mcp` 里按请求追加。测试可以直接构造它。
     pub tools: Vec<DynamicTool>,
     /// 自调用工具：`allow_self` 关闭时为空。
     pub self_tool: Option<DynamicTool>,
@@ -644,7 +645,8 @@ fn prompt_text(message: &Message) -> Option<String> {
     has_text.then(|| core::a2a::parts_text(&message.parts))
 }
 
-/// 本次任务的有效工具：智能体基础工具加请求 metadata 里的 `iris.mcp`。
+/// 本次任务的有效工具：智能体基础工具（全局 `default_mcp` 加卡片自带的 `mcp`）
+/// 加请求 metadata 里的 `iris.mcp`。
 ///
 /// 安全边界（设计如此，不做白名单）：infer 对本机开放，调用者可以给任意 HTTP MCP
 /// 服务（可经 UDS，不限 host）；能连上 infer 的入口就等于能以 `iris-infer` 的身份

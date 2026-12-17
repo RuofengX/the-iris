@@ -1,0 +1,4 @@
+# cloud-init NoCloud meta-data 模板；@@INSTANCE_ID@@ 由 launch.sh 每次启动时
+# 用时间戳（或 VM_INSTANCE_ID）替换，保证每次重建叠加盘都重新跑 cloud-init。
+instance-id: irisos-verify-@@INSTANCE_ID@@
+local-hostname: irisos-verify

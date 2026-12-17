@@ -159,12 +159,16 @@ impl Drop for ActiveExecGuard {
     }
 }
 
+/// 租户被空闲回收时的回调类型；参数是租户 id。
+type ReclaimHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// boxes 守护进程共享状态。
 #[derive(Clone)]
 pub struct Service {
     config: Arc<Config>,
     backend: Arc<dyn ContainerBackend>,
     tenants: Arc<Mutex<HashMap<String, Arc<TenantState>>>>,
+    reclaim_hooks: Arc<Mutex<Vec<ReclaimHook>>>,
 }
 
 impl Service {
@@ -175,6 +179,7 @@ impl Service {
             config: Arc::new(config),
             backend,
             tenants: Arc::new(Mutex::new(HashMap::new())),
+            reclaim_hooks: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -186,6 +191,31 @@ impl Service {
     /// 后端句柄。
     pub fn backend(&self) -> Arc<dyn ContainerBackend> {
         Arc::clone(&self.backend)
+    }
+
+    /// 注册租户被空闲回收后的回调（daemon 用它移除对应租户的 MCP 路由）。
+    ///
+    /// 回调在租户状态从映射移除之后调用，不在持有租户表锁时执行；回调自身应
+    /// 快速完成且不要再做阻塞操作。
+    pub fn on_tenant_reaped(&self, hook: impl Fn(&str) + Send + Sync + 'static) {
+        let mut hooks = self
+            .reclaim_hooks
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        hooks.push(Arc::new(hook));
+    }
+
+    fn notify_tenant_reaped(&self, tenant: &str) {
+        let hooks: Vec<ReclaimHook> = {
+            let hooks = self
+                .reclaim_hooks
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            hooks.clone()
+        };
+        for hook in hooks {
+            hook(tenant);
+        }
     }
 
     /// 租户工作目录。
@@ -475,6 +505,10 @@ impl Service {
             }
             removed.push(tenant);
         }
+        // 租户状态已移除后再通知（不在租户表或生命周期锁内回调）。
+        for tenant in &removed {
+            self.notify_tenant_reaped(tenant);
+        }
         removed
     }
 
@@ -559,6 +593,46 @@ mod tests {
         assert_eq!(bob.workspace(), service.workspace_for("bob").as_path());
         assert_ne!(state.workspace(), bob.workspace());
         assert_eq!(backend.container_names(), vec!["boxes-alice", "boxes-bob"]);
+    }
+
+    #[tokio::test]
+    async fn 并发_ensure_ready_只创建一次容器() {
+        let dir = TempDir::new("svc-concurrent");
+        let backend = Arc::new(MockBackend::new());
+        let service = make_service(&dir, &backend, test_config(&dir));
+
+        let handles: Vec<_> = (0..16)
+            .map(|_| {
+                let service = service.clone();
+                tokio::spawn(async move {
+                    service
+                        .ensure_ready("alice")
+                        .await
+                        .expect("并发 ensure_ready 应成功")
+                })
+            })
+            .collect();
+        let states = futures::future::join_all(handles)
+            .await
+            .into_iter()
+            .map(|result| result.unwrap())
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            backend.creates(),
+            1,
+            "同一租户并发 ensure_ready 只应创建一次容器"
+        );
+        assert_eq!(backend.container_names(), vec!["boxes-alice"]);
+        let first = &states[0];
+        for state in &states {
+            assert!(Arc::ptr_eq(first, state), "所有调用应拿到同一个租户状态");
+            assert_eq!(state.container_name(), "boxes-alice");
+            assert_eq!(
+                state.container_info().expect("应缓存容器信息").name,
+                "boxes-alice"
+            );
+        }
     }
 
     #[tokio::test]

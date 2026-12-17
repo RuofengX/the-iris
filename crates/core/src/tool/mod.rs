@@ -4,11 +4,13 @@
 //! - [`ShellTool`]：调用系统自带外壳；默认后台运行，也可以显式前台等待。
 //! - [`a2a`]：把一张 A2A `AgentCard` 变成 `DynamicTool`，一张卡一个工具。
 //! - [`mcp`]：把外部 MCP 服务器的工具接成 `DynamicTool`。
+//! - [`mcp_result`]：MCP 服务端的工具结果文本与参数反序列化错误归一化。
 //!
 //! 沙箱、系统调用限制这类边界不在这里做，交给 MCP 服务器所在的环境。
 
 pub mod a2a;
 pub mod mcp;
+pub mod mcp_result;
 mod shell;
 
 pub use a2a::{A2aCardBuilder, A2aToolError, AgentCard, DEFAULT_PREFIX};

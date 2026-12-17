@@ -8,6 +8,8 @@
 //! HTTP 端点（`/mcp`），不需要 stdio 子进程桥接。
 //!
 //! `-c`、脚本、非 TTY 与登录壳全部只走 shell，不解析 AI 前缀。
+//! `-p/--print` 的标准输出只有最终回答：思考、进度与本机命令回显/输出都不写进去
+//! （本机命令回显与输出走 stderr）。
 
 use std::io::IsTerminal;
 use std::sync::Arc;
@@ -136,7 +138,10 @@ async fn ask_once(prompt: String, guide: Guide) -> i32 {
                 }
             };
             let shell = Arc::new(tokio::sync::Mutex::new(shell));
-            match HostMcp::start(shell, &config.host, line.clone()).await {
+            // `-p` 的标准输出只给最终回答：本机命令的回显与输出走 stderr，
+            // 不混进答案；交互模式才和模型文字共用同一个输出器。
+            let host_line = LineWriter::stderr();
+            match HostMcp::start(shell, &config.host, host_line).await {
                 Ok(started) => {
                     // `-p` 的标准输出只给答案，提示写 stderr；交互模式把同一句画在
                     // 回答前（见 `interactive::chat_local`）。

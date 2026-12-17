@@ -20,13 +20,11 @@ use rmcp::service::RequestContext;
 use rmcp::{ErrorData, RoleServer, ServerHandler, tool, tool_handler, tool_router};
 use serde_json::Value;
 
+use core::tool::mcp_result::{format_value, normalize_deserialize_error};
+
 use super::error::OpError;
 use super::ops;
 use super::registry::App;
-
-fn format_value(value: &Value) -> String {
-    serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
-}
 
 /// 读端点工具定义（只查询）。
 pub fn read_tool_definitions() -> Vec<Tool> {
@@ -513,28 +511,10 @@ where
     }
     let tcc = ToolCallContext::new(handler, request, context);
     let response = router.call(tcc).await?;
-    Ok(normalize_deserialize_error(response))
-}
-
-/// 把 rmcp 的参数反序列化错误换回原来的 `bad_args` 工具错误 JSON。
-pub(crate) fn normalize_deserialize_error(response: CallToolResponse) -> CallToolResponse {
-    let Some(detail) = deserialize_detail(&response) else {
-        return response;
-    };
-    tool_result(Err(OpError::BadArgs(detail))).into()
-}
-
-fn deserialize_detail(response: &CallToolResponse) -> Option<String> {
-    let CallToolResponse::Complete(result) = response else {
-        return None;
-    };
-    if result.is_error != Some(true) {
-        return None;
-    }
-    let text = result.content.first().and_then(ContentBlock::as_text)?;
-    text.text
-        .strip_prefix("failed to deserialize parameters: ")
-        .map(str::to_string)
+    // 把 rmcp 的参数反序列化错误换回原来的 `bad_args` 工具错误 JSON。
+    Ok(normalize_deserialize_error(response, |detail| {
+        tool_result(Err(OpError::BadArgs(detail))).into()
+    }))
 }
 
 /// 把一个工具调用结果包成 MCP 工具结果：成功是格式化 JSON，失败是错误码与说明。

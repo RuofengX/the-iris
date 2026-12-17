@@ -111,7 +111,8 @@ pub struct ListArgs {
     /// 是否递归列举，默认 false
     #[serde(default)]
     pub recursive: bool,
-    /// 递归深度；不给就遍历全部层级
+    /// 递归时最多进入的子目录层数：0 只列目标目录自身一层（等价 recursive=false），
+    /// 1 再进入一层子目录，不给就遍历全部层级
     #[serde(default)]
     pub max_depth: Option<usize>,
 }
@@ -399,10 +400,12 @@ impl Utf8Check {
     }
 }
 
-/// 从当前文件位置逐块扫描文本，按 `str::lines()` 语义数行与选行。
+/// 从当前文件位置逐块扫描文本，按“行以 `\n` 结尾，最后一行可以没有 `\n`”分行。
 ///
-/// 只累积要返回的行（受 [`READ_MEMORY_LIMIT_BYTES`] 限制），跳过的行与用于
-/// 计算 `total_lines` 的剩余部分只计数不存字节。
+/// `offset`/`limit`/`total_lines` 仍按行计（空文件 0 行；末尾换行不额外产生空行），
+/// 但选中的行原样保留（包括 `\n` 与 `\r\n`），所以各页按 `offset` 拼接后与文件
+/// 内容逐字节一致。只累积要返回的行（受 [`READ_MEMORY_LIMIT_BYTES`] 限制），
+/// 跳过的行与用于计算 `total_lines` 的剩余部分只计数不存字节。
 fn scan_text(
     file: &mut std::fs::File,
     offset: Option<u64>,
@@ -433,13 +436,20 @@ fn scan_text(
             }
             for &byte in bytes {
                 if byte == b'\n' {
-                    finish_line(
-                        &mut content,
-                        &mut current,
-                        &mut selected_lines,
-                        true,
-                        storing,
-                    );
+                    if storing && content.len() + current.len() + 1 > READ_MEMORY_LIMIT_BYTES {
+                        if content.is_empty() {
+                            return Err(line_too_big(original));
+                        }
+                        current.clear();
+                        storing = false;
+                        stopped_by_cap = true;
+                    }
+                    if storing {
+                        content.extend_from_slice(&current);
+                        content.push(b'\n');
+                        selected_lines += 1;
+                    }
+                    current.clear();
                     total_lines += 1;
                     line_index += 1;
                     has_pending = false;
@@ -448,19 +458,15 @@ fn scan_text(
                 } else {
                     has_pending = true;
                     if storing {
-                        current.push(byte);
-                        let separator = usize::from(selected_lines > 0);
-                        if content.len() + separator + current.len() > READ_MEMORY_LIMIT_BYTES {
+                        if content.len() + current.len() >= READ_MEMORY_LIMIT_BYTES {
                             if content.is_empty() {
-                                return Err(format!(
-                                    "文件单行超过 fs_read 内存上限 {READ_MEMORY_LIMIT_BYTES} 字节，请用 encoding=base64 按字节 offset/limit 分页读取: {original}"
-                                ));
+                                return Err(line_too_big(original));
                             }
-                            // 当前页装不下这一行：本行不计入本页，后续行也不再选，
-                            // 下次用 offset=start+limit 从这一行重新分页。
                             current.clear();
                             storing = false;
                             stopped_by_cap = true;
+                        } else {
+                            current.push(byte);
                         }
                     }
                 }
@@ -468,13 +474,11 @@ fn scan_text(
         }
         if eof {
             if has_pending {
-                finish_line(
-                    &mut content,
-                    &mut current,
-                    &mut selected_lines,
-                    false,
-                    storing,
-                );
+                // 最后一行没有换行：原样返回，不补也不丢换行。
+                if storing {
+                    content.extend_from_slice(&current);
+                    selected_lines += 1;
+                }
                 total_lines += 1;
             }
             break;
@@ -495,6 +499,12 @@ fn scan_text(
     })
 }
 
+fn line_too_big(original: &str) -> String {
+    format!(
+        "文件单行超过 fs_read 内存上限 {READ_MEMORY_LIMIT_BYTES} 字节，请用 encoding=base64 按字节 offset/limit 分页读取: {original}"
+    )
+}
+
 fn wants_line(
     line_index: usize,
     start_req: usize,
@@ -503,28 +513,6 @@ fn wants_line(
     stopped_by_cap: bool,
 ) -> bool {
     !stopped_by_cap && line_index >= start_req && limit.is_none_or(|limit| selected_lines < limit)
-}
-
-fn finish_line(
-    content: &mut Vec<u8>,
-    current: &mut Vec<u8>,
-    selected_lines: &mut usize,
-    from_newline: bool,
-    storing: bool,
-) {
-    if !storing {
-        current.clear();
-        return;
-    }
-    if from_newline && current.last() == Some(&b'\r') {
-        current.pop();
-    }
-    if *selected_lines > 0 {
-        content.push(b'\n');
-    }
-    content.extend_from_slice(current);
-    current.clear();
-    *selected_lines += 1;
 }
 
 /// 按字节区间读并 base64 编码；超过 [`READ_MEMORY_LIMIT_BYTES`] 部分留给分页。
@@ -802,10 +790,12 @@ pub async fn list(state: &TenantState, args: ListArgs) -> Result<String, String>
         args.path.clone()
     };
     let rel = normalize_relative(&path_input)?;
+    // max_depth 表示递归时最多进入的子目录层数：0 只列目标目录自身一层，
+    // 1 再进入一层子目录；recursive=false 等价于 0，忽略 max_depth。
     let depth = if args.recursive {
         args.max_depth
     } else {
-        Some(1)
+        Some(0)
     };
     let workspace = state.workspace().to_path_buf();
     tokio::task::spawn_blocking(move || list_blocking(&workspace, &rel, &path_input, depth))
@@ -860,7 +850,7 @@ fn list_blocking(
                 "size": child.size,
             }));
             let descend = match dir.depth_left {
-                Some(left) => left > 1,
+                Some(left) => left > 0,
                 None => true,
             };
             if child.kind == EntryKind::Dir && descend {
@@ -1045,7 +1035,7 @@ mod tests {
         .unwrap();
         let value = parse(&read_text);
         assert_eq!(value["encoding"], "utf8");
-        assert_eq!(value["content"], "world");
+        assert_eq!(value["content"], "world\n");
         assert_eq!(value["total_lines"], 3);
         assert_eq!(value["truncated"], true);
 
@@ -1628,7 +1618,7 @@ mod tests {
             .unwrap(),
         );
         assert_eq!(after_block["encoding"], "utf8");
-        assert_eq!(after_block["content"], "line-15\nline-16");
+        assert_eq!(after_block["content"], "line-15\nline-16\n");
         assert_eq!(after_block["total_lines"], 20);
         assert_eq!(after_block["truncated"], true);
 
@@ -1850,63 +1840,106 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 文本读取丢末尾换行且不给_limit_返回全量小文件() {
+    async fn 文本读取精确保留换行与原始字节() {
         let (_dir, state) = setup().await;
-        write(
-            &state,
-            WriteArgs {
-                path: "nl.txt".to_string(),
-                content: "a\r\nb\n".to_string(),
-                encoding: WriteEncoding::Utf8,
-            },
-        )
-        .await
-        .unwrap();
-        let value = parse(
-            &read(
+        let cases: &[(&str, &str, &str, usize)] = &[
+            // 空文件：0 行，内容为空。
+            ("empty.txt", "", "", 0),
+            // 只有换行：1 个空行，保留换行本身。
+            ("only-newline.txt", "\n", "\n", 1),
+            // \r\n 原样保留，不归一成 \n。
+            ("crlf.txt", "a\r\nb\r\n", "a\r\nb\r\n", 2),
+            ("nl.txt", "a\r\nb\n", "a\r\nb\n", 2),
+            // 末尾没有换行：最后一行原样返回，不补换行。
+            ("no-trailing.txt", "a\nb", "a\nb", 2),
+            // 开头空行与中间空行都保留。
+            ("empty-line.txt", "\na\n\n", "\na\n\n", 3),
+        ];
+        for (name, content, expected, total_lines) in cases {
+            write(
                 &state,
-                ReadArgs {
-                    path: "nl.txt".to_string(),
-                    offset: None,
-                    limit: None,
-                    encoding: ReadEncoding::Auto,
+                WriteArgs {
+                    path: (*name).to_string(),
+                    content: (*content).to_string(),
+                    encoding: WriteEncoding::Utf8,
                 },
             )
             .await
-            .unwrap(),
-        );
-        // 与 str::lines/join("\n") 一致：丢末尾换行，\r\n 归一为 \n。
-        assert_eq!(value["content"], "a\nb");
-        assert_eq!(value["total_lines"], 2);
-        assert_eq!(value["size"], 5);
-        assert_eq!(value["truncated"], false);
+            .unwrap();
+            let value = parse(
+                &read(
+                    &state,
+                    ReadArgs {
+                        path: (*name).to_string(),
+                        offset: None,
+                        limit: None,
+                        encoding: ReadEncoding::Auto,
+                    },
+                )
+                .await
+                .unwrap(),
+            );
+            assert_eq!(value["content"], *expected, "文件 {name}");
+            assert_eq!(value["total_lines"], *total_lines, "文件 {name}");
+            assert_eq!(value["size"], content.len(), "文件 {name}");
+            assert_eq!(value["truncated"], false, "文件 {name}");
+        }
 
-        // 空行也按行计数且保留分隔符。
+        // 按 offset/limit 分页：各页拼接后与原文逐字节一致（包含末尾换行与 \r\n）。
+        let original = "a\r\nb\n\nc";
         write(
             &state,
             WriteArgs {
-                path: "empty-line.txt".to_string(),
-                content: "\na".to_string(),
+                path: "page.txt".to_string(),
+                content: original.to_string(),
                 encoding: WriteEncoding::Utf8,
             },
         )
         .await
         .unwrap();
-        let value = parse(
+        let first = parse(
             &read(
                 &state,
                 ReadArgs {
-                    path: "empty-line.txt".to_string(),
-                    offset: None,
-                    limit: None,
-                    encoding: ReadEncoding::Auto,
+                    path: "page.txt".to_string(),
+                    offset: Some(0),
+                    limit: Some(2),
+                    encoding: ReadEncoding::Text,
                 },
             )
             .await
             .unwrap(),
         );
-        assert_eq!(value["content"], "\na");
-        assert_eq!(value["total_lines"], 2);
+        assert_eq!(first["content"], "a\r\nb\n");
+        assert_eq!(first["offset"], 0);
+        assert_eq!(first["limit"], 2);
+        assert_eq!(first["total_lines"], 4);
+        assert_eq!(first["truncated"], true);
+        let second = parse(
+            &read(
+                &state,
+                ReadArgs {
+                    path: "page.txt".to_string(),
+                    offset: Some(2),
+                    limit: Some(2),
+                    encoding: ReadEncoding::Text,
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(second["content"], "\nc");
+        assert_eq!(second["offset"], 2);
+        assert_eq!(second["limit"], 2);
+        assert_eq!(second["truncated"], false);
+        assert_eq!(
+            format!(
+                "{}{}",
+                first["content"].as_str().unwrap(),
+                second["content"].as_str().unwrap()
+            ),
+            original
+        );
     }
 
     #[tokio::test]
@@ -2165,6 +2198,116 @@ mod tests {
             .filter(|entry| entry["path"] != "many.txt")
             .map(|entry| entry["path"].as_str().unwrap())
             .collect();
-        assert_eq!(paths, vec!["a", "a/b"], "max_depth 应截断到该层");
+        assert_eq!(
+            paths,
+            vec!["a", "a/b", "a/b/c"],
+            "max_depth=2 表示最多进入两层子目录（共三层条目）"
+        );
+    }
+
+    #[tokio::test]
+    async fn fs_list_max_depth_0_1_与未指定层数的语义() {
+        let (_dir, state) = setup().await;
+        mkdir(
+            &state,
+            MkdirArgs {
+                path: "a/b/c".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+        for path in ["top.txt", "a/one.txt", "a/b/two.txt", "a/b/c/three.txt"] {
+            write(
+                &state,
+                WriteArgs {
+                    path: path.to_string(),
+                    content: "x".to_string(),
+                    encoding: WriteEncoding::Utf8,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let list_paths = |value: &serde_json::Value| -> Vec<String> {
+            value["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| entry["path"].as_str().unwrap().to_string())
+                .collect()
+        };
+
+        // recursive=false 与 max_depth=0 相同：只列目标目录自身一层。
+        let flat = parse(
+            &list(
+                &state,
+                ListArgs {
+                    path: ".".to_string(),
+                    recursive: false,
+                    max_depth: Some(9),
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(list_paths(&flat), vec!["a", "top.txt"]);
+
+        let depth0 = parse(
+            &list(
+                &state,
+                ListArgs {
+                    path: ".".to_string(),
+                    recursive: true,
+                    max_depth: Some(0),
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(list_paths(&depth0), vec!["a", "top.txt"]);
+
+        // max_depth=1：再进入一层子目录，列出 a 的直接子项。
+        let depth1 = parse(
+            &list(
+                &state,
+                ListArgs {
+                    path: ".".to_string(),
+                    recursive: true,
+                    max_depth: Some(1),
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(
+            list_paths(&depth1),
+            vec!["a", "a/b", "a/one.txt", "top.txt"]
+        );
+
+        // max_depth=None：遍历全部层级。
+        let all = parse(
+            &list(
+                &state,
+                ListArgs {
+                    path: ".".to_string(),
+                    recursive: true,
+                    max_depth: None,
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(
+            list_paths(&all),
+            vec![
+                "a",
+                "a/b",
+                "a/b/c",
+                "a/b/c/three.txt",
+                "a/b/two.txt",
+                "a/one.txt",
+                "top.txt"
+            ]
+        );
     }
 }

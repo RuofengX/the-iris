@@ -5,7 +5,9 @@
 //! 工具直接在当前交互 shell 的实例上执行（`Shell::run_string`），所以 `cd`、
 //! 环境变量等状态会保留。命令执行前会把 `提示符+命令+换行` 写到终端，像用户
 //! 自己输入并敲了回车；命令的 stdout/stderr 合并后一边实时写到同一个终端、一边
-//! 捕获返回给模型。
+//! 捕获返回给模型。写到哪个通道由调用方传入的 [`LineWriter`] 决定：交互 `::`
+//! 用 `LineWriter::stdout()` 与模型文字按时间顺序交错，`-p/--print` 用
+//! `LineWriter::stderr()` 保证 stdout 只剩最终回答。
 //!
 //! 协议与传输直接用 `rmcp` 的 Streamable HTTP 服务端与 `axum`，套接字绑定复用
 //! [`core::daemon`]；这里只做 shell 执行与终端捕获的胶水。

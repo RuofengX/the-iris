@@ -9,8 +9,10 @@
 //!   实现，本 crate 只做桥接（[`executor`]）、卡片注册表（[`cards`]）与路由
 //!   （[`server`]）。
 //! - 运行环境交给调用者：工具由调用者在 A2A 请求 metadata 的 `iris.mcp` 里按
-//!   请求提供（irish 的 boxes / 本机 shell、khala 的节点代理），智能体配置里
-//!   不挂固定 MCP，infer 自己不实现沙箱。
+//!   请求提供（irish 的 boxes / 本机 shell、khala 的节点代理）；卡片可以带自己的
+//!   `mcp` 与所有卡片共享的 `default_mcp`。每张卡片对外同时提供 JSON-RPC
+//!   （`/agents/<id>/jsonrpc`）与官方 HTTP+JSON / REST（`/agents/<id>/rest`）两个
+//!   绑定，卡片的 `supportedInterfaces` 都列出。infer 自己不实现沙箱。
 //! - 两套入口：本机 Unix 套接字免鉴权；配置了 `http.listen` 时另开一个对外
 //!   HTTP 入口，带 Bearer 鉴权、卡片增删改查，并给没自带 `iris.mcp` 的推理请求
 //!   注入 boxes 沙箱工具。

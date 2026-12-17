@@ -2,7 +2,9 @@
 //!
 //! infer 是本机 UDS 推理进程：默认只监听 Unix 域套接字、不做鉴权；调用者在 A2A
 //! 请求 metadata 的 `iris.mcp` 里按请求提供任意 HTTP MCP。智能体共享的默认 MCP
-//! 用 `IRIS_INFER__DEFAULT_MCP`（JSON 数组）配置。配置里给了 `IRIS_INFER__HTTP__LISTEN`
+//! 用 `IRIS_INFER__DEFAULT_MCP`（JSON 数组）配置；单张卡片还可以在 [`InferAgent::mcp`]
+//! 里带自己的 MCP 列表，建卡时连接并追加在全局默认工具之后（连接或列工具失败
+//! 会让建卡失败）。配置里给了 `IRIS_INFER__HTTP__LISTEN`
 //! 时，另开一个对外的 TCP HTTP 入口：Bearer 鉴权、卡片增删改查、按需注入 boxes
 //! 沙箱工具，详见 [`HttpConfig`]。
 //!
@@ -132,6 +134,13 @@ pub struct InferAgent {
     pub allow_self: bool,
     /// 根路径 `/.well-known/agent-card.json` 指向这张卡片。
     pub default: bool,
+    /// 这张卡片自带的 MCP 服务器列表（`McpConfig` 数组，默认空）。
+    ///
+    /// 建卡时逐个连接并列出工具，追加在所有卡片共享的 `default_mcp` 工具之后；
+    /// 连接或列工具失败会让建卡失败（对外 HTTP 返回 400）。工具名与其它工具
+    /// 重复时不在这里取舍，交给推理时的重名规则处理。
+    #[serde(default)]
+    pub mcp: Vec<McpConfig>,
 }
 
 impl Config {
@@ -264,6 +273,7 @@ mod tests {
         assert_eq!(config.base_url(), "http://localhost");
         assert!(config.agents.is_empty());
         assert!(config.default_mcp.is_empty());
+        assert!(InferAgent::default().mcp.is_empty());
         assert_eq!(config.provider.timeout_secs, 0);
         // 对外 HTTP 默认不开；boxes 默认指向本机共享目录里的 boxes 租户 iris。
         assert!(config.http.listen.is_empty());
@@ -327,7 +337,7 @@ mod tests {
             std::env::set_var("IRIS_INFER__DB", "/tmp/infer-test.db");
             std::env::set_var(
                 "IRIS_INFER__AGENTS",
-                r#"[{"id":"iris","name":"推理","model":"fast/chat","default":true,"allow_self":true}]"#,
+                r#"[{"id":"iris","name":"推理","model":"fast/chat","default":true,"allow_self":true,"mcp":[{"name":"card","url":"http://127.0.0.1:9100/mcp"}]}]"#,
             );
             std::env::set_var(
                 "IRIS_INFER__DEFAULT_MCP",
@@ -351,6 +361,12 @@ mod tests {
         assert_eq!(config.agents[0].model, "fast/chat");
         assert!(config.agents[0].default);
         assert!(config.agents[0].allow_self);
+        assert_eq!(config.agents[0].mcp.len(), 1, "卡片可自带 MCP 列表");
+        assert_eq!(config.agents[0].mcp[0].name, "card");
+        assert_eq!(
+            config.agents[0].mcp[0].url.as_deref(),
+            Some("http://127.0.0.1:9100/mcp")
+        );
         assert_eq!(config.default_mcp.len(), 1);
         assert_eq!(config.default_mcp[0].name, "remote");
         assert!(config.default_mcp[0].is_http());

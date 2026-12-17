@@ -20,12 +20,15 @@
 //! ```text
 //! 卡片    = <base>/agents/<id>/.well-known/agent-card.json
 //! JSONRPC = <base>/agents/<id>/jsonrpc
+//! REST    = <base>/agents/<id>/rest（官方 HTTP+JSON 绑定：/message:send、/tasks/{id} 等）
 //! 根卡片  = <base>/.well-known/agent-card.json（指向标为 default 的智能体）
 //! 健康检查 = <base>/healthz
 //! ```
 //!
 //! 智能体由 [`Registry`] 在运行时管理：`/agents/<id>/...` 按 id 把请求交给该卡片自己
-//! 的官方 `jsonrpc_router` / `agent_card_router`；卡片增删改查只对外 HTTP 入口开放。
+//! 的官方 `jsonrpc_router` / `rest::rest_router` / `agent_card_router`；卡片增删改查
+//! 只对外 HTTP 入口开放。建卡时卡片自带的 `mcp` 连不上或列工具失败会返回 400
+//! （[`CardError::Invalid`]，错误文案指明是卡片 `mcp` 的连接失败）。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -306,7 +309,7 @@ async fn connect_default_mcp(config: &Config) -> Result<Vec<DynamicTool>, InferE
 /// 所有卡片的动态路由（不含 `/healthz`）。
 ///
 /// `/agents/{id}/...` 按 id 交给该卡片自己的单智能体路由：剩余路径原样转发，
-/// 所以官方 `jsonrpc_router` 与 `agent_card_router` 不用重写。
+/// 所以官方 `jsonrpc_router`、`rest::rest_router` 与 `agent_card_router` 不用重写。
 ///
 /// 主体不由这层行：本路由只从请求扩展里取入口中间件算好的 [`Principal`]，没经过
 /// 入口（直接挂本路由调用）就没有主体，全部归到 `NO_PRINCIPAL`。
@@ -472,11 +475,15 @@ async fn dispatch(
     };
     let (mut parts, body) = request.into_parts();
     parts.headers.remove(PRINCIPAL_HEADER);
-    if let Some(principal) = parts.extensions.get::<Principal>()
-        && let Ok(value) = header::HeaderValue::from_str(&principal.0)
+    let principal = parts.extensions.get::<Principal>().map(|p| p.0.clone());
+    if let Some(principal) = principal
+        && let Ok(value) = header::HeaderValue::from_str(&principal)
     {
         parts.headers.insert(PRINCIPAL_HEADER, value);
     }
+    // 清掉外层路由留下的扩展（包括 `/agents/{id}/{*rest}` 的路径参数）：内层路由
+    // 自己重新匹配并写入路径参数；否则 REST 的 `Path<...>` 会看到外层的两个参数。
+    parts.extensions.clear();
     let target = match parts.uri.query() {
         Some(query) => format!("/{rest}?{query}"),
         None => format!("/{rest}"),

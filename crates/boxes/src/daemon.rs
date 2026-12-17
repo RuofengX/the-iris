@@ -18,7 +18,8 @@
 //!
 //! 每个租户一套 `StreamableHttpService` 与 `LocalSessionManager`：会话 id 只在
 //! 所属租户内有效，不能拿 A 租户的会话访问 B 租户。路由、HTTP 与协议全部复用
-//! 上游 `rmcp` 与 `axum`；这里只补 `SO_PEERCRED` 取值与租户授权。
+//! 上游 `rmcp` 与 `axum`；这里只补 `SO_PEERCRED` 取值与租户授权。租户空闲回收后
+//! 重新建立的路由会丢弃旧会话表。
 //!
 //! Streamable HTTP 的请求体上限由本模块显式写死在 [`MAX_REQUEST_BODY_BYTES`]，
 //! 不依赖 `rmcp` 默认常量的漂移；超限返回 413。
@@ -74,16 +75,35 @@ type TenantMcpService = StreamableHttpService<BoxesHandler, LocalSessionManager>
 struct AppState {
     service: Arc<Service>,
     access: Arc<TenantAccess>,
-    /// 每个租户一套 MCP 服务与会话表；第一次访问时创建。
-    routes: Mutex<HashMap<String, TenantMcpService>>,
+    /// 每个租户一套 MCP 服务与会话表；第一次访问时创建，租户被空闲回收时移除。
+    routes: Arc<Mutex<HashMap<String, TenantMcpService>>>,
 }
 
 impl AppState {
     fn new(service: Arc<Service>, access: Arc<TenantAccess>) -> Self {
+        let routes: Arc<Mutex<HashMap<String, TenantMcpService>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        // 用 Weak 避免「Service -> 回调 -> 路由表 -> MCP 服务闭包 -> Service」的
+        // Arc 环；守护进程存活时 AppState 持着路由表，回调总能 upgrade 成功。
+        let hook_routes = Arc::downgrade(&routes);
+        // 租户被空闲回收后移除对应路由：旧会话表随服务一起丢弃，下次请求重新
+        // 创建空会话表，路由表也不再随曾访问过的租户无限增长。
+        //
+        // 并发安全：`handle_mcp` 在调用 `service.handle(request)` 前已经从锁里
+        // 克隆出 `TenantMcpService`（内部是 Arc），所以正在处理的请求继续归属
+        // 旧实例直到结束，不会被打断；移除只是让之后的新请求重建路由。回调不
+        // 跨 await 持锁，也不影响正在服务请求的实例。
+        service.on_tenant_reaped(move |tenant| {
+            let Some(routes) = hook_routes.upgrade() else {
+                return;
+            };
+            let mut routes = routes.lock().unwrap_or_else(|error| error.into_inner());
+            routes.remove(tenant);
+        });
         Self {
             service,
             access,
-            routes: Mutex::new(HashMap::new()),
+            routes,
         }
     }
 
@@ -168,9 +188,9 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::backend::mock::MockPlan;
+    use crate::backend::mock::{MockBackend, MockPlan};
     use crate::config::{TenantConfig, current_uid_gid};
-    use crate::test_util::{TempDir, TestEnv, call_tool, connect_mcp, tool_names};
+    use crate::test_util::{TempDir, TestEnv, call_tool, connect_mcp, test_config, tool_names};
 
     /// 当前测试进程的 uid。
     fn my_uid() -> u32 {
@@ -311,6 +331,47 @@ mod tests {
                 "非法租户路径 {path} 应被拒绝，实际状态 {status}"
             );
         }
+
+        // 过长租户 id 同样在路由层被拒绝。
+        let long_tenant = "a".repeat(crate::tenant::MAX_TENANT_LEN + 1);
+        let status = post_status(&env.socket, &format!("/tenants/{long_tenant}/mcp"), None).await;
+        assert_eq!(status, 400, "过长租户路径应返回 400");
+    }
+
+    #[tokio::test]
+    async fn 空闲回收后移除租户路由并可重新建立() {
+        use std::collections::HashMap;
+        use std::time::{Duration, Instant};
+
+        let dir = TempDir::new("daemon-route-reap");
+        let backend = Arc::new(MockBackend::new());
+        let service = Arc::new(Service::new(test_config(&dir), backend.clone()).unwrap());
+        let access = Arc::new(TenantAccess::new(my_uid(), &HashMap::new()));
+        let app = AppState::new(Arc::clone(&service), access);
+
+        let tenant_state = service.ensure_ready("alice").await.unwrap();
+        let _route = app.mcp_service("alice").unwrap();
+        assert!(
+            app.routes.lock().unwrap().contains_key("alice"),
+            "首次访问应建立路由"
+        );
+
+        // 让租户空闲超过 TTL 后回收（mock 后端）。
+        tenant_state.touch_at(Instant::now() - Duration::from_secs(3600));
+        let removed = service.reap_idle(Instant::now()).await;
+        assert_eq!(removed, vec!["alice".to_string()]);
+        assert!(
+            !app.routes.lock().unwrap().contains_key("alice"),
+            "空闲回收后应移除对应路由"
+        );
+
+        // 之后同一租户的请求能重新建立路由与容器（新会话表）。
+        let _new_route = app.mcp_service("alice").unwrap();
+        assert!(app.routes.lock().unwrap().contains_key("alice"));
+        assert!(backend.container_names().is_empty());
+        let restored = service.ensure_ready("alice").await.unwrap();
+        assert_eq!(restored.container_name(), "boxes-alice");
+        assert_eq!(backend.creates(), 2);
     }
 
     #[tokio::test]

@@ -4,6 +4,9 @@
 //! 与 reedline 后端现成的；irish 只在它们上面加一层输入路由：普通行原样
 //! 交回给 shell，`:` / `::` 开头的行走 A2A。提示符就是 shell 的 PS1，不加装饰。
 //!
+//! 输入路由的判定拆成纯函数 [`dispatch`]：空行重读、普通行交回 shell、AI 行
+//! 记历史后跑一轮再重读，Ctrl-C/Ctrl-D/键绑定命令原样交给交互循环。
+//!
 //! `:` 走沙盒智能体，并把 boxes MCP 配置带给 infer；`::` 走本机智能体，先把
 //! 当前交互 shell 包装成本机 MCP（懒启动），再用不使用 raw mode 的顺序流式输出
 //! 把模型文字、工具命令与命令输出按发生顺序写到同一个终端。
@@ -224,22 +227,50 @@ impl InputBackend for IrisInput {
                 alt_side_prompt: alt_side_prompt.clone(),
                 continuation_prompt: continuation_prompt.clone(),
             };
-            let line = match self.base.read_line(shell, shown).await? {
-                ReadResult::Input(line) => line,
+            let line = self.base.read_line(shell, shown).await?;
+            match dispatch(line) {
                 // Ctrl-C、Ctrl-D、键绑定命令原样交回交互循环。
-                other => return Ok(other),
-            };
-            match route(&line) {
+                Dispatch::Pass(result) => return Ok(result),
                 // 空行：重新显示提示符，不进历史（shell 本身也会忽略空行）。
-                Route::Empty => continue,
-                Route::Shell(line) => return Ok(ReadResult::Input(line)),
-                Route::Chat { guide, text } => {
+                Dispatch::Empty => continue,
+                Dispatch::Shell(line) => return Ok(ReadResult::Input(line)),
+                Dispatch::Chat { line, guide, text } => {
                     Self::remember(shell, &line).await;
                     self.chat_turn(guide, text).await;
                     continue;
                 }
             }
         }
+    }
+}
+
+/// 一次读入结果的分发去向。
+enum Dispatch {
+    /// 原样交回交互循环（Ctrl-C、Ctrl-D、键绑定命令）。
+    Pass(ReadResult),
+    /// 空行：重新显示提示符，不进历史也不交给 shell。
+    Empty,
+    /// 普通命令：交回给 shell 执行。
+    Shell(String),
+    /// AI 行：记历史并跑一轮聊天，然后重新读。
+    Chat {
+        line: String,
+        guide: Guide,
+        text: String,
+    },
+}
+
+/// 把一次读入映射成分发动作。
+///
+/// 纯函数：只判断去向，不碰终端、不跑聊天；引导符解析复用 [`route`]。
+fn dispatch(input: ReadResult) -> Dispatch {
+    match input {
+        ReadResult::Input(line) => match route(&line) {
+            Route::Empty => Dispatch::Empty,
+            Route::Shell(line) => Dispatch::Shell(line),
+            Route::Chat { guide, text } => Dispatch::Chat { line, guide, text },
+        },
+        other => Dispatch::Pass(other),
     }
 }
 
@@ -339,5 +370,97 @@ impl Drop for CtrlCGuard {
         unsafe {
             libc::sigaction(libc::SIGINT, &self.previous, std::ptr::null_mut());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chat_of(input: ReadResult) -> Option<(String, Guide, String)> {
+        match dispatch(input) {
+            Dispatch::Chat { line, guide, text } => Some((line, guide, text)),
+            _ => None,
+        }
+    }
+
+    fn shell_of(line: &str) -> Option<String> {
+        match dispatch(ReadResult::Input(line.to_string())) {
+            Dispatch::Shell(line) => Some(line),
+            _ => None,
+        }
+    }
+
+    fn is_empty(line: &str) -> bool {
+        matches!(
+            dispatch(ReadResult::Input(line.to_string())),
+            Dispatch::Empty
+        )
+    }
+
+    #[test]
+    fn 引导符把_ai_行与普通命令分开() {
+        assert_eq!(
+            chat_of(ReadResult::Input(":问题".into())),
+            Some((":问题".into(), Guide::Sandbox, "问题".into()))
+        );
+        assert_eq!(
+            chat_of(ReadResult::Input("::问题".into())),
+            Some(("::问题".into(), Guide::Local, "问题".into()))
+        );
+        // 只输引导符时正文为空，由聊天层提示用法。
+        assert_eq!(
+            chat_of(ReadResult::Input("::   ".into())),
+            Some(("::   ".into(), Guide::Local, String::new()))
+        );
+        assert_eq!(shell_of("ls -la"), Some("ls -la".to_string()));
+        // `?` 目前没有特殊含义，仍是普通 shell 行。
+        assert_eq!(shell_of("?"), Some("?".to_string()));
+        assert_eq!(shell_of(" : 不是行首"), Some(" : 不是行首".to_string()));
+        assert!(is_empty(""));
+        assert!(is_empty("   \t "));
+    }
+
+    #[test]
+    fn 取消与键绑定命令原样透传回交互循环() {
+        assert!(matches!(
+            dispatch(ReadResult::Interrupted),
+            Dispatch::Pass(ReadResult::Interrupted)
+        ));
+        assert!(matches!(
+            dispatch(ReadResult::Eof),
+            Dispatch::Pass(ReadResult::Eof)
+        ));
+        assert!(matches!(
+            dispatch(ReadResult::BoundCommand("cmd".into())),
+            Dispatch::Pass(ReadResult::BoundCommand(name)) if name == "cmd"
+        ));
+    }
+
+    #[test]
+    fn 空行与_ai_行之后继续读到普通命令() {
+        let inputs = ["", ": 先看看", ":: 本机看看", "::", "echo ok"];
+        let mut chats = Vec::new();
+        let mut shell = None;
+        for line in inputs {
+            match dispatch(ReadResult::Input(line.to_string())) {
+                Dispatch::Empty => continue,
+                Dispatch::Shell(line) => {
+                    shell = Some(line);
+                    break;
+                }
+                Dispatch::Chat { guide, text, .. } => chats.push((guide, text)),
+                Dispatch::Pass(_) => panic!("普通输入不该透传：{line}"),
+            }
+        }
+        assert_eq!(
+            chats,
+            vec![
+                (Guide::Sandbox, "先看看".to_string()),
+                (Guide::Local, "本机看看".to_string()),
+                (Guide::Local, String::new()),
+            ]
+        );
+        assert_eq!(shell.as_deref(), Some("echo ok"));
     }
 }

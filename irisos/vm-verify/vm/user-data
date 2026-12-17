@@ -1,0 +1,21 @@
+#cloud-config
+# cloud-init NoCloud user-data：从宿主机 serve.py（10.0.2.2:8001）取 run.sh 执行，
+# 再把输出 POST 回 /report。端口 8001 由 launch.sh 按 VM_SERVE_PORT 重写。
+disable_root: false
+chpasswd:
+  expire: false
+  list: |
+    root:irisos
+runcmd:
+  - |
+    export IRISOS_SERVE_PORT=8001
+    curl -s -m 5 -X POST --data-binary 'runcmd-start' http://10.0.2.2:8001/report || true
+    for i in $(seq 1 90); do
+      curl -fsSL -m 10 http://10.0.2.2:8001/run.sh -o /root/run.sh && break
+      sleep 2
+    done
+    bash /root/run.sh > /root/out.log 2>&1
+    for i in $(seq 1 60); do
+      curl -fsS -m 10 -X POST --data-binary @/root/out.log http://10.0.2.2:8001/report && break
+      sleep 2
+    done

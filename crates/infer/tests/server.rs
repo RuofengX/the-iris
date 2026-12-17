@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use a2a::{
-    AgentCard, GetTaskRequest, Message, Part, Role, SendMessageRequest, StreamResponse, TaskState,
+    AgentCard, GetTaskRequest, Message, Part, Role, SendMessageRequest, StreamResponse,
+    TRANSPORT_PROTOCOL_HTTP_JSON, TRANSPORT_PROTOCOL_JSONRPC, TaskState,
 };
 use a2a_client::agent_card::AgentCardResolver;
 use a2a_client::auth::AuthInterceptor;
@@ -228,6 +229,22 @@ async fn 一次流式推理并把上下文落库() {
     assert_eq!(card.name, "测试智能体");
     assert!(card.capabilities.streaming == Some(true));
     assert!(card.security_schemes.is_none(), "本机 UDS 不做鉴权");
+    assert_eq!(card.supported_interfaces.len(), 2);
+    assert_eq!(
+        card.supported_interfaces[0].protocol_binding, TRANSPORT_PROTOCOL_JSONRPC,
+        "JSONRPC 保持在第 0 位"
+    );
+    assert_eq!(
+        card.supported_interfaces[1].protocol_binding, TRANSPORT_PROTOCOL_HTTP_JSON,
+        "追加官方 HTTP+JSON 绑定"
+    );
+    assert!(
+        card.supported_interfaces[1]
+            .url
+            .ends_with(&format!("/agents/{AGENT}/rest")),
+        "REST 接口地址: {}",
+        card.supported_interfaces[1].url
+    );
 
     let client = client(&card).await;
     let mut stream = client
@@ -752,6 +769,64 @@ struct EchoMcp {
     calls: Arc<Mutex<Vec<String>>>,
 }
 
+/// 本机起的 echo HTTP MCP 桩与它收到的参数。
+struct EchoServer {
+    addr: std::net::SocketAddr,
+    calls: Arc<Mutex<Vec<String>>>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for EchoServer {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+impl EchoServer {
+    fn url(&self) -> String {
+        format!("http://{}/mcp", self.addr)
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.calls
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+}
+
+/// 用官方 rmcp 服务端起一个只提供 `echo` 的本机 HTTP MCP 桩。
+async fn start_echo_mcp() -> EchoServer {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let service = rmcp::transport::streamable_http_server::StreamableHttpService::new(
+        {
+            let calls = Arc::clone(&calls);
+            move || {
+                Ok(EchoMcp {
+                    calls: Arc::clone(&calls),
+                })
+            }
+        },
+        Arc::new(
+            rmcp::transport::streamable_http_server::session::local::LocalSessionManager::default(),
+        ),
+        rmcp::transport::streamable_http_server::StreamableHttpServerConfig::default(),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("绑定 MCP 桩");
+    let addr = listener.local_addr().expect("MCP 桩地址");
+    let router = Router::new().route_service("/mcp", service);
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    EchoServer {
+        addr,
+        calls,
+        handle,
+    }
+}
+
 impl rmcp::ServerHandler for EchoMcp {
     fn get_info(&self) -> rmcp::model::ServerConfig {
         rmcp::model::ServerConfig::new(
@@ -811,30 +886,7 @@ impl rmcp::ServerHandler for EchoMcp {
 /// 按请求 `iris.mcp` 的成功路径：连上调用方给的 HTTP MCP，工具真的被调到。
 #[tokio::test]
 async fn 按请求_iris_mcp_能调用远端工具() {
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let service = rmcp::transport::streamable_http_server::StreamableHttpService::new(
-        {
-            let calls = Arc::clone(&calls);
-            move || {
-                Ok(EchoMcp {
-                    calls: Arc::clone(&calls),
-                })
-            }
-        },
-        Arc::new(
-            rmcp::transport::streamable_http_server::session::local::LocalSessionManager::default(),
-        ),
-        rmcp::transport::streamable_http_server::StreamableHttpServerConfig::default(),
-    );
-    let mcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("绑定 MCP 桩");
-    let mcp_addr = mcp_listener.local_addr().expect("MCP 桩地址");
-    let mcp_router = Router::new().route_service("/mcp", service);
-    let mcp_handle = tokio::spawn(async move {
-        let _ = axum::serve(mcp_listener, mcp_router).await;
-    });
-
+    let echo = start_echo_mcp().await;
     let running = start(
         model([
             turn([MockStreamEvent::tool_call(
@@ -856,7 +908,7 @@ async fn 按请求_iris_mcp_能调用远端工具() {
     let mut ask = request("用工具");
     ask.metadata = Some(HashMap::from([(
         META_MCP.to_string(),
-        json!([{"name": "remote", "url": format!("http://{mcp_addr}/mcp")}]),
+        json!([{"name": "remote", "url": echo.url()}]),
     )]));
     let mut stream = client.send_streaming_message(&ask).await.expect("开始");
     let mut events = Vec::new();
@@ -867,9 +919,145 @@ async fn 按请求_iris_mcp_能调用远端工具() {
     assert_eq!(state, Some(TaskState::Completed));
     assert_eq!(text, "调过了");
     assert_eq!(
-        *calls.lock().unwrap_or_else(|error| error.into_inner()),
+        echo.calls(),
         vec!["喂".to_string()],
         "模型要求调用的工具应真的打到调用方给的 MCP"
     );
-    mcp_handle.abort();
+}
+
+/// 卡片自带的 MCP 在建卡时就连上，工具直接成为该卡片的任务可用工具。
+#[tokio::test]
+async fn 卡片自带的_mcp_工具建卡时连上并能被任务调用() {
+    let echo = start_echo_mcp().await;
+    let dir = temp_dir("card-mcp");
+    let (registry, _shared) = open_registry(
+        &dir,
+        "http://localhost",
+        model([
+            turn([MockStreamEvent::tool_call(
+                "call_1",
+                "echo",
+                json!({"text": "卡片喂"}),
+            )]),
+            turn([MockStreamEvent::text("卡片调过了")]),
+        ]),
+        vec![],
+        vec![],
+    )
+    .await;
+    let router = external_router(
+        Arc::clone(&registry),
+        Arc::new(ExternalAuth::new(TOKEN, None)),
+    );
+
+    let (status, body) = http(
+        &router,
+        Method::POST,
+        "/cards",
+        Some(TOKEN),
+        Some(json!({
+            "id": "with-mcp",
+            "name": "带 MCP 的卡片",
+            "mcp": [{"name": "remote", "url": echo.url()}],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "建卡应成功: {body}");
+
+    // 请求不带 iris.mcp：工具只能来自卡片自带的 mcp。
+    let (status, body) = http(
+        &router,
+        Method::POST,
+        "/agents/with-mcp/jsonrpc",
+        Some(TOKEN),
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "SendMessage",
+            "params": {
+                "message": {
+                    "messageId": "m1",
+                    "role": "ROLE_USER",
+                    "parts": [{"text": "用卡片工具"}]
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "推理应完成: {body}");
+    assert!(
+        body.contains("卡片调过了"),
+        "回答里应有模型在工具调用之后的文本: {body}"
+    );
+    assert_eq!(
+        echo.calls(),
+        vec!["卡片喂".to_string()],
+        "模型调用的应是卡片自带 MCP 的工具"
+    );
+}
+
+/// 卡片 MCP 连不上时建卡失败（[/cards] 返回 400），错误文案指明是卡片 `mcp`。
+#[tokio::test]
+async fn 卡片_mcp_连不上时建卡返回_400() {
+    let (_registry, router, _dir) = card_router("card-mcp-fail").await;
+    let (status, body) = http(
+        &router,
+        Method::POST,
+        "/cards",
+        Some(TOKEN),
+        Some(json!({
+            "id": "broken",
+            "name": "坏的",
+            "mcp": [{
+                "name": "broken",
+                "url": "http://localhost/mcp",
+                "socket": "/tmp/infer-test-no-such-card-mcp.sock"
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "卡片 MCP 连不上应 400: {body}"
+    );
+    assert!(
+        body.contains("卡片 mcp") && body.contains("连接失败"),
+        "错误文案应说明是卡片 mcp 的连接失败: {body}"
+    );
+    // 建卡失败不落库，也不留在内存里。
+    let (status, _) = http(&router, Method::GET, "/cards/broken", Some(TOKEN), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// 官方 HTTP+JSON（REST）绑定：`POST /agents/<id>/rest/message:send` 能完成一次推理。
+#[tokio::test]
+async fn 经_rest_绑定能发送消息并拿到回答() {
+    let running = start(
+        model([turn([MockStreamEvent::text("经 rest 回答。")])]),
+        vec![],
+    )
+    .await;
+    let (status, body) = http(
+        &running.router,
+        Method::POST,
+        &format!("/agents/{AGENT}/rest/message:send"),
+        None,
+        Some(json!({
+            "message": {
+                "messageId": "rest-1",
+                "role": "ROLE_USER",
+                "parts": [{"text": "经 rest 问"}]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "REST SendMessage 应成功: {body}");
+    assert!(body.contains("经 rest 回答。"), "响应里应有回答: {body}");
+    let parsed: Value = serde_json::from_str(&body).expect("响应应是 JSON");
+    assert!(
+        parsed.get("task").is_some_and(Value::is_object)
+            || parsed.get("message").is_some_and(Value::is_object),
+        "send_message 应返回 task 或 message: {parsed}"
+    );
 }

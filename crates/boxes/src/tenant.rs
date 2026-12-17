@@ -14,6 +14,12 @@ use crate::config::TenantConfig;
 /// 容器名前缀。
 pub const CONTAINER_PREFIX: &str = "boxes-";
 
+/// 租户 id 的长度上限。
+///
+/// 这是输入校验，不是推理限制：租户 id 会进入宿主目录名、容器名、标签、会话表
+/// 与路由表，限制长度避免这些结构被超长名字无限撑大。
+pub const MAX_TENANT_LEN: usize = 64;
+
 /// 标识容器由 boxes 管理的标签键。
 pub const LABEL_MANAGED: &str = "iris.boxes.managed";
 /// 标识租户的标签键。
@@ -50,14 +56,22 @@ impl fmt::Display for TenantId {
 
 /// 校验租户 id。
 ///
-/// 规则：非空；首字符是 ASCII 字母或数字；其余只允许 ASCII 字母、数字、下划线
-/// 和连字符。不允许 `.`、`/`、空白或 `..`，因此可直接用作单个路径分量、容器名
-/// 后缀和标签值。
+/// 规则：非空；长度不超过 [`MAX_TENANT_LEN`] 个字符；首字符是 ASCII 字母或数字；
+/// 其余只允许 ASCII 字母、数字、下划线和连字符。不允许 `.`、`/`、空白或 `..`，
+/// 因此可直接用作单个路径分量、容器名后缀和标签值。
+///
+/// 长度上限是输入校验（防止宿主目录、容器名与路由表无限增长），不是推理限制。
 pub fn validate_tenant(value: &str) -> Result<(), String> {
     let mut chars = value.chars();
     let Some(first) = chars.next() else {
         return Err("租户 id 不能为空".to_string());
     };
+    if value.chars().count() > MAX_TENANT_LEN {
+        return Err(format!(
+            "租户 id 过长：最多 {MAX_TENANT_LEN} 个字符，当前 {} 个",
+            value.chars().count()
+        ));
+    }
     if !first.is_ascii_alphanumeric() {
         return Err(
             "租户 id 必须以 ASCII 字母或数字开头，只能包含字母、数字、下划线和连字符".to_string(),
@@ -152,6 +166,19 @@ mod tests {
         for value in bad {
             assert!(validate_tenant(value).is_err(), "应拒绝 {value:?}");
         }
+    }
+
+    #[test]
+    fn 租户_id_长度上限是_64_字符() {
+        let ok = format!("a{}", "b".repeat(MAX_TENANT_LEN - 1));
+        assert_eq!(ok.len(), MAX_TENANT_LEN);
+        assert!(validate_tenant(&ok).is_ok(), "64 字符应接受");
+
+        let too_long = format!("a{}", "b".repeat(MAX_TENANT_LEN));
+        assert_eq!(too_long.len(), MAX_TENANT_LEN + 1);
+        let error = validate_tenant(&too_long).unwrap_err();
+        assert!(error.contains("过长"), "实际: {error}");
+        assert!(TenantId::parse(&too_long).is_err());
     }
 
     #[test]
