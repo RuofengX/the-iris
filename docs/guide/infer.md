@@ -29,7 +29,7 @@ MCP 工具有三个来源：所有卡片共享的默认 MCP（`IRIS_INFER__DEFAU
 
 要点：
 
-- **两个绑定都挂载**：每张卡片的单卡片路由由 `nest("/jsonrpc", jsonrpc_router(..))`、`nest("/rest", rest_router(..))` 与 `agent_card_router(..)` 合并而成；卡片 `supportedInterfaces` 第 0 位是 JSONRPC（`<base>/agents/<id>/jsonrpc`），第 1 位是 HTTP+JSON（`<base>/agents/<id>/rest`）。REST 的 `/{tenant}/...` 路径别名只把 tenant 当请求字段，上游 `DefaultRequestHandler`/`InMemoryTaskStore` 不按租户隔离任务，隔离仍由主体负责。
+- **两个绑定都挂载**：每张卡片的单卡片路由由 `nest("/jsonrpc", jsonrpc_router(..))`、`nest("/rest", rest_router(..))` 与 `agent_card_router(..)` 合并而成；卡片 `supportedInterfaces` 第 0 位是 JSONRPC（`<base>/agents/<id>/jsonrpc`），第 1 位是 HTTP+JSON（`<base>/agents/<id>/rest`）。REST 的 `/{tenant}/...` 路径别名只把 tenant 当请求字段，`DefaultRequestHandler` 与 `SqliteTaskStore` 不按租户隔离任务，隔离仍由主体与卡片实例负责。
 - **A2A 方法**：JSON-RPC 由官方 `jsonrpc_router` 按 `method` 分派，主要方法名是 `SendMessage`、`SendStreamingMessage`、`GetTask`、`ListTasks`、`CancelTask`、`SubscribeToTask`；REST 是同一套 handler 的 HTTP+JSON 映射（`message:send`、`message:stream`、`tasks/{id}`、`tasks`、`tasks/{id}:cancel`、`tasks/{id}:subscribe`）。push 通知相关方法因没有配置 push 存储而返回不支持。JSON-RPC 的 `SendStreamingMessage`/`SubscribeToTask` 与 REST 的 `message:stream`/`tasks/{id}:subscribe` 走 SSE（SSE 每 15 秒发一个 keep-alive 注释帧）。
 - **版本头**：官方版本检查读取 `A2A-Version`（也可用查询参数 `A2A-Version=1.0`，头优先）。缺失时规范按 `0.3` 处理并被拒绝（JSON-RPC 错误码 `VERSION_NOT_SUPPORTED`）；必须发 `A2A-Version: 1.0`（或 `1.x`）。JSON-RPC 与 REST 两个绑定都走这个检查；AgentCard、`/healthz`、`/cards` 不走。
 - **HTTP 状态码**：JSON-RPC 的业务错误（含版本不被支持、参数错误）仍是 HTTP 200，错误在 JSON-RPC `error` 对象里；REST 的业务错误走 HTTP 状态码与 `{"error":{"code":...,"status":...,"message":...,"details":[]}}` 信封；401 只来自对外入口的 Bearer 鉴权（`WWW-Authenticate: Bearer`，正文 `需要 Bearer token`），413 来自请求体上限（见下）。
@@ -61,7 +61,7 @@ MCP 工具有三个来源：所有卡片共享的默认 MCP（`IRIS_INFER__DEFAU
 
 ### 卡片库与种子
 
-- 卡片持久化在 `IRIS_INFER__CARDS_DB`（默认 `~/.local/share/iris/cards.db`）的 SQLite 表 `cards(id TEXT PRIMARY KEY, spec TEXT NOT NULL)`，`spec` 是 `InferAgent` 的 JSON。
+- 卡片持久化在 `IRIS_INFER__CARDS_DB`（默认 `~/.local/share/iris/cards.db`）的 SQLite 表 `cards(id TEXT PRIMARY KEY, spec TEXT NOT NULL, instance TEXT NOT NULL)`，`spec` 是 `InferAgent` 的 JSON，`instance` 是卡片实例 id（新建或覆盖卡片时重新生成，任务库按它隔离；旧库缺该列时启动自动补上并给旧行补实例 id）。
 - 启动时先读库里的全部卡片并逐张构造运行期部件；`IRIS_INFER__AGENTS` 里的元素只在库里缺该 `id` 时作为种子写入，已在库里的卡片保持原样。因此：改 `IRIS_INFER__AGENTS` 不会覆盖已有卡片；用 `DELETE /cards/<id>` 删掉一张同时还在 `IRIS_INFER__AGENTS` 里的卡片，下次重启会重新补种。要改已有卡片请用 `PUT /cards/<id>` 或直接改 `cards_db`。
 - 启动允许一张卡片都没有（之后可经对外 HTTP 的 `/cards` 创建）；启动阶段也会校验 `IRIS_INFER__AGENTS` 的 id 不重复、非法，以及 `default` 最多一个。
 - 每张卡片按配置构造模型句柄与工具；模型引用解析失败、provider 读不到密钥、或卡片自带 `mcp` 连接/列工具失败，都会使整个启动失败（`build_entry` 返回 `CardError::Invalid`）。库里已有的卡片在每次启动时也会重新连接它的 `mcp`。
@@ -75,7 +75,7 @@ MCP 工具有三个来源：所有卡片共享的默认 MCP（`IRIS_INFER__DEFAU
 - `DELETE /cards/{id}`：成功返回 204；不存在 404。
 - 错误响应体是 `{"error": "说明"}`：400（载荷不合法，如 id 格式、模型引用解析失败、卡片 `mcp` 连接或列工具失败）、404（不存在）、409（id 重复或已有默认卡片）、500（构造运行部件如自调用工具失败，或卡片库出错）。
 
-**改/删立即生效**：新建或覆盖卡片会重新构造该条目的运行期部件（`AgentCard`、模型、卡片 `mcp` 连接、`AgentRuntime`、执行器、`DefaultRequestHandler` 与每卡片的内存 `InMemoryTaskStore`），删除会直接移除条目，新请求立刻走新卡片（或返回 404）。被替换或删除的卡片在内存里的任务记录会丢（`GetTask`/`ListTasks`/`SubscribeToTask` 看不到旧任务）；会话上下文仍在 `infer.db` 里，只要主体、智能体 id 与 `contextId` 相同，重建同 id 的卡片后仍能续上历史。建卡/覆盖时连卡片 `mcp`、列工具在全局写锁之外做（锁内只做冲突重判、落库与内存替换），网络 I/O 期间不影响其它 A2A 请求。**改/删不会主动取消已经在跑的旧任务**：旧任务继续跑完并把结果写回会话；会话互斥与取消登记挂在跨卡片共享的 `Shared` 里，所以旧任务在跑期间，新卡片上同一（主体、智能体 id、`contextId`）的请求仍会被拒（`会话 <contextId> 已有任务在运行`），新卡片上的 `CancelTask` 也仍能按任务 id 找到并置位旧任务的取消句柄（权限照常按主体校验）。旧任务记录留在旧 handler 的 `InMemoryTaskStore` 里，新卡片的 handler 没有它，所以 `GetTask`/`ListTasks`/`SubscribeToTask` 看不到旧任务。
+**改/删立即生效**：新建或覆盖卡片会重新构造该条目的运行期部件（`AgentCard`、模型、卡片 `mcp` 连接、`AgentRuntime`、执行器、`DefaultRequestHandler` 与按卡片实例隔离的 `SqliteTaskStore` 视图），删除会直接移除条目，新请求立刻走新卡片（或返回 404）。新建或覆盖卡片会换新的实例 id；旧实例的任务记录留在任务库里但新卡片看不到（`GetTask`/`ListTasks`/`SubscribeToTask`/`CancelTask` 按 `TASK_NOT_FOUND`），重启装载时清理不属于当前卡片实例的孤立记录；会话上下文仍在 `infer.db` 里，只要主体、智能体 id 与 `contextId` 相同，重建同 id 的卡片后仍能续上历史。建卡/覆盖时连卡片 `mcp`、列工具在全局写锁之外做（锁内只做冲突重判、落库与内存替换），网络 I/O 期间不影响其它 A2A 请求。**改/删不会主动取消已经在跑的旧任务**：旧任务继续跑完并把结果写回会话（任务记录写在旧实例名下）；会话互斥与取消登记挂在跨卡片共享的 `Shared` 里，所以旧任务在跑期间，新卡片上同一（主体、智能体 id、`contextId`）的请求仍会被拒（`会话 <contextId> 已有任务在运行`）；执行器层的取消句柄仍按主体保留在 `Shared`，但新卡片的任务视图查不到旧任务记录，经 A2A 的 `CancelTask` 会按 `TASK_NOT_FOUND` 处理。
 
 根卡片的选择：`Registry::default_card` 先取 `default=true` 的卡片（按 id 最小），没有则取全部卡片里 id 最小的；没有卡片时 `/` 根卡片返回 404。
 
@@ -86,7 +86,7 @@ MCP 工具有三个来源：所有卡片共享的默认 MCP（`IRIS_INFER__DEFAU
 ### 映射
 
 - **`contextId` 是会话**：落到 infer 自己的 SQLite 库（`IRIS_INFER__DB`，默认 `~/.local/share/iris/infer.db`），底层是 `rig-memory` 的会话日志落在 `rig-sqlite` 上（`core::SessionStore`）。会话里是完整的 `core::Context` 消息列表（system 提示、用户消息、模型回复、工具调用与工具结果），上下文是推理的唯一状态。
-- **`taskId` 是一次推理**：任务记录由官方 `DefaultRequestHandler` 与每卡片的 `InMemoryTaskStore` 管理，存在内存里；每个智能体的终态任务记录最多保留 256 条（`Shared.terminal_task_limit = 256`，只是内存回收，不是推理上限）。
+- **`taskId` 是一次推理**：任务记录由官方 `DefaultRequestHandler` 与每卡片实例的 `SqliteTaskStore`（`crates/infer/src/tasks.rs`）落到 infer 自己的 SQLite 任务库（`IRIS_INFER__TASKS_DB`，默认与 `cards_db` 同目录的 `tasks.db`，新建目录 0700、新库文件 0600）；整条 `a2a::Task` 存成一列 JSON，另带主体、调用深度、版本与进入终态的顺序；重启后同主体仍能查到自己的记录。每卡片实例的终态任务记录最多保留 256 条（`Shared.terminal_task_limit = 256`，只是记录回收，不是推理上限）。
 - 新 `contextId` 的会话是空的，首次推理会先放入系统提示再追加用户提示；续聊同一 `contextId` 时直接从库里读已有上下文继续追加。
 - 客户端给 `taskId` 走续接：上游先要求该 `taskId` 存在（否则 `task_not_found`），终态任务不能再续（`UNSUPPORTED_OPERATION`），且若同时给 `contextId` 必须与任务所属 context 一致；续接时上游把上一条状态消息与本轮用户消息追加进 `Task.history`。infer 的 `task_snapshot` 再按 `messageId` 判断本轮用户消息是否已经在 history 里，不在才补进去（避免旧 `stored_task` 丢掉本轮消息）。
 
@@ -106,7 +106,7 @@ MCP 工具有三个来源：所有卡片共享的默认 MCP（`IRIS_INFER__DEFAU
 
 隔离效果：同一 UDS 上的不同 uid（或不同 token 的主体）拿别人的 `contextId` 接不上别人的会话（键不同）；请求 metadata 的 `iris.parent_task_id` 必须是服务端登记过且属于当前主体的任务，否则报 `invalid_params`；父任务深度由服务端按父任务记录计算（父任务深度 + 1），只注入推理的 `TaskScope` 给工具，不因深度拒绝请求；执行器里的取消句柄按任务 id 登记并记录所属主体，`CancelTask` 只置位同主体的取消句柄。
 
-**任务记录也按主体隔离**：`Shared.task_owners` 记 task id 到主体的归属，跟终态任务记录同寿命（终态记录回收时一起清）。每张卡片的 `DefaultRequestHandler` 装了 `RequestAuthorizer`（`executor.rs::authorize_task`），跨主体的 `GetTask` / `CancelTask` / `SubscribeToTask` 一律返回「任务不存在」（`TASK_NOT_FOUND`），不会先把别人的任务标成已取消；`ListTasks` 由 `PrincipalScopedHandler` 逐页取回后按主体过滤，重算 `next_page_token` / `total_size` / `page_size`。`run_task` panic 时任务记录停在非终态、不会被终态回收，任务守卫在析构里把该任务的归属、谱系与取消登记一起清掉；正常结束或错误返回的任务归属保留到终态记录回收。
+**任务记录也按主体隔离**：`Shared.task_owners` 记 task id 到主体的归属，跟任务记录同寿命（终态记录回收时一起清）；任务记录落库时同时写 `principal` 与调用深度，启动装载卡片时再恢复到共享表，所以重启后同主体仍能 `GetTask`/`ListTasks`/`CancelTask` 自己名下的记录。每张卡片的 `DefaultRequestHandler` 装了 `RequestAuthorizer`（`executor.rs::authorize_task`），跨主体的 `GetTask` / `CancelTask` / `SubscribeToTask` 一律返回「任务不存在」（`TASK_NOT_FOUND`），不会先把别人的任务标成已取消；`ListTasks` 由 `PrincipalScopedHandler` 逐页取回后按主体过滤，重算 `next_page_token` / `total_size` / `page_size`。`run_task` panic 时任务记录停在非终态、不会被终态回收，任务守卫在析构里把该任务的归属、谱系与取消登记一起清掉；正常结束或错误返回的任务归属保留到终态记录回收。卡片被覆盖或删除后会换新实例 id，旧实例的任务记录对新卡片不可见（`GetTask`/`ListTasks` 查不到）；库里不属于当前卡片实例的孤立记录在下次启动装载时清理。
 
 **自调用（`allow_self`）**：自调用工具经本机 UDS 回连 infer，连接方 uid 就是 `iris-infer` 自己的 uid；执行器把这种「内部调用」单独放行——可以引用任何存在的父任务，子任务主体继承父任务主体（不继承连接方 uid），也能读取/取消这些任务。因此跨 uid 调用方开启 `allow_self` 时，子任务仍归属原主体，其他主体看不到。边界：同 uid 的本机客户端都在这个信任圈内（与现有「同 uid 即同义」的边界一致）。详细行为与测试见本节末尾的集成测试说明。
 
@@ -180,6 +180,7 @@ MCP 工具有三个来源：所有卡片共享的默认 MCP（`IRIS_INFER__DEFAU
 | `IRIS_INFER__SOCKET` | `/run/iris/sockets/infer.sock` | 本机 UDS 路径；空串回退默认值，本机入口不可关。套接字固定 `0660`，属组继承父目录 setgid。 |
 | `IRIS_INFER__DB` | `~/.local/share/iris/infer.db` | 会话库（SQLite；新建目录 0700、新库文件 0600）。 |
 | `IRIS_INFER__CARDS_DB` | `~/.local/share/iris/cards.db` | 卡片库（SQLite）。 |
+| `IRIS_INFER__TASKS_DB` | 空（取 `cards_db` 同目录的 `tasks.db`，默认 `~/.local/share/iris/tasks.db`） | 任务记录库（SQLite；新建目录 0700、新库文件 0600）。 |
 | `IRIS_INFER__AGENTS` | `[]` | 智能体 JSON 数组（`InferAgent`，可带卡片 `mcp`）；只在卡片库缺该 `id` 时作为种子写入。 |
 | `IRIS_INFER__DEFAULT_MCP` | `[]` | 所有智能体默认加载的 MCP 服务器（`McpConfig` JSON 数组）。 |
 | `IRIS_INFER__HTTP__LISTEN` | 空 | 对外 HTTP 监听地址（如 `127.0.0.1:8080`）；空表示不开对外入口。 |
@@ -315,19 +316,19 @@ curl -sS --unix-socket /run/iris/sockets/infer.sock \
 
 ## 验证
 
-- `cargo test -p infer`：`crates/infer/src/executor.rs` 的单元测试覆盖取消窗口与取消登记清理、同会话并发被拒、父任务主体归属与深度、续接快照按 `message_id` 补消息、敏感 metadata 脱敏、落库失败降级、不同主体会话隔离、取消只对同一主体生效；`crates/infer/tests/server.rs` 覆盖对外 HTTP 的 401/`/healthz`、`/cards` 增删改查并落盘、新建卡片立即跑 A2A、boxes 注入、主体头伪造无效、对外入口会话记在 token 主体下、按请求 `iris.mcp` 调用远端 MCP、卡片自带 `mcp` 成功与连不上返回 400、REST `POST /agents/<id>/rest/message:send`、跨主体任务隔离（GetTask/CancelTask/SubscribeToTask 拒为 `TASK_NOT_FOUND`、任务不被标成已取消、`ListTasks` 仅列本主体）、`allow_self` 自调用子任务继承父任务主体。
+- `cargo test -p infer`：`crates/infer/src/executor.rs` 的单元测试覆盖取消窗口与取消登记清理、同会话并发被拒、父任务主体归属与深度、续接快照按 `message_id` 补消息、敏感 metadata 脱敏、落库失败降级、不同主体会话隔离、取消只对同一主体生效；`crates/infer/src/tasks.rs` 覆盖任务库持久化与重启恢复、列表过滤/分页与上游 `InMemoryTaskStore` 逐项一致、终态上限回收与重启恢复、卡片实例隔离与孤立记录清理、包装器回收同步清归属与谱系、任务库权限 0700/0600；`crates/infer/tests/server.rs` 覆盖对外 HTTP 的 401/`/healthz`、`/cards` 增删改查并落盘、新建卡片立即跑 A2A、boxes 注入、主体头伪造无效、对外入口会话记在 token 主体下、按请求 `iris.mcp` 调用远端 MCP、卡片自带 `mcp` 成功与连不上返回 400、REST `POST /agents/<id>/rest/message:send`、跨主体任务隔离、`allow_self` 自调用子任务继承父任务主体、重启后任务记录与分页可查、改卡片/删后重建看不到旧任务记录。
 - `cargo test -p e2e`：跨服务端到端场景（`crates/e2e/tests/{skill_mcp,khala_mcp,http_cards,irish_shell}.rs`），起真实 UDS/TCP 服务并用 rig 的 `MockCompletionModel` 脚本化模型；其中 `http_cards` 覆盖真实 TCP 上的卡片 CRUD、鉴权与两个 token 主体的会话隔离。
 - `bash scripts/verify.sh`：仓库级一键门禁（cargo test/clippy/fmt、irisos 单元测试、`bash -n irisos/provision.sh`、`render-config.py --check`）；`nix flake check` 复用同一份离线步骤。
 - `irisos/vm-verify/`（`stage.sh`、`serve.py`、`launch.sh`、`run.sh`）：纯 qemu 验证机上端到端跑 provision、四个服务、UDS/对外 HTTP A2A、卡片 CRUD 与 `irish -c`/`-p`，步骤与其自身限制见 `irisos/vm-verify/README.md`。
 
 ## 已知边界与限制
 
-- **任务记录在内存里**：任务由每卡片的 `InMemoryTaskStore` 存内存，重启后 `GetTask`/`ListTasks`/`SubscribeToTask` 看不到历史任务；每卡片终态任务只保留最近 256 条用于回收（不是推理上限）。会话上下文在 `infer.db` 里，重启后同一 `contextId` 可以续聊（会话键相同）。
+- **任务记录持久化**：任务由每卡片实例的 `SqliteTaskStore` 落在 `IRIS_INFER__TASKS_DB`（默认与 `cards_db` 同目录的 `tasks.db`，新建目录 0700/文件 0600）；重启后同主体仍能 `GetTask`/`ListTasks`/`SubscribeToTask` 查到自己名下的记录（跨主体继续被拒，分页字段重算正确），每卡片视图保留最近 256 条终态任务用于回收（不是推理上限）。知道旧 `taskId` 的客户端可以在重启后读回已完成的任务。任务入 store 到 `run_task` 登记主体之间有一段极短窗口；崩溃在归属写入之前留下的未完成任务没有 `principal`，重启后不对任何主体可见（不恢复归属）。
 - **主体隔离**：会话、父任务归属、执行器取消句柄与任务记录（`GetTask`/`CancelTask`/`SubscribeToTask` 按主体拒为 `TASK_NOT_FOUND`，`ListTasks` 按主体过滤）都按主体隔离；集成测试 `跨主体不能读取或取消别人的任务` 与 `自调用子任务继承父任务主体` 覆盖。已知剩余边界：任务入 store 到 `run_task` 登记归属之间有极短窗口，窗口内同主体的 `GetTask`/`CancelTask`/`SubscribeToTask` 也会拿到 `TASK_NOT_FOUND`（跨主体不泄露存在性）；同 uid 的本机客户端按内部调用处理（可访问任意主体任务），与「同 uid 即同信」边界一致。
 - **`subscribe`（`SubscribeToTask`）**：支持。上游的实现是：活动任务的首帧从执行中的内存任务快照发出，随后是 broadcast 事件；订阅者落在 32 条事件缓冲后面时收到错误并结束流（`subscription fell behind active execution`）；对已经终态的任务订阅返回 `UNSUPPORTED_OPERATION`；任务处于两轮之间时先发存储里的任务快照再跟随下一次执行。**已对照 `a2a-server-lf 0.6.0` 源码核实不会泄露敏感 metadata**：首帧用 `prepare_task_for_execution` 构造的 task（新建时 `metadata=None`，续接取自 `SanitizingTaskStore::get`），两轮之间读同一个包装，流事件由执行器 `task_snapshot` 与带清理的状态/产物构造。
 - **不设推理硬上限**：不设步数、回合数、深度、上下文窗口、token 预算或单任务超时的硬上限；只有显式取消。服务端会算调用深度并注入工具作用域，但不按深度拒绝；上下文随会话持续累积到 `infer.db`，窗口由模型侧处理，infer 不截断。
 - **两个绑定与未支持的方法**：JSON-RPC 与官方 HTTP+JSON/REST 都已挂载；push 通知未配置存储（JSON-RPC 方法不支持，REST 的 pushNotificationConfigs 路由报不支持）；`GetExtendedAgentCard`/`GET .../rest/extendedAgentCard` 没有配置扩展卡片来源（按上游行为报错）；REST 的 `/{tenant}/...` 路径别名只传递 tenant 字段，不提供租户级隔离。
-- **卡片 `mcp` 的边界**：卡片 `mcp` 只在建卡/覆盖与启动装载时连接一次，运行期不会热重连（改端点用 `PUT /cards/{id}` 重建卡片，或改 `cards_db` 后重启）；连接失败使建卡失败（400）且不落库，但库里已有卡片在重启装载时连不上会让启动失败；握手也跟随 `mcp[].timeout_secs`。改/删卡片会重建内存任务存储（旧任务记录丢），已落库会话保留。**改/删时已经在跑的任务不会被主动取消**：旧执行器会跑到结束并把结果写进 `infer.db` 的会话（同一主体/智能体 id/contextId 的新卡片能读到这段历史）；会话互斥与取消登记在跨卡片共享的 `Shared` 里，所以旧任务在跑期间新卡片上同一（主体、智能体、contextId）的请求仍被拒，新卡片的 `CancelTask` 仍能取消旧任务（按主体校验）。旧任务记录留在旧 handler 的内存任务存储里，新卡片的 handler 看不到它（`GetTask`/`ListTasks`/`SubscribeToTask` 按看不到/`TASK_NOT_FOUND` 处理）；新请求立刻用新卡片。
+- **卡片 `mcp` 的边界**：卡片 `mcp` 只在建卡/覆盖与启动装载时连接一次，运行期不会热重连（改端点用 `PUT /cards/{id}` 重建卡片，或改 `cards_db` 后重启）；连接失败使建卡失败（400）且不落库，但库里已有卡片在重启装载时连不上会让启动失败；握手也跟随 `mcp[].timeout_secs`。改/删卡片会重建任务存储视图（新实例 id）：旧实例的任务记录不删但新卡片看不到（`GetTask`/`ListTasks`/`SubscribeToTask`/`CancelTask` 按看不到/`TASK_NOT_FOUND` 处理），重启装载时清理不属于当前卡片实例的孤立记录；已落库会话保留。**改/删时已经在跑的任务不会被主动取消**：旧执行器会跑到结束并把结果写进 `infer.db` 的会话（同一主体/智能体 id/contextId 的新卡片能读到这段历史），任务记录写在旧实例名下；会话互斥与取消登记在跨卡片共享的 `Shared` 里，所以旧任务在跑期间新卡片上同一（主体、智能体、contextId）的请求仍被拒；执行器层的取消句柄仍按主体保留在 `Shared`，但新卡片的任务视图查不到旧任务记录（A2A `CancelTask` 按 `TASK_NOT_FOUND` 处理）。新请求立刻用新卡片。
 - **种子只补缺**：`IRIS_INFER__AGENTS` 只在库里缺该 id 时写入；删掉种子卡片后重启会重新出现；改环境里的种子不会覆盖已有卡片。
 - **自调用与主体**：`allow_self` 自调用走本机 UDS，连接方 uid 是 `iris-infer` 自身，执行器按「内部调用」放行并让子任务继承父任务主体；已由集成测试 `自调用子任务继承父任务主体` 覆盖（A 的 token 主体触发 `allow_self`，父子任务都归属 A，B 读/取消/列表都看不到）。
 - **对外入口只有一个主体**：只有一个 Bearer token，拿到同一 token 的调用方互相不隔离（会话、任务记录、取消权限都按同一个 token 主体算）；换 token 要到文件里改并重启。

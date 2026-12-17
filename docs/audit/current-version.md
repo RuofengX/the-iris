@@ -96,9 +96,10 @@
   写进文档；C-17 `Emitter` 增量（`Update::Reasoning` 追加 + `ReplaceReasoning`）、
   `contextId` 不回写空、渲染失败后继续排空；C-18 私有目录回退提示给用户；infer 锁中毒
   统一、配置校验与取消/并发/历史/存储失败/按请求 MCP 成功路径测试补齐。
-- **仍属后续**：跨 crate 重复小工具下沉；irish 交互循环自动化；持久化 TaskStore、
-  push notifications/gRPC。已经补上的：真实 Podman 路径（bootc 真机实测）、
-  `base64`/`rmcp` 版本一致、真实 bootc 镜像启动（升级/回滚仍需镜像仓库）。
+- **仍属后续**：跨 crate 重复小工具下沉；push notifications/gRPC；真实 TTY/PTY 交互细节。
+  已经补上的：真实 Podman 路径（bootc 真机实测）、`base64`/`rmcp` 版本一致、
+  持久化 TaskStore（`SqliteTaskStore`，任务库默认与 `cards_db` 同目录的 `tasks.db`）、
+  真实 bootc 镜像启动（升级/回滚仍需镜像仓库）。
 
 其余发现供后续排期（每条都能落到 文件:行号，此处只给关键证据与修复方向）。
 
@@ -112,7 +113,7 @@
 | S-4 | P1（已修）| `tmpfiles` 声明 `/run/iris/sockets/khala-nodes` 属主为 `iris`，但镜像里只有 `iris-infer`/`iris-services`，首次启动该条失效 | `irisos/tmpfiles/iris.conf:19`、`irisos/sysusers/iris.conf` | 已删除该行，改由 provision 的 `ensure_khala_node_socket_dir` 创建 |
 | S-5 | P1（已修） | skill 根级 symlink 用 `open_child_dir_follow` 不加 `RESOLVE_BENEATH`，可指向根外并读取 frontmatter 与文件清单（正文读取仍被拦） | `crates/skill/src/scanner.rs:124-138,368`、`daemon/mcp.rs:83-101` | 根级 symlink 限制在已配置根的 canonical 集合内，根外标不可写 |
 | S-6 | P1（已修） | khala 节点作用域套接字目录每次 attempt 都按路径 `chmod`，配置指向共享目录时会改坏别人的目录；启动清理会删目录里任意 `*.sock` | `crates/khala/src/daemon/attempts.rs:229-241`、`registry.rs:249-260` | 只对自建目录设权限并 `fchown`/`fchmod` on FD；只删确认无主的残留套接字 |
-| S-7 | P1（按设计保留） | khala 读端点 `list_graphs` 直接给出写凭据（图 id），读写套接字权限完全相同；已确认「读即写」（用户决定套接字权限固定 `0660`、不做鉴权），已写进 guide 与工具描述 | `crates/khala/src/main.rs:48-55`、`daemon/ops.rs:1315-1331` | 文档硬约束 + `source_runs` 遮蔽（S-17）；将来要真隔离需独立组或 per-graph 写凭据 |
+| S-7 | P1（已加可选写凭据） | khala 读端点 `list_graphs` 列出图 id，读写套接字权限相同；现已支持 `IRIS_KHALA__WRITE_TOKEN_FILE` 写端点 Bearer 凭据（irisOS 渲染与 provision 生成），未配置时向前兼容不鉴权并警告（此时仍「读即写」）；已写进 guide 与工具描述 | `crates/khala/src/main.rs:48-55`、`daemon/ops.rs:1315-1331` | 文档硬约束 + `source_runs` 遮蔽（S-17）；将来要真隔离需独立组或 per-graph 写凭据 |
 | S-8 | P1（已修） | boxes 的 shell 输出与 `fs_read`/`fs_edit` 无内存上限（`yes` 或 1T 稀疏文件即可 OOM 共享守护进程） | `crates/boxes/src/shell.rs:102-110,386-408,518-533`、`fs.rs:270-283,386-392` | 有界环形缓冲/落盘 spool；按 offset 读区间而不是 `read_to_end` |
 | S-9 | P1（已修） | boxes 取消/超时杀进程组的 pid 文件竞态：wrapper 尚未写 pid 文件时 `KILL_SCRIPT` 静默退出，命令在「已取消」后继续跑 | `crates/boxes/src/backend/podman.rs:44-55`、`shell.rs:500-515,563-574` | pid 文件有限重试，`start_exec` 也进 `select!` |
 | S-10 | P1（已修） | core `ShellTool::send` 在全局会话锁内 `write_all().await`，子进程不读 stdin 时整个工具永久卡死 | `crates/core/src/tool/shell.rs:315-331` | 锁内只取 stdin 句柄，锁外写 |
@@ -180,7 +181,8 @@
 
 ## 四、上游复用核对（结论：合规）
 
-- 正确复用：官方 `DefaultRequestHandler`/`InMemoryTaskStore`/`AgentExecutor`/`TaskStore`、
+- 正确复用：官方 `DefaultRequestHandler`/`AgentExecutor`/`TaskStore`（生产实现
+  `SqliteTaskStore` 用 SQLite 落库，测试与语义对齐基准仍用官方 `InMemoryTaskStore`）、
   `jsonrpc_router`/`agent_card_router`、`a2a-client-lf` 传输工厂、`rmcp` 的
   `StreamableHttpService`/`LocalSessionManager`/`#[tool_router]`、`bollard` 的容器与 exec API、
   `rustix::fs::openat2`、`figment`/`shellexpand`。
@@ -203,7 +205,9 @@
   与 REST `POST /agents/<id>/rest/message:send`（`crates/infer/tests/server.rs`）。
   任务记录层主体过滤（`GetTask`/`ListTasks`/`SubscribeToTask` 与跨主体 `CancelTask` 的
   TaskStore 置态）也已补齐：`RequestAuthorizer` 拒跨主体访问、`PrincipalScopedHandler`
-  过滤 `ListTasks`，以及 `allow_self` 自调用继承父任务主体，均有集成测试。
+  过滤 `ListTasks`，以及 `allow_self` 自调用继承父任务主体，均有集成测试；持久化
+  TaskStore（`crates/infer/src/tasks.rs::SqliteTaskStore`）也已有单测与重启集成测试
+  （重启后 `GetTask`/`ListTasks` 分页与跨主体拒访、卡片实例隔离与孤立记录清理）。
 - core（已补）：失败轮次重试、`StopReason::Length`、流中断 `Incomplete`、`Assembly` 取舍
   规则、`timeout_secs` 行为、并发 `bind_unix_with`、`remove_dir_tree_under` 遇中间符号
   链接；当前 114 个单元测试全绿。
@@ -217,8 +221,8 @@
   名已统一为 `IRIS_BOXES_TEST_*`），需宿主 rootless Podman 与预载镜像，本轮 VM 里未跑。
 - irish（部分已补）：`-c`/`-p`/脚本/非 TTY/登录壳/退出码有 CLI 自动化测试；
   `-p --local` 与 `::` 全链路已由 `crates/e2e/tests/irish_shell.rs` 覆盖（infer 经 UDS
-  MCP 调真实 irish 本机 shell 工具）；**交互循环自动化仍无测试**。
-- irisos：`default_mcp` 凭据（已补）；第二批已补 `providers` 大小写/重名、`boxes.tenants` 非法值、uid 范围、`_systemd_quote` 的引号/换行/`\r`/C0 控制字符、`--check` 失败路径、`--strip-secrets` 往返、幂等与残留文件，并新增部署文件静态回归检查；卡片 `mcp` 与 `default_mcp` 共用一份校验（拒绝字面凭据、只允许 HTTP、需要 `url` 或 `socket`）；现共 46 项（`test_render_config.py` 25 + `test_bootc_verify.py` 4 + `test_deploy_files.py` 7 + `test_vm_verify.py` 10，含 `irisos/vm-verify` 的静态检查）。
+  MCP 调真实 irish 本机 shell 工具）；交互循环已有自动化测试（普通命令/退出码/空行多行/EOF/Ctrl-C/SIGINT 取消、`:` 与 `::` 路由、`::` 改目录后提示符刷新、非 TTY 行首冒号）；真实 TTY/PTY 下的行编辑/补全/TUI 渲染仍未覆盖。
+- irisos：`default_mcp` 凭据（已补）；第二批已补 `providers` 大小写/重名、`boxes.tenants` 非法值、uid 范围、`_systemd_quote` 的引号/换行/`\r`/C0 控制字符、`--check` 失败路径、`--strip-secrets` 往返、幂等与残留文件，并新增部署文件静态回归检查；卡片 `mcp` 与 `default_mcp` 共用一份校验（拒绝字面凭据、只允许 HTTP、需要 `url` 或 `socket`）；现共 48 项（`test_render_config.py` 26 + `test_bootc_verify.py` 4 + `test_deploy_files.py` 8 + `test_vm_verify.py` 10，含 `irisos/vm-verify` 的静态检查）。
 - 仓库级：`cargo test -p e2e` 四个跨服务场景（`skill_mcp`/`khala_mcp`/`http_cards`/
   `irish_shell`，真实 UDS/TCP 服务 + rig 脚本化 mock 模型）；`scripts/verify.sh` 一键
   门禁；`nix flake check` 的离线检查；`irisos/vm-verify` 纯 qemu 验证机。
@@ -230,8 +234,8 @@
 2. 正确性：C-1/C-2、C-4/C-8/C-9/C-10、C-5/C-6/C-11/C-12、C-7/C-13/C-14、
    C-15/C-16/C-17（已修；C-15 为文档化）。
 3. 隐式上限与配置契约：MCP 超时/响应上限显式化或写明、统一 `0` 语义、渲染器校验（已修）。
-4. infer 能力补齐：卡片 `mcp`、REST 绑定、任务记录层主体过滤与 `allow_self` 自调用主体
-   继承均已落地；仍待：持久化 TaskStore、push notifications 与 gRPC。
+4. infer 能力补齐：卡片 `mcp`、REST 绑定、任务记录层主体过滤、`allow_self` 自调用主体
+   继承与持久化 TaskStore 均已落地；仍待：push notifications 与 gRPC。
 5. 仍属后续：bootc 升级/回滚验证（启动与 provision 已在真机验过）、真实 Podman
    集成测试 CI 化（已在本机 bootc 真机跑通）、真实模型 key、irish 交互循环自动化。
    本轮又修：`cards.db` 新建即 0700/0600、`Registry::delete` 先落库再移内存、

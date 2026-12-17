@@ -243,7 +243,7 @@ impl InferServer {
     }
 }
 
-/// 终态任务记录在内存里保留多少条；只是内存回收，不是推理上限。
+/// 每个卡片视图保留多少条终态任务记录；只是记录回收，不是推理上限。
 const TERMINAL_TASK_LIMIT: usize = 256;
 
 /// 按配置构建服务。启动时允许一张卡片都没有（可以后续经对外 HTTP 的 `/cards`
@@ -291,15 +291,18 @@ pub async fn build(config: &Config) -> Result<InferServer, InferError> {
             .build_model(reference)
             .map_err(|error| error.to_string())
     });
-    let registry = Registry::open(RegistryOptions {
-        store_path: config.cards_db_path(),
-        seed: config.agents.clone(),
-        base: config.base_url(),
-        socket: socket.clone(),
-        tools,
-        model,
-        shared,
-    })
+    let registry = Registry::open_with_tasks(
+        RegistryOptions {
+            store_path: config.cards_db_path(),
+            seed: config.agents.clone(),
+            base: config.base_url(),
+            socket: socket.clone(),
+            tools,
+            model,
+            shared,
+        },
+        config.tasks_db_path(),
+    )
     .await?;
 
     let uds = uds_router(Arc::clone(&registry));

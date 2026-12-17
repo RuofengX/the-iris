@@ -784,6 +784,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn 单冒号路由到沙盒并带_boxes_mcp() {
+        // AI 回合会装/恢复进程范围的 SIGINT 处理器，所有这类测试串行化，
+        // 以免与 SIGINT 测试互换处理器导致偶发失败。
+        let _sigint = SIGINT_LOCK.lock().await;
         let dir = TestDir::new("sandbox");
         let infer_dir = dir.path().join("infer");
         std::fs::create_dir_all(&infer_dir).unwrap();

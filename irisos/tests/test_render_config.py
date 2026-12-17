@@ -179,6 +179,7 @@ class RenderConfigTests(unittest.TestCase):
             {
                 "infer": {
                     "cards_db": "/var/lib/iris-infer/cards.db",
+                    "tasks_db": "/var/lib/iris-infer/tasks.db",
                     "http": {
                         "listen": "127.0.0.1:8080",
                         "token_file": "/var/lib/iris-infer/iris-infer-http-token",
@@ -192,6 +193,7 @@ class RenderConfigTests(unittest.TestCase):
         )
         infer = envs["infer"]
         self.assertEqual(infer["IRIS_INFER__CARDS_DB"], "/var/lib/iris-infer/cards.db")
+        self.assertEqual(infer["IRIS_INFER__TASKS_DB"], "/var/lib/iris-infer/tasks.db")
         self.assertEqual(infer["IRIS_INFER__HTTP__LISTEN"], "127.0.0.1:8080")
         self.assertEqual(infer["IRIS_INFER__HTTP__TOKEN_FILE"], "/var/lib/iris-infer/iris-infer-http-token")
         self.assertEqual(infer["IRIS_INFER__HTTP__PUBLIC_URL"], "https://iris.example.invalid")

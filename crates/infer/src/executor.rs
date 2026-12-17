@@ -44,9 +44,10 @@
 //! - 流式事件：文本与思考的分片各走一个 artifact，结束时用完整答案替换文本
 //!   artifact（`append=false`），再发终态。
 //! - 持久化：会话上下文在接收提示时先存一次，每个完成的 step 之后再存一次，
-//!   任务结束时再存一次；任务记录本身由官方 `InMemoryTaskStore` 放在内存里，
-//!   只保证已完成任务的上下文恢复。答案与终态事件先发给调用方，之后才等落库；
-//!   落库失败只在 stderr 告警，不把已经算出来的答案抹掉。
+//!   任务结束时再存一次；任务记录由 `crate::tasks::SqliteTaskStore` 落到任务库
+//!   （`IRIS_INFER__TASKS_DB`），重启后仍能按主体查到（归属与谱系随任务记录
+//!   落库并在装载卡片时恢复到 `Shared`）。答案与终态事件先发给调用方，之后才等
+//!   落库；落库失败只在 stderr 告警，不把已经算出来的答案抹掉。
 //! - 用量：终态 status update 的 metadata 与终态答案 artifact 的 metadata 都带
 //!   `META_USAGE`（`iris.usage`），供 khala 等 A2A 客户端读回累计用量。
 
@@ -166,6 +167,27 @@ impl Shared {
             .unwrap_or_else(|error| error.into_inner())
             .get(task_id)
             .cloned()
+    }
+
+    /// 任务登记的调用深度；未登记时返回 `None`。
+    pub(crate) fn task_depth(&self, task_id: &str) -> Option<u32> {
+        self.lineage
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(task_id)
+            .copied()
+    }
+
+    /// 装载任务库时把持久化的任务归属与深度写回共享表。
+    pub(crate) fn restore_task(&self, task_id: &str, owner: &str, depth: u32) {
+        self.task_owners
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(task_id.to_string(), owner.to_string());
+        self.lineage
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(task_id.to_string(), depth);
     }
 }
 
@@ -1047,10 +1069,12 @@ fn stop_reason_text(stop: &StopReason) -> String {
 /// 任务存储包装：任务记录落盘与读出都先清掉敏感 metadata，并跟着终态记录的回收
 /// 一同清掉任务归属与谱系。
 ///
-/// 官方 `InMemoryTaskStore` 在终态任务超过上限时按进入终态的先后回收最早的记录
-/// （`with_terminal_task_limit`）。包装器用同样的规则、同样的上限记一份终态队列，
-/// 回收时把 [`Shared::task_owners`] 与 [`Shared::lineage`] 里的登记一起清掉：已结束
-/// 的任务只要记录还在就仍能按主体查到，记录被回收后登记也一起消失。
+/// 内层存储（生产是 `crate::tasks::SqliteTaskStore`，测试也用官方
+/// `InMemoryTaskStore`）在终态任务超过上限时按进入终态的先后回收最早的记录；包装器
+/// 用同样的规则、同样的上限记一份终态队列，回收时把 [`Shared::task_owners`] 与
+/// [`Shared::lineage`] 里的登记一起清掉：已结束的任务只要记录还在就仍能按主体
+/// 查到，记录被回收后登记也一起消失。持久化存储重启后已有的终态记录通过
+/// [`SanitizingTaskStore::with_terminal_ids`] 恢复到队列里，保持两边同步。
 pub(crate) struct SanitizingTaskStore<S> {
     inner: S,
     shared: Arc<Shared>,
@@ -1077,6 +1101,23 @@ impl<S> SanitizingTaskStore<S> {
             terminal_task_limit,
             terminal: Mutex::new(TerminalQueue::default()),
         }
+    }
+
+    /// 装载持久化存储里已有的终态任务 id（按进入终态先后），让包装器的回收
+    /// 队列与内层存储一致；没有上限时不记队列。
+    pub(crate) fn with_terminal_ids(self, ids: impl IntoIterator<Item = String>) -> Self {
+        if self.terminal_task_limit.is_some() {
+            let mut terminal = self
+                .terminal
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            for task_id in ids {
+                if terminal.seen.insert(task_id.clone()) {
+                    terminal.order.push_back(task_id);
+                }
+            }
+        }
+        self
     }
 
     /// 记一个任务进入终态；超过上限时把最早进入终态的任务登记一起回收。

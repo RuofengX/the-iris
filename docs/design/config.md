@@ -62,6 +62,7 @@ infer 默认只提供本机 Unix 域套接字入口（`http://localhost` 卡片�
 | `IRIS_INFER__SOCKET` | 本机 A2A 入口（Unix 域套接字）；空串回退默认路径（本机入口不可关） | `/run/iris/sockets/infer.sock` |
 | `IRIS_INFER__DB` | 会话库（SQLite） | `~/.local/share/iris/infer.db` |
 | `IRIS_INFER__CARDS_DB` | 卡片库（SQLite） | `~/.local/share/iris/cards.db` |
+| `IRIS_INFER__TASKS_DB` | 任务记录库（SQLite；整条 `Task` 存 JSON，带主体与卡片实例视图列） | 空：取 `cards_db` 同目录的 `tasks.db`（默认即 `~/.local/share/iris/tasks.db`） |
 | `IRIS_INFER__AGENTS` | 智能体，JSON 数组（字段见下）；只在卡片库缺该 `id` 时作为种子写入 | `[]` |
 | `IRIS_INFER__DEFAULT_MCP` | 所有智能体默认加载的 MCP 服务器（`McpConfig` JSON 数组） | `[]` |
 | `IRIS_INFER__HTTP__LISTEN` | 对外 HTTP 监听地址（如 `127.0.0.1:8080`）；空 = 不开对外 HTTP 服务 | 空 |
@@ -80,7 +81,7 @@ infer 默认只提供本机 Unix 域套接字入口（`http://localhost` 卡片�
 的一张，一张卡片都没有时返回 404。启动时允许一张卡片都没有（可以后续经对外 HTTP
 的 `/cards` 创建，本机 UDS 入口没有增删改查）。卡片持久化在
 `cards_db` 里：`IRIS_INFER__AGENTS` 只在库里缺该 `id` 时作为初始种子写入，之后以库里
-的卡片为准。
+的卡片为准。`IRIS_INFER__TASKS_DB` 默认由 `cards_db` 同目录推导；渲染器也接受 `[infer].tasks_db` 并渲染成该变量，需要单独指定路径时直接写它即可，现有部署不用改。
 
 对外 HTTP 服务（`IRIS_INFER__HTTP__LISTEN` 非空时开启）：
 
@@ -96,8 +97,10 @@ infer 默认只提供本机 Unix 域套接字入口（`http://localhost` 卡片�
   `DELETE /cards/{id}`；状态码 200/201/204/400/404/409（卡片库读写或卡片部件
   构造失败 500；开了 boxes 注入时请求体超过官方 JSON-RPC 上限 413）。`POST` 的 id
   已存在、或 `default: true` 与已有默认卡片冲突时返回 409。改/删卡片立即生效；
-  被替换或删除的卡片，其内存里的任务记录随旧卡片一起丢弃（会话上下文仍在
-  `infer.db`）。
+  覆盖或删除卡片会生成新的卡片实例 id（任务库按卡片实例隔离），旧实例的任务记录留在
+  任务库里但新卡片看不到（`GetTask`/`ListTasks`/`SubscribeToTask`/`CancelTask` 按
+  `TASK_NOT_FOUND`）；重启装载时清理不属于当前卡片实例的孤立记录。会话上下文仍在
+  `infer.db`。
 - 对外 HTTP 入口收到的 JSON-RPC `SendMessage` / `SendStreamingMessage` 请求，
   若顶层 `params.metadata` 里没有 `iris.mcp`，自动注入 boxes 的 `McpConfig`
   （`{"name":"boxes","url":"http://localhost/tenants/<tenant>/mcp","socket":"<socket>"}`）；
@@ -139,7 +142,9 @@ infer 默认只提供本机 Unix 域套接字入口（`http://localhost` 卡片�
 - 凭据与按请求 MCP 配置不进 `Task.history`、`Task.metadata` 与日志：任务存储与
   流式 Task 快照会清除 `iris.mcp`、`authorization`、`headers`、`secret`、`token`
   等 metadata。
-- 终态任务记录在内存里保留 256 条用于回收（只是内存保留，不是推理上限）。
+- 任务记录落在 `IRIS_INFER__TASKS_DB`（默认与 `cards_db` 同目录的 `tasks.db`；新建
+  目录 0700、新库文件 0600），重启后同主体仍能查到自己的记录，跨主体继续被拒。
+  每卡片视图保留最近 256 条终态记录用于回收（只是记录回收，不是推理上限）。
 
 ### khala（`crates/khala`）
 
@@ -228,7 +233,7 @@ infer 默认只提供本机 Unix 域套接字入口（`http://localhost` 卡片�
 `/etc/irisos/irisos.toml`（0600），再调用 `render-config.py` 生成：
 
 渲染器接受的 `irisos.toml` 字段（未知字段直接报错）正是上表用到的这些：`[provider]`、
-`[providers.*]`、`[infer]`（`socket`/`db`/`cards_db`/`agents`/`default_mcp`/`http`）、
+`[providers.*]`、`[infer]`（`socket`/`db`/`cards_db`/`tasks_db`/`agents`/`default_mcp`/`http`）、
 `[infer.http]`（`listen`/`token_file`/`public_url`/`boxes`）、`[infer.http.boxes]`
 （`socket`/`tenant`）、`[irish.a2a]`（`socket`）、`[irish.boxes]`（`socket`/`tenant`）、
 `[irish.host]`（`socket_dir`）、`[boxes]`（含 `image`/`image_archive`/…、`[boxes.shell]` 与 `[boxes.tenants.*]`）、

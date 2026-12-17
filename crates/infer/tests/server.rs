@@ -1485,3 +1485,254 @@ async fn 自调用子任务继承父任务主体() {
 
     uds.abort();
 }
+
+/// 重启后（重新 `Registry::open` + 新 handler）任务记录仍可从任务库读回，
+/// `ListTasks` 的分页字段正确；跨主体依旧被拒，完成的任务仍保留（未到 256 条回收）。
+#[tokio::test]
+async fn 重启后任务记录仍可查且按主体过滤分页() {
+    let dir = temp_dir("task-restart");
+    let turns = || turn([MockStreamEvent::text("答")]);
+    let (registry, shared) = open_registry(
+        &dir,
+        "http://localhost",
+        model([turns(), turns(), turns()]),
+        vec![],
+        vec![spec()],
+    )
+    .await;
+    let router_a = external_router(
+        Arc::clone(&registry),
+        Arc::new(ExternalAuth::new(TOKEN, None)),
+    );
+    let router_b = external_router(
+        Arc::clone(&registry),
+        Arc::new(ExternalAuth::new(TOKEN_B, None)),
+    );
+
+    let send = |router: &Router, token: &str, context_id: &str, text: &str| {
+        let router = router.clone();
+        let token = token.to_string();
+        let params = send_params(context_id, text);
+        async move {
+            let (status, body) = rpc(&router, AGENT, &token, "SendMessage", params).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            rpc_result(&body)["task"]["id"]
+                .as_str()
+                .expect("应回到 task id")
+                .to_string()
+        }
+    };
+    let a1 = send(&router_a, TOKEN, "ctx-a1", "甲一").await;
+    let a2 = send(&router_a, TOKEN, "ctx-a2", "甲二").await;
+    let b1 = send(&router_b, TOKEN_B, "ctx-b1", "乙一").await;
+    assert_ne!(a1, a2);
+    drop(router_a);
+    drop(router_b);
+    drop(registry);
+    drop(shared);
+
+    // 同一 cards_db + tasks_db 重新打开：新 Shared、新 handler。
+    let (reopened, _shared) = open_registry(
+        &dir,
+        "http://localhost",
+        model(Vec::<Vec<MockStreamEvent>>::new()),
+        vec![],
+        vec![],
+    )
+    .await;
+    let router_a = external_router(
+        Arc::clone(&reopened),
+        Arc::new(ExternalAuth::new(TOKEN, None)),
+    );
+    let router_b = external_router(
+        Arc::clone(&reopened),
+        Arc::new(ExternalAuth::new(TOKEN_B, None)),
+    );
+
+    // 同主体能读自己的任务，终态记录跨重启保留。
+    for (id, context) in [(&a1, "ctx-a1"), (&a2, "ctx-a2")] {
+        let (_, body) = rpc(&router_a, AGENT, TOKEN, "GetTask", json!({"id": id})).await;
+        let task = rpc_result(&body);
+        assert_eq!(task["id"].as_str(), Some(id.as_str()));
+        assert_eq!(task["contextId"].as_str(), Some(context));
+        assert_eq!(
+            task["status"]["state"].as_str(),
+            Some("TASK_STATE_COMPLETED")
+        );
+    }
+    // 跨主体依旧按任务不存在拒掉，且不改任务状态。
+    for (method, params) in [
+        ("GetTask", json!({"id": a1})),
+        ("CancelTask", json!({"id": a1})),
+        ("SubscribeToTask", json!({"id": a1})),
+    ] {
+        let (_, body) = rpc(&router_b, AGENT, TOKEN_B, method, params).await;
+        assert_eq!(
+            rpc_error_code(&body),
+            a2a::error_code::TASK_NOT_FOUND,
+            "{method} 应报任务不存在: {body}"
+        );
+    }
+    // 同主体取消已完成的终态任务仍按不可取消报错（说明授权过了）。
+    let (_, body) = rpc(&router_a, AGENT, TOKEN, "CancelTask", json!({"id": a1})).await;
+    assert_eq!(
+        rpc_error_code(&body),
+        a2a::error_code::TASK_NOT_CANCELABLE,
+        "{body}"
+    );
+
+    // ListTasks：B 只看得到自己的任务；A 分页字段重算正确。
+    let (_, body) = rpc(&router_b, AGENT, TOKEN_B, "ListTasks", json!({})).await;
+    let b_tasks = rpc_result(&body);
+    assert_eq!(b_tasks["totalSize"].as_i64(), Some(1), "{b_tasks}");
+    assert_eq!(
+        b_tasks["tasks"][0]["id"].as_str(),
+        Some(b1.as_str()),
+        "{b_tasks}"
+    );
+
+    let (_, body) = rpc(&router_a, AGENT, TOKEN, "ListTasks", json!({"pageSize": 1})).await;
+    let first = rpc_result(&body);
+    assert_eq!(first["pageSize"].as_i64(), Some(1), "{first}");
+    assert_eq!(first["totalSize"].as_i64(), Some(2), "{first}");
+    let first_tasks = first["tasks"].as_array().expect("tasks 数组");
+    assert_eq!(first_tasks.len(), 1, "{first}");
+    let token = first["nextPageToken"].as_str().expect("下一页 token");
+    assert!(!token.is_empty(), "还有下一页时不该给空 token: {first}");
+    let first_id = first_tasks[0]["id"].as_str().expect("任务 id").to_string();
+
+    let (_, body) = rpc(
+        &router_a,
+        AGENT,
+        TOKEN,
+        "ListTasks",
+        json!({"pageSize": 1, "pageToken": token}),
+    )
+    .await;
+    let second = rpc_result(&body);
+    assert_eq!(second["pageSize"].as_i64(), Some(1), "{second}");
+    assert_eq!(second["totalSize"].as_i64(), Some(2), "{second}");
+    assert_eq!(second["nextPageToken"].as_str(), Some(""), "{second}");
+    let second_tasks = second["tasks"].as_array().expect("tasks 数组");
+    assert_eq!(second_tasks.len(), 1, "{second}");
+    let second_id = second_tasks[0]["id"].as_str().expect("任务 id").to_string();
+    let mut seen = vec![first_id, second_id];
+    seen.sort();
+    let mut expected = vec![a1, a2];
+    expected.sort();
+    assert_eq!(seen, expected, "两页应不重不漏地列出 A 的两个任务");
+}
+
+/// 卡片被覆盖或被删除后，旧实例的任务记录对新卡片不可见（`GetTask` 按任务不存在、
+/// `ListTasks` 为空）；重新打开卡片库后仍看不到。
+#[tokio::test]
+async fn 改卡片或删后重建都看不到旧任务记录() {
+    let dir = temp_dir("task-card-replace");
+    let (registry, _shared) = open_registry(
+        &dir,
+        "http://localhost",
+        model([
+            turn([MockStreamEvent::text("旧卡答")]),
+            turn([MockStreamEvent::text("新卡答")]),
+        ]),
+        vec![],
+        vec![spec()],
+    )
+    .await;
+    let router = external_router(
+        Arc::clone(&registry),
+        Arc::new(ExternalAuth::new(TOKEN, None)),
+    );
+
+    let (status, body) = rpc(
+        &router,
+        AGENT,
+        TOKEN,
+        "SendMessage",
+        send_params("ctx-old", "旧卡问题"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let old_task = rpc_result(&body)["task"]["id"]
+        .as_str()
+        .expect("旧任务 id")
+        .to_string();
+
+    // 覆盖卡片（同 id、新实例）：旧任务查不到，新卡任务正常。
+    let (status, body) = http(
+        &router,
+        Method::PUT,
+        "/cards/test",
+        Some(TOKEN),
+        Some(json!({"name": "替换后的卡"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "改卡应成功: {body}");
+    let (_, body) = rpc(&router, AGENT, TOKEN, "GetTask", json!({"id": old_task})).await;
+    assert_eq!(
+        rpc_error_code(&body),
+        a2a::error_code::TASK_NOT_FOUND,
+        "旧任务应不可见: {body}"
+    );
+    let (_, body) = rpc(&router, AGENT, TOKEN, "ListTasks", json!({})).await;
+    assert_eq!(
+        rpc_result(&body)["totalSize"].as_i64(),
+        Some(0),
+        "新实例列表应为空: {body}"
+    );
+
+    let (status, body) = rpc(
+        &router,
+        AGENT,
+        TOKEN,
+        "SendMessage",
+        send_params("ctx-new", "新卡问题"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let new_task = rpc_result(&body)["task"]["id"]
+        .as_str()
+        .expect("新任务 id")
+        .to_string();
+
+    // 删除并从库里重建同 id 卡片：又是新实例，上一实例的任务同样看不到。
+    let (status, _) = http(&router, Method::DELETE, "/cards/test", Some(TOKEN), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = http(
+        &router,
+        Method::POST,
+        "/cards",
+        Some(TOKEN),
+        Some(json!({"id": "test", "name": "重建的卡"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "重建卡片应成功: {body}");
+    let (_, body) = rpc(&router, AGENT, TOKEN, "GetTask", json!({"id": new_task})).await;
+    assert_eq!(
+        rpc_error_code(&body),
+        a2a::error_code::TASK_NOT_FOUND,
+        "删除重建后旧实例任务应不可见: {body}"
+    );
+    let (_, body) = rpc(&router, AGENT, TOKEN, "ListTasks", json!({})).await;
+    assert_eq!(rpc_result(&body)["totalSize"].as_i64(), Some(0));
+
+    // 重新打开卡片库：新实例的卡片留下，孤立任务记录在启动装载时清理，列表仍空。
+    drop(router);
+    drop(registry);
+    let (reopened, _shared) = open_registry(
+        &dir,
+        "http://localhost",
+        model(Vec::<Vec<MockStreamEvent>>::new()),
+        vec![],
+        vec![],
+    )
+    .await;
+    let router = external_router(
+        Arc::clone(&reopened),
+        Arc::new(ExternalAuth::new(TOKEN, None)),
+    );
+    let (_, body) = rpc(&router, AGENT, TOKEN, "ListTasks", json!({})).await;
+    assert_eq!(rpc_result(&body)["totalSize"].as_i64(), Some(0), "{body}");
+    let (_, body) = rpc(&router, AGENT, TOKEN, "GetTask", json!({"id": new_task})).await;
+    assert_eq!(rpc_error_code(&body), a2a::error_code::TASK_NOT_FOUND);
+}

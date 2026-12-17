@@ -44,6 +44,8 @@ db = "/var/lib/iris-infer/infer.db"
 # IRIS_INFER__CARDS_DB：智能体卡片 SQLite 库；下面的 [[infer.agents]] 只在库里
 # 缺该 id 时作为种子写入，之后以库里的卡片为准（也可经 HTTP /cards 增删改查）。
 cards_db = "/var/lib/iris-infer/cards.db"
+# 任务记录库；留空则取 cards_db 同目录的 tasks.db（默认 /var/lib/iris-infer/tasks.db）。
+# tasks_db = "/var/lib/iris-infer/tasks.db"
 # IRIS_INFER__DEFAULT_MCP：所有智能体默认加载的 HTTP MCP 服务数组（McpConfig）；
 # 每项用 url + 可选 socket（Unix 域套接字路径）表达，infer 不启动任何 stdio 子进程。
 # 这里会烤进镜像与 drop-in，因此不允许写 authorization / headers（字面凭据）；

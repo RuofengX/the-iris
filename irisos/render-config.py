@@ -83,6 +83,7 @@ INFER_KEYS = {
     "socket": "SOCKET",
     "db": "DB",
     "cards_db": "CARDS_DB",
+    "tasks_db": "TASKS_DB",
 }
 INFER_SPECIAL = {"agents", "default_mcp", "http"}
 INFER_HTTP_KEYS = {

@@ -51,6 +51,9 @@ pub struct Config {
     pub db: String,
     /// 卡片库（智能体定义的运行时增删改查）的 SQLite 文件。`~` 展开成家目录。
     pub cards_db: String,
+    /// 任务记录库的 SQLite 文件。`~` 展开成家目录；空串时用 `cards_db` 同目录的
+    /// `tasks.db`（默认 `~/.local/share/iris/tasks.db`）。
+    pub tasks_db: String,
     /// 智能体列表。启动时只在卡片库里缺该 id 时作为初始种子写入。
     pub agents: Vec<InferAgent>,
     /// 所有智能体默认加载的 MCP 服务器（JSON 数组的 `McpConfig`）。
@@ -103,6 +106,7 @@ impl Default for Config {
             socket: DEFAULT_SOCKET.to_string(),
             db: "~/.local/share/iris/infer.db".to_string(),
             cards_db: "~/.local/share/iris/cards.db".to_string(),
+            tasks_db: String::new(),
             agents: Vec::new(),
             default_mcp: Vec::new(),
             http: HttpConfig::default(),
@@ -169,6 +173,23 @@ impl Config {
         } else {
             raw
         })
+    }
+
+    /// 任务库路径，展开 `~`。
+    ///
+    /// `IRIS_INFER__TASKS_DB` 为空时取 `cards_db` 同目录的 `tasks.db`，这样只改
+    /// `cards_db` 的部署不需要额外配置任务库路径。
+    pub fn tasks_db_path(&self) -> PathBuf {
+        let raw = self.tasks_db.trim();
+        if !raw.is_empty() {
+            return core::config::expand_home(raw);
+        }
+        let cards = self.cards_db_path();
+        cards
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(|parent| parent.join("tasks.db"))
+            .unwrap_or_else(|| PathBuf::from("tasks.db"))
     }
 
     /// 本机 Unix 套接字路径，展开 `~`。
@@ -244,6 +265,7 @@ mod tests {
         "IRIS_INFER__SOCKET",
         "IRIS_INFER__DB",
         "IRIS_INFER__CARDS_DB",
+        "IRIS_INFER__TASKS_DB",
         "IRIS_INFER__AGENTS",
         "IRIS_INFER__DEFAULT_MCP",
         "IRIS_INFER__HTTP__LISTEN",
@@ -270,6 +292,11 @@ mod tests {
         assert_eq!(config.socket, DEFAULT_SOCKET);
         assert_eq!(config.socket_path(), PathBuf::from(DEFAULT_SOCKET));
         assert_eq!(config.db, "~/.local/share/iris/infer.db");
+        assert_eq!(
+            config.tasks_db_path(),
+            config.cards_db_path().with_file_name("tasks.db"),
+            "未设 TASKS_DB 时与 cards_db 同目录"
+        );
         assert_eq!(config.base_url(), "http://localhost");
         assert!(config.agents.is_empty());
         assert!(config.default_mcp.is_empty());
@@ -297,6 +324,7 @@ mod tests {
         // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
         unsafe {
             std::env::set_var("IRIS_INFER__CARDS_DB", "/tmp/infer-cards.db");
+            std::env::set_var("IRIS_INFER__TASKS_DB", "/tmp/infer-tasks.db");
             std::env::set_var("IRIS_INFER__HTTP__LISTEN", "127.0.0.1:18080");
             std::env::set_var("IRIS_INFER__HTTP__TOKEN_FILE", "/tmp/infer-token");
             std::env::set_var("IRIS_INFER__HTTP__BOXES__TENANT", "");
@@ -305,6 +333,7 @@ mod tests {
         clear();
 
         assert_eq!(config.cards_db_path(), PathBuf::from("/tmp/infer-cards.db"));
+        assert_eq!(config.tasks_db_path(), PathBuf::from("/tmp/infer-tasks.db"));
         assert_eq!(config.http.listen, "127.0.0.1:18080");
         assert_eq!(config.token_file_path(), PathBuf::from("/tmp/infer-token"));
         assert_eq!(config.base_url(), "http://127.0.0.1:18080");

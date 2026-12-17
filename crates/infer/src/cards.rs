@@ -4,8 +4,10 @@
 //! 的 SQLite 库（`cards_db`）：启动时把配置里的智能体按 id 补种进去（库里已有的
 //! 保持原样），之后以库里的卡片为准。每张卡片一套独立的 `DefaultRequestHandler`
 //! （装着按主体拦任务访问的 `RequestAuthorizer`，外面再套一层只过滤 `ListTasks`
-//! 的包装）与 `InMemoryTaskStore`，路由由官方的 `jsonrpc_router`、`rest::rest_router`
-//! 与 `agent_card_router` 组成；这里只做按 id 的动态分发。
+//! 的包装）与 `SqliteTaskStore`（按卡片实例隔离的任务库视图），路由由官方的
+//! `jsonrpc_router`、`rest::rest_router` 与 `agent_card_router` 组成；这里只做按 id
+//! 的动态分发。卡片每次新建或覆盖都会拿到新的实例 id，旧实例的任务记录留在库里但
+//! 新卡片看不到（重启装载时清理不属于当前卡片实例的孤立记录）。
 //!
 //! 每张卡片的 `mcp` 列表在建卡时连接：工具追加在所有卡片共享的 `default_mcp`
 //! 工具之后，与调用者按请求提供的 `iris.mcp` 一起交给执行器；工具名重复不在这里
@@ -17,7 +19,7 @@
 //! 下）。
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use a2a::{
@@ -28,7 +30,7 @@ use a2a_server::agent_card::agent_card_router;
 use a2a_server::jsonrpc::jsonrpc_router;
 use a2a_server::middleware::ServiceParams;
 use a2a_server::rest::rest_router;
-use a2a_server::{DefaultRequestHandler, InMemoryTaskStore, StaticAgentCard};
+use a2a_server::{DefaultRequestHandler, StaticAgentCard};
 use axum::Router;
 use rig_core::DynModel;
 use rig_core::operation::Completion;
@@ -42,6 +44,7 @@ use crate::executor::{
     AgentRuntime, InferExecutor, PrincipalScopedHandler, SanitizingTaskStore, Shared,
     authorize_task,
 };
+use crate::tasks::{SqliteTaskStore, TaskDatabase, open_private};
 
 /// 按模型引用构造模型句柄。生产用配置里的 provider，测试可以注入 mock。
 pub type ModelFactory = Arc<dyn Fn(&str) -> Result<DynModel<Completion>, String> + Send + Sync>;
@@ -92,6 +95,8 @@ pub struct Registry {
     model: ModelFactory,
     shared: Arc<Shared>,
     store: Mutex<Connection>,
+    /// 持久化任务记录的任务库。
+    tasks: Arc<TaskDatabase>,
     agents: RwLock<HashMap<String, Arc<AgentEntry>>>,
 }
 
@@ -99,6 +104,8 @@ pub struct Registry {
 pub struct AgentEntry {
     spec: InferAgent,
     card: AgentCard,
+    /// 卡片实例 id：新建/覆盖卡片时重新生成，任务记录按它隔离。
+    instance: String,
     /// `jsonrpc_router`、`rest_router` 与 `agent_card_router` 组成的单智能体路由。
     router: Router,
 }
@@ -123,34 +130,28 @@ impl AgentEntry {
 impl Registry {
     /// 打开卡片库并装载全部卡片；库里没有的配置智能体按 id 补种。
     ///
-    /// 新建的卡片库目录为 0700、新建的库文件收紧到 0600（均受 umask 再收紧），
-    /// 与 `core::SessionStore::open` 一致；卡片 `mcp` 可能带凭据，库不能靠单元
-    /// `UMask` 兜底。已存在的目录与文件不改。
+    /// 任务库默认用 `cards_db` 同目录的 `tasks.db`（可用 `IRIS_INFER__TASKS_DB` 改）；
+    /// 新库文件与新建目录按 [`open_private`] 收紧权限，与 `core::SessionStore::open`
+    /// 一致。装载时先清掉不属于当前卡片实例的孤立任务记录，再把留存的归属与谱系
+    /// 恢复到 `Shared`。
     pub async fn open(options: RegistryOptions) -> Result<Arc<Self>, CardError> {
-        if let Some(parent) = options
+        let parent = options
             .store_path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(parent)
-                .map_err(|error| CardError::Store(format!("创建卡片库目录失败: {error}")))?;
-        }
-        let existed = options.store_path.exists();
-        let conn = Connection::open(&options.store_path)
-            .map_err(|error| CardError::Store(error.to_string()))?;
-        if !existed {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&options.store_path, std::fs::Permissions::from_mode(0o600))
-                .map_err(|error| CardError::Store(format!("收紧卡片库文件权限失败: {error}")))?;
-        }
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS cards (id TEXT PRIMARY KEY, spec TEXT NOT NULL)",
-        )
-        .map_err(|error| CardError::Store(error.to_string()))?;
+            .unwrap_or_else(|| Path::new("."));
+        let tasks_db = parent.join("tasks.db");
+        Self::open_with_tasks(options, tasks_db).await
+    }
+
+    /// 同 [`Registry::open`]，但任务库路径由调用方给定（`IRIS_INFER__TASKS_DB`）。
+    pub async fn open_with_tasks(
+        options: RegistryOptions,
+        tasks_db: PathBuf,
+    ) -> Result<Arc<Self>, CardError> {
+        let conn = open_private(&options.store_path).map_err(CardError::Store)?;
+        ensure_cards_schema(&conn)?;
+        let tasks = Arc::new(TaskDatabase::open(&tasks_db).map_err(CardError::Store)?);
 
         let registry = Arc::new(Self {
             base: options.base,
@@ -159,12 +160,13 @@ impl Registry {
             model: options.model,
             shared: options.shared,
             store: Mutex::new(conn),
+            tasks,
             agents: RwLock::new(HashMap::new()),
         });
 
         let mut agents = HashMap::new();
-        for spec in registry.load_all()? {
-            let entry = build_entry(&registry, spec).await?;
+        for loaded in registry.load_all()? {
+            let entry = build_entry(&registry, loaded.spec, loaded.instance).await?;
             agents.insert(entry.spec.id.clone(), Arc::new(entry));
         }
         for mut spec in options.seed {
@@ -173,10 +175,24 @@ impl Registry {
             if agents.contains_key(&spec.id) {
                 continue;
             }
-            let entry = build_entry(&registry, spec).await?;
-            registry.persist(&entry.spec)?;
+            let instance = registry.new_instance()?;
+            let entry = build_entry(&registry, spec, instance).await?;
+            registry.persist(&entry.spec, &entry.instance)?;
             agents.insert(entry.spec.id.clone(), Arc::new(entry));
         }
+        // 先清理孤立记录，再把留存记录的归属与谱系恢复到共享表。
+        let live: HashMap<String, String> = agents
+            .iter()
+            .map(|(id, entry)| (id.clone(), entry.instance.clone()))
+            .collect();
+        registry
+            .tasks
+            .purge_orphans(&live)
+            .map_err(|error| CardError::Store(error.to_string()))?;
+        registry
+            .tasks
+            .restore_shared(&live, &registry.shared)
+            .map_err(|error| CardError::Store(error.to_string()))?;
         *registry.agents.write().await = agents;
         Ok(registry)
     }
@@ -228,7 +244,8 @@ impl Registry {
             }
             check_default_conflict(&agents, &spec)?;
         }
-        let entry = build_entry(self, spec).await?;
+        let instance = self.new_instance()?;
+        let entry = build_entry(self, spec, instance).await?;
         let mut agents = self.agents.write().await;
         // 建卡期间卡片集可能已经变了：以锁内的最新状态再判一次。
         if agents.contains_key(&entry.spec.id) {
@@ -238,7 +255,7 @@ impl Registry {
             )));
         }
         check_default_conflict(&agents, &entry.spec)?;
-        self.persist(&entry.spec)?;
+        self.persist(&entry.spec, &entry.instance)?;
         let spec = entry.spec.clone();
         agents.insert(spec.id.clone(), Arc::new(entry));
         Ok(spec)
@@ -260,14 +277,15 @@ impl Registry {
             }
             check_default_conflict(&agents, &spec)?;
         }
-        let entry = build_entry(self, spec).await?;
+        let instance = self.new_instance()?;
+        let entry = build_entry(self, spec, instance).await?;
         let mut agents = self.agents.write().await;
         // 建卡期间卡片可能已被删改：以锁内的最新状态再判一次。
         if !agents.contains_key(&entry.spec.id) {
             return Err(CardError::NotFound(entry.spec.id.clone()));
         }
         check_default_conflict(&agents, &entry.spec)?;
-        self.persist(&entry.spec)?;
+        self.persist(&entry.spec, &entry.instance)?;
         let spec = entry.spec.clone();
         agents.insert(spec.id.clone(), Arc::new(entry));
         Ok(spec)
@@ -285,32 +303,58 @@ impl Registry {
         Ok(())
     }
 
-    fn load_all(&self) -> Result<Vec<InferAgent>, CardError> {
+    fn load_all(&self) -> Result<Vec<LoadedCard>, CardError> {
         let conn = self.lock_store()?;
-        let mut statement = conn
-            .prepare("SELECT spec FROM cards ORDER BY id")
-            .map_err(store_error)?;
-        let rows = statement
-            .query_map([], |row| row.get::<_, String>(0))
-            .map_err(store_error)?;
-        let mut specs = Vec::new();
-        for row in rows {
-            let text = row.map_err(store_error)?;
+        let rows: Vec<(String, String, String)> = {
+            let mut statement = conn
+                .prepare("SELECT id, spec, instance FROM cards ORDER BY id")
+                .map_err(store_error)?;
+            let rows = statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(store_error)?;
+            let mut collected = Vec::new();
+            for row in rows {
+                collected.push(row.map_err(store_error)?);
+            }
+            collected
+        };
+        let mut loaded = Vec::new();
+        for (id, text, mut instance) in rows {
             let spec: InferAgent = serde_json::from_str(&text)
                 .map_err(|error| CardError::Store(format!("卡片库里的定义解析失败: {error}")))?;
-            specs.push(spec);
+            if instance.trim().is_empty() {
+                // 旧库里的行没有实例 id：补一个并写回，后续重启保持同一视图。
+                instance = generate_instance(&conn).map_err(store_error)?;
+                conn.execute(
+                    "UPDATE cards SET instance = ?1 WHERE id = ?2",
+                    params![instance, id],
+                )
+                .map_err(store_error)?;
+            }
+            loaded.push(LoadedCard { spec, instance });
         }
-        Ok(specs)
+        Ok(loaded)
     }
 
-    fn persist(&self, spec: &InferAgent) -> Result<(), CardError> {
+    fn new_instance(&self) -> Result<String, CardError> {
+        let conn = self.lock_store()?;
+        generate_instance(&conn).map_err(store_error)
+    }
+
+    fn persist(&self, spec: &InferAgent, instance: &str) -> Result<(), CardError> {
         let text =
             serde_json::to_string(spec).map_err(|error| CardError::Store(error.to_string()))?;
         let conn = self.lock_store()?;
         conn.execute(
-            "INSERT INTO cards (id, spec) VALUES (?1, ?2) \
-             ON CONFLICT(id) DO UPDATE SET spec = excluded.spec",
-            params![spec.id, text],
+            "INSERT INTO cards (id, spec, instance) VALUES (?1, ?2, ?3) \
+             ON CONFLICT(id) DO UPDATE SET spec = excluded.spec, instance = excluded.instance",
+            params![spec.id, text, instance],
         )
         .map_err(store_error)?;
         Ok(())
@@ -332,6 +376,49 @@ impl Registry {
 
 fn store_error(error: rusqlite::Error) -> CardError {
     CardError::Store(error.to_string())
+}
+
+/// 从卡片库装载出来的一行：卡片定义与它的实例 id。
+struct LoadedCard {
+    spec: InferAgent,
+    instance: String,
+}
+
+/// 卡片库表结构；旧库缺 `instance` 列时补上（旧行由 `load_all` 补实例 id）。
+fn ensure_cards_schema(conn: &Connection) -> Result<(), CardError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS cards (id TEXT PRIMARY KEY, spec TEXT NOT NULL)",
+    )
+    .map_err(store_error)?;
+    let has_instance = {
+        let mut statement = conn
+            .prepare("PRAGMA table_info(cards)")
+            .map_err(store_error)?;
+        let columns = statement
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(store_error)?;
+        let mut found = false;
+        for column in columns {
+            if column.map_err(store_error)? == "instance" {
+                found = true;
+                break;
+            }
+        }
+        found
+    };
+    if !has_instance {
+        conn.execute(
+            "ALTER TABLE cards ADD COLUMN instance TEXT NOT NULL DEFAULT ''",
+            [],
+        )
+        .map_err(store_error)?;
+    }
+    Ok(())
+}
+
+/// 生成一个卡片实例 id（SQLite 的随机 128 位十六进制）。
+fn generate_instance(conn: &Connection) -> Result<String, rusqlite::Error> {
+    conn.query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))
 }
 
 fn check_spec(mut spec: InferAgent) -> Result<InferAgent, CardError> {
@@ -383,7 +470,11 @@ pub(crate) fn validate_agent_id(id: &str) -> Result<(), String> {
 /// 工具顺序：全局 `default_mcp` 工具在前，卡片自带的 `mcp` 工具按配置顺序跟在
 /// 后面（各 MCP 的 `prefix_tools` 照常生效）。卡片 `mcp` 连接或列工具失败直接让
 /// 建卡失败（[`CardError::Invalid`]），不静默降级成「没有工具」。
-async fn build_entry(registry: &Registry, spec: InferAgent) -> Result<AgentEntry, CardError> {
+async fn build_entry(
+    registry: &Registry,
+    spec: InferAgent,
+    instance: String,
+) -> Result<AgentEntry, CardError> {
     let id = spec.id.clone();
     let card = build_card(&spec, &registry.base, &id);
     let model = (registry.model)(&spec.model).map_err(CardError::Invalid)?;
@@ -435,10 +526,20 @@ async fn build_entry(registry: &Registry, spec: InferAgent) -> Result<AgentEntry
     let shared = Arc::clone(&registry.shared);
     // 终态上限只在这里取一次，同时交给内层存储与包装器，两处不会漂移。
     let terminal_task_limit = shared.terminal_task_limit;
-    let mut task_store = InMemoryTaskStore::new();
-    if let Some(limit) = terminal_task_limit {
-        task_store = task_store.with_terminal_task_limit(limit);
-    }
+    let task_store = SqliteTaskStore::new(
+        Arc::clone(&registry.tasks),
+        Arc::clone(&shared),
+        id.clone(),
+        instance.clone(),
+        terminal_task_limit,
+    )
+    .map_err(|error| CardError::Store(error.to_string()))?;
+    // 恢复该卡片视图里已有的终态队列，让包装器的回收与库里的记录同步。
+    let terminal_ids = task_store
+        .terminal_task_ids()
+        .map_err(|error| CardError::Store(error.to_string()))?;
+    let task_store = SanitizingTaskStore::new(task_store, Arc::clone(&shared), terminal_task_limit)
+        .with_terminal_ids(terminal_ids);
     // 单个任务的访问按主体拦（见 `authorize_task`）；`ListTasks` 的响应过滤在
     // 外层包装里做（见 `PrincipalScopedHandler`）。
     let authorizer = {
@@ -447,12 +548,9 @@ async fn build_entry(registry: &Registry, spec: InferAgent) -> Result<AgentEntry
             authorize_task(&shared, params, task_id)
         }
     };
-    let handler = DefaultRequestHandler::new(
-        executor,
-        SanitizingTaskStore::new(task_store, Arc::clone(&shared), terminal_task_limit),
-    )
-    .with_capabilities(card.capabilities.clone())
-    .with_authorizer(authorizer);
+    let handler = DefaultRequestHandler::new(executor, task_store)
+        .with_capabilities(card.capabilities.clone())
+        .with_authorizer(authorizer);
     let handler = Arc::new(PrincipalScopedHandler::new(handler, shared));
     let router = Router::new()
         .nest("/jsonrpc", jsonrpc_router(Arc::clone(&handler)))
@@ -460,7 +558,12 @@ async fn build_entry(registry: &Registry, spec: InferAgent) -> Result<AgentEntry
         .merge(agent_card_router(Arc::new(StaticAgentCard::new(
             card.clone(),
         ))));
-    Ok(AgentEntry { spec, card, router })
+    Ok(AgentEntry {
+        spec,
+        card,
+        instance,
+        router,
+    })
 }
 
 /// 构造 AgentCard。
@@ -674,6 +777,79 @@ mod tests {
             "手里连不上 MCP 应建卡失败: {error:?}"
         );
         stub.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 旧库里没有 `instance` 列：打开时补列、给旧行补实例 id，且后续重启保持同一实例。
+    #[tokio::test]
+    async fn 旧卡片库自动补实例列并保持实例() {
+        use super::{Registry, RegistryOptions};
+        use crate::config::InferAgent;
+        use crate::executor::Shared;
+        use rig_core::DynModel;
+        use rig_core::operation::Completion;
+        use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+        use std::sync::Arc;
+
+        let root =
+            std::env::temp_dir().join(format!("iris-infer-cards-migrate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("建目录");
+        let db = root.join("cards.db");
+        {
+            let conn = rusqlite::Connection::open(&db).expect("建旧卡片库");
+            conn.execute_batch("CREATE TABLE cards (id TEXT PRIMARY KEY, spec TEXT NOT NULL)")
+                .expect("建旧表");
+            let spec = InferAgent {
+                id: "old".to_string(),
+                name: "旧卡".to_string(),
+                ..InferAgent::default()
+            };
+            conn.execute(
+                "INSERT INTO cards (id, spec) VALUES (?1, ?2)",
+                rusqlite::params![spec.id, serde_json::to_string(&spec).unwrap()],
+            )
+            .expect("插旧卡片");
+        }
+        let open = |root: &std::path::Path| {
+            let root = root.to_path_buf();
+            async move {
+                let store = core::SessionStore::open(root.join("infer.db"))
+                    .await
+                    .expect("打开会话库");
+                let shared = Arc::new(Shared::new(store, Some(256)));
+                let model: DynModel<Completion> =
+                    MockCompletionModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new())
+                        .into();
+                Registry::open(RegistryOptions {
+                    store_path: root.join("cards.db"),
+                    seed: Vec::new(),
+                    base: "http://localhost".to_string(),
+                    socket: root.join("infer.sock"),
+                    tools: Vec::new(),
+                    model: Arc::new(move |_reference: &str| Ok(model.clone())),
+                    shared,
+                })
+                .await
+                .expect("打开卡片注册表")
+            }
+        };
+
+        let registry = open(&root).await;
+        let card = registry.get("old").await.expect("旧卡片应能装载");
+        assert_eq!(card.name, "旧卡");
+        let instance_of = |db: &std::path::Path| -> String {
+            let conn = rusqlite::Connection::open(db).expect("读卡片库");
+            conn.query_row("SELECT instance FROM cards WHERE id = 'old'", [], |row| {
+                row.get(0)
+            })
+            .expect("补上的实例 id")
+        };
+        let first = instance_of(&db);
+        assert!(!first.trim().is_empty(), "旧行应补上非空实例 id");
+        drop(registry);
+        let _second_registry = open(&root).await;
+        assert_eq!(instance_of(&db), first, "重启后保持同一实例 id");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

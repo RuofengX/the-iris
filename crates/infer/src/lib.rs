@@ -16,12 +16,15 @@
 //! - 两套入口：本机 Unix 套接字免鉴权；配置了 `http.listen` 时另开一个对外
 //!   HTTP 入口，带 Bearer 鉴权、卡片增删改查，并给没自带 `iris.mcp` 的推理请求
 //!   注入 boxes 沙箱工具。
+//! - 会话与任务都落到 infer 自己的 SQLite：会话上下文在 `IRIS_INFER__DB`，任务
+//!   记录在 `IRIS_INFER__TASKS_DB`（默认与 `cards_db` 同目录的 `tasks.db`），重启
+//!   后同主体仍能查到自己的任务记录。
 //! - 会话按「主体 + 智能体 + 上下文」隔离：本机入口的主体是连接方 uid，对外入口的
 //!   主体是 Bearer token 的摘要；不同主体不能接别人的会话，也拿不到别人的任务记录。
 //!   - 单个任务（`GetTask` / `CancelTask` / `SubscribeToTask` 等）按任务归属表拦：
 //!     跨主体的访问一律按「任务不存在」返回，不会把别人的任务标成已取消；
-//!     `ListTasks` 只返回本主体能访问的任务。归属表跟终态任务记录同寿命，记录被
-//!     回收时一起清。
+//!     `ListTasks` 只返回本主体能访问的任务。归属表跟任务记录同寿命，记录被
+//!     回收时一起清；持久化存储的归属在启动时从任务库恢复到共享表。
 //!   - 普通调用把父任务限制在同一主体；`allow_self` 的自调用走本机 UDS，连接方是
 //!     infer 自己的 uid，执行器把这类内部调用单独放行：可以引用任何存在的父任务，
 //!     子任务主体继承父任务主体（不继承 infer 的 uid 主体）。只有 infer 进程自己
@@ -36,6 +39,7 @@ pub mod cards;
 pub mod config;
 pub mod executor;
 pub mod server;
+mod tasks;
 
 pub use cards::{CardError, Registry, build_card};
 pub use executor::{AgentRuntime, InferExecutor, Shared};
