@@ -1,9 +1,8 @@
 //! boxes 命令行入口。
 //!
 //! - `boxes serve`：监听 Unix 域套接字，按租户管理 rootless Podman 容器，
-//!   提供 MCP 工具。启动时对账孤儿容器，后台定期回收空闲容器。
-//! - `boxes mcp --tenant <id>`：把标准输入输出桥接到守护进程，连接绑定
-//!   到指定租户。
+//!   在 `/tenants/{tenant}/mcp` 上提供 Streamable HTTP MCP 工具。启动时对账
+//!   孤儿容器，后台定期回收空闲容器。
 //!
 //! 配置只从 `IRIS_BOXES__*` 环境变量读（变量表见 `docs/design/config.md`）：
 //! 标量按 `__` 分层，`IRIS_BOXES__TENANTS` 是装 JSON 的租户授权。没有配置文件、
@@ -33,14 +32,8 @@ struct Args {
 /// 子命令。
 #[derive(Subcommand)]
 enum Command {
-    /// 监听 Unix 域套接字，提供按租户隔离的 MCP 服务。
+    /// 监听 Unix 域套接字，提供按租户隔离的 Streamable HTTP MCP 服务。
     Serve,
-    /// 把标准输入输出接到守护进程，连接绑定到指定租户。
-    Mcp {
-        /// 绑定的租户 id（只允许字母、数字、下划线和连字符）。
-        #[arg(long)]
-        tenant: String,
-    },
 }
 
 #[tokio::main]
@@ -113,9 +106,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Err(error) => eprintln!("boxes：删除套接字 {} 失败：{error}", socket.display()),
             }
             result?;
-        }
-        Command::Mcp { tenant } => {
-            daemon::proxy_stdio(config.socket_path(), &tenant).await?;
         }
     }
     Ok(())

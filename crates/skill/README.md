@@ -3,7 +3,7 @@
 独立的技能库服务端二进制：聚合多个传统 skills 目录（`SKILL.md`），底层用 SQLite 只存索引与元数据，正文与支持文件始终直接读磁盘原文件（零拷贝），通过 MCP 同时暴露 SEP-2640 技能扩展与兼容性工具面。
 
 ```text
-MCP 客户端 --stdio--> skill mcp --Unix 套接字--> skill serve（SQLite 索引 + 多根扫描）
+MCP 客户端 --Streamable HTTP over Unix 套接字--> skill serve（SQLite 索引 + 多根扫描）
 ```
 
 ## 为什么不直接复用 `rmcp::SkillCatalog`
@@ -20,23 +20,24 @@ MCP 客户端 --stdio--> skill mcp --Unix 套接字--> skill serve（SQLite 索�
 
 因此只自研「多根目录聚合服务」这一层；其余全部复用上游：
 
-- 协议、类型与校验：`rmcp` 的 `ServerHandler`、`Skill`、`SkillFrontmatter`、`SkillResource`、`SkillResources`、`Skill::validate`、`ListSkillsResult`、`GetSkillResult`、`AsyncRwTransport`、`stdio_pipes`、`notify_resource_list_changed`。
+- 协议、类型与校验：`rmcp` 的 `ServerHandler`、`StreamableHttpService`、`StreamableHttpServerConfig`、`LocalSessionManager`、`Skill`、`SkillFrontmatter`、`SkillResource`、`SkillResources`、`Skill::validate`、`ListSkillsResult`、`GetSkillResult`、`notify_resource_list_changed`。
 - YAML：`yaml_serde` 0.10（与 rmcp 的 `skills-fs` 使用同一解析器）。
 - SQLite：workspace 的 `rusqlite`（0.32 bundled）与 `tokio-rusqlite` 0.6，不引入第二套 SQLite 链接。
 - 其余：`base64`、`mime_guess`、`percent-encoding`、`sha2`、`clap`、`figment`、`serde`/`serde_json`、`thiserror`。
 
-`skill` 的 `Cargo.toml` 启用了 `rmcp` 的 `server`、`transport-async-rw`、`transport-io` 特性（workspace 已有 `client` 等特性），没有启用 `skills-fs`。
+`skill` 的 `Cargo.toml` 启用了 `rmcp` 的 `server`、`transport-streamable-http-server` 特性（workspace 已有 `client` 等特性），没有启用 `skills-fs`。
 
 ## CLI 用法
 
 ```sh
-# 常驻守护进程：按配置绑定读/写/dangerous 端点（默认 0660，可配置）；
+# 常驻守护进程：按配置绑定读/写/dangerous 端点（权限固定 0660，可配置目录）；
+# 每个端点都在 /mcp 上提供 Streamable HTTP MCP；
 # Ctrl-C / SIGTERM 优雅退出并删除套接字
 skill serve
-
-# stdio 代理：把标准输入输出桥接到守护进程的某个端点，默认读端点（只读）
-skill mcp [--endpoint read|write|dangerous] [--socket <path>]
 ```
+
+客户端用 `http://localhost/mcp` 作 URL、通过对应端点的 Unix 域套接字连接（例如
+`core::tool::mcp::McpConfig` 的 `url` + `socket`）。
 
 配置只从 `IRIS_SKILL__*` 环境变量读（见下方「配置」与 `docs/design/config.md`）：没有配置文件、没有 `--config`，也不生成默认配置。
 
@@ -50,7 +51,8 @@ skill mcp [--endpoint read|write|dangerous] [--socket <path>]
 | 写 | `<socket>.write` | 读工具加 `skill_create`、`skill_write`、`skill_write_file` |
 | dangerous | `<socket>.dangerous` | 读/写工具加 `skill_delete`（需 `IRIS_SKILL__DANGEROUS=true`） |
 
-- `skill mcp` 不带参数接读端点，所以默认给智能体的就是只读工具面；`skill mcp --endpoint write` 才拿写工具。
+- 读端点套接字只给读工具面；客户端要写工具就显式连 `<socket>.write`，要删技能
+  就连 `<socket>.dangerous`。
 - `skill_delete` 不在读/写工具面里，只在 dangerous 端点（且 `IRIS_SKILL__DANGEROUS=true` 时才会绑定该端点）。
 - `IRIS_SKILL__READ_ONLY=true` 时守护进程只绑定读端点、只注册读工具，写/dangerous 端点都不存在。
 - 套接字权限（默认 0660）与所属组是真正的接入控制；端点分离只是把模型能看到的工具面降到所需最小集。
@@ -203,9 +205,11 @@ cargo test -p skill
 
 覆盖范围：
 
-- 单元测试：配置默认值与环境变量解析（含 `READ_ONLY`/`DANGEROUS` 互斥）、宽松 frontmatter 解析/写回补丁/YAML 转义、URI 编解码与路径校验、扫描（symlink、断链、隐藏目录、嵌套、去重、symlink 文件/目录逃逸不跟随、SKILL.md symlink 逃逸被拒、根下 symlink 仍跟随与重扫、坏文件仅诊断）、传输层（套接字权限、旧套接字清理、duplex 桥接、错误提示）。
-- 集成测试：多根聚合与来源可见性、重名候选、嵌套默认隐藏与 `IRIS_SKILL__INCLUDE_NESTED`/参数开启、禁用技能隐藏、`skill_read` 文本/base64/穿越/绝对路径/symlink 逃逸、`skill_validate`、创建/写入/正文与 frontmatter patch/完整替换/`skill_write_file`/`skill_delete`、摘要冲突、只读根拒绝、原子写无临时文件残留、写后重读一致与索引更新、外部修改的 mtime 刷新、MCP duplex 上的 SEP-2640 方法（`skills/list`、`skills/get`、`resources/list`、`resources/read`、`resources/directory/read`）、工具面按端点裁剪（只读/写/dangerous）、工具面成功/失败文本、分页、`list_changed` 通知、环境变量 `IRIS_SKILL__INCLUDE_NESTED`。
-- CLI 冒烟测试：真实启动 `skill serve`（Unix 套接字、权限与清理）、经套接字握手列工具与调用、`skill mcp` stdio 代理握手/列工具/调用、读/写/dangerous 端点工具面与 `IRIS_SKILL__READ_ONLY` 只绑定读端点、SIGTERM 优雅退出并删除套接字。
+- 单元测试：配置默认值与环境变量解析（含 `READ_ONLY`/`DANGEROUS` 互斥）、宽松 frontmatter 解析/写回补丁/YAML 转义、URI 编解码与路径校验、扫描（symlink、断链、隐藏目录、嵌套、去重、symlink 文件/目录逃逸不跟随、SKILL.md symlink 逃逸被拒、根下 symlink 仍跟随与重扫、坏文件仅诊断）、传输层（UDS HTTP MCP 握手与多客户端、套接字权限 0660、旧套接字清理、非 `/mcp` 路径 404）。
+- 集成测试：多根聚合与来源可见性、重名候选、嵌套默认隐藏与 `IRIS_SKILL__INCLUDE_NESTED`/参数开启、禁用技能隐藏、`skill_read` 文本/base64/穿越/绝对路径/symlink 逃逸、`skill_validate`、创建/写入/正文与 frontmatter patch/完整替换/`skill_write_file`/`skill_delete`、摘要冲突、只读根拒绝、原子写无临时文件残留、写后重读一致与索引更新、外部修改的 mtime 刷新、UDS HTTP MCP 上的 SEP-2640 方法（`skills/list`、`skills/get`、`resources/list`、`resources/read`、`resources/directory/read`）、工具面按端点裁剪（只读/写/dangerous）、工具面成功/失败文本、分页、`list_changed` 通知、环境变量 `IRIS_SKILL__INCLUDE_NESTED`。
+- CLI 冒烟测试：真实启动 `skill serve`（Unix 套接字、0660 权限与清理）、经 UDS
+Streamable HTTP MCP 握手/列工具/调用、读/写/dangerous 端点权限与工具面、
+`IRIS_SKILL__READ_ONLY` 只绑定读端点、SIGTERM 优雅退出并删除套接字。
 
 ## 已知限制与待确认点
 
@@ -234,8 +238,8 @@ IRIS_INFER__AGENTS='[
     "mcp": [
       {
         "name": "skills",
-        "command": "skill",
-        "args": ["mcp"],
+        "url": "http://localhost/mcp",
+        "socket": "~/.agents/skill.sock",
         "prefix_tools": true
       }
     ]
@@ -243,9 +247,9 @@ IRIS_INFER__AGENTS='[
 ]' infer serve
 ```
 
-`args` 默认是 `["mcp"]`（读端点，只有四个读工具）。需要写技能时显式接写端点
-`["mcp", "--endpoint", "write"]`（不含 `skill_delete`）；需要删技能时先在 skill 的
-环境变量里设 `IRIS_SKILL__DANGEROUS=true`，再显式接 dangerous 端点
-`["mcp", "--endpoint", "dangerous"]`。
+上面的 `socket` 指向读端点（只有四个读工具）。需要写技能时把 `socket` 换成
+`~/.agents/skill.sock.write`（不含 `skill_delete`）；需要删技能时先在 skill 的
+环境变量里设 `IRIS_SKILL__DANGEROUS=true`，再把 `socket` 换成
+`~/.agents/skill.sock.dangerous`。
 
 infer 通过 `core::tool::McpServer` 把 MCP tools 转成 `DynamicTool`，因此可立刻使用 `skills_list`/`skill_load`/`skill_read`/`skill_validate`（以及按需显式接写端点）。二期可在 `core` 基于 `rmcp::Peer<RoleClient>` 暴露 `skills/list` 等原生 SEP-2640 客户端能力，并把第 1 层元数据注入 `<available_skills>`、按 origin 标注不可信内容、在激活时校验 digest 与逐技能批准；这些是待确认的产品决策。

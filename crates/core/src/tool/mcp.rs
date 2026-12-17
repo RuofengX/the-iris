@@ -26,8 +26,8 @@ use rig_core::tool::{DynamicTool, ToolContext, ToolExecutionError, ToolOutput};
 use rig_rmcp::{McpCallToolResult, McpConnection, McpMeta, mcp_result_output};
 use rmcp::model::{CallToolRequestParams, CallToolResponse};
 use rmcp::service::{RunningService, Service};
-use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::StreamableHttpClientTransport;
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::{RoleClient, ServiceExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -409,10 +409,9 @@ fn http_config(config: &McpConfig) -> Result<StreamableHttpClientTransportConfig
         // `Bearer xxx` 变成 `Bearer Bearer xxx`。
         let value = HeaderValue::from_str(authorization)
             .map_err(|error| McpError::Config(format!("authorization 值不合法: {error}")))?;
-        transport.custom_headers.insert(
-            HeaderName::from_static("authorization"),
-            value,
-        );
+        transport
+            .custom_headers
+            .insert(HeaderName::from_static("authorization"), value);
     }
 
     Ok(transport)
@@ -715,10 +714,8 @@ mod tests {
         assert_eq!(many.len(), 2);
         assert_eq!(many[1].socket.as_deref(), Some("/tmp/mcp.sock"));
 
-        let wrapped = McpConfig::list(
-            r#"{"servers":[{"name":"c","url":"http://localhost/c"}]}"#,
-        )
-        .unwrap();
+        let wrapped =
+            McpConfig::list(r#"{"servers":[{"name":"c","url":"http://localhost/c"}]}"#).unwrap();
         assert_eq!(wrapped[0].name, "c");
 
         let configs = McpConfig::list(
@@ -743,7 +740,9 @@ mod tests {
             let error = McpConfig::list(text).expect_err("stdio 配置应被拒绝");
             let message = error.to_string();
             assert!(
-                message.contains("command") || message.contains("stdio") || message.contains("unknown"),
+                message.contains("command")
+                    || message.contains("stdio")
+                    || message.contains("unknown"),
                 "错误应指出不支持的字段/传输: {message}"
             );
         }
@@ -767,5 +766,4 @@ mod tests {
         };
         assert!(http_config(&config).is_err());
     }
-
 }

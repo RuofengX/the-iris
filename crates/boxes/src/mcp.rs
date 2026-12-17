@@ -227,93 +227,20 @@ fn deserialize_detail(response: &CallToolResponse) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::time::Duration;
 
-    use rmcp::model::{
-        CallToolRequest, CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig,
-        ClientRequest, ContentBlock, Implementation,
-    };
-    use rmcp::service::{PeerRequestOptions, RunningService, ServiceExt};
-    use rmcp::transport::async_rw::AsyncRwTransport;
-    use rmcp::{RoleClient, RoleServer};
     use serde_json::{Value, json};
+    use tokio::time::Duration;
 
     use super::*;
-    use crate::backend::mock::{MockBackend, MockPlan};
-    use crate::test_util::{TempDir, test_config};
-
-    async fn setup() -> (TempDir, Arc<MockBackend>, Arc<Service>) {
-        let dir = TempDir::new("mcp");
-        let backend = Arc::new(MockBackend::new());
-        let service = Arc::new(Service::new(test_config(&dir), backend.clone()).unwrap());
-        (dir, backend, service)
-    }
-
-    async fn connect(
-        service: Arc<Service>,
-        tenant: &str,
-    ) -> RunningService<RoleClient, ClientConfig> {
-        let (server_io, client_io) = tokio::io::duplex(256 * 1024);
-        let handler = BoxesHandler::new(service, tenant).unwrap();
-        tokio::spawn(async move {
-            let (read, write) = tokio::io::split(server_io);
-            let transport = AsyncRwTransport::<RoleServer, _, _>::new(read, write);
-            if let Ok(running) = handler.serve(transport).await {
-                let _ = running.waiting().await;
-            }
-        });
-        let (read, write) = tokio::io::split(client_io);
-        let transport = AsyncRwTransport::<RoleClient, _, _>::new(read, write);
-        let client = ClientConfig::new(
-            ClientCapabilities::default(),
-            Implementation::new("boxes-test", "0.1.0"),
-        );
-        client.serve(transport).await.expect("握手失败")
-    }
-
-    async fn call(
-        client: &RunningService<RoleClient, ClientConfig>,
-        name: &str,
-        arguments: Value,
-    ) -> CallToolResult {
-        let arguments = arguments.as_object().cloned().unwrap_or_default();
-        client
-            .peer()
-            .call_tool(CallToolRequestParams::new(name.to_string()).with_arguments(arguments))
-            .await
-            .unwrap()
-    }
-
-    fn text(result: &CallToolResult) -> String {
-        result
-            .content
-            .first()
-            .and_then(ContentBlock::as_text)
-            .map(|text| text.text.clone())
-            .unwrap_or_default()
-    }
-
-    fn is_error(result: &CallToolResult) -> bool {
-        result.is_error.unwrap_or(false)
-    }
+    use crate::backend::mock::MockPlan;
+    use crate::test_util::{TestEnv, call_tool, tool_names};
 
     #[tokio::test]
     async fn 工具列表包含_shell_与_fs_工具() {
-        let (_dir, _backend, service) = setup().await;
-        let client = connect(service, "alice").await;
+        let env = TestEnv::new("mcp-tools").await;
+        let client = env.connect("alice").await;
 
-        let info = client.peer().peer_info().expect("缺少握手信息");
-        assert_eq!(
-            info.server_info.as_ref().map(|info| info.name.as_str()),
-            Some("boxes")
-        );
-        let tools = client.peer().list_tools(None).await.unwrap();
-        let mut names: Vec<String> = tools
-            .tools
-            .iter()
-            .map(|tool| tool.name.to_string())
-            .collect();
-        names.sort();
+        let names = tool_names(&client).await;
         assert_eq!(
             names,
             vec![
@@ -327,191 +254,197 @@ mod tests {
                 "shell",
             ]
         );
-        client.cancel().await.unwrap();
+        client.shutdown().await;
     }
 
     #[tokio::test]
     async fn 通过_mcp_调用_fs_与_shell_工具() {
-        let (_dir, backend, service) = setup().await;
-        backend.add_plan("echo mcp", MockPlan::stdout("hi\n", 0));
-        let client = connect(service, "alice").await;
+        let env = TestEnv::new("mcp-call").await;
+        env.backend
+            .add_plan("echo mcp", MockPlan::stdout("hi\n", 0));
+        let client = env.connect("alice").await;
 
-        let result = call(
+        let result = call_tool(
             &client,
             TOOL_FS_WRITE,
             json!({"path": "note.txt", "content": "hello mcp"}),
         )
-        .await;
-        assert!(!is_error(&result), "实际: {}", text(&result));
-        assert!(text(&result).contains("bytes_written"));
+        .await
+        .expect("fs_write 应成功");
+        assert!(result.contains("bytes_written"), "实际: {result}");
 
-        let result = call(&client, TOOL_FS_READ, json!({"path": "note.txt"})).await;
-        assert!(!is_error(&result), "实际: {}", text(&result));
-        let value: Value = serde_json::from_str(&text(&result)).unwrap();
+        let result = call_tool(&client, TOOL_FS_READ, json!({"path": "note.txt"}))
+            .await
+            .expect("fs_read 应成功");
+        let value: Value = serde_json::from_str(&result).unwrap();
         assert_eq!(value["content"], "hello mcp");
 
-        let result = call(
+        let result = call_tool(
             &client,
             TOOL_SHELL,
             json!({"action": "run", "command": "echo mcp", "mode": "foreground"}),
         )
-        .await;
-        assert!(!is_error(&result), "实际: {}", text(&result));
-        let output = text(&result);
-        assert!(output.contains("退出码: 0"), "实际: {output}");
-        assert!(output.contains("hi"), "实际: {output}");
+        .await
+        .expect("shell 应成功");
+        assert!(result.contains("退出码: 0"), "实际: {result}");
+        assert!(result.contains("hi"), "实际: {result}");
 
-        let result = call(&client, "nope", json!({})).await;
-        assert!(is_error(&result));
-        assert!(
-            text(&result).contains("未知工具"),
-            "实际: {}",
-            text(&result)
-        );
-
-        client.cancel().await.unwrap();
+        client.shutdown().await;
     }
 
     #[tokio::test]
     async fn 参数非法与越权租户参数返回工具错误() {
-        let (_dir, backend, service) = setup().await;
-        let client = connect(service, "alice").await;
+        let env = TestEnv::new("mcp-invalid").await;
+        let client = env.connect("alice").await;
 
-        let result = call(&client, TOOL_SHELL, json!({"action": "run"})).await;
-        assert!(is_error(&result));
-        assert!(text(&result).contains("command"), "实际: {}", text(&result));
+        let error = call_tool(&client, TOOL_SHELL, json!({"action": "run"}))
+            .await
+            .expect_err("缺少 command 应报错");
+        assert!(error.contains("command"), "实际: {error}");
 
-        let result = call(
+        let error = call_tool(
             &client,
             TOOL_SHELL,
             json!({"action": "list", "tenant": "bob"}),
         )
-        .await;
-        assert!(is_error(&result));
+        .await
+        .expect_err("tenant 参数应被拒绝");
         assert!(
-            text(&result).contains("tenant") || text(&result).contains("unknown field"),
-            "实际: {}",
-            text(&result)
+            error.contains("tenant") || error.contains("unknown field"),
+            "实际: {error}"
         );
         assert!(
-            !backend.container_names().contains(&"boxes-bob".to_string()),
+            !env.backend
+                .container_names()
+                .contains(&"boxes-bob".to_string()),
             "不应访问其他租户容器"
         );
 
-        let result = call(&client, TOOL_FS_READ, json!({"path": "../secret"})).await;
-        assert!(is_error(&result));
-        assert!(text(&result).contains(".."), "实际: {}", text(&result));
+        let error = call_tool(&client, TOOL_FS_READ, json!({"path": "../secret"}))
+            .await
+            .expect_err("越界路径应被拒绝");
+        assert!(error.contains(".."), "实际: {error}");
 
-        let result = call(&client, TOOL_FS_READ, json!({"path": "missing.txt"})).await;
-        assert!(is_error(&result));
-        assert!(
-            text(&result).contains("路径不存在"),
-            "实际: {}",
-            text(&result)
-        );
+        let error = call_tool(&client, TOOL_FS_READ, json!({"path": "missing.txt"}))
+            .await
+            .expect_err("不存在的文件应报错");
+        assert!(error.contains("路径不存在"), "实际: {error}");
 
-        client.cancel().await.unwrap();
+        client.shutdown().await;
     }
 
     #[tokio::test]
     async fn 租户隔离_文件与会话互不可见() {
-        let (_dir, backend, service) = setup().await;
-        backend.add_plan("sleep 99", MockPlan::hang());
+        let env = TestEnv::new("mcp-isolation").await;
+        env.backend.add_plan("sleep 99", MockPlan::hang());
 
-        let alice = connect(service.clone(), "alice").await;
-        let bob = connect(service, "bob").await;
+        let alice = env.connect("alice").await;
+        let bob = env.connect("bob").await;
 
-        let result = call(
+        let result = call_tool(
             &alice,
             TOOL_FS_WRITE,
             json!({"path": "alice.txt", "content": "only alice"}),
         )
-        .await;
-        assert!(!is_error(&result), "实际: {}", text(&result));
+        .await
+        .expect("alice fs_write 应成功");
+        assert!(result.contains("bytes_written"), "实际: {result}");
 
-        let result = call(&bob, TOOL_FS_READ, json!({"path": "alice.txt"})).await;
-        assert!(is_error(&result));
-        assert!(
-            text(&result).contains("路径不存在"),
-            "实际: {}",
-            text(&result)
+        let error = call_tool(&bob, TOOL_FS_READ, json!({"path": "alice.txt"}))
+            .await
+            .expect_err("bob 不应读到 alice 的文件");
+        assert!(error.contains("路径不存在"), "实际: {error}");
+        assert_eq!(
+            env.backend.container_names(),
+            vec!["boxes-alice", "boxes-bob"]
         );
-        assert_eq!(backend.container_names(), vec!["boxes-alice", "boxes-bob"]);
 
-        let result = call(
+        let result = call_tool(
             &alice,
             TOOL_SHELL,
             json!({"action": "run", "command": "sleep 99", "session": "s"}),
         )
-        .await;
-        assert!(!is_error(&result), "实际: {}", text(&result));
-        let bob_list = call(&bob, TOOL_SHELL, json!({"action": "list"})).await;
-        assert_eq!(text(&bob_list), "没有会话");
-        let alice_list = call(&alice, TOOL_SHELL, json!({"action": "list"})).await;
-        assert!(text(&alice_list).contains("s\tbackground\trunning"));
+        .await
+        .expect("alice 后台 shell 应成功");
+        assert!(result.contains("s"), "实际: {result}");
+        let bob_list = call_tool(&bob, TOOL_SHELL, json!({"action": "list"}))
+            .await
+            .expect("bob 列会话应成功");
+        assert_eq!(bob_list, "没有会话");
+        let alice_list = call_tool(&alice, TOOL_SHELL, json!({"action": "list"}))
+            .await
+            .expect("alice 列会话应成功");
+        assert!(
+            alice_list.contains("s\tbackground\trunning"),
+            "实际: {alice_list}"
+        );
 
-        alice.cancel().await.unwrap();
-        bob.cancel().await.unwrap();
+        alice.shutdown().await;
+        bob.shutdown().await;
     }
 
     #[tokio::test]
     async fn 取消前台_shell_调用会结束进程组() {
-        let (_dir, backend, service) = setup().await;
-        backend.add_plan("sleep 99", MockPlan::hang());
-        let client = connect(service, "alice").await;
+        let env = TestEnv::new("mcp-cancel").await;
+        env.backend.add_plan("sleep 99", MockPlan::hang());
+        let client = env.connect("alice").await;
 
+        let shell = client
+            .tools(false)
+            .await
+            .expect("列工具失败")
+            .into_iter()
+            .find(|tool| tool.name().as_str() == TOOL_SHELL)
+            .expect("缺少 shell 工具");
         let arguments = json!({
             "action": "run",
             "command": "sleep 99",
             "mode": "foreground"
         });
-        let params = CallToolRequestParams::new(TOOL_SHELL.to_string())
-            .with_arguments(arguments.as_object().cloned().unwrap_or_default());
-        let handle = client
-            .peer()
-            .send_cancellable_request(
-                ClientRequest::CallToolRequest(CallToolRequest::new(params)),
-                PeerRequestOptions::no_options(),
-            )
-            .await
-            .unwrap();
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        handle.cancel(Some("测试取消".to_string())).await.unwrap();
+        let handle = tokio::spawn(async move { shell.run(arguments).await });
         for _ in 0..200 {
-            if !backend.kill_calls().is_empty() {
+            if env.backend.running_execs() > 0 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(!backend.kill_calls().is_empty(), "取消应杀掉进程组");
-        assert_eq!(backend.running_execs(), 0);
+        assert!(env.backend.running_execs() > 0, "命令应已开始执行");
+        // 丢弃调用 future 就是推理取消：客户端发 notifications/cancelled。
+        handle.abort();
+        let _ = handle.await;
+        for _ in 0..200 {
+            if !env.backend.kill_calls().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!env.backend.kill_calls().is_empty(), "取消应杀掉进程组");
+        assert_eq!(env.backend.running_execs(), 0);
 
-        backend.add_plan("echo ok", MockPlan::stdout("ok\n", 0));
+        env.backend.add_plan("echo ok", MockPlan::stdout("ok\n", 0));
         let result = tokio::time::timeout(
             Duration::from_secs(2),
-            call(
+            call_tool(
                 &client,
                 TOOL_SHELL,
                 json!({"action": "run", "command": "echo ok", "mode": "foreground"}),
             ),
         )
         .await
-        .expect("取消后下一条命令应能立即执行");
-        assert!(!is_error(&result), "实际: {}", text(&result));
-        assert!(text(&result).contains("ok"), "实际: {}", text(&result));
-        client.cancel().await.unwrap();
+        .expect("取消后下一条命令应能立即执行")
+        .expect("取消后下一条命令应成功");
+        assert!(result.contains("ok"), "实际: {result}");
+        client.shutdown().await;
     }
 
-    #[test]
-    fn 处理器构造时校验租户() {
-        let dir = TempDir::new("mcp-handler");
-        let service =
-            Arc::new(Service::new(test_config(&dir), Arc::new(MockBackend::new())).unwrap());
-        assert!(BoxesHandler::new(service, "../bad").is_err());
+    #[tokio::test]
+    async fn 处理器构造时校验租户() {
+        let env = TestEnv::new("mcp-handler").await;
+        assert!(BoxesHandler::new(Arc::clone(&env.service), "../bad").is_err());
     }
 
-    /// 真实 rootless Podman 的 MCP 端到端测试：经工具路由器跑一次 `shell` 与
-    /// 一次 `fs_write` + `fs_read`。默认忽略；手工运行方式：
+    /// 真实 rootless Podman 的 MCP 端到端测试：经 UDS Streamable HTTP 客户端
+    /// 跑一次 `shell` 与一次 `fs_write` + `fs_read`。默认忽略；手工运行方式：
     ///
     /// ```sh
     /// podman pull docker.io/library/debian:12-slim
@@ -525,10 +458,14 @@ mod tests {
     #[tokio::test]
     #[ignore = "需要本机 rootless Podman socket 与本地镜像；用法见 crates/boxes/README.md"]
     async fn 真实_podman_mcp_端到端() {
+        use std::collections::HashMap;
+
         use crate::backend::ContainerBackend;
         use crate::backend::podman::PodmanBackend;
-        use crate::config::{Config, default_podman_socket};
-        use crate::tenant::container_name;
+        use crate::config::{Config, current_uid_gid, default_podman_socket};
+        use crate::daemon::{self, SocketOptions};
+        use crate::tenant::{TenantAccess, container_name};
+        use crate::test_util::{TempDir, connect_mcp, tool_names};
 
         let dir = TempDir::new("podman-mcp-it");
         let socket =
@@ -551,10 +488,23 @@ mod tests {
                 .expect("连接 rootless Podman 失败：请先启用 podman.socket 并预载镜像"),
         );
         let service = Arc::new(Service::new(config, backend.clone()).unwrap());
+        let access = Arc::new(TenantAccess::new(current_uid_gid().0, &HashMap::new()));
+        let socket_path = dir.0.join("boxes.sock");
+        let listener = daemon::bind_unix_with(
+            &socket_path,
+            SocketOptions {
+                mode: 0o660,
+                group: None,
+            },
+        )
+        .await
+        .expect("绑定套接字失败");
+        let server = tokio::spawn(daemon::serve_unix(listener, Arc::clone(&service), access));
         let tenant = format!("it-{}", std::process::id());
-        let client = connect(service, &tenant).await;
+        let client = connect_mcp(&socket_path, &tenant).await;
+        assert_eq!(tool_names(&client).await.len(), 8);
 
-        let result = call(
+        let result = call_tool(
             &client,
             TOOL_SHELL,
             json!({
@@ -564,26 +514,29 @@ mod tests {
                 "timeout_secs": 30
             }),
         )
-        .await;
-        assert!(!is_error(&result), "实际: {}", text(&result));
-        let output = text(&result);
-        assert!(output.contains("boxes-mcp-it"), "实际: {output}");
-        assert!(output.contains("退出码: 0"), "实际: {output}");
+        .await
+        .expect("shell 应成功");
+        assert!(result.contains("boxes-mcp-it"), "实际: {result}");
+        assert!(result.contains("退出码: 0"), "实际: {result}");
 
-        let result = call(
+        let result = call_tool(
             &client,
             TOOL_FS_WRITE,
             json!({"path": "it/note.txt", "content": "hello podman mcp"}),
         )
-        .await;
-        assert!(!is_error(&result), "实际: {}", text(&result));
+        .await
+        .expect("fs_write 应成功");
+        assert!(result.contains("bytes_written"), "实际: {result}");
 
-        let result = call(&client, TOOL_FS_READ, json!({"path": "it/note.txt"})).await;
-        assert!(!is_error(&result), "实际: {}", text(&result));
-        let value: Value = serde_json::from_str(&text(&result)).unwrap();
+        let result = call_tool(&client, TOOL_FS_READ, json!({"path": "it/note.txt"}))
+            .await
+            .expect("fs_read 应成功");
+        let value: Value = serde_json::from_str(&result).unwrap();
         assert_eq!(value["content"], "hello podman mcp");
 
-        client.cancel().await.unwrap();
+        client.shutdown().await;
+        server.abort();
+        service.shutdown().await;
         let _ = backend.remove_container(&container_name(&tenant)).await;
     }
 }

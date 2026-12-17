@@ -1,10 +1,11 @@
-//! CLI 冒烟测试：`skill serve` 监听 Unix 套接字、`skill mcp` 桥接 stdio、
-//! SIGTERM 优雅退出并清理套接字。
+//! CLI 冒烟测试：`skill serve` 在 Unix 套接字上提供 Streamable HTTP MCP、
+//! 端点按工具面裁剪与权限 0660、SIGTERM 优雅退出并清理套接字。
 
 #![cfg(unix)]
 
 use std::fs;
-use std::path::PathBuf;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -14,8 +15,8 @@ use rmcp::model::{
     CallToolRequestParams, ClientCapabilities, ClientConfig, ContentBlock, Implementation,
 };
 use rmcp::service::{RunningService, ServiceExt};
-use rmcp::transport::TokioChildProcess;
-use rmcp::transport::async_rw::AsyncRwTransport;
+use rmcp::transport::StreamableHttpClientTransport;
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use serde_json::{Value, json};
 use tokio::net::UnixStream;
 use tokio::process::Command;
@@ -92,39 +93,57 @@ async fn wait_connect(socket: &std::path::Path) -> Result<UnixStream, String> {
     }
 }
 
-/// 用 rmcp 客户端经 stdio 拉起 `skill mcp`，完成握手后返回客户端。
-async fn connect_proxy(
-    env: &[(String, String)],
-    extra_args: &[&str],
-) -> RunningService<RoleClient, ClientConfig> {
-    let mut command = Command::new(skill_bin());
-    command
-        .arg("mcp")
-        .args(extra_args)
-        .envs(env.iter().cloned());
-    let transport = TokioChildProcess::builder(command)
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("启动 skill mcp 失败")
-        .0;
+/// 用 rmcp 的 Streamable HTTP 客户端经 UDS 连接端点的 `/mcp`。
+async fn connect(socket: &Path) -> RunningService<RoleClient, ClientConfig> {
+    let client = reqwest::Client::builder()
+        .unix_socket(socket)
+        .build()
+        .expect("构造 UDS HTTP 客户端失败");
+    let transport = StreamableHttpClientTransport::with_client(
+        client,
+        StreamableHttpClientTransportConfig::with_uri(format!(
+            "http://localhost{}",
+            skill::daemon::MCP_PATH
+        )),
+    );
     ClientConfig::new(
         ClientCapabilities::default(),
         Implementation::new("the-iris-cli-smoke", "0.1.0"),
     )
     .serve(transport)
     .await
-    .expect("stdio 握手失败")
+    .expect("UDS HTTP MCP 握手失败")
 }
-#[tokio::test]
-async fn serve_与_mcp_代理的端到端冒烟() {
-    let tmp = TempDir::new("smoke");
-    let agents = tmp.0.join("agents");
-    fs::create_dir_all(agents.join("cli-skill")).unwrap();
+
+async fn tool_names(socket: &Path) -> Vec<String> {
+    let client = connect(socket).await;
+    let tools = client.peer().list_tools(None).await.unwrap();
+    client.cancel().await.ok();
+    tools
+        .tools
+        .iter()
+        .map(|tool| tool.name.as_ref().to_string())
+        .collect()
+}
+
+fn socket_mode(path: &Path) -> u32 {
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+fn write_skill(agents: &Path, name: &str) {
+    fs::create_dir_all(agents.join(name)).unwrap();
     fs::write(
-        agents.join("cli-skill/SKILL.md"),
-        "---\nname: cli-skill\ndescription: CLI 测试技能\n---\n# CLI\n",
+        agents.join(name).join("SKILL.md"),
+        format!("---\nname: {name}\ndescription: {name} 测试技能\n---\n# {name}\n"),
     )
     .unwrap();
+}
+
+#[tokio::test]
+async fn serve_的_uds_http_mcp_端到端冒烟() {
+    let tmp = TempDir::new("smoke");
+    let agents = tmp.0.join("agents");
+    write_skill(&agents, "cli-skill");
     let env = skill_env(&tmp.0, &agents, &[]);
     let socket = tmp.0.join("skill.sock");
 
@@ -138,36 +157,31 @@ async fn serve_与_mcp_代理的端到端冒烟() {
         .spawn()
         .expect("启动 skill serve 失败");
 
-    let stream = match wait_connect(&socket).await {
-        Ok(stream) => stream,
-        Err(message) => {
-            let _ = server.start_kill();
-            let mut stderr = String::new();
-            if let Some(mut pipe) = server.stderr.take() {
-                use tokio::io::AsyncReadExt;
-                let _ = pipe.read_to_string(&mut stderr).await;
-            }
-            panic!("{message}\n服务端 stderr:\n{stderr}");
+    if let Err(message) = wait_connect(&socket).await {
+        let _ = server.start_kill();
+        let mut stderr = String::new();
+        if let Some(mut pipe) = server.stderr.take() {
+            use tokio::io::AsyncReadExt;
+            let _ = pipe.read_to_string(&mut stderr).await;
         }
-    };
+        panic!("{message}\n服务端 stderr:\n{stderr}");
+    }
+    assert_eq!(socket_mode(&socket), 0o660, "读端点套接字权限应是 0660");
 
-    // 直接用 rmcp 客户端通过 Unix 套接字调用技能库。
-    let (read, write) = stream.into_split();
-    let transport = AsyncRwTransport::<RoleClient, _, _>::new(read, write);
-    let client = ClientConfig::new(
-        ClientCapabilities::default(),
-        Implementation::new("the-iris-cli-smoke", "0.1.0"),
-    )
-    .serve(transport)
-    .await
-    .expect("Unix 套接字握手失败");
-    let tools = client.peer().list_tools(None).await.unwrap();
+    let client = connect(&socket).await;
+    let info = client.peer().peer_info().expect("服务端握手信息缺失");
     assert!(
-        tools
-            .tools
-            .iter()
-            .any(|tool| tool.name.as_ref() == "skills_list")
+        info.capabilities
+            .skills()
+            .is_some_and(|skills| skills.directory_read),
+        "{:?}",
+        info.capabilities
     );
+    assert!(info.capabilities.resources.is_some());
+    let tools = client.peer().list_tools(None).await.unwrap();
+    let names: Vec<&str> = tools.tools.iter().map(|tool| tool.name.as_ref()).collect();
+    assert!(names.contains(&"skills_list"), "{names:?}");
+    assert!(names.contains(&"skill_load"), "{names:?}");
     let args = json!({"source": "agents"}).as_object().unwrap().clone();
     let result = client
         .peer()
@@ -186,38 +200,6 @@ async fn serve_与_mcp_代理的端到端冒烟() {
     assert_eq!(listed["count"], 1);
     assert_eq!(listed["skills"][0]["name"], "cli-skill");
     client.cancel().await.unwrap();
-
-    // skill mcp：stdio 代理到守护进程。
-    let proxy = connect_proxy(&env, &[]).await;
-    let info = proxy.peer().peer_info().expect("服务端握手信息缺失");
-    assert!(
-        info.capabilities
-            .skills()
-            .is_some_and(|skills| skills.directory_read),
-        "{:?}",
-        info.capabilities
-    );
-    assert!(info.capabilities.resources.is_some());
-    let tools = proxy.peer().list_tools(None).await.unwrap();
-    let names: Vec<&str> = tools.tools.iter().map(|tool| tool.name.as_ref()).collect();
-    assert!(names.contains(&"skills_list"), "{names:?}");
-    assert!(names.contains(&"skill_load"), "{names:?}");
-    let result = proxy
-        .peer()
-        .call_tool(CallToolRequestParams::new("skills_list"))
-        .await
-        .unwrap();
-    assert_ne!(result.is_error, Some(true));
-    let text = result
-        .content
-        .first()
-        .and_then(ContentBlock::as_text)
-        .unwrap()
-        .text
-        .as_str();
-    let listed: Value = serde_json::from_str(text).unwrap();
-    assert_eq!(listed["skills"][0]["name"], "cli-skill");
-    proxy.cancel().await.unwrap();
 
     // SIGTERM 优雅退出并清理套接字。
     let pid = server.id().expect("缺少服务端 pid");
@@ -238,28 +220,11 @@ async fn serve_与_mcp_代理的端到端冒烟() {
     );
 }
 
-/// 拉起 `skill mcp` 代理，走完握手后返回 tools/list 里的工具名。
-async fn proxy_tool_names(env: &[(String, String)], extra_args: &[&str]) -> Vec<String> {
-    let proxy = connect_proxy(env, extra_args).await;
-    let tools = proxy.peer().list_tools(None).await.unwrap();
-    proxy.cancel().await.ok();
-    tools
-        .tools
-        .iter()
-        .map(|tool| tool.name.as_ref().to_string())
-        .collect()
-}
-
 #[tokio::test]
 async fn 端点按工具面裁剪_dangerous_与只读模式() {
     let tmp = TempDir::new("endpoints");
     let agents = tmp.0.join("agents");
-    fs::create_dir_all(agents.join("cli-skill")).unwrap();
-    fs::write(
-        agents.join("cli-skill/SKILL.md"),
-        "---\nname: cli-skill\ndescription: CLI 测试技能\n---\n# CLI\n",
-    )
-    .unwrap();
+    write_skill(&agents, "cli-skill");
     let env = skill_env(&tmp.0, &agents, &[("IRIS_SKILL__DANGEROUS", "true")]);
     let socket = tmp.0.join("skill.sock");
     let write_socket = tmp.0.join("skill.sock.write");
@@ -279,21 +244,22 @@ async fn 端点按工具面裁剪_dangerous_与只读模式() {
             server.start_kill().ok();
             panic!("{} 应处于监听状态：{message}", path.display());
         }
+        assert_eq!(socket_mode(path), 0o660, "{} 权限应是 0660", path.display());
     }
 
-    // 默认 `skill mcp` 接读端点：只有四个读工具。
-    let read = proxy_tool_names(&env, &[]).await;
+    // 读端点：只有四个读工具。
+    let read = tool_names(&socket).await;
     assert_eq!(read.len(), 4, "读端点工具表: {read:?}");
     assert!(!read.iter().any(|name| name == "skill_create"), "{read:?}");
     // 写端点：加创建/改写工具，但不含 skill_delete。
-    let write = proxy_tool_names(&env, &["--endpoint", "write"]).await;
+    let write = tool_names(&write_socket).await;
     assert!(write.iter().any(|name| name == "skill_create"), "{write:?}");
     assert!(
         !write.iter().any(|name| name == "skill_delete"),
         "{write:?}"
     );
     // dangerous 端点：才有 skill_delete。
-    let dangerous = proxy_tool_names(&env, &["--endpoint", "dangerous"]).await;
+    let dangerous = tool_names(&dangerous_socket).await;
     assert!(
         dangerous.iter().any(|name| name == "skill_delete"),
         "{dangerous:?}"
@@ -305,12 +271,7 @@ async fn 端点按工具面裁剪_dangerous_与只读模式() {
     let readonly_dir = tmp.0.join("readonly");
     fs::create_dir_all(&readonly_dir).unwrap();
     let agents2 = readonly_dir.join("agents");
-    fs::create_dir_all(agents2.join("cli-skill")).unwrap();
-    fs::write(
-        agents2.join("cli-skill/SKILL.md"),
-        "---\nname: cli-skill\ndescription: CLI 测试技能\n---\n# CLI\n",
-    )
-    .unwrap();
+    write_skill(&agents2, "cli-skill");
     let env2 = skill_env(
         &readonly_dir,
         &agents2,
@@ -327,6 +288,7 @@ async fn 端点按工具面裁剪_dangerous_与只读模式() {
         .spawn()
         .expect("启动 skill serve 失败");
     wait_connect(&socket2).await.unwrap();
+    assert_eq!(socket_mode(&socket2), 0o660);
     assert!(
         !readonly_dir.join("skill.sock.write").exists(),
         "只读模式不应绑定写端点"
@@ -335,20 +297,8 @@ async fn 端点按工具面裁剪_dangerous_与只读模式() {
         !readonly_dir.join("skill.sock.dangerous").exists(),
         "只读模式不应绑定 dangerous 端点"
     );
-    let names = proxy_tool_names(&env2, &[]).await;
+    let names = tool_names(&socket2).await;
     assert_eq!(names.len(), 4, "{names:?}");
-
-    // 只读模式下接写端点直接报清楚错误。
-    let output = Command::new(skill_bin())
-        .args(["mcp", "--endpoint", "write"])
-        .envs(env2.iter().cloned())
-        .stdin(Stdio::null())
-        .output()
-        .await
-        .expect("运行 skill mcp 失败");
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("IRIS_SKILL__READ_ONLY"), "实际: {stderr}");
     server2.start_kill().ok();
     let _ = server2.wait().await;
 }
