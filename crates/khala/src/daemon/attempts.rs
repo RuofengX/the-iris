@@ -1,9 +1,10 @@
 //! 节点作用域：`(graph, node, attempt)` 凭据与节点 MCP 端点。
 //!
 //! 每次节点尝试都会在 `node_socket_dir/<token>.sock` 上起一个只属于
-//! 本次尝试的 MCP 端点（socket 与目录权限默认 0660/0700，可配置；路径里带
-//! 随机 token）。跨 UID 时目录用 `0710`：组内进程（如 iris-infer）可以按
-//! 已知的具体路径穿过并连接，但不能列目录枚举 attempt token。端点只注册
+//! 本次尝试的 Streamable HTTP MCP 端点（路径固定 `/mcp`，socket 与目录权限
+//! 默认 0660/0700，可配置；路径里带随机 token）。跨 UID 时目录用 `2710`
+//! （setgid，继承共享组）：组内进程（如 iris-infer）可以按已知的具体路径
+//! 穿过并连接，但不能列目录枚举 attempt token。端点只注册
 //! `submit` / `fail` / `cancel` 三个工具，不接受
 //! graph、node 或 attempt 参数：服务端从连接上的 token 解析出作用域，并用
 //! `Actor::node(agent, role, node)` 写图。因此子代理或模型无法通过改参数把
@@ -39,7 +40,7 @@ use super::mcp::tool_result;
 use super::session::GraphHandle;
 use crate::graph::{Actor, AttemptBinder, AttemptGrant, AttemptScope, Role, WriteOp};
 use crate::util::attempt_token;
-use core::daemon::{SocketOptions, apply_socket_permissions, serve_unix};
+use core::daemon::{SocketOptions, apply_socket_permissions};
 use core::infer::Cancel;
 
 /// 节点作用域 MCP 工具：提交本次尝试的结果。
@@ -261,7 +262,7 @@ impl AttemptBinder for NodeScoper {
         };
         let handler = NodeScopedHandler::new(self.registry.clone(), token.clone());
         let join = tokio::spawn(async move {
-            if let Err(error) = serve_unix(listener, handler, "khala 节点").await {
+            if let Err(error) = super::serve_mcp(listener, handler).await {
                 eprintln!("khala：节点 MCP 监听结束：{error}");
             }
         });
@@ -281,11 +282,11 @@ impl AttemptBinder for NodeScoper {
             },
         );
         let endpoint = json!({
-            "transport": "unix",
+            "transport": "http",
+            "url": "http://localhost/mcp",
             "socket": socket.display().to_string(),
             "token": token,
             "tools": [NODE_TOOL_SUBMIT, NODE_TOOL_FAIL, NODE_TOOL_CANCEL],
-            "command": ["khala", "node-mcp", "--socket", socket.display().to_string()],
         });
         Ok(AttemptGrant { token, endpoint })
     }

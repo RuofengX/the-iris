@@ -1,7 +1,7 @@
 //! irish 接入 khala 的端到端测试。
 //!
-//! 用 irish 使用的同一套 `McpServer::connect` 连真实子进程 `khala mcp`，
-//! 再经 stdio 代理到真实 `khala serve`。不调用真实模型。
+//! 用 irish 使用的同一套 `McpServer::connect` 经 Unix 域套接字连真实
+//! `khala serve` 的 Streamable HTTP `/mcp` 端点。不调用真实模型。
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -91,22 +91,24 @@ fn error_json(error: &ToolExecutionError) -> Value {
     serde_json::from_str(text).expect("错误输出应当是 JSON")
 }
 
-async fn connect(env: &[(String, String)], args: &[&str]) -> McpServer {
-    let _ = args;
-    let socket = env
-        .iter()
+fn control_socket(env: &[(String, String)]) -> PathBuf {
+    env.iter()
         .find(|(key, _)| key == "IRIS_KHALA__SOCKET")
-        .map(|(_, value)| value.clone());
+        .map(|(_, value)| PathBuf::from(value))
+        .expect("环境里应有读端点套接字")
+}
+
+async fn connect(socket: &Path) -> McpServer {
     let mcp_config = McpConfig {
         name: "khala".to_string(),
         url: Some("http://localhost/mcp".to_string()),
-        socket,
+        socket: Some(socket.to_string_lossy().into_owned()),
         ..McpConfig::default()
     };
     tokio::time::timeout(Duration::from_secs(10), McpServer::connect(mcp_config))
         .await
-        .expect("连接 khala mcp 超时")
-        .expect("连接 khala mcp 失败")
+        .expect("连接 khala 超时")
+        .expect("连接 khala 失败")
 }
 
 #[tokio::test]
@@ -117,7 +119,9 @@ async fn irish_的_mcp_客户端连到真实_khala_并调用读与写端点() {
     let serve = start_serve(&env, &socket).await;
 
     // 读端点：irish 默认加载这个端点，只有查询工具。
-    let read = connect(&env, &["mcp"]).await;
+    let read_socket = control_socket(&env);
+    let write_socket = khala::daemon::write_socket_path(&read_socket);
+    let read = connect(&read_socket).await;
     let read_tools = tokio::time::timeout(Duration::from_secs(10), read.tools(false))
         .await
         .expect("取读工具列表超时")
@@ -129,7 +133,7 @@ async fn irish_的_mcp_客户端连到真实_khala_并调用读与写端点() {
     assert!(!read_names.contains(&"add_node"));
 
     // 写端点：显式连接，只有写工具。
-    let write = connect(&env, &["mcp", "--endpoint", "write"]).await;
+    let write = connect(&write_socket).await;
     let write_tools = tokio::time::timeout(Duration::from_secs(10), write.tools(false))
         .await
         .expect("取写工具列表超时")
@@ -205,7 +209,7 @@ async fn irish_的_mcp_客户端连到真实_khala_并调用读与写端点() {
     let error = error_json(&missing.expect_err("不存在的图应当返回工具错误"));
     assert_eq!(error["error"], "graph_not_found");
 
-    // 清理：释放工具与连接（关掉 khala mcp 子进程），再停掉 serve。
+    // 清理：释放工具与连接（关闭 HTTP 会话），再停掉 serve。
     drop(write_tools);
     drop(read_tools);
     let shutdown = tokio::time::timeout(Duration::from_secs(5), write.shutdown()).await;

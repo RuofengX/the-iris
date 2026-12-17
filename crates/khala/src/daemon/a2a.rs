@@ -134,9 +134,8 @@ fn attempt_context_id(task: &NodeTask) -> String {
 /// 请求 metadata 里的节点尝试信息与 `iris.mcp` 节点作用域 MCP 描述。
 ///
 /// 图 id 是写 capability，不写进 A2A metadata（也不写进消息 metadata 与
-/// contextId）。`iris.mcp` 的 `command` 是 `khala node-mcp --socket <path>`
-/// 的程序名 `khala`，与 infer 默认的 `task_mcp_commands`
-/// （`khala` / `/usr/bin/khala`）白名单一致。
+/// contextId）。`iris.mcp` 指向本次尝试自己的 Streamable HTTP MCP 端点：
+/// 走随机 Unix 套接字（路径即凭据），不再启动 stdio 子进程。
 fn khala_metadata(task: &NodeTask) -> HashMap<String, Value> {
     let mut metadata = khala_lineage_metadata(task);
     if !task.endpoint.is_null() {
@@ -145,24 +144,16 @@ fn khala_metadata(task: &NodeTask) -> HashMap<String, Value> {
             "khala.graph_token".to_string(),
             serde_json::json!(task.token),
         );
-        if let Some(command) = task.endpoint.get("command").and_then(Value::as_array) {
-            let mut parts: Vec<String> = command
-                .iter()
-                .filter_map(|part| part.as_str())
-                .map(str::to_string)
-                .collect();
-            if !parts.is_empty() {
-                let program = parts.remove(0);
-                metadata.insert(
-                    META_MCP.to_string(),
-                    serde_json::json!([{
-                        "name": "khala-node",
-                        "command": program,
-                        "args": parts,
-                        "prefix_tools": false,
-                    }]),
-                );
-            }
+        if let Some(socket) = task.endpoint.get("socket").and_then(Value::as_str) {
+            metadata.insert(
+                META_MCP.to_string(),
+                serde_json::json!([{
+                    "name": "khala-node",
+                    "transport": "http",
+                    "url": "http://localhost/mcp",
+                    "socket": socket,
+                }]),
+            );
         }
     }
     metadata
@@ -268,11 +259,11 @@ mod tests {
             input: "做任务".to_string(),
             cancel: Cancel::new(),
             endpoint: json!({
-                "transport": "unix",
+                "transport": "http",
+                "url": "http://localhost/mcp",
                 "socket": "/tmp/node.sock",
                 "token": "token-1",
                 "tools": ["submit", "fail", "cancel"],
-                "command": ["khala", "node-mcp", "--socket", "/tmp/node.sock"],
             }),
             token: "token-1".to_string(),
         }
@@ -297,19 +288,19 @@ mod tests {
     }
 
     #[test]
-    fn iris_mcp_命令与_infer_白名单一致() {
+    fn iris_mcp_指向节点作用域_http_uds_端点() {
         let task = sample_task();
         let metadata = khala_metadata(&task);
         let servers = metadata["iris.mcp"].as_array().expect("iris.mcp 数组");
         let server = &servers[0];
-        assert_eq!(server["command"], "khala");
-        assert_eq!(
-            server["args"],
-            json!(["node-mcp", "--socket", "/tmp/node.sock"])
-        );
-        // 普通 stdio MCP 配置。
-        let command = server["command"].as_str().unwrap();
-        assert!(matches!(command, "khala" | "/usr/bin/khala"));
+        assert_eq!(server["name"], "khala-node");
+        assert_eq!(server["transport"], "http");
+        assert_eq!(server["url"], "http://localhost/mcp");
+        assert_eq!(server["socket"], "/tmp/node.sock");
+        assert!(server.get("command").is_none());
+        assert!(server.get("args").is_none());
+        assert!(server.get("env").is_none());
+        assert_eq!(metadata["khala.node_mcp"]["transport"], "http");
     }
 
     #[test]

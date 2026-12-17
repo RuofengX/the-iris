@@ -1,9 +1,9 @@
 //! khala 守护进程与传输层。
 //!
 //! ```text
-//! 读端点：MCP 客户端 --stdio--> khala mcp                  --Unix 套接字--> khala serve
-//! 写端点：MCP 客户端 --stdio--> khala mcp --endpoint write --Unix 套接字--> khala serve
-//! 节点端点：infer/boxes --stdio--> khala node-mcp --socket <token.sock> --> 每尝试 MCP
+//! 读端点：MCP 客户端 --Streamable HTTP /mcp over Unix 套接字--> khala serve
+//! 写端点：MCP 客户端 --Streamable HTTP /mcp over Unix 套接字--> khala serve
+//! 节点端点：infer --Streamable HTTP /mcp over 随机 Unix 套接字--> 每尝试 MCP
 //! ```
 //!
 //! - `registry`：应用全局状态 [`App`] 与图注册表 [`Registry`]，从 `graphs.db` 恢复。
@@ -13,13 +13,20 @@
 //! - `mcp`：读/写端点处理器 [`Handler`] 与工具定义。
 //! - `ops`：读/写工具分发与结果格式。
 //! - `args`：工具参数解析。
-//! - `serve_unix` 与 `proxy_stdio` 直接用 `core::daemon` 的共享实现
-//!   （Unix 套接字监听、每条连接一个 rmcp 会话、stdio 双向代理）；本模块只
-//!   补 khala 自己的套接字命名 [`write_socket_path`]。
+//! - [`serve_mcp`]：把任意 [`ServerHandler`] 挂在 Unix 域套接字的 `/mcp` 上，
+//!   用 rmcp 的 Streamable HTTP 服务端与本地会话管理；套接字命名由
+//!   [`write_socket_path`] 补齐。
 //!
-//! 标准输出是 MCP 协议通道；本模块只往 stderr 写日志与错误。
+//! 日志与错误只写 stderr；MCP 协议只走 `/mcp` 的 HTTP 端点。
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use axum::Router;
+use rmcp::ServerHandler;
+use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
+use tokio::net::UnixListener;
 
 pub mod a2a;
 mod args;
@@ -44,6 +51,27 @@ pub fn write_socket_path(read_socket: &Path) -> PathBuf {
         .and_then(|name| name.to_str())
         .unwrap_or("khala.sock");
     read_socket.with_file_name(format!("{name}.write"))
+}
+
+/// 把处理器挂到 `/mcp` 路由，提供 Streamable HTTP MCP。
+fn mcp_router<H>(handler: H) -> Router
+where
+    H: ServerHandler + Clone + Send + Sync + 'static,
+{
+    let service = StreamableHttpService::new(
+        move || Ok(handler.clone()),
+        Arc::new(LocalSessionManager::default()),
+        StreamableHttpServerConfig::default(),
+    );
+    Router::new().route_service("/mcp", service)
+}
+
+/// 在 Unix 域套接字上提供 Streamable HTTP MCP（路径固定 `/mcp`），直到监听出错。
+pub async fn serve_mcp<H>(listener: UnixListener, handler: H) -> std::io::Result<()>
+where
+    H: ServerHandler + Clone + Send + Sync + 'static,
+{
+    axum::serve(listener, mcp_router(handler).into_make_service()).await
 }
 
 #[cfg(test)]
@@ -90,17 +118,5 @@ mod tests {
         drop(first);
         let _second = bind_unix(&socket).await.unwrap();
         assert_eq!(write_socket_path(&socket), dir.0.join("khala.sock.write"));
-    }
-
-    #[tokio::test]
-    async fn 守护进程没启动时报清楚错误() {
-        let dir = TempDir::new("missing");
-        let socket = dir.0.join("nope.sock");
-        let (io, _keep) = tokio::io::duplex(64);
-        let (read, write) = tokio::io::split(io);
-        let error = core::daemon::bridge(read, write, &socket, &[])
-            .await
-            .unwrap_err();
-        assert!(matches!(error, DaemonError::Connect { .. }));
     }
 }

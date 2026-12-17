@@ -264,7 +264,7 @@ impl App {
         let socket_dir = self.khala.node_socket_dir();
         let make_binder = Box::new(move |handle: GraphHandle| -> Arc<dyn AttemptBinder> {
             Arc::new(NodeScoper::with_socket_options(
-                handle, attempts, socket_dir, 0o660, None, 0o710,
+                handle, attempts, socket_dir, 0o660, None, 0o2710,
             ))
         });
         spawn_session(

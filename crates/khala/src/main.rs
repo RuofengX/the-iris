@@ -1,22 +1,18 @@
-//! khala：可查询推理图库的守护进程入口，同时提供 stdio 代理。
+//! khala：可查询推理图库的守护进程入口。
 //!
-//! 用法：
-//! - `khala serve` 监听 Unix 域套接字：读端点（查询工具）与写端点（图编辑等）；
-//!   收到 Ctrl-C 或 SIGTERM 时停止接受新连接、取消在飞节点、关闭所有图会话、
-//!   删除套接字文件后正常退出。
-//! - `khala mcp [--endpoint read|write]` 把标准输入输出桥接到读/写端点，
-//!   客户端只需会说 stdio。
-//! - `khala node-mcp --socket <path>` 把 stdio 桥接到节点作用域端点；路径就是
-//!   本次节点尝试的凭据（由 khala 放进 A2A metadata，交给 infer 侧环境）。
+//! 用法：`khala serve` 监听 Unix 域套接字：读端点（查询工具）与写端点（图编辑
+//! 等），两者都是 Streamable HTTP MCP（路径 `/mcp`）；收到 Ctrl-C 或 SIGTERM
+//! 时停止接受新连接、取消在飞节点、关闭所有图会话、删除套接字文件后正常退出。
+//! 节点作用域端点由守护进程在每次节点尝试的随机套接字上直接提供，不再提供
+//! stdio 桥接子命令。
 //!
 //! 配置只从 `IRIS_KHALA__*` 环境变量读（变量表见 `docs/design/config.md`）：
 //! 标量与子表按 `__` 分层。没有配置文件、没有 `--config`，也不生成默认配置。
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
-use clap::{Parser, Subcommand, ValueEnum};
-use core::daemon::{SocketOptions, bind_unix_with, proxy_stdio, serve_unix, shutdown_signal};
+use clap::{Parser, Subcommand};
+use core::daemon::{SocketOptions, bind_unix_with, shutdown_signal};
 use khala::config::KhalaConfig;
 use khala::daemon::{self, App, Handler, Surface};
 
@@ -28,35 +24,11 @@ struct Args {
     command: Command,
 }
 
-/// MCP 端点。
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum Endpoint {
-    /// 读端点：只查询。
-    Read,
-    /// 写端点：图编辑、运行控制、经验与方法写入。
-    Write,
-}
-
 /// 子命令。
 #[derive(Subcommand)]
 enum Command {
-    /// 监听 Unix 域套接字，提供读/写 MCP 服务。
+    /// 监听 Unix 域套接字，提供读/写 Streamable HTTP MCP 服务（路径 /mcp）。
     Serve,
-    /// 把标准输入输出接到守护进程的读或写端点。
-    Mcp {
-        /// 连接哪个端点，默认读端点。
-        #[arg(long, value_enum, default_value_t = Endpoint::Read)]
-        endpoint: Endpoint,
-        /// 直接指定套接字路径（覆盖按配置推导的路径）。
-        #[arg(long)]
-        socket: Option<PathBuf>,
-    },
-    /// 把标准输入输出接到节点作用域 MCP 端点。
-    NodeMcp {
-        /// 节点作用域套接字路径（凭据）。
-        #[arg(long)]
-        socket: PathBuf,
-    },
 }
 
 #[tokio::main]
@@ -87,16 +59,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 read_socket.display(),
                 write_socket.display()
             );
-            let read_serve = serve_unix(
-                read_listener,
-                Handler::new(app.clone(), Surface::Read),
-                "khala",
-            );
-            let write_serve = serve_unix(
-                write_listener,
-                Handler::new(app.clone(), Surface::Write),
-                "khala",
-            );
+            let read_serve =
+                daemon::serve_mcp(read_listener, Handler::new(app.clone(), Surface::Read));
+            let write_serve =
+                daemon::serve_mcp(write_listener, Handler::new(app.clone(), Surface::Write));
             tokio::pin!(read_serve);
             tokio::pin!(write_serve);
             let mut result: Result<(), Box<dyn std::error::Error>> = Ok(());
@@ -122,17 +88,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             result?;
-        }
-        Command::Mcp { endpoint, socket } => {
-            let read_socket = khala_config.control_socket_path();
-            let socket = socket.unwrap_or_else(|| match endpoint {
-                Endpoint::Read => read_socket.clone(),
-                Endpoint::Write => daemon::write_socket_path(&read_socket),
-            });
-            proxy_stdio(socket).await?;
-        }
-        Command::NodeMcp { socket } => {
-            proxy_stdio(socket).await?;
         }
     }
     Ok(())

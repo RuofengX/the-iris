@@ -4,10 +4,8 @@
 //! `: 问题` 问沙盒智能体（把 boxes MCP 配置带给 infer），`:: 问题` 在本机问
 //! （把当前交互 shell 包装成本机 MCP 给 infer，工具输出与模型文字按时间先后
 //! 在同一个终端交错；全角半角冒号通用）。AI 聊天通过 A2A 调 `infer`，irish
-//! 自己不跑模型、不持密钥。
-//!
-//! `irish mcp --socket <路径>` 只是 stdio 到本机 MCP 套接字的代理，供 infer 当
-//! stdio MCP 子进程启动：不读 irish 配置，不启动 shell。
+//! 自己不跑模型、不持密钥。本机 MCP 直接开在随机 Unix 套接字上的 Streamable
+//! HTTP 端点（`/mcp`），不需要 stdio 子进程桥接。
 //!
 //! `-c`、脚本、非 TTY 与登录壳全部只走 shell，不解析 AI 前缀。
 
@@ -78,13 +76,6 @@ async fn run() -> i32 {
             }
         }
         Invocation::Ask { prompt, guide } => ask_once(prompt, guide).await,
-        Invocation::Mcp { socket } => match core::daemon::proxy_stdio(&socket).await {
-            Ok(()) => 0,
-            Err(error) => {
-                eprintln!("irish: {error}");
-                1
-            }
-        },
     }
 }
 

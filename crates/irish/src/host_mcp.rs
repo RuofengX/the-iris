@@ -1,14 +1,14 @@
 //! 本机 shell MCP：把当前交互 shell 包装成给 infer 用的工具服务。
 //!
-//! 服务只在第一次 `::` 时懒启动：监听一个 Unix 域套接字，`irish mcp --socket
-//! <路径>` 把 stdio 桥接过来；infer 的任务通过这个 MCP 调用 `shell` 工具。
+//! 服务只在第一次 `::` 时懒启动：在随机 Unix 域套接字上提供 Streamable HTTP
+//! MCP（路径固定 `/mcp`）；infer 的任务通过这个 MCP 调用 `shell` 工具。
 //! 工具直接在当前交互 shell 的实例上执行（`Shell::run_string`），所以 `cd`、
 //! 环境变量等状态会保留。命令执行前会把 `提示符+命令+换行` 写到终端，像用户
 //! 自己输入并敲了回车；命令的 stdout/stderr 合并后一边实时写到同一个终端、一边
 //! 捕获返回给模型。
 //!
-//! 协议与传输直接用 `rmcp` 与 [`core::daemon`]：这里只做 shell 执行与终端捕获的
-//! 胶水。
+//! 协议与传输直接用 `rmcp` 的 Streamable HTTP 服务端与 `axum`，套接字绑定复用
+//! [`core::daemon`]；这里只做 shell 执行与终端捕获的胶水。
 //!
 //! 取消：infer 目前 drop 工具 future 时上游 `rig-rmcp` 不会发
 //! `notifications/cancelled`；连接关闭后 `rmcp` 服务端最终会取消本次请求的
@@ -24,12 +24,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
+use axum::Router;
 use brush_core::Shell;
 use brush_core::openfiles::{OpenFile, OpenFiles};
 use brush_interactive::ShellRef;
 use core::Cancel;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
+use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use rmcp::{ServerHandler, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -166,9 +169,7 @@ impl HostMcp {
                     }
                     let handler = HostHandler::new(shell, line);
                     let task = tokio::spawn(async move {
-                        if let Err(error) =
-                            core::daemon::serve_unix(listener, handler, "irish-mcp").await
-                        {
+                        if let Err(error) = serve_mcp(listener, handler).await {
                             eprintln!("irish：本机 MCP 服务结束：{error}");
                         }
                     });
@@ -214,6 +215,24 @@ impl Drop for HostMcp {
             );
         }
     }
+}
+
+/// 把本机 shell 处理器挂到 `/mcp` 路由，提供 Streamable HTTP MCP。
+fn mcp_router(handler: HostHandler) -> Router {
+    let service = StreamableHttpService::new(
+        move || Ok(handler.clone()),
+        Arc::new(LocalSessionManager::default()),
+        StreamableHttpServerConfig::default(),
+    );
+    Router::new().route_service("/mcp", service)
+}
+
+/// 在 Unix 域套接字上提供 Streamable HTTP MCP（路径固定 `/mcp`），直到监听出错。
+async fn serve_mcp(
+    listener: tokio::net::UnixListener,
+    handler: HostHandler,
+) -> std::io::Result<()> {
+    axum::serve(listener, mcp_router(handler).into_make_service()).await
 }
 
 /// 生成指定字节数的随机 token（十六进制文本）。
@@ -678,9 +697,9 @@ mod tests {
         ClientRequest, ContentBlock, Implementation,
     };
     use rmcp::service::{PeerRequestOptions, RunningService, ServiceExt};
-    use rmcp::transport::async_rw::AsyncRwTransport;
+    use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+    use rmcp::transport::{StreamableHttpClientTransport, UnixSocketHttpClient};
     use serde_json::{Value, json};
-    use tokio::net::UnixStream;
 
     use super::*;
     use crate::shell as irish_shell;
@@ -738,9 +757,11 @@ mod tests {
         let mode = std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o660, "主目录下套接字应为 0660");
 
-        let stream = UnixStream::connect(&socket).await.expect("连接套接字失败");
-        let (read, write) = stream.into_split();
-        let transport = AsyncRwTransport::<RoleClient, _, _>::new(read, write);
+        let url = "http://localhost/mcp";
+        let transport = StreamableHttpClientTransport::with_client(
+            UnixSocketHttpClient::new(&socket.to_string_lossy(), url),
+            StreamableHttpClientTransportConfig::with_uri(url),
+        );
         let client = ClientConfig::new(
             ClientCapabilities::default(),
             Implementation::new("irish-test", "0.1.0"),

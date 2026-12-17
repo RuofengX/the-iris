@@ -1,7 +1,7 @@
 //! irish 的配置：只从 `IRIS_IRISH__*` 环境变量读。
 //!
-//! 键是 `A2A__SOCKET`、`BOXES__COMMAND`、`BOXES__SOCKET`、`BOXES__TENANT`、
-//! `HOST__SOCKET_DIR`，层级用 `__` 连接（变量表见 `docs/design/config.md`）。
+//! 键是 `A2A__SOCKET`、`BOXES__SOCKET`、`BOXES__TENANT`、`HOST__SOCKET_DIR`，
+//! 层级用 `__` 连接（变量表见 `docs/design/config.md`）。
 //! infer 只提供本机 UDS、不做鉴权，因此 irish 只有一份 A2A 套接字路径。
 //! 没设的键用本文件里的默认值，不认识的变量忽略；没有配置文件、没有 `--config`，
 //! 也不生成默认配置。
@@ -16,8 +16,6 @@ use serde::Deserialize;
 
 /// 默认的 infer Unix 套接字路径。
 pub const DEFAULT_SOCKET: &str = "/run/iris/sockets/infer.sock";
-/// 默认的 boxes 程序路径。
-pub const DEFAULT_BOXES_COMMAND: &str = "/usr/bin/boxes";
 /// 默认的 boxes 套接字路径。
 pub const DEFAULT_BOXES_SOCKET: &str = "/run/iris/sockets/boxes.sock";
 /// 默认的 boxes 租户 id。
@@ -40,22 +38,19 @@ pub struct Config {
     pub host: Host,
 }
 
-/// boxes 公共工具 MCP 的启动配置。
+/// boxes 公共工具 MCP 的连接配置。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct Boxes {
-    /// `boxes` 程序路径。
-    pub command: String,
     /// boxes 守护进程的 Unix 套接字路径。
     pub socket: String,
-    /// `boxes mcp --tenant` 绑定的租户。
+    /// 请求路由绑定的租户。
     pub tenant: String,
 }
 
 impl Default for Boxes {
     fn default() -> Self {
         Self {
-            command: DEFAULT_BOXES_COMMAND.to_string(),
             socket: DEFAULT_BOXES_SOCKET.to_string(),
             tenant: DEFAULT_BOXES_TENANT.to_string(),
         }
@@ -133,7 +128,6 @@ mod tests {
 
     const KEYS: &[&str] = &[
         "IRIS_IRISH__A2A__SOCKET",
-        "IRIS_IRISH__BOXES__COMMAND",
         "IRIS_IRISH__BOXES__SOCKET",
         "IRIS_IRISH__BOXES__TENANT",
         "IRIS_IRISH__HOST__SOCKET_DIR",
@@ -155,7 +149,6 @@ mod tests {
         let config = Config::load().unwrap();
         assert_eq!(config.a2a.socket, DEFAULT_SOCKET);
         assert_eq!(config.a2a.socket_path(), PathBuf::from(DEFAULT_SOCKET));
-        assert_eq!(config.boxes.command, "/usr/bin/boxes");
         assert_eq!(config.boxes.socket, "/run/iris/sockets/boxes.sock");
         assert_eq!(config.boxes.tenant, "iris");
         assert_eq!(config.host.socket_dir, "/run/iris/sockets");
@@ -173,7 +166,6 @@ mod tests {
         // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
         unsafe {
             std::env::set_var("IRIS_IRISH__A2A__SOCKET", "/tmp/irish-a2a-test.sock");
-            std::env::set_var("IRIS_IRISH__BOXES__COMMAND", "/opt/boxes");
             std::env::set_var("IRIS_IRISH__BOXES__SOCKET", "/tmp/b.sock");
             std::env::set_var("IRIS_IRISH__BOXES__TENANT", "alice");
             std::env::set_var("IRIS_IRISH__HOST__SOCKET_DIR", "/tmp/socks");
@@ -184,7 +176,6 @@ mod tests {
             config.a2a.socket_path(),
             PathBuf::from("/tmp/irish-a2a-test.sock")
         );
-        assert_eq!(config.boxes.command, "/opt/boxes");
         assert_eq!(config.boxes.socket_path(), PathBuf::from("/tmp/b.sock"));
         assert_eq!(config.boxes.tenant, "alice");
         assert_eq!(

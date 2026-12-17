@@ -1,6 +1,7 @@
 //! `khala` 二进制的端到端测试：读/写两个 MCP 端点分离、秘密图 id 与工具调用。
 //!
-//! 用 rmcp 自己的客户端，不手写 JSON-RPC；节点推理不调用真实 infer。
+//! 用 rmcp 自己的 Streamable HTTP 客户端经 Unix 域套接字连真实 `khala serve`，
+//! 不手写 JSON-RPC；节点推理不调用真实 infer。
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -14,7 +15,8 @@ use rmcp::model::{
     Implementation,
 };
 use rmcp::service::RunningService;
-use rmcp::transport::TokioChildProcess;
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use rmcp::transport::{StreamableHttpClientTransport, UnixSocketHttpClient};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
@@ -91,13 +93,24 @@ async fn stop_serve(mut serve: Child) {
     let _ = serve.wait().await;
 }
 
-async fn connect(
-    env: &[(String, String)],
-    extra: &[&str],
-) -> RunningService<RoleClient, ClientConfig> {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_khala"));
-    command.arg("mcp").args(extra).envs(env.iter().cloned());
-    let transport = TokioChildProcess::new(command).expect("启动 khala mcp 失败");
+/// 从环境变量里取出读端点套接字路径，并推出写端点路径。
+fn control_socket(env: &[(String, String)]) -> (PathBuf, PathBuf) {
+    let read = env
+        .iter()
+        .find(|(key, _)| key == "IRIS_KHALA__SOCKET")
+        .map(|(_, value)| PathBuf::from(value))
+        .expect("环境里应有读端点套接字");
+    let write = khala::daemon::write_socket_path(&read);
+    (read, write)
+}
+
+/// 用 Streamable HTTP 客户端经 Unix 域套接字连 `khala serve` 的 `/mcp`。
+async fn connect(socket: &Path) -> RunningService<RoleClient, ClientConfig> {
+    let url = "http://localhost/mcp";
+    let transport = StreamableHttpClientTransport::with_client(
+        UnixSocketHttpClient::new(&socket.to_string_lossy(), url),
+        StreamableHttpClientTransportConfig::with_uri(url),
+    );
     let client = ClientConfig::new(
         ClientCapabilities::default(),
         Implementation::new("the-iris-test", "0.1.0"),
@@ -158,7 +171,8 @@ async fn 读端点与写端点分离且能建图编辑查询() {
     );
 
     // 默认连接读端点：只有查询工具。
-    let read = connect(&env, &[]).await;
+    let (read_socket, write_socket) = control_socket(&env);
+    let read = connect(&read_socket).await;
     let read_names = tool_names(&read).await;
     let expected_read: Vec<String> = khala::daemon::read_tool_definitions()
         .into_iter()
@@ -170,7 +184,7 @@ async fn 读端点与写端点分离且能建图编辑查询() {
     assert!(read_names.contains(&"list_graphs".to_string()));
 
     // 显式写端点：只有写工具。
-    let write = connect(&env, &["--endpoint", "write"]).await;
+    let write = connect(&write_socket).await;
     let write_names = tool_names(&write).await;
     let expected_write: Vec<String> = khala::daemon::write_tool_definitions()
         .into_iter()
@@ -289,21 +303,48 @@ async fn 读端点与写端点分离且能建图编辑查询() {
 }
 
 #[tokio::test]
-async fn khala_mcp_在守护进程没启动时非零退出并给出提示() {
-    let dir = TempDir::new("noserve");
+async fn 旧_stdio_桥接子命令已移除() {
+    let dir = TempDir::new("removed");
     let socket = dir.0.join("nope.sock");
     let env = khala_env(&dir.0, &socket);
-    let output = Command::new(env!("CARGO_BIN_EXE_khala"))
-        .arg("mcp")
+    let help = Command::new(env!("CARGO_BIN_EXE_khala"))
+        .arg("--help")
         .envs(env.iter().cloned())
-        .stdin(Stdio::null())
         .output()
         .await
-        .expect("运行 khala mcp 失败");
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("连不上守护进程"), "实际：{stderr}");
-    assert!(stderr.contains("请先启动服务"), "实际：{stderr}");
+        .expect("运行 khala --help 失败");
+    assert!(help.status.success());
+    let help = String::from_utf8_lossy(&help.stdout);
+    assert!(help.contains("serve"), "实际：{help}");
+    assert!(!help.contains("node-mcp"), "实际：{help}");
+
+    for args in [vec!["mcp"], vec!["node-mcp", "--socket", "/tmp/x.sock"]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_khala"))
+            .args(&args)
+            .envs(env.iter().cloned())
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .expect("运行 khala 失败");
+        assert!(!output.status.success(), "旧子命令 {args:?} 应被拒");
+    }
+
+    // 守护进程没启动时，HTTP 客户端连不上套接字。
+    let url = "http://localhost/mcp";
+    let unix = UnixSocketHttpClient::new(&socket.to_string_lossy(), url);
+    let transport = StreamableHttpClientTransport::with_client(
+        unix,
+        StreamableHttpClientTransportConfig::with_uri(url),
+    );
+    let client = ClientConfig::new(
+        ClientCapabilities::default(),
+        Implementation::new("the-iris-test", "0.1.0"),
+    );
+    let result = tokio::time::timeout(Duration::from_secs(5), client.serve(transport)).await;
+    assert!(
+        result.is_err() || result.unwrap().is_err(),
+        "没有服务就不应连上"
+    );
 }
 
 #[test]
