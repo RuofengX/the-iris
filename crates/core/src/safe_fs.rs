@@ -610,6 +610,8 @@ pub fn write_atomic_at(dir: &OwnedFd, file_name: &str, bytes: &[u8]) -> Result<(
 }
 
 /// 删除文件/目录；符号链接只删链接本身。
+///
+/// 父路径逐段打开并拒绝中间符号链接（与 [`remove_dir_tree_under`] 一致）。
 pub fn remove(root: &OwnedFd, rel: impl AsRef<Path>, recursive: bool) -> Result<(), SafeError> {
     let rel = rel.as_ref();
     let parts = components(rel)?;
@@ -978,5 +980,147 @@ mod tests {
             Err(SafeError::Symlink)
         ));
         assert!(dir.0.join("real/inner").exists(), "目标目录不能被删掉");
+    }
+
+    /// `remove` 与 `remove_dir_tree_under` 的父路径行为一致：中间有符号链接就拒绝。
+    #[test]
+    fn 删除的父路径拒符号链接且行为一致() {
+        let dir = TempDir::new("remove-link");
+        std::fs::create_dir_all(dir.0.join("real/inner")).unwrap();
+        std::fs::write(dir.0.join("real/inner/file.txt"), "keep").unwrap();
+        symlink("real", dir.0.join("link")).unwrap();
+        let root = open_root(&dir.0).unwrap();
+
+        for recursive in [false, true] {
+            assert!(
+                matches!(
+                    remove(&root, "link/inner", recursive),
+                    Err(SafeError::Symlink)
+                ),
+                "remove(recursive={recursive}) 应拒绝中间符号链接"
+            );
+        }
+        assert!(matches!(
+            remove_dir_tree_under(&root, "link/inner"),
+            Err(SafeError::Symlink)
+        ));
+        assert!(
+            dir.0.join("real/inner/file.txt").exists(),
+            "目标目录与文件都不能被删掉"
+        );
+    }
+
+    /// 递归删目录树时，树内的符号链接只删链接本身，不碰链接目标。
+    #[test]
+    fn 递归删除只删符号链接本身不碰目标() {
+        let dir = TempDir::new("remove-symlink");
+        let root_dir = dir.0.join("root");
+        let outside = dir.0.join("outside");
+        std::fs::create_dir_all(root_dir.join("tree")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "secret").unwrap();
+        std::fs::write(dir.0.join("keep.txt"), "keep").unwrap();
+        // 树内的链接分别指向树外的目录与文件。
+        symlink("../../outside", root_dir.join("tree/out")).unwrap();
+        symlink("../../keep.txt", root_dir.join("tree/keep-link")).unwrap();
+        let root = open_root(&root_dir).unwrap();
+
+        remove_dir_tree_under(&root, "tree").unwrap();
+        assert!(matches!(open_dir(&root, "tree"), Err(SafeError::NotFound)));
+        assert_eq!(
+            std::fs::read_to_string(outside.join("secret.txt")).unwrap(),
+            "secret",
+            "链接指向的目录内容不能被删"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.0.join("keep.txt")).unwrap(),
+            "keep",
+            "链接指向的文件不能被删"
+        );
+    }
+
+    /// 写打开与读打开 FIFO 都不阻塞，并报「不是普通文件」。
+    #[test]
+    fn fifo_返回不是普通文件() {
+        let dir = TempDir::new("fifo");
+        let root = open_root(&dir.0).unwrap();
+        rustix::fs::mknodat(
+            &root,
+            OsStr::new("pipe"),
+            FileType::Fifo,
+            Mode::from(0o600),
+            rustix::fs::makedev(0, 0),
+        )
+        .unwrap();
+        assert!(matches!(
+            open_file_write(&root, "pipe"),
+            Err(SafeError::NotRegular)
+        ));
+        assert!(matches!(
+            open_file_read(&root, "pipe"),
+            Err(SafeError::NotRegular)
+        ));
+    }
+
+    /// 从 `/proc/self/status` 读当前 umask，不改全局 umask（不干扰并发测试）。
+    fn current_umask() -> Option<u32> {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        let line = status.lines().find(|line| line.starts_with("Umask:"))?;
+        u32::from_str_radix(line.trim_start_matches("Umask:").trim(), 8).ok()
+    }
+
+    /// 新建目录用 0755、新建文件用 0644（结果受进程 umask 再收紧）。
+    #[test]
+    fn 新建目录与文件权限符合文档的_0755_与_0644() {
+        let dir = TempDir::new("perm-exact");
+        let root = open_root(&dir.0).unwrap();
+        let umask = current_umask();
+
+        mkdir_all(&root, "a/b").unwrap();
+        drop(create_dir_new(&root, "fresh").unwrap());
+        drop(open_child_dir_create(&root, "made").unwrap());
+        drop(open_file_write(&root, "a/b/f.txt").unwrap());
+
+        for (rel, mode) in [
+            ("a", DIR_MODE),
+            ("a/b", DIR_MODE),
+            ("fresh", DIR_MODE),
+            ("made", DIR_MODE),
+            ("a/b/f.txt", FILE_MODE),
+        ] {
+            let actual = std::fs::symlink_metadata(dir.0.join(rel))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            if let Some(umask) = umask {
+                assert_eq!(
+                    actual,
+                    mode & !umask,
+                    "{rel} 应为文档权限 {mode:o} 受 umask {umask:o} 收紧"
+                );
+            }
+            assert_eq!(actual & !mode, 0, "{rel} 不应超出文档权限位: {actual:o}");
+        }
+    }
+
+    /// `list_children` 跳过非 UTF-8 名字；`list_dir` 用替换字节保留它们。
+    #[test]
+    fn 列子项跳过非_utf8_名字() {
+        let dir = TempDir::new("non-utf8");
+        std::fs::write(dir.0.join("ok.txt"), "x").unwrap();
+        let bad = OsString::from_vec(vec![b'b', 0xff, b'a', b'd']);
+        std::fs::write(dir.0.join(&bad), "y").unwrap();
+        let root = open_root(&dir.0).unwrap();
+
+        let children = list_children(&root).unwrap();
+        assert_eq!(children.len(), 1, "非 UTF-8 名字应被跳过");
+        assert_eq!(children[0].name, "ok.txt");
+        let listed = list_dir(&root).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert!(
+            listed.iter().any(|entry| entry.name.contains('\u{fffd}')),
+            "list_dir 应用替换字节保留非 UTF-8 名字: {listed:?}"
+        );
     }
 }

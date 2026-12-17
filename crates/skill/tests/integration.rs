@@ -10,18 +10,19 @@ use rmcp::ClientHandler;
 use rmcp::RoleClient;
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig, ContentBlock,
-    GetSkillRequestParams, Implementation, PaginatedRequestParams,
+    ErrorCode, ErrorData, GetSkillRequestParams, Implementation, PaginatedRequestParams,
     ReadResourceDirectoryRequestParams, ReadResourceRequestParams, ResourceContents,
     SkillResources,
 };
-use rmcp::service::{NotificationContext, RunningService, ServiceExt};
+use rmcp::service::{NotificationContext, RunningService, ServiceError, ServiceExt};
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use serde_json::{Value, json};
 use skill::Library;
 use skill::config::{Config, Root};
 use skill::daemon::SkillHandler;
-use skill::model::ToolError;
+use skill::library::WriteSkillArgs;
+use skill::model::{SkillRecord, ToolError};
 use skill::tools::ToolSurface;
 
 static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
@@ -1644,4 +1645,599 @@ async fn 写入后发送_list_changed_通知() {
     );
     client.cancel().await.unwrap();
     server.abort();
+}
+
+#[tokio::test]
+async fn skills_list_与_resources_list_按_page_size_翻页并拒绝无效游标() {
+    let tmp = TempDir::new("paging");
+    let agents = tmp.0.join("agents");
+    for name in ["alpha", "beta", "gamma", "delta", "epsilon"] {
+        write_simple_skill(&agents, name, name, "分页技能");
+    }
+    let lib = Arc::new(make_library(config(vec![root("agents", &agents, true, false)], 2)).await);
+    let (client, server) = connect_mcp(lib).await;
+
+    // skills/list：游标是偏移量字符串，每页 page_size 条。
+    let first = client.peer().list_skills(None).await.unwrap();
+    assert_eq!(first.skills.len(), 2, "每页 page_size=2 条");
+    assert_eq!(
+        first.next_cursor.as_deref(),
+        Some("2"),
+        "游标是偏移量字符串"
+    );
+    let second = client
+        .peer()
+        .list_skills(Some(
+            PaginatedRequestParams::default().with_cursor(first.next_cursor.clone()),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(second.skills.len(), 2);
+    assert_eq!(second.next_cursor.as_deref(), Some("4"));
+    let third = client
+        .peer()
+        .list_skills(Some(
+            PaginatedRequestParams::default().with_cursor(second.next_cursor.clone()),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(third.skills.len(), 1);
+    assert!(third.next_cursor.is_none(), "最后一页没有游标");
+    let mut names: Vec<String> = first
+        .skills
+        .iter()
+        .chain(&second.skills)
+        .chain(&third.skills)
+        .map(|skill| skill.frontmatter.name.clone())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        ["alpha", "beta", "delta", "epsilon", "gamma"],
+        "翻页要不重不漏"
+    );
+
+    // 非数字游标是 JSON-RPC 参数错误；越过末尾的游标拿到空页。
+    let bad = mcp_error(
+        client
+            .peer()
+            .list_skills(Some(
+                PaginatedRequestParams::default().with_cursor(Some("abc".to_string())),
+            ))
+            .await
+            .expect_err("非数字游标应被拒"),
+    );
+    assert_eq!(bad.code, ErrorCode::INVALID_PARAMS);
+    assert!(bad.message.contains("无效游标"), "实际：{}", bad.message);
+    let past = client
+        .peer()
+        .list_skills(Some(
+            PaginatedRequestParams::default().with_cursor(Some("999".to_string())),
+        ))
+        .await
+        .unwrap();
+    assert!(past.skills.is_empty());
+    assert!(past.next_cursor.is_none());
+
+    // resources/list：同一个 page_size 与游标规则。
+    let first = client.peer().list_resources(None).await.unwrap();
+    assert_eq!(first.resources.len(), 2);
+    assert_eq!(first.next_cursor.as_deref(), Some("2"));
+    let second = client
+        .peer()
+        .list_resources(Some(
+            PaginatedRequestParams::default().with_cursor(first.next_cursor.clone()),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(second.resources.len(), 2);
+    assert_eq!(second.next_cursor.as_deref(), Some("4"));
+    let third = client
+        .peer()
+        .list_resources(Some(
+            PaginatedRequestParams::default().with_cursor(second.next_cursor.clone()),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(third.resources.len(), 1);
+    assert!(third.next_cursor.is_none());
+    let mut uris: Vec<String> = first
+        .resources
+        .iter()
+        .chain(&second.resources)
+        .chain(&third.resources)
+        .map(|resource| resource.uri.clone())
+        .collect();
+    uris.sort();
+    assert_eq!(
+        uris,
+        [
+            "skill://agents/alpha/SKILL.md",
+            "skill://agents/beta/SKILL.md",
+            "skill://agents/delta/SKILL.md",
+            "skill://agents/epsilon/SKILL.md",
+            "skill://agents/gamma/SKILL.md"
+        ]
+    );
+    let bad = mcp_error(
+        client
+            .peer()
+            .list_resources(Some(
+                PaginatedRequestParams::default().with_cursor(Some("x1".to_string())),
+            ))
+            .await
+            .expect_err("非数字游标应被拒"),
+    );
+    assert_eq!(bad.code, ErrorCode::INVALID_PARAMS);
+
+    client.cancel().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn 目录读取按_page_size_分页且游标在子目录上同样生效() {
+    let tmp = TempDir::new("dirpage");
+    let agents = tmp.0.join("agents");
+    write_simple_skill(&agents, "paged", "paged", "分页目录");
+    let skill_dir = agents.join("paged");
+    fs::create_dir_all(skill_dir.join("references")).unwrap();
+    fs::write(skill_dir.join("notes.md"), "n").unwrap();
+    for name in ["a.md", "b.md", "c.md"] {
+        fs::write(skill_dir.join("references").join(name), name).unwrap();
+    }
+    let lib = Arc::new(make_library(config(vec![root("agents", &agents, true, false)], 2)).await);
+    let (client, server) = connect_mcp(lib).await;
+
+    // 技能根目录的直接子项：SKILL.md、notes.md、references，按名字排序。
+    let first = client
+        .peer()
+        .read_resource_directory(ReadResourceDirectoryRequestParams::new(
+            "skill://agents/paged",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(first.resources.len(), 2, "每页 page_size=2 条");
+    assert_eq!(first.next_cursor.as_deref(), Some("2"));
+    let names: Vec<&str> = first
+        .resources
+        .iter()
+        .map(|resource| resource.name.as_str())
+        .collect();
+    assert_eq!(names, ["SKILL.md", "notes.md"], "{names:?}");
+    let skill_md = &first.resources[0];
+    let meta = skill_md
+        .meta
+        .as_ref()
+        .expect("目录项要带 source/digest 元数据");
+    assert_eq!(meta.0.get("source"), Some(&Value::String("agents".into())));
+    assert_eq!(meta.0.get("nested"), Some(&Value::Bool(false)));
+    assert!(
+        meta.0.get("digest").is_some_and(Value::is_string),
+        "普通文件要带 digest：{:?}",
+        meta.0
+    );
+
+    let second = client
+        .peer()
+        .read_resource_directory(
+            ReadResourceDirectoryRequestParams::new("skill://agents/paged").with_cursor("2"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.resources.len(), 1);
+    assert!(second.next_cursor.is_none(), "最后一页没有游标");
+    let references = &second.resources[0];
+    assert_eq!(references.name, "references");
+    assert!(references.is_directory(), "子目录要保留目录语义");
+    assert!(
+        references
+            .meta
+            .as_ref()
+            .is_some_and(|meta| meta.0.get("digest").is_none()),
+        "目录没有 digest"
+    );
+
+    // 子目录同样按 page_size 分页。
+    let first = client
+        .peer()
+        .read_resource_directory(ReadResourceDirectoryRequestParams::new(
+            "skill://agents/paged/references",
+        ))
+        .await
+        .unwrap();
+    let names: Vec<&str> = first
+        .resources
+        .iter()
+        .map(|resource| resource.name.as_str())
+        .collect();
+    assert_eq!(names, ["a.md", "b.md"], "{names:?}");
+    assert_eq!(first.next_cursor.as_deref(), Some("2"));
+    let second = client
+        .peer()
+        .read_resource_directory(
+            ReadResourceDirectoryRequestParams::new("skill://agents/paged/references")
+                .with_cursor("2"),
+        )
+        .await
+        .unwrap();
+    let names: Vec<&str> = second
+        .resources
+        .iter()
+        .map(|resource| resource.name.as_str())
+        .collect();
+    assert_eq!(names, ["c.md"], "{names:?}");
+    assert!(second.next_cursor.is_none());
+
+    // 非数字游标是参数错误；不是技能目录的 uri 也是参数错误。
+    let bad = mcp_error(
+        client
+            .peer()
+            .read_resource_directory(
+                ReadResourceDirectoryRequestParams::new("skill://agents/paged").with_cursor("abc"),
+            )
+            .await
+            .expect_err("非数字游标应被拒"),
+    );
+    assert_eq!(bad.code, ErrorCode::INVALID_PARAMS);
+    let not_skill = mcp_error(
+        client
+            .peer()
+            .read_resource_directory(ReadResourceDirectoryRequestParams::new(
+                "skill://agents/paged/SKILL.md",
+            ))
+            .await
+            .expect_err("不是技能目录的 uri 应被拒"),
+    );
+    assert_eq!(not_skill.code, ErrorCode::INVALID_PARAMS);
+
+    client.cancel().await.unwrap();
+    server.abort();
+}
+
+/// 取一个诊断的 JSON（找不到就 panic）。
+fn diagnostic<'a>(diagnostics: &'a Value, code: &str) -> &'a Value {
+    diagnostics
+        .as_array()
+        .unwrap_or_else(|| panic!("diagnostics 应是数组：{diagnostics}"))
+        .iter()
+        .find(|diagnostic| diagnostic["code"] == code)
+        .unwrap_or_else(|| panic!("缺少诊断 {code}：{diagnostics}"))
+}
+
+/// 取出服务端返回的 MCP 协议错误（不是传输层错误）。
+fn mcp_error(error: ServiceError) -> ErrorData {
+    match error {
+        ServiceError::McpError(error) => error,
+        other => panic!("期望 MCP 错误，实得：{other:?}"),
+    }
+}
+
+/// 用 body 局部写一次技能（保留 frontmatter），带期望摘要。
+async fn write_skill_body(
+    lib: &Library,
+    uri: &str,
+    body: &str,
+    expected_digest: &str,
+) -> Result<SkillRecord, ToolError> {
+    lib.write_skill(WriteSkillArgs {
+        uri: Some(uri.to_string()),
+        name: None,
+        content: None,
+        body: Some(body.to_string()),
+        frontmatter_patch: None,
+        expected_digest: expected_digest.to_string(),
+    })
+    .await
+}
+
+#[tokio::test]
+async fn skill_validate_报出_frontmatter_错误与名字规范的文案() {
+    let tmp = TempDir::new("validate");
+    let agents = tmp.0.join("agents");
+    write_skill(
+        &agents,
+        "bad-yaml",
+        "---\nname: [oops\ndescription: 坏\n---\n# 正文\n",
+    );
+    write_skill(&agents, "no-frontmatter", "# 只有正文\n");
+    write_skill(
+        &agents,
+        "unclosed",
+        "---\nname: unclosed\ndescription: 没有结束分隔行\n",
+    );
+    write_skill(
+        &agents,
+        "Bad_Name",
+        "---\nname: Bad_Name\ndescription: 名字不合规\n---\n# 正文\n",
+    );
+    write_simple_skill(&agents, "clean", "clean", "干净技能");
+    let lib = make_library(config(vec![root("agents", &agents, true, false)], 50)).await;
+
+    // YAML 不合法：只记诊断，不阻断读取；名字回退到目录名。
+    let got = call_value(&lib, "skill_validate", json!({"name": "bad-yaml"})).await;
+    assert_eq!(got["ok"], false);
+    assert_eq!(got["name"], "bad-yaml", "名字缺失时用目录名：{got}");
+    let diagnostics = &got["diagnostics"];
+    let invalid = diagnostic(diagnostics, "invalid_frontmatter");
+    assert_eq!(invalid["severity"], "error");
+    let message = invalid["message"].as_str().unwrap();
+    assert!(message.contains("不是合法 YAML"), "实际：{message}");
+    assert_eq!(invalid["path"], "SKILL.md");
+    assert_eq!(
+        diagnostic(diagnostics, "missing_name")["severity"],
+        "warning"
+    );
+
+    // 没有 frontmatter：missing_frontmatter + 缺名缺描述。
+    let got = call_value(&lib, "skill_validate", json!({"name": "no-frontmatter"})).await;
+    assert_eq!(got["ok"], false);
+    let diagnostics = &got["diagnostics"];
+    let missing = diagnostic(diagnostics, "missing_frontmatter");
+    assert_eq!(missing["severity"], "error");
+    let message = missing["message"].as_str().unwrap();
+    assert!(
+        message.contains("缺少开头的 --- frontmatter 块"),
+        "实际：{message}"
+    );
+    let no_name = diagnostic(diagnostics, "missing_name")["message"]
+        .as_str()
+        .unwrap();
+    assert!(no_name.contains("使用目录名"), "实际：{no_name}");
+    let no_desc = diagnostic(diagnostics, "missing_description")["message"]
+        .as_str()
+        .unwrap();
+    assert!(no_desc.contains("缺少 description"), "实际：{no_desc}");
+
+    // 没闭合的 frontmatter：unclosed_frontmatter，且整份文本当成 frontmatter。
+    let got = call_value(&lib, "skill_validate", json!({"name": "unclosed"})).await;
+    assert_eq!(got["ok"], false);
+    let message = diagnostic(&got["diagnostics"], "unclosed_frontmatter")["message"]
+        .as_str()
+        .unwrap();
+    assert!(message.contains("缺少结束的 ---"), "实际：{message}");
+
+    // 名字不合规：规范化为可用名字并记 invalid_name；URI 最后一段也是规范化值。
+    let got = call_value(&lib, "skill_validate", json!({"name": "bad-name"})).await;
+    assert_eq!(got["ok"], false);
+    assert_eq!(got["name"], "bad-name", "规范化后的名字：{got}");
+    assert_eq!(got["uri"], "skill://agents/Bad_Name/bad-name/SKILL.md");
+    let diagnostics = &got["diagnostics"];
+    let invalid = diagnostic(diagnostics, "invalid_name");
+    assert_eq!(invalid["severity"], "warning");
+    let message = invalid["message"].as_str().unwrap();
+    assert!(message.contains("不符合规范"), "实际：{message}");
+    assert!(message.contains("\"bad-name\""), "实际：{message}");
+    let mismatch = diagnostic(diagnostics, "name_mismatch")["message"]
+        .as_str()
+        .unwrap();
+    assert!(mismatch.contains("Bad_Name"), "实际：{mismatch}");
+
+    // 干净技能：ok 为 true，没有诊断。
+    let got = call_value(&lib, "skill_validate", json!({"name": "clean"})).await;
+    assert_eq!(got["ok"], true, "{got}");
+    assert_eq!(got["diagnostics"].as_array().unwrap().len(), 0);
+    assert_eq!(got["uri"], "skill://agents/clean/SKILL.md");
+
+    // 不传 uri/name：汇总里列出有诊断的技能，干净技能不在其中。
+    let all = call_value(&lib, "skill_validate", json!({})).await;
+    assert_eq!(all["ok"], false);
+    assert_eq!(all["skill_count"], 5);
+    let flagged: Vec<&str> = all["skills_with_diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|skill| skill["name"].as_str().unwrap())
+        .collect();
+    assert!(flagged.contains(&"bad-yaml"), "{flagged:?}");
+    assert!(flagged.contains(&"no-frontmatter"), "{flagged:?}");
+    assert!(flagged.contains(&"unclosed"), "{flagged:?}");
+    assert!(flagged.contains(&"bad-name"), "{flagged:?}");
+    assert!(!flagged.contains(&"clean"), "干净技能不该出现：{flagged:?}");
+}
+
+#[tokio::test]
+async fn 写端点拒绝穿越路径与超长路径() {
+    let tmp = TempDir::new("badpath");
+    let agents = tmp.0.join("agents");
+    write_simple_skill(&agents, "target", "target", "目标技能");
+    let lib = make_library(config(vec![root("agents", &agents, true, false)], 50)).await;
+    let loaded = call_value(&lib, "skill_load", json!({"name": "target"})).await;
+    let uri = loaded["uri"].as_str().unwrap().to_string();
+    let digest = loaded["digest"].as_str().unwrap().to_string();
+
+    // 带 .. / . / 绝对路径 / 空段的支持文件路径一律 invalid_path。
+    for bad in [
+        "../escape.md",
+        "references/../../escape.md",
+        "./a.md",
+        "a/./b.md",
+        "references//x.md",
+        "/tmp/escape.md",
+    ] {
+        let error = call_error(
+            &lib,
+            "skill_write_file",
+            json!({"uri": uri, "path": bad, "content": "x"}),
+        )
+        .await;
+        assert_eq!(error.code, "invalid_path", "{bad:?}");
+    }
+    assert!(!tmp.0.join("escape.md").exists(), "不能写到技能目录外");
+    assert_eq!(
+        fs::read_to_string(agents.join("target/SKILL.md")).unwrap(),
+        simple_skill_md("target", "目标技能", "# target\n")
+    );
+
+    // 读端点同样拒绝穿越。
+    let error = call_error(
+        &lib,
+        "skill_read",
+        json!({"uri": uri, "path": "references/../../escape.md"}),
+    )
+    .await;
+    assert_eq!(error.code, "invalid_path");
+
+    // uri 里塞 .. 解析不到技能，不会当成相对路径跑出根目录。
+    let error = call_error(
+        &lib,
+        "skill_write",
+        json!({
+            "uri": "skill://agents/../target/SKILL.md",
+            "body": "x",
+            "expected_digest": digest.clone()
+        }),
+    )
+    .await;
+    assert_eq!(error.code, "not_found", "{}", error.message);
+
+    // 超长路径段（> NAME_MAX）：磁盘拒绝，工具返回 io_error，不落盘也不留临时文件。
+    let long_name = format!("{}.md", "x".repeat(300));
+    let error = call_error(
+        &lib,
+        "skill_write_file",
+        json!({"uri": uri, "path": long_name, "content": "x"}),
+    )
+    .await;
+    assert_eq!(error.code, "io_error", "{}", error.message);
+    assert!(!agents.join("target").join(&long_name).exists());
+    let leftovers: Vec<String> = fs::read_dir(agents.join("target"))
+        .unwrap()
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
+        .filter(|name| name.contains(".tmp-"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+
+    // 超长名字也不能拿来建技能（名字规范限制 64 字符）。
+    let error = call_error(
+        &lib,
+        "skill_create",
+        json!({"name": "y".repeat(100), "description": "x"}),
+    )
+    .await;
+    assert_eq!(error.code, "invalid_name", "{}", error.message);
+}
+
+#[tokio::test]
+async fn 并发写同一技能时_expected_digest_只放一个成功且读不到半截文件() {
+    let tmp = TempDir::new("optlock");
+    let agents = tmp.0.join("agents");
+    write_simple_skill(&agents, "race", "race", "并发技能");
+    let lib = Arc::new(make_library(config(vec![root("agents", &agents, true, false)], 50)).await);
+    let loaded = call_value(&lib, "skill_load", json!({"name": "race"})).await;
+    let uri = loaded["uri"].as_str().unwrap().to_string();
+    let digest = loaded["digest"].as_str().unwrap().to_string();
+
+    // 两个并发写都用同一个 expected_digest：只能有一个成功。
+    let (first, second) = tokio::join!(
+        write_skill_body(&lib, &uri, "# 一\n", &digest),
+        write_skill_body(&lib, &uri, "# 二\n", &digest)
+    );
+    let (winner, loser) = match (first, second) {
+        (Ok(record), Err(error)) => (record, error),
+        (Err(error), Ok(record)) => (record, error),
+        (first, second) => panic!("并发的两次写只能成功一次：{first:?} / {second:?}"),
+    };
+    assert_eq!(loser.code, "digest_mismatch");
+    let details = loser.details.expect("digest_mismatch 要带 expected/actual");
+    assert_eq!(
+        details["actual"], winner.digest,
+        "失败方看到的是胜者写下的摘要"
+    );
+    let disk = fs::read_to_string(agents.join("race/SKILL.md")).unwrap();
+    assert_eq!(
+        rmcp::model::sha256_digest(disk.as_bytes()),
+        winner.digest,
+        "磁盘上是胜者的完整内容"
+    );
+
+    // 并发读写：原子写让读永远看到某个完整版本，不会读到半截文件。
+    let (skill, _files) = lib.load_skill(None, Some("race")).await.unwrap();
+    let (written, read) = tokio::join!(
+        write_skill_body(&lib, &uri, "# 三\n", &winner.digest),
+        async {
+            let mut seen = Vec::new();
+            for _ in 0..8 {
+                let data = lib
+                    .read_skill_file(&skill, "SKILL.md")
+                    .await
+                    .expect("并发读不应失败");
+                assert_eq!(
+                    data.digest,
+                    rmcp::model::sha256_digest(&data.bytes),
+                    "读到的内容自身要一致"
+                );
+                seen.push(data.digest);
+            }
+            seen
+        }
+    );
+    let record = written.expect("带最新摘要的写应成功");
+    for digest in read {
+        assert!(
+            digest == winner.digest || digest == record.digest,
+            "读到的必须是某个完整版本：{digest}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn 两个_library_实例共用同库时无跨进程写互斥但索引会收敛() {
+    // README「已知限制」声明：同一 SQLite 库被多个进程共用时只依赖 SQLite 与
+    // 文件系统原子性，没有跨进程互斥。这里固化这条退化行为。
+    let tmp = TempDir::new("twolib");
+    let agents = tmp.0.join("agents");
+    write_simple_skill(&agents, "shared", "shared", "共享技能");
+    let mut cfg = config(vec![root("agents", &agents, true, false)], 50);
+    cfg.db = tmp.0.join("index.db");
+    let first = Library::open(cfg.clone()).await.unwrap();
+    first.scan_all().await.unwrap();
+    let second = Library::open(cfg).await.unwrap();
+    second.scan_all().await.unwrap();
+    let uri = "skill://agents/shared/SKILL.md".to_string();
+    let digest =
+        rmcp::model::sha256_digest(fs::read(agents.join("shared/SKILL.md")).unwrap().as_slice());
+    // 两个实例的乐观锁互不知情：并发写的结果取决于交错，但不变式成立——
+    // 不会出现半截文件，失败只能是摘要冲突或数据库忙。
+    let (a, b) = tokio::join!(
+        write_skill_body(&first, &uri, "# A\n", &digest),
+        write_skill_body(&second, &uri, "# B\n", &digest),
+    );
+    for result in [&a, &b] {
+        if let Err(error) = result {
+            assert!(
+                matches!(error.code.as_str(), "digest_mismatch" | "db_error"),
+                "只应是摘要冲突或数据库忙：{error}"
+            );
+        }
+    }
+    assert!(a.is_ok() || b.is_ok(), "至少一次写入应成功：{a:?} / {b:?}");
+    let disk = fs::read_to_string(agents.join("shared/SKILL.md")).unwrap();
+    assert!(
+        disk.ends_with("# A\n") || disk.ends_with("# B\n"),
+        "磁盘上是某一方的完整内容：{disk:?}"
+    );
+    let disk_digest = rmcp::model::sha256_digest(disk.as_bytes());
+    for (label, lib) in [("first", &first), ("second", &second)] {
+        lib.ensure_fresh().await.unwrap();
+        let loaded = call_value(lib, "skill_load", json!({"name": "shared"})).await;
+        assert_eq!(
+            loaded["digest"], disk_digest,
+            "{label} 实例刷新后要收敛到磁盘上的当前版本"
+        );
+    }
+
+    // 拿陈旧摘要的写入被磁盘上的真实摘要拦住（摘要以磁盘为准，不看索引新鲜度）。
+    let stale = write_skill_body(&second, &uri, "# C\n", &digest).await;
+    let error = stale.expect_err("陈旧摘要应被拒");
+    assert_eq!(error.code, "digest_mismatch");
+    assert_eq!(
+        error.details.expect("带 expected/actual")["actual"],
+        disk_digest
+    );
+    assert_eq!(
+        fs::read_to_string(agents.join("shared/SKILL.md")).unwrap(),
+        disk,
+        "被拒的写入不能改磁盘"
+    );
 }

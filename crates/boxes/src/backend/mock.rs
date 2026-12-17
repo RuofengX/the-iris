@@ -19,7 +19,10 @@ use futures::StreamExt;
 use futures::channel::mpsc;
 use tokio::io::AsyncWrite;
 
-use super::{BackendError, ContainerBackend, ContainerInfo, ContainerSpec, ExecHandle};
+use super::{
+    BackendError, ContainerBackend, ContainerInfo, ContainerSpec, ExecHandle, ImageAction,
+    archive_exists, decide_image_action,
+};
 use crate::tenant::{LABEL_MANAGED, LABEL_SPEC, LABEL_TENANT, MANAGED_VALUE};
 
 /// 脚本匹配计划：用于模拟命令输出与行为。
@@ -90,6 +93,9 @@ struct MockState {
     next_container: u64,
     creates: usize,
     pulls: usize,
+    /// 归档导入调用记录 `(镜像名, 归档路径)`。
+    imports: Vec<(String, String)>,
+    fail_next_import: bool,
     stops: Vec<String>,
     removes: Vec<String>,
     fail_next_stop: HashSet<String>,
@@ -127,6 +133,16 @@ impl MockBackend {
     /// 拉取镜像的次数。
     pub fn pulls(&self) -> usize {
         self.lock().pulls
+    }
+
+    /// 从归档导入镜像的调用记录 `(镜像名, 归档路径)`（失败的也记）。
+    pub fn imports(&self) -> Vec<(String, String)> {
+        self.lock().imports.clone()
+    }
+
+    /// 下一次归档导入失败（只失败一次）。
+    pub fn fail_import(&self) {
+        self.lock().fail_next_import = true;
     }
 
     /// 停止调用记录。
@@ -293,42 +309,62 @@ impl AsyncWrite for MockInput {
 #[async_trait]
 impl ContainerBackend for MockBackend {
     async fn ensure_container(&self, spec: &ContainerSpec) -> Result<ContainerInfo, BackendError> {
-        let mut state = self.lock();
-        let mut replace_existing = false;
-        if let Some(existing) = state.containers.get(&spec.name).cloned() {
-            let managed =
-                existing.labels.get(LABEL_MANAGED).map(String::as_str) == Some(MANAGED_VALUE);
-            if !managed {
-                return Err(BackendError::Runtime(format!(
-                    "容器名 {} 已被非 boxes 容器占用，拒绝接管或删除",
-                    spec.name
-                )));
-            }
-            let same_tenant =
-                existing.labels.get(LABEL_TENANT).map(String::as_str) == Some(spec.tenant.as_str());
-            let same_spec = existing.labels.get(LABEL_SPEC).map(String::as_str)
-                == Some(spec.fingerprint.as_str());
-            if same_tenant && same_spec {
-                if existing.running {
-                    return Ok(existing);
+        let (replace_existing, image_missing) = {
+            let mut state = self.lock();
+            let mut replace_existing = false;
+            if let Some(existing) = state.containers.get(&spec.name).cloned() {
+                let managed =
+                    existing.labels.get(LABEL_MANAGED).map(String::as_str) == Some(MANAGED_VALUE);
+                if !managed {
+                    return Err(BackendError::Runtime(format!(
+                        "容器名 {} 已被非 boxes 容器占用，拒绝接管或删除",
+                        spec.name
+                    )));
                 }
-                let mut updated = existing;
-                updated.running = true;
-                state.containers.insert(spec.name.clone(), updated.clone());
-                return Ok(updated);
+                let same_tenant = existing.labels.get(LABEL_TENANT).map(String::as_str)
+                    == Some(spec.tenant.as_str());
+                let same_spec = existing.labels.get(LABEL_SPEC).map(String::as_str)
+                    == Some(spec.fingerprint.as_str());
+                if same_tenant && same_spec {
+                    if existing.running {
+                        return Ok(existing);
+                    }
+                    let mut updated = existing;
+                    updated.running = true;
+                    state.containers.insert(spec.name.clone(), updated.clone());
+                    return Ok(updated);
+                }
+                replace_existing = true;
             }
-            replace_existing = true;
-        }
-        if state.image_missing.contains(&spec.image) {
-            if spec.allow_pull {
-                state.pulls += 1;
-                state.image_missing.remove(&spec.image);
-            } else {
-                return Err(BackendError::ImageMissing {
-                    image: spec.image.clone(),
-                });
+            let image_missing = state.image_missing.contains(&spec.image);
+            (replace_existing, image_missing)
+        };
+        if image_missing {
+            // 与生产后端同一套顺序：本地缺失 → 归档存在则导入 → allow_pull 才拉取。
+            let archive_present = archive_exists(spec.image_archive.as_deref()).await;
+            match decide_image_action(false, archive_present, spec.allow_pull) {
+                ImageAction::Present => {}
+                ImageAction::ImportArchive => {
+                    let archive = spec.image_archive.as_deref().ok_or_else(|| {
+                        BackendError::ImageMissing {
+                            image: spec.image.clone(),
+                        }
+                    })?;
+                    self.import_image(&spec.image, archive).await?;
+                }
+                ImageAction::Pull => {
+                    let mut state = self.lock();
+                    state.pulls += 1;
+                    state.image_missing.remove(&spec.image);
+                }
+                ImageAction::Missing => {
+                    return Err(BackendError::ImageMissing {
+                        image: spec.image.clone(),
+                    });
+                }
             }
         }
+        let mut state = self.lock();
         if replace_existing {
             state.containers.remove(&spec.name);
             state.removes.push(spec.name.clone());
@@ -343,6 +379,24 @@ impl ContainerBackend for MockBackend {
         };
         state.containers.insert(spec.name.clone(), info.clone());
         Ok(info)
+    }
+
+    async fn import_image(&self, image: &str, archive: &Path) -> Result<(), BackendError> {
+        let mut state = self.lock();
+        let archive_text = archive.display().to_string();
+        state
+            .imports
+            .push((image.to_string(), archive_text.clone()));
+        if state.fail_next_import {
+            state.fail_next_import = false;
+            return Err(BackendError::ImageImport {
+                image: image.to_string(),
+                archive: archive_text,
+                message: "模拟导入失败".to_string(),
+            });
+        }
+        state.image_missing.remove(image);
+        Ok(())
     }
 
     async fn inspect_container(&self, name: &str) -> Result<Option<ContainerInfo>, BackendError> {

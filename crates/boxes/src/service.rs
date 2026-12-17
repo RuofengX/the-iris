@@ -241,6 +241,7 @@ impl Service {
             image: self.config.image.clone(),
             workspace_host: workspace,
             allow_pull: self.config.allow_image_pull,
+            image_archive: self.config.image_archive_path(),
             read_only_root: self.config.read_only_root,
             network_mode: self.config.network_mode.clone(),
             selinux_relabel: self.config.selinux_relabel,
@@ -690,6 +691,106 @@ mod tests {
         let service = make_service(&dir, &backend, config);
         service.ensure_ready("alice").await.unwrap();
         assert_eq!(backend.pulls(), 1);
+        assert_eq!(backend.creates(), 1);
+    }
+
+    #[tokio::test]
+    async fn 镜像缺失时优先从归档导入且不拉取() {
+        let dir = TempDir::new("svc-image-archive");
+        let backend = Arc::new(MockBackend::new());
+        let mut config = test_config(&dir);
+        config.image = "docker.io/library/missing:1".to_string();
+        let archive = dir.0.join("image.tar");
+        std::fs::write(&archive, b"fake-docker-archive").unwrap();
+        config.image_archive = archive.to_string_lossy().into_owned();
+        // 即使允许拉取，有归档时也只导入不拉取。
+        config.allow_image_pull = true;
+        backend.set_image_missing(&config.image);
+
+        let service = make_service(&dir, &backend, config.clone());
+        let state = service.ensure_ready("alice").await.unwrap();
+        assert!(state.container_info().unwrap().running);
+        let imports = backend.imports();
+        assert_eq!(imports.len(), 1, "应只导入一次");
+        assert_eq!(imports[0].0, config.image);
+        assert!(imports[0].1.ends_with("image.tar"), "实际: {imports:?}");
+        assert_eq!(backend.pulls(), 0, "有归档时不应访问网络拉取");
+        assert_eq!(backend.creates(), 1);
+    }
+
+    #[tokio::test]
+    async fn 镜像缺失_归档不存在且不允许拉取时报明确错误() {
+        let dir = TempDir::new("svc-image-no-archive");
+        let backend = Arc::new(MockBackend::new());
+        let mut config = test_config(&dir);
+        config.image = "docker.io/library/missing:1".to_string();
+        config.image_archive = dir.0.join("missing.tar").to_string_lossy().into_owned();
+        backend.set_image_missing(&config.image);
+
+        let service = make_service(&dir, &backend, config);
+        let error = service.ensure_ready("alice").await.unwrap_err();
+        assert!(error.contains("podman load"), "实际: {error}");
+        assert!(error.contains("IRIS_BOXES__IMAGE_ARCHIVE"), "实际: {error}");
+        assert!(error.contains("allow_image_pull"), "实际: {error}");
+        assert!(backend.imports().is_empty());
+        assert_eq!(backend.pulls(), 0);
+        assert_eq!(backend.creates(), 0);
+    }
+
+    #[tokio::test]
+    async fn 镜像缺失_归档导入失败不静默回退拉取() {
+        let dir = TempDir::new("svc-image-import-fail");
+        let backend = Arc::new(MockBackend::new());
+        let mut config = test_config(&dir);
+        config.image = "docker.io/library/missing:1".to_string();
+        let archive = dir.0.join("broken.tar");
+        std::fs::write(&archive, b"broken").unwrap();
+        config.image_archive = archive.to_string_lossy().into_owned();
+        // 即使 allow_image_pull=true 也不回退拉取：配了归档就不访问网络。
+        config.allow_image_pull = true;
+        backend.set_image_missing(&config.image);
+        backend.fail_import();
+
+        let service = make_service(&dir, &backend, config);
+        let error = service.ensure_ready("alice").await.unwrap_err();
+        assert!(error.contains("broken.tar"), "实际: {error}");
+        assert!(error.contains("模拟导入失败"), "实际: {error}");
+        assert_eq!(backend.imports().len(), 1);
+        assert_eq!(backend.pulls(), 0, "导入失败不应静默回退拉取");
+        assert_eq!(backend.creates(), 0);
+    }
+
+    #[tokio::test]
+    async fn 镜像缺失_归档不存在且允许拉取时回退拉取() {
+        let dir = TempDir::new("svc-image-pull-fallback");
+        let backend = Arc::new(MockBackend::new());
+        let mut config = test_config(&dir);
+        config.image = "docker.io/library/missing:1".to_string();
+        config.image_archive = dir.0.join("missing.tar").to_string_lossy().into_owned();
+        config.allow_image_pull = true;
+        backend.set_image_missing(&config.image);
+
+        let service = make_service(&dir, &backend, config);
+        service.ensure_ready("alice").await.unwrap();
+        assert!(backend.imports().is_empty());
+        assert_eq!(backend.pulls(), 1);
+        assert_eq!(backend.creates(), 1);
+    }
+
+    #[tokio::test]
+    async fn 镜像已在本地时不导入也不拉取() {
+        let dir = TempDir::new("svc-image-present");
+        let backend = Arc::new(MockBackend::new());
+        let mut config = test_config(&dir);
+        let archive = dir.0.join("image.tar");
+        std::fs::write(&archive, b"fake").unwrap();
+        config.image_archive = archive.to_string_lossy().into_owned();
+        config.allow_image_pull = true;
+
+        let service = make_service(&dir, &backend, config);
+        service.ensure_ready("alice").await.unwrap();
+        assert!(backend.imports().is_empty());
+        assert_eq!(backend.pulls(), 0);
         assert_eq!(backend.creates(), 1);
     }
 

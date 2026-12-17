@@ -885,6 +885,19 @@ mod tests {
 
     /// 启动一个真实的 a2a-server-lf 服务，返回 base URL 与可观测状态。
     async fn spawn_server(executor: MockExecutor) -> (String, Arc<MockState>, JoinHandle<()>) {
+        let (base, state, _headers, handle) = spawn_server_with_headers(executor).await;
+        (base, state, handle)
+    }
+
+    /// 同 [`spawn_server`]，另把每个请求的 `Authorization` 头记下来。
+    async fn spawn_server_with_headers(
+        executor: MockExecutor,
+    ) -> (
+        String,
+        Arc<MockState>,
+        Arc<Mutex<Vec<Option<String>>>>,
+        JoinHandle<()>,
+    ) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let base = format!("http://{addr}");
@@ -892,13 +905,29 @@ mod tests {
         let handler = DefaultRequestHandler::new(executor.clone(), InMemoryTaskStore::new())
             .with_capabilities(card.capabilities.clone());
         let handler = Arc::new(handler);
+        let headers = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&headers);
         let app = axum::Router::new()
             .nest("/jsonrpc", jsonrpc_router(Arc::clone(&handler)))
-            .merge(agent_card_router(Arc::new(StaticAgentCard::new(card))));
+            .merge(agent_card_router(Arc::new(StaticAgentCard::new(card))))
+            .layer(axum::middleware::from_fn(
+                move |request: axum::extract::Request, next: axum::middleware::Next| {
+                    let record = Arc::clone(&record);
+                    async move {
+                        let authorization = request
+                            .headers()
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|value| value.to_str().ok())
+                            .map(str::to_string);
+                        record.lock().unwrap().push(authorization);
+                        next.run(request).await
+                    }
+                },
+            ));
         let handle = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        (base, Arc::clone(&executor.state), handle)
+        (base, Arc::clone(&executor.state), headers, handle)
     }
 
     async fn build_tool(base: &str, streaming: bool) -> DynamicTool {
@@ -1344,6 +1373,209 @@ mod tests {
         // 解析失败不误判。
         assert!(!points("not-a-url", "http://example.com"));
         assert!(!points("http://example.com", "not-a-url"));
+    }
+
+    /// 自调用判定的规范化边界：大小写 host、默认端口、query/fragment、IPv6、
+    /// 非法 URL 与缺少接口的卡片。
+    #[test]
+    fn 自调用判定的边界情况() {
+        let points = |base: &str, url: &str| card_points_to_base(&sample_card(url), base);
+
+        // 主机大小写与默认端口（http 80 / https 443）。
+        assert!(points(
+            "http://EXAMPLE.com",
+            "http://Example.COM:80/jsonrpc"
+        ));
+        assert!(points(
+            "https://example.com",
+            "https://example.com:443/jsonrpc"
+        ));
+        assert!(!points(
+            "https://example.com",
+            "https://example.com:444/jsonrpc"
+        ));
+        // base 的 query/fragment 不参与比较；尾部斜杠归一化。
+        assert!(points(
+            "http://example.com/agents?x=1#frag",
+            "http://example.com/agents/1"
+        ));
+        assert!(points(
+            "http://example.com/agents/",
+            "http://example.com/agents"
+        ));
+        assert!(!points(
+            "http://example.com/agents?x=1",
+            "http://example.com/agentsx"
+        ));
+        // 卡片路径的 query/fragment 同样按路径比较。
+        assert!(points(
+            "http://example.com/agents",
+            "http://example.com/agents/1?q=1#h"
+        ));
+        // IPv6：完整写法与压缩写法等价，端口仍要一致。
+        assert!(points(
+            "http://[::1]:8080",
+            "http://[0:0:0:0:0:0:0:1]:8080/jsonrpc"
+        ));
+        assert!(!points("http://[::1]:8080", "http://[::1]:8081/jsonrpc"));
+        assert!(!points(
+            "http://[::1]:8080",
+            "http://127.0.0.1:8080/jsonrpc"
+        ));
+        // 非法 URL 不误判。
+        assert!(!points("http://", "http://example.com"));
+        assert!(!points("http://example.com", ""));
+        assert!(!points("http://example.com", "http://"));
+        assert!(!points("http://example.com", "https://"));
+        // 接口 URL 两侧空白先裁掉再比较。
+        assert!(points(
+            "http://example.com",
+            "  http://example.com/jsonrpc  "
+        ));
+        // 没有接口的卡片不是自己。
+        let mut card = sample_card("http://example.com/jsonrpc");
+        card.supported_interfaces.clear();
+        assert!(!card_points_to_base(&card, "http://example.com"));
+    }
+
+    /// 失败状态在没有文本时给出固定的「无状态说明」文案。
+    #[test]
+    fn 失败状态没有文本时报无状态说明() {
+        for (state, name) in [
+            (TaskState::Failed, "TASK_STATE_FAILED"),
+            (TaskState::Rejected, "TASK_STATE_REJECTED"),
+            (TaskState::Canceled, "TASK_STATE_CANCELED"),
+        ] {
+            let reply = CardReply {
+                state: Some(state),
+                text: "  ".into(),
+                ..CardReply::default()
+            };
+            let error = reply_output(&reply).unwrap_err();
+            let feedback = error.model_feedback().unwrap_or_default();
+            assert!(feedback.contains(name), "实际: {feedback}");
+            assert!(feedback.contains("无状态说明"), "实际: {feedback}");
+        }
+
+        // 有文本时用文本做说明，并去掉首尾空白。
+        let reply = CardReply {
+            state: Some(TaskState::Failed),
+            text: "  远端挂了  ".into(),
+            ..CardReply::default()
+        };
+        let error = reply_output(&reply).unwrap_err();
+        let feedback = error.model_feedback().unwrap_or_default();
+        assert!(feedback.contains("远端挂了"), "实际: {feedback}");
+        assert!(!feedback.contains("无状态说明"), "实际: {feedback}");
+    }
+
+    /// 参数拒绝未知字段与缺少 message；纯空白消息在调用入口被拒。
+    #[tokio::test]
+    async fn 参数拒绝未知字段与空消息() {
+        assert!(
+            serde_json::from_value::<Args>(json!({"message": "你好", "extra": 1})).is_err(),
+            "Args 应拒绝未知字段"
+        );
+        assert!(
+            serde_json::from_value::<Args>(json!({})).is_err(),
+            "缺少 message 应拒绝"
+        );
+        let args: Args = serde_json::from_value(json!({"message": "你好"})).unwrap();
+        assert!(args.context_id.is_none());
+        assert!(args.task_id.is_none());
+
+        // 纯空白消息不发网络请求，直接报参数错误。
+        let tool = A2aCardBuilder::new(sample_card("http://127.0.0.1:1/jsonrpc"))
+            .build()
+            .await
+            .unwrap();
+        let error = tool.run(json!({"message": "   "})).await.unwrap_err();
+        let feedback = error.model_feedback().unwrap_or_default();
+        assert!(feedback.contains("message 不能为空"), "实际: {feedback}");
+    }
+
+    /// `bearer_token` 真的带上 `Authorization: Bearer …` 头；不带 token 时不发。
+    #[tokio::test]
+    async fn bearer_token_带_authorization_头() {
+        let (base, _state, headers, handle) = spawn_server_with_headers(MockExecutor::new()).await;
+        let tool = A2aCardBuilder::new(test_card(&base, true))
+            .bearer_token("secret-token")
+            .build()
+            .await
+            .unwrap();
+        let output = tool.run(json!({"message": "你好"})).await.unwrap();
+        let json = output.as_content()[0].as_json().unwrap();
+        assert_eq!(json["reply"], "回声: 你好");
+        {
+            let headers = headers.lock().unwrap();
+            assert!(!headers.is_empty(), "服务端应收到请求");
+            assert!(
+                headers
+                    .iter()
+                    .all(|header| header.as_deref() == Some("Bearer secret-token")),
+                "每个请求都应带 bearer 头: {headers:?}"
+            );
+        }
+        handle.abort();
+
+        let (base, _state, headers, handle) = spawn_server_with_headers(MockExecutor::new()).await;
+        let tool = build_tool(&base, true).await;
+        tool.run(json!({"message": "你好"})).await.unwrap();
+        {
+            let headers = headers.lock().unwrap();
+            assert!(!headers.is_empty());
+            assert!(
+                headers.iter().all(Option::is_none),
+                "没配 token 时不应发 Authorization 头: {headers:?}"
+            );
+        }
+        handle.abort();
+    }
+
+    /// 撞名后缀由接口 URL 与卡片名的指纹决定，再撞名就递增计数器。
+    #[test]
+    fn 撞名后缀按指纹与计数器递增() {
+        let card = sample_card("http://127.0.0.1:1/jsonrpc");
+        let builder = A2aCardBuilder::new(card.clone());
+        let base = builder.tool_name();
+        assert_eq!(base, "a2a_mock");
+        let mut taken = HashSet::new();
+        assert_eq!(builder.unique_name(&taken), base, "不撞名时直接返回");
+
+        let fingerprint = builder.fingerprint();
+        assert_eq!(fingerprint.len(), 6);
+        let expected = hex::encode(
+            &Sha256::digest(format!("{}|{}", card.name, "http://127.0.0.1:1/jsonrpc"))[..3],
+        );
+        assert_eq!(
+            fingerprint, expected,
+            "指纹应是名称与接口 URL 的 SHA-256 前 3 字节"
+        );
+
+        taken.insert(base.clone());
+        let first = builder.unique_name(&taken);
+        assert_eq!(first, format!("{base}_{fingerprint}"));
+        taken.insert(first.clone());
+        let second = builder.unique_name(&taken);
+        assert_eq!(second, format!("{first}2"), "第二次撞名应递增计数器");
+        taken.insert(second.clone());
+        let third = builder.unique_name(&taken);
+        assert_eq!(third, format!("{base}_{fingerprint}3"));
+
+        // 同一张卡片得到同一指纹；接口 URL 不同则指纹不同。
+        let same = A2aCardBuilder::new(card);
+        assert_eq!(
+            same.unique_name(&HashSet::from([base.clone()])),
+            first,
+            "相同卡片应得到同一候选名"
+        );
+        let other = A2aCardBuilder::new(sample_card("http://127.0.0.1:2/jsonrpc"));
+        let other_name = other.unique_name(&HashSet::from([base]));
+        assert_eq!(
+            other_name,
+            format!("a2a_mock_{}", &other.fingerprint()[..6])
+        );
+        assert_ne!(other_name, first, "不同接口 URL 的指纹应不同");
     }
 
     #[tokio::test]

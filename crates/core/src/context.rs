@@ -220,4 +220,43 @@ mod tests {
         let collected: Vec<Message> = context.into_iter().collect();
         assert_eq!(collected, messages);
     }
+
+    #[tokio::test]
+    async fn 空消息列表建空上下文() {
+        let from_empty: Context = Context::from_messages(std::iter::empty::<Message>()).await;
+        assert!(from_empty.is_empty());
+        assert_eq!(from_empty.len(), 0);
+        assert_eq!(from_empty, Context::new());
+        assert_eq!(from_empty.get(0), None);
+        assert_eq!(from_empty.last(), None);
+        assert_eq!(from_empty.iter().count(), 0);
+
+        let from_vec: Context = Context::from_messages(Vec::<Message>::new()).await;
+        assert_eq!(from_vec, from_empty);
+        assert_eq!(from_vec.into_messages(), Vec::<Message>::new());
+    }
+
+    /// `&Context` 也能直接迭代，拿到的是消息引用。
+    #[tokio::test]
+    async fn 引用上下文可迭代() {
+        let context = Context::from_messages([Message::user("一"), Message::assistant("二")]).await;
+
+        let collected: Vec<&Message> = (&context).into_iter().collect();
+        assert_eq!(collected, context.messages().iter().collect::<Vec<_>>());
+
+        let mut for_loop = Vec::new();
+        for message in &context {
+            for_loop.push(message.clone());
+        }
+        assert_eq!(for_loop, context.messages().to_vec());
+        assert_eq!(context.iter().count(), 2);
+    }
+
+    /// `Index` 越界按 Rust 惯例 panic，而不是静静返回最后一条。
+    #[tokio::test]
+    #[should_panic(expected = "index out of bounds")]
+    async fn 下标越界时_panic() {
+        let context = Context::from_messages([Message::user("一")]).await;
+        let _ = &context[1];
+    }
 }

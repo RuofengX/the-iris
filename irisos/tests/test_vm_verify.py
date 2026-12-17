@@ -109,6 +109,8 @@ class VmVerifyTests(unittest.TestCase):
             "render-config.py",
             "iris-infer.service",
             "irish khala infer skill boxes",
+            "boxes-image.tar",
+            "usr/share/iris/boxes",
         ]:
             with self.subTest(fragment=fragment):
                 self.assertIn(fragment, text)
@@ -161,6 +163,11 @@ class VmVerifyTests(unittest.TestCase):
             "iris-skill.service",
             "iris-khala.service",
             "iris-boxes.service",
+            "/usr/share/iris/boxes/sandbox-image.tar",
+            "IRIS_BOXES__IMAGE_ARCHIVE",
+            "podman load",
+            "podman image exists",
+            "quay.io/fedora/fedora-minimal:42",
             "/cards",
             "401",
             "409",

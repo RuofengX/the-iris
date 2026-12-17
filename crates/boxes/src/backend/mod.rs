@@ -10,12 +10,17 @@
 //! `docs/research/toolbox.md` 的方案对比里「宿主直接操作租户工作目录」这条
 //! v1 主路径结论一致。
 //!
+//! 镜像获取顺序：本地 `inspect_image` 已有则直接用；缺失时若配置了自带镜像
+//! 归档（docker-archive tar）且文件存在，先从归档导入并确认镜像在本地，全程
+//! 不访问网络；归档未配置或文件不存在时才看 `allow_image_pull`，最后都不行
+//! 才报错。归档存在但导入失败直接报错，不静默回退到拉取。
+//!
 //! exec 相关的数据形状直接用 bollard 的上游类型（`CreateExecOptions`、
 //! `LogOutput`、`ExecInspectResponse`），不在本地另造同名概念；mock 后端也按
 //! 同一套上游类型构造，保证单测覆盖的是生产同款接口。
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use bollard::exec::{CreateExecOptions, StartExecResults};
@@ -44,13 +49,26 @@ pub enum BackendError {
         message: String,
     },
 
-    /// 本地缺少镜像且未允许拉取。
+    /// 本地缺少镜像，归档不可用且未允许拉取。
     #[error(
-        "镜像 `{image}` 本地不存在。请先在宿主执行 `podman pull {image}`，或在配置里设置 allow_image_pull = true 允许按需拉取。"
+        "镜像 `{image}` 本地不存在。请先 `podman load` 或预载镜像、配置 IRIS_BOXES__IMAGE_ARCHIVE 指向镜像归档（docker-archive tar），或设置 allow_image_pull = true 允许按需拉取。"
     )]
     ImageMissing {
         /// 镜像名。
         image: String,
+    },
+
+    /// 从本地镜像归档导入失败。
+    #[error(
+        "从镜像归档 `{archive}` 导入 `{image}` 失败：{message}。请确认该文件是 `podman save` 产出的 docker-archive tar 且包含目标镜像；不会静默回退到网络拉取。可先 `podman load` 预载镜像、修正 IRIS_BOXES__IMAGE_ARCHIVE，或去掉归档配置后设 allow_image_pull = true。"
+    )]
+    ImageImport {
+        /// 镜像名。
+        image: String,
+        /// 归档文件路径。
+        archive: String,
+        /// 具体原因。
+        message: String,
     },
 
     /// 容器不存在。
@@ -85,6 +103,8 @@ pub struct ContainerSpec {
     pub workspace_host: PathBuf,
     /// 本地缺少镜像时是否允许拉取。
     pub allow_pull: bool,
+    /// 本地镜像归档（docker-archive tar）；`None` 表示未配置。
+    pub image_archive: Option<PathBuf>,
     /// 根文件系统只读。
     pub read_only_root: bool,
     /// 网络模式。
@@ -150,6 +170,11 @@ impl std::fmt::Debug for ExecHandle {
 pub trait ContainerBackend: Send + Sync + 'static {
     /// 确保租户容器存在且运行；配置指纹相同则复用，不同则重建。
     async fn ensure_container(&self, spec: &ContainerSpec) -> Result<ContainerInfo, BackendError>;
+    /// 从本地归档（docker-archive tar）导入镜像并确认它已在本地。
+    ///
+    /// 由后端在本地缺镜像时调用；不访问网络。导入失败直接报
+    /// [`BackendError::ImageImport`]，调用方不应静默回退到拉取。
+    async fn import_image(&self, image: &str, archive: &Path) -> Result<(), BackendError>;
     /// 按名字查看容器；不存在返回 `None`。
     async fn inspect_container(&self, name: &str) -> Result<Option<ContainerInfo>, BackendError>;
     /// 列出带管理标签的全部容器（含已停止），用于启动对账。
@@ -169,4 +194,89 @@ pub trait ContainerBackend: Send + Sync + 'static {
     /// 根据容器内 pid 文件尽力杀掉进程组（wrapper 记录的 pid/pgid）。
     async fn kill_process_group(&self, container: &str, pid_file: &str)
     -> Result<(), BackendError>;
+}
+
+/// 本地缺镜像时的处置决策。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageAction {
+    /// 本地已有镜像，无需动作。
+    Present,
+    /// 从本地归档导入。
+    ImportArchive,
+    /// 按配置允许从注册表拉取。
+    Pull,
+    /// 都不可用，报 [`BackendError::ImageMissing`]。
+    Missing,
+}
+
+/// 决定本地缺镜像时做什么（纯函数，生产与 mock 共用同一套顺序）。
+///
+/// 顺序固定为：本地已有 → 归档存在则导入 → `allow_pull` 才拉取 → 报错。
+/// 归档存在但导入失败由调用方直接报错，不静默回退到拉取：配置了归档就是
+/// 明确要求不访问网络，导入失败说明归档损坏或不匹配，应该暴露出来。
+pub fn decide_image_action(local: bool, archive_exists: bool, allow_pull: bool) -> ImageAction {
+    if local {
+        ImageAction::Present
+    } else if archive_exists {
+        ImageAction::ImportArchive
+    } else if allow_pull {
+        ImageAction::Pull
+    } else {
+        ImageAction::Missing
+    }
+}
+
+/// 归档路径存在且是普通文件（不是目录）。未配置归档返回 `false`。
+pub async fn archive_exists(archive: Option<&Path>) -> bool {
+    match archive {
+        Some(path) => tokio::fs::metadata(path)
+            .await
+            .map(|meta| meta.is_file())
+            .unwrap_or(false),
+        None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 镜像决策顺序_本地_归档_拉取_报错() {
+        assert_eq!(decide_image_action(true, true, true), ImageAction::Present);
+        assert_eq!(
+            decide_image_action(false, true, true),
+            ImageAction::ImportArchive
+        );
+        // 归档不存在才看 allow_pull。
+        assert_eq!(decide_image_action(false, false, true), ImageAction::Pull);
+        assert_eq!(
+            decide_image_action(false, false, false),
+            ImageAction::Missing
+        );
+    }
+
+    #[test]
+    fn 错误文案提示三种准备方式() {
+        let missing = BackendError::ImageMissing {
+            image: "docker.io/library/debian:12-slim".to_string(),
+        }
+        .to_string();
+        assert!(missing.contains("podman load"), "实际: {missing}");
+        assert!(
+            missing.contains("IRIS_BOXES__IMAGE_ARCHIVE"),
+            "实际: {missing}"
+        );
+        assert!(missing.contains("allow_image_pull"), "实际: {missing}");
+
+        let import = BackendError::ImageImport {
+            image: "docker.io/library/debian:12-slim".to_string(),
+            archive: "/tmp/image.tar".to_string(),
+            message: "坏归档".to_string(),
+        }
+        .to_string();
+        assert!(import.contains("/tmp/image.tar"), "实际: {import}");
+        assert!(import.contains("坏归档"), "实际: {import}");
+        assert!(import.contains("allow_image_pull"), "实际: {import}");
+    }
 }

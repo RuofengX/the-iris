@@ -915,23 +915,25 @@ pub(crate) async fn related_experiences(
 }
 
 pub(crate) async fn list_methods(app: &App, params: ListMethodsParams) -> Result<Value, OpError> {
-    let mut tags = Vec::new();
-    if let Some(tag) = params.tag
-        && !tag.trim().is_empty()
-    {
-        tags.push(tag.trim().to_string());
-    }
     let methods = app
         .stores()
         .methods
         .search(MethodQuery {
-            tags,
+            tags: tag_filter(params.tag),
             status: params.status.map(MethodStatusArg::into_status),
             ..MethodQuery::default()
         })
         .await?;
     let methods: Vec<Value> = methods.iter().map(method_summary).collect();
     Ok(json!({ "methods": methods }))
+}
+
+/// 可选的标签过滤：空字符串等于不过滤。
+fn tag_filter(tag: Option<String>) -> Vec<String> {
+    tag.map(|tag| tag.trim().to_string())
+        .filter(|tag| !tag.is_empty())
+        .into_iter()
+        .collect()
 }
 
 pub(crate) async fn get_method(app: &App, params: MethodIdParams) -> Result<Value, OpError> {
@@ -962,18 +964,12 @@ pub(crate) async fn search_methods(
     app: &App,
     params: SearchMethodsParams,
 ) -> Result<Value, OpError> {
-    let mut tags = Vec::new();
-    if let Some(tag) = params.tag
-        && !tag.trim().is_empty()
-    {
-        tags.push(tag.trim().to_string());
-    }
     let methods = app
         .stores()
         .methods
         .search(MethodQuery {
             query: params.query.unwrap_or_default(),
-            tags,
+            tags: tag_filter(params.tag),
             op: params.op.unwrap_or_default(),
             status: params.status.map(MethodStatusArg::into_status),
         })

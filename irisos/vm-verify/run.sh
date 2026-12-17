@@ -171,6 +171,41 @@ else
   fail "主用户 iris 不存在"
 fi
 
+echo "=== 沙箱镜像归档 ==="
+ARCHIVE=/usr/share/iris/boxes/sandbox-image.tar
+if [ -f "$ARCHIVE" ]; then
+  ARCHIVE_BYTES=$(stat -c '%s' "$ARCHIVE" 2>/dev/null || echo 0)
+  if [ "$ARCHIVE_BYTES" -ge 10485760 ]; then
+    pass "沙箱镜像归档存在且大小合理（$ARCHIVE，$((ARCHIVE_BYTES / 1048576)) MiB）"
+  else
+    fail "沙箱镜像归档过小：$ARCHIVE_BYTES 字节（期望 >= 10 MiB）"
+  fi
+else
+  fail "沙箱镜像归档不存在：$ARCHIVE"
+fi
+if [ -n "$UID_IRIS" ]; then
+  boxes_env=$(runuser -u iris -- env XDG_RUNTIME_DIR="/run/user/$UID_IRIS" \
+    systemctl --user show iris-boxes.service -p Environment 2>&1 || true)
+  check_contains "iris-boxes 进程环境含 IRIS_BOXES__IMAGE_ARCHIVE" \
+    "IRIS_BOXES__IMAGE_ARCHIVE=$ARCHIVE" "$boxes_env"
+  if [ -f "$ARCHIVE" ]; then
+    # 只用已烘进镜像的文件验证离线导入，不访问网络。
+    load_out=$(runuser -u iris -- env XDG_RUNTIME_DIR="/run/user/$UID_IRIS" \
+      podman load -i "$ARCHIVE" 2>&1 || true)
+    printf '%s\n' "$load_out" | tail -3
+    if runuser -u iris -- env XDG_RUNTIME_DIR="/run/user/$UID_IRIS" \
+      podman image exists quay.io/fedora/fedora-minimal:42; then
+      pass "iris 导入归档后本地有 quay.io/fedora/fedora-minimal:42"
+    else
+      fail "iris 导入归档后本地没有 quay.io/fedora/fedora-minimal:42（$(printf '%s' "$load_out" | head -c 200)）"
+    fi
+  else
+    info "缺少 $ARCHIVE，跳过 podman load 自检"
+  fi
+else
+  info "主用户 iris 不存在，跳过沙箱镜像归档导入自检"
+fi
+
 echo "=== UDS ==="
 code=$(http_code --unix-socket /run/iris/sockets/infer.sock http://localhost/healthz)
 check_eq "UDS /healthz 返回 200" 200 "$code"

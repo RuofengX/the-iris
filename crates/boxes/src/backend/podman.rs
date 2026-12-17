@@ -4,6 +4,7 @@
 //! 挂载、特权参数。
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use async_trait::async_trait;
 use bollard::Docker;
@@ -12,14 +13,15 @@ use bollard::models::{
     ContainerCreateBody, ContainerSummaryStateEnum, ExecInspectResponse, HostConfig,
 };
 use bollard::query_parameters::{
-    CreateContainerOptionsBuilder, CreateImageOptionsBuilder, InspectContainerOptions,
-    InspectImageOptions, ListContainersOptionsBuilder, RemoveContainerOptionsBuilder,
-    StartContainerOptions, StopContainerOptionsBuilder,
+    CreateContainerOptionsBuilder, CreateImageOptionsBuilder, ImportImageOptionsBuilder,
+    InspectContainerOptions, InspectImageOptions, ListContainersOptionsBuilder,
+    RemoveContainerOptionsBuilder, StartContainerOptions, StopContainerOptionsBuilder,
 };
 use futures::StreamExt;
 
 use super::{
-    BackendError, ContainerBackend, ContainerInfo, ContainerSpec, ExecHandle, WORKSPACE_MOUNT,
+    BackendError, ContainerBackend, ContainerInfo, ContainerSpec, ExecHandle, ImageAction,
+    WORKSPACE_MOUNT, archive_exists, decide_image_action,
 };
 use crate::tenant::{LABEL_MANAGED, LABEL_SPEC, LABEL_TENANT, MANAGED_VALUE};
 
@@ -121,7 +123,16 @@ impl PodmanBackend {
         }
     }
 
-    async fn ensure_image(&self, image: &str, allow_pull: bool) -> Result<(), BackendError> {
+    /// 确保本地有镜像：本地已有 → 归档导入 → 允许时拉取 → 报错。
+    ///
+    /// 归档存在但导入失败时直接报错，不静默回退到网络拉取（即使
+    /// `allow_pull` 为真）：配置了归档即明确不访问网络，导入失败应暴露。
+    async fn ensure_image(
+        &self,
+        image: &str,
+        archive: Option<&Path>,
+        allow_pull: bool,
+    ) -> Result<(), BackendError> {
         match self
             .docker
             .inspect_image(image, None::<InspectImageOptions>)
@@ -131,11 +142,24 @@ impl PodmanBackend {
             Err(error) if is_not_found(&error) => {}
             Err(error) => return Err(BackendError::runtime("检查镜像", error)),
         }
-        if !allow_pull {
-            return Err(BackendError::ImageMissing {
+        let archive_exists = archive_exists(archive).await;
+        match decide_image_action(false, archive_exists, allow_pull) {
+            ImageAction::Present => Ok(()),
+            ImageAction::ImportArchive => match archive {
+                Some(path) => self.import_image(image, path).await,
+                None => Err(BackendError::ImageMissing {
+                    image: image.to_string(),
+                }),
+            },
+            ImageAction::Pull => self.pull_image(image).await,
+            ImageAction::Missing => Err(BackendError::ImageMissing {
                 image: image.to_string(),
-            });
+            }),
         }
+    }
+
+    /// 从归档拉取镜像。
+    async fn pull_image(&self, image: &str) -> Result<(), BackendError> {
         let options = CreateImageOptionsBuilder::default()
             .from_image(image)
             .build();
@@ -257,7 +281,8 @@ impl ContainerBackend for PodmanBackend {
             replace_existing = true;
         }
 
-        self.ensure_image(&spec.image, spec.allow_pull).await?;
+        self.ensure_image(&spec.image, spec.image_archive.as_deref(), spec.allow_pull)
+            .await?;
         if replace_existing {
             self.remove_container(&spec.name).await?;
         }
@@ -271,6 +296,38 @@ impl ContainerBackend for PodmanBackend {
             .map_err(|error| BackendError::runtime("创建容器", error))?;
         self.start_container(&spec.name).await?;
         self.confirm_running(&spec.name).await
+    }
+
+    async fn import_image(&self, image: &str, archive: &Path) -> Result<(), BackendError> {
+        let archive_text = archive.display().to_string();
+        let import_error = |message: String| BackendError::ImageImport {
+            image: image.to_string(),
+            archive: archive_text.clone(),
+            message,
+        };
+        let file = tokio::fs::File::open(archive)
+            .await
+            .map_err(|error| import_error(format!("打开归档文件失败: {error}")))?;
+        // 归档可能很大，用 ReaderStream 逐块喂给 bollard，不把整个文件读进内存。
+        // 请求超时与取消沿用连接时的 podman_timeout_secs 与任务取消。
+        let body = bollard::body_try_stream(tokio_util::io::ReaderStream::new(file));
+        let options = ImportImageOptionsBuilder::default().build();
+        let response = self.docker.import_image(options, body, None);
+        futures::pin_mut!(response);
+        while let Some(item) = response.next().await {
+            item.map_err(|error| import_error(format!("上传归档失败: {error}")))?;
+        }
+        // 上传成功不代表归档里一定有目标镜像：再 inspect 确认一次。
+        match self
+            .docker
+            .inspect_image(image, None::<InspectImageOptions>)
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(error) => Err(import_error(format!(
+                "归档已处理但本地仍找不到镜像 `{image}`: {error}"
+            ))),
+        }
     }
 
     async fn inspect_container(&self, name: &str) -> Result<Option<ContainerInfo>, BackendError> {
@@ -454,6 +511,7 @@ mod tests {
             image: "docker.io/library/debian:12-slim".to_string(),
             workspace_host: std::path::PathBuf::from("/home/u/.agents/boxes/workspaces/alice"),
             allow_pull: false,
+            image_archive: None,
             read_only_root: true,
             network_mode: "none".to_string(),
             selinux_relabel: true,

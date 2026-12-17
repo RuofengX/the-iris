@@ -3,6 +3,7 @@
 //! 环境变量前缀 `IRIS_BOXES__`，层级用双下划线，例如：
 //! - `IRIS_BOXES__PODMAN_SOCKET=unix:///tmp/podman.sock`
 //! - `IRIS_BOXES__IMAGE=docker.io/library/debian:12-slim`
+//! - `IRIS_BOXES__IMAGE_ARCHIVE=~/.agents/boxes-image.tar`（docker-archive tar，空 = 不用归档）
 //! - `IRIS_BOXES__NETWORK_MODE=none`
 //! - `IRIS_BOXES__SHELL__DEFAULT_TIMEOUT_SECS=0`（默认 0，表示前台不限；可设正数秒数）
 //!
@@ -59,6 +60,9 @@ pub struct Config {
     pub image: String,
     /// 是否允许本地缺少镜像时自动拉取。默认关闭。
     pub allow_image_pull: bool,
+    /// 自带沙箱镜像归档（docker-archive tar，例如 `podman save` 产出）的路径。
+    /// 空表示不用归档；本机缺镜像时先从这个归档导入，不访问网络。
+    pub image_archive: String,
     /// 对外监听的 Unix 域套接字路径（`boxes serve`）。
     pub socket_path: String,
     /// 可选的套接字目录；非空时套接字文件放在该目录下，文件名仍取
@@ -105,6 +109,7 @@ impl Default for Config {
             podman_timeout_secs: 0,
             image: "docker.io/library/debian:12-slim".to_string(),
             allow_image_pull: false,
+            image_archive: String::new(),
             socket_path: "~/.agents/boxes.sock".to_string(),
             socket_dir: String::new(),
             workspace_root: "~/.agents/boxes/workspaces".to_string(),
@@ -167,6 +172,15 @@ impl Config {
         }
         if socket.chars().any(|c| c.is_control() || c.is_whitespace()) {
             return invalid("podman_socket 不能包含空白或控制字符".to_string());
+        }
+
+        if let Some(archive) = self.image_archive_path() {
+            if archive.to_string_lossy().contains('\0') {
+                return invalid("image_archive 不能包含 NUL 字符".to_string());
+            }
+            if !archive.is_absolute() {
+                return invalid("image_archive 必须是绝对路径（可用 ~ 开头）".to_string());
+            }
         }
 
         if self.socket_path.trim().is_empty() {
@@ -233,6 +247,16 @@ impl Config {
         expand_home(&self.workspace_root)
     }
 
+    /// 镜像归档路径，展开 `~`；配置为空返回 `None`（不用归档）。
+    pub fn image_archive_path(&self) -> Option<PathBuf> {
+        let raw = self.image_archive.trim();
+        if raw.is_empty() {
+            None
+        } else {
+            Some(expand_home(raw))
+        }
+    }
+
     /// 空闲回收时间。
     pub fn idle_ttl(&self) -> Duration {
         Duration::from_secs(self.idle_ttl_secs)
@@ -276,6 +300,7 @@ mod tests {
         "IRIS_BOXES__PODMAN_TIMEOUT_SECS",
         "IRIS_BOXES__IMAGE",
         "IRIS_BOXES__ALLOW_IMAGE_PULL",
+        "IRIS_BOXES__IMAGE_ARCHIVE",
         "IRIS_BOXES__SOCKET_PATH",
         "IRIS_BOXES__SOCKET_DIR",
         "IRIS_BOXES__WORKSPACE_ROOT",
@@ -304,6 +329,8 @@ mod tests {
         let config = Config::load().unwrap();
         assert_eq!(config.image, "docker.io/library/debian:12-slim");
         assert!(!config.allow_image_pull);
+        assert!(config.image_archive.is_empty());
+        assert_eq!(config.image_archive_path(), None);
         assert!(config.read_only_root);
         assert_eq!(config.network_mode, "none");
         assert!(config.selinux_relabel);
@@ -325,6 +352,7 @@ mod tests {
             );
             std::env::set_var("IRIS_BOXES__SHELL__DEFAULT_TIMEOUT_SECS", "300");
             std::env::set_var("IRIS_BOXES__PODMAN_TIMEOUT_SECS", "45");
+            std::env::set_var("IRIS_BOXES__IMAGE_ARCHIVE", "~/.agents/image.tar");
             std::env::set_var("IRIS_BOXES__NETWORK_MODE", "boxes-net");
             std::env::set_var("IRIS_BOXES__IDLE_TTL_SECS", "42");
             std::env::set_var("IRIS_BOXES__NOPE", "1");
@@ -338,6 +366,10 @@ mod tests {
         assert_eq!(config.network_mode, "boxes-net");
         assert_eq!(config.idle_ttl_secs, 42);
         assert!(config.read_only_root);
+        let archive = config.image_archive_path().expect("应读到归档路径");
+        if let Some(home) = std::env::var_os("HOME") {
+            assert_eq!(archive, PathBuf::from(home).join(".agents/image.tar"));
+        }
     }
 
     #[test]
@@ -374,6 +406,14 @@ mod tests {
         });
         bad(Config {
             idle_ttl_secs: 0,
+            ..Config::default()
+        });
+        bad(Config {
+            image_archive: "relative/image.tar".to_string(),
+            ..Config::default()
+        });
+        bad(Config {
+            image_archive: "/tmp/a\0b.tar".to_string(),
             ..Config::default()
         });
     }

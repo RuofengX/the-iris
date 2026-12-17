@@ -14,7 +14,9 @@
 #
 # bootc 注意事项：
 # - 不要在构建期执行 podman pull/build（嵌套 OCI 层与 whiteout 问题）；
-#   boxes 的沙箱镜像由运行时管理。
+#   boxes 的沙箱镜像由构建脚本在宿主机导出成 docker-archive，这里只 COPY
+#   进镜像（/usr/share/iris/boxes/sandbox-image.tar），运行时 boxes 本地缺
+#   镜像就先从归档导入，不访问网络（见 README §3.4）。
 # - 镜像里不放入任何密钥；唯一的密钥（provider API key）只通过首次启动
 #   provision.sh 用 systemd-creds 加密写入 /var/lib/iris/credstore/。infer 默认只监听
 #   本机 UDS、免鉴权；对外 HTTP 默认关闭，开启时它的 Bearer token 文件也不进镜像。
@@ -86,6 +88,12 @@ RUN set -eu; \
     done; \
     dnf remove -y patchelf; \
     dnf clean all
+
+# 沙箱镜像归档：boxes 租户容器镜像的 docker-archive，由
+# .agents/skills/irisos-build/scripts/build.sh 在 podman build 之前导出
+# （固定 digest 的 quay.io/fedora/fedora-minimal:42）。运行时 boxes 本地缺镜像时
+# 先导入它，不访问网络（allow_image_pull 默认 false），见 README §3.4。
+COPY dist/boxes-image.tar /usr/share/iris/boxes/sandbox-image.tar
 
 # systemd 单元：系统级 1 个，用户级 3 个。
 # 单元里的 Environment= 是默认值；实际配置来自 irisos.toml，由

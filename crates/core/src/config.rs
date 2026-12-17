@@ -403,18 +403,21 @@ pub fn expand_home(path: &str) -> PathBuf {
 /// 生效的 Unix 套接字路径：`directory` 非空时替换目录、保留 `base` 的文件名；
 /// 两边都展开 `~`。`base` 是配置里的套接字路径，调用方先判断它非空。
 ///
-/// `base` 没带文件名时（例如配成 `/`）用 `fallback`（各服务自己的文件名，
-/// 如 `boxes.sock`），不拿一个通用名字猜。
+/// `base` 没带文件名（例如配成 `/`）或以 `/` 结尾（配成了目录）时用 `fallback`
+/// （各服务自己的文件名，如 `boxes.sock`），不拿一个通用名字猜。
 pub fn socket_path(base: &str, directory: &str, fallback: &str) -> PathBuf {
-    let base = expand_home(base.trim());
+    let base_text = base.trim();
+    let base = expand_home(base_text);
     let directory = directory.trim();
     if directory.is_empty() {
         return base;
     }
-    let file_name = base
-        .file_name()
-        .map(|name| name.to_os_string())
-        .unwrap_or_else(|| std::ffi::OsString::from(fallback));
+    let file_name = if base_text.ends_with('/') {
+        None
+    } else {
+        base.file_name().map(|name| name.to_os_string())
+    }
+    .unwrap_or_else(|| std::ffi::OsString::from(fallback));
     expand_home(directory).join(file_name)
 }
 
@@ -883,6 +886,126 @@ mod tests {
                 PathBuf::from(&home).join("run/infer.sock")
             );
         }
+    }
+
+    #[test]
+    fn 套接字路径的波浪号与尾部斜杠边界() {
+        // 尾部斜杠的 base 是目录，用 fallback 文件名。
+        assert_eq!(
+            socket_path("/run/iris/", "/tmp/iris", "infer.sock"),
+            PathBuf::from("/tmp/iris/infer.sock")
+        );
+        // 目录尾部斜杠由 join 归一化。
+        assert_eq!(
+            socket_path("/run/iris/infer.sock", "/tmp/iris/", "infer.sock"),
+            PathBuf::from("/tmp/iris/infer.sock")
+        );
+        // 两侧空白裁掉。
+        assert_eq!(
+            socket_path("  /run/iris/infer.sock  ", " /tmp/iris ", "infer.sock"),
+            PathBuf::from("/tmp/iris/infer.sock")
+        );
+        // 空 base 与空目录：得到空路径（调用方先判过 base 非空）。
+        assert_eq!(socket_path("   ", "", "infer.sock"), PathBuf::from(""));
+
+        let home = std::env::var("HOME").unwrap_or_default();
+        if !home.is_empty() {
+            // 只 base 带 ~，directory 为空时原样展开。
+            assert_eq!(
+                socket_path("~/infer.sock", "", "infer.sock"),
+                PathBuf::from(&home).join("infer.sock")
+            );
+            // base 以 / 结尾时用 fallback；directory 的 ~ 也展开。
+            assert_eq!(
+                socket_path("~/run/", "~/sockets", "boxes.sock"),
+                PathBuf::from(&home).join("sockets/boxes.sock")
+            );
+            // 空 base + 非空 directory 同样用 fallback。
+            assert_eq!(
+                socket_path("", "~/sockets", "boxes.sock"),
+                PathBuf::from(&home).join("sockets/boxes.sock")
+            );
+        }
+    }
+
+    #[test]
+    fn 装_json_的环境变量纯空白视为没设() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+        unsafe {
+            std::env::set_var("IRIS_TEST__JSON_SPACE", "  \t\n ");
+            std::env::set_var("IRIS_TEST__JSON_EMPTY", "");
+        }
+        let space: Option<Vec<Provider>> = env_json("IRIS_TEST__JSON_SPACE").unwrap();
+        let empty: Option<Vec<Provider>> = env_json("IRIS_TEST__JSON_EMPTY").unwrap();
+        let missing: Option<Vec<Provider>> = env_json("IRIS_TEST__JSON_UNSET").unwrap();
+        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+        unsafe {
+            std::env::remove_var("IRIS_TEST__JSON_SPACE");
+            std::env::remove_var("IRIS_TEST__JSON_EMPTY");
+        }
+        assert!(space.is_none(), "纯空白应视为没设");
+        assert!(empty.is_none(), "空串应视为没设");
+        assert!(missing.is_none(), "没设也是 None");
+    }
+
+    #[test]
+    fn 裸凭据名字依赖凭证目录并可缺失() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let saved_dir = std::env::var_os("CREDENTIALS_DIRECTORY");
+
+        assert_eq!(read_credential_spec(""), None);
+        assert_eq!(read_credential_spec("   "), None);
+
+        // 裸名字在凭证目录缺失或为空时返回 None。
+        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+        unsafe {
+            std::env::remove_var("CREDENTIALS_DIRECTORY");
+        }
+        assert_eq!(read_credential_spec("bare-name"), None);
+        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+        unsafe {
+            std::env::set_var("CREDENTIALS_DIRECTORY", "");
+        }
+        assert_eq!(
+            read_credential_spec("bare-name"),
+            None,
+            "空凭证目录等同于没有"
+        );
+
+        // 目录存在时按名字找文件。
+        let dir = temp_file("cred-spec-dir");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("bare-name"), "  bare-key  \n").unwrap();
+        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+        unsafe {
+            std::env::set_var("CREDENTIALS_DIRECTORY", &dir);
+        }
+        assert_eq!(
+            read_credential_spec(" bare-name "),
+            Some("bare-key".to_string())
+        );
+        assert_eq!(read_credential_spec("missing"), None, "目录里没有该名字");
+
+        // 带路径分隔符按路径读，不查凭证目录。
+        let path_file = temp_file("cred-spec-file");
+        std::fs::write(&path_file, "path-key\n").unwrap();
+        assert_eq!(
+            read_credential_spec(&path_file.display().to_string()),
+            Some("path-key".to_string())
+        );
+
+        // 恢复环境并清理。
+        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+        unsafe {
+            match saved_dir {
+                Some(value) => std::env::set_var("CREDENTIALS_DIRECTORY", value),
+                None => std::env::remove_var("CREDENTIALS_DIRECTORY"),
+            }
+        }
+        let _ = std::fs::remove_file(&path_file);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

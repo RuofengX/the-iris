@@ -343,4 +343,78 @@ mod tests {
         assert_eq!(results[0].content.len(), 2);
         let _ = std::fs::remove_file(&path);
     }
+
+    /// 两个写入者先后基于同一份旧读取保存：后写的一方被 rig-memory 拒绝，
+    /// 不静默覆盖先写的。
+    #[tokio::test]
+    async fn 并发写冲突报_changed() {
+        let path = temp_db("conflict");
+        let _ = std::fs::remove_file(&path);
+        let left = SessionStore::open(&path).await.unwrap();
+        let right = SessionStore::open(&path).await.unwrap();
+
+        let base = Context::from_messages([Message::user("一")]).await;
+        left.save("chat", &base).await.unwrap();
+
+        // 另一个写入者读到同一份日志后，这边先追加一条。
+        let mut stale = load_async(&right.inner, "chat").await.unwrap();
+        let mut fresh = base.clone();
+        fresh.push(Message::assistant("二")).await;
+        left.save("chat", &fresh).await.unwrap();
+
+        // 基于旧读取的保存被拒绝。
+        stale.extend([Message::user("别处的三")]);
+        let error = save_async(&right.inner, "chat", &mut stale)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, SessionError::Changed { ref log } if log == "chat"),
+            "实际: {error:?}"
+        );
+        assert_eq!(
+            left.load("chat").await.unwrap(),
+            fresh,
+            "先写的内容不能被覆盖"
+        );
+
+        // 两个写入者都从空日志开始：后写的一方也报冲突。
+        let mut newcomer = load_async(&right.inner, "fresh").await.unwrap();
+        left.save("fresh", &base).await.unwrap();
+        newcomer.extend([Message::user("另一个人")]);
+        let error = save_async(&right.inner, "fresh", &mut newcomer)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, SessionError::Changed { ref log } if log == "fresh"),
+            "实际: {error:?}"
+        );
+        assert_eq!(left.load("fresh").await.unwrap(), base);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 非法会话名（空名、带 `/`、`.`/`..`）被 rig-memory 拒绝。
+    #[tokio::test]
+    async fn 非法会话名被拒() {
+        let path = temp_db("bad-name");
+        let _ = std::fs::remove_file(&path);
+        let store = SessionStore::open(&path).await.unwrap();
+        let context = Context::from_messages([Message::user("你好")]).await;
+        let invalid_input = |error: &StoreError| {
+            matches!(
+                error,
+                StoreError::Session(SessionError::Io(io_error))
+                    if io_error.kind() == std::io::ErrorKind::InvalidInput
+            )
+        };
+        for name in ["", "a/b", "../up", ".", ".."] {
+            let saved = store.save(name, &context).await.unwrap_err();
+            assert!(invalid_input(&saved), "保存 {name:?} 应被拒: {saved:?}");
+            let loaded = store.load(name).await.unwrap_err();
+            assert!(invalid_input(&loaded), "加载 {name:?} 应被拒: {loaded:?}");
+        }
+        // 正常名字照常能存。
+        store.save("chat", &context).await.unwrap();
+        assert_eq!(store.load("chat").await.unwrap(), context);
+        let _ = std::fs::remove_file(&path);
+    }
 }

@@ -14,6 +14,10 @@
 //! - 每个端点一套 `StreamableHttpService` 与 `LocalSessionManager`，会话与
 //!   HTTP 协议全部复用上游 `rmcp` 与 `axum`；这里只保留 skill 的三套工具面
 //!   与端点命名（`.write`、`.dangerous`）。
+//!
+//! SEP-2640 的 `skills/list`、`resources/list` 与 `resources/directory/read` 都
+//! 按配置的 `page_size` 分页，游标是偏移量字符串：非数字游标是 `-32602`
+//! （invalid params），越过末尾的游标返回空页与空 `next_cursor`。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

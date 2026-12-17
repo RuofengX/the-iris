@@ -8,6 +8,9 @@
 //! 租户既是命名空间也是授权边界：守护进程每个请求都按连接方的 Unix peer
 //! credentials（`SO_PEERCRED` 的 uid）校验能不能访问路径里的租户。默认只允许
 //! 守护进程自身的 uid；跨 UID 接入要把对端 uid 写进 `[tenants.<id>] uids = [...]`。
+//!
+//! 本地缺镜像时可先用 `IRIS_BOXES__IMAGE_ARCHIVE` 指向的 docker-archive tar
+//! 导入（不访问网络），归档不可用且允许时才拉取，默认行为保持不自动拉取。
 
 pub mod backend;
 pub mod config;

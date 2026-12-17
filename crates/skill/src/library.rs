@@ -733,6 +733,18 @@ impl Library {
         Ok((root, root_path, skill_dir))
     }
 
+    /// 技能所属根、根序号与重扫该技能用的优先级。
+    fn root_rank(&self, skill: &SkillRecord) -> Result<(usize, Root, usize), ToolError> {
+        let (root_index, root) = self
+            .inner
+            .config
+            .root(&skill.root_alias)
+            .map(|(index, root)| (index, root.clone()))
+            .ok_or_else(|| ToolError::new("unknown_root", "根配置不存在"))?;
+        let rank = scanner::root_priority_rank(&root, root_index, self.inner.config.roots.len());
+        Ok((root_index, root, rank))
+    }
+
     async fn reindex_record(
         &self,
         root: Root,
@@ -846,12 +858,7 @@ impl Library {
                         format!("创建可写根 {} 失败：{error}", root_path.display()),
                     )
                 })?;
-                let root_fd = safe_fs::open_root(&root_path).map_err(|error| {
-                    ToolError::new(
-                        "io_error",
-                        format!("无法解析可写根 {}：{error}", root_path.display()),
-                    )
-                })?;
+                let root_fd = open_root_for_tool(&root_path)?;
                 match safe_fs::stat_named_nofollow(&root_fd, &name_for_dir) {
                     Ok(_) => {
                         return Err(ToolError::new(
@@ -975,24 +982,8 @@ impl Library {
             .to_string();
 
         tokio::task::spawn_blocking(move || -> Result<(), ToolError> {
-            let root_fd = safe_fs::open_root(&root_path).map_err(|error| {
-                ToolError::new(
-                    "io_error",
-                    format!("无法解析可写根 {}：{error}", root_path.display()),
-                )
-            })?;
-            let dir_fd =
-                open_skill_dir_nofollow(&root_fd, &dir_rel).map_err(|error| match error {
-                    SafeError::Symlink => ToolError::new(
-                        "symlink_not_allowed",
-                        format!("技能目录 {dir_rel} 是 symlink，拒绝写入"),
-                    ),
-                    SafeError::Escape => ToolError::new(
-                        "symlink_escape",
-                        format!("技能目录 {dir_rel} 超出可写根范围，拒绝写入"),
-                    ),
-                    other => ToolError::new("not_found", format!("无法解析技能目录：{other}")),
-                })?;
+            let root_fd = open_root_for_tool(&root_path)?;
+            let dir_fd = open_skill_dir_for_change(&root_fd, &dir_rel, "写入")?;
             let mut file =
                 safe_fs::open_file_nofollow(&dir_fd, SKILL_MD).map_err(|error| match error {
                     SafeError::Symlink => {
@@ -1074,13 +1065,7 @@ impl Library {
         .await
         .map_err(|error| ToolError::new("internal_error", format!("写入任务失败：{error}")))??;
 
-        let (root_index, root) = self
-            .inner
-            .config
-            .root(&skill.root_alias)
-            .map(|(index, root)| (index, root.clone()))
-            .ok_or_else(|| ToolError::new("unknown_root", "根配置不存在"))?;
-        let rank = scanner::root_priority_rank(&root, root_index, self.inner.config.roots.len());
+        let (root_index, root, rank) = self.root_rank(&skill)?;
         self.reindex_record(root, root_index, rank, &skill, skill_dir_path)
             .await
     }
@@ -1116,24 +1101,8 @@ impl Library {
         let size = content.len() as u64;
         let expected = args.expected_digest.clone();
         let new_digest = tokio::task::spawn_blocking(move || -> Result<String, ToolError> {
-            let root_fd = safe_fs::open_root(&root_path).map_err(|error| {
-                ToolError::new(
-                    "io_error",
-                    format!("无法解析可写根 {}：{error}", root_path.display()),
-                )
-            })?;
-            let dir_fd =
-                open_skill_dir_nofollow(&root_fd, &dir_rel).map_err(|error| match error {
-                    SafeError::Symlink => ToolError::new(
-                        "symlink_not_allowed",
-                        format!("技能目录 {dir_rel} 是 symlink，拒绝写入"),
-                    ),
-                    SafeError::Escape => ToolError::new(
-                        "symlink_escape",
-                        format!("技能目录 {dir_rel} 超出可写根范围，拒绝写入"),
-                    ),
-                    other => ToolError::new("not_found", format!("无法解析技能目录：{other}")),
-                })?;
+            let root_fd = open_root_for_tool(&root_path)?;
+            let dir_fd = open_skill_dir_for_change(&root_fd, &dir_rel, "写入")?;
             let parts: Vec<&str> = rel_for_task.split('/').collect();
             let mut current = dir_fd;
             for (index, part) in parts.iter().enumerate() {
@@ -1224,13 +1193,7 @@ impl Library {
         .await
         .map_err(|error| ToolError::new("internal_error", format!("写入任务失败：{error}")))??;
 
-        let (root_index, root) = self
-            .inner
-            .config
-            .root(&skill.root_alias)
-            .map(|(index, root)| (index, root.clone()))
-            .ok_or_else(|| ToolError::new("unknown_root", "根配置不存在"))?;
-        let rank = scanner::root_priority_rank(&root, root_index, self.inner.config.roots.len());
+        let (root_index, root, rank) = self.root_rank(&skill)?;
         let record = self
             .reindex_record(root, root_index, rank, &skill, skill_dir_path)
             .await?;
@@ -1261,26 +1224,8 @@ impl Library {
         }
         let dir_rel_for_task = dir_rel.clone();
         tokio::task::spawn_blocking(move || -> Result<(), ToolError> {
-            let root_fd = safe_fs::open_root(&root_path).map_err(|error| {
-                ToolError::new(
-                    "io_error",
-                    format!("无法解析可写根 {}：{error}", root_path.display()),
-                )
-            })?;
-            let dir_fd =
-                open_skill_dir_nofollow(&root_fd, &dir_rel_for_task).map_err(
-                    |error| match error {
-                        SafeError::Symlink => ToolError::new(
-                            "symlink_not_allowed",
-                            format!("技能目录 {dir_rel_for_task} 是 symlink，拒绝删除"),
-                        ),
-                        SafeError::Escape => ToolError::new(
-                            "symlink_escape",
-                            format!("技能目录 {dir_rel_for_task} 超出可写根范围，拒绝删除"),
-                        ),
-                        other => ToolError::new("not_found", format!("无法解析技能目录：{other}")),
-                    },
-                )?;
+            let root_fd = open_root_for_tool(&root_path)?;
+            let dir_fd = open_skill_dir_for_change(&root_fd, &dir_rel_for_task, "删除")?;
             let mut file =
                 safe_fs::open_file_read(&dir_fd, SKILL_MD).map_err(|error| match error {
                     SafeError::NotFound => {
@@ -1350,6 +1295,37 @@ fn open_skill_dir_nofollow(root: &OwnedFd, dir_rel: &str) -> Result<OwnedFd, Saf
         current = safe_fs::open_child_dir(&current, part)?;
     }
     Ok(current)
+}
+
+/// 打开可信根目录的 FD；打不开就是可写根不可用。
+fn open_root_for_tool(root_path: &Path) -> Result<OwnedFd, ToolError> {
+    safe_fs::open_root(root_path).map_err(|error| {
+        ToolError::new(
+            "io_error",
+            format!("无法解析可写根 {}：{error}", root_path.display()),
+        )
+    })
+}
+
+/// 改技能内容前打开技能目录 FD：symlink 与越界分别映射成对应错误。
+///
+/// `action` 只用来拼文案（「写入」或「删除」），判断与映射规则三个写工具一致。
+fn open_skill_dir_for_change(
+    root: &OwnedFd,
+    dir_rel: &str,
+    action: &str,
+) -> Result<OwnedFd, ToolError> {
+    open_skill_dir_nofollow(root, dir_rel).map_err(|error| match error {
+        SafeError::Symlink => ToolError::new(
+            "symlink_not_allowed",
+            format!("技能目录 {dir_rel} 是 symlink，拒绝{action}"),
+        ),
+        SafeError::Escape => ToolError::new(
+            "symlink_escape",
+            format!("技能目录 {dir_rel} 超出可写根范围，拒绝{action}"),
+        ),
+        other => ToolError::new("not_found", format!("无法解析技能目录：{other}")),
+    })
 }
 
 /// 在已打开连接上按 uri 或 name 解析技能；重名时返回候选列表。

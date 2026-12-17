@@ -68,6 +68,10 @@ systemctl --user enable --now podman.socket
 # 预先准备镜像（默认不自动拉取）
 podman pull docker.io/library/debian:12-slim
 
+# 或者：把镜像存成归档烘进镜像/本地文件，运行时无需访问网络
+podman save -o ~/.agents/boxes-image.tar docker.io/library/debian:12-slim
+IRIS_BOXES__IMAGE_ARCHIVE=~/.agents/boxes-image.tar boxes serve
+
 # 启动守护进程
 boxes serve
 
@@ -89,6 +93,7 @@ boxes）还要在 `IRIS_BOXES__TENANTS` 里写出对端 uid，否则连接会被
 | `IRIS_BOXES__PODMAN_TIMEOUT_SECS` | bollard 请求（含连接）超时，秒；`0` 表示不限 | `0` |
 | `IRIS_BOXES__IMAGE` | 租户容器镜像 | `docker.io/library/debian:12-slim` |
 | `IRIS_BOXES__ALLOW_IMAGE_PULL` | 本地缺镜像时是否自动拉取 | `false` |
+| `IRIS_BOXES__IMAGE_ARCHIVE` | 自带镜像归档（docker-archive tar，如 `podman save` 产出）路径，`~` 展开；空表示不用归档 | 空 |
 | `IRIS_BOXES__WORKSPACE_ROOT` | 租户工作目录根（挂到 `/workspace`） | `~/.agents/boxes/workspaces` |
 | `IRIS_BOXES__IDLE_TTL_SECS` | 空闲多久后回收容器（秒） | `1800` |
 | `IRIS_BOXES__REAPER_INTERVAL_SECS` | 清理任务运行间隔（秒） | `60` |
@@ -125,8 +130,29 @@ boxes serve
   时需换成带 coreutils 的镜像。
 - 默认镜像 `docker.io/library/debian:12-slim` 满足以上要求；`almalinux:10-minimal`
   等也可配置，但需自行确认镜像内命令。
-- 默认 `allow_image_pull = false`：本地缺少镜像时报错并提示先 `podman pull`，
-  避免守护进程静默访问网络。设为 `true` 才允许按需拉取。
+- 默认 `allow_image_pull = false`：本地缺少镜像时报错并提示先 `podman load` /
+  预载镜像、配置 `IRIS_BOXES__IMAGE_ARCHIVE` 或允许拉取，避免守护进程静默
+  访问网络。设为 `true` 才允许按需拉取。
+
+### 自带镜像归档（不访问网络）
+
+`IRIS_BOXES__IMAGE_ARCHIVE` 指向一个 docker-archive tar（例如 `podman save`
+产出），适合把沙箱镜像烘进镜像或本地文件。运行时镜像获取顺序固定为：
+
+1. 本地已有镜像（`inspect_image`）→ 直接用，不导入也不拉取；
+2. 本地没有、归档非空且文件存在 → 用 bollard 的 `import_image` 把归档以流
+   的形式上传到 Podman 的 `/images/load`（`tokio::fs::File` + `ReaderStream`
+   逐块发送，不把整份归档读进内存），完成后 `inspect_image` 确认目标镜像真的
+   在本地，全程不访问网络；
+3. 归档未配置或文件不存在 → 才回退到现有的 `allow_image_pull` 拉取逻辑；
+4. 都不行 → 报错，文案同时提示 `podman load`/预载镜像、配置
+   `IRIS_BOXES__IMAGE_ARCHIVE` 与 `allow_image_pull = true`。
+
+归档存在但导入失败（文件损坏、不是 tar、归档里没有目标镜像）直接报错，
+**不静默回退拉取**（即使 `allow_image_pull = true`）：配了归档就是明确要求
+不访问网络，导入失败应暴露出来。默认 `image_archive` 为空时行为与之前完全
+一致。导入请求的超时与取消沿用 `podman_timeout_secs` 的 client 超时与任务
+取消（与其它 Podman 请求一致）。
 
 ## 容器规格与安全默认
 
@@ -282,7 +308,11 @@ fs 工具直接操作该宿主目录，而不是走 Podman archive API（避免 
 cargo test -p boxes
 ```
 
-覆盖：租户校验（含 64 字符长度上限）、配置解析与环境变量覆盖、容器规格安全默认
+覆盖：租户校验（含 64 字符长度上限）、配置解析与环境变量覆盖（含
+`IRIS_BOXES__IMAGE_ARCHIVE` 与 `~` 展开）、镜像获取决策顺序（本地已有不导入
+不拉取、缺镜像时归档存在则只导入不拉取、归档不存在且允许拉取时回退拉取、
+归档不存在且不允许拉取时报明确错误、归档导入失败不静默回退拉取）、
+容器规格安全默认
 （纯函数检查创建 body）、容器生命周期（懒创建、复用、同一租户并发 `ensure_ready`
 只创建一次容器、TTL 回收、活跃 exec 保护、外部停止/删除后恢复、快路径标签校验、
 回收失败重试与状态保留、孤儿对账与非管理容器保护、对账单个删除失败继续启动、
@@ -335,6 +365,9 @@ cargo test -p boxes -- --nocapture
   `ExecInspectResponse` 等上游 exec/create/inspect/list/remove 类型；不为 mock 另造
   同名请求/输出/状态类型，只在 `StartExecResults` 外配一个 `ExecHandle` 带上 exec id
   （查退出码要用）。mock 后端也是同一套 bollard 类型的内存实现。
+  镜像归档导入直接用 bollard 的 `import_image`（`POST /images/load`）与
+  `body_try_stream`，归档文件用 `tokio_util::io::ReaderStream` 流式送入（复用
+  workspace 已有的 `tokio-util` 依赖，不新引 crate）。
 - 文件与路径安全：复用 `core::safe_fs` 的 `openat2` 路径校验、`open_file_*`、
   `stat`、`write_atomic_at` 与 `remove`；`rustix` 只用于 boxes 内的原子替换临时
   文件/`renameat` 与测试。
@@ -356,7 +389,9 @@ cargo test -p boxes -- --nocapture
    fs 与进程，彼此不隔离。租户默认归属运行 `boxes serve` 的用户（按 uid 授权），
    租户应代表用户、会话还是 agent 仍待确认。
 3. **镜像与软件清单**：默认 `debian:12-slim`；`almalinux:10-minimal` 等需确认
-   `/bin/sh`、`sleep infinity` 与 `setsid` 是否可用。镜像更新时需预载或允许拉取。
+   `/bin/sh`、`sleep infinity` 与 `setsid` 是否可用。镜像更新时需预载、换归档
+   （`IRIS_BOXES__IMAGE_ARCHIVE`）或允许拉取。归档导入后只在本地缺镜像时触发，
+   已有同规格容器可能仍用旧镜像，换镜像需配合镜像名变更或重建容器。
 4. **网络策略**：默认完全断网；可配置单个受控网络名，但没有 per-tenant 网络
   allowlist/代理，也没有密钥注入机制。默认断网与受控出网策略待确认。
 5. **cgroups 委托**：容器不设资源配额（不写 `memory`/`nano_cpus`/`pids_limit`/
@@ -381,11 +416,14 @@ cargo test -p boxes -- --nocapture
    清理容器，内存中的会话表丢失。
 10. **Podman API 兼容性**：默认单测只用内存 mock 与真实临时目录/UDS，不依赖 Podman。
     真实 Podman 集成测试共三处（`crates/boxes/tests/podman.rs`、`backend/podman.rs`
-    与 `mcp.rs`），统一由 `IRIS_BOXES_TEST_PODMAN=1` 门控，没设时直接跳过；exec 流、
-    `userns=keep-id`、网络模式、启动后 inspect 确认 running、先 `ensure_image` 再删
-    旧容器等路径只有真实环境能端到端验证，需在目标 Podman/bootc 上运行
-    （`IRIS_BOXES_TEST_PODMAN_SOCKET`、`IRIS_BOXES_TEST_IMAGE`、
-    `IRIS_BOXES_TEST_ALLOW_PULL` 可覆盖套接字、镜像与拉取）。
+   与 `mcp.rs`）统一由 `IRIS_BOXES_TEST_PODMAN=1` 门控，没设时直接跳过；exec 流、
+   `userns=keep-id`、网络模式、启动后 inspect 确认 running、先 `ensure_image` 再删
+   旧容器等路径只有真实环境能端到端验证，需在目标 Podman/bootc 上运行
+   （`IRIS_BOXES_TEST_PODMAN_SOCKET`、`IRIS_BOXES_TEST_IMAGE`、
+   `IRIS_BOXES_TEST_ALLOW_PULL` 可覆盖套接字、镜像与拉取）。
+   镜像归档导入的真实 `/images/load` 流式上传细节（tar 格式、Podman 对
+   `import_image` 的响应流）同样只有真实 Podman 能验证；默认单测用 mock 只覆盖
+   决策顺序、错误文案、导入调用记录与失败不回退拉取。
 11. **传输与鉴权**：只提供本地 Unix 套接字（权限固定 0660，不可配置；可用
     `IRIS_BOXES__SOCKET_DIR` 换目录以便跨 UID 接入）上的 Streamable HTTP MCP，
     没有 TCP 监听、多用户鉴权或 OAuth；租户绑定走 URL 路径，不是外部公开协议。跨

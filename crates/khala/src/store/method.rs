@@ -4,6 +4,10 @@
 //! 环境/工具要求、来源运行、使用统计，以及带契约的节点（`does`/`returns`/`check`/
 //! `op`/`resolve_when`）与边。它与运行图分开存放、分开建表，不把一次运行的
 //! 运行态污染模板。
+//!
+//! 检索（[`MethodStore::search`]）先按状态、标签与节点 `op` 过滤，关键词再不分
+//! 大小写匹配名称、意图、标签与节点契约的 `does`；库里的 `source_runs` 存原值，
+//! 图 id 的遮蔽只在读端点的 `get_method` 输出上做。
 
 use std::collections::HashSet;
 use std::path::Path;

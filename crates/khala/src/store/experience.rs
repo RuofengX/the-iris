@@ -8,7 +8,9 @@
 //! `corroboration_count`/`refutation_count` 由追加式验证累加。
 //!
 //! 检索用 FTS5（自带 trigram 不适用时的 CJK bigram 展开，索引与查询同一套展开
-//! 规则），再按相关性、置信度、时效与反驳数评分排序。
+//! 规则），再按相关性、置信度、时效与反驳数评分排序。顺序是：FTS 候选 →
+//! `scope`/`tags` 过滤 → 评分排序 → `limit` 截断（`limit=0` 返回空列表，不传
+//! `limit` 不截断）；返回的经验累加 `retrieval_count`。
 
 use std::path::Path;
 

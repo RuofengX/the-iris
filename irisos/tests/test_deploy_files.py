@@ -91,6 +91,36 @@ class DeployFilesTests(unittest.TestCase):
         base_install = text.split("dnf -y install", 1)[1].split("&& dnf clean all", 1)[0]
         self.assertNotIn("patchelf", base_install)
 
+    def test_自带沙箱镜像_归档与接线(self) -> None:
+        # 构建期烘焙归档：Containerfile COPY 的路径必须与 build.sh 产出的一致。
+        containerfile = read(IRISOS / "Containerfile")
+        self.assertIn(
+            "COPY dist/boxes-image.tar /usr/share/iris/boxes/sandbox-image.tar",
+            containerfile,
+        )
+        service = read(IRISOS / "systemd" / "user" / "iris-boxes.service")
+        self.assertIn(
+            "Environment=IRIS_BOXES__IMAGE=quay.io/fedora/fedora-minimal:42", service
+        )
+        self.assertIn(
+            "Environment=IRIS_BOXES__IMAGE_ARCHIVE="
+            "/usr/share/iris/boxes/sandbox-image.tar",
+            service,
+        )
+        build = read(
+            ROOT / ".agents" / "skills" / "irisos-build" / "scripts" / "build.sh"
+        )
+        self.assertIn("boxes-image.tar", build)
+        self.assertIn("IRISOS_SKIP_SANDBOX_IMAGE", build)
+        self.assertIn("IRISOS_SANDBOX_IMAGE", build)
+        self.assertIn("quay.io/fedora/fedora-minimal:42", build)
+        self.assertRegex(build, r"sha256:[0-9a-f]{64}")
+        example = read(ROOT / "irisos.example.toml")
+        self.assertIn('image = "quay.io/fedora/fedora-minimal:42"', example)
+        self.assertIn(
+            'image_archive = "/usr/share/iris/boxes/sandbox-image.tar"', example
+        )
+
     def test_flake_代理与工具(self) -> None:
         text = read(ROOT / "flake.nix")
         self.assertNotIn("export http_proxy=http://127.0.0.1:7890", text)

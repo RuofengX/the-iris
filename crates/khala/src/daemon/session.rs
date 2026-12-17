@@ -52,6 +52,20 @@ pub struct StepReport {
     pub rev: u64,
 }
 
+impl StepReport {
+    /// 用本轮报告与返回时的图版本拼出结果。
+    fn from_report(report: Report, rev: u64) -> Self {
+        Self {
+            started: report.started,
+            done: report.done,
+            failed: report.failed,
+            cancelled: report.cancelled,
+            usage: report.usage,
+            rev,
+        }
+    }
+}
+
 /// 发给图会话任务的请求。
 enum GraphRequest {
     Write {
@@ -237,14 +251,7 @@ async fn session_loop(
         if state.in_flight == 0
             && let Some(step) = state.step.take()
         {
-            let report = StepReport {
-                started: step.report.started,
-                done: step.report.done,
-                failed: step.report.failed,
-                cancelled: step.report.cancelled,
-                usage: step.report.usage,
-                rev: executor.graph().rev,
-            };
+            let report = StepReport::from_report(step.report, executor.graph().rev);
             let _ = step.reply.send(Ok(report));
         }
 
@@ -374,14 +381,7 @@ async fn handle_request(
                 ..Report::default()
             };
             if state.in_flight == 0 {
-                let result = StepReport {
-                    started: report.started,
-                    done: report.done,
-                    failed: report.failed,
-                    cancelled: report.cancelled,
-                    usage: report.usage,
-                    rev: executor.graph().rev,
-                };
+                let result = StepReport::from_report(report, executor.graph().rev);
                 let _ = reply.send(Ok(result));
             } else {
                 state.step = Some(StepState { reply, report });

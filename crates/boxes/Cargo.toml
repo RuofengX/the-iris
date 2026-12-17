@@ -21,6 +21,8 @@ schemars.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+# 镜像归档导入时把文件流喂给 bollard（ReaderStream 逐块读，不整份进内存）。
+tokio-util = { workspace = true, features = ["io"] }
 
 [dev-dependencies]
 # 测试用原始 HTTP 请求验证状态码与请求体上限。

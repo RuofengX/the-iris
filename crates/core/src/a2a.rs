@@ -186,9 +186,12 @@ pub async fn client_from_card(
 
 /// 构造走 Unix 域套接字的 reqwest 客户端。
 ///
-/// 请求 URL 的 host 与端口被忽略，只按路径在套接字上发 HTTP。
+/// 请求 URL 的 host 与端口被忽略，只按路径在套接字上发 HTTP。和 MCP 的 HTTP
+/// 客户端一样**不跟随重定向**：直接拿 3xx 响应，不把请求（连同鉴权头）转到别的
+/// 路径或主机去重试。
 pub fn unix_socket_client(socket: impl AsRef<Path>) -> Result<reqwest::Client, A2AError> {
     reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .unix_socket(socket.as_ref())
         .build()
         .map_err(|error| A2AError::internal(format!("构造 UDS HTTP 客户端失败：{error}")))
@@ -703,8 +706,25 @@ fn reply_from_parts<'a>(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use ::a2a::{
+        AgentCapabilities, AgentInterface, Role, TRANSPORT_PROTOCOL_JSONRPC, Task,
+        TaskArtifactUpdateEvent, TaskStatus, TaskStatusUpdateEvent,
+    };
+    use a2a_server::agent_card::agent_card_router;
+    use a2a_server::jsonrpc::jsonrpc_router;
+    use a2a_server::{
+        AgentExecutor, DefaultRequestHandler, ExecutorContext, InMemoryTaskStore, StaticAgentCard,
+    };
+    use futures::stream::BoxStream;
+    use serde_json::json;
+    use tokio::sync::mpsc;
+    use tokio::task::JoinHandle;
+
     use super::*;
-    use ::a2a::{Artifact, Part, TaskState};
 
     fn artifact(id: &str, parts: Vec<Part>) -> Artifact {
         Artifact {
@@ -715,6 +735,73 @@ mod tests {
             metadata: None,
             extensions: None,
         }
+    }
+
+    fn task_event(
+        task_id: &str,
+        context_id: &str,
+        state: TaskState,
+        message: Option<&str>,
+        artifacts: Option<Vec<Artifact>>,
+    ) -> StreamResponse {
+        StreamResponse::Task(Task {
+            id: task_id.to_string(),
+            context_id: context_id.to_string(),
+            status: TaskStatus {
+                state,
+                message: message.map(|text| Message::new(Role::Agent, vec![Part::text(text)])),
+                timestamp: None,
+            },
+            artifacts,
+            history: None,
+            metadata: None,
+        })
+    }
+
+    fn status_event(
+        task_id: &str,
+        context_id: &str,
+        state: TaskState,
+        text: Option<&str>,
+    ) -> StreamResponse {
+        StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
+            task_id: task_id.to_string(),
+            context_id: context_id.to_string(),
+            status: TaskStatus {
+                state,
+                message: text.map(|text| Message::new(Role::Agent, vec![Part::text(text)])),
+                timestamp: None,
+            },
+            metadata: None,
+        })
+    }
+
+    fn artifact_event(
+        task_id: &str,
+        context_id: &str,
+        artifact_id: &str,
+        parts: Vec<Part>,
+        append: bool,
+    ) -> StreamResponse {
+        StreamResponse::ArtifactUpdate(TaskArtifactUpdateEvent {
+            task_id: task_id.to_string(),
+            context_id: context_id.to_string(),
+            artifact: artifact(artifact_id, parts),
+            append: Some(append),
+            last_chunk: Some(true),
+            metadata: None,
+        })
+    }
+
+    fn message_event(
+        text: &str,
+        task_id: Option<&str>,
+        context_id: Option<&str>,
+    ) -> StreamResponse {
+        let mut message = Message::new(Role::Agent, vec![Part::text(text)]);
+        message.task_id = task_id.map(str::to_string);
+        message.context_id = context_id.map(str::to_string);
+        StreamResponse::Message(message)
     }
 
     #[test]
@@ -738,6 +825,76 @@ mod tests {
     }
 
     #[test]
+    fn append_为假替换同_id_的_artifact() {
+        let mut artifacts = Vec::new();
+        merge_artifact(
+            &mut artifacts,
+            artifact(
+                "response",
+                vec![Part::text("旧"), Part::data(json!({"v": 1}))],
+            ),
+            false,
+        );
+        merge_artifact(
+            &mut artifacts,
+            artifact("response", vec![Part::text("新")]),
+            false,
+        );
+        assert_eq!(artifacts.len(), 1);
+        assert_eq!(artifacts[0].parts.len(), 1, "append=false 整份替换");
+        assert_eq!(
+            artifacts[0].parts[0].content,
+            PartContent::Text("新".to_string())
+        );
+        // 不同 id 是新 artifact，追加在后面，顺序保持。
+        merge_artifact(
+            &mut artifacts,
+            artifact("notes", vec![Part::text("附注")]),
+            false,
+        );
+        assert_eq!(artifacts.len(), 2);
+        assert_eq!(artifacts[1].artifact_id, "notes");
+    }
+
+    #[test]
+    fn append_为真按部件合并文本并追加其它部件() {
+        let mut artifacts = Vec::new();
+        merge_artifact(
+            &mut artifacts,
+            artifact("response", vec![Part::text("a")]),
+            false,
+        );
+        merge_artifact(
+            &mut artifacts,
+            artifact(
+                "response",
+                vec![Part::text("b"), Part::data(json!({"n": 1}))],
+            ),
+            true,
+        );
+        assert_eq!(artifacts[0].parts.len(), 2);
+        assert_eq!(
+            artifacts[0].parts[0].content,
+            PartContent::Text("ab".to_string())
+        );
+        assert_eq!(
+            artifacts[0].parts[1].content,
+            PartContent::Data(json!({"n": 1}))
+        );
+        // 上一个部件不是文本时新文本另起部件，同批后面的文本再续到它上面。
+        merge_artifact(
+            &mut artifacts,
+            artifact("response", vec![Part::text("c"), Part::text("d")]),
+            true,
+        );
+        assert_eq!(artifacts[0].parts.len(), 3);
+        assert_eq!(
+            artifacts[0].parts[2].content,
+            PartContent::Text("cd".to_string())
+        );
+    }
+
+    #[test]
     fn reasoning_artifact_不算答案正文() {
         use crate::protocol::ARTIFACT_RESPONSE;
 
@@ -755,6 +912,340 @@ mod tests {
         assert_eq!(reply.reasoning, "想一下");
         assert_eq!(reply.context_id.as_deref(), Some("ctx"));
         assert_eq!(reply.task_id.as_deref(), Some("task"));
+    }
+
+    #[test]
+    fn 工作状态进度拼接并作为兜底答复() {
+        let mut assembly = Assembly::default();
+        assembly.apply(&status_event("t", "c", TaskState::Working, Some("先想")));
+        assembly.apply(&status_event("t", "c", TaskState::Working, Some("再答")));
+        assembly.apply(&task_event(
+            "t",
+            "c",
+            TaskState::Submitted,
+            Some("补充"),
+            None,
+        ));
+        assert!(!assembly.settled());
+        let reply = assembly.current();
+        assert_eq!(reply.text(), "先想再答补充");
+        assert_eq!(reply.state, Some(TaskState::Submitted));
+        assert_eq!(reply.task_id.as_deref(), Some("t"));
+        assert_eq!(reply.context_id.as_deref(), Some("c"));
+    }
+
+    #[test]
+    fn 非工作状态消息优先于进度() {
+        let mut assembly = Assembly::default();
+        assembly.apply(&status_event(
+            "t",
+            "c",
+            TaskState::Working,
+            Some("干到一半"),
+        ));
+        assembly.apply(&status_event("t", "c", TaskState::Failed, Some("远端拒绝")));
+        assert!(assembly.settled(), "失败是终态，可以收尾");
+        let reply = assembly.current();
+        assert_eq!(reply.text(), "远端拒绝");
+        assert_eq!(reply.state, Some(TaskState::Failed));
+
+        // 需要输入也收尾，但不算终态；状态消息同样优先于进度。
+        let mut pending = Assembly::default();
+        pending.apply(&status_event("t", "c", TaskState::Working, Some("进度")));
+        pending.apply(&status_event(
+            "t",
+            "c",
+            TaskState::InputRequired,
+            Some("要补充"),
+        ));
+        assert!(pending.settled());
+        assert_eq!(pending.current().text(), "要补充");
+    }
+
+    #[test]
+    fn 完成时_artifact_优先于状态消息() {
+        let mut assembly = Assembly::default();
+        assembly.apply(&status_event("t", "c", TaskState::Working, Some("进度")));
+        assembly.apply(&artifact_event(
+            "t",
+            "c",
+            "response",
+            vec![Part::text("答案")],
+            false,
+        ));
+        assembly.apply(&status_event(
+            "t",
+            "c",
+            TaskState::Completed,
+            Some("完成说明"),
+        ));
+        assert!(assembly.settled());
+        assert_eq!(assembly.current().text(), "答案");
+
+        // 没收尾且状态消息在场时，状态消息优先于 artifact。
+        let mut pending = Assembly::default();
+        pending.apply(&artifact_event(
+            "t",
+            "c",
+            "response",
+            vec![Part::text("半成品")],
+            false,
+        ));
+        pending.apply(&status_event(
+            "t",
+            "c",
+            TaskState::InputRequired,
+            Some("要补充"),
+        ));
+        assert_eq!(pending.current().text(), "要补充");
+
+        // 没有状态消息时，即使没收尾也用 artifact。
+        let mut working = Assembly::default();
+        working.apply(&status_event("t", "c", TaskState::Working, Some("进度")));
+        working.apply(&artifact_event(
+            "t",
+            "c",
+            "response",
+            vec![Part::text("已有")],
+            false,
+        ));
+        assert_eq!(working.current().text(), "已有");
+    }
+
+    #[test]
+    fn 直接回复的消息不做取舍() {
+        let mut assembly = Assembly::default();
+        assembly.apply(&message_event("直接回答", Some("t2"), Some("c2")));
+        assert!(assembly.settled());
+        let reply = assembly.current();
+        assert_eq!(reply.text(), "直接回答");
+        assert_eq!(reply.state, None, "直接回复不带任务状态");
+        assert_eq!(reply.task_id.as_deref(), Some("t2"));
+        assert_eq!(reply.context_id.as_deref(), Some("c2"));
+    }
+
+    #[test]
+    fn 状态名用上游序列化结果() {
+        for (state, expected) in [
+            (TaskState::Unspecified, "TASK_STATE_UNSPECIFIED"),
+            (TaskState::Submitted, "TASK_STATE_SUBMITTED"),
+            (TaskState::Working, "TASK_STATE_WORKING"),
+            (TaskState::Completed, "TASK_STATE_COMPLETED"),
+            (TaskState::Failed, "TASK_STATE_FAILED"),
+            (TaskState::Canceled, "TASK_STATE_CANCELED"),
+            (TaskState::InputRequired, "TASK_STATE_INPUT_REQUIRED"),
+            (TaskState::Rejected, "TASK_STATE_REJECTED"),
+            (TaskState::AuthRequired, "TASK_STATE_AUTH_REQUIRED"),
+        ] {
+            assert_eq!(state_name(&state), expected);
+        }
+    }
+
+    /// 测试服务端的状态：收到的请求文本与取消次数。
+    struct StubState {
+        cancel_calls: AtomicUsize,
+        requests: Mutex<Vec<String>>,
+    }
+
+    #[derive(Clone)]
+    struct StubExecutor {
+        state: Arc<StubState>,
+    }
+
+    type EventSender = mpsc::UnboundedSender<Result<StreamResponse, A2AError>>;
+    type EventStream = BoxStream<'static, Result<StreamResponse, A2AError>>;
+
+    fn channel_stream() -> (EventSender, EventStream) {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let stream = futures::stream::unfold(receiver, |mut receiver| async move {
+            receiver.recv().await.map(|item| (item, receiver))
+        });
+        (sender, Box::pin(stream))
+    }
+
+    impl AgentExecutor for StubExecutor {
+        fn execute(&self, ctx: ExecutorContext) -> EventStream {
+            let text = ctx
+                .message
+                .as_ref()
+                .and_then(Message::text)
+                .unwrap_or_default()
+                .to_string();
+            self.state.requests.lock().unwrap().push(text.clone());
+            let task_id = ctx.task_id;
+            let context_id = ctx.context_id;
+            let (sender, stream) = channel_stream();
+            tokio::spawn(async move {
+                let _ = sender.send(Ok(task_event(
+                    &task_id,
+                    &context_id,
+                    TaskState::Working,
+                    None,
+                    None,
+                )));
+                if text.contains("断流") {
+                    // 不发终态就结束流：客户端应报 Incomplete。
+                    return;
+                }
+                let _ = sender.send(Ok(status_event(
+                    &task_id,
+                    &context_id,
+                    TaskState::Completed,
+                    Some("完成"),
+                )));
+            });
+            stream
+        }
+
+        fn cancel(&self, _ctx: ExecutorContext) -> EventStream {
+            self.state.cancel_calls.fetch_add(1, Ordering::SeqCst);
+            channel_stream().1
+        }
+    }
+
+    fn stub_card(base: &str) -> AgentCard {
+        AgentCard {
+            name: "stub".into(),
+            description: String::new(),
+            version: "1".into(),
+            supported_interfaces: vec![AgentInterface::new(
+                format!("{base}/jsonrpc"),
+                TRANSPORT_PROTOCOL_JSONRPC,
+            )],
+            capabilities: AgentCapabilities {
+                streaming: Some(true),
+                ..Default::default()
+            },
+            default_input_modes: vec!["text/plain".into()],
+            default_output_modes: vec!["text/plain".into()],
+            skills: Vec::new(),
+            provider: None,
+            documentation_url: None,
+            icon_url: None,
+            security_schemes: None,
+            security_requirements: None,
+            signatures: None,
+        }
+    }
+
+    /// 起一个真实的 a2a-server-lf 服务，按请求文本决定完赛还是断流。
+    async fn spawn_stub_server() -> (AgentCard, Arc<StubState>, JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let card = stub_card(&format!("http://{addr}"));
+        let executor = StubExecutor {
+            state: Arc::new(StubState {
+                cancel_calls: AtomicUsize::new(0),
+                requests: Mutex::new(Vec::new()),
+            }),
+        };
+        let handler = DefaultRequestHandler::new(executor.clone(), InMemoryTaskStore::new())
+            .with_capabilities(card.capabilities.clone());
+        let handler = Arc::new(handler);
+        let app = axum::Router::new()
+            .nest("/jsonrpc", jsonrpc_router(Arc::clone(&handler)))
+            .merge(agent_card_router(Arc::new(StaticAgentCard::new(
+                card.clone(),
+            ))));
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (card, Arc::clone(&executor.state), handle)
+    }
+
+    async fn client_for(card: &AgentCard) -> Arc<A2AClient<Box<dyn Transport>>> {
+        Arc::new(client_from_card(card, None).await.unwrap())
+    }
+
+    fn user_message(text: &str) -> Message {
+        Message::new(Role::User, vec![Part::text(text.to_string())])
+    }
+
+    #[tokio::test]
+    async fn 流在终态前断开报_incomplete() {
+        let (card, state, handle) = spawn_stub_server().await;
+        let client = client_for(&card).await;
+        let request = Call::new(user_message("断流")).streaming(true);
+        let mut events = 0;
+        let error = call(&client, request, |_| events += 1).await.unwrap_err();
+        assert!(
+            matches!(error, CallError::Incomplete),
+            "流在终态前断开应报 Incomplete：{error:?}"
+        );
+        assert!(error.to_string().contains("中止"), "实际: {error}");
+        assert_eq!(events, 1, "只应收到工作状态那一条事件");
+        assert_eq!(state.requests.lock().unwrap().as_slice(), ["断流"]);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn 正常完成不发_cancel_task() {
+        let (card, state, handle) = spawn_stub_server().await;
+        let client = client_for(&card).await;
+        let request = Call::new(user_message("你好")).streaming(true);
+        let reply = call(&client, request, |_| {}).await.unwrap();
+        assert_eq!(reply.text(), "完成");
+        assert_eq!(reply.state, Some(TaskState::Completed));
+        // 正常收尾时取消守护已解除：等一会也不该补发 CancelTask。
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            state.cancel_calls.load(Ordering::SeqCst),
+            0,
+            "正常完成不应取消远端任务"
+        );
+        handle.abort();
+    }
+
+    /// UDS HTTP 客户端不跟随重定向：拿回 302 原响应，不向跳转目标发第二次请求。
+    #[tokio::test]
+    async fn uds_客户端不跟随重定向() {
+        use std::os::unix::net::UnixListener as StdUnixListener;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "the-iris-core-a2a-redirect-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("s.sock");
+        let listener = StdUnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let listener = tokio::net::UnixListener::from_std(listener).unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let server_hits = Arc::clone(&hits);
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                server_hits.fetch_add(1, Ordering::SeqCst);
+                let mut request = vec![0u8; 1024];
+                let _ = stream.read(&mut request).await;
+                let response = "HTTP/1.1 302 Found\r\nLocation: http://localhost/other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let client = unix_socket_client(&socket).unwrap();
+        let response = client
+            .get("http://localhost/start")
+            .send()
+            .await
+            .expect("请求应经 UDS 到达桩服务");
+        assert_eq!(response.status().as_u16(), 302, "重定向应原样返回，不跟随");
+        assert_eq!(
+            response
+                .headers()
+                .get("location")
+                .and_then(|value| value.to_str().ok()),
+            Some("http://localhost/other")
+        );
+        // 给可能的第二次连接留点时间再断言只连过一次。
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "不应连接重定向目标");
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 没有 tokio runtime 时 drop 取消守护不 panic（仍会起线程尝试补发）。

@@ -26,11 +26,14 @@ description: 用仓库根的 irisos.toml 生成 systemd 配置并构建 irisOS b
    - `BASE_IMAGE`：固定 digest 的 bootc 基础镜像；默认用 Containerfile 里固定的 digest（非 `@sha256:` 形式会被构建期拒绝）。
    - `IRISOS_SKIP_CARGO=1`：跳过 `cargo build --release --locked`（复用已有产物）。
    - `IRISOS_SKIP_PODMAN=1`：只生成配置、构建二进制与 staging 文件，不执行 `podman build`。
+   - `IRISOS_SKIP_SANDBOX_IMAGE=1`：跳过沙箱镜像归档（`Containerfile` 的 `COPY dist/boxes-image.tar` 会因此构建失败，只在已自行备好归档时用）。
+   - `IRISOS_SANDBOX_IMAGE` / `IRISOS_SANDBOX_IMAGE_DIGEST`：换沙箱镜像（镜像名与 `sha256:...`）；默认用脚本里固定的 `quay.io/fedora/fedora-minimal:42` 与 digest。
 
 2. 脚本会：
    - 校验 `irisos.toml` 并生成无密钥副本 `irisos/dist/irisos.toml`（经 `irisos/render-config.py --strip-secrets`）；
    - 执行 `cargo build --release --locked`，把 `irish`/`khala`/`infer`/`skill`/`boxes` 安装到 `irisos/dist/`；
-   - 执行 `podman build -f irisos/Containerfile -t "$TAG" irisos/`。
+   - 准备沙箱镜像归档 `irisos/dist/boxes-image.tar`（docker-archive）：文件已存在就复用，否则按固定 digest 用 `skopeo copy`（回退为 `podman pull` + `podman save --format docker-archive`）导出；
+   - 执行 `podman build -f irisos/Containerfile -t "$TAG" irisos/`（把归档 COPY 进镜像的 `/usr/share/iris/boxes/sandbox-image.tar`）。
 
 3. 镜像首次启动后，由管理员运行 provisioning 完成本机用户/系统服务创建与配置渲染：
 
@@ -44,4 +47,5 @@ description: 用仓库根的 irisos.toml 生成 systemd 配置并构建 irisOS b
 
 - 不要把含真实 `api_key` 的 `irisos.toml` 提交进 git（根 `.gitignore` 已忽略 `/irisos.toml`）。
 - 渲染器的字段映射与 `docs/design/config.md` 对应；未知字段会让脚本直接报错。
+- 沙箱镜像归档 `irisos/dist/boxes-image.tar` 由 `build.sh` 产出并 COPY 进镜像；VM 验证机（`irisos/vm-verify/stage.sh`）也用同一份归档，跑 `stage.sh` 前先跑 `build.sh`（或只产出归档）。换镜像时同时改 `IRISOS_SANDBOX_IMAGE` 与 `IRISOS_SANDBOX_IMAGE_DIGEST`（或脚本里的常量），并同步 `irisos.example.toml` 的 `[boxes].image` 与 `irisos-boxes.service` 的默认值；归档里打进去的 tag 必须等于 `[boxes].image`。
 - 本 skill 只构建镜像；本地测试 VM 用本地脚本（`irisos/dist/vm/boot.sh`，不入库）（会读取同一份 `irisos.toml`）。

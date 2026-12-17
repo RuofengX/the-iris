@@ -284,16 +284,46 @@ fn is_transient_accept_error(error: &io::Error) -> bool {
 pub async fn serve_unix_with<F, Fut>(
     listener: UnixListener,
     label: &str,
-    mut handle: F,
+    handle: F,
 ) -> Result<(), DaemonError>
 where
     F: FnMut(UnixStream) -> Fut,
     Fut: Future<Output = Result<(), DaemonError>> + Send + 'static,
 {
-    let label: Arc<str> = Arc::from(label);
+    serve_accepts(Arc::from(label), UnixAccept(listener), handle).await
+}
+
+/// 可取出下一条连接的源：真实服务是 [`UnixListener`]。
+///
+/// 只在本模块内部抽象出这一层，让测试能注入瞬时 accept 错误（tokio 的
+/// `UnixListener` 不会把 WouldBlock / EINTR 暴露给调用方，真服务上造不出来）。
+trait AcceptStream {
+    fn accept(&self) -> impl Future<Output = io::Result<UnixStream>> + Send;
+}
+
+/// 真实监听套接字作为 accept 源。
+struct UnixAccept(UnixListener);
+
+impl AcceptStream for UnixAccept {
+    async fn accept(&self) -> io::Result<UnixStream> {
+        self.0.accept().await.map(|(stream, _address)| stream)
+    }
+}
+
+/// accept 循环本体：瞬时错误继续循环，非瞬时错误结束循环。
+async fn serve_accepts<A, F, Fut>(
+    label: Arc<str>,
+    accept: A,
+    mut handle: F,
+) -> Result<(), DaemonError>
+where
+    A: AcceptStream,
+    F: FnMut(UnixStream) -> Fut,
+    Fut: Future<Output = Result<(), DaemonError>> + Send + 'static,
+{
     loop {
-        let stream = match listener.accept().await {
-            Ok((stream, _address)) => stream,
+        let stream = match accept.accept().await {
+            Ok(stream) => stream,
             Err(error) if is_transient_accept_error(&error) => continue,
             Err(error) => return Err(error.into()),
         };
@@ -424,6 +454,7 @@ pub async fn shutdown_signal(label: &str) {
 mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     use rmcp::RoleClient;
     use rmcp::model::{
@@ -434,6 +465,10 @@ mod tests {
     use super::*;
 
     static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
+
+    /// 拉起子进程会继承其它测试的监听 fd（fork 到 exec 之间的窗口），让
+    /// 「绑定清理遗留套接字」误判旧监听还活着。两边用同一把锁串行。
+    static SPAWN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     struct TempDir(PathBuf);
 
@@ -458,6 +493,7 @@ mod tests {
 
     #[tokio::test]
     async fn 绑定清理遗留套接字且不覆盖普通文件() {
+        let _guard = SPAWN_LOCK.lock().await;
         let dir = TempDir::new("bind");
         let socket = dir.0.join("s.sock");
         let first = bind_unix(&socket).await.unwrap();
@@ -622,5 +658,256 @@ mod tests {
         );
         client.cancel().await.unwrap();
         server.abort();
+    }
+
+    /// 带 `group` 的套接字权限：属组与权限位都按选项设置（用当前 gid）。
+    #[tokio::test]
+    async fn 套接字权限按选项设置属组与权限() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = TempDir::new("perm-group");
+        let socket = dir.0.join("s.sock");
+        let gid = rustix::process::getgid().as_raw();
+        let listener = bind_unix_with(
+            &socket,
+            SocketOptions {
+                mode: 0o660,
+                group: Some(gid),
+            },
+        )
+        .await
+        .unwrap();
+        let metadata = std::fs::symlink_metadata(&socket).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o660);
+        assert_eq!(metadata.gid(), gid, "套接字属组应为选项里的组");
+        drop(listener);
+
+        // 按路径直接调同样设组与权限。
+        apply_socket_permissions(
+            &socket,
+            &SocketOptions {
+                mode: 0o600,
+                group: Some(gid),
+            },
+        )
+        .unwrap();
+        let metadata = std::fs::symlink_metadata(&socket).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        assert_eq!(metadata.gid(), gid);
+    }
+
+    /// 瞬时 accept 错误继续循环；非瞬时错误才结束循环。
+    #[tokio::test]
+    async fn accept_瞬时错误继续循环并在非瞬时错误时结束() {
+        struct ScriptedAccept {
+            results: std::sync::Mutex<std::collections::VecDeque<io::Result<UnixStream>>>,
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl AcceptStream for ScriptedAccept {
+            async fn accept(&self) -> io::Result<UnixStream> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.results
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("脚本里的连接应够用")
+            }
+        }
+
+        let (left, right) = UnixStream::pair().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let served = Arc::new(AtomicUsize::new(0));
+        let accept = ScriptedAccept {
+            results: std::sync::Mutex::new(std::collections::VecDeque::from([
+                Err(io::Error::new(io::ErrorKind::Interrupted, "中断")),
+                Err(io::Error::new(io::ErrorKind::ConnectionAborted, "中止")),
+                Err(io::Error::new(io::ErrorKind::WouldBlock, "暂时没有")),
+                Ok(right),
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "结束")),
+            ])),
+            calls: Arc::clone(&calls),
+        };
+        let served_in = Arc::clone(&served);
+        let handle = move |_stream: UnixStream| {
+            served_in.fetch_add(1, Ordering::SeqCst);
+            async { Ok(()) }
+        };
+        let error = serve_accepts(Arc::from("core-test"), accept, handle)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, DaemonError::Io(error) if error.kind() == io::ErrorKind::PermissionDenied),
+            "非瞬时错误应结束循环: {error:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 5, "三次瞬时错误应继续循环");
+        // 连接处理在独立任务里，等它跑完再断言。
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while served.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("连接处理器应被调用");
+        assert_eq!(served.load(Ordering::SeqCst), 1);
+        drop(left);
+    }
+
+    /// 单条连接的处理器失败不结束监听，后续连接照常服务。
+    #[tokio::test]
+    async fn 连接处理器失败不结束监听() {
+        let dir = TempDir::new("serve-error");
+        let socket = dir.0.join("s.sock");
+        let listener = bind_unix(&socket).await.unwrap();
+        let seen = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&seen);
+        let server = tokio::spawn(serve_unix_with(listener, "core-test", move |stream| {
+            let index = count.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if index == 0 {
+                    return Err(DaemonError::Session("第一条连接失败".to_string()));
+                }
+                let (_read, mut write) = stream.into_split();
+                let _ = write.write_all(b"ok").await;
+                Ok(())
+            }
+        }));
+
+        // 第一条连接让处理器报错。
+        let first = UnixStream::connect(&socket).await.unwrap();
+        drop(first);
+
+        // 监听仍在接受新连接并继续服务。
+        let mut second = UnixStream::connect(&socket).await.unwrap();
+        let mut answer = [0u8; 2];
+        tokio::time::timeout(Duration::from_secs(5), second.read_exact(&mut answer))
+            .await
+            .expect("监听应继续服务新连接")
+            .expect("应读到服务端回话");
+        assert_eq!(&answer, b"ok");
+        assert_eq!(seen.load(Ordering::SeqCst), 2);
+        server.abort();
+    }
+
+    /// 服务没启动时，`proxy_stdio` 与 `proxy_stdio_with` 先报连接错误。
+    #[tokio::test]
+    async fn 代理连接到不存在的套接字报错() {
+        let dir = TempDir::new("proxy-missing");
+        let socket = dir.0.join("nope.sock");
+        let error = proxy_stdio(&socket).await.unwrap_err();
+        assert!(
+            matches!(error, DaemonError::Connect { .. }),
+            "实际: {error:?}"
+        );
+        let error = proxy_stdio_with(&socket, b"tenant-1\n").await.unwrap_err();
+        assert!(
+            matches!(error, DaemonError::Connect { .. }),
+            "实际: {error:?}"
+        );
+    }
+
+    /// 子进程桩：父测试用 `IRIS_TEST_PROXY_CHILD_*` 拉起它，让它把本进程 stdio
+    /// 桥接到父测试的 UDS 桩上。正常跑测试时环境变量不在，直接返回。
+    #[tokio::test]
+    async fn proxy_stdio_子进程桩() {
+        let Ok(socket) = std::env::var("IRIS_TEST_PROXY_CHILD_SOCKET") else {
+            return;
+        };
+        match std::env::var("IRIS_TEST_PROXY_CHILD_MODE").as_deref() {
+            Ok("preamble") => proxy_stdio_with(&socket, b"tenant-1\n").await.unwrap(),
+            Ok("plain") => proxy_stdio(&socket).await.unwrap(),
+            other => panic!("未知的子进程模式: {other:?}"),
+        }
+    }
+
+    /// 把一个子进程的 stdin/stdout 经 `proxy_stdio*` 桥接到 UDS 桩上，
+    /// 验证前言与双向字节拷贝。
+    async fn run_proxy_child_case(mode: &str, preamble: &[u8]) {
+        use std::process::Stdio;
+
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::process::Command;
+
+        let dir = TempDir::new(&format!("proxy-{mode}"));
+        let socket = dir.0.join("s.sock");
+        let listener = bind_unix(&socket).await.unwrap();
+        let expected_preamble = preamble.to_vec();
+        let server = tokio::spawn(async move {
+            let (mut stream, _address) = listener.accept().await.unwrap();
+            if !expected_preamble.is_empty() {
+                let mut received = vec![0u8; expected_preamble.len()];
+                stream.read_exact(&mut received).await.unwrap();
+                assert_eq!(received, expected_preamble, "应先写前言");
+            }
+            let mut line = [0u8; 5];
+            stream.read_exact(&mut line).await.unwrap();
+            assert_eq!(&line, b"ping\n");
+            stream.write_all(b"pong\n").await.unwrap();
+            stream.flush().await.unwrap();
+            // 等子进程 stdin 关闭后的 EOF，代理才好收尾。
+            let mut tail = Vec::new();
+            let _ = stream.read_to_end(&mut tail).await;
+        });
+
+        let exe = std::env::current_exe().expect("测试可执行文件");
+        let mut child = Command::new(exe)
+            .args([
+                "--exact",
+                "daemon::tests::proxy_stdio_子进程桩",
+                "--test-threads=1",
+            ])
+            .env("IRIS_TEST_PROXY_CHILD_SOCKET", &socket)
+            .env("IRIS_TEST_PROXY_CHILD_MODE", mode)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("拉起子进程");
+        let mut stdin = child.stdin.take().expect("子进程 stdin");
+        let mut stdout = child.stdout.take().expect("子进程 stdout");
+        stdin.write_all(b"ping\n").await.unwrap();
+        stdin.flush().await.unwrap();
+
+        // 子进程 stdout 里混有测试框架的输出，搜服务端回话的标记。
+        let mut output = Vec::new();
+        let mut buffer = [0u8; 256];
+        let mut found = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !found {
+            let read = tokio::time::timeout_at(deadline, stdout.read(&mut buffer))
+                .await
+                .expect("子进程桥接超时");
+            let size = read.expect("读子进程 stdout");
+            if size == 0 {
+                break;
+            }
+            output.extend_from_slice(&buffer[..size]);
+            found = output.windows(5).any(|window| window == b"pong\n");
+        }
+        assert!(
+            found,
+            "子进程应把服务端回话经 stdout 桥接出来: {}",
+            String::from_utf8_lossy(&output)
+        );
+
+        // 关掉 stdin，让代理看到本地 EOF 并正常返回。
+        drop(stdin);
+        let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+            .await
+            .expect("子进程超时")
+            .unwrap();
+        assert!(status.success(), "子进程应成功退出: {status:?}");
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("桩服务端超时")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn 经子进程桥接_stdin_stdout_与前言() {
+        let _guard = SPAWN_LOCK.lock().await;
+        run_proxy_child_case("preamble", b"tenant-1\n").await;
+        run_proxy_child_case("plain", b"").await;
     }
 }

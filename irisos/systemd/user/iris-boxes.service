@@ -25,6 +25,11 @@ Wants=podman.socket
 Type=simple
 Environment=IRIS_BOXES__SOCKET_PATH=~/.agents/boxes.sock
 Environment=IRIS_BOXES__SOCKET_DIR=/run/iris/sockets
+# 沙箱镜像来自镜像里烘焙的归档（/usr/share/iris/boxes/sandbox-image.tar）；
+# boxes 本地缺镜像时先从归档导入，不访问网络（allow_image_pull 默认 false）。
+# 用户可在 irisos.toml 的 [boxes].image / image_archive 覆盖这两项。
+Environment=IRIS_BOXES__IMAGE=quay.io/fedora/fedora-minimal:42
+Environment=IRIS_BOXES__IMAGE_ARCHIVE=/usr/share/iris/boxes/sandbox-image.tar
 ExecStart=/usr/bin/boxes serve
 Restart=on-failure
 RestartSec=2

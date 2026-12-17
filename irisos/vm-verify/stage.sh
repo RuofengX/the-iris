@@ -68,6 +68,18 @@ install -m 0644 "$REPO_ROOT/irisos/sysusers/iris.conf" \
 install -m 0644 "$REPO_ROOT/irisos/tmpfiles/iris.conf" \
   "$STAGE/usr/lib/tmpfiles.d/"
 
+# 沙箱镜像归档：run.sh 会验证 /usr/share/iris/boxes/sandbox-image.tar 存在且可
+# 被 iris 用 podman load，因此把 build.sh 产出的 dist/boxes-image.tar 也打进
+# staging。没产出时给出提示（run.sh 的归档检查会如实 FAIL）。
+if [ -s "$DIST/boxes-image.tar" ]; then
+  install -d -m 0755 "$STAGE/usr/share/iris/boxes"
+  install -m 0644 "$DIST/boxes-image.tar" \
+    "$STAGE/usr/share/iris/boxes/sandbox-image.tar"
+else
+  echo "注意：$DIST/boxes-image.tar 不存在，staging 里没有沙箱镜像归档；" \
+    "先跑 bash .agents/skills/irisos-build/scripts/build.sh（可加 IRISOS_SKIP_CARGO=1 IRISOS_SKIP_PODMAN=1）产出" >&2
+fi
+
 tar -czf "$TARBALL" -C "$STAGE" .
 
 # run.sh 也要经 serve.py 从 irisos/dist 下提供，复制一份到 dist。

@@ -193,6 +193,27 @@ async fn rd_err(app: &Arc<App>, tool: &str, value: Value) -> ToolFailure {
     }
 }
 
+/// 等某个图的某个节点进入派发（拿到节点作用域端点与 token）。
+async fn wait_record(recorded: &Arc<Mutex<Vec<Recorded>>>, graph: &str, node: &str) -> Recorded {
+    let recorded = recorded.clone();
+    let graph = graph.to_string();
+    let node = node.to_string();
+    wait_for("节点尝试记录", move || {
+        let recorded = recorded.clone();
+        let graph = graph.clone();
+        let node = node.clone();
+        async move {
+            recorded
+                .lock()
+                .await
+                .iter()
+                .find(|record| record.graph == graph && record.node == node)
+                .cloned()
+        }
+    })
+    .await
+}
+
 async fn wait_for<T, F, Fut>(label: &str, mut attempt: F) -> T
 where
     F: FnMut() -> Fut,
@@ -1969,5 +1990,542 @@ async fn 方法读端点遮蔽来源运行图_id() {
         .unwrap()
         .expect("方法应存在");
     assert_eq!(stored.source_runs, vec![graph]);
+    app.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn 节点作用域端点的_fail_cancel_迁移与越权边界() {
+    let dir = TempDir::new("nodestate");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    // 派发器只在被取消时结束：节点留在 running，便于从节点端点逐一发起迁移。
+    let dispatch: NodeDispatcher = {
+        let recorded = recorded.clone();
+        Arc::new(move |task| {
+            let recorded = recorded.clone();
+            Box::pin(async move {
+                recorded.lock().await.push(record_task(&task));
+                tokio::select! {
+                    _ = task.cancel.cancelled() => DispatchOutcome::Cancelled {
+                        usage: Usage::default(),
+                    },
+                    _ = std::future::pending::<()>() => unreachable!(),
+                }
+            })
+        })
+    };
+    let app = Arc::new(
+        App::new(base_khala(&dir.0), dispatch)
+            .await
+            .expect("构造 App 失败"),
+    );
+
+    // 图 A：两个节点同时在飞；goal 的凭据只能 fail 自己。
+    let created = wr(&app, "create_graph", json!({"goal": "失败迁移"})).await;
+    let graph_a = created["graph"].as_str().unwrap().to_string();
+    let rev = created["rev"].as_u64().unwrap();
+    wr(
+        &app,
+        "add_node",
+        json!({"graph": graph_a, "rev": rev, "id": "extra", "agent": "planner"}),
+    )
+    .await;
+    wr(&app, "run_graph", json!({"graph": graph_a})).await;
+    let goal = wait_record(&recorded, &graph_a, "goal").await;
+    let _extra = wait_record(&recorded, &graph_a, "extra").await;
+
+    let failed = call_node_scoped(
+        app.attempts().clone(),
+        &goal.token,
+        "fail",
+        json!({
+            "note": "远端失败",
+            // node/attempt 不在节点端点参数里：塞进来也不生效。
+            "node": "extra",
+            "attempt": 99,
+            "usage": {"input_tokens": 2, "output_tokens": 3, "total_tokens": 5}
+        }),
+    )
+    .await;
+    assert_ne!(failed.is_error, Some(true), "{}", result_text(&failed));
+    let failed = result_json(&failed);
+    assert_eq!(failed["node"], "goal");
+    assert_eq!(failed["attempt"], goal.attempt);
+    assert_eq!(failed["status"], "failed");
+    assert!(
+        failed["rev"].as_u64().is_some(),
+        "节点端点要回新版本：{failed}"
+    );
+
+    let view = app.snapshot(&graph_a).await.unwrap();
+    let node = view.graph.node("goal").unwrap();
+    assert_eq!(node.status, NodeStatus::Failed);
+    assert_eq!(node.note.as_deref(), Some("远端失败"));
+    assert!(node.usage.is_reported(), "fail 的 usage 要写回节点");
+    assert_eq!(
+        view.graph.node("extra").unwrap().status,
+        NodeStatus::Running,
+        "同一张图里别的节点不受影响"
+    );
+    let rev_after_fail = view.graph.rev;
+
+    // failed 之后同一凭据的其它迁移全部被拒。
+    for (tool, args) in [
+        ("submit", json!({"result": "迟到的结果"})),
+        ("fail", json!({"note": "再失败一次"})),
+        ("cancel", json!({"note": "再取消"})),
+    ] {
+        let denied = call_node_scoped(app.attempts().clone(), &goal.token, tool, args).await;
+        assert_eq!(denied.is_error, Some(true), "{tool} 应被拒");
+        let denied = ToolFailure {
+            value: result_json(&denied),
+        };
+        assert_eq!(denied.code(), "invalid_transition", "{tool}：{denied}");
+    }
+    let view = app.snapshot(&graph_a).await.unwrap();
+    assert_eq!(view.graph.rev, rev_after_fail, "被拒的写不该推进版本");
+    assert_eq!(
+        view.graph.node("goal").unwrap().note.as_deref(),
+        Some("远端失败")
+    );
+
+    // 图 B：cancel 迁移；参数里塞别的图与节点也无效。
+    let created = wr(&app, "create_graph", json!({"goal": "取消迁移"})).await;
+    let graph_b = created["graph"].as_str().unwrap().to_string();
+    wr(&app, "run_graph", json!({"graph": graph_b})).await;
+    let b = wait_record(&recorded, &graph_b, "goal").await;
+    let cancelled = call_node_scoped(
+        app.attempts().clone(),
+        &b.token,
+        "cancel",
+        json!({"note": "节点自己取消", "graph": graph_a, "node": "extra", "attempt": 99}),
+    )
+    .await;
+    assert_ne!(
+        cancelled.is_error,
+        Some(true),
+        "{}",
+        result_text(&cancelled)
+    );
+    let cancelled = result_json(&cancelled);
+    assert_eq!(cancelled["node"], "goal");
+    assert_eq!(cancelled["attempt"], b.attempt);
+    assert_eq!(cancelled["status"], "cancelled");
+    let view = app.snapshot(&graph_b).await.unwrap();
+    let node = view.graph.node("goal").unwrap();
+    assert_eq!(node.status, NodeStatus::Cancelled);
+    assert_eq!(node.note.as_deref(), Some("节点自己取消"));
+    let view_a = app.snapshot(&graph_a).await.unwrap();
+    assert_eq!(
+        view_a.graph.node("goal").unwrap().status,
+        NodeStatus::Failed,
+        "另一张图不被参数里的 graph 影响"
+    );
+    assert!(view_a.graph.node("other").is_none());
+
+    // 取消之后凭据要么已被撤销（attempt_invalid），要么因状态迁移被拒。
+    let late = call_node_scoped(
+        app.attempts().clone(),
+        &b.token,
+        "submit",
+        json!({"result": "迟到的结果"}),
+    )
+    .await;
+    assert_eq!(late.is_error, Some(true));
+    let late = ToolFailure {
+        value: result_json(&late),
+    };
+    assert!(
+        matches!(late.code(), "attempt_invalid" | "invalid_transition"),
+        "实际：{late}"
+    );
+
+    // 从没登记过的凭据一律 attempt_invalid。
+    for tool in ["submit", "fail", "cancel"] {
+        let unknown = call_node_scoped(
+            app.attempts().clone(),
+            "这不是一个活动尝试的凭据",
+            tool,
+            json!({"result": "x", "note": "x"}),
+        )
+        .await;
+        assert_eq!(unknown.is_error, Some(true), "{tool} 应被拒");
+        let unknown = ToolFailure {
+            value: result_json(&unknown),
+        };
+        assert_eq!(unknown.code(), "attempt_invalid", "{tool}：{unknown}");
+    }
+    app.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn 修订节点在陈旧版本下返回_rev_conflict_且不改图() {
+    let dir = TempDir::new("reviserev");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let app = Arc::new(
+        App::new(base_khala(&dir.0), immediate_dispatcher(recorded))
+            .await
+            .expect("构造 App 失败"),
+    );
+    let created = wr(&app, "create_graph", json!({"goal": "修订冲突"})).await;
+    let graph = created["graph"].as_str().unwrap().to_string();
+    let rev = created["rev"].as_u64().unwrap();
+    let rev = wr(
+        &app,
+        "add_node",
+        json!({"graph": graph, "rev": rev, "id": "a", "agent": "planner", "needs": ["goal"]}),
+    )
+    .await["rev"]
+        .as_u64()
+        .unwrap();
+    let stale = rev;
+    // 另一次写入把版本推走。
+    let rev = wr(
+        &app,
+        "add_agent",
+        json!({"graph": graph, "rev": rev, "id": "w2", "role": "worker"}),
+    )
+    .await["rev"]
+        .as_u64()
+        .unwrap();
+    assert!(rev > stale);
+
+    let conflict = wr_err(
+        &app,
+        "revise_node",
+        json!({
+            "graph": graph,
+            "rev": stale,
+            "node": "a",
+            "replacement": {"id": "a2", "agent": "planner", "needs": ["goal"]}
+        }),
+    )
+    .await;
+    assert_eq!(conflict.code(), "rev_conflict");
+    assert_eq!(
+        conflict.current_rev(),
+        Some(rev),
+        "错误 JSON 要带当前 rev：{conflict}"
+    );
+    let got = rd(&app, "get_graph", json!({"graph": graph})).await;
+    let nodes = got["nodes"].as_array().unwrap();
+    assert!(
+        nodes.iter().all(|node| node["id"] != "a2"),
+        "版本冲突不能留下替代节点：{got}"
+    );
+    let old = nodes.iter().find(|node| node["id"] == "a").unwrap();
+    assert_eq!(old["status"], "pending");
+    assert!(
+        old.get("note").is_none_or(Value::is_null),
+        "旧节点不该被标 superseded：{old}"
+    );
+
+    // 带上当前 rev 后修订成功。
+    let revised = wr(
+        &app,
+        "revise_node",
+        json!({
+            "graph": graph,
+            "rev": rev,
+            "node": "a",
+            "replacement": {"id": "a2", "agent": "planner", "needs": ["goal"]}
+        }),
+    )
+    .await;
+    assert!(revised["rev"].as_u64().unwrap() > rev);
+    app.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn 经验检索按_scope_与_tags_过滤并按综合分排序() {
+    let dir = TempDir::new("expsearch");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let app = Arc::new(
+        App::new(base_khala(&dir.0), immediate_dispatcher(recorded))
+            .await
+            .expect("构造 App 失败"),
+    );
+    // 三条同问题、同答案、不同 scope 的经验：FTS 都命中，靠置信度与反驳数分先后。
+    let weak = wr(
+        &app,
+        "write_experience",
+        json!({
+            "question": "khala 图版本冲突怎么处理",
+            "answer": "带着当前 rev 重试",
+            "evidence": ["docs/guide/khala.md"],
+            "scope": {"os": "arch", "tool": "khala"},
+            "tags": ["khala", "graph"],
+            "confidence": 0.4
+        }),
+    )
+    .await;
+    let strong = wr(
+        &app,
+        "write_experience",
+        json!({
+            "question": "khala 图版本冲突怎么处理",
+            "answer": "带着当前 rev 重试",
+            "evidence": ["docs/guide/khala.md"],
+            "scope": {"os": "debian", "tool": "khala"},
+            "tags": ["khala", "graph"],
+            "confidence": 0.9
+        }),
+    )
+    .await;
+    let refuted = wr(
+        &app,
+        "write_experience",
+        json!({
+            "question": "khala 图版本冲突怎么处理",
+            "answer": "带着当前 rev 重试",
+            "evidence": ["docs/guide/khala.md"],
+            "scope": {"os": "fedora", "tool": "khala"},
+            "tags": ["khala", "graph"],
+            "confidence": 0.9
+        }),
+    )
+    .await;
+    let refuted_id = refuted["id"].as_str().unwrap().to_string();
+    wr(
+        &app,
+        "verify_experience",
+        json!({"id": refuted_id, "verdict": "refute", "note": "新版本不再这样"}),
+    )
+    .await;
+    let other = wr(
+        &app,
+        "write_experience",
+        json!({
+            "question": "rust 编译太慢怎么办",
+            "answer": "换缓存工具",
+            "evidence": ["note"],
+            "tags": ["rust"],
+            "confidence": 0.9
+        }),
+    )
+    .await;
+    let ids = |value: &Value| -> Vec<String> {
+        value["experiences"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let weak_id = weak["id"].as_str().unwrap().to_string();
+    let strong_id = strong["id"].as_str().unwrap().to_string();
+    let other_id = other["id"].as_str().unwrap().to_string();
+    assert_ne!(weak_id, strong_id, "不同 scope 的同问题经验不合并");
+
+    // FTS 命中：“版本冲突”按 bigram 展开，只命中三条相关经验，并按综合分排序
+    // （置信度 0.9 > 被反驳一次的 0.9/(1+0.6) > 置信度 0.4）。
+    let hits = rd(&app, "search_experiences", json!({"question": "版本冲突"})).await;
+    let found = ids(&hits);
+    assert_eq!(found.len(), 3, "只命中三条相关经验：{hits}");
+    assert_eq!(found[0], strong_id, "置信度最高的排第一：{hits}");
+    assert_eq!(found[1], refuted_id, "被反驳的排在中间：{hits}");
+    assert_eq!(found[2], weak_id, "置信度最低的排最后：{hits}");
+    assert!(!found.contains(&other_id));
+
+    // 无关词命不中。
+    let none = rd(
+        &app,
+        "search_experiences",
+        json!({"question": "完全不相关的关键词"}),
+    )
+    .await;
+    assert!(none["experiences"].as_array().unwrap().is_empty(), "{none}");
+
+    // scope 逐字段过滤。
+    let by_scope = rd(
+        &app,
+        "search_experiences",
+        json!({"question": "版本冲突", "scope": {"os": "debian"}}),
+    )
+    .await;
+    assert_eq!(ids(&by_scope), vec![strong_id.clone()], "{by_scope}");
+    let by_tool = rd(
+        &app,
+        "search_experiences",
+        json!({"question": "版本冲突", "scope": {"os": "debian", "tool": "khala"}}),
+    )
+    .await;
+    assert_eq!(ids(&by_tool), vec![strong_id.clone()], "{by_tool}");
+    let wrong_tool = rd(
+        &app,
+        "search_experiences",
+        json!({"question": "版本冲突", "scope": {"os": "debian", "tool": "other"}}),
+    )
+    .await;
+    assert!(wrong_tool["experiences"].as_array().unwrap().is_empty());
+
+    // tags 必须全部包含。
+    let by_tags = rd(
+        &app,
+        "search_experiences",
+        json!({"tags": ["khala", "graph"]}),
+    )
+    .await;
+    let found = ids(&by_tags);
+    assert_eq!(found.len(), 3, "三个相关经验都有这两个标签：{by_tags}");
+    assert!(!found.contains(&other_id));
+    let missing_tag = rd(
+        &app,
+        "search_experiences",
+        json!({"tags": ["khala", "rust"]}),
+    )
+    .await;
+    assert!(
+        missing_tag["experiences"].as_array().unwrap().is_empty(),
+        "标签必须全部包含：{missing_tag}"
+    );
+
+    // limit 在过滤与排序之后截断。
+    let top1 = rd(
+        &app,
+        "search_experiences",
+        json!({"question": "版本冲突", "limit": 1}),
+    )
+    .await;
+    assert_eq!(ids(&top1), vec![strong_id.clone()], "{top1}");
+    let top2 = rd(
+        &app,
+        "search_experiences",
+        json!({"question": "版本冲突", "limit": 2}),
+    )
+    .await;
+    assert_eq!(ids(&top2), vec![strong_id, refuted_id], "{top2}");
+    let top0 = rd(
+        &app,
+        "search_experiences",
+        json!({"question": "版本冲突", "limit": 0}),
+    )
+    .await;
+    assert!(top0["experiences"].as_array().unwrap().is_empty());
+    app.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn 方法检索按_query_tag_op_status_过滤且不泄露来源图_id() {
+    let dir = TempDir::new("methodsearch");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let app = Arc::new(
+        App::new(base_khala(&dir.0), immediate_dispatcher(recorded))
+            .await
+            .expect("构造 App 失败"),
+    );
+    let created = wr(&app, "create_graph", json!({"goal": "来源图"})).await;
+    let graph = created["graph"].as_str().unwrap().to_string();
+    let alpha = wr(
+        &app,
+        "create_method",
+        json!({
+            "name": "调查方法",
+            "intent": "定位原因",
+            "tags": ["debug", "ops"],
+            "source_runs": [graph.clone()]
+        }),
+    )
+    .await;
+    let alpha_id = alpha["id"].as_str().unwrap().to_string();
+    wr(
+        &app,
+        "add_method_node",
+        json!({"method": alpha_id, "id": "step1", "does": "看日志", "op": "generate"}),
+    )
+    .await;
+    wr(
+        &app,
+        "update_method_status",
+        json!({"method": alpha_id, "status": "active"}),
+    )
+    .await;
+    let beta = wr(
+        &app,
+        "create_method",
+        json!({"name": "清理方法", "intent": "清理缓存", "tags": ["ops"]}),
+    )
+    .await;
+    let beta_id = beta["id"].as_str().unwrap().to_string();
+    wr(
+        &app,
+        "add_method_node",
+        json!({"method": beta_id, "id": "step1", "does": "删除缓存", "op": "apply"}),
+    )
+    .await;
+    let ids = |value: &Value| -> Vec<String> {
+        value["methods"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    // list_methods：按状态与标签过滤。
+    let all = rd(&app, "list_methods", json!({})).await;
+    assert_eq!(all["methods"].as_array().unwrap().len(), 2);
+    let active = rd(&app, "list_methods", json!({"status": "active"})).await;
+    assert_eq!(ids(&active), vec![alpha_id.clone()]);
+    let draft = rd(&app, "list_methods", json!({"status": "draft"})).await;
+    assert_eq!(ids(&draft), vec![beta_id.clone()]);
+    let debug = rd(&app, "list_methods", json!({"tag": "debug"})).await;
+    assert_eq!(ids(&debug), vec![alpha_id.clone()]);
+    let ops = rd(&app, "list_methods", json!({"tag": "ops"})).await;
+    assert_eq!(ops["methods"].as_array().unwrap().len(), 2);
+
+    // search_methods：query 匹配名称/意图/标签/节点契约，op 匹配节点 op。
+    let by_node_does = rd(&app, "search_methods", json!({"query": "日志"})).await;
+    assert_eq!(ids(&by_node_does), vec![alpha_id.clone()], "{by_node_does}");
+    let by_intent = rd(&app, "search_methods", json!({"query": "缓存"})).await;
+    assert_eq!(ids(&by_intent), vec![beta_id.clone()], "{by_intent}");
+    let by_name = rd(&app, "search_methods", json!({"query": "调查"})).await;
+    assert_eq!(ids(&by_name), vec![alpha_id.clone()]);
+    let by_op = rd(&app, "search_methods", json!({"op": "generate"})).await;
+    assert_eq!(ids(&by_op), vec![alpha_id.clone()]);
+    let by_op_status = rd(
+        &app,
+        "search_methods",
+        json!({"op": "apply", "status": "draft"}),
+    )
+    .await;
+    assert_eq!(ids(&by_op_status), vec![beta_id.clone()]);
+    let combined = rd(
+        &app,
+        "search_methods",
+        json!({"tag": "debug", "status": "active"}),
+    )
+    .await;
+    assert_eq!(ids(&combined), vec![alpha_id.clone()]);
+    let nothing = rd(
+        &app,
+        "search_methods",
+        json!({"query": "日志", "status": "draft"}),
+    )
+    .await;
+    assert!(
+        nothing["methods"].as_array().unwrap().is_empty(),
+        "{nothing}"
+    );
+
+    // 检索只给 summary，不给 source_runs；原始图 id 不出现在读端点输出里。
+    let listed = rd(&app, "search_methods", json!({"query": "调查"})).await;
+    let summary = &listed["methods"][0];
+    assert!(
+        summary.get("source_runs").is_none(),
+        "summary 不含 source_runs：{summary}"
+    );
+    assert!(
+        !listed.to_string().contains(&graph),
+        "读端点输出不能出现原始图 id：{listed}"
+    );
+    // get_method 给遮蔽形（前 4 位 + SHA-256 前 8 位），仍不含原值。
+    let got = rd(&app, "get_method", json!({"id": alpha_id})).await;
+    let masked = got["source_runs"][0].as_str().unwrap();
+    assert_ne!(masked, graph);
+    assert!(
+        !got.to_string().contains(&graph),
+        "get_method 输出不能出现原始图 id：{got}"
+    );
+    assert!(masked.starts_with(&graph[..4]), "{masked}");
     app.shutdown_all().await;
 }

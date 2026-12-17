@@ -47,9 +47,10 @@
 //! # 取消
 //!
 //! 取消是协作式的。[`Cancel`] 置位后推理在下一个检查点自己收手，
-//! 上下文随返回值一起交回调用方。检查点有四类：每步开始、流里每收到一项之后、
-//! 每次工具执行前后，以及工具执行期间（用 `select!` 等待取消，取消时 drop 工具
-//! future 并为正在执行的调用补一条中断结果）。
+//! 上下文随返回值一起交回调用方。检查点有五类：每步开始、流里每收到一项之后、
+//! 读完流收尾之前（`stream.finish()` 与取消竞争）、每次工具执行前后，以及工具
+//! 执行期间（用 `select!` 等待取消，取消时 drop 工具 future 并为正在执行的调用补
+//! 一条中断结果）。
 //!
 //! 收手时上下文保持自洽：已完成的回复整块入栈，半截回复不入栈，
 //! 工具调用与工具结果数量相等。结束原因是 [`End::Cancelled`]。
@@ -517,6 +518,8 @@ impl Inference {
                         run.end = End::Cancelled;
                         return Ok(run);
                     }
+                    // 收尾也跟取消竞争：rig 现在读完流后 finish 立即完成，但仍
+                    // 把这一步当检查点，上游改成收尾还要等 I/O 时不会漏取消。
                     response = stream.finish() => response?,
                 },
                 None => stream.finish().await?,
@@ -1536,6 +1539,165 @@ mod tests {
             .push(Message::user("换个问法"))
             .await;
         assert_eq!(inference.context().len(), 2);
+    }
+
+    /// 取消 token 已置位时再次 `run`：同样不请求模型、不调 step 回调。
+    #[tokio::test]
+    async fn 已取消的句柄再次运行仍立即收手() {
+        let model =
+            MockCompletionModel::from_stream_turns([turn([MockStreamEvent::text("不该出现")])]);
+        let cancel = Cancel::new();
+        cancel.cancel();
+        let hook_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let recorded = Arc::clone(&hook_calls);
+        let mut inference = Inference::new(
+            model.clone(),
+            Context::from_messages([Message::user("问")]).await,
+        )
+        .with_cancel(cancel)
+        .with_step_hook(move |_context| {
+            recorded.fetch_add(1, Ordering::SeqCst);
+        });
+
+        for _ in 0..2 {
+            let run = inference.run().await.expect("取消不是错误");
+            assert_eq!(run.end, End::Cancelled);
+            assert!(run.steps.is_empty());
+        }
+        assert_eq!(model.requests().len(), 0, "已取消时两次都不该请求模型");
+        assert_eq!(
+            hook_calls.load(Ordering::SeqCst),
+            0,
+            "没有完成的步就不该调 step 回调"
+        );
+        assert_eq!(inference.context().len(), 1, "上下文原样不动");
+    }
+
+    /// `FinishReason::Stop` 但回复里带工具调用：rig 把停止原因归一成 `ToolUse`，
+    /// 推理照常执行工具并进入下一轮，最终仍是 `End::Answer`。
+    #[tokio::test]
+    async fn finish_reason_为_stop_但带工具调用时照常执行工具() {
+        let stop_then_tool = vec![
+            MockStreamEvent::tool_call("call_1", "add", json!({"a": 1, "b": 2})),
+            MockStreamEvent::FinalResponse(Finish {
+                reason: Some(FinishReason::Stop),
+                ..Finish::default()
+            }),
+        ];
+        let model = MockCompletionModel::from_stream_turns([
+            stop_then_tool,
+            turn([MockStreamEvent::text("等于 3。")]),
+        ]);
+        let (run, ctx) = go(Inference::new(
+            model.clone(),
+            Context::from_messages([Message::user("加")]).await,
+        )
+        .with_tools([adder()]))
+        .await;
+
+        assert_eq!(run.end, End::Answer);
+        assert_eq!(run.steps.len(), 2, "工具执行后还要再跑一轮");
+        assert_eq!(
+            run.steps[0].stop,
+            StopReason::ToolUse,
+            "带工具调用时 rig 把 Stop 归一成 ToolUse"
+        );
+        assert!(!run.steps[0].tools[0].is_error, "工具应真的被执行");
+        assert_eq!(
+            run.steps[0].tools[0].content,
+            vec![ToolResultContent::text("3")]
+        );
+        assert_eq!(run.answer().unwrap(), "等于 3。");
+        assert_eq!(model.requests().len(), 2);
+        assert_eq!(ctx.len(), 4);
+    }
+
+    /// 取消发生在步界：已完成的步照常记下并调用 step 回调，然后收手。
+    #[tokio::test]
+    async fn 取消的步也写回并调用_step_回调() {
+        let model = MockCompletionModel::from_stream_turns([
+            turn([MockStreamEvent::tool_call(
+                "call_1",
+                "add",
+                json!({"a": 1, "b": 2}),
+            )]),
+            turn([MockStreamEvent::text("第二轮不该开始")]),
+        ]);
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+        let recorded = Arc::clone(&seen);
+        let cancel = Cancel::new();
+        let mut inference = Inference::new(
+            model.clone(),
+            Context::from_messages([Message::user("加")]).await,
+        )
+        .with_tools([adder()])
+        .with_cancel(cancel.clone())
+        .with_step_hook(move |context| {
+            recorded.lock().expect("记录锁").push(context.len());
+        });
+
+        // 工具结果写回时（on_tool 回调里）取消：这一轮仍然算一步并回调。
+        let run = inference
+            .run_streaming_with_tools(|_| {}, |_| cancel.cancel())
+            .await
+            .expect("取消不是错误");
+        assert_eq!(run.end, End::Cancelled);
+        assert_eq!(run.steps.len(), 1);
+        assert_eq!(
+            *seen.lock().expect("记录锁"),
+            vec![3],
+            "取消的步也要调用 step 回调"
+        );
+        assert_eq!(model.requests().len(), 1, "不该进入第二轮");
+    }
+
+    /// 模型流一直挂在等第一项时取消：同样立刻收手，不写回半截回复。
+    #[tokio::test]
+    async fn 模型还没吐字时取消也立即收手() {
+        use crate::config::{Provider, build_model};
+
+        // 只接连接、从不回话的假端点：让模型流悬在等响应上。
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let silent = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        let key_file =
+            std::env::temp_dir().join(format!("the-iris-infer-silent-key-{}", std::process::id()));
+        std::fs::write(&key_file, "test-key\n").unwrap();
+        let provider = Provider {
+            model: "silent".to_string(),
+            base_url: Some(format!("http://{addr}/v1")),
+            api_key_file: Some(key_file.display().to_string()),
+            api_key_env: "IRIS_TEST_KEY_ABSENT".to_string(),
+            timeout_secs: 0,
+        };
+        let model = build_model(&provider, &std::collections::BTreeMap::new(), "").unwrap();
+        let cancel = Cancel::new();
+        let mut inference =
+            Inference::new(model, Context::from_messages([Message::user("问")]).await)
+                .with_cancel(cancel.clone());
+        let trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            trigger.cancel();
+        });
+
+        let started = std::time::Instant::now();
+        let run = inference.run().await.expect("取消不是错误");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "取消应在等模型时立刻收手，耗时 {:?}",
+            started.elapsed()
+        );
+        assert_eq!(run.end, End::Cancelled);
+        assert!(run.steps.is_empty(), "半截回复不入栈");
+        assert_eq!(inference.context().len(), 1, "上下文停在提问上");
+        silent.abort();
+        let _ = std::fs::remove_file(&key_file);
     }
 
     /// 工具结果写回之后取消：在步界收手，已执行的调用不失。

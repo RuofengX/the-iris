@@ -616,6 +616,15 @@ async fn 远端不回应_cancel_task_时_sigterm_仍能退出() {
         .expect("等待 khala serve 退出失败");
     assert!(status.success(), "khala serve 应以成功状态退出：{status}");
 
+    // 退出时读/写两个控制端点套接字文件都要被删掉。
+    for socket in [&read_socket, &write_socket] {
+        assert!(
+            !socket.exists(),
+            "SIGTERM 退出后应删除套接字文件 {}",
+            socket.display()
+        );
+    }
+
     // 图数据已落盘：关闭时先把在飞节点写回 cancelled，不依赖远端回应。
     let db = dir.0.join("db").join("graphs.db");
     let store = khala::store::GraphStore::open(&db).await.expect("读图谱库");
