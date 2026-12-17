@@ -664,7 +664,7 @@ mod tests {
     fn config_in(label: &str) -> Config {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let index = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir: PathBuf = std::env::temp_dir().join(format!(
+        let dir: PathBuf = std::path::PathBuf::from("/tmp").join(format!(
             "infer-server-unit-{}-{index}-{label}",
             std::process::id()
         ));

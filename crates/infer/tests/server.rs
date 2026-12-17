@@ -44,7 +44,7 @@ fn temp_dir(label: &str) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|since| since.as_nanos())
         .unwrap_or_default();
-    let dir = std::env::temp_dir().join(format!(
+    let dir = std::path::PathBuf::from("/tmp").join(format!(
         "iris-infer-test-{}-{nanos}-{index}-{label}",
         std::process::id()
     ));

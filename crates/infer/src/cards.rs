@@ -665,8 +665,8 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         use std::sync::Arc;
 
-        let root =
-            std::env::temp_dir().join(format!("iris-infer-cards-perm-{}", std::process::id()));
+        let root = std::path::PathBuf::from("/tmp")
+            .join(format!("iris-infer-cards-perm-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let store = core::SessionStore::open(root.join("infer.db"))
             .await
@@ -724,8 +724,8 @@ mod tests {
             }
         });
 
-        let root =
-            std::env::temp_dir().join(format!("iris-infer-cards-lock-{}", std::process::id()));
+        let root = std::path::PathBuf::from("/tmp")
+            .join(format!("iris-infer-cards-lock-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let store = core::SessionStore::open(root.join("infer.db"))
             .await
@@ -791,8 +791,8 @@ mod tests {
         use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
         use std::sync::Arc;
 
-        let root =
-            std::env::temp_dir().join(format!("iris-infer-cards-migrate-{}", std::process::id()));
+        let root = std::path::PathBuf::from("/tmp")
+            .join(format!("iris-infer-cards-migrate-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).expect("建目录");
         let db = root.join("cards.db");

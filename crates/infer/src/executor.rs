@@ -1454,7 +1454,7 @@ mod tests {
     /// 建一个临时目录，里面放一个空的会话库。
     fn temp_dir(label: &str) -> PathBuf {
         let index = NEXT_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
+        let dir = std::path::PathBuf::from("/tmp").join(format!(
             "infer-executor-unit-{}-{index}-{label}",
             std::process::id()
         ));
