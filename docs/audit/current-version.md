@@ -96,8 +96,9 @@
   写进文档；C-17 `Emitter` 增量（`Update::Reasoning` 追加 + `ReplaceReasoning`）、
   `contextId` 不回写空、渲染失败后继续排空；C-18 私有目录回退提示给用户；infer 锁中毒
   统一、配置校验与取消/并发/历史/存储失败/按请求 MCP 成功路径测试补齐。
-- **仍属后续**：跨 crate 重复小工具下沉；真实 Podman 路径（门控测试）需环境；
-  `base64` 版本分叉与 `rmcp` 锁 3.13.0；真实 bootc 镜像启动与升级验证。
+- **仍属后续**：跨 crate 重复小工具下沉；irish 交互循环自动化；持久化 TaskStore、
+  push notifications/gRPC。已经补上的：真实 Podman 路径（bootc 真机实测）、
+  `base64`/`rmcp` 版本一致、真实 bootc 镜像启动（升级/回滚仍需镜像仓库）。
 
 其余发现供后续排期（每条都能落到 文件:行号，此处只给关键证据与修复方向）。
 
@@ -175,9 +176,7 @@
   卡片 `mcp` 也已在 `irisos/render-config.py` 里同步：`AGENT_KEYS` 包含 `mcp`，与
   `default_mcp` 共用同一份校验（只允许 HTTP MCP、拒绝 `command`/`args`/`env`/`cwd`、
   拒绝 `authorization`/`headers` 字面凭据，需要 `url` 或 `socket`）。
-- 依赖/可复现性：`Cargo.toml` 的 `toml = "0.9"` 无人使用（第二批已删）；`irisos/README.md` 构建命令缺 `--locked`、devShell 缺 `skopeo`/`jq` 且默认写死 `http_proxy`（第二批已修，`systemd-tmpfiles` 仍未进 devShell，已写明替代命令）；khala 已去 `rand` 改 `getrandom`。仍待后续：
-  `base64` 版本分叉（workspace `0.23` / boxes、skill `0.22` 直接依赖）；根 `Cargo.toml` 的
-  `rmcp = "3.12"` 实际锁到 3.13.0（声明与锁定不一致）。
+- 依赖/可复现性：`Cargo.toml` 的 `toml = "0.9"` 无人使用（第二批已删）；`irisos/README.md` 构建命令缺 `--locked`、devShell 缺 `skopeo`/`jq` 且默认写死 `http_proxy`（第二批已修，`systemd-tmpfiles` 仍未进 devShell，已写明替代命令）；khala 已去 `rand` 改 `getrandom`。已修：`base64` 统一到 workspace `0.23`（boxes/skill 改 `base64.workspace = true`）；根 `Cargo.toml` 的 `rmcp` 声明改 `3.13`，与 Cargo.lock 一致。
 
 ## 四、上游复用核对（结论：合规）
 
@@ -233,9 +232,11 @@
 3. 隐式上限与配置契约：MCP 超时/响应上限显式化或写明、统一 `0` 语义、渲染器校验（已修）。
 4. infer 能力补齐：卡片 `mcp`、REST 绑定、任务记录层主体过滤与 `allow_self` 自调用主体
    继承均已落地；仍待：持久化 TaskStore、push notifications 与 gRPC。
-5. 仍属后续：真实 bootc 镜像启动/升级/回滚（真机）、真实 Podman 集成测试环境
-   （`IRIS_BOXES_TEST_PODMAN=1`）、`base64` 版本分叉与 `rmcp` 声明/锁定不一致、
-   irish 交互循环自动化。
+5. 仍属后续：bootc 升级/回滚验证（启动与 provision 已在真机验过）、真实 Podman
+   集成测试 CI 化（已在本机 bootc 真机跑通）、真实模型 key、irish 交互循环自动化。
+   本轮又修：`cards.db` 新建即 0700/0600、`Registry::delete` 先落库再移内存、
+   `base64` 统一到 workspace `0.23`、`rmcp` 声明改 `3.13`与锁定一致；
+   `a2a-server-lf` 的 `subscribe` 快照已对照源码核实无敏感 metadata 泄露。
 6. 文档同步：本轮已对齐 `docs/guide/infer.md`、根 `README.md`、`docs/plan/final-state.md`、
    `docs/design/architecture.md`、`docs/design/threat-model.md` 与本文件；`docs/guide/khala.md`、
    `docs/design/config.md`、`docs/guide/irisos.md`、`irisos/**` 与 `crates/**` 由其他

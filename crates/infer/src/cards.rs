@@ -122,17 +122,31 @@ impl AgentEntry {
 
 impl Registry {
     /// 打开卡片库并装载全部卡片；库里没有的配置智能体按 id 补种。
+    ///
+    /// 新建的卡片库目录为 0700、新建的库文件收紧到 0600（均受 umask 再收紧），
+    /// 与 `core::SessionStore::open` 一致；卡片 `mcp` 可能带凭据，库不能靠单元
+    /// `UMask` 兜底。已存在的目录与文件不改。
     pub async fn open(options: RegistryOptions) -> Result<Arc<Self>, CardError> {
         if let Some(parent) = options
             .store_path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
         {
-            std::fs::create_dir_all(parent)
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)
                 .map_err(|error| CardError::Store(format!("创建卡片库目录失败: {error}")))?;
         }
+        let existed = options.store_path.exists();
         let conn = Connection::open(&options.store_path)
             .map_err(|error| CardError::Store(error.to_string()))?;
+        if !existed {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&options.store_path, std::fs::Permissions::from_mode(0o600))
+                .map_err(|error| CardError::Store(format!("收紧卡片库文件权限失败: {error}")))?;
+        }
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS cards (id TEXT PRIMARY KEY, spec TEXT NOT NULL)",
         )
@@ -232,14 +246,16 @@ impl Registry {
         Ok(spec)
     }
 
-    /// 删除一张卡片。
+    /// 删除一张卡片。先落库再移除内存条目，避免库删失败时两边不一致。
     pub async fn delete(&self, id: &str) -> Result<(), CardError> {
         let id = id.trim();
         let mut agents = self.agents.write().await;
-        if agents.remove(id).is_none() {
+        if !agents.contains_key(id) {
             return Err(CardError::NotFound(id.to_string()));
         }
-        self.remove(id)
+        self.remove(id)?;
+        agents.remove(id);
+        Ok(())
     }
 
     fn load_all(&self) -> Result<Vec<InferAgent>, CardError> {
@@ -506,5 +522,54 @@ mod tests {
         for bad in ["", "Iris", "a_b", "-a", "a-", "a b", "中"] {
             assert!(validate_agent_id(bad).is_err(), "应拒绝: {bad}");
         }
+    }
+
+    /// 卡片 `mcp` 可能带凭据，卡片库不能只靠单元 `UMask` 兑底：
+    /// 新建目录 0700、新建库文件 0600，与 `core::SessionStore::open` 一致。
+    #[tokio::test]
+    async fn 卡片库目录与文件权限收紧() {
+        use super::{Registry, RegistryOptions};
+        use crate::executor::Shared;
+        use std::collections::HashMap;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::{Arc, Mutex};
+
+        let root =
+            std::env::temp_dir().join(format!("iris-infer-cards-perm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = core::SessionStore::open(root.join("infer.db"))
+            .await
+            .expect("打开会话库");
+        let shared = Arc::new(Shared {
+            store,
+            lineage: Mutex::new(HashMap::new()),
+            task_owners: Mutex::new(HashMap::new()),
+            terminal_task_limit: Some(256),
+        });
+        let db = root.join("cards").join("cards.db");
+        let _registry = Registry::open(RegistryOptions {
+            store_path: db.clone(),
+            seed: Vec::new(),
+            base: "http://localhost".to_string(),
+            socket: root.join("infer.sock"),
+            tools: Vec::new(),
+            model: Arc::new(|_| Err("测试不会建卡片".to_string())),
+            shared,
+        })
+        .await
+        .expect("打开卡片注册表");
+
+        let dir_mode = std::fs::metadata(db.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700, "新建卡片库目录应 0700，实际 {dir_mode:o}");
+        let file_mode = std::fs::metadata(&db).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            file_mode, 0o600,
+            "新建卡片库文件应 0600，实际 {file_mode:o}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

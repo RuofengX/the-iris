@@ -255,16 +255,16 @@ qcow2（`~/.local/share/libvirt/images/irisos-cloud-45.qcow2`）；
 
 ### 缺口（要打通终态需先解决）
 
-1. **rootful podman / bootc-image-builder**：本机 `sudo` 需密码；否则改走 qemu 直接
-引导。
-2. **真实 Podman 集成测试**：需要宿主用户态 `podman.socket` 与预载镜像
-（`docker.io/library/debian:12-slim`）。
+1. **rootful podman / bootc-image-builder**：本机 `flatpak-spawn --host sudo -n podman`
+   可用（已实测产出 qcow2 并纯 qemu 起动验证）。
+2. **真实 Podman 集成测试**：已在 bootc 真机（SELinux enforcing + rootless `podman.socket`
+   + 烘进镜像的 `quay.io/fedora/fedora-minimal:42`）里跑通两个真实 Podman 测试。
 3. **上游缺口**（需要 issue 或本地薄封装，不能重造）：
    - `rig-rmcp` 的 `McpTool` 没有 drop-cancel（core 已绕开）；
    - `rig-a2a` 的 `Reply` 无 `task_id`、无公开取消（core 自研薄层）；
    - `cap-std` 不能表达本项目的 fs 策略（core 自研 `safe_fs`）；
-   - a2a-server-lf 的 `subscribe` 快照可能带未清理 metadata（需要上游清理或 infer
-   在入口先发一版清理快照）。
+   - a2a-server-lf 的 `subscribe` 快照已对照 0.6.0 源码核实：首帧用新建 Task（`metadata=None`）
+     或经过 `SanitizingTaskStore::get` 的存储任务，不泄露敏感 metadata（不再列为缺口）。
 4. **需要明确的边界**：多租户与鉴权（当前单用户 appliance + 共享组 0660、套接字
    权限是唯一边界）；khala 图 id 是否拆独立写凭据（当前按设计只做文档硬约束）。
    infer 的主体隔离（UDS uid / HTTP token 摘要）已实现：会话键、父任务、取消句柄、

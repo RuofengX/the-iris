@@ -104,15 +104,16 @@
 
 | 项 | 描述与依据 | 建议/状态 |
 | --- | --- | --- |
-| `cards.db` 无显式权限收紧 | `Registry::open` 只 `create_dir_all` + `Connection::open`，不像 `SessionStore` 那样 `chmod 0600`（`crates/infer/src/cards.rs:107-121` vs `core/src/store.rs:60-85`）；systemd 部署靠 `UMask=0077` 兜底，非 systemd 依赖进程 umask | 文档标注或改为显式收紧；**待确认**是否有意如此 |
+| `cards.db` 依赖 `UMask` 兑底（已修） | `Registry::open` 原来只 `create_dir_all` + `Connection::open`（`crates/infer/src/cards.rs`）；现与 `core::SessionStore::open` 一致：新建目录 0700、新建库文件 0600（已存在的不改），并有单测 `卡片库目录与文件权限收紧` | 已修 |
 | 任务记录层主体过滤（已修） | `Shared.task_owners` 记 task id 到主体，跟终态记录同寿命（`SanitizingTaskStore` 回收时一起清）；每卡片 handler 装 `with_authorizer`（`executor.rs::authorize_task`），跨主体 `GetTask`/`CancelTask`/`SubscribeToTask` 一律 `TASK_NOT_FOUND`（不会先把任务标成已取消）；`ListTasks` 由 `PrincipalScopedHandler` 逐页取回后按主体过滤并重算分页字段（`crates/infer/src/executor.rs`、`cards.rs`） | 已修；集成测试 `跨主体不能读取或取消别人的任务` 覆盖。剩余边界：任务入 store 到 `run_task` 登记归属之间有极短窗口（同主体也会拿到 `TASK_NOT_FOUND`，跨主体不泄露存在性） |
-| 卡片 `mcp` 凭据 | 卡片 `mcp` 随 `cards_db` 保存并可由 `GET /cards` 读回（同 token 主体可见）；`irisos.toml` 路径上的卡片 `mcp` 与 `default_mcp` 共用同一份校验（拒绝 `authorization`/`headers` 字面凭据、只允许 HTTP）；运行时经 `/cards` 写入的卡片 `mcp` 仍允许带凭据，它们仅存于 0600 的 `cards.db`（systemd 部署靠 `UMask=0077` 与 `iris-infer` 的加固单元） | 已接受：运行时卡片可带凭据，保持同等权限（同 token 主体可读回）；如需分隔，待产品决定 |
+| 卡片 `mcp` 凭据 | 卡片 `mcp` 随 `cards_db` 保存并可由 `GET /cards` 读回（同 token 主体可见）；`irisos.toml` 路径上的卡片 `mcp` 与 `default_mcp` 共用同一份校验（拒绝 `authorization`/`headers` 字面凭据、只允许 HTTP）；运行时经 `/cards` 写入的卡片 `mcp` 仍允许带凭据，它们仅存于 0600 的 `cards.db`（新建即 0600，不靠 `UMask` 兑底） | 已接受：运行时卡片可带凭据，保持同等权限（同 token 主体可读回）；如需分隔，待产品决定 |
+| 卡片删除/覆盖的库与内存一致性（已修） | `Registry::delete` 原来先 `agents.remove(id)` 再写库，写库失败时会内存已删而库里还在；现改为先 `remove(id)` 落库成功再移内存条目 | 已修 |
 | `allow_self` 自调用（已修） | 自调用工具经本机 UDS 回连 infer，连接方 uid 即 `iris-infer` 自身；执行器按「内部调用」放行（可引用任意存在的父任务），子任务继承父任务主体，也能读取/取消这些任务（`crates/infer/src/executor.rs`） | 已修；集成测试 `自调用子任务继承父任务主体` 覆盖。边界：同 uid 的本机客户端都在该信任圈内（与现有「同 uid 即同信」一致） |
 | `infer.db` / 已有文件权限不重写 | `SessionStore::open` 只对新建文件收紧（、目录新建时 0700），已有文件/目录不改；若之前被放宽，后续不会自动纠正 | 上机用 `ls -l` 核对；运维责任 |
 | boxes 工作目录内的文件默认 0644 | 工作目录自身 0700 挡住同机其他用户遍历，但通过工具创建的目录/文件是 0755/0644（受 umask 再收紧），若目录权限被改宽则内容可读；`fs_edit` 保留原文件 mode（`boxes/src/fs.rs:699`） | 单用户假设下影响有限；多用户场景需重新评估 |
-| Task 快照窗口 | infer 用 `SanitizingTaskStore` 包住任务库，`create/update/get/list` 都先清敏感 metadata（`infer/src/executor.rs:911-953`）；但 `docs/plan/final-state.md` §四指出上游 `a2a-server-lf` 的 `subscribe` 快照可能带未清理 metadata，需要上游或在入口先发一版清理快照。当前 infer 源码里没有 `subscribe` 特判 | **待确认**：需对照 a2a-server-lf 的订阅实现核实；若有窗口，`iris.mcp` 与 `khala.graph_token` 可能回给任务订阅者 |
+| Task 快照窗口（已核实无泄露） | 上游 `a2a-server-lf 0.6.0` 的 `subscribe_to_task`：活动任务首帧来自 `ExecutionManager.start` 里的 `task.clone()`，而该 task 由 `prepare_task_for_execution` 构造——新建时 `Task.metadata` 为 `None`（只有请求的 message 进 `history`），续接时来自 `SanitizingTaskStore::get`（已清理）；两轮之间订阅的 `load_task` 也读同一包装；流事件由 infer 的 `task_snapshot` 与带清理的状态/产物构造（`crates/infer/src/executor.rs`） | 无泄露；已对照上游源码核实，不依赖 infer 添加 `subscribe` 特判 |
 | 真机验证缺口（已缩小） | 真实 Podman 集成测试默认跳过（未设 `IRIS_BOXES_TEST_PODMAN` 直接返回 ok）；已在 bootc 真机（SELinux enforcing、rootless podman、烘进镜像的 `fedora-minimal:42`）里跑通两个真实 Podman 测试，以及 bootc 镜像启动、provision、四服务、UDS/对外 HTTP、卡片 CRUD、irish；仍未验：bootc 升级/回滚、真实模型 key、SSH 交互/scp/sftp、getty 下的登录壳（`irisos/README.md` §11） | 真机验证入口入仓在 `irisos/bootc-verify/`；剩 CI 化与升级/回滚 |
-| `iris` 登录壳链路上机未验证 | `/etc/profile.d/60-iris-irish.sh` 靠 `/etc/profile` source；getty/sshd 与 `irish -c` 路径尚未在 bootc 主机跑通 | 上机验收表见 `irisos/README.md` §8 |
+| `iris` 登录壳链路上机未验证（部分） | `/etc/profile.d/60-iris-irish.sh` 靠 `/etc/profile` source；`irish -c` 与 sshd 已在 bootc 真机验证，`getty`、SSH 交互与 scp/sftp 未上机 | 上机验收表见 `irisos/README.md` §8 |
 | `iris.mcp` 路径进内存任务记录 | 请求 metadata 的 `iris.mcp` 不进 `Task.history`/`Task.metadata`（`sanitize_task` 清 `iris.mcp`、`authorization`、`headers`、`secret`、`token`），但会留在内存中的请求/日志可能包含本机 socket 路径（仅路径，不是凭据） | 路径本身无凭据价值；套接字权限与随机名是边界 |
 | 密码/SSH 初始凭证 | 镜像不包含密码或 SSH 密钥；provision 不设密码，需运维用 `passwd` 或 `--ssh-key-file` | 运维流程，见 `irisos/README.md` §5 |
 | 密钥重装/换机不可解密 | `systemd-creds` 默认 TPM2+host key 绑定；无 TPM2 时退化为 `/var/lib/systemd/credential.secret`（root-only）；无自动轮换 | 文档已写；运维风险 |
@@ -146,14 +147,14 @@
 - bootc 镜像启动（`irisos/bootc-verify/`）已验；升级/回滚、systemd credentials 在真实
   TPM2/host key 上的行为、真实模型 key、SSH 交互/scp/sftp 与 getty 下的 irish 登录壳未验。
 - irish 交互循环自动化、`CancelUnconfirmed` 端到端路径。
-- 上游 `a2a-server-lf` 的 `subscribe` 快照是否绕过 `SanitizingTaskStore`（见 4.3，待确认）。
+- 上游 `a2a-server-lf` 的 `subscribe` 快照已对照 0.6.0 源码核实不走漏敏感 metadata（见 4.3）。
 - 任务记录层主体过滤与 `allow_self` 自调用已补集成测试（见 4.3）；仍有极短登记窗口与同 uid 内部调用信任圈。
 - 以不同 UID 连接的 `::` 端到端主体隔离（`crates/e2e/README.md` 已写明要暴露 UDS 主体中间件或可注入 `ModelFactory` 的构造器才能补）。
-- `cards.db` 在非 systemd 下的文件权限。
+- `cards.db` 在非 systemd 下的文件权限（新建目录 0700 / 库文件 0600 已修并单测）；
 
 ## 7. 与代码/文档不一致处（供修正参考）
 
 1. 已对齐：`docs/plan/final-state.md` 不再写 irish 的 `?` 切换模式；`docs/guide/khala.md`、`crates/skill/README.md`（卡片 `mcp` 现为合法字段）、`docs/guide/infer.md`、`README.md`、`docs/design/architecture.md` 与本文件已按当前代码同步（`docs/guide/khala.md`、`docs/design/config.md`、`docs/guide/irisos.md`、`irisos/**`、`crates/**` 由其他 worker 负责，未改）。
-2. `cards.db` 权限：`core::SessionStore` 显式 0700/0600，但 infer 的 `cards.rs` 未做同样收紧，仅靠单元 `UMask=0077`（见 4.3）。是否补与 `store.rs` 一致的显式收紧 **待确认**。
+2. 已修：`cards.db` 现在与 `core::SessionStore` 一样显式收紧（新建目录 0700、库文件 0600，见 4.3）。
 3. 运行时经 `/cards` 写入的卡片 `mcp` 可带凭据（`irisos.toml` 路径已与 `default_mcp` 一样拒绝字面凭据）；是否把运行时凭据也改为独立性校验或凭证引用（见 4.3，待产品决定）。
 4. `docs/design/config.md` 说「共享目录与套接字权限」与 `tmpfiles`/`provision.sh`/代码一致；本文未发现其它不一致。

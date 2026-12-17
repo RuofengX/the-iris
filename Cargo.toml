@@ -29,7 +29,7 @@ ratatui = { version = "0.30", features = ["scrolling-regions"] }
 crossterm = "0.29"
 tui-markdown = { version = "0.3", default-features = false }
 
-rmcp = { version = "3.12", default-features = false, features = [
+rmcp = { version = "3.13", default-features = false, features = [
     "client",
     "transport-child-process",
     "transport-streamable-http-client-reqwest",

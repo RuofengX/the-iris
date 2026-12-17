@@ -20,7 +20,7 @@ rusqlite.workspace = true
 tokio-rusqlite.workspace = true
 # 与 rmcp 的 skills-fs 使用同一个 YAML 解析器，避免两套解析结果不一致。
 yaml_serde = "0.10"
-base64 = "0.22"
+base64.workspace = true
 percent-encoding = "2"
 mime_guess = "2"
 
