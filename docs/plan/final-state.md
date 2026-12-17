@@ -155,7 +155,7 @@ microVM 隔离选项、租户删除/归档 API、用 Podman 事件流替代轮�
 
 - `irisos/Containerfile` 产 bootc 镜像（BASE_IMAGE 固定 digest，构建后不留构建工具）；
 四个 systemd 单元带加固（infer 系统服务独占加密凭证、用户单元 ProtectSystem=strict），
-sysusers/tmpfiles 不依赖不存在的用户名，共享目录 5775 sticky，`provision.sh` 幂等且
+sysusers/tmpfiles 不依赖不存在的用户名，共享目录 3775 sticky，`provision.sh` 幂等且
 出错不假阳性；`render-config.py` 严格校验租户 id/uid/provider 名/凭据字段；
 irish 是默认 shell。
 

@@ -20,7 +20,7 @@ irisOS 用 systemd 把各进程编排在一起：每个 crate 一个进程、一
   `/usr/bin/irish` 且 `irish -c` 可用。bootc 镜像本身的启动未验证。
 - 2026-12-16 再验证：用真实模型端点（OpenAI 兼容 + SSE）跑通推理链路——
   JSON-RPC `SendMessage` 与 `irish -p '你好'` 都返回了模型回答。跨 UID 通道
-  用共享目录 `/run/iris/sockets`（5775 setgid+sticky）与 `iris-services` 组，
+  用共享目录 `/run/iris/sockets`（3775 setgid+sticky）与 `iris-services` 组，
   套接字权限 0660。
 - 镜像、仓库、内核 cmdline 中都不包含任何密钥。密钥只通过 systemd credentials 交给 `iris-infer.service`。
 
@@ -35,7 +35,7 @@ irisOS 用 systemd 把各进程编排在一起：每个 crate 一个进程、一
 | `irisos/systemd/user/iris-khala.service` | `/usr/lib/systemd/user/iris-khala.service` | 用户服务（`systemd --user`） |
 | `irisos/systemd/user/iris-boxes.service` | `/usr/lib/systemd/user/iris-boxes.service` | 用户服务；依赖用户级 rootless `podman.socket` |
 | `irisos/sysusers/iris.conf` | `/usr/lib/sysusers.d/iris.conf` | 系统用户 `iris-infer` 与共享组 `iris-services`（不创建人类用户） |
-| `irisos/tmpfiles/iris.conf` | `/usr/lib/tmpfiles.d/iris.conf` | `/var/lib/iris`、`/var/lib/iris/credstore` 与跨 UID 共享目录 `/run/iris/sockets`（5775 setgid+sticky，属组 `iris-services`，组可写但只有属主/root 能删改别人的套接字）；节点目录 `khala-nodes` 不在这里声明（属主是首次启动才创建的主用户），由 `provision.sh` 的 `ensure_khala_node_socket_dir` 创建为 `<primary>:iris-services` 2710 |
+| `irisos/tmpfiles/iris.conf` | `/usr/lib/tmpfiles.d/iris.conf` | `/var/lib/iris`、`/var/lib/iris/credstore` 与跨 UID 共享目录 `/run/iris/sockets`（3775 setgid+sticky，属组 `iris-services`，组可写但只有属主/root 能删改别人的套接字）；节点目录 `khala-nodes` 不在这里声明（属主是首次启动才创建的主用户），由 `provision.sh` 的 `ensure_khala_node_socket_dir` 创建为 `<primary>:iris-services` 2710 |
 | `irisos/provision.sh` | `/usr/libexec/irisos/provision.sh` | 首次启动 provisioning（不自动执行，手动以 root 运行；把 irisos.toml 渲染成 systemd 配置） |
 | `irisos/render-config.py` | `/usr/libexec/irisos/render-config.py` | 把 `irisos.toml` 渲染成各单元 `10-config.conf` 与 irish profile 脚本 |
 | `irisos.toml`（仓库根，gitignore） | `/usr/libexec/irisos/irisos.toml`（构建时剥离 `api_key`） | 部署配置唯一来源；`provision.sh` 落盘到 `/etc/irisos/irisos.toml` 时是 `0600` |
@@ -133,7 +133,7 @@ sudo /usr/libexec/irisos/provision.sh
 `provision.sh` 以 root 在已启动的 irisOS 上运行，执行：
 
 1. 确保 `/etc/shells` 包含 `/usr/bin/irish`。
-2. 应用 `systemd-sysusers`，确认系统用户 `iris-infer` 与共享组 `iris-services`（把 `iris-infer` 与主用户 `iris` 加入该组），创建共享套接字目录 `/run/iris/sockets`（root:iris-services，5775 setgid+sticky，见 §4.2），并创建/修正 `/var/lib/iris`（0755 root:root）与 `/var/lib/iris/credstore`（0700 root:root）；节点目录 `/run/iris/sockets/khala-nodes` 也由脚本建为 `<primary>:iris-services` 2710。
+2. 应用 `systemd-sysusers`，确认系统用户 `iris-infer` 与共享组 `iris-services`（把 `iris-infer` 与主用户 `iris` 加入该组），创建共享套接字目录 `/run/iris/sockets`（root:iris-services，3775 setgid+sticky，见 §4.2），并创建/修正 `/var/lib/iris`（0755 root:root）与 `/var/lib/iris/credstore`（0700 root:root）；节点目录 `/run/iris/sockets/khala-nodes` 也由脚本建为 `<primary>:iris-services` 2710。
 3. 创建/修正主用户 `iris`（`useradd -m -s /usr/bin/irish iris`；已存在则确保 shell 为 `/usr/bin/irish`），创建主用户 `~/.agents` 目录（用户单元 `ProtectSystem=strict` 的 `ReadWritePaths`），并确保 `/etc/subuid`、`/etc/subgid` 有 rootless Podman 需要的范围（Fedora 的 `useradd` 默认自动分配；脚本会检查并在缺失时用 `usermod --add-subuids/--add-subgids` 兜底）。
 4. 创建/修正 break-glass 管理员 `iris-admin`（shell `/bin/bash`，加入 `wheel` 组，作为退路）；root 的登录 shell 也设为 `/usr/bin/irish`。
 5. 可选安装 SSH 公钥（`--ssh-key-file`）。
@@ -190,7 +190,7 @@ sudo /usr/libexec/irisos/provision.sh
 | 项 | 值 |
 | --- | --- |
 | 共享组 | `iris-services`（`irisos/sysusers/iris.conf` 创建；`provision.sh` 把 `iris` 与 `iris-infer` 都加入） |
-| 共享目录 | `/run/iris/sockets`（`tmpfiles.d` 与 `provision.sh` 创建为 5775 setgid+sticky root:iris-services；组可写才允许组内服务在里面创建自己的套接字，setgid 让新建套接字继承属组 `iris-services`，sticky 阻止同组进程删除/顶替别人的套接字） |
+| 共享目录 | `/run/iris/sockets`（`tmpfiles.d` 与 `provision.sh` 创建为 3775 setgid+sticky root:iris-services；组可写才允许组内服务在里面创建自己的套接字，setgid 让新建套接字继承属组 `iris-services`，sticky 阻止同组进程删除/顶替别人的套接字） |
 | 套接字权限 | 固定 `0660`；属组由共享目录 `/run/iris/sockets` 的 setgid 继承 `iris-services`。没有 mode/group 配置项 |
 
 各单元里现在只保留路径类配置：
@@ -374,7 +374,7 @@ sudo systemctl restart iris-infer.service
 | `irish` 登录 shell 场景未在 bootc 主机验证 | getty/sshd、scp/sftp、脚本、非 TTY 需上机实测 | 已 shell 化（brush）：普通命令直接执行，行首 `:`/`::` 走 A2A 聊天；libvirt VM 验证过 `irish -c` 与 `irish -p '你好'` |
 | 凭证读取已实现 | `Provider::api_key` 按 `api_key_file` → `IRIS_API_KEY_FILE` → `$CREDENTIALS_DIRECTORY/iris-infer-api-key` → `api_key_env` 顺序找密钥 | 已实现并有单测；infer 从 `IRIS_API_KEY_FILE` / `$CREDENTIALS_DIRECTORY/iris-infer-api-key` 读密钥 |
 | `khala` 已改为 A2A 交给 infer | 图存储改 SQLite 三库；只需 `IRIS_KHALA__A2A__SOCKET` 走 UDS（无 token） | 已实现并有单测；libvirt VM 用真实模型端点跑过 A2A 链路 |
-| `iris-infer` 系统服务与用户级 MCP 端点互通 | `ProtectHome=yes` 隐藏 `/home`、`/root`、`/run/user`，infer 读不到用户家目录与 `$XDG_RUNTIME_DIR` 下的 socket | 已建跨 UID 通道：共享组 `iris-services` + `/run/iris/sockets`（5775 setgid+sticky），各服务单元配 `SOCKET_DIR` 等路径（套接字权限固定 0660、属组由 setgid 目录继承，见 §4.2）；infer 的本机 A2A 入口 `infer.sock` 也在同一目录；工具由调用者在请求 metadata 的 `iris.mcp` 里按请求提供（irish 每轮按引导符给 `boxes` 或当前 shell MCP），智能体配置不挂固定 MCP |
+| `iris-infer` 系统服务与用户级 MCP 端点互通 | `ProtectHome=yes` 隐藏 `/home`、`/root`、`/run/user`，infer 读不到用户家目录与 `$XDG_RUNTIME_DIR` 下的 socket | 已建跨 UID 通道：共享组 `iris-services` + `/run/iris/sockets`（3775 setgid+sticky），各服务单元配 `SOCKET_DIR` 等路径（套接字权限固定 0660、属组由 setgid 目录继承，见 §4.2）；infer 的本机 A2A 入口 `infer.sock` 也在同一目录；工具由调用者在请求 metadata 的 `iris.mcp` 里按请求提供（irish 每轮按引导符给 `boxes` 或当前 shell MCP），智能体配置不挂固定 MCP |
 | `/etc/passwd` 与 rollback | 人类用户在 provisioning 创建于 `/etc/passwd`；rollback 可能回退 `/etc` 改动（shell、用户、`/etc/shells`、两个 drop-in 目录 `/etc/systemd/system/iris-infer.service.d/` 与 `/etc/systemd/user/iris-boxes.service.d/`） | `/var` 中的密钥和 linger 不受影响；升级/回滚后重跑 `provision.sh` 并核对。不要在镜像里创建人类用户 |
 | 单元配置与升级覆盖 | bootc 升级会原子更新 `/usr` 里的单元文件，直接改过的 `Environment=` 会被新镜像的默认值覆盖 | 机器本地改配置用 `systemctl edit` / `systemctl --user edit` 写 drop-in（在 `/etc` 下，不受 `/usr` 更新覆盖）；升级后核对 `systemctl cat` |
 | 二进制 glibc/架构不匹配 | nix devShell 产物在 Fedora bootc 45 上可能无法启动 | `Containerfile` 在改解释器的同一层临时安装 `patchelf`，按构建容器架构（x86_64 或 aarch64）把五个二进制的解释器与 RPATH 改回系统路径（其他架构构建报错）后在同一层移除；2026-12-16 在 Fedora 45 容器里验证 x86_64 可运行；aarch64 与 bootc 主机未验证 |
@@ -396,7 +396,7 @@ sudo systemctl restart iris-infer.service
 - shell（本次重跑）：`bash -n irisos/provision.sh` 通过。渲染器与部署文件静态检查见 `python3 -m unittest discover -s irisos/tests -v`（27 项：`test_render_config.py` 21 项 + `test_deploy_files.py` 6 项）。
 - systemd unit：四单元里的 JSON（`IRIS_INFER__AGENTS`）与渲染出的 `10-config.conf` 由渲染器测试覆盖；`iris-khala.service` 补上了 `IRIS_KHALA__SOCKET` 默认值；`iris-infer.service` 去掉未使用的 `RuntimeDirectory=` 并补充加固项。
 - sysusers（本次重跑）：在临时 root 中用 `systemd-sysusers --root=<temp>` 应用 `irisos/sysusers/iris.conf`，退出码 0，创建 `iris-services` 组（验证环境 GID 999）与 `iris-infer` 用户/组（UID/GID 998，home `/var/lib/iris-infer`，`iris-services` 成员包含 `iris-infer`）。
-- tmpfiles：`irisos/tmpfiles/iris.conf` 由 `systemd-tmpfiles` 解析并创建 `/var/lib/iris`（0755）与 `/var/lib/iris/credstore`（0700）；`/run/iris/sockets` 行改为 `d /run/iris/sockets 5775 root iris-services -`（setgid + sticky），与 `provision.sh` 对齐：套接字由 `iris` / `iris-infer` 在该目录里自己创建，0755 时绑不上，setgid 让新建套接字属组为 `iris-services`，sticky 阻止同组进程删除/顶替别人的套接字。原来的 `/run/iris/sockets/khala-nodes` 行（属主 `iris`，镜像里不存在）已删除，改由 `provision.sh` 的 `ensure_khala_node_socket_dir` 创建。本次环境仍无 `systemd-tmpfiles`，未用工具复核，待上机用 `ls -ld /run/iris/sockets /run/iris/sockets/khala-nodes` 复核。
+- tmpfiles：`irisos/tmpfiles/iris.conf` 由 `systemd-tmpfiles` 解析并创建 `/var/lib/iris`（0755）与 `/var/lib/iris/credstore`（0700）；`/run/iris/sockets` 行改为 `d /run/iris/sockets 3775 root iris-services -`（setgid + sticky），与 `provision.sh` 对齐：套接字由 `iris` / `iris-infer` 在该目录里自己创建，0755 时绑不上，setgid 让新建套接字属组为 `iris-services`，sticky 阻止同组进程删除/顶替别人的套接字。原来的 `/run/iris/sockets/khala-nodes` 行（属主 `iris`，镜像里不存在）已删除，改由 `provision.sh` 的 `ensure_khala_node_socket_dir` 创建。本次环境仍无 `systemd-tmpfiles`，未用工具复核，待上机用 `ls -ld /run/iris/sockets /run/iris/sockets/khala-nodes` 复核。
 - Containerfile：人工核对指令序列、COPY 源路径、enable 与 lint 顺序；没有用容器构建器解析或执行。本次删掉了 `config/irisos.toml` 与 `kargs/10-iris.toml` 的 COPY/安装，剩下的 COPY 源（`dist/*`、`render-config.py`、`dist/irisos.toml`、四个单元、`sysusers/iris.conf`、`tmpfiles/iris.conf`、`provision.sh`）都由构建 skill 或仓库提供（`dist/irisos.toml` 需先运行 skill 生成）。`BASE_IMAGE` 默认改成固定 digest 且构建期拒绝非 `@sha256:` 形式；`patchelf` 改为与改解释器同一个 `RUN` 里临时安装并在同一层移除；验收命令改用镜像已装的 `python3`（不再依赖 curl）。
 
 明确未验证（不能声称已验证）：

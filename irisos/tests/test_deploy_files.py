@@ -27,8 +27,7 @@ class DeployFilesTests(unittest.TestCase):
     def test_tmpfiles_共享目录与_khala_nodes(self) -> None:
         text = read(IRISOS / "tmpfiles" / "iris.conf")
         lines = directives(text)
-        self.assertIn("d /run/iris/sockets 5775 root iris-services -", lines)
-        self.assertNotIn("3775", text)
+        self.assertIn("d /run/iris/sockets 3775 root iris-services -", lines)
         # khala-nodes 属主是首次启动才创建的主用户，不能写在镜像里的 tmpfiles。
         self.assertFalse(
             any("/run/iris/sockets/khala-nodes" in line for line in lines)
@@ -36,10 +35,9 @@ class DeployFilesTests(unittest.TestCase):
 
     def test_provision_共享目录权限与过时注释(self) -> None:
         text = read(IRISOS / "provision.sh")
-        self.assertIn("install -d -m 5775 -o root -g iris-services /run/iris/sockets", text)
+        self.assertIn("install -d -m 3775 -o root -g iris-services /run/iris/sockets", text)
         self.assertIn("chown root:iris-services /run/iris/sockets", text)
-        self.assertIn("chmod 5775 /run/iris/sockets", text)
-        self.assertNotIn("3775", text)
+        self.assertIn("chmod 3775 /run/iris/sockets", text)
         # 已存在的目录也要修正属主；infer 的 UDS 不是按 SO_PEERCRED 认证。
         self.assertNotIn("按 SO_PEERCRED uid 认证", text)
         self.assertIn("ensure_khala_node_socket_dir", text)

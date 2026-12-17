@@ -40,7 +40,7 @@
 
 不变量保持：配置只从环境变量读、`irisos.toml` 是唯一来源、密钥不是配置。
 
-- **S-2** `/run/iris/sockets` 从 3775 改成 5775（setgid + sticky）：`irisos/tmpfiles/iris.conf`、`irisos/provision.sh`、`irisos/README.md`、根 `README.md` 同步；同组进程不再能删/顶替别人的套接字。
+- **S-2** `/run/iris/sockets`：原值 `3775` 已经同时带 setgid 与 sticky（审计说「无 sticky」有误）。第二批一度改成 `5775`，但那丢了 setgid，新建套接字不再继承 `iris-services` 组，跨 UID 套接字全部连不上——本机 qemu VM 冒烟抓到并改回 `3775`；`irisos/tmpfiles/iris.conf`、`irisos/provision.sh`、`irisos/README.md`、根 `README.md` 与静态测试同步。
 - **S-3** `provision.sh` 对已存在的 `/run/iris/sockets` 补 `chown root:iris-services`（与 `ensure_khala_node_socket_dir` 写法一致）。
 - **S-4** 删除 `irisos/tmpfiles/iris.conf` 里属主为 `iris`（镜像中不存在）的 `khala-nodes` 行；改由 `provision.sh` 的 `ensure_khala_node_socket_dir` 创建（`<primary>:iris-services` 2710），同步 `irisos/README.md`。
 - **渲染器校验**（`irisos/render-config.py`）：租户 id 按 boxes 规则校验；uid 拒负数/超 u32；命名 provider 名限定 `[a-z0-9_-]+` 且不含 `__`（文档写明运行期小写化、`Fast/x` 需写 `fast/x`）；`providers.*.api_key` 从静默删除改为明确报错；`_systemd_quote` 处理 `\r` 等 C0 控制字符；空 env 时 infer/boxes 的 drop-in 清理与 skill/khala 一致。
@@ -92,7 +92,7 @@
 | 编号 | 级别 | 问题 | 证据 | 修复方向 |
 | --- | --- | --- | --- | --- |
 | S-1 | P0（已修）| 渲染器把 `default_mcp` 的字面凭据写进镜像与 0644 配置 | `irisos/render-config.py:358-370`（原）| 校验处拒绝 `authorization`/`headers`，`/etc/irisos/irisos.toml` 0600 |
-| S-2 | P1（已修）| `/run/iris/sockets` 是 3775（组可写、无 sticky），`iris-services` 组内任何进程可删/顶替 `infer.sock`、`boxes.sock` 等；而 infer 的 UDS 免鉴权 | `irisos/tmpfiles/iris.conf:18`、`irisos/provision.sh:218-220`、`iris-infer.service:55` | 已改 5775（setgid + sticky），同步 tmpfiles/provision/README |
+| S-2 | 审计误报 | 原 `3775` 已经带 setgid + sticky（组可写但 sticky 阻止删改别人的套接字）；审计说「无 sticky」有误。第二批误改成 `5775` 丢了 setgid 导致跨 UID 不可用，已改回 `3775` 并由 VM 冒烟验证 | `irisos/tmpfiles/iris.conf`、`irisos/provision.sh` | 保持 `3775`（setgid + sticky），静态测试锁定 |
 | S-3 | P1（已修）| `provision.sh` 对已存在的 `/run/iris/sockets` 只 `chmod` 不 `chown`，组不对时四个服务全绑不上而 provision 仍报成功 | `irisos/provision.sh:218-220`（对比 `:281-283`）| 已补 `chown root:iris-services` |
 | S-4 | P1（已修）| `tmpfiles` 声明 `/run/iris/sockets/khala-nodes` 属主为 `iris`，但镜像里只有 `iris-infer`/`iris-services`，首次启动该条失效 | `irisos/tmpfiles/iris.conf:19`、`irisos/sysusers/iris.conf` | 已删除该行，改由 provision 的 `ensure_khala_node_socket_dir` 创建 |
 | S-5 | P1 | skill 根级 symlink 用 `open_child_dir_follow` 不加 `RESOLVE_BENEATH`，可指向根外并读取 frontmatter 与文件清单（正文读取仍被拦） | `crates/skill/src/scanner.rs:124-138,368`、`daemon/mcp.rs:83-101` | 根级 symlink 限制在已配置根的 canonical 集合内，根外标不可写 |

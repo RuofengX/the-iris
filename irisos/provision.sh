@@ -218,12 +218,12 @@ ensure_sysusers_and_dirs() {
         usermod -aG iris-services "$IRIS_INFER_USER" || die "把 $IRIS_INFER_USER 加入 iris-services 失败"
     fi
     usermod -aG iris-services "$PRIMARY_USER" || die "把 $PRIMARY_USER 加入 iris-services 失败"
-    install -d -m 5775 -o root -g iris-services /run/iris/sockets
+    install -d -m 3775 -o root -g iris-services /run/iris/sockets
     # install -d 对已存在的目录不改属主/权限，稳妥起见再 chown + chmod 一次
     # （setgid + sticky + 组可写；sticky 阻止同组进程删除/顶替别人的套接字）。
     chown root:iris-services /run/iris/sockets
-    chmod 5775 /run/iris/sockets
-    log "跨服务 socket 目录 /run/iris/sockets 已就绪（root:iris-services，5775 setgid+sticky）"
+    chmod 3775 /run/iris/sockets
+    log "跨服务 socket 目录 /run/iris/sockets 已就绪（root:iris-services，3775 setgid+sticky）"
 
     install -d -m 0755 -o root -g root /var/lib/iris
     chown root:root /var/lib/iris

@@ -85,7 +85,7 @@ cargo run -p boxes --bin boxes -- serve
 
 `boxes`、`skill`、`khala` 的默认套接字路径仍在 `~/.agents/`；缺省套接字权限为
 `0660`（同组可读写）。要让以不同 UID 运行的系统服务（如 `iris-infer`）连接，把
-套接字放到共享目录即可（irisOS 部署用 `/run/iris/sockets` 与 `iris-services` 组，共享目录为 5775 setgid+sticky，只允许属主/root 删改别人的套接字，见
+套接字放到共享目录即可（irisOS 部署用 `/run/iris/sockets` 与 `iris-services` 组，共享目录为 3775 setgid+sticky，只允许属主/root 删改别人的套接字，见
 [`irisos/README.md`](irisos/README.md)）：
 
 - `boxes`：`IRIS_BOXES__SOCKET_DIR=/run/iris/sockets`（文件名仍取 `SOCKET_PATH` 的文件名）。
