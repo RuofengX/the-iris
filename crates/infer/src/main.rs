@@ -38,6 +38,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Command::Serve => {
             let server = infer::server::build(&config).await?;
             eprintln!("infer 正在监听套接字 {}", server.socket_path().display());
+            if let Some(listen) = server.http_listen() {
+                eprintln!("infer 对外 HTTP 正在监听 {listen}");
+            }
             server.run().await?;
         }
     }

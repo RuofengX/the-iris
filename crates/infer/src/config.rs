@@ -1,12 +1,14 @@
 //! infer 的配置：只从 `IRIS_INFER__*` 环境变量读。
 //!
-//! infer 是本机 UDS 推理进程：不监听网络、不做鉴权；调用者在 A2A 请求
-//! metadata 的 `iris.mcp` 里按请求提供任意 stdio / HTTP MCP。智能体共享的
-//! 默认 MCP 用 `IRIS_INFER__DEFAULT_MCP`（JSON 数组）配置。
+//! infer 是本机 UDS 推理进程：默认只监听 Unix 域套接字、不做鉴权；调用者在 A2A
+//! 请求 metadata 的 `iris.mcp` 里按请求提供任意 HTTP MCP。智能体共享的默认 MCP
+//! 用 `IRIS_INFER__DEFAULT_MCP`（JSON 数组）配置。配置里给了 `IRIS_INFER__HTTP__LISTEN`
+//! 时，另开一个对外的 TCP HTTP 入口：Bearer 鉴权、卡片增删改查、按需注入 boxes
+//! 沙箱工具，详见 [`HttpConfig`]。
 //!
-//! - 标量与子表（`IRIS_INFER__SOCKET`、`IRIS_INFER__PROVIDER__MODEL`、
-//!   `IRIS_INFER__PROVIDERS__<NAME>__MODEL` 等）由 `core::config::from_env`
-//!   交给 figment 按 `__` 分层解析；
+//! - 标量与子表（`IRIS_INFER__SOCKET`、`IRIS_INFER__HTTP__LISTEN`、
+//!   `IRIS_INFER__PROVIDER__MODEL`、`IRIS_INFER__PROVIDERS__<NAME>__MODEL` 等）由
+//!   `core::config::from_env` 交给 figment 按 `__` 分层解析；
 //! - 列表类（`AGENTS`、`DEFAULT_MCP`）是装 JSON 文本的环境变量，自己解析。
 //!
 //! 没设的键用本文件里的默认值，不认识的变量忽略；没有配置文件，也不生成默认
@@ -19,7 +21,7 @@ use core::McpConfig;
 use core::config::{ModelError, Provider, ResolvedModel};
 use rig_core::DynModel;
 use rig_core::operation::Completion;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// 环境变量前缀。
 const PREFIX: &str = "IRIS_INFER__";
@@ -38,10 +40,50 @@ pub struct Config {
     pub socket: String,
     /// 会话存储的 SQLite 库。`~` 展开成家目录。
     pub db: String,
-    /// 智能体列表。
+    /// 卡片库（智能体定义的运行时增删改查）的 SQLite 文件。`~` 展开成家目录。
+    pub cards_db: String,
+    /// 智能体列表。启动时只在卡片库里缺该 id 时作为初始种子写入。
     pub agents: Vec<InferAgent>,
     /// 所有智能体默认加载的 MCP 服务器（JSON 数组的 `McpConfig`）。
     pub default_mcp: Vec<McpConfig>,
+    /// 对外的 TCP HTTP 入口；`listen` 为空时不开启。
+    pub http: HttpConfig,
+}
+
+/// 对外的 TCP HTTP 入口。
+///
+/// 空 `listen` 时整个入口不开启。开启后它和 UDS 入口共用同一套 A2A 路由，
+/// 另外多出 Bearer 鉴权、卡片增删改查（`/cards`）与 boxes 沙箱工具注入。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct HttpConfig {
+    /// 监听地址（如 `127.0.0.1:8080`）；空串表示不开启对外 HTTP 服务。
+    pub listen: String,
+    /// Bearer token 文件路径（`~` 展开）；`listen` 非空时必须可读且非空。
+    pub token_file: String,
+    /// 写进卡片 `supportedInterfaces` 的外部地址；空串用 `http://<listen>`。
+    pub public_url: String,
+    /// 对外请求默认注入的 boxes 沙箱 MCP。
+    pub boxes: BoxesConfig,
+}
+
+/// 对外 HTTP 入口默认挂的 boxes 沙箱 MCP。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct BoxesConfig {
+    /// boxes 的 Unix 套接字路径。
+    pub socket: String,
+    /// boxes 租户 id；空串（或空套接字）表示不注入 boxes 工具。
+    pub tenant: String,
+}
+
+impl Default for BoxesConfig {
+    fn default() -> Self {
+        Self {
+            socket: "/run/iris/sockets/boxes.sock".to_string(),
+            tenant: "iris".to_string(),
+        }
+    }
 }
 
 impl Default for Config {
@@ -51,14 +93,18 @@ impl Default for Config {
             providers: BTreeMap::new(),
             socket: DEFAULT_SOCKET.to_string(),
             db: "~/.local/share/iris/infer.db".to_string(),
+            cards_db: "~/.local/share/iris/cards.db".to_string(),
             agents: Vec::new(),
             default_mcp: Vec::new(),
+            http: HttpConfig::default(),
         }
     }
 }
 
-/// infer 里的一个智能体。
-#[derive(Debug, Clone, Default, Deserialize)]
+/// infer 里的一个智能体（也就是它的卡片定义）。
+///
+/// 字段与 `IRIS_INFER__AGENTS` 的元素、以及对外 HTTP 的 `/cards` 载荷是同一套。
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct InferAgent {
     /// 路由 id：小写字母、数字与连字符。卡片地址是 `<base>/agents/<id>`。
@@ -99,6 +145,16 @@ impl Config {
         core::config::expand_home(&self.db)
     }
 
+    /// 卡片库路径，展开 `~`。
+    pub fn cards_db_path(&self) -> PathBuf {
+        let raw = self.cards_db.trim();
+        core::config::expand_home(if raw.is_empty() {
+            "~/.local/share/iris/cards.db"
+        } else {
+            raw
+        })
+    }
+
     /// 本机 Unix 套接字路径，展开 `~`。
     pub fn socket_path(&self) -> PathBuf {
         let raw = self.socket.trim();
@@ -106,9 +162,40 @@ impl Config {
         core::config::socket_path(raw, "", "infer.sock")
     }
 
-    /// 卡片与自调用使用的固定 base URL；infer 只在本机 UDS 上服务。
+    /// 对外 HTTP 的 Bearer token 文件路径，展开 `~`。
+    pub fn token_file_path(&self) -> PathBuf {
+        core::config::expand_home(self.http.token_file.trim())
+    }
+
+    /// 卡片与自调用使用的固定 base URL。
+    ///
+    /// 配了 `http.public_url` 就用它；否则配了 `http.listen` 就用 `http://<listen>`；
+    /// 都没配（只有本机 UDS）时用 `http://localhost`（UDS 客户端忽略 host）。
     pub fn base_url(&self) -> String {
+        let public = self.http.public_url.trim();
+        if !public.is_empty() {
+            return public.trim_end_matches('/').to_string();
+        }
+        let listen = self.http.listen.trim();
+        if !listen.is_empty() {
+            return format!("http://{listen}");
+        }
         "http://localhost".to_string()
+    }
+
+    /// 对外请求默认注入的 boxes MCP 配置；租户或套接字为空时返回 `None`。
+    pub fn boxes_mcp(&self) -> Option<McpConfig> {
+        let socket = self.http.boxes.socket.trim();
+        let tenant = self.http.boxes.tenant.trim();
+        if socket.is_empty() || tenant.is_empty() {
+            return None;
+        }
+        Some(McpConfig {
+            name: "boxes".to_string(),
+            url: Some(format!("http://localhost/tenants/{tenant}/mcp")),
+            socket: Some(core::config::expand_home(socket).display().to_string()),
+            ..McpConfig::default()
+        })
     }
 
     /// 解析模型引用。规则见 [`core::config::resolve_model`]。
@@ -137,8 +224,14 @@ mod tests {
         "IRIS_INFER__PROVIDERS__FAST__MODEL",
         "IRIS_INFER__SOCKET",
         "IRIS_INFER__DB",
+        "IRIS_INFER__CARDS_DB",
         "IRIS_INFER__AGENTS",
         "IRIS_INFER__DEFAULT_MCP",
+        "IRIS_INFER__HTTP__LISTEN",
+        "IRIS_INFER__HTTP__TOKEN_FILE",
+        "IRIS_INFER__HTTP__PUBLIC_URL",
+        "IRIS_INFER__HTTP__BOXES__SOCKET",
+        "IRIS_INFER__HTTP__BOXES__TENANT",
     ];
 
     fn clear() {
@@ -162,7 +255,49 @@ mod tests {
         assert!(config.agents.is_empty());
         assert!(config.default_mcp.is_empty());
         assert_eq!(config.provider.timeout_secs, 0);
+        // 对外 HTTP 默认不开；boxes 默认指向本机共享目录里的 boxes 租户 iris。
+        assert!(config.http.listen.is_empty());
+        let boxes = config.boxes_mcp().expect("默认配置给 boxes MCP");
+        assert_eq!(boxes.name, "boxes");
+        assert_eq!(
+            boxes.url.as_deref(),
+            Some("http://localhost/tenants/iris/mcp")
+        );
+        assert_eq!(
+            boxes.socket.as_deref(),
+            Some("/run/iris/sockets/boxes.sock")
+        );
         clear();
+    }
+
+    #[test]
+    fn 对外_http_与_boxes_配置从环境变量读() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        clear();
+        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+        unsafe {
+            std::env::set_var("IRIS_INFER__CARDS_DB", "/tmp/infer-cards.db");
+            std::env::set_var("IRIS_INFER__HTTP__LISTEN", "127.0.0.1:18080");
+            std::env::set_var("IRIS_INFER__HTTP__TOKEN_FILE", "/tmp/infer-token");
+            std::env::set_var("IRIS_INFER__HTTP__BOXES__TENANT", "");
+        }
+        let config = Config::load().unwrap();
+        clear();
+
+        assert_eq!(config.cards_db_path(), PathBuf::from("/tmp/infer-cards.db"));
+        assert_eq!(config.http.listen, "127.0.0.1:18080");
+        assert_eq!(config.token_file_path(), PathBuf::from("/tmp/infer-token"));
+        assert_eq!(config.base_url(), "http://127.0.0.1:18080");
+        assert!(config.boxes_mcp().is_none(), "租户为空时不注入 boxes");
+    }
+
+    #[test]
+    fn public_url_优先于_listen() {
+        let mut config = Config::default();
+        config.http.listen = "0.0.0.0:8080".to_string();
+        assert_eq!(config.base_url(), "http://0.0.0.0:8080");
+        config.http.public_url = "https://iris.example.com/".to_string();
+        assert_eq!(config.base_url(), "https://iris.example.com");
     }
 
     #[test]

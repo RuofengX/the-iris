@@ -18,6 +18,8 @@ IRIS_<CRATE>__<KEY> 环境变量，不读服务代码里的默认值。用法：
 还有两个辅助模式：
   --strip-secrets OUT   删掉 api_key 后写出一份可烤进镜像的 TOML；
                         镜像、staging、命令行里都不出现密钥。
+                        其它字面凭据（infer.default_mcp 的 authorization/headers）
+                        在校验处直接拒绝，因为它们同样会被渲染进镜像与 drop-in。
   --check               只校验并渲染到临时目录，不写 --root。
 
 uid 列表里可以写数字，也可以写符号 "root"/"primary"/"breakglass"/"infer"，
@@ -53,8 +55,21 @@ PROVIDER_IGNORED = {"api_key"}
 INFER_KEYS = {
     "socket": "SOCKET",
     "db": "DB",
+    "cards_db": "CARDS_DB",
 }
-INFER_SPECIAL = {"agents", "default_mcp"}
+INFER_SPECIAL = {"agents", "default_mcp", "http"}
+INFER_HTTP_KEYS = {
+    "listen": "LISTEN",
+    "token_file": "TOKEN_FILE",
+    "public_url": "PUBLIC_URL",
+}
+INFER_HTTP_SPECIAL = {"boxes"}
+INFER_HTTP_BOXES_KEYS = {
+    "socket": "SOCKET",
+    "tenant": "TENANT",
+}
+# McpConfig 里承载凭据的字段；它们不能写进 irisos.toml 的 default_mcp。
+MCP_CREDENTIAL_KEYS = {"authorization", "headers"}
 AGENT_KEYS = {
     "id",
     "name",
@@ -180,6 +195,18 @@ def render_env(data, uid_map, primary_user):
         for key, env_key in INFER_KEYS.items():
             if key in infer:
                 envs["infer"][f"IRIS_INFER__{env_key}"] = infer[key]
+        if "http" in infer:
+            http = _expect_table(infer["http"], "infer.http")
+            _check_unknown(http, set(INFER_HTTP_KEYS) | INFER_HTTP_SPECIAL, "infer.http")
+            for key, env_key in INFER_HTTP_KEYS.items():
+                if key in http:
+                    envs["infer"][f"IRIS_INFER__HTTP__{env_key}"] = http[key]
+            if "boxes" in http:
+                http_boxes = _expect_table(http["boxes"], "infer.http.boxes")
+                _check_unknown(http_boxes, INFER_HTTP_BOXES_KEYS, "infer.http.boxes")
+                for key, env_key in INFER_HTTP_BOXES_KEYS.items():
+                    if key in http_boxes:
+                        envs["infer"][f"IRIS_INFER__HTTP__BOXES__{env_key}"] = http_boxes[key]
         if "agents" in infer:
             agents = infer["agents"]
             if not isinstance(agents, list):
@@ -203,6 +230,13 @@ def render_env(data, uid_map, primary_user):
                 if forbidden:
                     raise ConfigError(
                         f"{path} 只支持 HTTP MCP 服务，不能包含：{', '.join(sorted(forbidden))}"
+                    )
+                credential = MCP_CREDENTIAL_KEYS & set(mcp)
+                if credential:
+                    raise ConfigError(
+                        f"{path} 不能包含字面凭据：{', '.join(sorted(credential))}"
+                        "（default_mcp 会写进镜像与 systemd drop-in；需要凭据的 MCP"
+                        "请由调用方在请求 metadata 的 iris.mcp 里提供）"
                     )
                 if not str(mcp.get("url", "")).strip():
                     raise ConfigError(f"{path} 需要 url")
@@ -356,7 +390,11 @@ def load_config(path):
 
 
 def strip_secrets(data):
-    """返回不带任何密钥值的副本。"""
+    """返回不带 api_key 的副本。
+
+    default_mcp 的 authorization/headers 在 render_env 的校验处直接拒绝，
+    所以通过校验的配置里没有其它字面凭据。
+    """
     import copy
 
     clean = copy.deepcopy(data)

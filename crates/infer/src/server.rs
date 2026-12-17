@@ -1,9 +1,12 @@
-//! infer 服务端：按配置搭出每个智能体的路由与共享状态。
+//! infer 服务端：按配置搭出卡片注册表、两个入口与共享状态。
 //!
-//! infer 只监听本机 Unix 域套接字、不做鉴权：所有连接共用同一个本地主体，
-//! 每个智能体一套官方 `DefaultRequestHandler` 与 `InMemoryTaskStore`。
+//! 两个入口共用同一套 A2A 路由，区别只在外面包的东西：
 //!
-//! 路由布局（base 固定为 `http://localhost`）：
+//! - 本机 Unix 域套接字：不做鉴权，供 irish/khala 等本机客户端使用；
+//! - 对外 HTTP（配置了 `http.listen` 才开启）：Bearer 鉴权、卡片增删改查
+//!   （`/cards`），并给没自带 `iris.mcp` 的推理请求注入 boxes 沙箱工具。
+//!
+//! 路由布局（两个入口相同，base 由 `Config::base_url` 给出）：
 //!
 //! ```text
 //! 卡片    = <base>/agents/<id>/.well-known/agent-card.json
@@ -11,28 +14,33 @@
 //! 根卡片  = <base>/.well-known/agent-card.json（指向标为 default 的智能体）
 //! 健康检查 = <base>/healthz
 //! ```
+//!
+//! 智能体由 [`Registry`] 在运行时管理：`/agents/<id>/...` 按 id 把请求交给该卡片自己
+//! 的官方 `jsonrpc_router` / `agent_card_router`；卡片增删改查只对外 HTTP 入口开放。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use a2a::{
-    A2AError, AgentCapabilities, AgentCard, AgentInterface, AgentSkill, ListTasksRequest,
-    ListTasksResponse, TRANSPORT_PROTOCOL_JSONRPC, Task,
-};
-use a2a_server::agent_card::agent_card_router;
-use a2a_server::jsonrpc::jsonrpc_router;
-use a2a_server::task_store::TaskVersion;
-use a2a_server::{DefaultRequestHandler, InMemoryTaskStore, StaticAgentCard, TaskStore};
-use async_trait::async_trait;
-use axum::Router;
+use axum::body::Body;
+use axum::extract::{Path as AxumPath, Request, State};
+use axum::http::{HeaderMap, StatusCode, Uri, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{any, get};
+use axum::{Json, Router};
 use rig_core::tool::DynamicTool;
+use serde_json::{Value, json};
 use thiserror::Error;
+use tower::ServiceExt;
 
-use crate::config::{Config, InferAgent};
-use crate::executor::{AgentRuntime, InferExecutor, Shared, sanitize_task};
 use core::daemon::{SocketOptions, bind_unix_with, shutdown_signal};
-use core::{A2aCardBuilder, A2aToolError, McpError, McpServer, SessionStore};
+use core::protocol::META_MCP;
+use core::{McpConfig, McpServer, SessionStore};
+
+use crate::cards::{CardError, ModelFactory, Registry, RegistryOptions, validate_agent_id};
+use crate::config::{Config, InferAgent};
+use crate::executor::Shared;
 
 /// infer 启动或运行时的错误。
 #[derive(Debug, Error)]
@@ -41,25 +49,31 @@ pub enum InferError {
     #[error("配置错误: {0}")]
     Config(String),
 
-    /// 模型构造失败。
-    #[error("构建模型失败: {0}")]
-    Model(#[from] core::config::ModelError),
-
     /// 会话数据库打不开。
     #[error("打开会话数据库失败: {0}")]
     Store(#[from] core::StoreError),
 
-    /// 自调用卡片工具构造失败。
-    #[error("构造自调用卡片工具失败: {0}")]
-    A2a(#[from] A2aToolError),
-
     /// 默认 MCP 连接失败。
     #[error("默认 MCP 出错: {0}")]
-    Mcp(#[from] McpError),
+    Mcp(#[from] core::McpError),
+
+    /// 卡片库或卡片构造失败。
+    #[error("{0}")]
+    Card(#[from] CardError),
 
     /// Unix 套接字绑定失败。
     #[error("绑定 Unix 套接字失败: {0}")]
     Socket(#[from] core::daemon::DaemonError),
+
+    /// 对外 HTTP 监听绑定失败。
+    #[error("监听 {addr} 失败: {source}")]
+    Bind {
+        /// 监听地址。
+        addr: String,
+        /// 原因。
+        #[source]
+        source: std::io::Error,
+    },
 
     /// 服务运行出错。
     #[error("服务出错: {0}")]
@@ -68,25 +82,53 @@ pub enum InferError {
 
 /// 构建好的 infer 服务。
 pub struct InferServer {
-    router: Router,
     socket: PathBuf,
+    uds: Router,
+    http: Option<HttpEndpoint>,
+}
+
+struct HttpEndpoint {
+    listen: String,
+    router: Router,
 }
 
 impl InferServer {
-    /// 服务监听的 Unix 套接字路径。
+    /// 服务监听的本机 Unix 套接字路径。
     pub fn socket_path(&self) -> &Path {
         &self.socket
     }
 
-    /// 服务路由，测试可以直接拿它起服务。
+    /// 本机 UDS 路由，测试可以直接拿它起服务。
     pub fn router(&self) -> Router {
-        self.router.clone()
+        self.uds.clone()
     }
 
-    /// 在 Unix 域套接字上启动服务，收到 Ctrl-C 或 SIGTERM 时优雅退出。
+    /// 对外 HTTP 路由；没配 `http.listen` 时为 `None`。
+    pub fn http_router(&self) -> Option<Router> {
+        self.http.as_ref().map(|http| http.router.clone())
+    }
+
+    /// 对外 HTTP 监听地址；没开启时为 `None`。
+    pub fn http_listen(&self) -> Option<&str> {
+        self.http.as_ref().map(|http| http.listen.as_str())
+    }
+
+    /// 启动服务，收到 Ctrl-C 或 SIGTERM 时优雅退出。
     ///
     /// 套接字固定 `0660`，属组依赖父目录的 setgid 继承，不再做可调配置。
     pub async fn run(self) -> Result<(), InferError> {
+        let tcp = match &self.http {
+            Some(http) => Some((
+                http.listen.clone(),
+                tokio::net::TcpListener::bind(&http.listen)
+                    .await
+                    .map_err(|source| InferError::Bind {
+                        addr: http.listen.clone(),
+                        source,
+                    })?,
+            )),
+            None => None,
+        };
         let listener = bind_unix_with(
             &self.socket,
             SocketOptions {
@@ -95,27 +137,30 @@ impl InferServer {
             },
         )
         .await?;
-        axum::serve(listener, self.router.into_make_service())
-            .with_graceful_shutdown(shutdown_signal("infer"))
-            .await
-            .map_err(InferError::Serve)
+
+        let uds = axum::serve(listener, self.uds.into_make_service())
+            .with_graceful_shutdown(shutdown_signal("infer"));
+        let Some(http) = self.http else {
+            return uds.await.map_err(InferError::Serve);
+        };
+        let (_, tcp) = tcp.expect("开启了 HTTP 入口就有绑定好的监听");
+        let http = axum::serve(tcp, http.router.into_make_service())
+            .with_graceful_shutdown(shutdown_signal("infer"));
+        tokio::select! {
+            result = uds => result.map_err(InferError::Serve),
+            result = http => result.map_err(InferError::Serve),
+        }
     }
 }
 
 /// 终态任务记录在内存里保留多少条；只是内存回收，不是推理上限。
 const TERMINAL_TASK_LIMIT: usize = 256;
 
-/// 按配置构建服务。至少要有一个智能体。
+/// 按配置构建服务。启动时允许一张卡片都没有（可以后续经对外 HTTP 的 `/cards`
+/// 创建）；配置里的 `agents` 只在卡片库里缺该 id 时作为种子写入。
 pub async fn build(config: &Config) -> Result<InferServer, InferError> {
-    if config.agents.is_empty() {
-        return Err(InferError::Config("infer.agents 为空".to_string()));
-    }
-    check_defaults(&config.agents)?;
+    check_agents(&config.agents)?;
     let socket = config.socket_path();
-    if config.socket.trim().is_empty() {
-        return Err(InferError::Config("infer.socket 不能为空".to_string()));
-    }
-
     let store = SessionStore::open(config.db_path()).await?;
     let shared = Arc::new(Shared {
         store,
@@ -123,31 +168,64 @@ pub async fn build(config: &Config) -> Result<InferServer, InferError> {
         task_owners: Mutex::new(HashSet::new()),
         terminal_task_limit: Some(TERMINAL_TASK_LIMIT),
     });
-    let base = config.base_url();
-    let default_tools = connect_default_mcp(config).await?;
+    let tools = connect_default_mcp(config).await?;
 
-    let mut runtimes = Vec::new();
-    let mut default_card: Option<AgentCard> = None;
-    let mut seen = HashSet::new();
-
-    for spec in &config.agents {
-        let id = spec.id.trim();
-        validate_agent_id(id)?;
-        if !seen.insert(id.to_string()) {
-            return Err(InferError::Config(format!("智能体 id 重复: {id}")));
+    // 对外 HTTP 入口的 token 先读出来：配置不完整时不要在服务起来之后才发现。
+    let auth = if config.http.listen.trim().is_empty() {
+        None
+    } else {
+        if config.http.token_file.trim().is_empty() {
+            return Err(InferError::Config(
+                "开了对外 HTTP（IRIS_INFER__HTTP__LISTEN 非空）就必须配 IRIS_INFER__HTTP__TOKEN_FILE"
+                    .to_string(),
+            ));
         }
-        let card = build_card(spec, &base, id);
-        let runtime = build_runtime(config, spec, card.clone(), &default_tools, &socket).await?;
-        runtimes.push(runtime);
-        if spec.default || default_card.is_none() {
-            default_card = Some(card);
+        let path = config.token_file_path();
+        let token = std::fs::read_to_string(&path).map_err(|error| {
+            InferError::Config(format!(
+                "读对外 HTTP token 文件 {} 失败: {error}",
+                path.display()
+            ))
+        })?;
+        let token = token.trim().to_string();
+        if token.is_empty() {
+            return Err(InferError::Config(format!(
+                "对外 HTTP token 文件 {} 是空的",
+                path.display()
+            )));
         }
-    }
+        Some(Arc::new(ExternalAuth {
+            token: token.into_bytes(),
+            boxes: config.boxes_mcp(),
+        }))
+    };
 
-    Ok(assemble(shared, runtimes, default_card, socket))
+    let model_config = config.clone();
+    let model: ModelFactory = Arc::new(move |reference: &str| {
+        model_config
+            .build_model(reference)
+            .map_err(|error| error.to_string())
+    });
+    let registry = Registry::open(RegistryOptions {
+        store_path: config.cards_db_path(),
+        seed: config.agents.clone(),
+        base: config.base_url(),
+        socket: socket.clone(),
+        tools,
+        model,
+        shared,
+    })
+    .await?;
+
+    let uds = agents_router(Arc::clone(&registry)).route("/healthz", get(|| async { "ok" }));
+    let http = auth.map(|auth| HttpEndpoint {
+        listen: config.http.listen.trim().to_string(),
+        router: external_router(registry, auth),
+    });
+    Ok(InferServer { socket, uds, http })
 }
 
-/// 连接配置里的默认 MCP，取回工具供所有智能体共享。
+/// 连接配置里的默认 MCP，取回工具供所有卡片共享。
 async fn connect_default_mcp(config: &Config) -> Result<Vec<DynamicTool>, InferError> {
     let mut tools = Vec::new();
     for mcp in &config.default_mcp {
@@ -158,88 +236,236 @@ async fn connect_default_mcp(config: &Config) -> Result<Vec<DynamicTool>, InferE
     Ok(tools)
 }
 
-/// 任务存储包装：任务记录落盘与读出都先清掉敏感 metadata。
-struct SanitizingTaskStore<S> {
-    inner: S,
+/// 所有卡片的动态路由（不含 `/healthz`）。
+///
+/// `/agents/{id}/...` 按 id 交给该卡片自己的单智能体路由：剩余路径原样转发，
+/// 所以官方 `jsonrpc_router` 与 `agent_card_router` 不用重写。
+pub fn agents_router(registry: Arc<Registry>) -> Router {
+    Router::new()
+        .route("/agents/{id}/{*rest}", any(dispatch))
+        .route("/.well-known/agent-card.json", get(root_card))
+        .with_state(registry)
 }
 
-impl<S> SanitizingTaskStore<S> {
-    fn new(inner: S) -> Self {
-        Self { inner }
-    }
+/// 对外 HTTP 路由：卡片增删改查加同一套 A2A 路由，统一 Bearer 鉴权。
+///
+/// `/healthz` 不在这层鉴权里。
+pub fn external_router(registry: Arc<Registry>, auth: Arc<ExternalAuth>) -> Router {
+    Router::new()
+        .route("/cards", get(list_cards).post(create_card))
+        .route(
+            "/cards/{id}",
+            get(get_card).put(update_card).delete(delete_card),
+        )
+        .with_state(Arc::clone(&registry))
+        .merge(agents_router(registry))
+        .layer(middleware::from_fn_with_state(auth, guard))
+        .route("/healthz", get(|| async { "ok" }))
 }
 
-#[async_trait]
-impl<S: TaskStore> TaskStore for SanitizingTaskStore<S> {
-    async fn create(&self, mut task: Task) -> Result<TaskVersion, A2AError> {
-        sanitize_task(&mut task);
-        self.inner.create(task).await
-    }
+/// 对外 HTTP 入口的鉴权与 boxes 注入。
+pub struct ExternalAuth {
+    /// Bearer token 的明文。
+    token: Vec<u8>,
+    /// 推理请求没自带 `iris.mcp` 时默认注入的 boxes 沙箱工具。
+    boxes: Option<McpConfig>,
+}
 
-    async fn update(&self, mut task: Task) -> Result<TaskVersion, A2AError> {
-        sanitize_task(&mut task);
-        self.inner.update(task).await
-    }
-
-    async fn get(&self, task_id: &str) -> Result<Option<Task>, A2AError> {
-        Ok(self.inner.get(task_id).await?.map(|mut task| {
-            sanitize_task(&mut task);
-            task
-        }))
-    }
-
-    async fn list(&self, req: &ListTasksRequest) -> Result<ListTasksResponse, A2AError> {
-        let mut response = self.inner.list(req).await?;
-        for task in &mut response.tasks {
-            sanitize_task(task);
+impl ExternalAuth {
+    /// 用一个 token 与可选的 boxes MCP 配置建鉴权上下文。
+    pub fn new(token: impl Into<String>, boxes: Option<McpConfig>) -> Self {
+        Self {
+            token: token.into().into_bytes(),
+            boxes,
         }
-        Ok(response)
-    }
-
-    async fn begin_cancel(&self, task_id: &str) -> Result<Task, A2AError> {
-        let mut task = self.inner.begin_cancel(task_id).await?;
-        sanitize_task(&mut task);
-        Ok(task)
     }
 }
 
-/// 用现成的智能体运行部件装配服务。
-pub fn assemble(
-    shared: Arc<Shared>,
-    agents: Vec<AgentRuntime>,
-    default_card: Option<AgentCard>,
-    socket: PathBuf,
-) -> InferServer {
-    let mut app = Router::new();
-    for runtime in agents {
-        let runtime = Arc::new(runtime);
-        let id = runtime.id.clone();
-        let card = runtime.card.clone();
-        let executor = InferExecutor::new(runtime, Arc::clone(&shared));
-        let mut task_store = InMemoryTaskStore::new();
-        if let Some(limit) = shared.terminal_task_limit {
-            task_store = task_store.with_terminal_task_limit(limit);
-        }
-        let handler = Arc::new(
-            DefaultRequestHandler::new(executor, SanitizingTaskStore::new(task_store))
-                .with_capabilities(card.capabilities.clone()),
+/// 验 Bearer token；过了就转给下游，有 boxes 配置时顺便注入 `iris.mcp`。
+async fn guard(
+    State(auth): State<Arc<ExternalAuth>>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    if !authorized(request.headers(), &auth.token) {
+        let mut response = (StatusCode::UNAUTHORIZED, "需要 Bearer token").into_response();
+        response.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            header::HeaderValue::from_static("Bearer"),
         );
-        let agent_router = Router::new()
-            .nest("/jsonrpc", jsonrpc_router(handler))
-            .merge(agent_card_router(Arc::new(StaticAgentCard::new(card))));
-        app = app.nest(&format!("/agents/{id}"), agent_router);
+        return response;
     }
+    let Some(boxes) = &auth.boxes else {
+        return next.run(request).await;
+    };
+    let Ok(boxes) = serde_json::to_value(boxes) else {
+        return next.run(request).await;
+    };
+    let (parts, body) = request.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, MAX_REQUEST_BODY_BYTES).await else {
+        return (StatusCode::PAYLOAD_TOO_LARGE, "请求体过大").into_response();
+    };
+    let body = match inject_boxes(&bytes, &boxes) {
+        Some(rewritten) => Body::from(rewritten),
+        None => Body::from(bytes),
+    };
+    next.run(Request::from_parts(parts, body)).await
+}
 
-    if let Some(card) = default_card {
-        app = app.merge(agent_card_router(Arc::new(StaticAgentCard::new(card))));
+/// 对外 HTTP 入口接受的请求体上限，与官方 JSON-RPC 绑定一致。
+const MAX_REQUEST_BODY_BYTES: usize = a2a_server::jsonrpc::MAX_REQUEST_BODY_BYTES;
+
+fn authorized(headers: &HeaderMap, token: &[u8]) -> bool {
+    let Some(value) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    let Some((scheme, credential)) = value.split_once(' ') else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case("bearer") && constant_time_eq(credential.trim().as_bytes(), token)
+}
+
+/// 不提前退出的字节比较，避免用响应时间试探 token。
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
     }
-
-    app = app.route("/healthz", axum::routing::get(|| async { "ok" }));
-
-    InferServer {
-        router: app,
-        socket,
+    let mut diff = 0u8;
+    for (a, b) in left.iter().zip(right.iter()) {
+        diff |= a ^ b;
     }
+    diff == 0
+}
+
+/// 给 JSON-RPC 的 `SendMessage` / `SendStreamingMessage` 请求补上 boxes 的 `iris.mcp`。
+///
+/// 调用方已经在 `params.metadata` 里自带 `iris.mcp`、或者请求不是这两种方法时，
+/// 返回 `None` 表示原样放行。
+fn inject_boxes(body: &[u8], mcp: &Value) -> Option<Vec<u8>> {
+    let mut value: Value = serde_json::from_slice(body).ok()?;
+    let method = value.get("method")?.as_str()?;
+    if method != a2a::jsonrpc::methods::SEND_MESSAGE
+        && method != a2a::jsonrpc::methods::SEND_STREAMING_MESSAGE
+    {
+        return None;
+    }
+    let params = value.get_mut("params")?.as_object_mut()?;
+    let metadata = params
+        .entry("metadata")
+        .or_insert_with(|| Value::Object(Default::default()));
+    let map = metadata.as_object_mut()?;
+    if map.contains_key(META_MCP) {
+        return None;
+    }
+    map.insert(META_MCP.to_string(), json!([mcp]));
+    serde_json::to_vec(&value).ok()
+}
+
+/// 按 id 把 `/agents/{id}/...` 交给该卡片自己的路由。
+async fn dispatch(
+    State(registry): State<Arc<Registry>>,
+    AxumPath((id, rest)): AxumPath<(String, String)>,
+    request: Request<Body>,
+) -> Response {
+    let Some(entry) = registry.entry(&id).await else {
+        return (StatusCode::NOT_FOUND, "未知智能体").into_response();
+    };
+    let (mut parts, body) = request.into_parts();
+    let target = match parts.uri.query() {
+        Some(query) => format!("/{rest}?{query}"),
+        None => format!("/{rest}"),
+    };
+    let Ok(uri) = target.parse::<Uri>() else {
+        return (StatusCode::BAD_REQUEST, "路径不合法").into_response();
+    };
+    parts.uri = uri;
+    match entry
+        .router()
+        .oneshot(Request::from_parts(parts, body))
+        .await
+    {
+        Ok(response) => response,
+        Err(never) => match never {},
+    }
+}
+
+/// 根卡片：当前默认智能体的卡片；一张卡片都没有时 404。
+async fn root_card(State(registry): State<Arc<Registry>>) -> Response {
+    match registry.default_card().await {
+        Some(card) => (StatusCode::OK, Json(card)).into_response(),
+        None => (StatusCode::NOT_FOUND, "没有可用卡片").into_response(),
+    }
+}
+
+async fn list_cards(State(registry): State<Arc<Registry>>) -> Json<Vec<InferAgent>> {
+    Json(registry.list().await)
+}
+
+async fn get_card(
+    State(registry): State<Arc<Registry>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match registry.get(&id).await {
+        Some(spec) => Json(spec).into_response(),
+        None => card_error(CardError::NotFound(id)),
+    }
+}
+
+async fn create_card(
+    State(registry): State<Arc<Registry>>,
+    Json(spec): Json<InferAgent>,
+) -> Response {
+    match registry.create(spec).await {
+        Ok(spec) => (StatusCode::CREATED, Json(spec)).into_response(),
+        Err(error) => card_error(error),
+    }
+}
+
+async fn update_card(
+    State(registry): State<Arc<Registry>>,
+    AxumPath(id): AxumPath<String>,
+    Json(spec): Json<InferAgent>,
+) -> Response {
+    match registry.update(&id, spec).await {
+        Ok(spec) => Json(spec).into_response(),
+        Err(error) => card_error(error),
+    }
+}
+
+async fn delete_card(
+    State(registry): State<Arc<Registry>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match registry.delete(&id).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => card_error(error),
+    }
+}
+
+fn card_error(error: CardError) -> Response {
+    let status = match &error {
+        CardError::Invalid(_) => StatusCode::BAD_REQUEST,
+        CardError::NotFound(_) => StatusCode::NOT_FOUND,
+        CardError::Conflict(_) => StatusCode::CONFLICT,
+        CardError::Build(_) | CardError::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (status, Json(json!({ "error": error.to_string() }))).into_response()
+}
+
+/// 校验配置里的智能体：id 合法且不重复，`default` 最多一个。
+fn check_agents(agents: &[InferAgent]) -> Result<(), InferError> {
+    let mut seen = HashSet::new();
+    for spec in agents {
+        let id = spec.id.trim();
+        validate_agent_id(id).map_err(InferError::Config)?;
+        if !seen.insert(id.to_string()) {
+            return Err(InferError::Config(format!("智能体 id 重复: {id}")));
+        }
+    }
+    check_defaults(agents)
 }
 
 /// 校验 `infer.agents` 里的 `default` 标记：最多一个智能体为 true。
@@ -259,141 +485,12 @@ fn check_defaults(agents: &[InferAgent]) -> Result<(), InferError> {
     Ok(())
 }
 
-/// 校验智能体 id：小写字母、数字与连字符，不能为空。
-fn validate_agent_id(id: &str) -> Result<(), InferError> {
-    let valid = !id.is_empty()
-        && id
-            .chars()
-            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
-        && !id.starts_with('-')
-        && !id.ends_with('-');
-    if valid {
-        Ok(())
-    } else {
-        Err(InferError::Config(format!(
-            "智能体 id 不合法: {id}（只能是小写字母、数字与连字符）"
-        )))
-    }
-}
-
-/// 构造一个智能体的固定运行部件。
-async fn build_runtime(
-    config: &Config,
-    spec: &InferAgent,
-    card: AgentCard,
-    default_tools: &[DynamicTool],
-    socket: &Path,
-) -> Result<AgentRuntime, InferError> {
-    let id = spec.id.trim().to_string();
-    let model = config.build_model(&spec.model)?;
-    let tools = default_tools.to_vec();
-
-    let mut self_tool = None;
-    if spec.allow_self {
-        let tool = A2aCardBuilder::new(card.clone())
-            .allow_self(true)
-            .self_url(format!("{}/agents/{id}", config.base_url()))
-            .unix_socket(socket.to_path_buf())
-            .build()
-            .await?;
-        self_tool = Some(tool);
-    }
-
-    let system_prompt = if spec.system_prompt.trim().is_empty() {
-        let mut listed = tools.clone();
-        if let Some(tool) = &self_tool {
-            listed.push(tool.clone());
-        }
-        default_prompt(spec, &id, &listed)
-    } else {
-        spec.system_prompt.clone()
-    };
-
-    Ok(AgentRuntime {
-        id,
-        card,
-        model,
-        tools,
-        self_tool,
-        system_prompt,
-        temperature: spec.temperature,
-    })
-}
-
-/// 构造 AgentCard。
-pub fn build_card(spec: &InferAgent, base: &str, id: &str) -> AgentCard {
-    let name = if spec.name.trim().is_empty() {
-        id.to_string()
-    } else {
-        spec.name.clone()
-    };
-    let version = if spec.version.trim().is_empty() {
-        "1.0".to_string()
-    } else {
-        spec.version.clone()
-    };
-    let jsonrpc = format!("{base}/agents/{id}/jsonrpc");
-    AgentCard {
-        name: name.clone(),
-        description: spec.description.clone(),
-        version,
-        supported_interfaces: vec![AgentInterface::new(jsonrpc, TRANSPORT_PROTOCOL_JSONRPC)],
-        capabilities: AgentCapabilities {
-            streaming: Some(true),
-            ..Default::default()
-        },
-        default_input_modes: vec!["text/plain".to_string()],
-        default_output_modes: vec!["text/plain".to_string()],
-        skills: vec![AgentSkill {
-            id: "chat".to_string(),
-            name,
-            description: spec.description.clone(),
-            tags: vec!["chat".to_string()],
-            examples: None,
-            input_modes: None,
-            output_modes: None,
-            security_requirements: None,
-        }],
-        provider: None,
-        documentation_url: None,
-        icon_url: None,
-        security_schemes: None,
-        security_requirements: None,
-        signatures: None,
-    }
-}
-
-/// 没写系统提示词时按实际工具生成。
-fn default_prompt(spec: &InferAgent, id: &str, tools: &[DynamicTool]) -> String {
-    let name = if spec.name.trim().is_empty() {
-        id
-    } else {
-        spec.name.as_str()
-    };
-    let mut text = format!("你是 {name}。{}\n", spec.description.trim());
-    if tools.is_empty() {
-        text.push_str("\n工具由调用者按请求提供。本次请求没有可用工具时只依据已有信息回答。\n");
-        return text;
-    }
-    text.push_str("\n可用工具：\n");
-    for tool in tools {
-        let definition = tool.definition();
-        let summary = definition
-            .description
-            .lines()
-            .next()
-            .unwrap_or_default()
-            .trim();
-        text.push_str(&format!("- {}: {}\n", definition.name, summary));
-    }
-    text.push_str("\n规则：\n- 回答保持简短。\n- 需要查看信息时先调用工具，不要猜。\n");
-    text
-}
-
 #[cfg(test)]
 mod tests {
-    use super::check_defaults;
+    use super::{check_defaults, constant_time_eq, inject_boxes};
     use crate::config::InferAgent;
+    use core::protocol::META_MCP;
+    use serde_json::{Value, json};
 
     fn agent(id: &str, default: bool) -> InferAgent {
         InferAgent {
@@ -411,5 +508,57 @@ mod tests {
         assert!(message.contains("b, c"), "错误要指出是哪几个: {message}");
         assert!(check_defaults(&[agent("a", false), agent("b", true)]).is_ok());
         assert!(check_defaults(&[agent("a", false), agent("b", false)]).is_ok());
+    }
+
+    #[test]
+    fn 常量时间比较只对相等字节返回真() {
+        assert!(constant_time_eq(b"abc", b"abc"));
+        assert!(!constant_time_eq(b"abc", b"abd"));
+        assert!(!constant_time_eq(b"abc", b"ab"));
+    }
+
+    #[test]
+    fn 只给_send_类请求注入_boxes_且不覆盖自带的_iris_mcp() {
+        let mcp = json!({"name": "boxes", "url": "http://localhost/tenants/iris/mcp"});
+        let body = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "SendMessage",
+            "params": {"message": {"role": "ROLE_USER"}}
+        }))
+        .unwrap();
+        let rewritten = inject_boxes(&body, &mcp).expect("应注入 boxes");
+        let value: Value = serde_json::from_slice(&rewritten).unwrap();
+        assert_eq!(
+            value["params"]["metadata"][META_MCP],
+            json!([{"name": "boxes", "url": "http://localhost/tenants/iris/mcp"}])
+        );
+
+        // 调用方自带 iris.mcp：不动它。
+        let mut params = serde_json::Map::new();
+        params.insert("message".to_string(), json!({}));
+        params.insert(
+            "metadata".to_string(),
+            json!({ "iris.mcp": [{ "name": "own" }] }),
+        );
+        let own = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "SendStreamingMessage",
+            "params": params
+        }))
+        .unwrap();
+        assert!(inject_boxes(&own, &mcp).is_none());
+
+        // 其他方法与非法请求体：原样放行。
+        let other = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "GetTask",
+            "params": {"id": "t1"}
+        }))
+        .unwrap();
+        assert!(inject_boxes(&other, &mcp).is_none());
+        assert!(inject_boxes(b"not json", &mcp).is_none());
     }
 }

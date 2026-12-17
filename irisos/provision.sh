@@ -169,7 +169,7 @@ prepare_config() {
     [ -f "$RENDER_CONFIG" ] || die "缺少配置渲染脚本：$RENDER_CONFIG"
 
     # 如果 irisos.toml 里填了 provider.api_key，先读进内存留给 inject_api_key；
-    # 随后剥离密钥落盘，确保 /etc/irisos/irisos.toml 不含密钥。
+    # 随后剥离密钥落盘，确保 /etc/irisos/irisos.toml 不含密钥（权限 0600）。
     CONFIG_API_KEY=$(python3 -c 'import sys, tomllib; d=tomllib.load(open(sys.argv[1], "rb")); print(d.get("provider", {}).get("api_key", ""), end="")' "$CONFIG_FILE" 2>/dev/null || true)
     local tmp
     tmp=$(mktemp) || die "创建临时文件失败"
@@ -178,7 +178,8 @@ prepare_config() {
         die "irisos.toml 校验失败：$CONFIG_FILE"
     fi
     install -d -m 0755 "$LOCAL_CONFIG_DIR" || { rm -f "$tmp"; die "创建 $LOCAL_CONFIG_DIR 失败"; }
-    install -m 0644 "$tmp" "$LOCAL_CONFIG_FILE" || { rm -f "$tmp"; die "保存配置到 $LOCAL_CONFIG_FILE 失败"; }
+    # 0600：无密钥副本也不给其他用户读（里面可能有内网地址、MCP 拓扑等信息）。
+    install -m 0600 "$tmp" "$LOCAL_CONFIG_FILE" || { rm -f "$tmp"; die "保存配置到 $LOCAL_CONFIG_FILE 失败"; }
     rm -f "$tmp"
     CONFIG_FILE="$LOCAL_CONFIG_FILE"
     log "已安装无密钥副本 $CONFIG_FILE 并校验通过"

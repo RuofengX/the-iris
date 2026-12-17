@@ -40,8 +40,11 @@ class RenderConfigTests(unittest.TestCase):
             infer_conf = root / "etc/systemd/system/iris-infer.service.d/10-config.conf"
             self.assertIn("IRIS_INFER__PROVIDER__MODEL=deepseek-chat", infer_conf.read_text())
             self.assertIn("IRIS_INFER__PROVIDER__BASE_URL=https://api.deepseek.com/v1", infer_conf.read_text())
+            self.assertIn("IRIS_INFER__CARDS_DB=/var/lib/iris-infer/cards.db", infer_conf.read_text())
             self.assertIn("IRIS_INFER__DEFAULT_MCP=[]", infer_conf.read_text())
             self.assertIn('"allow_self":false', infer_conf.read_text())
+            # 示例不写 [infer.http]：对外 HTTP 默认不开。
+            self.assertNotIn("IRIS_INFER__HTTP__", infer_conf.read_text())
             boxes_conf = root / "etc/systemd/user/iris-boxes.service.d/10-config.conf"
             self.assertIn("unix:///run/user/1001/podman/podman.sock", boxes_conf.read_text())
             self.assertIn('IRIS_BOXES__TENANTS={"iris":{"uids":[1001,990]}}', boxes_conf.read_text())
@@ -71,6 +74,14 @@ class RenderConfigTests(unittest.TestCase):
         with self.assertRaises(RENDER.ConfigError):
             RENDER.render_env({"infer": {"not_a_field": 1}}, self.uids, "iris")
         with self.assertRaises(RENDER.ConfigError):
+            RENDER.render_env({"infer": {"http": {"not_a_field": 1}}}, self.uids, "iris")
+        with self.assertRaises(RENDER.ConfigError):
+            RENDER.render_env(
+                {"infer": {"http": {"boxes": {"not_a_field": 1}}}},
+                self.uids,
+                "iris",
+            )
+        with self.assertRaises(RENDER.ConfigError):
             RENDER.render_env({"boxes": {"not_a_field": 1}}, self.uids, "iris")
         with self.assertRaises(RENDER.ConfigError):
             RENDER.render_env(
@@ -78,6 +89,84 @@ class RenderConfigTests(unittest.TestCase):
                 self.uids,
                 "iris",
             )
+
+    def test_cards_db_与_http_子表渲染(self) -> None:
+        envs = RENDER.render_env(
+            {
+                "infer": {
+                    "cards_db": "/var/lib/iris-infer/cards.db",
+                    "http": {
+                        "listen": "127.0.0.1:8080",
+                        "token_file": "/var/lib/iris-infer/iris-infer-http-token",
+                        "public_url": "https://iris.example.invalid",
+                        "boxes": {"socket": "/run/iris/sockets/boxes.sock", "tenant": "iris"},
+                    },
+                }
+            },
+            self.uids,
+            "iris",
+        )
+        infer = envs["infer"]
+        self.assertEqual(infer["IRIS_INFER__CARDS_DB"], "/var/lib/iris-infer/cards.db")
+        self.assertEqual(infer["IRIS_INFER__HTTP__LISTEN"], "127.0.0.1:8080")
+        self.assertEqual(infer["IRIS_INFER__HTTP__TOKEN_FILE"], "/var/lib/iris-infer/iris-infer-http-token")
+        self.assertEqual(infer["IRIS_INFER__HTTP__PUBLIC_URL"], "https://iris.example.invalid")
+        self.assertEqual(infer["IRIS_INFER__HTTP__BOXES__SOCKET"], "/run/iris/sockets/boxes.sock")
+        self.assertEqual(infer["IRIS_INFER__HTTP__BOXES__TENANT"], "iris")
+        # emit 成 drop-in 后仍是可被 systemd 读取的环境变量行。
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            RENDER.render_to_root(
+                {"infer": {"http": {"listen": "0.0.0.0:8080"}}}, self.uids, "iris", root, "irisos.toml"
+            )
+            conf = (root / "etc/systemd/system/iris-infer.service.d/10-config.conf").read_text()
+            self.assertIn("IRIS_INFER__HTTP__LISTEN=0.0.0.0:8080", conf)
+
+    def test_default_mcp_拒绝字面凭据(self) -> None:
+        # default_mcp 会烤进镜像与 drop-in，authorization/headers 一律拒绝。
+        for field, value in (
+            ("authorization", "Bearer sk-明文令牌"),
+            ("headers", {"X-Api-Key": "sk-明文令牌"}),
+        ):
+            with self.subTest(field=field):
+                with self.assertRaises(RENDER.ConfigError):
+                    RENDER.render_env(
+                        {
+                            "infer": {
+                                "default_mcp": [
+                                    {"name": "m", "url": "http://localhost/mcp", field: value}
+                                ]
+                            }
+                        },
+                        self.uids,
+                        "iris",
+                    )
+
+    def test_带字面凭据的配置不会生成剥离副本(self) -> None:
+        config = (
+            "[infer]\n"
+            "default_mcp = [{ name = \"m\", url = \"http://localhost/mcp\", "
+            "authorization = \"Bearer sk-明文令牌\" }]\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = Path(tmp) / "irisos.toml"
+            config_path.write_text(config, encoding="utf-8")
+            out = Path(tmp) / "out.toml"
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(MODULE_PATH),
+                    "--config",
+                    str(config_path),
+                    "--strip-secrets",
+                    str(out),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(out.exists())
+            self.assertNotIn("sk-明文令牌", result.stderr)
 
     def test_剥离密钥并可重新解析(self) -> None:
         clean = RENDER.strip_secrets(self.data)

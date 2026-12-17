@@ -17,10 +17,11 @@
   - 列表、映射这类结构化值用一个环境变量装 **JSON 文本**（例如
     `IRIS_INFER__AGENTS='[{"id":"iris",...}]'`）。
   - 没设的变量用代码里的默认值；不认识的变量忽略。
-- **密钥不是配置**：只有 provider API key 是密钥，走 `api_key_file` /
+- **密钥不是配置**：provider API key 走 `api_key_file` /
   `IRIS_API_KEY_FILE` / `$CREDENTIALS_DIRECTORY/iris-infer-api-key` /
-  `api_key_env`；环境变量里只放名字，不放密钥值。infer 只监听本机 UDS、
-  不做鉴权，其它本机客户端不需要 token。
+  `api_key_env`；环境变量里只放名字，不放密钥值。infer 的本机 UDS 入口不做鉴权，
+  其它本机客户端不需要 token；可选的对外 HTTP 入口默认关闭，开启时它的 Bearer token
+  也只放在 `token_file` 指向的文件里（文件路径进配置，token 本身不进）。
 - **套接字权限不配置**：套接字固定 `0660`，属组继承父目录的 setgid 组；
   irish 本机 MCP 的共享专用目录是 `2710+setgid`、回退目录 `0700`、回退套接字
   `0600`。不存在 `socket_mode` / `socket_group` 之类配置。
@@ -29,8 +30,9 @@
 
 ### infer（`crates/infer`）
 
-infer 只提供本机 Unix 域套接字入口（`http://localhost` 卡片路由），不监听 TCP、
-不做鉴权。
+infer 默认只提供本机 Unix 域套接字入口（`http://localhost` 卡片路由），不做鉴权；
+`IRIS_INFER__HTTP__LISTEN` 非空时额外开一个对外 HTTP 入口（默认关闭），
+除 `/healthz` 外所有路由都要求 Bearer token。
 
 模型提供方：
 
@@ -49,22 +51,51 @@ infer 只提供本机 Unix 域套接字入口（`http://localhost` 卡片路由�
 
 | 变量 | 含义 | 默认 |
 | --- | --- | --- |
-| `IRIS_INFER__SOCKET` | 唯一的 A2A 入口（Unix 域套接字） | `/run/iris/sockets/infer.sock` |
+| `IRIS_INFER__SOCKET` | 本机 A2A 入口（Unix 域套接字） | `/run/iris/sockets/infer.sock` |
 | `IRIS_INFER__DB` | 会话库（SQLite） | `~/.local/share/iris/infer.db` |
-| `IRIS_INFER__AGENTS` | 智能体，JSON 数组（字段见下） | `[]` |
+| `IRIS_INFER__CARDS_DB` | 卡片库（SQLite） | `~/.local/share/iris/cards.db` |
+| `IRIS_INFER__AGENTS` | 智能体，JSON 数组（字段见下）；只在卡片库缺该 `id` 时作为种子写入 | `[]` |
 | `IRIS_INFER__DEFAULT_MCP` | 所有智能体默认加载的 MCP 服务器（`McpConfig` JSON 数组） | `[]` |
+| `IRIS_INFER__HTTP__LISTEN` | 对外 HTTP 监听地址（如 `127.0.0.1:8080`）；空 = 不开对外 HTTP 服务 | 空 |
+| `IRIS_INFER__HTTP__TOKEN_FILE` | Bearer token 文件路径（`~` 展开）；`LISTEN` 非空时必须可读且非空，否则启动报错 | 空 |
+| `IRIS_INFER__HTTP__PUBLIC_URL` | 写进卡片 `supportedInterfaces` 的外部地址；空则用 `http://<LISTEN>` | 空 |
+| `IRIS_INFER__HTTP__BOXES__SOCKET` | boxes MCP 的 Unix 套接字路径；空时不注入 boxes 工具 | `/run/iris/sockets/boxes.sock` |
+| `IRIS_INFER__HTTP__BOXES__TENANT` | boxes 租户 id；空时不注入 boxes 工具 | `iris` |
 
 `agents` 里每个元素：`id`、`name`、`description`、`version`、`model`、`system_prompt`、
-`temperature`、`allow_self`、`default`。至少要有一个智能体才能启动。
+`temperature`、`allow_self`、`default`。启动时允许一张卡片都没有（可以后续经对外 HTTP
+的 `/cards` 创建，本机 UDS 入口没有增删改查）。卡片持久化在
+`cards_db` 里：`IRIS_INFER__AGENTS` 只在库里缺该 `id` 时作为初始种子写入，之后以库里
+的卡片为准。
+
+对外 HTTP 服务（`IRIS_INFER__HTTP__LISTEN` 非空时开启）：
+
+- 与 UDS 入口共用同一套 A2A 路由：`/agents/<id>/.well-known/agent-card.json`、
+  `/agents/<id>/jsonrpc`、根 `/.well-known/agent-card.json`、`/healthz`。
+- 除 `/healthz` 外所有路由都要求 `Authorization: Bearer <token>`（token 来自
+  `IRIS_INFER__HTTP__TOKEN_FILE`）；缺失或不匹配返回 401。
+- 卡片增删改查（JSON，字段与 `IRIS_INFER__AGENTS` 的元素一致）：
+  `GET /cards`、`POST /cards`、`GET /cards/{id}`、`PUT /cards/{id}`、
+  `DELETE /cards/{id}`；状态码 200/201/204/400/404/409。改/删卡片立即生效；
+  被替换或删除的卡片在内存里的任务记录会丢（会话上下文仍在 `infer.db`）。
+- 对外 HTTP 入口收到的 JSON-RPC `SendMessage` / `SendStreamingMessage` 请求，
+  若顶层 `params.metadata` 里没有 `iris.mcp`，自动注入 boxes 的 `McpConfig`
+  （`{"name":"boxes","url":"http://localhost/tenants/<tenant>/mcp","socket":"<socket>"}`）；
+  `IRIS_INFER__HTTP__BOXES__SOCKET` 或 `IRIS_INFER__HTTP__BOXES__TENANT` 为空时不注入；
+  调用方自带 `iris.mcp` 时以调用方为准。本机 UDS 入口不做这个注入。
 
 按请求 MCP（请求 metadata 的 `iris.mcp`，值是 `McpConfig` JSON 数组）以及
 `IRIS_INFER__DEFAULT_MCP`：
 
-- **只接受 HTTP MCP 服务**：每项是 `{name, url, socket?, headers?, authorization?,
-  prefix_tools?, timeout_secs?}`；`url` 必填，`socket` 给定时 HTTP 客户端经该
-  Unix 域套接字连接并忽略 URL 的 host（本机服务用 `http://localhost/...`）。
-  `transport` 只接受 `http`（默认）；旧的 `command`/`args`/`env`/`cwd` 与
+- **只接受 HTTP MCP 服务**：`McpConfig` 字段为 `name`、`transport`（只接受 `http`，
+  也是默认）、`url`（必填）、`socket`、`headers`、`authorization`、`prefix_tools`、
+  `timeout_secs`；`socket` 给定时 HTTP 客户端经该 Unix 域套接字连接并忽略 URL 的
+  host（本机服务用 `http://localhost/...`）。旧的 `command`/`args`/`env`/`cwd` 与
   `transport:"stdio"` 会被反序列化直接拒绝，infer 不会启动任何子进程。
+- **`IRIS_INFER__DEFAULT_MCP` 里不能带字面凭据**：`authorization` 与 `headers` 会被
+  `irisos/render-config.py` 在校验处直接拒绝，因为 `default_mcp` 会写进镜像里的
+  `irisos.toml` 与 systemd drop-in；需要凭据的 MCP 由调用方在请求 metadata 的
+  `iris.mcp` 里按请求提供。
 - **不设白名单、不做入口形状限制**：任何可达的 HTTP MCP 服务都可以作为工具来源；
   本机服务（boxes/skill/khala/irish）各自在自己的 UDS 上提供 Streamable HTTP MCP。
 - 有效工具 = 智能体默认 MCP 工具 + 自调用工具（`allow_self` 时）+ 本次请求提供的
@@ -140,11 +171,11 @@ infer 只提供本机 Unix 域套接字入口（`http://localhost` 卡片路由�
 ## irisOS 里怎么写
 
 `irisos.toml` 是唯一来源。`provision.sh` 先把输入剥离 `api_key` 后保存到
-`/etc/irisos/irisos.toml`，再调用 `render-config.py` 生成：
+`/etc/irisos/irisos.toml`（0600），再调用 `render-config.py` 生成：
 
 | 生成物 | 来源 | 谁读 |
 | --- | --- | --- |
-| `/etc/systemd/system/iris-infer.service.d/10-config.conf` | `[provider]`、`[providers.*]`、`[infer]` | `iris-infer.service` |
+| `/etc/systemd/system/iris-infer.service.d/10-config.conf` | `[provider]`、`[providers.*]`、`[infer]`（含 `[infer.http]` 与 `[infer.http.boxes]`） | `iris-infer.service` |
 | `/etc/systemd/user/iris-boxes.service.d/10-config.conf` | `[boxes]`（含 tenants） | `iris-boxes.service` |
 | `/etc/systemd/user/iris-skill.service.d/10-config.conf` | `[skill]` | `iris-skill.service` |
 | `/etc/systemd/user/iris-khala.service.d/10-config.conf` | `[khala]` | `iris-khala.service` |
@@ -154,6 +185,7 @@ infer 只提供本机 Unix 域套接字入口（`http://localhost` 卡片路由�
   覆盖。`IRIS_BOXES__TENANTS` 的 `uids` 与 `boxes.podman_socket` 的 `${primary_uid}`
   按本机实际 uid 渲染；`uids` 可写数字或符号 `"root"` / `"primary"` / `"breakglass"` / `"infer"`。
 - `provider.api_key` 不进入任何生成的 drop-in、无密钥副本或镜像；它只在本地测试
-  VM 脚本和 `provision.sh --api-key-file` 中用于写入 systemd 加密凭证。
+  VM 脚本和 `provision.sh --api-key-file` 中用于写入 systemd 加密凭证。同理，
+  `infer.default_mcp` 里的 `authorization` / `headers` 在校验处直接拒绝。
 - 改配置：改 `irisos.toml` 后重跑 `provision.sh --config-file <path>`（或重烘镜像）；
   手动 `systemctl edit` 可写更高序号的 drop-in（如 `30-*.conf`）做单机覆盖。

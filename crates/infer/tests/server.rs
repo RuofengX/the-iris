@@ -1,8 +1,9 @@
-//! infer 的端到端测试：用官方 a2a-client-lf 调本机路由（测试用临时 TCP，
-//! 产品运行时只监听 UDS、不做鉴权）。
+//! infer 的端到端测试：用官方 a2a-client-lf 调本机路由，并验证对外 HTTP 入口的
+//! 鉴权、卡片增删改查与 boxes 注入（测试用临时 TCP，产品运行时本机入口只监听
+//! UDS、不做鉴权）。
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -10,34 +11,42 @@ use a2a::{
     AgentCard, GetTaskRequest, Message, Part, Role, SendMessageRequest, StreamResponse, TaskState,
 };
 use a2a_client::agent_card::AgentCardResolver;
+use a2a_client::auth::AuthInterceptor;
 use a2a_client::{A2AClient, A2AClientFactory, Transport};
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode};
 use futures::StreamExt;
 use rig_core::DynModel;
 use rig_core::completion::Usage;
 use rig_core::operation::Completion;
 use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
-use serde_json::json;
+use rig_core::tool::DynamicTool;
+use serde_json::{Value, json};
+use tower::ServiceExt;
 
 use core::SessionStore;
 use core::protocol::META_MCP;
+use infer::cards::RegistryOptions;
 use infer::config::InferAgent;
-use infer::{AgentRuntime, Shared, assemble, build_card};
+use infer::{ExternalAuth, Registry, Shared, agents_router, external_router};
 
 const AGENT: &str = "test";
+const TOKEN: &str = "s3cret-token";
 static NEXT_DB: AtomicUsize = AtomicUsize::new(0);
 
-fn temp_db() -> PathBuf {
+fn temp_dir(label: &str) -> PathBuf {
     let index = NEXT_DB.fetch_add(1, Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|since| since.as_nanos())
         .unwrap_or_default();
     let dir = std::env::temp_dir().join(format!(
-        "iris-infer-test-{}-{nanos}-{index}",
+        "iris-infer-test-{}-{nanos}-{index}-{label}",
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).expect("建临时目录");
-    dir.join("infer.db")
+    dir
 }
 
 fn turn(events: impl IntoIterator<Item = MockStreamEvent>) -> Vec<MockStreamEvent> {
@@ -71,36 +80,48 @@ impl Drop for Running {
     }
 }
 
-async fn start(model: DynModel<Completion>, tools: Vec<rig_core::tool::DynamicTool>) -> Running {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+/// 用 mock 模型建一个卡片注册表；`seed` 是初始补种的卡片。
+async fn open_registry(
+    dir: &Path,
+    base: &str,
+    model: DynModel<Completion>,
+    tools: Vec<DynamicTool>,
+    seed: Vec<InferAgent>,
+) -> (Arc<Registry>, Arc<Shared>) {
+    let store = SessionStore::open(dir.join("infer.db"))
         .await
-        .expect("绑定端口");
-    let addr = listener.local_addr().expect("本机地址");
-    let base = format!("http://{addr}");
-    let store = SessionStore::open(temp_db()).await.expect("打开会话库");
+        .expect("打开会话库");
     let shared = Arc::new(Shared {
         store,
         lineage: Mutex::new(HashMap::new()),
         task_owners: Mutex::new(HashSet::new()),
         terminal_task_limit: Some(256),
     });
-    let card = build_card(&spec(), &base, AGENT);
-    let runtime = AgentRuntime {
-        id: AGENT.to_string(),
-        card: card.clone(),
-        model,
+    let model = Arc::new(move |_reference: &str| Ok(model.clone()));
+    let registry = Registry::open(RegistryOptions {
+        store_path: dir.join("cards.db"),
+        seed,
+        base: base.to_string(),
+        socket: PathBuf::from("/tmp/unused-infer.sock"),
         tools,
-        self_tool: None,
-        system_prompt: "你是测试智能体。".to_string(),
-        temperature: None,
-    };
-    let server = assemble(
-        Arc::clone(&shared),
-        vec![runtime],
-        Some(card.clone()),
-        PathBuf::from("/tmp/unused-infer.sock"),
-    );
-    let router = server.router();
+        model,
+        shared: Arc::clone(&shared),
+    })
+    .await
+    .expect("打开卡片注册表");
+    (registry, shared)
+}
+
+/// 起一个只跑本机路由（无鉴权、无卡片 CRUD）的 TCP 服务。
+async fn start(model: DynModel<Completion>, tools: Vec<DynamicTool>) -> Running {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("绑定端口");
+    let addr = listener.local_addr().expect("本机地址");
+    let base = format!("http://{addr}");
+    let dir = temp_dir("local");
+    let (registry, shared) = open_registry(&dir, &base, model, tools, vec![spec()]).await;
+    let router = agents_router(registry).route("/healthz", axum::routing::get(|| async { "ok" }));
     let handle = tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
@@ -109,6 +130,37 @@ async fn start(model: DynModel<Completion>, tools: Vec<rig_core::tool::DynamicTo
         shared,
         handle,
     }
+}
+
+/// 发一个 HTTP 请求到路由（不经过监听端口），返回状态码与响应体文本。
+async fn http(
+    router: &Router,
+    method: Method,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, String) {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        // 官方 JSON-RPC 绑定要求协议版本头，客户端平时会自己带。
+        .header("a2a-version", "1.0");
+    if let Some(token) = token {
+        builder = builder.header("authorization", format!("Bearer {token}"));
+    }
+    let request = match body {
+        Some(body) => builder
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&body).expect("序列化请求体")))
+            .expect("构造请求"),
+        None => builder.body(Body::empty()).expect("构造请求"),
+    };
+    let response = router.clone().oneshot(request).await.expect("发请求");
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("读响应体");
+    (status, String::from_utf8_lossy(&bytes).into_owned())
 }
 
 async fn client(card: &AgentCard) -> Arc<A2AClient<Box<dyn Transport>>> {
@@ -250,5 +302,321 @@ async fn 任务_history_不返回敏感_mcp_metadata() {
             .as_ref()
             .is_some_and(|history| history.iter().any(|message| message.text() == Some("你好"))),
         "用户消息仍应保留"
+    );
+}
+
+/// 一个只拿来测卡片 CRUD 的空注册表。
+async fn card_router(label: &str) -> (Arc<Registry>, Router, PathBuf) {
+    let dir = temp_dir(label);
+    let (registry, _shared) = open_registry(
+        &dir,
+        "http://localhost",
+        model([turn([MockStreamEvent::text("你好。")])]),
+        vec![],
+        vec![],
+    )
+    .await;
+    let router = external_router(
+        Arc::clone(&registry),
+        Arc::new(ExternalAuth::new(TOKEN, None)),
+    );
+    (registry, router, dir)
+}
+
+#[tokio::test]
+async fn 对外入口要_bearer_token_但健康检查不鉴权() {
+    let (_registry, router, _dir) = card_router("auth").await;
+
+    let (status, _) = http(&router, Method::GET, "/cards", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = http(&router, Method::GET, "/cards", Some("wrong"), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, body) = http(&router, Method::GET, "/cards", Some(TOKEN), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.trim(), "[]", "空卡片库先列空数组");
+
+    let (status, body) = http(&router, Method::GET, "/healthz", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, "ok");
+}
+
+#[tokio::test]
+async fn 卡片可增删改查并落盘() {
+    let (registry, router, dir) = card_router("cards").await;
+
+    // 新建。
+    let (status, body) = http(
+        &router,
+        Method::POST,
+        "/cards",
+        Some(TOKEN),
+        Some(json!({"id": "alpha", "name": "甲", "description": "测试卡片"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "创建应成功: {body}");
+    assert!(body.contains("alpha"), "响应应回卡片: {body}");
+
+    // 重复 id 与非法 id。
+    let (status, body) = http(
+        &router,
+        Method::POST,
+        "/cards",
+        Some(TOKEN),
+        Some(json!({"id": "alpha", "name": "重复"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "重复 id 应 409: {body}");
+    let (status, body) = http(
+        &router,
+        Method::POST,
+        "/cards",
+        Some(TOKEN),
+        Some(json!({"id": "Bad Id", "name": "非法"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "非法 id 应 400: {body}");
+
+    // 查单张与列表。
+    let (status, body) = http(&router, Method::GET, "/cards/alpha", Some(TOKEN), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("甲"), "应返回卡片内容: {body}");
+    let (status, body) = http(&router, Method::GET, "/cards", Some(TOKEN), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("alpha"), "列表应包含新卡片: {body}");
+
+    // 改卡片，A2A 卡片端点立即跟着变。
+    let (status, body) = http(
+        &router,
+        Method::PUT,
+        "/cards/alpha",
+        Some(TOKEN),
+        Some(json!({"name": "乙"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "更新应成功: {body}");
+    let agents = agents_router(Arc::clone(&registry));
+    let (status, body) = http(
+        &agents,
+        Method::GET,
+        "/agents/alpha/.well-known/agent-card.json",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "卡片端点应可用: {body}");
+    assert!(body.contains("乙"), "卡片名应已更新: {body}");
+
+    // 最多一张默认卡片。
+    let (status, _) = http(
+        &router,
+        Method::POST,
+        "/cards",
+        Some(TOKEN),
+        Some(json!({"id": "first", "default": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, body) = http(
+        &router,
+        Method::POST,
+        "/cards",
+        Some(TOKEN),
+        Some(json!({"id": "second", "default": true})),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "第二个 default 应 409: {body}"
+    );
+
+    // 删卡片。
+    let (status, _) = http(&router, Method::DELETE, "/cards/alpha", Some(TOKEN), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = http(&router, Method::GET, "/cards/alpha", Some(TOKEN), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = http(
+        &agents,
+        Method::GET,
+        "/agents/alpha/.well-known/agent-card.json",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "删掉后该智能体不再响应");
+
+    // 重新打开卡片库：库里还有的卡片能装回来。
+    let (reopened, _shared) = open_registry(
+        &dir,
+        "http://localhost",
+        model([turn([MockStreamEvent::text("你好。")])]),
+        vec![],
+        vec![],
+    )
+    .await;
+    let specs = reopened.list().await;
+    assert_eq!(specs.len(), 1, "只剩 first: {specs:?}");
+    assert_eq!(specs[0].id, "first");
+    // 原注册表里删掉的 alpha 不会再被种子捕回。
+    assert!(registry.get("alpha").await.is_none());
+}
+
+#[tokio::test]
+async fn 新建的卡片立即能跑_a2a() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("绑定端口");
+    let addr = listener.local_addr().expect("本机地址");
+    let base = format!("http://{addr}");
+    let dir = temp_dir("dynamic-a2a");
+    let (registry, _shared) = open_registry(
+        &dir,
+        &base,
+        model([turn([MockStreamEvent::text("来自新卡片。")])]),
+        vec![],
+        vec![],
+    )
+    .await;
+    let router = external_router(
+        Arc::clone(&registry),
+        Arc::new(ExternalAuth::new(TOKEN, None)),
+    );
+    let server = router.clone();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, server).await;
+    });
+
+    let (status, body) = http(
+        &router,
+        Method::POST,
+        "/cards",
+        Some(TOKEN),
+        Some(json!({"id": "dyn", "name": "动态卡片"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "创建应成功: {body}");
+
+    // 从对外入口取卡片（带 token），再用官方客户端走 TCP 发消息。
+    let (status, card_json) = http(
+        &router,
+        Method::GET,
+        "/agents/dyn/.well-known/agent-card.json",
+        Some(TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "应能取到卡片: {card_json}");
+    let card: AgentCard = serde_json::from_str(&card_json).expect("卡片应是合法的 AgentCard");
+    assert_eq!(card.name, "动态卡片");
+    assert!(
+        card.supported_interfaces[0]
+            .url
+            .starts_with(&format!("{base}/agents/dyn/jsonrpc")),
+        "接口地址应指向外部入口: {}",
+        card.supported_interfaces[0].url
+    );
+
+    let client: Arc<A2AClient<Box<dyn Transport>>> = Arc::new(
+        A2AClientFactory::builder()
+            .with_interceptor(Arc::new(AuthInterceptor::bearer(TOKEN.to_string())))
+            .build()
+            .create_from_card(&card)
+            .await
+            .expect("带 token 建客户端"),
+    );
+    let mut stream = client
+        .send_streaming_message(&request("你好"))
+        .await
+        .expect("开始流式推理");
+    let mut events = Vec::new();
+    while let Some(event) = stream.next().await {
+        events.push(event.expect("流事件"));
+    }
+    let (_, state, text) = summarize(&events);
+    assert_eq!(state, Some(TaskState::Completed));
+    assert_eq!(text, "来自新卡片。");
+    handle.abort();
+}
+
+#[tokio::test]
+async fn 对外入口给没带_iris_mcp_的请求注入_boxes() {
+    let dir = temp_dir("boxes");
+    let (registry, _shared) = open_registry(
+        &dir,
+        "http://localhost",
+        model([
+            turn([MockStreamEvent::text("回答。")]),
+            turn([MockStreamEvent::text("回答。")]),
+        ]),
+        vec![],
+        vec![spec()],
+    )
+    .await;
+    let boxes = core::McpConfig {
+        name: "boxes".to_string(),
+        url: Some("http://localhost/tenants/iris/mcp".to_string()),
+        socket: Some("/tmp/infer-test-no-such-boxes.sock".to_string()),
+        ..core::McpConfig::default()
+    };
+    let router = external_router(
+        Arc::clone(&registry),
+        Arc::new(ExternalAuth::new(TOKEN, Some(boxes))),
+    );
+
+    let send = |metadata: Option<Value>| {
+        let mut params = json!({
+            "message": {
+                "messageId": "m1",
+                "role": "ROLE_USER",
+                "parts": [{"text": "你好"}]
+            }
+        });
+        if let Some(metadata) = metadata {
+            params["metadata"] = metadata;
+        }
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "SendMessage",
+            "params": params
+        })
+    };
+
+    // 不自带 iris.mcp：注入 boxes，连不上 boxes 套接字，任务拿不到回答。
+    let (status, body) = http(
+        &router,
+        Method::POST,
+        &format!("/agents/{AGENT}/jsonrpc"),
+        Some(TOKEN),
+        Some(send(None)),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "JSON-RPC 响应状态码仍是 200: {body}"
+    );
+    assert!(
+        !body.contains("回答。"),
+        "注入 boxes 后不应直接回答: {body}"
+    );
+    assert!(
+        body.contains("连接任务 MCP 失败") || body.contains("boxes"),
+        "错误里应能看出是 boxes MCP 连不上: {body}"
+    );
+
+    // 自带 iris.mcp（空数组）：不注入，正常答题。
+    let (status, body) = http(
+        &router,
+        Method::POST,
+        &format!("/agents/{AGENT}/jsonrpc"),
+        Some(TOKEN),
+        Some(send(Some(json!({"iris.mcp": []})))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body.contains("回答。"),
+        "自带 iris.mcp 时不应被注入 boxes，应正常得到答案: {body}"
     );
 }

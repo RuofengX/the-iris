@@ -1,0 +1,460 @@
+//! 智能体卡片注册表：运行时增删改查、持久化与按智能体构造 A2A 路由。
+//!
+//! 卡片就是智能体定义，字段与 `IRIS_INFER__AGENTS` 的元素一致。定义落在 infer 自己
+//! 的 SQLite 库（`cards_db`）：启动时把配置里的智能体按 id 补种进去（库里已有的
+//! 保持原样），之后以库里的卡片为准。每张卡片一套独立的 `DefaultRequestHandler`
+//! 与 `InMemoryTaskStore`，路由由官方的 `jsonrpc_router` 与 `agent_card_router`
+//! 组成；这里只做按 id 的动态分发。
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use a2a::{AgentCapabilities, AgentCard, AgentInterface, AgentSkill, TRANSPORT_PROTOCOL_JSONRPC};
+use a2a_server::agent_card::agent_card_router;
+use a2a_server::jsonrpc::jsonrpc_router;
+use a2a_server::{DefaultRequestHandler, InMemoryTaskStore, StaticAgentCard};
+use axum::Router;
+use rig_core::DynModel;
+use rig_core::operation::Completion;
+use rig_core::tool::DynamicTool;
+use rusqlite::{Connection, params};
+use thiserror::Error;
+use tokio::sync::RwLock;
+
+use crate::config::InferAgent;
+use crate::executor::{AgentRuntime, InferExecutor, SanitizingTaskStore, Shared};
+
+/// 按模型引用构造模型句柄。生产用配置里的 provider，测试可以注入 mock。
+pub type ModelFactory = Arc<dyn Fn(&str) -> Result<DynModel<Completion>, String> + Send + Sync>;
+
+/// 卡片操作失败。
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum CardError {
+    /// 卡片载荷不合法（id、模型引用等）。
+    #[error("卡片不合法: {0}")]
+    Invalid(String),
+    /// 卡片不存在。
+    #[error("卡片不存在: {0}")]
+    NotFound(String),
+    /// 与已有卡片冲突（id 重复、多个默认卡片）。
+    #[error("卡片冲突: {0}")]
+    Conflict(String),
+    /// 卡片运行部件构造失败（自调用工具等）。
+    #[error("构造智能体失败: {0}")]
+    Build(String),
+    /// 卡片库读写失败。
+    #[error("卡片库出错: {0}")]
+    Store(String),
+}
+
+/// 打开注册表需要的参数。
+pub struct RegistryOptions {
+    /// 卡片库文件路径。
+    pub store_path: PathBuf,
+    /// 启动时补种的智能体（`IRIS_INFER__AGENTS`）。
+    pub seed: Vec<InferAgent>,
+    /// 卡片里写的外部地址（写到 `supportedInterfaces`）。
+    pub base: String,
+    /// infer 本机 UDS 路径（自调用工具走它）。
+    pub socket: PathBuf,
+    /// 所有卡片共用的默认工具（`default_mcp`）。
+    pub tools: Vec<DynamicTool>,
+    /// 模型构造工厂。
+    pub model: ModelFactory,
+    /// 各智能体共享的会话状态。
+    pub shared: Arc<Shared>,
+}
+
+/// 卡片注册表：内存里的当前卡片集与背后的 SQLite 卡片库。
+pub struct Registry {
+    base: String,
+    socket: PathBuf,
+    tools: Vec<DynamicTool>,
+    model: ModelFactory,
+    shared: Arc<Shared>,
+    store: Mutex<Connection>,
+    agents: RwLock<HashMap<String, Arc<AgentEntry>>>,
+}
+
+/// 一张可用卡片的运行期部件。
+pub struct AgentEntry {
+    spec: InferAgent,
+    card: AgentCard,
+    /// `jsonrpc_router` + `agent_card_router` 组成的单智能体路由。
+    router: Router,
+}
+
+impl AgentEntry {
+    /// 卡片定义。
+    pub fn spec(&self) -> &InferAgent {
+        &self.spec
+    }
+
+    /// 对外的 A2A 卡片。
+    pub fn card(&self) -> &AgentCard {
+        &self.card
+    }
+
+    /// 单智能体路由（路径相对于 `/agents/<id>`）。
+    pub fn router(&self) -> Router {
+        self.router.clone()
+    }
+}
+
+impl Registry {
+    /// 打开卡片库并装载全部卡片；库里没有的配置智能体按 id 补种。
+    pub async fn open(options: RegistryOptions) -> Result<Arc<Self>, CardError> {
+        if let Some(parent) = options
+            .store_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| CardError::Store(format!("创建卡片库目录失败: {error}")))?;
+        }
+        let conn = Connection::open(&options.store_path)
+            .map_err(|error| CardError::Store(error.to_string()))?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS cards (id TEXT PRIMARY KEY, spec TEXT NOT NULL)",
+        )
+        .map_err(|error| CardError::Store(error.to_string()))?;
+
+        let registry = Arc::new(Self {
+            base: options.base,
+            socket: options.socket,
+            tools: options.tools,
+            model: options.model,
+            shared: options.shared,
+            store: Mutex::new(conn),
+            agents: RwLock::new(HashMap::new()),
+        });
+
+        let mut agents = HashMap::new();
+        for spec in registry.load_all()? {
+            let entry = build_entry(&registry, spec).await?;
+            agents.insert(entry.spec.id.clone(), Arc::new(entry));
+        }
+        for mut spec in options.seed {
+            spec.id = spec.id.trim().to_string();
+            validate_agent_id(&spec.id).map_err(CardError::Invalid)?;
+            if agents.contains_key(&spec.id) {
+                continue;
+            }
+            let entry = build_entry(&registry, spec).await?;
+            registry.persist(&entry.spec)?;
+            agents.insert(entry.spec.id.clone(), Arc::new(entry));
+        }
+        *registry.agents.write().await = agents;
+        Ok(registry)
+    }
+
+    /// 全部卡片，按 id 排序。
+    pub async fn list(&self) -> Vec<InferAgent> {
+        let agents = self.agents.read().await;
+        let mut specs: Vec<InferAgent> = agents.values().map(|entry| entry.spec.clone()).collect();
+        specs.sort_by(|a, b| a.id.cmp(&b.id));
+        specs
+    }
+
+    /// 查一张卡片。
+    pub async fn get(&self, id: &str) -> Option<InferAgent> {
+        self.agents
+            .read()
+            .await
+            .get(id.trim())
+            .map(|entry| entry.spec.clone())
+    }
+
+    /// 取一张卡片的运行期部件。
+    pub async fn entry(&self, id: &str) -> Option<Arc<AgentEntry>> {
+        self.agents.read().await.get(id.trim()).cloned()
+    }
+
+    /// 根卡片：标了 `default` 的那张，没有就取 id 最小的那张。
+    pub async fn default_card(&self) -> Option<AgentCard> {
+        let agents = self.agents.read().await;
+        agents
+            .values()
+            .filter(|entry| entry.spec.default)
+            .min_by(|a, b| a.spec.id.cmp(&b.spec.id))
+            .or_else(|| agents.values().min_by(|a, b| a.spec.id.cmp(&b.spec.id)))
+            .map(|entry| entry.card.clone())
+    }
+
+    /// 新建一张卡片。
+    pub async fn create(&self, spec: InferAgent) -> Result<InferAgent, CardError> {
+        let spec = check_spec(spec)?;
+        let mut agents = self.agents.write().await;
+        if agents.contains_key(&spec.id) {
+            return Err(CardError::Conflict(format!("卡片 id 已存在: {}", spec.id)));
+        }
+        check_default_conflict(&agents, &spec)?;
+        let entry = build_entry(self, spec).await?;
+        self.persist(&entry.spec)?;
+        let spec = entry.spec.clone();
+        agents.insert(spec.id.clone(), Arc::new(entry));
+        Ok(spec)
+    }
+
+    /// 覆盖一张已有卡片。
+    pub async fn update(&self, id: &str, spec: InferAgent) -> Result<InferAgent, CardError> {
+        let mut spec = spec;
+        spec.id = id.trim().to_string();
+        let spec = check_spec(spec)?;
+        let mut agents = self.agents.write().await;
+        if !agents.contains_key(&spec.id) {
+            return Err(CardError::NotFound(spec.id));
+        }
+        check_default_conflict(&agents, &spec)?;
+        let entry = build_entry(self, spec).await?;
+        self.persist(&entry.spec)?;
+        let spec = entry.spec.clone();
+        agents.insert(spec.id.clone(), Arc::new(entry));
+        Ok(spec)
+    }
+
+    /// 删除一张卡片。
+    pub async fn delete(&self, id: &str) -> Result<(), CardError> {
+        let id = id.trim();
+        let mut agents = self.agents.write().await;
+        if agents.remove(id).is_none() {
+            return Err(CardError::NotFound(id.to_string()));
+        }
+        self.remove(id)
+    }
+
+    fn load_all(&self) -> Result<Vec<InferAgent>, CardError> {
+        let conn = self.lock_store()?;
+        let mut statement = conn
+            .prepare("SELECT spec FROM cards ORDER BY id")
+            .map_err(store_error)?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(store_error)?;
+        let mut specs = Vec::new();
+        for row in rows {
+            let text = row.map_err(store_error)?;
+            let spec: InferAgent = serde_json::from_str(&text)
+                .map_err(|error| CardError::Store(format!("卡片库里的定义解析失败: {error}")))?;
+            specs.push(spec);
+        }
+        Ok(specs)
+    }
+
+    fn persist(&self, spec: &InferAgent) -> Result<(), CardError> {
+        let text =
+            serde_json::to_string(spec).map_err(|error| CardError::Store(error.to_string()))?;
+        let conn = self.lock_store()?;
+        conn.execute(
+            "INSERT INTO cards (id, spec) VALUES (?1, ?2) \
+             ON CONFLICT(id) DO UPDATE SET spec = excluded.spec",
+            params![spec.id, text],
+        )
+        .map_err(store_error)?;
+        Ok(())
+    }
+
+    fn remove(&self, id: &str) -> Result<(), CardError> {
+        let conn = self.lock_store()?;
+        conn.execute("DELETE FROM cards WHERE id = ?1", params![id])
+            .map_err(store_error)?;
+        Ok(())
+    }
+
+    fn lock_store(&self) -> Result<std::sync::MutexGuard<'_, Connection>, CardError> {
+        self.store
+            .lock()
+            .map_err(|_| CardError::Store("卡片库锁中毒".to_string()))
+    }
+}
+
+fn store_error(error: rusqlite::Error) -> CardError {
+    CardError::Store(error.to_string())
+}
+
+fn check_spec(mut spec: InferAgent) -> Result<InferAgent, CardError> {
+    let id = spec.id.trim().to_string();
+    validate_agent_id(&id).map_err(CardError::Invalid)?;
+    spec.id = id;
+    Ok(spec)
+}
+
+/// 最多一张卡片可以标 `default`。
+fn check_default_conflict(
+    agents: &HashMap<String, Arc<AgentEntry>>,
+    spec: &InferAgent,
+) -> Result<(), CardError> {
+    if !spec.default {
+        return Ok(());
+    }
+    if let Some(other) = agents
+        .values()
+        .find(|entry| entry.spec.default && entry.spec.id != spec.id)
+    {
+        return Err(CardError::Conflict(format!(
+            "已有默认卡片: {}",
+            other.spec.id
+        )));
+    }
+    Ok(())
+}
+
+/// 校验智能体 id：小写字母、数字与连字符，不能为空。
+pub(crate) fn validate_agent_id(id: &str) -> Result<(), String> {
+    let valid = !id.is_empty()
+        && id
+            .chars()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
+        && !id.starts_with('-')
+        && !id.ends_with('-');
+    if valid {
+        Ok(())
+    } else {
+        Err(format!(
+            "智能体 id 不合法: {id}（只能是小写字母、数字与连字符）"
+        ))
+    }
+}
+
+/// 按卡片定义构造运行期部件：模型、工具、系统提示词、执行器与单智能体路由。
+async fn build_entry(registry: &Registry, spec: InferAgent) -> Result<AgentEntry, CardError> {
+    let id = spec.id.clone();
+    let card = build_card(&spec, &registry.base, &id);
+    let model = (registry.model)(&spec.model).map_err(CardError::Invalid)?;
+    let tools = registry.tools.clone();
+
+    let mut self_tool = None;
+    if spec.allow_self {
+        let tool = core::A2aCardBuilder::new(card.clone())
+            .allow_self(true)
+            .self_url(format!("{}/agents/{id}", registry.base))
+            .unix_socket(registry.socket.clone())
+            .build()
+            .await
+            .map_err(|error| CardError::Build(format!("自调用工具构造失败: {error}")))?;
+        self_tool = Some(tool);
+    }
+
+    let system_prompt = if spec.system_prompt.trim().is_empty() {
+        let mut listed = tools.clone();
+        if let Some(tool) = &self_tool {
+            listed.push(tool.clone());
+        }
+        default_prompt(&spec, &id, &listed)
+    } else {
+        spec.system_prompt.clone()
+    };
+
+    let runtime = Arc::new(AgentRuntime {
+        id: id.clone(),
+        card: card.clone(),
+        model,
+        tools,
+        self_tool,
+        system_prompt,
+        temperature: spec.temperature,
+    });
+    let executor = InferExecutor::new(runtime, Arc::clone(&registry.shared));
+    let mut task_store = InMemoryTaskStore::new();
+    if let Some(limit) = registry.shared.terminal_task_limit {
+        task_store = task_store.with_terminal_task_limit(limit);
+    }
+    let handler = Arc::new(
+        DefaultRequestHandler::new(executor, SanitizingTaskStore::new(task_store))
+            .with_capabilities(card.capabilities.clone()),
+    );
+    let router = Router::new()
+        .nest("/jsonrpc", jsonrpc_router(handler))
+        .merge(agent_card_router(Arc::new(StaticAgentCard::new(
+            card.clone(),
+        ))));
+    Ok(AgentEntry { spec, card, router })
+}
+
+/// 构造 AgentCard。
+///
+/// 卡片里不声明鉴权方案：本机 UDS 免鉴权；对外 HTTP 入口的 Bearer token 由
+/// 部署方直接加到请求头里，同一个卡片两处都可用。
+pub fn build_card(spec: &InferAgent, base: &str, id: &str) -> AgentCard {
+    let name = if spec.name.trim().is_empty() {
+        id.to_string()
+    } else {
+        spec.name.clone()
+    };
+    let version = if spec.version.trim().is_empty() {
+        "1.0".to_string()
+    } else {
+        spec.version.clone()
+    };
+    let jsonrpc = format!("{base}/agents/{id}/jsonrpc");
+    AgentCard {
+        name: name.clone(),
+        description: spec.description.clone(),
+        version,
+        supported_interfaces: vec![AgentInterface::new(jsonrpc, TRANSPORT_PROTOCOL_JSONRPC)],
+        capabilities: AgentCapabilities {
+            streaming: Some(true),
+            ..Default::default()
+        },
+        default_input_modes: vec!["text/plain".to_string()],
+        default_output_modes: vec!["text/plain".to_string()],
+        skills: vec![AgentSkill {
+            id: "chat".to_string(),
+            name,
+            description: spec.description.clone(),
+            tags: vec!["chat".to_string()],
+            examples: None,
+            input_modes: None,
+            output_modes: None,
+            security_requirements: None,
+        }],
+        provider: None,
+        documentation_url: None,
+        icon_url: None,
+        security_schemes: None,
+        security_requirements: None,
+        signatures: None,
+    }
+}
+
+/// 没写系统提示词时按实际工具生成。
+fn default_prompt(spec: &InferAgent, id: &str, tools: &[DynamicTool]) -> String {
+    let name = if spec.name.trim().is_empty() {
+        id
+    } else {
+        spec.name.as_str()
+    };
+    let mut text = format!("你是 {name}。{}\n", spec.description.trim());
+    if tools.is_empty() {
+        text.push_str("\n工具由调用者按请求提供。本次请求没有可用工具时只依据已有信息回答。\n");
+        return text;
+    }
+    text.push_str("\n可用工具：\n");
+    for tool in tools {
+        let definition = tool.definition();
+        let summary = definition
+            .description
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .trim();
+        text.push_str(&format!("- {}: {}\n", definition.name, summary));
+    }
+    text.push_str("\n规则：\n- 回答保持简短。\n- 需要查看信息时先调用工具，不要猜。\n");
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_agent_id;
+
+    #[test]
+    fn 智能体_id_只收小写字母数字与连字符() {
+        assert!(validate_agent_id("iris").is_ok());
+        assert!(validate_agent_id("a-1").is_ok());
+        for bad in ["", "Iris", "a_b", "-a", "a-", "a b", "中"] {
+            assert!(validate_agent_id(bad).is_err(), "应拒绝: {bad}");
+        }
+    }
+}

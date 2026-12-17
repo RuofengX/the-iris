@@ -16,8 +16,8 @@
 # - 不要在构建期执行 podman pull/build（嵌套 OCI 层与 whiteout 问题）；
 #   boxes 的沙箱镜像由运行时管理。
 # - 镜像里不放入任何密钥；唯一的密钥（provider API key）只通过首次启动
-#   provision.sh 用 systemd-creds 加密写入 /var/lib/iris/credstore/。infer 只监听
-#   本机 UDS、免鉴权，没有 token。
+#   provision.sh 用 systemd-creds 加密写入 /var/lib/iris/credstore/。infer 默认只监听
+#   本机 UDS、免鉴权；对外 HTTP 默认关闭，开启时它的 Bearer token 文件也不进镜像。
 # - 服务配置来自构建时剥离了 api_key 的 irisos.toml（dist/irisos.toml，由
 #   .agents/skills/irisos-build 生成）；首次启动时 provision.sh 调
 #   render-config.py 渲染到 /etc/systemd/.../10-config.conf 与

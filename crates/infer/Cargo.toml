@@ -17,6 +17,8 @@ url.workspace = true
 async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# 卡片（智能体）注册表落盘：infer 自己的 SQLite 库。
+rusqlite.workspace = true
 thiserror.workspace = true
 clap.workspace = true
 

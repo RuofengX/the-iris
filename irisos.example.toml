@@ -8,7 +8,7 @@
 #   不会进入生成的 drop-in、无密钥副本或镜像。
 
 # ============================================================================
-# infer（IRIS_INFER__*）：只监听本机 UDS、不做鉴权、不对网络开放
+# infer（IRIS_INFER__*）：默认只监听本机 UDS、免鉴权；对外 HTTP 需显式开启
 # ============================================================================
 [provider]
 model = "deepseek-chat"
@@ -26,13 +26,18 @@ timeout_secs = 0
 # timeout_secs = 0
 
 [infer]
-# IRIS_INFER__SOCKET：唯一的 A2A 入口（本机 Unix 域套接字）；套接字固定 0660，
+# IRIS_INFER__SOCKET：本机 A2A 入口（Unix 域套接字）；套接字固定 0660，
 # 属组继承共享目录的 setgid。
 socket = "/run/iris/sockets/infer.sock"
 # IRIS_INFER__DB：会话 SQLite 库
 db = "/var/lib/iris-infer/infer.db"
+# IRIS_INFER__CARDS_DB：智能体卡片 SQLite 库；下面的 [[infer.agents]] 只在库里
+# 缺该 id 时作为种子写入，之后以库里的卡片为准（也可经 HTTP /cards 增删改查）。
+cards_db = "/var/lib/iris-infer/cards.db"
 # IRIS_INFER__DEFAULT_MCP：所有智能体默认加载的 HTTP MCP 服务数组（McpConfig）；
 # 每项用 url + 可选 socket（Unix 域套接字路径）表达，infer 不启动任何 stdio 子进程。
+# 这里会烤进镜像与 drop-in，因此不允许写 authorization / headers（字面凭据）；
+# 需要凭据的 MCP 由调用方在请求 metadata 的 iris.mcp 里提供。
 default_mcp = []
 # [[infer.default_mcp]]
 # name = "skill"
@@ -50,6 +55,26 @@ system_prompt = ""
 temperature = 0.7
 allow_self = false
 default = true
+
+# 可选的对外 HTTP 入口（IRIS_INFER__HTTP__*）：不写 [infer.http] 或 listen 留空
+# 就不开对外 HTTP 服务，只有本机 UDS 入口。开启后除 /healthz 外都要
+# Authorization: Bearer <token>。
+# [infer.http]
+# 监听的 TCP 地址，例如 "127.0.0.1:8080" 或 "0.0.0.0:8080"
+# listen = "127.0.0.1:8080"
+# Bearer token 文件（~ 展开）；listen 非空时必须可读且非空，否则启动报错。
+# token 文件不能进仓库：由管理员放到宿主机/StateDirectory，或用 systemd
+# 加密凭证（如 %d/iris-infer-http-token）注入。
+# token_file = "/var/lib/iris-infer/iris-infer-http-token"
+# 写进卡片 supportedInterfaces 的外部地址；留空则用 http://<listen>
+# public_url = "https://iris.example.invalid"
+#
+# [infer.http.boxes]
+# 对外 HTTP 收到的 SendMessage/SendStreamingMessage 没带 iris.mcp 时，自动注入
+# boxes 的 McpConfig（url = http://localhost/tenants/<tenant>/mcp，socket = <socket>）。
+# socket 或 tenant 留空就不注入。
+# socket = "/run/iris/sockets/boxes.sock"
+# tenant = "iris"
 
 # ============================================================================
 # irish（IRIS_IRISH__*）：登录 shell 的 AI 路由；只有一份 infer UDS 配置

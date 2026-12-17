@@ -6,12 +6,13 @@
 #
 # 配置来自 irisos.toml（首次启动由 provision.sh 渲染到 10-config.conf）；
 # 下面的 Environment= 只是默认值。
-# - infer 只提供本机 Unix 套接字入口 /run/iris/sockets/infer.sock，不做鉴权，
-#   不对网络开放（没有 TCP 监听）；SO_PEERCRED 也不用于认证。
+# - 默认只提供本机 Unix 套接字入口 /run/iris/sockets/infer.sock（不做鉴权）；
+#   对外 HTTP 默认关闭（IRIS_INFER__HTTP__LISTEN 空），开启后除 /healthz 外都要
+#   Authorization: Bearer <token>，token 文件不能进仓库。
 # - 工具由调用者在 A2A 请求 metadata 的 iris.mcp 里按请求提供 HTTP MCP 服务
 #   （url + 可选 socket）；也可用 IRIS_INFER__DEFAULT_MCP 配置默认 MCP。
 #   infer 不接受 stdio MCP，不会以自身身份启动任意命令。
-# - 只配一张默认卡片 iris；至少要有一个智能体才能启动。
+# - 默认只配一张卡片 iris（只是卡片库的种子）；启动时允许一张卡片都没有。
 
 [Unit]
 Description=irisOS infer 推理服务
@@ -37,6 +38,19 @@ Environment=IRIS_API_KEY_FILE=%d/iris-infer-api-key
 # ProtectSystem=strict 下 /run 默认只读，必须显式放行套接字目录。
 Environment=IRIS_INFER__SOCKET=/run/iris/sockets/infer.sock
 Environment=IRIS_INFER__DB=/var/lib/iris-infer/infer.db
+# 智能体卡片库（也在 StateDirectory 里）；IRIS_INFER__AGENTS 只是种子。
+Environment=IRIS_INFER__CARDS_DB=/var/lib/iris-infer/cards.db
+# 对外 HTTP 默认不启用（LISTEN 空）。开启时在 irisos.toml 写 [infer.http]，
+# 并放置 Bearer token 文件：可以是 systemd 凭证（
+# LoadCredentialEncrypted=iris-infer-http-token:/var/lib/iris/credstore/iris-infer-http-token
+# 加 IRIS_INFER__HTTP__TOKEN_FILE=%d/iris-infer-http-token），或 StateDirectory 里的
+# 0600 文件（/var/lib/iris-infer/iris-infer-http-token，属主 iris-infer）。
+# token 文件不能进仓库。
+# Environment=IRIS_INFER__HTTP__LISTEN=127.0.0.1:8080
+# Environment=IRIS_INFER__HTTP__TOKEN_FILE=%d/iris-infer-http-token
+# Environment=IRIS_INFER__HTTP__PUBLIC_URL=https://iris.example.invalid
+# Environment=IRIS_INFER__HTTP__BOXES__SOCKET=/run/iris/sockets/boxes.sock
+# Environment=IRIS_INFER__HTTP__BOXES__TENANT=iris
 Environment=IRIS_INFER__PROVIDER__MODEL=deepseek-chat
 Environment=IRIS_INFER__PROVIDER__BASE_URL=https://api.deepseek.com/v1
 Environment=IRIS_INFER__PROVIDER__API_KEY_ENV=OPENAI_API_KEY

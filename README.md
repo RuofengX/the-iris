@@ -20,7 +20,10 @@ crates/
   `khala` 经 A2A 交给 `infer`。`infer` 是纯推理服务：智能体配置不挂固定 MCP，
   工具由调用者在 A2A 请求 metadata 的 `iris.mcp`（`McpConfig` JSON 数组）里按
   请求提供 HTTP MCP 服务（例如 `{"name":"boxes","url":"http://localhost/tenants/iris/mcp","socket":"/run/iris/sockets/boxes.sock"}`）；
-  `infer` 不设 MCP 白名单或形状限制，但只接受 HTTP MCP，不接受 stdio 子进程；infer 只监听本机 UDS、免鉴权。
+  `infer` 不设 MCP 白名单或形状限制，但只接受 HTTP MCP，不接受 stdio 子进程。
+  `infer` 默认只监听本机 UDS、免鉴权；`IRIS_INFER__HTTP__LISTEN` 非空时另开对外 HTTP
+  入口（默认关闭，除 `/healthz` 外要 Bearer token），卡片存在 SQLite 的 `cards_db` 里，
+  可经 HTTP `/cards` 运行时增删改查（`IRIS_INFER__AGENTS` 只是种子）。
   各本机服务（boxes、skill、khala、irish 本机 shell）都在自己的 UDS 上提供 Streamable HTTP MCP。
 - 不设步数、回合数、深度、上下文窗口、token 预算、单任务超时之类硬上限，只做取消
   （`CancelTask`）。
@@ -36,14 +39,15 @@ crates/
 
 | 进程 | 变量前缀 | 例 |
 | --- | --- | --- |
-| `infer` | `IRIS_INFER__` | `IRIS_INFER__SOCKET`、`IRIS_INFER__PROVIDER__MODEL` |
+| `infer` | `IRIS_INFER__` | `IRIS_INFER__SOCKET`、`IRIS_INFER__CARDS_DB`、`IRIS_INFER__HTTP__LISTEN`、`IRIS_INFER__PROVIDER__MODEL` |
 | `khala` | `IRIS_KHALA__` | `IRIS_KHALA__SOCKET`、`IRIS_KHALA__A2A__SOCKET` |
 | `irish` | `IRIS_IRISH__` | `IRIS_IRISH__A2A__SOCKET` |
 | `skill` | `IRIS_SKILL__` | `IRIS_SKILL__SOCKET`、`IRIS_SKILL__ROOTS` |
 | `boxes` | `IRIS_BOXES__` | `IRIS_BOXES__SOCKET_PATH`、`IRIS_BOXES__TENANTS` |
 
 - 层级用双下划线连接；列表/映射用一个环境变量装 JSON 文本。
-- 密钥不是配置：环境变量里只放 `api_key_env` / `api_key_file` 之类变量名或凭证名。
+- 密钥不是配置：环境变量里只放 `api_key_env` / `api_key_file` 之类变量名或凭证名；
+  `infer.default_mcp` 里的 `authorization` / `headers` 由渲染器直接拒绝。
 - `core` 不再有共享的大配置结构；各 crate 自己定义自己的配置。
 
 ## 构建与测试

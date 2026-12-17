@@ -7,11 +7,11 @@
 //! - 子任务用新的 `contextId`；调用深度由服务端从请求 metadata 里的父任务 id
 //!   算，不信任调用方给的值，也不因为深度拒绝请求。父任务 id 必须存在，否则
 //!   报 `invalid_params`。
-//! - infer 是本机 UDS 推理进程，不做鉴权：调用者按请求在 metadata 的 `iris.mcp`
-//!   里提供 HTTP MCP 服务器（`McpConfig` JSON 数组，`url` + 可选 `socket` 走 UDS），
-//!   与智能体默认加载的 `default_mcp` 工具合并。infer 不启动子进程，不会以自身
-//!   身份执行 stdio 命令。凭据不进消息、`Task.history`、`Task.metadata` 与
-//!   日志；任务记录与流式 Task 快照都会清除敏感 metadata。
+//! - 调用者按请求在 metadata 的 `iris.mcp` 里提供 HTTP MCP 服务器（`McpConfig`
+//!   JSON 数组，`url` + 可选 `socket` 走 UDS），与智能体默认加载的 `default_mcp`
+//!   工具合并。infer 不启动子进程，不会以自身身份执行 stdio 命令。凭据不进消息、
+//!   `Task.history`、`Task.metadata` 与日志；任务记录与流式 Task 快照都会清除
+//!   敏感 metadata。
 //! - 取消：`CancelTask` 置位 `Cancel`，推理在下一个检查点收手，上下文照常写回。
 //!   取消时不拿旧的已完成 step 覆盖已经流出的半截答案。
 //! - 流式事件：文本与思考的分片各走一个 artifact，结束时用完整答案替换文本
@@ -296,8 +296,8 @@ async fn run_task(
     context.push(RigMessage::user(prompt)).await;
 
     // 本次任务的有效工具：智能体默认 MCP 与自调用工具，加上调用者按请求提供的
-    // 任意 stdio / HTTP MCP 工具。建连/列工具阶段也受取消控制，避免调用者提供
-    // 不响应的 MCP 时任务卡住且占用会话键。
+    // 任意 HTTP MCP 工具。建连/列工具阶段也受取消控制，避免调用者提供不响应的
+    // MCP 时任务卡住且占用会话键。
     let tools = tokio::select! {
         tools = effective_tools(&ctx, &base_tools) => tools?,
         _ = cancel.cancelled() => {
@@ -768,6 +768,57 @@ fn stop_reason_text(stop: &StopReason) -> String {
     }
 }
 
+/// 任务存储包装：任务记录落盘与读出都先清掉敏感 metadata。
+pub(crate) struct SanitizingTaskStore<S> {
+    inner: S,
+}
+
+impl<S> SanitizingTaskStore<S> {
+    pub(crate) fn new(inner: S) -> Self {
+        Self { inner }
+    }
+}
+
+#[async_trait::async_trait]
+impl<S: a2a_server::TaskStore> a2a_server::TaskStore for SanitizingTaskStore<S> {
+    async fn create(
+        &self,
+        mut task: Task,
+    ) -> Result<a2a_server::task_store::TaskVersion, A2AError> {
+        sanitize_task(&mut task);
+        self.inner.create(task).await
+    }
+
+    async fn update(
+        &self,
+        mut task: Task,
+    ) -> Result<a2a_server::task_store::TaskVersion, A2AError> {
+        sanitize_task(&mut task);
+        self.inner.update(task).await
+    }
+
+    async fn get(&self, task_id: &str) -> Result<Option<Task>, A2AError> {
+        Ok(self.inner.get(task_id).await?.map(|mut task| {
+            sanitize_task(&mut task);
+            task
+        }))
+    }
+
+    async fn list(&self, req: &a2a::ListTasksRequest) -> Result<a2a::ListTasksResponse, A2AError> {
+        let mut response = self.inner.list(req).await?;
+        for task in &mut response.tasks {
+            sanitize_task(task);
+        }
+        Ok(response)
+    }
+
+    async fn begin_cancel(&self, task_id: &str) -> Result<Task, A2AError> {
+        let mut task = self.inner.begin_cancel(task_id).await?;
+        sanitize_task(&mut task);
+        Ok(task)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicUsize;
@@ -837,7 +888,7 @@ mod tests {
             description: "测试".to_string(),
             ..Default::default()
         };
-        let card = crate::server::build_card(&spec, "http://localhost", "test");
+        let card = crate::cards::build_card(&spec, "http://localhost", "test");
         let model: DynModel<Completion> = MockCompletionModel::from_stream_turns(turns).into();
         Arc::new(AgentRuntime {
             id: "test".to_string(),
