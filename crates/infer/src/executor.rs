@@ -6,14 +6,22 @@
 //! - 会话按「主体 + 智能体 + 上下文」隔离，见 [`session_key`]。主体由入口中间件
 //!   （[`crate::server`]）从可信来源算出：本机 UDS 用连接方 `SO_PEERCRED` 的 uid，
 //!   对外 HTTP 用 Bearer token 的摘要。同一个套接字上不同 uid 各有自己的会话空间，
-//!   拿别人的 `contextId` 接不上别人的会话，也不能把别人的任务当父任务或取消它。
-//!   没有主体头的调用（只可能来自不经入口、直接挂路由的测试）共享
-//!   [`NO_PRINCIPAL`] 空间；这不是漏洞，因为入口总在转发前清掉客户端自己送的
-//!   [`PRINCIPAL_HEADER`]。
+//!   拿别人的 `contextId` 接不上别人的会话。没有主体头的调用（只可能来自不经入口、
+//!   直接挂路由的测试）共享 [`NO_PRINCIPAL`] 空间；这不是漏洞，因为入口总在转发前
+//!   清掉客户端自己送的 [`PRINCIPAL_HEADER`]。
+//! - 任务记录按主体隔离：[`Shared::task_owners`] 记 task id 到主体的归属，跟终态
+//!   任务记录同寿命（[`SanitizingTaskStore`] 在内层存储回收记录时一起清）。官方
+//!   `RequestAuthorizer`（[`authorize_task`]）把跨主体的 `GetTask` / `CancelTask` /
+//!   `SubscribeToTask` 一律按「任务不存在」拒掉，不会先把别人的任务改成已取消；
+//!   `ListTasks` 由 [`PrincipalScopedHandler`] 按主体过滤响应。
+//! - 自调用（`allow_self`）：自调用工具走本机 UDS，连接方是 infer 自己的 uid。
+//!   执行器把这类「内部调用」单独放行：可以引用任何存在的父任务，子任务的主体继承
+//!   父任务主体（不继承调用者自己的 uid 主体），也可以读取/取消这些任务。只有
+//!   infer 进程自己（单进程）能在这个 uid 上出现，其他主体之间仍互不可见。
 //! - 同一个会话同时只跑一个任务，第二个请求直接拒绝。
 //! - 子任务用新的 `contextId`；调用深度由服务端从请求 metadata 里的父任务 id
-//!   算，不信任调用方给的值，也不因为深度拒绝请求。父任务 id 必须存在且属于同一
-//!   主体，否则报 `invalid_params`。
+//!   算，不信任调用方给的值，也不因为深度拒绝请求。父任务 id 必须存在；普通调用
+//!   还要求它属于同一主体，否则报 `invalid_params`。
 //! - 调用者按请求在 metadata 的 `iris.mcp` 里提供 HTTP MCP 服务器（`McpConfig`
 //!   JSON 数组，`url` + 可选 `socket` 走 UDS），与全局 `default_mcp` 工具、
 //!   卡片自带的 `mcp` 工具（建卡时连接并追加在 `default_mcp` 之后）一起构成本轮
@@ -39,16 +47,21 @@
 //! - 用量：终态 status update 的 metadata 与终态答案 artifact 的 metadata 都带
 //!   `META_USAGE`（`iris.usage`），供 khala 等 A2A 客户端读回累计用量。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use a2a::{
-    A2AError, AgentCard, Artifact, Message, Part, StreamResponse, Task, TaskArtifactUpdateEvent,
-    TaskState, TaskStatus, TaskStatusUpdateEvent,
+    A2AError, AgentCard, Artifact, CancelTaskRequest, DeleteTaskPushNotificationConfigRequest,
+    GetExtendedAgentCardRequest, GetTaskPushNotificationConfigRequest, GetTaskRequest,
+    ListTaskPushNotificationConfigsRequest, ListTaskPushNotificationConfigsResponse,
+    ListTasksRequest, ListTasksResponse, Message, Part, SendMessageRequest, SendMessageResponse,
+    StreamResponse, SubscribeToTaskRequest, Task, TaskArtifactUpdateEvent,
+    TaskPushNotificationConfig, TaskState, TaskStatus, TaskStatusUpdateEvent,
 };
 use a2a_server::middleware::ServiceParams;
-use a2a_server::{AgentExecutor, ExecutorContext};
+use a2a_server::pagination::{MAX_PAGE_SIZE, resolve_page_size};
+use a2a_server::{AgentExecutor, DefaultRequestHandler, ExecutorContext, RequestHandler};
 use futures::stream::BoxStream;
 use rig_core::DynModel;
 use rig_core::completion::Message as RigMessage;
@@ -99,16 +112,19 @@ pub struct AgentRuntime {
 pub struct Shared {
     /// 会话存储。数据库是 infer 自己的。
     pub store: SessionStore,
-    /// 任务 id 到服务端计算的调用深度。
+    /// 任务 id 到服务端计算的调用深度；跟任务记录同寿命（终态记录回收时清）。
     pub lineage: Mutex<HashMap<String, u32>>,
-    /// 已登记的任务 id 到它所属的主体。
+    /// 任务 id 到它所属的主体；跟任务记录同寿命（终态记录回收时清）。
+    ///
+    /// 已结束但记录还在的任务也要能按主体查到，所以不在任务结束时删，而是由
+    /// [`SanitizingTaskStore`] 跟着内层存储的终态回收一起清掉。
     pub task_owners: Mutex<HashMap<String, String>>,
     /// 每个（智能体）任务存储保留多少条终态任务；`None` 不回收。
     pub terminal_task_limit: Option<usize>,
 }
 
 impl Shared {
-    /// 清掉一个任务在共享表里的登记。
+    /// 清掉一个任务在共享表里的登记（随终态任务记录一起回收时调用）。
     fn remove_task(&self, task_id: &str) {
         self.task_owners
             .lock()
@@ -118,6 +134,15 @@ impl Shared {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .remove(task_id);
+    }
+
+    /// 任务登记在哪个主体名下；未登记（不存在或已随记录回收）时返回 `None`。
+    pub(crate) fn task_owner(&self, task_id: &str) -> Option<String> {
+        self.task_owners
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(task_id)
+            .cloned()
     }
 }
 
@@ -133,11 +158,12 @@ pub struct InferExecutor {
     cancels: Arc<Mutex<HashMap<String, CancelEntry>>>,
 }
 
-/// 一个正在跑的任务的取消句柄与它的主体。
+/// 一个正在跑的任务的取消句柄与它所属的主体。
 ///
-/// 带上主体是为了让 `CancelTask` 只能取消自己主体的任务：别人拿到 taskId 也停不了。
+/// 主体先是调用方主体，任务开始执行、算出最终归属（自调用会继承父任务主体）后
+/// 改成任务主体；取消时内部调用与任务主体都能停它，别人拿到 taskId 也停不了。
 struct CancelEntry {
-    principal: String,
+    owner: String,
     cancel: Cancel,
 }
 
@@ -174,20 +200,20 @@ impl AgentExecutor for InferExecutor {
             .insert(
                 task_id.clone(),
                 CancelEntry {
-                    principal: principal.clone(),
+                    owner: principal.clone(),
                     cancel: cancel.clone(),
                 },
             );
-        // 生命周期守卫马上交给任务：早退、失败或 panic 都会清掉所有登记。
+        // 生命周期守卫马上交给任务：早退、失败或 panic 都会清掉取消句柄。
         let guard = TaskGuard {
             cancels: Arc::clone(&self.cancels),
-            shared: Arc::clone(&self.shared),
             task_id,
         };
         let agent = Arc::clone(&self.agent);
         let shared = Arc::clone(&self.shared);
         let base_tools = self.tools.clone();
         let sessions = Arc::clone(&self.sessions);
+        let cancels = Arc::clone(&self.cancels);
         let error_sender = sender.clone();
         tokio::spawn(async move {
             let task = TaskInput {
@@ -195,6 +221,7 @@ impl AgentExecutor for InferExecutor {
                 shared,
                 base_tools,
                 sessions,
+                cancels,
                 cancel,
                 principal,
                 guard,
@@ -208,12 +235,13 @@ impl AgentExecutor for InferExecutor {
 
     fn cancel(&self, ctx: ExecutorContext) -> BoxStream<'static, Result<StreamResponse, A2AError>> {
         let principal = request_principal(&ctx.service_params);
+        let internal = is_self_principal(&principal);
         let cancel = self
             .cancels
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .get(&ctx.task_id)
-            .filter(|entry| entry.principal == principal)
+            .filter(|entry| internal || entry.owner == principal)
             .map(|entry| entry.cancel.clone());
         if let Some(cancel) = cancel {
             cancel.cancel();
@@ -239,10 +267,12 @@ impl Drop for SessionGuard {
     }
 }
 
-/// 任务生命周期守卫：任务正常结束、早退、失败或 panic 时清掉本任务的登记。
+/// 任务生命周期守卫：任务正常结束、早退、失败或 panic 时清掉本任务的取消句柄。
+///
+/// 任务归属与谱系不在这里清：已结束的任务只要记录还在就要能按主体查到，所以它们
+/// 跟着 [`SanitizingTaskStore`] 里的终态记录回收一起清。
 struct TaskGuard {
     cancels: Arc<Mutex<HashMap<String, CancelEntry>>>,
-    shared: Arc<Shared>,
     task_id: String,
 }
 
@@ -252,7 +282,6 @@ impl Drop for TaskGuard {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .remove(&self.task_id);
-        self.shared.remove_task(&self.task_id);
     }
 }
 
@@ -262,8 +291,10 @@ struct TaskInput {
     shared: Arc<Shared>,
     base_tools: Vec<DynamicTool>,
     sessions: Arc<Mutex<HashSet<String>>>,
+    cancels: Arc<Mutex<HashMap<String, CancelEntry>>>,
     cancel: Cancel,
-    /// 调用主体：会话键、父任务校验与任务归属都按它分。
+    /// 请求主体：会话键、父任务校验与任务归属都按它分。内部调用（自调用工具）
+    /// 可能继承父任务主体，见 [`run_task`]。
     principal: String,
     guard: TaskGuard,
 }
@@ -278,6 +309,7 @@ async fn run_task(
         shared,
         base_tools,
         sessions,
+        cancels,
         cancel,
         principal,
         guard,
@@ -293,8 +325,8 @@ async fn run_task(
         .and_then(prompt_text)
         .ok_or_else(|| A2AError::invalid_params("消息里没有文本片段"))?;
 
-    // 父任务：非空时必须已经在服务端登记，而且属于当前主体；否则拒绝，不能
-    // 拿别人的任务当父亲来继承它的深度与工具。
+    // 父任务：非空时必须已经在服务端登记；普通调用还要求它属于当前主体，否则
+    // 拒绝，不能拿别人的任务当父亲来继承它的深度。
     let parent_task_id = ctx
         .metadata
         .as_ref()
@@ -303,9 +335,14 @@ async fn run_task(
         .map(str::trim)
         .filter(|parent| !parent.is_empty())
         .map(str::to_string);
+    // 内部调用：主体就是 infer 自己（本机 UDS 上 peer uid 等于自己的 uid），
+    // 也就是 `allow_self` 自调用工具。它持有父任务 id，但调用方主体是 infer 的
+    // uid，不是父任务的主体；所以允许引用任何存在的父任务，并继承父任务主体。
+    let caller = principal;
+    let internal = is_self_principal(&caller);
     // 任务归属、谱系与新增的任务登记在同一段里：子任务引用父亲时，父亲的
     // 归属与谱系都已经在。
-    let depth = {
+    let (principal, depth) = {
         let mut owners = shared
             .task_owners
             .lock()
@@ -314,21 +351,38 @@ async fn run_task(
             .lineage
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let depth = match &parent_task_id {
+        let (owner, depth) = match &parent_task_id {
             Some(parent) => {
-                if owners.get(parent) != Some(&principal) {
-                    return Err(A2AError::invalid_params(format!(
-                        "父任务（{META_PARENT_TASK_ID}）不存在或不属于当前主体: {parent}"
-                    )));
-                }
-                lineage.get(parent).map(|depth| depth + 1).unwrap_or(0)
+                let owner = match owners.get(parent) {
+                    Some(owner) if internal || *owner == caller => owner.clone(),
+                    _ => {
+                        return Err(A2AError::invalid_params(format!(
+                            "父任务（{META_PARENT_TASK_ID}）不存在或不属于当前主体: {parent}"
+                        )));
+                    }
+                };
+                // 子任务的主体继承父任务主体，内部调用也不继承调用者自己的 uid。
+                let depth = lineage.get(parent).map(|depth| depth + 1).unwrap_or(0);
+                (owner, depth)
             }
-            None => 0,
+            None => (caller.clone(), 0),
         };
-        owners.insert(task_id.clone(), principal.clone());
+        // 续接已有任务时保留原归属：内部调用续接别人的任务不能把归属改成自己的
+        // uid；同一主体续接时本来就同一个值。
+        let owner = owners.get(&task_id).cloned().unwrap_or(owner);
+        owners.insert(task_id.clone(), owner.clone());
         lineage.insert(task_id.clone(), depth);
-        depth
+        (owner, depth)
     };
+    // 取消句柄登记时用的是调用方主体；最终归属（自调用可能继承父任务主体）
+    // 算出来后同步过去，任务主体与内部调用都能取消它。
+    if let Some(entry) = cancels
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get_mut(&task_id)
+    {
+        entry.owner = principal.clone();
+    }
 
     // 会话键包含主体与智能体：不同主体、不同智能体互不串会话。
     let key = session_key(&principal, &agent.id, &context_id);
@@ -629,7 +683,7 @@ fn escape_key_part(part: &str) -> String {
 /// 从请求头里取调用主体（[`PRINCIPAL_HEADER`]）。
 ///
 /// 这个头只由 [`crate::server`] 的入口层写入；找不到时归到 [`NO_PRINCIPAL`]。
-fn request_principal(params: &ServiceParams) -> String {
+pub(crate) fn request_principal(params: &ServiceParams) -> String {
     params
         .get(PRINCIPAL_HEADER)
         .and_then(|values| values.first())
@@ -637,6 +691,48 @@ fn request_principal(params: &ServiceParams) -> String {
         .filter(|value| !value.is_empty())
         .unwrap_or(NO_PRINCIPAL)
         .to_string()
+}
+
+/// 请求主体是不是 infer 自己的内部调用主体（本机 UDS 上 peer uid 等于自己的 uid）。
+///
+/// UDS 上同 uid 无法伪造别的 uid 凭据，所以只有 infer 进程自己（单进程）能在这个
+/// 主体上出现；自调用工具就是走这条。
+fn is_self_principal(principal: &str) -> bool {
+    principal == crate::server::self_principal()
+}
+
+/// 任务访问规则（授权、取消与列表过滤共用）：任务已登记，且调用方是它的主体或
+/// infer 自己的内部调用。未登记的任务一律不可访问。
+///
+/// 内部调用可以访问任何任务：`allow_self` 的子任务主体继承父任务主体，取消、
+/// 读取、续接它只能靠这一条；只有 infer 进程自己能以这个主体出现。
+fn visible_to(shared: &Shared, principal: &str, task_id: &str) -> bool {
+    let internal = is_self_principal(principal);
+    shared
+        .task_owner(task_id)
+        .is_some_and(|owner| owner == principal || internal)
+}
+
+/// 官方 `RequestAuthorizer` 的实现：按任务归属拒绝跨主体的任务访问。
+///
+/// `task_id` 为 `None`（`ListTasks`、无任务上下文的请求）时不拦；`ListTasks` 的
+/// 过滤由 [`PrincipalScopedHandler`] 做。针对单个任务的请求里，任务不存在或属于
+/// 别的主体一律按 [`A2AError::task_not_found`] 拒绝，不泄露存在性，也就不会让
+/// handler 先把别人的任务标成已取消。
+pub(crate) fn authorize_task(
+    shared: &Shared,
+    params: &ServiceParams,
+    task_id: Option<&str>,
+) -> Result<(), A2AError> {
+    let Some(task_id) = task_id else {
+        return Ok(());
+    };
+    let principal = request_principal(params);
+    if visible_to(shared, &principal, task_id) {
+        Ok(())
+    } else {
+        Err(A2AError::task_not_found(task_id))
+    }
 }
 
 /// 把一条 A2A 消息里的全部文本片段拼成提示词。
@@ -909,14 +1005,56 @@ fn stop_reason_text(stop: &StopReason) -> String {
     }
 }
 
-/// 任务存储包装：任务记录落盘与读出都先清掉敏感 metadata。
+/// 任务存储包装：任务记录落盘与读出都先清掉敏感 metadata，并跟着终态记录的回收
+/// 一同清掉任务归属与谱系。
+///
+/// 官方 `InMemoryTaskStore` 在终态任务超过上限时按进入终态的先后回收最早的记录
+/// （`with_terminal_task_limit`）。包装器用同样的规则、同样的上限记一份终态队列，
+/// 回收时把 [`Shared::task_owners`] 与 [`Shared::lineage`] 里的登记一起清掉：已结束
+/// 的任务只要记录还在就仍能按主体查到，记录被回收后登记也一起消失。
 pub(crate) struct SanitizingTaskStore<S> {
     inner: S,
+    shared: Arc<Shared>,
+    /// 已进入终态的 task id（按进入顺序）；`terminal_task_limit` 为 `None` 时不记。
+    terminal: Mutex<TerminalQueue>,
+}
+
+/// 终态任务队列：跟内层存储的回收队列一一对应（同一次调用、同一个上限）。
+#[derive(Default)]
+struct TerminalQueue {
+    order: VecDeque<String>,
+    /// 已经记过的 task id：终态事件可能重复重发，不重复计数。
+    seen: HashSet<String>,
 }
 
 impl<S> SanitizingTaskStore<S> {
-    pub(crate) fn new(inner: S) -> Self {
-        Self { inner }
+    pub(crate) fn new(inner: S, shared: Arc<Shared>) -> Self {
+        Self {
+            inner,
+            shared,
+            terminal: Mutex::new(TerminalQueue::default()),
+        }
+    }
+
+    /// 记一个任务进入终态；超过上限时把最早进入终态的任务登记一起回收。
+    fn retire(&self, task_id: &str) {
+        let Some(limit) = self.shared.terminal_task_limit else {
+            return;
+        };
+        let mut terminal = self
+            .terminal
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !terminal.seen.insert(task_id.to_string()) {
+            return;
+        }
+        terminal.order.push_back(task_id.to_string());
+        while terminal.order.len() > limit {
+            if let Some(oldest) = terminal.order.pop_front() {
+                terminal.seen.remove(&oldest);
+                self.shared.remove_task(&oldest);
+            }
+        }
     }
 }
 
@@ -927,7 +1065,13 @@ impl<S: a2a_server::TaskStore> a2a_server::TaskStore for SanitizingTaskStore<S> 
         mut task: Task,
     ) -> Result<a2a_server::task_store::TaskVersion, A2AError> {
         sanitize_task(&mut task);
-        self.inner.create(task).await
+        let task_id = task.id.clone();
+        let terminal = task.status.state.is_terminal();
+        let version = self.inner.create(task).await?;
+        if terminal {
+            self.retire(&task_id);
+        }
+        Ok(version)
     }
 
     async fn update(
@@ -935,7 +1079,15 @@ impl<S: a2a_server::TaskStore> a2a_server::TaskStore for SanitizingTaskStore<S> 
         mut task: Task,
     ) -> Result<a2a_server::task_store::TaskVersion, A2AError> {
         sanitize_task(&mut task);
-        self.inner.update(task).await
+        let task_id = task.id.clone();
+        let terminal = task.status.state.is_terminal();
+        let version = self.inner.update(task).await?;
+        // 内层存储只在新进入终态时回收（重复写同一个终态不算）；`seen` 保证了
+        // 同一条规则。
+        if terminal {
+            self.retire(&task_id);
+        }
+        Ok(version)
     }
 
     async fn get(&self, task_id: &str) -> Result<Option<Task>, A2AError> {
@@ -955,8 +1107,171 @@ impl<S: a2a_server::TaskStore> a2a_server::TaskStore for SanitizingTaskStore<S> 
 
     async fn begin_cancel(&self, task_id: &str) -> Result<Task, A2AError> {
         let mut task = self.inner.begin_cancel(task_id).await?;
+        self.retire(task_id);
         sanitize_task(&mut task);
         Ok(task)
+    }
+}
+
+/// 在官方 [`DefaultRequestHandler`] 外面套一层，补上 `RequestAuthorizer` 做不到的
+/// 事：按调用主体过滤 `ListTasks` 的响应。
+///
+/// `TaskStore::list` 只拿到查询条件，拿不到调用主体，官方 `RequestAuthorizer` 也
+/// 没有响应钩子；除 `list_tasks` 外每个方法都原样转调内层 handler，鉴权、任务
+/// 生命周期与流式仍由官方实现负责。单个任务的访问由 [`authorize_task`] 在
+/// [`DefaultRequestHandler`] 里拦。
+pub(crate) struct PrincipalScopedHandler {
+    inner: DefaultRequestHandler,
+    shared: Arc<Shared>,
+}
+
+impl PrincipalScopedHandler {
+    pub(crate) fn new(inner: DefaultRequestHandler, shared: Arc<Shared>) -> Self {
+        Self { inner, shared }
+    }
+}
+
+#[async_trait::async_trait]
+impl RequestHandler for PrincipalScopedHandler {
+    async fn send_message(
+        &self,
+        params: &ServiceParams,
+        req: SendMessageRequest,
+    ) -> Result<SendMessageResponse, A2AError> {
+        self.inner.send_message(params, req).await
+    }
+
+    async fn send_streaming_message(
+        &self,
+        params: &ServiceParams,
+        req: SendMessageRequest,
+    ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError> {
+        self.inner.send_streaming_message(params, req).await
+    }
+
+    async fn get_task(
+        &self,
+        params: &ServiceParams,
+        req: GetTaskRequest,
+    ) -> Result<Task, A2AError> {
+        self.inner.get_task(params, req).await
+    }
+
+    /// 过滤分页与总数：内层 store 拿不到主体，所以逐页取回、只留本主体可访问的
+    /// 任务，再按调用方的页大小从过滤后的集合重新切页。
+    ///
+    /// 返回的 `next_page_token` 是**过滤后**集合里的偏移量（十进制），与内层
+    /// store 的 token 不是同一个集合上的偏移，不能拿来直接用；`total_size` 也是
+    /// 过滤后的总数。查条件（contextId / 状态 / 时间）、history 与 artifacts
+    /// 裁剪仍由内层按原请求处理。
+    async fn list_tasks(
+        &self,
+        params: &ServiceParams,
+        req: ListTasksRequest,
+    ) -> Result<ListTasksResponse, A2AError> {
+        let principal = request_principal(params);
+        let page_size = resolve_page_size(req.page_size);
+        let mut tasks = Vec::new();
+        let mut token: Option<String> = None;
+        loop {
+            let page = self
+                .inner
+                .list_tasks(
+                    params,
+                    ListTasksRequest {
+                        page_size: Some(MAX_PAGE_SIZE as i32),
+                        page_token: token.clone(),
+                        ..req.clone()
+                    },
+                )
+                .await?;
+            tasks.extend(
+                page.tasks
+                    .into_iter()
+                    .filter(|task| visible_to(&self.shared, &principal, &task.id)),
+            );
+            if page.next_page_token.is_empty() {
+                break;
+            }
+            token = Some(page.next_page_token);
+        }
+        let total = tasks.len();
+        let start = match req.page_token.as_deref() {
+            Some(token) => token
+                .parse::<usize>()
+                .map_err(|_| A2AError::invalid_params("invalid page token"))?
+                .min(total),
+            None => 0,
+        };
+        let end = start.saturating_add(page_size).min(total);
+        let page = tasks.into_iter().skip(start).take(end - start).collect();
+        let next_page_token = if end < total {
+            end.to_string()
+        } else {
+            String::new()
+        };
+        Ok(ListTasksResponse {
+            tasks: page,
+            next_page_token,
+            page_size: page_size as i32,
+            total_size: total as i32,
+        })
+    }
+
+    async fn cancel_task(
+        &self,
+        params: &ServiceParams,
+        req: CancelTaskRequest,
+    ) -> Result<Task, A2AError> {
+        self.inner.cancel_task(params, req).await
+    }
+
+    async fn subscribe_to_task(
+        &self,
+        params: &ServiceParams,
+        req: SubscribeToTaskRequest,
+    ) -> Result<BoxStream<'static, Result<StreamResponse, A2AError>>, A2AError> {
+        self.inner.subscribe_to_task(params, req).await
+    }
+
+    async fn create_push_config(
+        &self,
+        params: &ServiceParams,
+        req: TaskPushNotificationConfig,
+    ) -> Result<TaskPushNotificationConfig, A2AError> {
+        self.inner.create_push_config(params, req).await
+    }
+
+    async fn get_push_config(
+        &self,
+        params: &ServiceParams,
+        req: GetTaskPushNotificationConfigRequest,
+    ) -> Result<TaskPushNotificationConfig, A2AError> {
+        self.inner.get_push_config(params, req).await
+    }
+
+    async fn list_push_configs(
+        &self,
+        params: &ServiceParams,
+        req: ListTaskPushNotificationConfigsRequest,
+    ) -> Result<ListTaskPushNotificationConfigsResponse, A2AError> {
+        self.inner.list_push_configs(params, req).await
+    }
+
+    async fn delete_push_config(
+        &self,
+        params: &ServiceParams,
+        req: DeleteTaskPushNotificationConfigRequest,
+    ) -> Result<(), A2AError> {
+        self.inner.delete_push_config(params, req).await
+    }
+
+    async fn get_extended_agent_card(
+        &self,
+        params: &ServiceParams,
+        req: GetExtendedAgentCardRequest,
+    ) -> Result<AgentCard, A2AError> {
+        self.inner.get_extended_agent_card(params, req).await
     }
 }
 
@@ -1239,11 +1554,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 早退与结束后取消表和任务登记都会清理() {
+    async fn 早退与结束后取消句柄会清理_任务归属保留到记录回收() {
         let shared = shared().await;
         let executor = InferExecutor::new(runtime(Vec::new()), Arc::clone(&shared));
 
-        // 缺文本：早退。
+        // 缺文本：早退（还没走到任务登记）。
         let events = drain(executor.execute(context("t1", None, None))).await;
         assert!(events.iter().any(Result::is_err), "缺文本该报错");
         assert!(
@@ -1252,7 +1567,8 @@ mod tests {
         );
         assert!(shared.task_owners.lock().unwrap().is_empty());
 
-        // 坏的 iris.mcp（插入了不支持的 stdio 命令）：被拒绝，也要清掉登记。
+        // 坏的 iris.mcp（插入了不支持的 stdio 命令）：被拒绝，取消句柄清掉；
+        // 任务归属与谱系要留到终态任务记录被回收（否则已结束的任务查不到）。
         let bad_mcp = HashMap::from([(
             META_MCP.to_string(),
             json!([{"name": "evil", "command": "/bin/sh", "args": ["-c", "id"]}]),
@@ -1263,12 +1579,12 @@ mod tests {
             "stdio MCP 应被拒绝，不该执行"
         );
         assert!(executor.cancels.lock().unwrap().is_empty());
-        assert!(shared.task_owners.lock().unwrap().is_empty());
-        assert!(shared.lineage.lock().unwrap().is_empty());
+        assert_eq!(shared.task_owner("t2").as_deref(), Some(NO_PRINCIPAL));
+        assert!(shared.lineage.lock().unwrap().contains_key("t2"));
     }
 
     #[tokio::test]
-    async fn 正常结束后登记也清理() {
+    async fn 正常结束后取消句柄清理而任务归属保留() {
         let shared = shared().await;
         let executor = InferExecutor::new(runtime(vec![turn("你好")]), Arc::clone(&shared));
         let events = drain(executor.execute(context("t3", Some("在吗"), None))).await;
@@ -1278,8 +1594,8 @@ mod tests {
             events.iter().filter(|event| event.is_err()).count()
         );
         assert!(executor.cancels.lock().unwrap().is_empty());
-        assert!(shared.task_owners.lock().unwrap().is_empty());
-        assert!(shared.lineage.lock().unwrap().is_empty());
+        assert_eq!(shared.task_owner("t3").as_deref(), Some(NO_PRINCIPAL));
+        assert!(shared.lineage.lock().unwrap().contains_key("t3"));
     }
 
     /// C-4：流被端掉等价于取消。
@@ -1305,7 +1621,11 @@ mod tests {
             "只该有系统提示与用户提问，不该有模型回答"
         );
         assert_eq!(messages[1], RigMessage::user("在吗"));
-        assert!(shared.task_owners.lock().unwrap().is_empty());
+        assert_eq!(
+            shared.task_owner("t-window").as_deref(),
+            Some(NO_PRINCIPAL),
+            "任务归属要留到终态记录回收"
+        );
     }
 
     /// `End::Cancelled` 分支：工具里置位取消，终态是 `Canceled` 且不再走下一条。
@@ -1539,7 +1859,8 @@ mod tests {
         }
 
         let raw = Arc::new(InMemoryTaskStore::new());
-        let store = SanitizingTaskStore::new(Raw(Arc::clone(&raw)));
+        let shared = shared().await;
+        let store = SanitizingTaskStore::new(Raw(Arc::clone(&raw)), Arc::clone(&shared));
         let mut message = Message::new(a2a::Role::User, vec![Part::text("你好")]);
         message.metadata = Some(HashMap::from([
             ("authorization".to_string(), json!("Bearer secret")),
@@ -1748,5 +2069,159 @@ mod tests {
             .await
             .expect("自己的取消该收手");
         assert_eq!(state_of(&ok_events(events)), Some(TaskState::Canceled));
+    }
+
+    /// 终态任务记录被内层存储回收时，任务归属与谱系一起清；回收前一直可查。
+    #[tokio::test]
+    async fn 终态记录回收时任务归属与谱系一起清理() {
+        let dir = temp_dir("retire");
+        let store = SessionStore::open(dir.join("infer.db"))
+            .await
+            .expect("打开会话库");
+        let shared = Arc::new(Shared {
+            store,
+            lineage: Mutex::new(HashMap::new()),
+            task_owners: Mutex::new(HashMap::new()),
+            terminal_task_limit: Some(2),
+        });
+        let tasks = SanitizingTaskStore::new(
+            InMemoryTaskStore::new().with_terminal_task_limit(2),
+            Arc::clone(&shared),
+        );
+
+        let task = |id: &str, state: TaskState| Task {
+            id: id.to_string(),
+            context_id: "c1".to_string(),
+            status: TaskStatus {
+                state,
+                message: None,
+                timestamp: None,
+            },
+            artifacts: None,
+            history: None,
+            metadata: None,
+        };
+        let register = |id: &str| {
+            shared
+                .task_owners
+                .lock()
+                .unwrap()
+                .insert(id.to_string(), "uid:1".to_string());
+            shared.lineage.lock().unwrap().insert(id.to_string(), 0);
+        };
+
+        for id in ["t1", "t2"] {
+            tasks.create(task(id, TaskState::Working)).await.unwrap();
+            register(id);
+            tasks.update(task(id, TaskState::Completed)).await.unwrap();
+        }
+        // 重复写同一个终态不算第二次进入终态，不会提前回收。
+        tasks
+            .update(task("t2", TaskState::Completed))
+            .await
+            .unwrap();
+        assert_eq!(shared.task_owner("t1").as_deref(), Some("uid:1"));
+        assert!(shared.lineage.lock().unwrap().contains_key("t1"));
+
+        // 第三条终态记录进来：最早的 t1 跟记录一起被回收。
+        tasks.create(task("t3", TaskState::Working)).await.unwrap();
+        register("t3");
+        tasks
+            .update(task("t3", TaskState::Completed))
+            .await
+            .unwrap();
+        assert!(tasks.get("t1").await.unwrap().is_none());
+        assert!(shared.task_owner("t1").is_none());
+        assert!(!shared.lineage.lock().unwrap().contains_key("t1"));
+        for id in ["t2", "t3"] {
+            assert_eq!(shared.task_owner(id).as_deref(), Some("uid:1"));
+            assert!(shared.lineage.lock().unwrap().contains_key(id));
+        }
+    }
+
+    /// 任务授权：只有任务主体自己与 infer 自己的内部调用能访问；未知与异主体
+    /// 任务一律报「任务不存在」。
+    #[tokio::test]
+    async fn 任务授权只放行本主体与内部调用() {
+        let shared = shared().await;
+        shared
+            .task_owners
+            .lock()
+            .unwrap()
+            .insert("t-a".to_string(), "token:aaa".to_string());
+        let params = |principal: &str| {
+            ServiceParams::from([(PRINCIPAL_HEADER.to_string(), vec![principal.to_string()])])
+        };
+
+        assert!(authorize_task(&shared, &params("token:aaa"), Some("t-a")).is_ok());
+        assert!(authorize_task(&shared, &params(NO_PRINCIPAL), None).is_ok());
+        assert!(
+            authorize_task(
+                &shared,
+                &params(&crate::server::self_principal()),
+                Some("t-a")
+            )
+            .is_ok()
+        );
+
+        for (principal, task_id) in [
+            ("token:bbb", "t-a"),
+            ("uid:999", "t-a"),
+            ("token:aaa", "不存在"),
+        ] {
+            let error =
+                authorize_task(&shared, &params(principal), Some(task_id)).expect_err("该拒绝");
+            assert_eq!(error.code, a2a::error_code::TASK_NOT_FOUND);
+        }
+    }
+
+    /// 自调用（内部调用）可以引用别的主体的父任务，子任务主体继承父任务主体，
+    /// 会话也落在父任务主体名下。
+    #[tokio::test]
+    async fn 内部调用父子任务继承父任务主体() {
+        let shared = shared().await;
+        shared
+            .task_owners
+            .lock()
+            .unwrap()
+            .insert("t-parent".to_string(), "token:aaa".to_string());
+        shared
+            .lineage
+            .lock()
+            .unwrap()
+            .insert("t-parent".to_string(), 1);
+        let executor = InferExecutor::new(runtime(vec![turn("子回答")]), Arc::clone(&shared));
+        let own = crate::server::self_principal();
+        let mut ctx = context_in(
+            "ctx-child",
+            "t-child",
+            Some("子问题"),
+            Some(HashMap::from([(
+                META_PARENT_TASK_ID.to_string(),
+                json!("t-parent"),
+            )])),
+        );
+        ctx.service_params =
+            ServiceParams::from([(PRINCIPAL_HEADER.to_string(), vec![own.clone()])]);
+        let events = ok_events(drain(executor.execute(ctx)).await);
+        assert_eq!(state_of(&events), Some(TaskState::Completed));
+
+        assert_eq!(shared.task_owner("t-child").as_deref(), Some("token:aaa"));
+        assert_eq!(shared.lineage.lock().unwrap().get("t-child"), Some(&2));
+        let key = session_key("token:aaa", AGENT, "ctx-child");
+        let stored = shared.store.load(&key).await.expect("读回上下文");
+        assert_eq!(
+            stored.len(),
+            3,
+            "子任务会话应落在父任务主体名下，而不是 infer 自己 uid"
+        );
+        assert!(
+            shared
+                .store
+                .load(&session_key(&own, AGENT, "ctx-child"))
+                .await
+                .expect("读回")
+                .is_empty()
+        );
     }
 }

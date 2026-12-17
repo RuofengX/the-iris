@@ -201,10 +201,10 @@
   `sanitize` 的 `get`/`list`/`begin_cancel`、续接 `Task.history`、会话存储失败降级、
   按请求 MCP 成功路径、主体隔离（本机 UID / 对外 token 摘要）与 `/cards` 增删改查；
   本轮又补了卡片自带 `mcp`（建卡时连上并可被任务调用、连不上 `POST /cards` 返回 400
-  且不落库）与 REST `POST /agents/<id>/rest/message:send`（`crates/infer/tests/server.rs`）。
-  已知缺口：任务记录层（`GetTask`/`ListTasks`/`SubscribeToTask`、跨主体 `CancelTask`
-  的 TaskStore 置态）无主体过滤，**待确认**（详见 `docs/guide/infer.md` 与
-  `docs/design/threat-model.md`）。
+  与 REST `POST /agents/<id>/rest/message:send`（`crates/infer/tests/server.rs`）。
+  任务记录层主体过滤（`GetTask`/`ListTasks`/`SubscribeToTask` 与跨主体 `CancelTask` 的
+  TaskStore 置态）也已补齐：`RequestAuthorizer` 拒跨主体访问、`PrincipalScopedHandler`
+  过滤 `ListTasks`，以及 `allow_self` 自调用继承父任务主体，均有集成测试。
 - core（已补）：失败轮次重试、`StopReason::Length`、流中断 `Incomplete`、`Assembly` 取舍
   规则、`timeout_secs` 行为、并发 `bind_unix_with`、`remove_dir_tree_under` 遇中间符号
   链接；当前 114 个单元测试全绿。
@@ -231,10 +231,8 @@
 2. 正确性：C-1/C-2、C-4/C-8/C-9/C-10、C-5/C-6/C-11/C-12、C-7/C-13/C-14、
    C-15/C-16/C-17（已修；C-15 为文档化）。
 3. 隐式上限与配置契约：MCP 超时/响应上限显式化或写明、统一 `0` 语义、渲染器校验（已修）。
-4. infer 能力补齐：卡片 `mcp` 与 REST 绑定已落地；仍待：持久化 TaskStore、任务记录层
-   主体过滤（`GetTask`/`ListTasks`/`SubscribeToTask` 与跨主体 `CancelTask` 的 TaskStore
-   置态，**待确认/待补齐**）、`allow_self` 跨 uid 自调用是否被父任务主体校验拒
-   （**待确认**）、push notifications 与 gRPC。
+4. infer 能力补齐：卡片 `mcp`、REST 绑定、任务记录层主体过滤与 `allow_self` 自调用主体
+   继承均已落地；仍待：持久化 TaskStore、push notifications 与 gRPC。
 5. 仍属后续：真实 bootc 镜像启动/升级/回滚（真机）、真实 Podman 集成测试环境
    （`IRIS_BOXES_TEST_PODMAN=1`）、`base64` 版本分叉与 `rmcp` 声明/锁定不一致、
    irish 交互循环自动化。

@@ -76,29 +76,26 @@ system_prompt/temperature/allow_self/default/mcp）+ 卡片派生信息（工具
 - 对外 HTTP 给没自带 `iris.mcp` 的推理请求注入 boxes 沙箱 MCP（socket + tenant 可配）。
 - 会话与任务按「主体 + 智能体 + 上下文」隔离：UDS 主体是连接方 `SO_PEERCRED` uid，
 对外 HTTP 主体是 Bearer token 的摘要；不同主体拿不到对方的会话/任务、也取消不了对方的
-任务（任务记录层主体过滤仍为已知缺口，见下）；客户端伪造主体头无效。取消窗口与流断开等价；续接轮次 `Task.history` 正确；
+任务（含任务记录层：`GetTask`/`CancelTask`/`SubscribeToTask` 按主体拒为 `TASK_NOT_FOUND`，
+`ListTasks` 按主体过滤；`allow_self` 自调用按内部调用继承父主体）；客户端伪造主体头无效。取消窗口与流断开等价；续接轮次 `Task.history` 正确；
 答案先发再落库（落库失败只告警）；会话键对三段可逆转义（过长用摘要）；凭据与按请求 MCP
 配置不进 `Task.history`/`Task.metadata`/日志；卡片改动即时生效且落盘。
 
-已有：上述除「任务记录层主体过滤」外的能力当前均已实现并有测试（对外 HTTP 的 `/cards`
-增删改查与持久、401/Bearer、boxes 注入、主体隔离的会话键/父任务/取消句柄、会话键转义、
-先发答案再落库、取消窗口、续接 history、存储失败降级、按请求 MCP 成功路径、卡片自带
-`mcp` 建卡时连上与连不上 400、REST `POST /agents/<id>/rest/message:send`）；
+已有：上述能力当前均已实现并有测试（对外 HTTP 的 `/cards`
+增删改查与持久、401/Bearer、boxes 注入、主体隔离的会话键/父任务/取消句柄/任务记录、
+会话键转义、先发答案再落库、取消窗口、续接 history、存储失败降级、按请求 MCP 成功路径、
+卡片自带 `mcp` 建卡时连上与连不上 400、`allow_self` 自调用主体继承、
+REST `POST /agents/<id>/rest/message:send`）；
 `crates/e2e` 的 `tests/http_cards.rs` 在真实 TCP 上验卡片 CRUD、鉴权与两个 token 主体的
 会话隔离。
 
 还差（向终态补齐）：
 
-- 任务记录层主体过滤：`GetTask`/`ListTasks`/`SubscribeToTask` 与跨主体 `CancelTask` 的
-  `TaskStore` 置态目前只按 `taskId` 访问，没有按主体过滤（上游 handler 未装
-  `RequestAuthorizer`，infer 未加自己的实现），**待确认/待补齐**（会话键、父任务与
-  执行器取消句柄已按主体）。
 - 每卡片其余策略：技能/图 id/租户字段仍未进 `InferAgent`（卡片 `mcp` 已有；沙箱租户
   由对外 HTTP 的 `http.boxes.tenant` 统一给定）。
 - 持久化 TaskStore（当前 `InMemoryTaskStore` 重启丢任务记录；`cards_db` 与 `infer.db`
   的会话上下文不受影响）。
-- push notifications 与 gRPC（官方 `rest_router` 已接线；push 存储未配置，gRPC 上游未提供）；
-  `allow_self` 跨 uid 自调用可能被父任务主体校验拒（**待确认**）。
+- push notifications 与 gRPC（官方 `rest_router` 已接线；push 存储未配置，gRPC 上游未提供）。
 - 卡片版本化/导入导出/专用默认卡片切换 API（当前只能 PUT 卡片改 `default`）。
 - 用量观测：终态 metadata 与终态答案 artifact 已带 `iris.usage`，补审计日志（不设预算）。
 - A2A 联邦：把远端卡片当工具（core 已有 `A2aCardBuilder`）与卡片发现。
@@ -264,10 +261,9 @@ qcow2（`~/.local/share/libvirt/images/irisos-cloud-45.qcow2`）；
    在入口先发一版清理快照）。
 4. **需要明确的边界**：多租户与鉴权（当前单用户 appliance + 共享组 0660、套接字
    权限是唯一边界）；khala 图 id 是否拆独立写凭据（当前按设计只做文档硬约束）。
-   infer 的主体隔离（UDS uid / HTTP token 摘要）已实现，会话键/父任务/取消句柄按主体；
-   任务记录层（`GetTask`/`ListTasks`/`SubscribeToTask` 与跨主体 `CancelTask` 的
-   `TaskStore` 置态）主体过滤仍**待确认/待补齐**；`allow_self` 跨 uid 自调用
-   **待确认**。
+   infer 的主体隔离（UDS uid / HTTP token 摘要）已实现：会话键、父任务、取消句柄、
+   任务记录（`GetTask`/`ListTasks`/`SubscribeToTask`/`CancelTask`）都按主体隔离，
+   `allow_self` 自调用子任务继承父任务主体；边界见 `docs/guide/infer.md`。
 
 ### 顺序（按依赖，不按阶段稀释）
 
@@ -277,6 +273,6 @@ irish —— **已跑通**，结果见 [`docs/audit/current-version.md`](../audi
    六；剩余的模型调用验证需要真实 API key。
 3. bootc 镜像真机验证（先解决 rootful podman 或 qemu 直导）。
 4. 真实 Podman boxes 集成测试。
-5. 终态补齐项：infer 持久化 TaskStore 与任务记录层主体过滤、卡片剩余字段（技能/图 id/
+5. 终态补齐项：infer 持久化 TaskStore、卡片剩余字段（技能/图 id/
    租户）、irish 交互循环自动化、跨 crate 下沉、CI 化（现有 `scripts/verify.sh` 与
    flake check 已入仓）。

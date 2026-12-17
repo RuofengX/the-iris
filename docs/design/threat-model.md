@@ -105,9 +105,9 @@
 | 项 | 描述与依据 | 建议/状态 |
 | --- | --- | --- |
 | `cards.db` 无显式权限收紧 | `Registry::open` 只 `create_dir_all` + `Connection::open`，不像 `SessionStore` 那样 `chmod 0600`（`crates/infer/src/cards.rs:107-121` vs `core/src/store.rs:60-85`）；systemd 部署靠 `UMask=0077` 兜底，非 systemd 依赖进程 umask | 文档标注或改为显式收紧；**待确认**是否有意如此 |
-| 任务记录层主体过滤缺失 | `GetTask`/`ListTasks`/`SubscribeToTask` 与跨主体 `CancelTask` 的 `TaskStore` 置态只按 `taskId` 访问，没有按主体过滤（上游 `DefaultRequestHandler` 未装 `RequestAuthorizer`，infer 未加自己的实现；执行器的取消句柄按主体，但 handler 先置位仓库状态）；跨主体拿到 `taskId` 可读任务记录，`CancelTask` 可能经「流断开等价取消」停下别人的任务（`crates/infer/src/executor.rs`、`docs/guide/infer.md`） | **待确认/待补齐**：补 authorizer/TaskStore 主体过滤，或明确接受并写进文档 |
+| 任务记录层主体过滤（已修） | `Shared.task_owners` 记 task id 到主体，跟终态记录同寿命（`SanitizingTaskStore` 回收时一起清）；每卡片 handler 装 `with_authorizer`（`executor.rs::authorize_task`），跨主体 `GetTask`/`CancelTask`/`SubscribeToTask` 一律 `TASK_NOT_FOUND`（不会先把任务标成已取消）；`ListTasks` 由 `PrincipalScopedHandler` 逐页取回后按主体过滤并重算分页字段（`crates/infer/src/executor.rs`、`cards.rs`） | 已修；集成测试 `跨主体不能读取或取消别人的任务` 覆盖。剩余边界：任务入 store 到 `run_task` 登记归属之间有极短窗口（同主体也会拿到 `TASK_NOT_FOUND`，跨主体不泄露存在性） |
 | 卡片 `mcp` 凭据 | 卡片 `mcp` 随 `cards_db` 保存并可由 `GET /cards` 读回（同 token 主体可见）；`irisos.toml` 路径上的卡片 `mcp` 与 `default_mcp` 共用同一份校验（拒绝 `authorization`/`headers` 字面凭据、只允许 HTTP）；运行时经 `/cards` 写入的卡片 `mcp` 仍允许带凭据，它们仅存于 0600 的 `cards.db`（systemd 部署靠 `UMask=0077` 与 `iris-infer` 的加固单元） | 已接受：运行时卡片可带凭据，保持同等权限（同 token 主体可读回）；如需分隔，待产品决定 |
-| `allow_self` 跨 uid 自调用 | `allow_self` 自调用工具经本机 UDS 回连 infer，子任务主体是连接方 uid；当调用方 uid 与 `iris-infer` 不同时，`iris.parent_task_id` 校验可能拒掉父任务（`crates/infer/src/cards.rs::build_entry`、`executor.rs`） | **待确认**：现有测试未端到端覆盖跨 uid 自调用 |
+| `allow_self` 自调用（已修） | 自调用工具经本机 UDS 回连 infer，连接方 uid 即 `iris-infer` 自身；执行器按「内部调用」放行（可引用任意存在的父任务），子任务继承父任务主体，也能读取/取消这些任务（`crates/infer/src/executor.rs`） | 已修；集成测试 `自调用子任务继承父任务主体` 覆盖。边界：同 uid 的本机客户端都在该信任圈内（与现有「同 uid 即同信」一致） |
 | `infer.db` / 已有文件权限不重写 | `SessionStore::open` 只对新建文件收紧（、目录新建时 0700），已有文件/目录不改；若之前被放宽，后续不会自动纠正 | 上机用 `ls -l` 核对；运维责任 |
 | boxes 工作目录内的文件默认 0644 | 工作目录自身 0700 挡住同机其他用户遍历，但通过工具创建的目录/文件是 0755/0644（受 umask 再收紧），若目录权限被改宽则内容可读；`fs_edit` 保留原文件 mode（`boxes/src/fs.rs:699`） | 单用户假设下影响有限；多用户场景需重新评估 |
 | Task 快照窗口 | infer 用 `SanitizingTaskStore` 包住任务库，`create/update/get/list` 都先清敏感 metadata（`infer/src/executor.rs:911-953`）；但 `docs/plan/final-state.md` §四指出上游 `a2a-server-lf` 的 `subscribe` 快照可能带未清理 metadata，需要上游或在入口先发一版清理快照。当前 infer 源码里没有 `subscribe` 特判 | **待确认**：需对照 a2a-server-lf 的订阅实现核实；若有窗口，`iris.mcp` 与 `khala.graph_token` 可能回给任务订阅者 |
@@ -144,7 +144,7 @@
 - bootc 镜像启动/升级/回滚、systemd credentials 在真实 TPM2/host key 上的行为、SELinux、rootless Podman 实际沙箱隔离。
 - SSH 交互/scp/sftp 与 getty 下的 irish 登录壳行为；irish 交互循环自动化、`CancelUnconfirmed` 端到端路径。
 - 上游 `a2a-server-lf` 的 `subscribe` 快照是否绕过 `SanitizingTaskStore`（见 4.3，待确认）。
-- 任务记录层主体过滤、`allow_self` 跨 uid 自调用（见 4.3，待确认）。
+- 任务记录层主体过滤与 `allow_self` 自调用已补集成测试（见 4.3）；仍有极短登记窗口与同 uid 内部调用信任圈。
 - 以不同 UID 连接的 `::` 端到端主体隔离（`crates/e2e/README.md` 已写明要暴露 UDS 主体中间件或可注入 `ModelFactory` 的构造器才能补）。
 - `cards.db` 在非 systemd 下的文件权限。
 

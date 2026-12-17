@@ -20,9 +20,10 @@ use axum::http::{Method, Request, StatusCode};
 use futures::StreamExt;
 use rig_core::DynModel;
 use rig_core::completion::Usage;
+use rig_core::completion::message::ToolName;
 use rig_core::operation::Completion;
 use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
-use rig_core::tool::DynamicTool;
+use rig_core::tool::{DynamicTool, ToolOutput};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -91,6 +92,26 @@ async fn open_registry(
     tools: Vec<DynamicTool>,
     seed: Vec<InferAgent>,
 ) -> (Arc<Registry>, Arc<Shared>) {
+    open_registry_with_socket(
+        dir,
+        base,
+        Path::new("/tmp/unused-infer.sock"),
+        model,
+        tools,
+        seed,
+    )
+    .await
+}
+
+/// 同 [`open_registry`]，但把本机 UDS 路径交给卡片（`allow_self` 的自调用工具走它）。
+async fn open_registry_with_socket(
+    dir: &Path,
+    base: &str,
+    socket: &Path,
+    model: DynModel<Completion>,
+    tools: Vec<DynamicTool>,
+    seed: Vec<InferAgent>,
+) -> (Arc<Registry>, Arc<Shared>) {
     let store = SessionStore::open(dir.join("infer.db"))
         .await
         .expect("打开会话库");
@@ -105,7 +126,7 @@ async fn open_registry(
         store_path: dir.join("cards.db"),
         seed,
         base: base.to_string(),
-        socket: PathBuf::from("/tmp/unused-infer.sock"),
+        socket: socket.to_path_buf(),
         tools,
         model,
         shared: Arc::clone(&shared),
@@ -1060,4 +1081,384 @@ async fn 经_rest_绑定能发送消息并拿到回答() {
             || parsed.get("message").is_some_and(Value::is_object),
         "send_message 应返回 task 或 message: {parsed}"
     );
+}
+
+/// 第二个对外入口主体的 token。
+const TOKEN_B: &str = "another-secret-token";
+
+/// 带 Bearer token 往某张卡片的 JSON-RPC 端点发一个请求，返回状态码与响应文本。
+async fn rpc(
+    router: &Router,
+    agent: &str,
+    token: &str,
+    method: &str,
+    params: Value,
+) -> (StatusCode, String) {
+    http(
+        router,
+        Method::POST,
+        &format!("/agents/{agent}/jsonrpc"),
+        Some(token),
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": params,
+        })),
+    )
+    .await
+}
+
+/// SendMessage 的参数：一条用户文本消息。
+fn send_params(context_id: &str, text: &str) -> Value {
+    json!({
+        "message": {
+            "messageId": format!("m-{text}"),
+            "role": "ROLE_USER",
+            "parts": [{"text": text}],
+            "contextId": context_id,
+        }
+    })
+}
+
+/// JSON-RPC 响应体里的 `result`；出错直接 panic。
+fn rpc_result(body: &str) -> Value {
+    let value: Value = serde_json::from_str(body).expect("响应应是 JSON");
+    assert!(value.get("error").is_none(), "不该出错: {body}");
+    value.get("result").cloned().unwrap_or(Value::Null)
+}
+
+/// JSON-RPC 错误响应的 `error.code`。
+fn rpc_error_code(body: &str) -> i32 {
+    let value: Value = serde_json::from_str(body).expect("响应应是 JSON");
+    value
+        .pointer("/error/code")
+        .and_then(Value::as_i64)
+        .and_then(|code| i32::try_from(code).ok())
+        .unwrap_or_else(|| panic!("该是错误响应: {body}"))
+}
+
+/// 一个会阻塞到任务被取消的工具。
+fn blocking_tool(name: &str) -> DynamicTool {
+    DynamicTool::new(
+        ToolName::new(name).unwrap(),
+        "阻塞到任务被取消",
+        json!({"type": "object"}),
+        |_arguments: Value| {
+            Box::pin(async {
+                std::future::pending::<()>().await;
+                Ok(ToolOutput::text("永不到达"))
+            })
+        },
+    )
+}
+
+/// 等一个后台任务条件成立（不是等推理完成）。
+async fn wait_for(mut done: impl FnMut() -> bool, what: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "等太久：{what}");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// 等任务状态变成 `expected`，返回读到的那份任务。
+async fn wait_task_state(
+    router: &Router,
+    agent: &str,
+    token: &str,
+    task_id: &str,
+    expected: &str,
+) -> Value {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let (_, body) = rpc(router, agent, token, "GetTask", json!({"id": task_id})).await;
+        let task = rpc_result(&body);
+        if task["status"]["state"].as_str() == Some(expected) {
+            return task;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "等太久：任务状态没到 {expected}: {task}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// 跨主体访问任务：`GetTask` / `CancelTask` / `SubscribeToTask` 一律按「任务不
+/// 存在」拒掉，也不改任务状态；`ListTasks` 只返回本主体任务；本主体一切正常。
+#[tokio::test]
+async fn 跨主体不能读取或取消别人的任务() {
+    let dir = temp_dir("task-isolation");
+    let (registry, _shared) = open_registry(
+        &dir,
+        "http://localhost",
+        model([
+            turn([MockStreamEvent::tool_call("call_block", "block", json!({}))]),
+            turn([MockStreamEvent::text("B 的答案")]),
+        ]),
+        vec![blocking_tool("block")],
+        vec![spec()],
+    )
+    .await;
+    let auth_a = Arc::new(ExternalAuth::new(TOKEN, None));
+    let router_a = external_router(Arc::clone(&registry), Arc::clone(&auth_a));
+    let router_b = external_router(
+        Arc::clone(&registry),
+        Arc::new(ExternalAuth::new(TOKEN_B, None)),
+    );
+
+    // 主体 A 开一个卡在工具里的任务：`returnImmediately` 拿到 task_id 就返回，
+    // 后台任务继续跑。
+    let mut params = send_params("ctx-long", "长任务");
+    params["configuration"] = json!({"returnImmediately": true});
+    let (status, body) = rpc(&router_a, AGENT, TOKEN, "SendMessage", params).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let task_id = rpc_result(&body)["task"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("应回到 task: {body}"))
+        .to_string();
+    wait_task_state(&router_a, AGENT, TOKEN, &task_id, "TASK_STATE_WORKING").await;
+
+    // 主体 B 的逐个任务请求都被按「任务不存在」拒掉。
+    for (method, params) in [
+        ("GetTask", json!({"id": task_id})),
+        ("CancelTask", json!({"id": task_id})),
+        ("SubscribeToTask", json!({"id": task_id})),
+    ] {
+        let (status, body) = rpc(&router_b, AGENT, TOKEN_B, method, params).await;
+        assert_eq!(status, StatusCode::OK, "{method} 走 JSON-RPC 层: {body}");
+        assert_eq!(
+            rpc_error_code(&body),
+            a2a::error_code::TASK_NOT_FOUND,
+            "{method} 应报任务不存在: {body}"
+        );
+    }
+    // 任务状态没被 B 改动：还是运行中。
+    let (_, body) = rpc(&router_a, AGENT, TOKEN, "GetTask", json!({"id": task_id})).await;
+    let task = rpc_result(&body);
+    assert_eq!(
+        task["status"]["state"].as_str(),
+        Some("TASK_STATE_WORKING"),
+        "B 的取消不该把 A 的任务改成已取消: {task}"
+    );
+
+    // 主体 A 自己取消正常生效。
+    let (_, body) = rpc(
+        &router_a,
+        AGENT,
+        TOKEN,
+        "CancelTask",
+        json!({"id": task_id}),
+    )
+    .await;
+    let task = rpc_result(&body);
+    assert_eq!(
+        task["status"]["state"].as_str(),
+        Some("TASK_STATE_CANCELED"),
+        "主体 A 应能取消自己的任务: {task}"
+    );
+
+    // 同主体读已结束的任务正常；订阅已终态任务是「不支持」而不是「任务不存在」，
+    // 说明鉴权过了。
+    wait_task_state(&router_a, AGENT, TOKEN, &task_id, "TASK_STATE_CANCELED").await;
+    let (_, body) = rpc(
+        &router_a,
+        AGENT,
+        TOKEN,
+        "SubscribeToTask",
+        json!({"id": task_id}),
+    )
+    .await;
+    assert_eq!(
+        rpc_error_code(&body),
+        a2a::error_code::UNSUPPORTED_OPERATION,
+        "同主体订阅终态任务应是 UNSUPPORTED_OPERATION: {body}"
+    );
+
+    // 主体 B 再跑一个任务：`ListTasks` 各看各的。
+    let (status, body) = rpc(
+        &router_b,
+        AGENT,
+        TOKEN_B,
+        "SendMessage",
+        send_params("ctx-b", "B 的问题"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("B 的答案"), "{body}");
+    let b_task_id = rpc_result(&body)["task"]["id"]
+        .as_str()
+        .expect("B 的任务 id")
+        .to_string();
+
+    let list_ids = |body: &str| -> Vec<String> {
+        rpc_result(body)["tasks"]
+            .as_array()
+            .map(|tasks| {
+                tasks
+                    .iter()
+                    .filter_map(|task| task["id"].as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let (_, body) = rpc(&router_a, AGENT, TOKEN, "ListTasks", json!({})).await;
+    assert_eq!(
+        list_ids(&body),
+        vec![task_id.clone()],
+        "A 只能看到自己的任务: {body}"
+    );
+    let (_, body) = rpc(&router_b, AGENT, TOKEN_B, "ListTasks", json!({})).await;
+    assert_eq!(
+        list_ids(&body),
+        vec![b_task_id],
+        "B 只能看到自己的任务: {body}"
+    );
+}
+
+/// `allow_self` 自调用：调用方是外部 token 主体 A（不是 infer 自己的 uid），子任务
+/// 仍能跑通且主体继承父任务主体；B 读不到 A 的任务。
+#[tokio::test]
+async fn 自调用子任务继承父任务主体() {
+    let dir = temp_dir("self-call");
+    let socket = dir.join("infer.sock");
+    let base = "http://127.0.0.1:1".to_string();
+    let spec = InferAgent {
+        id: "selfy".to_string(),
+        name: "selfy".to_string(),
+        description: "自调用测试".to_string(),
+        allow_self: true,
+        ..Default::default()
+    };
+    let (registry, shared) = open_registry_with_socket(
+        &dir,
+        &base,
+        &socket,
+        model([
+            turn([MockStreamEvent::tool_call(
+                "call_self",
+                "a2a_selfy",
+                json!({"message": "子问题"}),
+            )]),
+            turn([MockStreamEvent::text("子回答")]),
+            turn([MockStreamEvent::text("父回答")]),
+        ]),
+        vec![],
+        vec![spec],
+    )
+    .await;
+
+    // 本机 UDS 入口：真实套接字，peer uid 就是本进程的 uid，对执行器是「内部调用」。
+    let listener = tokio::net::UnixListener::bind(&socket).expect("绑定 UDS");
+    let service = infer::server::uds_router(Arc::clone(&registry))
+        .into_make_service_with_connect_info::<infer::server::PeerUid>();
+    let uds = tokio::spawn(async move {
+        let _ = axum::serve(listener, service).await;
+    });
+
+    // 对外 HTTP 入口：A 有自己的 token，B 是另一个 token 主体。
+    let auth_a = Arc::new(ExternalAuth::new(TOKEN, None));
+    let router_a = external_router(Arc::clone(&registry), Arc::clone(&auth_a));
+    let router_b = external_router(
+        Arc::clone(&registry),
+        Arc::new(ExternalAuth::new(TOKEN_B, None)),
+    );
+
+    let (status, body) = rpc(
+        &router_a,
+        "selfy",
+        TOKEN,
+        "SendMessage",
+        send_params("ctx-parent", "父问题"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("父回答"), "自调用应跑通并回到父回答: {body}");
+    let parent_id = rpc_result(&body)["task"]["id"]
+        .as_str()
+        .expect("父任务 id")
+        .to_string();
+
+    // 父任务与自调用子任务都归属 A（token 主体），不是 infer 自己的 uid 主体。
+    wait_for(
+        || shared.task_owners.lock().unwrap().len() == 2,
+        "父与子两个任务登记",
+    )
+    .await;
+    let owners = shared.task_owners.lock().unwrap().clone();
+    assert_eq!(
+        owners.get(&parent_id).map(String::as_str),
+        Some(auth_a.principal())
+    );
+    assert!(
+        owners.values().all(|owner| owner == auth_a.principal()),
+        "子任务主体应继承父任务主体，而不是 infer 的 uid: {owners:?}"
+    );
+    let child_id = owners
+        .keys()
+        .find(|id| *id != &parent_id)
+        .expect("应有自调用子任务")
+        .clone();
+
+    // A 能读子任务，子任务会话也落在 A 名下。
+    let (_, body) = rpc(
+        &router_a,
+        "selfy",
+        TOKEN,
+        "GetTask",
+        json!({"id": child_id}),
+    )
+    .await;
+    let child = rpc_result(&body);
+    assert_eq!(
+        child["status"]["state"].as_str(),
+        Some("TASK_STATE_COMPLETED"),
+        "子任务应跑完: {child}"
+    );
+    let child_context = child["contextId"].as_str().expect("子任务 contextId");
+    wait_saved(
+        &shared,
+        &session_key(auth_a.principal(), "selfy", child_context),
+        3,
+    )
+    .await;
+
+    // B 读不到 A 的父任务与子任务，也取消不了；`ListTasks` 也看不到。
+    for task_id in [&parent_id, &child_id] {
+        for (method, params) in [
+            ("GetTask", json!({"id": task_id})),
+            ("CancelTask", json!({"id": task_id})),
+        ] {
+            let (_, body) = rpc(&router_b, "selfy", TOKEN_B, method, params).await;
+            assert_eq!(
+                rpc_error_code(&body),
+                a2a::error_code::TASK_NOT_FOUND,
+                "B 不该访问 A 的任务（{method}）: {body}"
+            );
+        }
+    }
+    let (_, body) = rpc(&router_b, "selfy", TOKEN_B, "ListTasks", json!({})).await;
+    assert!(
+        rpc_result(&body)["tasks"]
+            .as_array()
+            .is_none_or(|tasks| tasks.is_empty()),
+        "B 的 ListTasks 不该看到 A 的任务: {body}"
+    );
+    let (_, body) = rpc(&router_a, "selfy", TOKEN, "ListTasks", json!({})).await;
+    let ids: Vec<String> = rpc_result(&body)["tasks"]
+        .as_array()
+        .map(|tasks| {
+            tasks
+                .iter()
+                .filter_map(|task| task["id"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        ids.contains(&parent_id) && ids.contains(&child_id),
+        "A 应能看到父子两个任务: {ids:?}"
+    );
+
+    uds.abort();
 }

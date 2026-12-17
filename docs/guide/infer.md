@@ -106,7 +106,9 @@ MCP 工具有三个来源：所有卡片共享的默认 MCP（`IRIS_INFER__DEFAU
 
 隔离效果：同一 UDS 上的不同 uid（或不同 token 的主体）拿别人的 `contextId` 接不上别人的会话（键不同）；请求 metadata 的 `iris.parent_task_id` 必须是服务端登记过且属于当前主体的任务，否则报 `invalid_params`；父任务深度由服务端按父任务记录计算（父任务深度 + 1），只注入推理的 `TaskScope` 给工具，不因深度拒绝请求；执行器里的取消句柄按任务 id 登记并记录所属主体，`CancelTask` 只置位同主体的取消句柄。
 
-**注意任务记录的边界**：上游 `DefaultRequestHandler` 没有安装 `RequestAuthorizer`，infer 也没有装自己的实现；任务记录（`GetTask`、`ListTasks`、`SubscribeToTask`）与 `CancelTask` 在 `TaskStore` 层只按 `taskId` 访问，没有按主体过滤。同一张卡片下知道 `taskId` 的请求可以读到任务记录；对所有任务调用 `ListTasks` 也会列出该卡片下全部主体的任务。向别的主体的任务发 `CancelTask` 时，handler 会先把 `TaskStore` 里的任务标成 `CANCELED`，并向该任务的执行流发布取消终态；原调用方的订阅流会结束，下一次事件到达时执行流也会断开，从而触发「流断开等价于取消」（见下）。执行器虽然忽略异主体的取消句柄，实际推理仍可能停下。这是当前实现与「不同主体取消不了别人的任务」说法之间的已知缺口：**任务记录层主体过滤待确认**（待补齐或明确接受），会话键、父任务归属与执行器取消句柄不在此缺口内。
+**任务记录也按主体隔离**：`Shared.task_owners` 记 task id 到主体的归属，跟终态任务记录同寿命（终态记录回收时一起清）。每张卡片的 `DefaultRequestHandler` 装了 `RequestAuthorizer`（`executor.rs::authorize_task`），跨主体的 `GetTask` / `CancelTask` / `SubscribeToTask` 一律返回「任务不存在」（`TASK_NOT_FOUND`），不会先把别人的任务标成已取消；`ListTasks` 由 `PrincipalScopedHandler` 逐页取回后按主体过滤，重算 `next_page_token` / `total_size` / `page_size`。
+
+**自调用（`allow_self`）**：自调用工具经本机 UDS 回连 infer，连接方 uid 就是 `iris-infer` 自己的 uid；执行器把这种「内部调用」单独放行——可以引用任何存在的父任务，子任务主体继承父任务主体（不继承连接方 uid），也能读取/取消这些任务。因此跨 uid 调用方开启 `allow_self` 时，子任务仍归属原主体，其他主体看不到。边界：同 uid 的本机客户端都在这个信任圈内（与现有「同 uid 即同义」的边界一致）。详细行为与测试见本节末尾的集成测试说明。
 
 ### 并发
 
@@ -313,7 +315,7 @@ curl -sS --unix-socket /run/iris/sockets/infer.sock \
 
 ## 验证
 
-- `cargo test -p infer`：`crates/infer/src/executor.rs` 的单元测试覆盖取消窗口与取消登记清理、同会话并发被拒、父任务主体归属与深度、续接快照按 `message_id` 补消息、敏感 metadata 脱敏、落库失败降级、不同主体会话隔离、取消只对同一主体生效；`crates/infer/tests/server.rs` 覆盖对外 HTTP 的 401/`/healthz`、`/cards` 增删改查并落盘、新建卡片立即跑 A2A、boxes 注入、主体头伪造无效、对外入口会话记在 token 主体下、按请求 `iris.mcp` 调用远端 MCP、卡片自带 `mcp` 成功与连不上返回 400、REST `POST /agents/<id>/rest/message:send`。
+- `cargo test -p infer`：`crates/infer/src/executor.rs` 的单元测试覆盖取消窗口与取消登记清理、同会话并发被拒、父任务主体归属与深度、续接快照按 `message_id` 补消息、敏感 metadata 脱敏、落库失败降级、不同主体会话隔离、取消只对同一主体生效；`crates/infer/tests/server.rs` 覆盖对外 HTTP 的 401/`/healthz`、`/cards` 增删改查并落盘、新建卡片立即跑 A2A、boxes 注入、主体头伪造无效、对外入口会话记在 token 主体下、按请求 `iris.mcp` 调用远端 MCP、卡片自带 `mcp` 成功与连不上返回 400、REST `POST /agents/<id>/rest/message:send`、跨主体任务隔离（GetTask/CancelTask/SubscribeToTask 拒为 `TASK_NOT_FOUND`、任务不被标成已取消、`ListTasks` 仅列本主体）、`allow_self` 自调用子任务继承父任务主体。
 - `cargo test -p e2e`：跨服务端到端场景（`crates/e2e/tests/{skill_mcp,khala_mcp,http_cards,irish_shell}.rs`），起真实 UDS/TCP 服务并用 rig 的 `MockCompletionModel` 脚本化模型；其中 `http_cards` 覆盖真实 TCP 上的卡片 CRUD、鉴权与两个 token 主体的会话隔离。
 - `bash scripts/verify.sh`：仓库级一键门禁（cargo test/clippy/fmt、irisos 单元测试、`bash -n irisos/provision.sh`、`render-config.py --check`）；`nix flake check` 复用同一份离线步骤。
 - `irisos/vm-verify/`（`stage.sh`、`serve.py`、`launch.sh`、`run.sh`）：纯 qemu 验证机上端到端跑 provision、四个服务、UDS/对外 HTTP A2A、卡片 CRUD 与 `irish -c`/`-p`，步骤与其自身限制见 `irisos/vm-verify/README.md`。
@@ -321,13 +323,13 @@ curl -sS --unix-socket /run/iris/sockets/infer.sock \
 ## 已知边界与限制
 
 - **任务记录在内存里**：任务由每卡片的 `InMemoryTaskStore` 存内存，重启后 `GetTask`/`ListTasks`/`SubscribeToTask` 看不到历史任务；每卡片终态任务只保留最近 256 条用于回收（不是推理上限）。会话上下文在 `infer.db` 里，重启后同一 `contextId` 可以续聊（会话键相同）。
-- **主体隔离的缺口**：会话、父任务归属与执行器取消句柄按主体隔离；任务记录（`GetTask`/`ListTasks`/`SubscribeToTask`）与 `CancelTask` 的 TaskStore 状态位没有主体过滤（上游 handler 未装 authorizer，infer 未加自己的实现），详见「会话与任务 · 主体隔离」。跨主体拿到 `taskId` 可读任务记录，`CancelTask` 可能经「流断开等价取消」停下别人的任务；这条边界**任务记录层主体过滤待确认**（待补齐或明确接受）。
+- **主体隔离**：会话、父任务归属、执行器取消句柄与任务记录（`GetTask`/`CancelTask`/`SubscribeToTask` 按主体拒为 `TASK_NOT_FOUND`，`ListTasks` 按主体过滤）都按主体隔离；集成测试 `跨主体不能读取或取消别人的任务` 与 `自调用子任务继承父任务主体` 覆盖。已知剩余边界：任务入 store 到 `run_task` 登记归属之间有极短窗口，窗口内同主体的 `GetTask`/`CancelTask`/`SubscribeToTask` 也会拿到 `TASK_NOT_FOUND`（跨主体不泄露存在性）；同 uid 的本机客户端按内部调用处理（可访问任意主体任务），与「同 uid 即同信」边界一致。
 - **`subscribe`（`SubscribeToTask`）**：支持。上游的实现是：活动任务的首帧从执行中的内存任务快照发出，随后是 broadcast 事件；订阅者落在 32 条事件缓冲后面时收到错误并结束流（`subscription fell behind active execution`）；对已经终态的任务订阅返回 `UNSUPPORTED_OPERATION`；任务处于两轮之间时先发存储里的任务快照再跟随下一次执行。快照与广播事件不走 `SanitizingTaskStore::get` 的读清理，敏感 metadata 的清理依赖执行器发出的 Task 快照（infer 的 `task_snapshot`）与存储写入时的清理；`docs/plan/final-state.md` 仍把「subscribe 快照可能带未清理 metadata」列为待确认的上游缺口。
 - **不设推理硬上限**：不设步数、回合数、深度、上下文窗口、token 预算或单任务超时的硬上限；只有显式取消。服务端会算调用深度并注入工具作用域，但不按深度拒绝；上下文随会话持续累积到 `infer.db`，窗口由模型侧处理，infer 不截断。
 - **两个绑定与未支持的方法**：JSON-RPC 与官方 HTTP+JSON/REST 都已挂载；push 通知未配置存储（JSON-RPC 方法不支持，REST 的 pushNotificationConfigs 路由报不支持）；`GetExtendedAgentCard`/`GET .../rest/extendedAgentCard` 没有配置扩展卡片来源（按上游行为报错）；REST 的 `/{tenant}/...` 路径别名只传递 tenant 字段，不提供租户级隔离。
 - **卡片 `mcp` 的边界**：卡片 `mcp` 只在建卡/覆盖与启动装载时连接一次，运行期不会热重连（改端点用 `PUT /cards/{id}` 重建卡片，或改 `cards_db` 后重启）；连接失败使建卡失败（400）且不落库，但库里已有卡片在重启装载时连不上会让启动失败。改/删卡片会重建内存任务存储（旧任务记录丢），已落库会话保留；改/删时正在运行的任务行为待确认。
 - **种子只补缺**：`IRIS_INFER__AGENTS` 只在库里缺该 id 时写入；删掉种子卡片后重启会重新出现；改环境里的种子不会覆盖已有卡片。
-- **自调用与主体**：`allow_self` 的自调用工具走本机 UDS 回连 infer，子任务请求的主体是连接方 uid（即 `iris-infer` 进程自己的 uid），而 `iris.parent_task_id` 校验要求父任务属于同一主体；当调用方 uid 与 `iris-infer` 不同时，自调用子任务很可能被判定父任务不属于当前主体（现有测试只覆盖执行器层的父子校验，端到端未见测试，**待确认**）。
+- **自调用与主体**：`allow_self` 自调用走本机 UDS，连接方 uid 是 `iris-infer` 自身，执行器按「内部调用」放行并让子任务继承父任务主体；已由集成测试 `自调用子任务继承父任务主体` 覆盖（A 的 token 主体触发 `allow_self`，父子任务都归属 A，B 读/取消/列表都看不到）。
 - **对外入口只有一个主体**：只有一个 Bearer token，拿到同一 token 的调用方互相不隔离（会话、任务记录、取消权限都按同一个 token 主体算）；换 token 要到文件里改并重启。
 - **入口与权限**：UDS 套接字固定 `0660`，属组靠父目录 setgid 继承，没有 mode/group 配置；对外 HTTP `/healthz` 不鉴权；`/cards` 只在对外 HTTP 提供，UDS 没有卡片增删改查。
 - **请求与模型限制**：JSON-RPC 与 boxes 注入缓冲上限 10 MiB；provider 按 OpenAI 兼容协议只走 `/chat/completions`；`timeout_secs` 0 不设上限；MCP 的 `timeout_secs` 不填或 0 也不设超时，HTTP 传输沿用上游默认的响应上限与控制超时。

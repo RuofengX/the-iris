@@ -3,8 +3,9 @@
 //! 卡片就是智能体定义，字段与 `IRIS_INFER__AGENTS` 的元素一致。定义落在 infer 自己
 //! 的 SQLite 库（`cards_db`）：启动时把配置里的智能体按 id 补种进去（库里已有的
 //! 保持原样），之后以库里的卡片为准。每张卡片一套独立的 `DefaultRequestHandler`
-//! 与 `InMemoryTaskStore`，路由由官方的 `jsonrpc_router`、`rest::rest_router` 与
-//! `agent_card_router` 组成；这里只做按 id 的动态分发。
+//! （装着按主体拦任务访问的 `RequestAuthorizer`，外面再套一层只过滤 `ListTasks`
+//! 的包装）与 `InMemoryTaskStore`，路由由官方的 `jsonrpc_router`、`rest::rest_router`
+//! 与 `agent_card_router` 组成；这里只做按 id 的动态分发。
 //!
 //! 每张卡片的 `mcp` 列表在建卡时连接：工具追加在所有卡片共享的 `default_mcp`
 //! 工具之后，与调用者按请求提供的 `iris.mcp` 一起交给执行器；工具名重复不在这里
@@ -25,6 +26,7 @@ use a2a::{
 };
 use a2a_server::agent_card::agent_card_router;
 use a2a_server::jsonrpc::jsonrpc_router;
+use a2a_server::middleware::ServiceParams;
 use a2a_server::rest::rest_router;
 use a2a_server::{DefaultRequestHandler, InMemoryTaskStore, StaticAgentCard};
 use axum::Router;
@@ -36,7 +38,10 @@ use thiserror::Error;
 use tokio::sync::RwLock;
 
 use crate::config::InferAgent;
-use crate::executor::{AgentRuntime, InferExecutor, SanitizingTaskStore, Shared};
+use crate::executor::{
+    AgentRuntime, InferExecutor, PrincipalScopedHandler, SanitizingTaskStore, Shared,
+    authorize_task,
+};
 
 /// 按模型引用构造模型句柄。生产用配置里的 provider，测试可以注入 mock。
 pub type ModelFactory = Arc<dyn Fn(&str) -> Result<DynModel<Completion>, String> + Send + Sync>;
@@ -384,14 +389,26 @@ async fn build_entry(registry: &Registry, spec: InferAgent) -> Result<AgentEntry
         temperature: spec.temperature,
     });
     let executor = InferExecutor::new(runtime, Arc::clone(&registry.shared));
+    let shared = Arc::clone(&registry.shared);
     let mut task_store = InMemoryTaskStore::new();
-    if let Some(limit) = registry.shared.terminal_task_limit {
+    if let Some(limit) = shared.terminal_task_limit {
         task_store = task_store.with_terminal_task_limit(limit);
     }
-    let handler = Arc::new(
-        DefaultRequestHandler::new(executor, SanitizingTaskStore::new(task_store))
-            .with_capabilities(card.capabilities.clone()),
-    );
+    // 单个任务的访问按主体拦（见 `authorize_task`）；`ListTasks` 的响应过滤在
+    // 外层包装里做（见 `PrincipalScopedHandler`）。
+    let authorizer = {
+        let shared = Arc::clone(&shared);
+        move |params: &ServiceParams, task_id: Option<&str>| {
+            authorize_task(&shared, params, task_id)
+        }
+    };
+    let handler = DefaultRequestHandler::new(
+        executor,
+        SanitizingTaskStore::new(task_store, Arc::clone(&shared)),
+    )
+    .with_capabilities(card.capabilities.clone())
+    .with_authorizer(authorizer);
+    let handler = Arc::new(PrincipalScopedHandler::new(handler, shared));
     let router = Router::new()
         .nest("/jsonrpc", jsonrpc_router(Arc::clone(&handler)))
         .nest("/rest", rest_router(handler))

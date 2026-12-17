@@ -130,6 +130,28 @@ fn uid_principal(peer: Option<PeerUid>) -> Principal {
     })
 }
 
+/// 取进程的有效用户 id（POSIX `geteuid`）。
+///
+/// infer 没有直接依赖 libc，只为这一个稳定 ABI 函数声明外部符号，不为其改
+/// workspace 依赖。
+pub(crate) fn own_uid() -> u32 {
+    // SAFETY: `geteuid` 没有参数、没有副作用、不会失败。
+    unsafe { geteuid() }
+}
+
+unsafe extern "C" {
+    fn geteuid() -> u32;
+}
+
+/// infer 自己在本机 UDS 上的主体名（`uid:<自己的 euid>`）。
+///
+/// 本机入口上 peer uid 等于它的连接方只能是 infer 进程自己（单进程）；执行器把
+/// 这类请求当内部调用：自调用工具能引用任何父任务、子任务主体继承父任务主体，也
+/// 能取消/读取这些任务（见 [`crate::executor`]）。
+pub(crate) fn self_principal() -> String {
+    uid_principal(Some(PeerUid(Some(own_uid())))).0
+}
+
 /// 对外 HTTP 入口的主体名：token 的摘要。
 ///
 /// 只有一个 token，所以对外入口只有一个主体；用摘要而不是明文，是为了不让
@@ -285,9 +307,7 @@ pub async fn build(config: &Config) -> Result<InferServer, InferError> {
     })
     .await?;
 
-    let uds = agents_router(Arc::clone(&registry))
-        .route("/healthz", get(|| async { "ok" }))
-        .layer(middleware::from_fn(uds_principal));
+    let uds = uds_router(Arc::clone(&registry));
     let http = auth.map(|auth| HttpEndpoint {
         listen: config.http.listen.trim().to_string(),
         router: external_router(registry, auth),
@@ -304,6 +324,17 @@ async fn connect_default_mcp(config: &Config) -> Result<Vec<DynamicTool>, InferE
         tools.extend(server.tools(prefix).await?);
     }
     Ok(tools)
+}
+
+/// 本机 UDS 路由：全部卡片的 A2A 路由、健康检查，加上把连接方 uid 算成主体的
+/// 中间件（见 [`uds_principal`]）。
+///
+/// 路由本身只从请求扩展里取主体；直接用本路由（不挂这层中间件）时所有请求都归到
+/// [`NO_PRINCIPAL`](crate::executor::NO_PRINCIPAL)。
+pub fn uds_router(registry: Arc<Registry>) -> Router {
+    agents_router(registry)
+        .route("/healthz", get(|| async { "ok" }))
+        .layer(middleware::from_fn(uds_principal))
 }
 
 /// 所有卡片的动态路由（不含 `/healthz`）。
@@ -483,6 +514,8 @@ async fn dispatch(
     }
     // 清掉外层路由留下的扩展（包括 `/agents/{id}/{*rest}` 的路径参数）：内层路由
     // 自己重新匹配并写入路径参数；否则 REST 的 `Path<...>` 会看到外层的两个参数。
+    // 只清扩展不动请求头：官方绑定从请求头算 `ServiceParams`，所以刚写入的
+    // `PRINCIPAL_HEADER`（以及它给 `RequestAuthorizer` 看的副本）仍然在内层。
     parts.extensions.clear();
     let target = match parts.uri.query() {
         Some(query) => format!("/{rest}?{query}"),
@@ -780,7 +813,7 @@ mod tests {
         use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
         use tower::ServiceExt;
 
-        use super::{middleware, uds_principal};
+        use super::uds_router;
         use crate::cards::{Registry, RegistryOptions};
         use crate::config::InferAgent;
         use crate::executor::Shared;
@@ -821,7 +854,7 @@ mod tests {
         .expect("打开卡片注册表");
 
         // 与 `build` 里的本机路由同形：同一个中间件 + `dispatch`。
-        let router = super::agents_router(registry).layer(middleware::from_fn(uds_principal));
+        let router = uds_router(registry);
         let send = |uid: u32| {
             let body = json!({
                 "jsonrpc": "2.0",
