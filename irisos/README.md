@@ -166,12 +166,13 @@ sudo /usr/libexec/irisos/provision.sh
 5. 可选安装 SSH 公钥（`--ssh-key-file`）。
 6. 删掉旧版（bearer token 接线）留下的文件：`/etc/iris/a2a-token`、`/etc/iris/a2a.env`、`/etc/iris/boxes.env`、`/etc/profile.d/iris-a2a.sh`、`/var/lib/iris/credstore/iris-infer-client-iris`（存在才删，幂等）。
 7. 如果有 `irisos.toml`：把无密钥副本保存到 `/etc/irisos/irisos.toml`，用 `/usr/libexec/irisos/render-config.py` 按本机实际 uid 渲染 `/etc/systemd/system/iris-infer.service.d/10-config.conf`、`/etc/systemd/user/iris-{boxes,skill,khala}.service.d/10-config.conf` 与 `/etc/profile.d/60-iris-irish.sh`；同时写 `10-user-manager.conf`（依赖 `user@<uid>.service`）；如果源配置里填了 `provider.api_key`，用它写 systemd 加密凭证（不落明文、不打印）。
-8. 在 `systemctl --user enable --now` 之前完成用户 drop-in（若使用 `irisos.toml` 则第 7 步已写 `10-config.conf`，详见 §4.1）。
-9. 开启 `loginctl enable-linger iris`，**重起 `user@<uid>.service`**（主用户在之前可能已被加入 `iris-services` 前启动的用户管理器不会自动拿新附加组，用户服务绑 `/run/iris/sockets` 会 `Permission denied`），以 `iris` 执行 `systemctl --user daemon-reload`（读到第 7/8 步的 drop-in），然后启用 `podman.socket`、`iris-skill.service`、`iris-khala.service`、`iris-boxes.service` 并立即启动。
-10. 注入 API key：如果 `--api-key-file` 未提供且 credstore 已有密文则保留并重启 `iris-infer.service`；否则在交互终端提示输入（不回显）或提示手动命令；成功写入后 `chmod 0600` 并重启 `iris-infer.service`（此时第 7 步的 drop-in 已 reload）。
-11. 最后打印验收命令。
+8. 生成 khala 写端点凭据文件：若 `irisos.toml` 的 `[khala].write_token_file` 配了路径，在该文件不存在时用 `/dev/urandom` 生成 32 字节随机 token 的十六进制串，属主主用户、权限 0600（不覆盖已有文件、不打印 token 内容）；已有文件只修正属主/权限（`0400` 保留，其余收到 `0600`），空文件或非普通文件只告警。没配置就跳过，写端点保持不鉴权。路径从已安装的 `/etc/irisos/irisos.toml` 读取（与渲染器同一来源，不解析 systemd drop-in），`~` 按主用户家目录展开；早于用户服务启动，避免 `iris-khala.service` 因读不到 token 启动失败。
+9. 在 `systemctl --user enable --now` 之前完成用户 drop-in（若使用 `irisos.toml` 则第 7 步已写 `10-config.conf`，详见 §4.1）。
+10. 开启 `loginctl enable-linger iris`，**重起 `user@<uid>.service`**（主用户在之前可能已被加入 `iris-services` 前启动的用户管理器不会自动拿新附加组，用户服务绑 `/run/iris/sockets` 会 `Permission denied`），以 `iris` 执行 `systemctl --user daemon-reload`（读到第 7 步渲染的 drop-in），然后启用 `podman.socket`、`iris-skill.service`、`iris-khala.service`、`iris-boxes.service` 并立即启动。
+11. 注入 API key：如果 `--api-key-file` 未提供且 credstore 已有密文则保留并重启 `iris-infer.service`；否则在交互终端提示输入（不回显）或提示手动命令；成功写入后 `chmod 0600` 并重启 `iris-infer.service`（此时第 7 步的 drop-in 已 reload）。
+12. 最后打印验收命令。
 
-注意：首次启动时如果还没有注入凭证，`iris-infer.service` 会因 `LoadCredentialEncrypted` 找不到密文而启动失败（systemd 会按启动限制重试后停止）；`provision.sh` 写入密文并 `systemctl restart` 后再正常启动（详见本节开头的提示）。`iris-infer` 的加固含 `UMask=0077`、`RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK`（保留上游模型网关与 DNS 需要的地址族）、`SystemCallFilter=@system-service` 与 `MemoryDenyWriteExecute=yes`；`iris-skill`/`iris-khala` 用户单元用 `ProtectSystem=strict` 加 `ReadWritePaths=-%h/.agents`（及共享套接字目录），需写入 `/home/<主用户>/.agents` 之外的技能根时在 drop-in 里补充 `ReadWritePaths`。旧版 A2A token 与 `/etc/profile.d/iris-a2a.sh` 在第 6 步被删；现在唯一生成的 `/etc/profile.d` 文件是第 7 步的 `60-iris-irish.sh`（只含 `IRIS_IRISH__*` 配置，不含密钥）。
+注意：首次启动时如果还没有注入凭证，`iris-infer.service` 会因 `LoadCredentialEncrypted` 找不到密文而启动失败（systemd 会按启动限制重试后停止）；`provision.sh` 写入密文并 `systemctl restart` 后再正常启动（详见本节开头的提示）。`iris-infer` 的加固含 `UMask=0077`、`RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK`（保留上游模型网关与 DNS 需要的地址族）、`SystemCallFilter=@system-service` 与 `MemoryDenyWriteExecute=yes`；`iris-skill`/`iris-khala` 用户单元用 `ProtectSystem=strict` 加 `ReadWritePaths=-%h/.agents`（及共享套接字目录），需写入 `/home/<主用户>/.agents` 之外的技能根时在 drop-in 里补充 `ReadWritePaths`。旧版 A2A token 与 `/etc/profile.d/iris-a2a.sh` 在第 6 步被删；现在唯一生成的 `/etc/profile.d` 文件是第 7 步的 `60-iris-irish.sh`（只含 `IRIS_IRISH__*` 配置，不含密钥）。写端点 token 不进 profile/drop-in，只存在 `[khala].write_token_file` 指向的文件里（第 8 步按需生成，0600 属主主用户）。
 
 选项：
 
@@ -183,6 +184,8 @@ sudo /usr/libexec/irisos/provision.sh
 | `-h`, `--help` | 显示帮助。 |
 
 环境变量可覆盖 `PRIMARY_USER`（默认 `iris`）、`BREAKGLASS_USER`（默认 `iris-admin`）、`IRIS_SUBID_START`（默认 `524288`）、`IRIS_SUBID_COUNT`（默认 `65536`）。
+
+`[khala].write_token_file` 没配就不启用写端点鉴权；配了则由第 8 步生成 token 文件。轮换 token：替换或删除该文件（保持普通文件、0600/0400、属主主用户）后重跑 provision 或重启 `iris-khala.service`。
 
 脚本不设置任何用户密码；登录前请用 `passwd iris` / `passwd iris-admin` 设置密码，或用 `--ssh-key-file` 安装公钥。不要用 `bash -x` 运行脚本，避免泄露密钥。
 
@@ -198,14 +201,14 @@ sudo /usr/libexec/irisos/provision.sh
 | --- | --- | --- |
 | `/etc/systemd/system/iris-infer.service.d/10-user-manager.conf` | `After=`/`Wants=` `user@<uid>.service`，让 infer 依赖主用户的用户管理器 | systemd PID 1 |
 | `/etc/systemd/system/iris-infer.service.d/10-config.conf` | 从 `irisos.toml` 渲染的 infer/provider/agents/default_mcp 配置 | `iris-infer.service` |
-| `/etc/systemd/user/iris-{boxes,skill,khala}.service.d/10-config.conf` | 从 `irisos.toml` 对应段落渲染的配置（boxes 的 `IRIS_BOXES__TENANTS`、skill roots、khala A2A 等） | 三个用户服务 |
+| `/etc/systemd/user/iris-{boxes,skill,khala}.service.d/10-config.conf` | 从 `irisos.toml` 对应段落渲染的配置（boxes 的 `IRIS_BOXES__TENANTS`、skill roots、khala A2A 与可选的 `IRIS_KHALA__WRITE_TOKEN_FILE` 路径等） | 三个用户服务 |
 | `/etc/profile.d/60-iris-irish.sh` | 从 `irisos.toml` 的 `[irish]` 渲染的 `IRIS_IRISH__*` export | 登录 shell（`irish`） |
 | `/etc/irisos/irisos.toml` | 无 `api_key` 的配置副本（`provision.sh` 从镜像内置副本或 `--config-file` 安装，`0600`） | `render-config.py` 的输入 |
 
 - `IRIS_BOXES__TENANTS` 的 `uids` 可写数字或符号（`"root"`/`"primary"`/`"breakglass"`/`"infer"`），渲染时替换成本机实际 uid；infer 不再有客户端 uid 白名单。租户 id 按 boxes 规则校验；**省略 `[boxes.tenants]` 时渲染器注入默认租户 `{<primary_user>:{"uids":[primary,infer]}}`**（boxes 自身默认是 `{}`），显式写空表则渲染成 `{}`。
 - 没有 `irisos.toml` 时 provision 只保留旧的 boxes 租户 drop-in（`10-tenants.conf`）；旧 `20-local-client.conf` 会被删除。
 - `/etc/iris/*.env` 仍然不使用；旧版 `a2a-token`、`a2a.env`、`boxes.env` 与 `/etc/profile.d/iris-a2a.sh` 会被 provision 删掉（当前唯一的 profile.d 文件是从 `irisos.toml` 生成的 `60-iris-irish.sh`）。
-- 只有 provider API key 是常驻密钥（见 §6，`LoadCredentialEncrypted` 注入 `iris-infer.service`）；`irisos.toml` 里的 `provider.api_key` 只用于本地测试 VM，不会进入生成的 drop-in、无密钥副本或镜像。`infer.default_mcp` 与卡片 `mcp` 里的 `authorization` / `headers` 由 `render-config.py` 直接拒绝（它们会写进镜像与 drop-in）。
+- 常驻密钥只有两类（见 §6）：provider API key（`LoadCredentialEncrypted` 注入 `iris-infer.service`）与可选的 khala 写端点 token（只存在 `[khala].write_token_file` 指向的 0600/0400 文件里，由 provision 第 8 步按需生成，不进镜像、drop-in 或环境变量值）。`irisos.toml` 里的 `provider.api_key` 只用于本地测试 VM，不会进入生成的 drop-in、无密钥副本或镜像；`[khala].write_token_file` 渲染的只是文件路径，`khala.write_token_file` 的空值直接省略（沿用单元默认、写端点不鉴权）。`infer.default_mcp` 与卡片 `mcp` 里的 `authorization` / `headers` 由 `render-config.py` 直接拒绝（它们会写进镜像与 drop-in）。
 - infer 的 UDS 不做鉴权；可选对外 HTTP 入口（默认关闭）用 `[infer.http].token_file` 指向的 Bearer token 文件。boxes 仍按租户 `uids` 校验连接方 uid，换了主用户或 uid 变了重跑 `provision.sh` 重新渲染。
 - 镜像构建时临时用 `patchelf`（同一构建层内安装并移除）按架构把 nix 产物的解释器/RPATH 改回系统路径；否则在 Fedora 上因 `/nix/store` 不存在而跑不起来。
 - 验收命令的 UDS 请求用镜像已装的 `python3` 发，不依赖 curl。
@@ -244,13 +247,14 @@ sudo /usr/libexec/irisos/provision.sh
 
   脚本会重新安装无密钥副本、渲染 `10-config.conf` 与 `60-iris-irish.sh`，并重载/重启 `iris-infer` 与 `iris-boxes/skill/khala` 用户服务。没有 `irisos.toml` 时，旧的 `10-tenants.conf` 仍可兜底 boxes 授权；`20-local-client.conf` 不再生成并会被删除。要永久固化在镜像里，重新用 `.agents/skills/irisos-build` 构建镜像。
 - **uid 授权**：在 `irisos.toml` 的 `[boxes.tenants.<名>].uids` 里写数字或符号 uid，重跑 provision 即可；不要手改 `10-config.conf`（下次 provision 会覆盖）。infer 的 UDS 不做鉴权；开启对外 HTTP 时同步在 `[infer.http]` 改监听地址与 token 文件路径。
+- **khala 写端点凭据**：在 `irisos.toml` 的 `[khala]` 写 `write_token_file = "~/.config/irisos/khala-write-token"` 后重跑 provision，会渲染 `IRIS_KHALA__WRITE_TOKEN_FILE` 并在文件不存在时生成随机 token（已有文件不覆盖；轮换：替换或删除后重跑 / 重启 `iris-khala.service`）。不配置则写端点不鉴权（向前兼容，启动警告）。
 - **`irish` 没有单元**：其配置由 `[irish]` 渲染到 `/etc/profile.d/60-iris-irish.sh`；新登录 shell 生效，或手动 `source` 该文件。
 - **不要**把密钥写进单元或生成的 drop-in（见 §6）；`irisos.toml` 里的 `provider.api_key` 只在本地测试 VM 脚本和 provision 加密凭证时使用。
 - 变量表见 [`docs/design/config.md`](../docs/design/config.md)。
 ## 6. 密钥注入与轮换
 
 原则：provider API key 只给 `iris-infer.service`；不进镜像、不进 `Environment=`、不进日志。
-infer 的本机 UDS 入口免鉴权（见 §4.1），客户端没有任何 token；可选的对外 HTTP 入口（默认关闭）另需要管理员放置的 Bearer token 文件，也不进镜像。
+infer 的本机 UDS 入口免鉴权（见 §4.1），客户端没有任何 token；可选的对外 HTTP 入口（默认关闭）另需要管理员放置的 Bearer token 文件，也不进镜像。可选的 khala 写端点 token 同样不进镜像、`Environment=` 或日志，只存在 0600/0400 文件里（见 §6.3）。
 
 密文位置：`/var/lib/iris/credstore/iris-infer-api-key`（`root:root`，`0600`；目录 `0700`）。放 `/var` 是因为 `bootc rollback` 不回滚 `/var`。
 
@@ -292,6 +296,15 @@ sudo systemctl restart iris-infer.service
 - 当前只有一个 credential `iris-infer-api-key`（本机 UDS 入口免鉴权，见 §4.1；对外 HTTP 默认关闭）。多个命名 provider 各自需要独立密钥的部署方案尚未实现（需要与 infer worker 对齐 credential 名称与配置字段）。
 - 不要把密钥放到 `SetCredential=`、`Environment=` 或镜像层。
 
+### 6.3 khala 写端点写凭据
+
+`khala` 的写端点（`<IRIS_KHALA__SOCKET>.write`）可选 Bearer 写凭据：在 `irisos.toml` 的 `[khala]` 里设 `write_token_file`（例如 `~/.config/irisos/khala-write-token`，可写 `~`）后渲染成 `IRIS_KHALA__WRITE_TOKEN_FILE`；文件必须是普通文件（拒绝符号链接/目录）、仅属主可读（0600 或 0400）、非空且不含空白/控制字符，`khala` 以主用户运行所以属主应是主用户。
+
+- `provision.sh` 在该文件不存在时用 `/dev/urandom` 生成随机 token（属主主用户、0600，不覆盖已有文件、不打印内容）；已有文件只修正属主/权限（`0400` 保留）；空文件或非普通文件只告警并计入失败，不自动替换。没有配置 `write_token_file` 就跳过。
+- token 不写进镜像、systemd 单元、drop-in、`irisos.toml` 或 `/etc/profile.d`。调用方（或管理员）读文件取得 token，放进 A2A 请求 metadata 的 `iris.mcp[].authorization`（`Bearer <写凭据>`）。
+- 轮换：替换或删除该文件（保持普通文件、0600/0400、属主主用户）后重跑 `provision.sh`（删除后会重新生成）并重启 `iris-khala.service`。
+- 不配置时写端点不鉴权（向前兼容），`khala serve` 启动打印警告；生产部署应配置，否则拿到读端点的图 id 就能改图。
+
 ## 7. 升级与回滚
 
 - `bootc upgrade` 默认下载并 staged，在关机时由 `ostree-finalize-staged.service` 应用；`--apply` 立即重启应用，`--download-only` 只下载，`--from-downloaded` 解锁已下载更新，`--check` 只查元数据。升级会原子更新 `/usr` 中的二进制与单元。
@@ -332,6 +345,7 @@ sudo systemctl restart iris-infer.service
 | break-glass | `ssh iris-admin@<主机>`（或控制台登录）、`sudo -i` | `iris-admin` 得到 bash；`sudo` 正常；`sudo -i` 进入 root 的登录 shell `/usr/bin/irish` |
 | su/sudo | `su - iris -c 'echo $SHELL'`、`sudo -i` | 走对应账户的 passwd shell：`iris` 与 `root` 为 `/usr/bin/irish`，`iris-admin` 为 `/bin/bash` |
 | 配置 | `systemctl cat iris-infer.service`、`systemctl --user cat iris-khala.service iris-skill.service iris-boxes.service` | 各单元里能看到自己的 `Environment=`（`IRIS_*__*`）与 irisos.toml 渲染的 `10-config.conf`；infer 的 `systemctl cat` 里看得到 `10-user-manager.conf`；没有 `/etc/iris/*.toml` 之类配置文件 |
+| khala 写凭据 | `systemctl --user cat iris-khala.service`、`ls -l <write_token_file>` | 配了 `[khala].write_token_file` 时 drop-in 有 `IRIS_KHALA__WRITE_TOKEN_FILE`，对应文件为普通文件、`-rw-------`（或 `-r--------`）且属主为主用户；没配时没有该变量（写端点不鉴权） |
 | 旧版文件已清 | `ls /etc/iris /etc/profile.d/iris-a2a.sh /var/lib/iris/credstore/iris-infer-client-iris` | 均不存在（重跑 provision 后）；`systemctl --user show iris-boxes.service -p Environment` 里有 `IRIS_BOXES__TENANTS` |
 
 说明：
@@ -372,7 +386,8 @@ sudo systemctl restart iris-infer.service
 ### `khala`
 
 - CLI：`khala serve`（单元里给出），读/写控制端点与节点作用域端点都提供 Streamable HTTP MCP（`/mcp`）。
-- 配置变量：`IRIS_KHALA__SOCKET`、`DB_DIR`、`SOCKET_DIR`、`NODE_SOCKET_DIR`、`RETRIES`、`A2A__SOCKET`（infer 的本机 UDS，默认 `/run/iris/sockets/infer.sock`）。khala 只走 UDS，没有 card_url/bearer 配置。
+- 配置变量：`IRIS_KHALA__SOCKET`、`DB_DIR`、`SOCKET_DIR`、`NODE_SOCKET_DIR`、`RETRIES`、`WRITE_TOKEN_FILE`（可选的写端点凭据文件路径）、`A2A__SOCKET`（infer 的本机 UDS，默认 `/run/iris/sockets/infer.sock`）。khala 只走 UDS，没有 card_url/bearer 配置。
+- 写端点 `<socket>.write`：配置了 `IRIS_KHALA__WRITE_TOKEN_FILE` 就要求每个请求带 `Authorization: Bearer <写凭据>`（缺失或不对返回 401，常量时间比较；文件不可读/为空/权限过宽会让 `khala serve` 启动失败）；没配则不鉴权并在启动时打印警告。token 文件由 `provision.sh` 在缺失时生成（主用户 0600，不覆盖、不打印）。
 - 套接字权限固定：控制端点 `0660`，节点目录 `2710`、节点套接字 `0660`；没有 mode/group 配置项。
 
 ### `boxes`
@@ -421,7 +436,8 @@ sudo systemctl restart iris-infer.service
 
 - 配置来源：仓库根 `irisos.toml`（gitignore）由 `irisos/render-config.py` 校验并渲染为 `/etc/systemd/.../10-config.conf` 与 `/etc/profile.d/60-iris-irish.sh`；镜像里烘焙的是剥离 `api_key` 的副本；没有内核启动参数。渲染器校验租户 id（ASCII 字母数字、`_`、`-`，首字符字母数字，拒 `.`/`/`/空白）、uid 范围（0..=4294967295）、命名 provider 名字（`[a-z0-9_-]+`，无 `__`）、拒绝 `providers.*.api_key` 与 `default_mcp`/卡片 `mcp` 的 `authorization`/`headers`（或 stdio 字段，且需 `url` 或 `socket`）；省略 `[boxes.tenants]` 时注入默认租户；空环境变量时删除对应 drop-in/profile。
 - 单元变量对表（本次重跑）：单元与 drop-in 里的 `IRIS_*__*` 以 `docs/design/config.md` 为变量表；infer 的本机 UDS 入口免鉴权，对外 HTTP 入口默认关闭（`IRIS_INFER__HTTP__LISTEN` 为空），不再有 `CLIENTS`/`MCP_COMMANDS`/`MCP_URLS`/`TASK_MCP_COMMANDS` 这类调用方侧配置；各模块不再有 `SOCKET_MODE`/`SOCKET_GROUP`/`NODE_SOCKET_MODE`/`NODE_SOCKET_GROUP` 这类可调项。
-- shell（本次重跑）：`bash -n irisos/provision.sh`、`bash -n irisos/vm-verify/{stage,launch,run}.sh` 与 `bash -n .agents/skills/irisos-build/scripts/build.sh` 通过。渲染器、部署文件与验证机脚本静态检查见 `python3 -m unittest discover -s irisos/tests -v`（39 项：`test_render_config.py` 22 项 + `test_deploy_files.py` 7 项 + `test_vm_verify.py` 10 项）。
+- shell（本次重跑）：`bash -n irisos/provision.sh`、`bash -n irisos/vm-verify/{stage,launch,run}.sh` 与 `bash -n .agents/skills/irisos-build/scripts/build.sh` 通过。渲染器、部署文件与验证机脚本静态检查见 `python3 -m unittest discover -s irisos/tests -v`（48 项：`test_render_config.py` 26 项 + `test_deploy_files.py` 8 项 + `test_vm_verify.py` 10 项 + `test_bootc_verify.py` 4 项）。
+- khala 写凭据（本次重跑）：`render-config.py` 把 `[khala].write_token_file` 渲染成 `IRIS_KHALA__WRITE_TOKEN_FILE`（空值/纯空白直接省略，非字符串或含控制字符报错；测试覆盖）；`irisos.example.toml` 只有注释化示例，`iris-khala.service` 与 `Containerfile` 不含写凭据变量/值；`provision.sh` 从已安装的 `/etc/irisos/irisos.toml` 读路径（不解析 drop-in），缺失时用 `/dev/urandom` 生成随机 token（主用户 0600，`mv -n` 不覆盖，不打印），已存在时只修正属主/权限；`bash -n` 通过，实机未跑。
 - 自带沙箱镜像（§3.4）：`render-config.py` 把 `[boxes].image_archive` 渲染成 `IRIS_BOXES__IMAGE_ARCHIVE`（测试覆盖，`--check` 对 `irisos.example.toml` 通过）；`Containerfile`、`iris-boxes.service`、`build.sh`、`vm-verify/{stage,run}.sh` 的关键字串由测试钉住。归档实体已在本机实测（`skopeo copy` 产出 docker-archive,~127 MiB，`RepoTags` 为 `quay.io/fedora/fedora-minimal:42`，在临时 rootless podman 存储里 `podman load` 后 `podman image exists quay.io/fedora/fedora-minimal:42` 成立）；`podman build` 把归档烤进镜像与 bootc 主机上第一次导入未重跑。
 - systemd unit：四单元里的 JSON（`IRIS_INFER__AGENTS`）与渲染出的 `10-config.conf` 由渲染器测试覆盖；`iris-khala.service` 补上了 `IRIS_KHALA__SOCKET` 默认值；`iris-infer.service` 去掉未使用的 `RuntimeDirectory=` 并补充加固项。
 - sysusers（本次重跑）：在临时 root 中用 `systemd-sysusers --root=<temp>` 应用 `irisos/sysusers/iris.conf`，退出码 0，创建 `iris-services` 组（验证环境 GID 999）与 `iris-infer` 用户/组（UID/GID 998，home `/var/lib/iris-infer`，`iris-services` 成员包含 `iris-infer`）。

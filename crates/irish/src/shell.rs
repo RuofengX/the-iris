@@ -61,6 +61,23 @@ async fn build_with(
     read_commands_from_stdin: bool,
     stdin: Option<std::fs::File>,
 ) -> Result<Shell, brush_core::Error> {
+    build_inner(settings, read_commands_from_stdin, stdin, false).await
+}
+
+/// 同 [`build`]，但跳过 profile/rc 与历史文件读取。
+///
+/// 测试用：交互循环测试不该被宿主的 `.bashrc` 或 `/etc/bash.bashrc` 影响。
+#[cfg(test)]
+pub(crate) async fn build_isolated(settings: Settings) -> Result<Shell, brush_core::Error> {
+    build_inner(settings, false, None, true).await
+}
+
+async fn build_inner(
+    settings: Settings,
+    read_commands_from_stdin: bool,
+    stdin: Option<std::fs::File>,
+    skip_startup: bool,
+) -> Result<Shell, brush_core::Error> {
     let fds: HashMap<_, _> = stdin
         .into_iter()
         .map(|file| {
@@ -70,6 +87,16 @@ async fn build_with(
             )
         })
         .collect();
+    let profile = if skip_startup {
+        brush_core::ProfileLoadBehavior::Skip
+    } else {
+        brush_core::ProfileLoadBehavior::LoadDefault
+    };
+    let rc = if skip_startup {
+        brush_core::RcLoadBehavior::Skip
+    } else {
+        brush_core::RcLoadBehavior::LoadDefault
+    };
     let mut builder = Shell::builder()
         .default_builtins(BuiltinSet::BashMode)
         .login(settings.login)
@@ -81,6 +108,8 @@ async fn build_with(
         // 嵌入的交互 shell：命令 future 被丢弃（例如本机 MCP 取消）时结束直接
         // 子进程，不让它继续占着输出管道。
         .kill_external_commands_on_drop(true)
+        .profile(profile)
+        .rc(rc)
         .fds(fds);
     // brush 自己的默认 PS1 带版本号（`\v`），跟 bash 不一样；环境里没给 PS1 时
     // 用 bash 的默认提示符 `[\u@\h \W]\$ `。profile/rc 里写的 PS1 在之后加载，

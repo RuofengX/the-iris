@@ -11,9 +11,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ::a2a::{
-    A2AError, AgentCapabilities, AgentCard, AgentInterface, Artifact, Part, StreamResponse,
-    TRANSPORT_PROTOCOL_JSONRPC, Task, TaskArtifactUpdateEvent, TaskState, TaskStatus,
-    TaskStatusUpdateEvent,
+    A2AError, AgentCapabilities, AgentCard, AgentInterface, Artifact, Message, Part, Role,
+    StreamResponse, TRANSPORT_PROTOCOL_JSONRPC, Task, TaskArtifactUpdateEvent, TaskState,
+    TaskStatus, TaskStatusUpdateEvent,
 };
 use a2a_server::agent_card::agent_card_router;
 use a2a_server::jsonrpc::jsonrpc_router;
@@ -125,10 +125,39 @@ impl AgentExecutor for FakeExecutor {
                 .map(|value| serde_json::from_value(value).expect("iris.mcp 应是 McpConfig 列表"))
                 .unwrap_or_default();
             *state.mcp.lock().unwrap() = Some(configs.clone());
-            let config = configs
-                .iter()
-                .find(|config| config.name == "irish")
-                .expect("请求应带 irish 本机 MCP");
+            let Some(config) = configs.iter().find(|config| config.name == "irish") else {
+                // 单冒号（沙盒）请求：不调本机工具，直接回进度、思考与最终回答。
+                let _ = sender.send(Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
+                    task_id: task_id.clone(),
+                    context_id: context_id.clone(),
+                    status: TaskStatus {
+                        state: TaskState::Working,
+                        message: Some(Message::new(Role::Agent, vec![Part::text("正在跑")])),
+                        timestamp: None,
+                    },
+                    metadata: None,
+                })));
+                let _ = sender.send(Ok(StreamResponse::ArtifactUpdate(
+                    TaskArtifactUpdateEvent {
+                        task_id: task_id.clone(),
+                        context_id: context_id.clone(),
+                        artifact: Artifact {
+                            artifact_id: core::protocol::ARTIFACT_REASONING.into(),
+                            name: None,
+                            description: None,
+                            parts: vec![Part::text("先想一下")],
+                            metadata: None,
+                            extensions: None,
+                        },
+                        append: Some(false),
+                        last_chunk: Some(true),
+                        metadata: None,
+                    },
+                )));
+                let _ = sender.send(Ok(artifact_event(&task_id, &context_id, "沙盒最终回答")));
+                let _ = sender.send(Ok(completed_event(&task_id, &context_id)));
+                return;
+            };
             let socket = config.socket.clone().expect("本机 MCP 应有套接字路径");
             let url = config.url.clone().expect("本机 MCP 应有 URL");
             let transport = StreamableHttpClientTransport::with_client(
@@ -412,4 +441,64 @@ async fn 本机_p_模式的标准输出只有最终回答() {
         tool_output.contains("本机命令输出标记"),
         "工具结果：{tool_output}"
     );
+}
+
+/// 单冒号 `-p`：标准输出只有最终回答，思考与进度不混进去，且请求带 boxes MCP。
+#[tokio::test(flavor = "multi_thread")]
+async fn 单冒号_p_的标准输出只有最终回答() {
+    let dir = TempDir::new("ask-sandbox");
+    let infer = start_fake_infer(&dir.0).await;
+    let home = dir.0.join("home");
+    std::fs::create_dir_all(&home).expect("建家目录");
+    let boxes = dir.0.join("boxes.sock");
+    std::fs::write(&boxes, b"").expect("建占位 boxes 套接字");
+
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_irish"))
+        .args(["-p", "看下磁盘"])
+        .current_dir(&home)
+        .env_clear()
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join("cfg"))
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("USER", "irish-test")
+        .env("TERM", "dumb")
+        .env(
+            "IRIS_IRISH__A2A__SOCKET",
+            infer.socket.display().to_string(),
+        )
+        .env("IRIS_IRISH__BOXES__SOCKET", boxes.display().to_string())
+        .env("IRIS_IRISH__BOXES__TENANT", "iris")
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .expect("启动 irish 失败");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
+    assert_eq!(
+        stdout.trim(),
+        "沙盒最终回答",
+        "stdout 只应有最终回答: {stdout:?}"
+    );
+    assert!(
+        !stdout.contains("先想一下"),
+        "思考不该写 stdout: {stdout:?}"
+    );
+    assert!(!stdout.contains("正在跑"), "进度不该写 stdout: {stdout:?}");
+
+    let seen = infer
+        .state
+        .mcp
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+        .expect("假 infer 应收到 iris.mcp");
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].name, "boxes");
+    assert_eq!(
+        seen[0].url.as_deref(),
+        Some("http://localhost/tenants/iris/mcp")
+    );
+    let expected = boxes.to_string_lossy().into_owned();
+    assert_eq!(seen[0].socket.as_deref(), Some(expected.as_str()));
 }

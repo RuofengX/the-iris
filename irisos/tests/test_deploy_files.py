@@ -121,6 +121,34 @@ class DeployFilesTests(unittest.TestCase):
             'image_archive = "/usr/share/iris/boxes/sandbox-image.tar"', example
         )
 
+    def test_khala_写凭据不写死进单元镜像示例(self) -> None:
+        unit = read(IRISOS / "systemd/user/iris-khala.service")
+        # 单元里没有启用写凭据的 Environment 行（留空等于不启用）。
+        self.assertFalse(
+            any("IRIS_KHALA__WRITE_TOKEN_FILE" in line for line in directives(unit))
+        )
+        self.assertIn("write_token_file", unit)
+        # 镜像里没有任何写凭据路径/值。
+        containerfile = read(IRISOS / "Containerfile")
+        self.assertNotIn("WRITE_TOKEN_FILE", containerfile)
+        self.assertNotIn("write_token_file", containerfile)
+        # 示例只写注释化的路径，不写 token 值。
+        example = read(ROOT / "irisos.example.toml")
+        self.assertIn("# write_token_file = ", example)
+        self.assertFalse(
+            any("write_token_file" in line for line in directives(example))
+        )
+        # provision 从 irisos.toml 读路径；缺失时用随机数生成 0600 token，
+        # 不覆盖已有文件、不打印 token 值。
+        provision = read(IRISOS / "provision.sh")
+        self.assertIn("ensure_khala_write_token", provision)
+        self.assertIn("write_token_file", provision)
+        self.assertIn("/dev/urandom", provision)
+        self.assertIn("chmod 0600", provision)
+        self.assertIn("mv -n", provision)
+        self.assertIn("unset token", provision)
+        self.assertNotIn('echo "$token"', provision)
+
     def test_flake_代理与工具(self) -> None:
         text = read(ROOT / "flake.nix")
         self.assertNotIn("export http_proxy=http://127.0.0.1:7890", text)

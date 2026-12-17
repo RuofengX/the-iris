@@ -38,7 +38,11 @@ uid 列表里可以写数字，也可以写符号 "root"/"primary"/"breakglass"/
 - `infer.default_mcp` 与卡片 `mcp` 里的 `authorization`/`headers` 直接报错（见 --strip-secrets）；
   其余字段严格对齐 crates/core 的 `McpConfig`（`deny_unknown_fields`）：未知字段、
   `transport` 不是 `"http"`、`prefix_tools` 不是布尔、`timeout_secs` 不是非负整数或 null、
-  `url`/`socket`/`name` 不是字符串都报错。
+  `url`/`socket`/`name` 不是字符串都报错；
+- `[khala].write_token_file` 是写端点写凭据的文件路径（字符串，可写 `~`，由 khala 自己
+  展开）：非空时渲染成 `IRIS_KHALA__WRITE_TOKEN_FILE`；空串或纯空白等于不启用写凭据，
+  直接省略该变量（沿用单元默认，不写空行）；非字符串或含控制字符报错。token 本身
+  永远不写进 irisos.toml、drop-in 或镜像，这里只渲染文件路径。
 """
 
 from __future__ import annotations
@@ -206,6 +210,7 @@ KHALA_KEYS = {
     "node_socket_dir": "NODE_SOCKET_DIR",
     "socket_dir": "SOCKET_DIR",
     "retries": "RETRIES",
+    "write_token_file": "WRITE_TOKEN_FILE",
 }
 KHALA_SPECIAL = {"a2a"}
 
@@ -439,8 +444,22 @@ def render_env(data, uid_map, primary_user):
         khala = _expect_table(data["khala"], "khala")
         _check_unknown(khala, set(KHALA_KEYS) | KHALA_SPECIAL, "khala")
         for key, env_key in KHALA_KEYS.items():
-            if key in khala:
-                envs["khala"][f"IRIS_KHALA__{env_key}"] = khala[key]
+            if key not in khala:
+                continue
+            value = khala[key]
+            if key == "write_token_file":
+                # 写凭据文件路径：khala 只接受字符串路径（~ 由 khala 展开）。
+                # 空值等于不启用写端点鉴权：省略该变量，沿用单元默认（不写空行）。
+                if not isinstance(value, str):
+                    raise ConfigError(
+                        "khala.write_token_file 必须是字符串路径，"
+                        f"实际是 {type(value).__name__}"
+                    )
+                if not value.strip():
+                    continue
+                if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+                    raise ConfigError("khala.write_token_file 不能含控制字符")
+            envs["khala"][f"IRIS_KHALA__{env_key}"] = value
         if "a2a" in khala:
             a2a = _expect_table(khala["a2a"], "khala.a2a")
             _check_unknown(a2a, {"socket"}, "khala.a2a")

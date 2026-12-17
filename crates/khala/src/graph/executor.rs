@@ -239,6 +239,51 @@ impl Executor {
         Ok(applied)
     }
 
+    /// 顺序执行一批写操作（例如方法模板展开），整批只落盘一次。
+    ///
+    /// 第一条操作的 `rev` 必须等于图当前版本；后续每条使用上一条返回的
+    /// `rev`。任一操作失败时内存图回滚到批次开始前，不带半截展开。
+    /// 空批次不产生日志也不推进 `rev`，但仍校验 `rev` 与图状态。
+    pub async fn write_batch(
+        &mut self,
+        actor: &Actor,
+        rev: u64,
+        ops: Vec<WriteOp>,
+    ) -> Result<Applied, GraphError> {
+        if rev != self.graph.rev {
+            return Err(GraphError::RevConflict {
+                expected: rev,
+                actual: self.graph.rev,
+            });
+        }
+        if self.graph.status == crate::graph::GraphStatus::Finished {
+            return Err(GraphError::AlreadyFinished);
+        }
+        if ops.is_empty() {
+            return Ok(Applied {
+                rev: self.graph.rev,
+                id: None,
+            });
+        }
+        let before = self.graph.clone();
+        let mut current_rev = rev;
+        let mut last = Applied { rev, id: None };
+        for op in ops {
+            match self.graph.apply(actor, current_rev, op) {
+                Ok(applied) => {
+                    current_rev = applied.rev;
+                    last = applied;
+                }
+                Err(error) => {
+                    self.graph = before;
+                    return Err(error);
+                }
+            }
+        }
+        self.save_or_rollback(before).await?;
+        Ok(last)
+    }
+
     /// 非阻塞地启动前沿的整批节点。
     pub(crate) async fn start_frontier(
         &mut self,

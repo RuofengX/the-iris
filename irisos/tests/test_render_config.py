@@ -72,6 +72,62 @@ class RenderConfigTests(unittest.TestCase):
                 if path.is_file():
                     self.assertNotIn("sk-请替换", path.read_text())
 
+    def test_khala_write_token_file_渲染与空值清理(self) -> None:
+        envs = RENDER.render_env(
+            {"khala": {"write_token_file": "~/.config/irisos/khala-write-token"}},
+            self.uids,
+            "iris",
+        )
+        self.assertEqual(
+            envs["khala"]["IRIS_KHALA__WRITE_TOKEN_FILE"],
+            "~/.config/irisos/khala-write-token",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            RENDER.render_to_root(
+                {
+                    "khala": {
+                        "socket": "/run/iris/sockets/khala.sock",
+                        "write_token_file": "/var/lib/iris/khala-write-token",
+                    }
+                },
+                self.uids,
+                "iris",
+                root,
+                "irisos.toml",
+            )
+            conf = (root / RENDER.DROPINS["khala"]).read_text(encoding="utf-8")
+            self.assertIn(
+                "IRIS_KHALA__WRITE_TOKEN_FILE=/var/lib/iris/khala-write-token", conf
+            )
+            # 空值（含纯空白）等于不启用写凭据：省略该变量，不写空行。
+            RENDER.render_to_root(
+                {
+                    "khala": {
+                        "socket": "/run/iris/sockets/khala.sock",
+                        "write_token_file": "   ",
+                    }
+                },
+                self.uids,
+                "iris",
+                root,
+                "irisos.toml",
+            )
+            conf = (root / RENDER.DROPINS["khala"]).read_text(encoding="utf-8")
+            self.assertIn("IRIS_KHALA__SOCKET=/run/iris/sockets/khala.sock", conf)
+            self.assertNotIn("IRIS_KHALA__WRITE_TOKEN_FILE", conf)
+            # 只有空的 write_token_file 时整个 khala drop-in 被清掉。
+            RENDER.render_to_root(
+                {"khala": {"write_token_file": ""}}, self.uids, "iris", root, "irisos.toml"
+            )
+            self.assertFalse((root / RENDER.DROPINS["khala"]).exists())
+        for bad in (123, True, "/tmp/bad\npath"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(RENDER.ConfigError):
+                    RENDER.render_env(
+                        {"khala": {"write_token_file": bad}}, self.uids, "iris"
+                    )
+
     def test_boxes_image_archive_渲染(self) -> None:
         envs = RENDER.render_env(
             {

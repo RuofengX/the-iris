@@ -16,7 +16,7 @@ use crate::config::KhalaConfig;
 use crate::graph::{
     Actor, Agent, AttemptBinder, Graph, Node, NodeDispatcher, NodeStatus, Role, WriteOp,
 };
-use crate::store::Stores;
+use crate::store::{Method, Stores};
 use crate::util::secret_graph_id;
 
 use super::a2a::A2aDispatcher;
@@ -153,6 +153,7 @@ impl App {
     /// 新建一张图：生成秘密图 id、默认 planner 智能体与 goal 节点，落 SQLite 并启会话。
     ///
     /// 图 id 由 OS 随机数生成，不由调用方指定，不可枚举；凭图 id 即能通过写端点编辑。
+    /// 只记录方法绑定，不展开模板（展开走 [`App::create_graph_with_method`]）。
     pub async fn create_graph(
         &self,
         goal: &str,
@@ -161,6 +162,48 @@ impl App {
         method_id: &str,
         method_version: &str,
     ) -> Result<Graph, OpError> {
+        let mut graph = self.new_base_graph(goal, criteria, card_url).await?;
+        graph.method_id = method_id.to_string();
+        graph.method_version = method_version.to_string();
+        self.persist_new_graph(graph).await
+    }
+
+    /// 新建一张图并按方法模板展开成节点与依赖，整张图一次保存。
+    pub async fn create_graph_with_method(
+        &self,
+        goal: &str,
+        criteria: &str,
+        card_url: &str,
+        method: &Method,
+    ) -> Result<Graph, OpError> {
+        let mut graph = self.new_base_graph(goal, criteria, card_url).await?;
+        let system = Actor::system();
+        let rev = graph.rev;
+        graph
+            .apply(
+                &system,
+                rev,
+                WriteOp::SetMethod {
+                    method_id: method.id.clone(),
+                    method_version: method.version.clone(),
+                },
+            )
+            .map_err(OpError::from)?;
+        let plan = super::expand::plan(&graph, method)?;
+        for op in plan.ops {
+            let rev = graph.rev;
+            graph.apply(&system, rev, op).map_err(OpError::from)?;
+        }
+        self.persist_new_graph(graph).await
+    }
+
+    /// 建一张带默认 planner 智能体与 goal 节点的图（尚未落盘）。
+    async fn new_base_graph(
+        &self,
+        goal: &str,
+        criteria: &str,
+        card_url: &str,
+    ) -> Result<Graph, OpError> {
         let mut id = secret_graph_id();
         while self.registry.contains(&id) || self.stores.graphs.load(&id).await?.is_some() {
             id = secret_graph_id();
@@ -168,8 +211,6 @@ impl App {
 
         let system = Actor::system();
         let mut graph = Graph::new(id.clone(), goal, criteria);
-        graph.method_id = method_id.to_string();
-        graph.method_version = method_version.to_string();
         let rev = graph.rev;
         graph
             .apply(
@@ -207,7 +248,11 @@ impl App {
                 },
             )
             .map_err(OpError::from)?;
+        Ok(graph)
+    }
 
+    /// 落盘并启动会话。
+    async fn persist_new_graph(&self, graph: Graph) -> Result<Graph, OpError> {
         self.stores
             .graphs
             .save(&graph)

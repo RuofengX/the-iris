@@ -24,7 +24,7 @@ pub use experience::{
     Experience, ExperienceInput, ExperienceLink, ExperienceQuery, ExperienceStore, Scope,
     Verification,
 };
-pub use graph::GraphStore;
+pub use graph::{GraphStore, ReplayRecord};
 pub use method::{
     Method, MethodEdge, MethodInput, MethodNode, MethodQuery, MethodStatus, MethodStore,
 };

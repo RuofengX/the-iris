@@ -486,8 +486,8 @@ impl<F: FnMut(Update)> Emitter<'_, F> {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::path::PathBuf;
+pub(crate) mod tests {
+    use std::path::{Path, PathBuf};
     use std::sync::Mutex as StdMutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
@@ -502,6 +502,13 @@ mod tests {
         AgentExecutor, DefaultRequestHandler, ExecutorContext, InMemoryTaskStore, StaticAgentCard,
     };
     use futures::stream::BoxStream;
+    use rmcp::ServiceExt;
+    use rmcp::model::{
+        CallToolRequestParams, ClientCapabilities, ClientConfig, ContentBlock, Implementation,
+    };
+    use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+    use rmcp::transport::{StreamableHttpClientTransport, UnixSocketHttpClient};
+    use serde_json::json;
     use tokio::sync::{Notify, mpsc, watch};
     use tokio::task::JoinHandle;
 
@@ -511,22 +518,26 @@ mod tests {
     type Received = Vec<(Option<String>, Option<String>, String)>;
 
     /// 服务端记下的东西：收到的 CancelTask、收到的消息、上下文与任务 id。
-    struct MockState {
-        cancel_calls: AtomicUsize,
-        started: Notify,
-        cancelled: watch::Sender<bool>,
-        received: StdMutex<Received>,
-        message_metadata: StdMutex<Vec<Option<HashMap<String, serde_json::Value>>>>,
-        request_metadata: StdMutex<Vec<Option<HashMap<String, serde_json::Value>>>>,
+    ///
+    /// 交互循环测试也复用这套假 infer（见 `crate::interactive::tests`）。
+    pub(crate) struct MockState {
+        pub(crate) cancel_calls: AtomicUsize,
+        pub(crate) started: Notify,
+        pub(crate) cancelled: watch::Sender<bool>,
+        pub(crate) received: StdMutex<Received>,
+        pub(crate) message_metadata: StdMutex<Vec<Option<HashMap<String, serde_json::Value>>>>,
+        pub(crate) request_metadata: StdMutex<Vec<Option<HashMap<String, serde_json::Value>>>>,
+        /// 假模型经 `iris.mcp` 调 `shell` 工具拿到的输出。
+        pub(crate) tool_outputs: StdMutex<Vec<String>>,
     }
 
     #[derive(Clone)]
-    struct MockExecutor {
+    pub(crate) struct MockExecutor {
         state: Arc<MockState>,
     }
 
     impl MockExecutor {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let (cancelled, _receiver) = watch::channel(false);
             Self {
                 state: Arc::new(MockState {
@@ -536,6 +547,7 @@ mod tests {
                     received: StdMutex::new(Vec::new()),
                     message_metadata: StdMutex::new(Vec::new()),
                     request_metadata: StdMutex::new(Vec::new()),
+                    tool_outputs: StdMutex::new(Vec::new()),
                 }),
             }
         }
@@ -654,6 +666,13 @@ mod tests {
                 .is_some();
             let task_id = ctx.task_id;
             let context_id = ctx.context_id;
+            let mcp_configs: Vec<core::tool::McpConfig> = ctx
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get(core::protocol::META_MCP))
+                .cloned()
+                .map(|value| serde_json::from_value(value).expect("iris.mcp 应是 McpConfig 列表"))
+                .unwrap_or_default();
             state.message_metadata.lock().unwrap().push(
                 ctx.message
                     .as_ref()
@@ -794,6 +813,64 @@ mod tests {
                     return;
                 }
 
+                if text.contains("调本机工具") {
+                    // 交互循环测试用：像真 infer 一样经请求里的 `iris.mcp` 调
+                    // irish 本机 shell 工具，把结果记下来再回答案。
+                    let config = mcp_configs
+                        .iter()
+                        .find(|config| config.name == "irish")
+                        .expect("请求应带 irish 本机 MCP");
+                    let socket = config.socket.clone().expect("本机 MCP 应有套接字路径");
+                    let url = config.url.clone().expect("本机 MCP 应有 URL");
+                    let command = if text.contains("切目录") {
+                        "cd /tmp"
+                    } else {
+                        "printf 本机输出-%s 标记"
+                    };
+                    let transport = StreamableHttpClientTransport::with_client(
+                        UnixSocketHttpClient::new(&socket, &url),
+                        StreamableHttpClientTransportConfig::with_uri(url.as_str()),
+                    );
+                    let client = ClientConfig::new(
+                        ClientCapabilities::default(),
+                        Implementation::new("fake-infer", "0.1.0"),
+                    );
+                    let client = client
+                        .serve(transport)
+                        .await
+                        .expect("连 irish 本机 MCP 失败");
+                    let arguments = json!({"command": command});
+                    let result = client
+                        .peer()
+                        .call_tool(
+                            CallToolRequestParams::new("shell".to_string())
+                                .with_arguments(arguments.as_object().cloned().unwrap_or_default()),
+                        )
+                        .await
+                        .expect("调用 shell 工具失败");
+                    let output = result
+                        .content
+                        .first()
+                        .and_then(ContentBlock::as_text)
+                        .map(|text| text.text.clone())
+                        .unwrap_or_default();
+                    state.tool_outputs.lock().unwrap().push(output);
+                    let _ = client.cancel().await;
+                    let _ = sender.send(Ok(artifact_event(
+                        &task_id,
+                        &context_id,
+                        "本机工具完成。",
+                        false,
+                    )));
+                    let _ = sender.send(Ok(status_event(
+                        &task_id,
+                        &context_id,
+                        TaskState::Completed,
+                        None,
+                    )));
+                    return;
+                }
+
                 if continued {
                     let _ =
                         sender.send(Ok(artifact_event(&task_id, &context_id, "续接完成", false)));
@@ -849,19 +926,15 @@ mod tests {
         }
     }
 
-    /// 启动一个真实的 a2a-server-lf 服务（本机 UDS），返回套接字路径与可观测状态。
-    async fn spawn_server(
+    /// 在 `dir` 下启动一个真实的 a2a-server-lf 服务（本机 UDS），返回套接字
+    /// 路径与可观测状态。
+    ///
+    /// 交互循环测试也复用这个夹具（见 `crate::interactive::tests`）。
+    pub(crate) async fn spawn_uds_server_in(
+        dir: &Path,
         executor: MockExecutor,
         streaming: bool,
-    ) -> (String, Arc<MockState>, JoinHandle<()>) {
-        let dir = PathBuf::from("/tmp").join(format!(
-            "irish-uds-{}-{:?}-{}",
-            std::process::id(),
-            std::thread::current().id(),
-            NEXT_TEST.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+    ) -> (PathBuf, Arc<MockState>, JoinHandle<()>) {
         let path = dir.join("infer.sock");
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         let base = "http://localhost";
@@ -875,11 +948,24 @@ mod tests {
         let handle = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        (
-            path.to_string_lossy().into_owned(),
-            Arc::clone(&executor.state),
-            handle,
-        )
+        (path, Arc::clone(&executor.state), handle)
+    }
+
+    /// 启动一个真实的 a2a-server-lf 服务（本机 UDS），返回套接字路径与可观测状态。
+    async fn spawn_server(
+        executor: MockExecutor,
+        streaming: bool,
+    ) -> (String, Arc<MockState>, JoinHandle<()>) {
+        let dir = PathBuf::from("/tmp").join(format!(
+            "irish-uds-{}-{:?}-{}",
+            std::process::id(),
+            std::thread::current().id(),
+            NEXT_TEST.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (path, state, handle) = spawn_uds_server_in(&dir, executor, streaming).await;
+        (path.to_string_lossy().into_owned(), state, handle)
     }
 
     static NEXT_TEST: AtomicUsize = AtomicUsize::new(0);

@@ -6,11 +6,11 @@ khala 是 the-iris 项目里的可查询推理图库：一张图包含目标、�
 
 | 端点 | 作用 | 谁能用 |
 | --- | --- | --- |
-| 读端点 | 查询图、节点、经验与方法 | 给只读客户端 |
-| 写端点 | 图编辑、运行控制、经验与方法写入 | 凭秘密图 id（持有即能写） |
+| 读端点 | 查询图、节点、经验与方法、回放记录 | 给只读客户端 |
+| 写端点 | 图编辑、运行控制、经验与方法写入、回放导出 | 秘密图 id + 写凭据（配置 `IRIS_KHALA__WRITE_TOKEN_FILE` 时） |
 | 节点作用域端点 | 每次节点尝试一个，只注册 `submit`/`fail`/`cancel` | 本次尝试的凭据（token） |
 
-**读端点列出的图 id 就是写凭据：能访问读端点等于能写图。** 不要把读端点或图 id 分享给不应修改图的人（细则见「图 id 是写凭据（读即写）」）。
+写端点的边界：配置了 `IRIS_KHALA__WRITE_TOKEN_FILE` 时，写端点要求 `Authorization: Bearer <写凭据>`，读端点没有写工具也没有写凭据，所以只读端点不能写、改或完成图；读端点列出的图 id 也不再是写凭据。**没配置写凭据时**（向前兼容的旧行为）写端点不鉴权并在启动时打印警告，此时能访问端点就等于能写图，生产部署应配置写凭据。细则见「写凭据、图 id 与读即写边界」。
 
 工作区是一个 Cargo 工作区，分六个 crate：`core`（公用抽象与模型构造）、`infer`（A2A 推理服务）、`irish`（brush 交互 shell）、`khala`（本指南）、`skill`（技能库 MCP 服务）、`boxes`（rootless Podman 沙盒 MCP 服务）。六个 crate 都依赖 `core`（公用抽象、配置加载与安全文件操作）；`irish` 与 `khala` 互不依赖。
 
@@ -83,6 +83,7 @@ JSON 文本）。没有配置文件，没有 `--config`，也不读内核命令�
 | --- | --- |
 | `IRIS_KHALA__SOCKET` | 控制端点（读）套接字路径，`~` 展开成家目录；写端点是它加 `.write`。 |
 | `IRIS_KHALA__DB_DIR` | 三个独立 SQLite 库所在目录：`graphs.db`、`experiences.db`、`methods.db`。 |
+| `IRIS_KHALA__WRITE_TOKEN_FILE` | 可选：写凭据文件路径（普通文件，仅属主可读 0600 或 0400，`~` 展开）。配置后写端点要求 `Authorization: Bearer <写凭据>`；token 不进环境变量、日志或镜像，配置了但读不到/为空/权限过宽会让 `khala serve` 启动失败；留空保持旧行为并在 stderr 打印警告。 |
 | `IRIS_KHALA__SOCKET_DIR` | 可选；非空时替换控制端点套接字目录，文件名仍取 `SOCKET` 的文件名。 |
 | `IRIS_KHALA__NODE_SOCKET_DIR` | 节点作用域套接字目录；留空用 `<db_dir>/node-sockets`。 |
 | `IRIS_KHALA__RETRIES` | 节点失败后的重试次数，默认 `0`（不自动重试），总尝试次数为 `retries + 1`。每次尝试是新的 A2A 任务。 |
@@ -123,6 +124,7 @@ IRIS_KHALA__RETRIES=1
 IRIS_KHALA__DB_DIR=/var/lib/iris-khala
 IRIS_KHALA__SOCKET_DIR=/run/iris/sockets
 IRIS_KHALA__NODE_SOCKET_DIR=/run/iris/sockets/khala-nodes
+IRIS_KHALA__WRITE_TOKEN_FILE=/run/iris/secrets/khala-write-token
 IRIS_KHALA__A2A__SOCKET=/run/iris/sockets/infer.sock
 ```
 
@@ -150,7 +152,7 @@ metadata 里带上类似：
 ```json
 "iris.mcp": [
   {"name": "khala", "url": "http://localhost/mcp", "socket": "/run/iris/sockets/khala.sock", "prefix_tools": true},
-  {"name": "khala-write", "url": "http://localhost/mcp", "socket": "/run/iris/sockets/khala.sock.write", "prefix_tools": true}
+  {"name": "khala-write", "url": "http://localhost/mcp", "socket": "/run/iris/sockets/khala.sock.write", "prefix_tools": true, "authorization": "Bearer <写凭据>"}
 ]
 ```
 
@@ -161,7 +163,8 @@ metadata 里带上类似：
   也可用 `IRIS_INFER__DEFAULT_MCP` 让所有智能体默认加载它。
 - `khala serve` 要先启动；连不上 khala 套接字时该请求的推理会报错。
 - `prefix_tools = true` 时模型看到的工具名带 `<服务器名>__` 前缀（例如 `khala__list_graphs`、`khala-write__create_graph`）；写端点工具和读端点工具同名不同端点，用两个名字区分较清楚。
-- 读端点会列出图 id，而图 id 在写端点是编辑凭据：**不要把读端点给不该改图的模型或人**（见「图 id 是写凭据」）。
+- `khala-write` 配置了写凭据时，请求 metadata 的 `iris.mcp` 要带 `authorization`（就是 `McpConfig` 的 `Authorization` 头值，例如 `Bearer <写凭据>`）；`IRIS_INFER__DEFAULT_MCP` 与卡片 `mcp` 会烤进镜像与 drop-in，渲染器拒绝字面凭据，所以写凭据只能按请求提供或由调用方另管。
+- 没配置写凭据时写端点不鉴权；此时读端点会列出图 id，**不要把读端点给不该改图的模型或人**（见「写凭据、图 id 与读即写边界」）。
 - 节点作用域端点由 khala 按每次节点尝试生成，通过 A2A 请求 metadata 的 `iris.mcp` 以 HTTP MCP 形状（`url: http://localhost/mcp` + `socket: <随机路径>`）交给 infer；infer 不检查路径目录或额外限制。
 
 ## 5. MCP 接口参考
@@ -183,15 +186,18 @@ metadata 里带上类似：
 
 失败不会抛 JSON-RPC 协议错误。
 
-### 图 id 是写凭据（读即写）
+### 写凭据、图 id 与读即写边界
 
-秘密图 id 是「持有即能写」的能力凭据：`create_graph` 由操作系统随机数生成不可枚举的图 id，拿到它就能在写端点调用 `add_node`、`delete_graph` 等写操作。读端点的 `list_graphs`、`get_graph` 仍会列出图 id，所以**能访问读端点就等于能写图**；不要把读端点或图 id 分享给不应修改图的人。节点尝试的 A2A 请求不携带图 id：A2A `contextId` 是每次尝试随机生成并持久化在节点状态里的会话 id（`attempt_session`），消息与请求 metadata 只带节点、尝试、智能体与角色。
-
-降低二次泄露的做法：
-
+- 写端点套接字（`<读路径>.write`）与读端点套接字权限相同（`0660`），但配置 `IRIS_KHALA__WRITE_TOKEN_FILE` 后，写端点的每个 HTTP 请求都要带 `Authorization: Bearer <写凭据>`（缺失或不对返回 401，进不了 MCP 会话），校验用常量时间比较。
+- 写凭据从文件读取：必须是普通文件（拒绝符号链接）、仅属主可读（0600 或 0400）、非空且不含空白/控制字符。配置了但读不到/为空/权限过宽时 `khala serve` 启动失败，不会「看起来配了但没生效」。token 不写进环境变量值、日志或镜像。
+- **没配置写凭据时**（留空）：为了与现有单用户 appliance 向前兼容，写端点仍正常启动、不鉴权，但启动时在 stderr 打印警告。此时退出「读即写」：拿到读端点列出的图 id 就能在写端点编辑图，生产部署必须配置写凭据。
+- 配置写凭据后，读端点与读端点列出的图 id 都不足以写图：读端点只注册查询工具，写端点要求 Bearer 写凭据；只读端点永远不能写、改或完成图。
+- 图 id 仍由 `create_graph` 用操作系统随机数生成（16 字节、32 位十六进制），不可枚举；不能由调用方指定。
+- 节点尝试的 A2A 请求不携带图 id：A2A `contextId` 是每次尝试随机生成并持久化在节点状态里的会话 id（`attempt_session`），消息与请求 metadata 只带节点、尝试、智能体与角色。
 - 读端点的 `get_method` 对 `source_runs` 里的图 id 做了遮蔽（保留前 4 位前缀 + SHA-256 前 8 位），可以对照但不能当写凭据使用；库里的原值不变。
 - 写工具（`write_experience`、`verify_experience`、`create_method`）的描述里写明：**不要把图 id 写进经验文本、证据、验证说明或方法的可读字段**；读端点会原样返回这些文本。`create_method` 的 `source_runs` 只记来源运行（读时遮蔽）。
-- `list_graphs` / `get_graph` 的工具描述也直接写了「读即写」，接入模型的提示里能直接看到。
+- 回放记录里的图 id 也按同一规则遮蔽（`mask_graph_id`），并且不包含 `attempt_session`、节点作用域 token、MCP 端点或 A2A metadata。
+- `list_graphs` / `get_graph` 的工具描述说明图 id 与写凭据的边界，接入模型的提示里能直接看到。
 
 ### 读端点工具
 
@@ -205,6 +211,7 @@ metadata 里带上类似：
 | `graph_ready` | `graph` | `{"graph", "rev", "ready", "running", "in_flight", "paused", "auto", "last_error"}`。`ready` 是 `pending` 且 `needs` 全部 `done` 的节点 id（图已结束时为空）；`running` 是状态为 `running` 的节点 id；`auto` 才是自动推进（`run` 处于开启时 `list_graphs` summary 里叫 `running`）。 |
 | `graph_log` | `graph`，可选 `since` | `{"graph", "seq", "rev", "log"}`；只返回 `seq` 大于 `since` 的条目。 |
 | `graph_stats` | `graph` | `{"graph", "status", "rev", "seq", "nodes": {total,pending,running,done,failed,cancelled,superseded,interrupted}, "agents", "contexts", "criteria", "usage", "in_flight", "paused", "auto", "last_error"}`。 |
+| `get_replay` | `graph` | 最近一次导出的回放记录 JSON（见「回放记录」）；尚未导出返回 `not_found`，图不存在返回 `graph_not_found`。 |
 | `search_experiences` | 可选 `question`、`tags`（数组，必须全部包含）、`scope`（`os`/`runtime`/`tool`/`version`/`note`）、`limit`（不传不截断，`0` 返回空） | `{"experiences": [...]}`；`question` 做全文检索（中文按 bigram 展开）。顺序是先按 `scope`/`tags` 过滤，再按相关性、置信度、时效与反驳数评分排序，最后 `limit` 截断；返回的经验各累加一次 `retrieval_count`。 |
 | `get_experience` | `id` | 一条经验的全部字段、证据、范围、验证计数与关联。 |
 | `related_experiences` | `id` | `{"id", "related": [{relation, experience}, ...]}`；包括出边与入边。 |
@@ -218,7 +225,8 @@ metadata 里带上类似：
 
 | 工具 | 参数 | 作用与限制 |
 | --- | --- | --- |
-| `create_graph` | `goal` 必填；`criteria`、`card_url`、`method_id`、`method_version` 可选 | 生成随机秘密图 id，并创建默认 `planner` 智能体与 `goal` 节点（`goal` 绑定 `planner`、`pending`、`payload` 是目标文本）。返回 `{"graph", "rev", "method_id", "method_version"}`，初始 `rev` 为 2。`card_url` 留空用默认卡片地址 `http://localhost`；`method_id` 必须在 `methods.db` 里存在。 |
+| `create_graph` | `goal` 必填；`criteria`、`card_url`、`method_id`、`method_version` 可选 | 生成随机秘密图 id，并创建默认 `planner` 智能体与 `goal` 节点（`goal` 绑定 `planner`、`pending`、`payload` 是目标文本）。返回 `{"graph", "rev", "method_id", "method_version"}`；不指定模板时初始 `rev` 为 2。`card_url` 留空用默认卡片地址 `http://localhost`。指定 `method_id` 时同时按方法模板展开节点、智能体与边（见「方法模板展开」），方法必须存在、版本一致、状态不是 `retired`/`superseded`；版本不匹配、已退役或上下文条目缺失会返回错误且不创建图。 |
+| `expand_method` | `graph`、`rev`、`method_id` 必填；`method_version` 可选 | 把方法模板幂等地展开到已有运行图：新增智能体、节点与 `joins` 边，`needs` 边由节点依赖生成；节点契约拼进 `payload`。已有且契约一致的节点跳过，同 id 不同内容返回 `duplicate_node`。成功返回 `{"graph", "rev", "method_id", "method_version", "added", "skipped"}`；重复展开不推进 `rev`。 |
 | `delete_graph` | `graph` | 停掉该图会话并删除 SQLite 里的图数据。返回 `{"graph", "deleted": true}`。 |
 | `add_agent` | `graph`、`rev`、`id`、`role` 必填；`card_url` 可选 | `role` 取 `planner`、`scout`、`worker`、`deliverer`；`system` 被拒。`id` 重复返回 `duplicate_agent`。`card_url` 是 A2A 卡片地址，空串用默认地址。 |
 | `add_node` | `graph`、`rev`、`id`、`agent` 必填；`title`、`payload`、`needs`、`context` 可选 | 新节点必须是干净初始状态（`pending`、无 result/note/用量/尝试）；`agent`、`needs`、`context` 引用必须存在。`needs` 会同时添加 `needs` 边。 |
@@ -239,9 +247,25 @@ metadata 里带上类似：
 | `write_experience` | `question`、`answer` 必填；`evidence`、`scope`、`tags`、`confidence`、`ttl_days`、`author`、`links` 可选 | 写入结构化经验。无 `evidence` 时自动降级为 `rumor`；同一 `question` 与 `scope` 已存在时更新它而不重复插入；返回完整经验。不要把秘密图 id 写进这些文本字段：经验会被读端点原样列出。 |
 | `verify_experience` | `id`、`verdict` 必填（`corroborate` 或 `refute`）；`note` 可选 | 追加一条验证（只追加不删除）：`corroborate` 增加佐证并记录验证时间；`refute` 增加反驳并把状态置 `disputed`。`note` 里不要写秘密图 id（会被读端点原样列出）。 |
 | `create_method` | `name` 必填；`id`、`intent`、`version`、`criteria`、`tags`、`scope`、`preconditions`、`resolve_when`、`tools`、`env`、`source_runs` 可选 | 创建可复用的方法图模板（状态 `draft`，生成内容签名）。`id` 可省略自动生成。不要把秘密图 id 写进 `name`/`intent`/`criteria` 等可读字段；`source_runs` 只记来源运行，读端点 `get_method` 会对它遮蔽。 |
+| `export_replay` | `graph` | 把当前运行图导出为回放记录 JSON 并存进 `graphs.db` 的 `replays` 表（每图保留最近一次）；不推进图 `rev`。读端点用 `get_replay` 获取同一份记录（见「回放记录」）。 |
 | `add_method_node` | `method`、`id` 必填；`title`、`role`、`agent`、`does`、`returns`、`check`、`op`、`resolve_when`、`needs`、`context` 可选 | 给方法图加一个带契约的节点；`needs` 必须是已有方法节点，不能重复或成环。`role` 默认 `worker`。 |
 | `link_method_nodes` | `method`、`from`、`to` 必填；`kind` 可选（默认 `needs`） | 给方法图的两个节点连边；不能成环或重边。 |
 | `update_method_status` | `method`、`status` 必填 | 方法状态取 `draft`、`active`、`retired`、`superseded`。 |
+
+### 方法模板展开
+
+`create_graph` 指定 `method_id`/`method_version` 与 `expand_method` 共用同一套展开规则：
+
+- 节点：方法节点的 `id`、`title`、`needs`、`context` 落到运行图节点；`does`/`returns`/`check`/`op`/`resolve_when` 按标签拼进节点 `payload`（运行图节点没有独立契约字段）。
+- 智能体：方法节点 `role` 决定运行图智能体角色；`agent` 为空时用角色名作智能体 id，像卡片路径/URL（`/` 开头或含 `://`）时作为 `card_url`、角色名仍作 id，其余作为智能体 id。已有智能体 id 的角色或卡片引用冲突返回 `invalid`。
+- 依赖：方法图的 `needs` 边由 `AddNode` 的 `needs` 生成，`joins` 边用 `Link` 追加。展开前重新校验方法图：节点重名、边端点或 `needs` 缺失返回 `unknown_node`/`invalid`，成环返回 `cycle`。
+- 上下文：方法节点 `context` 引用的条目必须已在运行图里存在（用 `write_entry` 先写），缺失返回 `unknown_entry`；模板不会替运行图伪造条目。
+- 版本与状态：方法不存在返回 `not_found`；`method_version` 与当前版本不一致返回 `invalid`；`retired`/`superseded` 返回 `invalid`；`draft` 与 `active` 可以展开。
+- 幂等/已存在：`expand_method` 对已有且契约一致的节点跳过；同 id 但内容不同返回 `duplicate_node`；已存在的边按同类型跳过，类型不同返回 `duplicate_edge`。整批展开是一次批量写，失败时图完全不变。
+
+### 回放记录
+
+`export_replay` 返回并保存的 JSON 形如：`format`（固定 `khala.replay.v1`）、`graph`（遮蔽后的图 id）、`goal`、`status`、`rev`、`seq`、`attempt_seq`、`criteria`、`method_id`、`method_version`、`agents`、`nodes`、`edges`、`contexts`、`attempts`、`usage`（累加用量摘要）、`log`、`paused`、`auto`、`in_flight`、`last_error`。节点显式列出业务字段与 `attempt` 序号，不包含 `attempt_session`；不包含节点作用域 token、MCP 端点或 A2A 请求 metadata。读端点 `get_replay` 只读回最近一次导出的记录；删除图同时删除回放记录。
 
 节点执行本身也会写图：启动节点时 `claim_node`（`+1`）与 `begin_attempt`（`+1`），结束时写回结果（`+1`）。所以推进节点时 `rev` 会变化，客户端不要在 `run`/`step` 前后假设 `rev` 不变。
 
@@ -290,7 +314,7 @@ metadata 里带上类似：
 | `not_ready` | 非 system 领取节点时，`needs` 上游尚未全部 `done`。 |
 | `already_accepted` | `accept_graph` 时验收已经通过。 |
 | `bad_hash` | 条目 `sha` 与文本不符（通常来自损坏的图数据）。 |
-| `invalid` | 其他内容不合法（新节点不干净、重复 needs/context、`supersede_node` 有下游 needs、替代节点依赖旧节点、智能体用 system 角色等）。 |
+| `invalid` | 其他内容不合法（新节点不干净、重复 needs/context、`supersede_node` 有下游 needs、替代节点依赖旧节点、智能体用 system 角色、方法版本不匹配、方法已退役/被取代、方法智能体角色冲突等）。 |
 | `store` | SQLite 读写失败。 |
 | `graph_not_found` | 图 id 不存在，或已被删除。 |
 | `not_found` | 经验或方法 id 不存在。 |
@@ -556,6 +580,8 @@ khala serve
 - `IRIS_KHALA__*` 里没有消费者概念的键已删除（旧的 `graphs_dir`、`system_prompt`/`temperature`/`backoff_secs`、顶层 `mcp.servers` 都不在）。
 - 智能体创建后不能修改 `role`/`card_url`，也没有删除智能体的工具；需要调整时新增智能体并用 `revise_node` 换绑节点。
 - `list_graphs` summary 里的 `running` 表示自动推进是否开启，与 `graph_ready` 的 `auto` 同一含义；两者命名不一致，按字段说明读取。
+- 写凭据只从文件读（`IRIS_KHALA__WRITE_TOKEN_FILE`），没有环境变量明文凭据配置；`irisos/render-config.py` 的 `[khala]` 字段表暂未包含 `write_token_file`，irisOS 部署当前需用 systemd drop-in 设置该环境变量或先同步渲染器。
+- 回放记录只保留每图最近一次导出；没有历史回放列表或版本查询。
 - 节点套接字只在启动时清理遗留文件，且只删连不上、属主是自己的 `*.sock`；崩溃时残留的套接字会在下次启动被删，别的服务的套接字不动。
 - AgentCard 按 URL 缓存在内存里，不主动刷新；infer 重启或改卡片需要重启 khala。
 - 非流式卡片用轮询 `GetTask`（间隔 100 毫秒）；流式卡片消费事件直到终态。

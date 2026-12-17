@@ -6,6 +6,11 @@
 # - 节点套接字目录固定 0710：组内只能按已知具体路径穿过、不可列目录，
 #   不能枚举 attempt token；不要改成 0750。
 # - A2A 只走 infer 的本机 UDS（IRIS_KHALA__A2A__SOCKET），不做鉴权、没有 bearer。
+# - 写端点 Bearer 写凭据（IRIS_KHALA__WRITE_TOKEN_FILE）不在单元里设默认值：留空
+#   等于不启用写端点鉴权（向前兼容，启动打印警告）。要启用时在 irisos.toml 的
+#   [khala].write_token_file 写路径，由 render-config.py 渲染进 10-config.conf；
+#   token 本身只放在 0600/0400 的普通文件里（provision.sh 在文件不存在时自动
+#   生成），绝不写进本单元、drop-in 或镜像。
 [Unit]
 Description=irisOS khala 图谱 MCP 服务（用户级）
 

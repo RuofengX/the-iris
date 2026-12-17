@@ -20,11 +20,13 @@ use crate::graph::{
     topo_sort,
 };
 use crate::store::{
-    ExperienceInput, ExperienceQuery, MethodInput, MethodNode, MethodQuery, MethodStatus, Scope,
+    ExperienceInput, ExperienceQuery, Method, MethodInput, MethodNode, MethodQuery, MethodStatus,
+    Scope,
 };
 
 use super::args::parse_usage;
 use super::error::OpError;
+use super::expand;
 use super::registry::App;
 use super::session::{GraphHandle, GraphView};
 
@@ -56,6 +58,8 @@ pub const TOOL_LIST_METHODS: &str = "list_methods";
 pub const TOOL_GET_METHOD: &str = "get_method";
 /// 读端点工具名。
 pub const TOOL_SEARCH_METHODS: &str = "search_methods";
+/// 读端点工具名。
+pub const TOOL_GET_REPLAY: &str = "get_replay";
 
 /// 写端点工具名。
 pub const TOOL_CREATE_GRAPH: &str = "create_graph";
@@ -97,6 +101,10 @@ pub const TOOL_STEP_GRAPH: &str = "step_graph";
 pub const TOOL_WRITE_EXPERIENCE: &str = "write_experience";
 /// 写端点工具名。
 pub const TOOL_VERIFY_EXPERIENCE: &str = "verify_experience";
+/// 写端点工具名。
+pub const TOOL_EXPAND_METHOD: &str = "expand_method";
+/// 写端点工具名。
+pub const TOOL_EXPORT_REPLAY: &str = "export_replay";
 /// 写端点工具名。
 pub const TOOL_CREATE_METHOD: &str = "create_method";
 /// 写端点工具名。
@@ -288,6 +296,21 @@ pub(crate) struct CreateGraphParams {
     #[serde(default)]
     pub method_id: Option<String>,
     /// 可选：方法模板版本；留空用方法当前版本
+    #[serde(default)]
+    pub method_version: Option<String>,
+}
+
+/// `expand_method` 参数。
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(extend("additionalProperties" = false))]
+pub(crate) struct ExpandMethodParams {
+    /// 秘密图 id（create_graph 返回的 graph 字段）
+    pub graph: String,
+    /// 图版本号；版本不符返回 rev_conflict 与当前 rev
+    pub rev: u64,
+    /// 方法模板 id
+    pub method_id: String,
+    /// 可选：方法模板版本；留空用方法当前版本，不一致时拒绝
     #[serde(default)]
     pub method_version: Option<String>,
 }
@@ -844,6 +867,42 @@ pub(crate) async fn graph_log(app: &App, params: GraphLogParams) -> Result<Value
     }))
 }
 
+/// 方法模板展开的校验：模板存在、版本一致、未退役/未被取代，且图结构自洽。
+pub(crate) async fn load_method_for_expansion(
+    app: &App,
+    method_id: &str,
+    method_version: &str,
+) -> Result<Method, OpError> {
+    let method_id = method_id.trim();
+    if method_id.is_empty() {
+        return Err(OpError::BadArgs("method_id 不能为空".to_string()));
+    }
+    let method = app
+        .stores()
+        .methods
+        .get(method_id)
+        .await?
+        .ok_or_else(|| OpError::NotFound(format!("方法 {method_id}")))?;
+    let requested = method_version.trim();
+    if !requested.is_empty() && requested != method.version {
+        return Err(OpError::Graph(GraphError::Invalid(format!(
+            "方法 {method_id} 版本不匹配：请求 {requested}，当前 {}",
+            method.version
+        ))));
+    }
+    if matches!(
+        method.status,
+        MethodStatus::Retired | MethodStatus::Superseded
+    ) {
+        return Err(OpError::Graph(GraphError::Invalid(format!(
+            "方法 {method_id} 状态为 {}，不能展开",
+            method.status.as_str()
+        ))));
+    }
+    expand::validate_method(&method)?;
+    Ok(method)
+}
+
 pub(crate) async fn graph_stats(app: &App, params: GraphParams) -> Result<Value, OpError> {
     let graph_id = params.graph;
     let view = app.snapshot(&graph_id).await?;
@@ -982,32 +1041,169 @@ pub(crate) async fn create_graph(app: &App, params: CreateGraphParams) -> Result
     let criteria = params.criteria.unwrap_or_default();
     let card_url = params.card_url.unwrap_or_default();
     let method_id = params.method_id.unwrap_or_default();
-    let mut method_version = params.method_version.unwrap_or_default();
-    if !method_id.is_empty() {
-        let method = app
-            .stores()
-            .methods
-            .get(&method_id)
-            .await?
-            .ok_or_else(|| OpError::NotFound(format!("方法 {method_id}")))?;
-        if method_version.is_empty() {
-            method_version = method.version;
+    let method_version = params.method_version.unwrap_or_default();
+    let graph = if method_id.trim().is_empty() {
+        if !method_version.trim().is_empty() {
+            return Err(OpError::BadArgs(
+                "method_version 需要同时给 method_id".to_string(),
+            ));
         }
-    }
-    let graph = app
-        .create_graph(
-            &params.goal,
-            &criteria,
-            &card_url,
-            &method_id,
-            &method_version,
-        )
-        .await?;
+        app.create_graph(&params.goal, &criteria, &card_url, "", "")
+            .await?
+    } else {
+        let method = load_method_for_expansion(app, &method_id, &method_version).await?;
+        app.create_graph_with_method(&params.goal, &criteria, &card_url, &method)
+            .await?
+    };
     Ok(json!({
         "graph": graph.id,
         "rev": graph.rev,
         "method_id": graph.method_id,
         "method_version": graph.method_version,
+    }))
+}
+
+pub(crate) async fn expand_method(app: &App, params: ExpandMethodParams) -> Result<Value, OpError> {
+    let method_version = params.method_version.unwrap_or_default();
+    let method = load_method_for_expansion(app, &params.method_id, &method_version).await?;
+    let handle = app.handle(&params.graph)?;
+    let view = handle.snapshot().await?;
+    let graph = &view.graph;
+    if !graph.method_id.is_empty() && graph.method_id != method.id {
+        return Err(OpError::Graph(GraphError::Invalid(format!(
+            "图已绑定方法 {}，不能展开方法 {}",
+            graph.method_id, method.id
+        ))));
+    }
+    if !graph.method_id.is_empty()
+        && !graph.method_version.is_empty()
+        && graph.method_version != method.version
+    {
+        return Err(OpError::Graph(GraphError::Invalid(format!(
+            "图已绑定方法 {} 版本 {}，与模板版本 {} 不一致",
+            graph.method_id, graph.method_version, method.version
+        ))));
+    }
+    let plan = expand::plan(graph, &method)?;
+    let mut ops = Vec::new();
+    if graph.method_id != method.id || graph.method_version != method.version {
+        ops.push(WriteOp::SetMethod {
+            method_id: method.id.clone(),
+            method_version: method.version.clone(),
+        });
+    }
+    ops.extend(plan.ops);
+    let applied = handle
+        .write_batch(&Actor::system(), params.rev, ops)
+        .await?;
+    Ok(json!({
+        "graph": params.graph,
+        "rev": applied.rev,
+        "method_id": method.id,
+        "method_version": method.version,
+        "added": plan.added,
+        "skipped": plan.skipped,
+    }))
+}
+
+/// 导出运行图的回放记录（JSON）并存入 `graphs.db` 的 `replays` 表。
+///
+/// 回放只包含显式列出的字段：不包含 `attempt_session`、节点作用域 token、
+/// MCP 端点或 A2A metadata；图 id 按 `mask_graph_id` 遮蔽。
+pub(crate) async fn export_replay(app: &App, params: GraphParams) -> Result<Value, OpError> {
+    let handle = app.handle(&params.graph)?;
+    let view = handle.snapshot().await?;
+    let replay = build_replay(&view)?;
+    let text = serde_json::to_string(&replay)
+        .map_err(|error| OpError::Store(format!("序列化回放记录失败：{error}")))?;
+    app.stores()
+        .graphs
+        .save_replay(&view.graph.id, view.graph.rev, &text)
+        .await?;
+    Ok(replay)
+}
+
+/// 读端点获取某张图最近一次导出的回放记录。
+pub(crate) async fn get_replay(app: &App, params: GraphParams) -> Result<Value, OpError> {
+    app.handle(&params.graph)?;
+    let record = app
+        .stores()
+        .graphs
+        .load_replay(&params.graph)
+        .await?
+        .ok_or_else(|| {
+            OpError::NotFound(format!(
+                "图 {} 的回放记录（先在写端点调用 export_replay）",
+                params.graph
+            ))
+        })?;
+    serde_json::from_str(&record.record)
+        .map_err(|error| OpError::Store(format!("回放记录损坏：{error}")))
+}
+
+/// 从当前图快照构造回放记录；字段显式列出，不直接序列化整张图。
+///
+/// 节点只取业务字段与 `attempt` 序号，**不带** `attempt_session`；
+/// 不放入任何节点作用域凭据或 A2A 请求 metadata。图 id 用遮蔽值。
+pub(crate) fn build_replay(view: &GraphView) -> Result<Value, OpError> {
+    let graph = &view.graph;
+    let mut usage = Usage::default();
+    for node in &graph.nodes {
+        add_usage(&mut usage, node.usage);
+    }
+    let nodes: Vec<Value> = graph
+        .nodes
+        .iter()
+        .map(|node| {
+            json!({
+                "id": node.id,
+                "title": node.title,
+                "agent": node.agent,
+                "payload": node.payload,
+                "needs": node.needs,
+                "context": node.context,
+                "status": node.status.as_str(),
+                "result": node.result,
+                "note": node.note,
+                "attempt": node.attempt,
+                "usage": node.usage,
+            })
+        })
+        .collect();
+    let attempts: Vec<Value> = graph
+        .nodes
+        .iter()
+        .map(|node| {
+            json!({
+                "node": node.id,
+                "attempt": node.attempt,
+                "status": node.status.as_str(),
+                "usage": node.usage,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "format": "khala.replay.v1",
+        "graph": mask_graph_id(&graph.id),
+        "goal": graph.goal,
+        "status": graph.status.as_str(),
+        "rev": graph.rev,
+        "seq": graph.seq,
+        "attempt_seq": graph.attempt_seq,
+        "criteria": to_value(&graph.criteria)?,
+        "method_id": graph.method_id,
+        "method_version": graph.method_version,
+        "agents": to_value(&graph.agents)?,
+        "nodes": nodes,
+        "edges": to_value(&graph.edges)?,
+        "contexts": to_value(&graph.contexts)?,
+        "attempts": attempts,
+        "usage": to_value(&usage)?,
+        "log": to_value(&graph.log)?,
+        "paused": view.paused,
+        "auto": view.running,
+        "in_flight": view.in_flight,
+        "last_error": view.last_error,
     }))
 }
 
@@ -1449,4 +1645,110 @@ fn topo_order(graph: &Graph) -> Vec<String> {
 fn to_value<T: Serialize>(value: &T) -> Result<Value, OpError> {
     serde_json::to_value(value)
         .map_err(|error| OpError::Graph(GraphError::Invalid(format!("序列化失败：{error}"))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::{Agent, NodeStatus, Role};
+
+    #[test]
+    fn 回放记录遮蔽图_id_且剔除敏感字段() {
+        let mut graph = Graph::new("secretgraphid1234", "目标", "验收");
+        let system = Actor::system();
+        let rev = graph.rev;
+        graph
+            .apply(
+                &system,
+                rev,
+                WriteOp::AddAgent {
+                    agent: Agent {
+                        id: "planner".to_string(),
+                        role: Role::Planner,
+                        card_url: "/agents/planner".to_string(),
+                    },
+                },
+            )
+            .unwrap();
+        let rev = graph.rev;
+        graph
+            .apply(
+                &system,
+                rev,
+                WriteOp::AddNode {
+                    node: Box::new(Node {
+                        id: "goal".to_string(),
+                        title: "目标".to_string(),
+                        agent: "planner".to_string(),
+                        payload: "做任务".to_string(),
+                        needs: Vec::new(),
+                        context: Vec::new(),
+                        status: NodeStatus::Pending,
+                        result: None,
+                        note: None,
+                        attempt: 0,
+                        attempt_session: String::new(),
+                        usage: Usage::default(),
+                    }),
+                },
+            )
+            .unwrap();
+        let rev = graph.rev;
+        graph
+            .apply(
+                &system,
+                rev,
+                WriteOp::Claim {
+                    node: "goal".to_string(),
+                },
+            )
+            .unwrap();
+        let rev = graph.rev;
+        graph
+            .apply(
+                &system,
+                rev,
+                WriteOp::BeginAttempt {
+                    node: "goal".to_string(),
+                    attempt: 1,
+                    context_id: "attempt-session-secret".to_string(),
+                },
+            )
+            .unwrap();
+        let rev = graph.rev;
+        graph
+            .apply(
+                &system,
+                rev,
+                WriteOp::Submit {
+                    node: "goal".to_string(),
+                    result: "结果".to_string(),
+                    usage: Usage::new()
+                        .input_tokens(1)
+                        .output_tokens(1)
+                        .total_tokens(2),
+                    expected_attempt: Some(1),
+                },
+            )
+            .unwrap();
+        let view = GraphView {
+            graph,
+            paused: false,
+            running: false,
+            in_flight: 0,
+            last_error: None,
+        };
+        let replay = build_replay(&view).unwrap();
+        let text = replay.to_string();
+        assert_eq!(replay["format"], "khala.replay.v1");
+        assert_ne!(replay["graph"], "secretgraphid1234");
+        assert!(replay["graph"].as_str().unwrap().contains('…'));
+        assert!(!text.contains("secretgraphid1234"));
+        assert!(!text.contains("attempt-session-secret"));
+        assert!(!text.contains("attempt_session"));
+        assert_eq!(replay["nodes"][0]["attempt"], 1);
+        assert_eq!(replay["nodes"][0]["status"], "done");
+        assert_eq!(replay["attempts"][0]["node"], "goal");
+        assert_eq!(replay["usage"]["total_tokens"], 2);
+    }
 }

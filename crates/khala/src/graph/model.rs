@@ -486,6 +486,16 @@ pub enum WriteOp {
         /// 智能体。
         agent: Agent,
     },
+    /// 绑定运行图使用的方法模板与版本。写端点（system）。
+    ///
+    /// 方法模板展开前用它记录图与模板的对应关系；模板本身存在 `methods.db`，
+    /// 运行图只保存 id 与版本。
+    SetMethod {
+        /// 方法模板 id。
+        method_id: String,
+        /// 方法模板版本。
+        method_version: String,
+    },
     /// 加节点。写端点（system）。新节点必须是 pending，且不带 result/note、
     /// 用量为空；引用不存在的智能体、节点或条目会被拒绝。
     AddNode {
@@ -596,6 +606,7 @@ impl WriteOp {
     pub fn name(&self) -> &'static str {
         match self {
             Self::AddAgent { .. } => "add_agent",
+            Self::SetMethod { .. } => "set_method",
             Self::AddNode { .. } => "add_node",
             Self::Link { .. } => "link",
             Self::AddContext { .. } => "add_context",
@@ -1118,6 +1129,20 @@ impl Graph {
         op: WriteOp,
     ) -> Result<(String, Option<String>), GraphError> {
         match op {
+            WriteOp::SetMethod {
+                method_id,
+                method_version,
+            } => {
+                let method_id = method_id.trim().to_string();
+                if method_id.is_empty() {
+                    return Err(GraphError::Invalid("方法模板 id 不能为空".to_string()));
+                }
+                let method_version = method_version.trim().to_string();
+                let detail = format!("{method_id}@{method_version}");
+                self.method_id = method_id;
+                self.method_version = method_version;
+                Ok((detail, None))
+            }
             WriteOp::AddAgent { agent } => {
                 if agent.role == Role::System {
                     return Err(GraphError::Invalid(format!(

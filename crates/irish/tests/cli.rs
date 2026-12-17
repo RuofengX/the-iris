@@ -167,6 +167,21 @@ fn 非_tty_读标准输入并保留退出码() {
 }
 
 #[test]
+fn 非_tty_管道里的行首冒号仍当_shell_内建() {
+    let home = Home::new("stdin-colon");
+
+    // 非交互路径不解析 AI 前缀：`: 问题` 仍是 shell 内建 `:`，不连 infer。
+    let out = irish(&home, &[], Some(": 问题\necho after\n"));
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), "after\n");
+    assert!(
+        !stderr(&out).contains("IRIS_IRISH__A2A__SOCKET"),
+        "不应尝试走 AI：{}",
+        stderr(&out)
+    );
+}
+
+#[test]
 fn 非_tty_下命令与命令的输入共用标准输入() {
     let home = Home::new("stdin-shared");
 

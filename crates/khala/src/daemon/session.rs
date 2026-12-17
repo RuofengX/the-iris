@@ -74,6 +74,13 @@ enum GraphRequest {
         op: Box<WriteOp>,
         reply: oneshot::Sender<Result<Applied, OpError>>,
     },
+    /// 顺序执行一批写操作，整批只落盘一次（方法模板展开用）。
+    WriteBatch {
+        actor: Actor,
+        rev: u64,
+        ops: Vec<WriteOp>,
+        reply: oneshot::Sender<Result<Applied, OpError>>,
+    },
     /// 由会话取当前 `rev` 再写；节点内部写回用，不做调用方的乐观并发校验。
     WriteCurrent {
         actor: Actor,
@@ -128,6 +135,22 @@ impl GraphHandle {
             actor: actor.clone(),
             rev,
             op: Box::new(op),
+            reply,
+        })
+        .await
+    }
+
+    /// 发一批写操作（带 `rev` 版本检查），整批只落盘一次。
+    pub async fn write_batch(
+        &self,
+        actor: &Actor,
+        rev: u64,
+        ops: Vec<WriteOp>,
+    ) -> Result<Applied, OpError> {
+        self.ask(|reply| GraphRequest::WriteBatch {
+            actor: actor.clone(),
+            rev,
+            ops,
             reply,
         })
         .await
@@ -314,6 +337,16 @@ async fn handle_request(
             let _ = reply.send(result);
             false
         }
+        GraphRequest::WriteBatch {
+            actor,
+            rev,
+            ops,
+            reply,
+        } => {
+            let result = apply_write_batch(executor, state, &actor, rev, ops).await;
+            let _ = reply.send(result);
+            false
+        }
         GraphRequest::WriteCurrent { actor, op, reply } => {
             let rev = executor.graph().rev;
             let result = apply_write(executor, state, &actor, rev, *op).await;
@@ -398,6 +431,24 @@ async fn handle_request(
             true
         }
     }
+}
+
+/// 执行一批写操作（带 `rev` 版本检查），成功后同步调度状态。
+async fn apply_write_batch(
+    executor: &mut Executor,
+    state: &mut SessionState,
+    actor: &Actor,
+    rev: u64,
+    ops: Vec<WriteOp>,
+) -> Result<Applied, OpError> {
+    let result = executor
+        .write_batch(actor, rev, ops)
+        .await
+        .map_err(OpError::from);
+    if result.is_ok() {
+        state.last_error = None;
+    }
+    result
 }
 
 /// 执行一次写操作（带 `rev` 版本检查），成功后同步调度状态。

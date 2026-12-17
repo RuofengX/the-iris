@@ -2236,6 +2236,400 @@ async fn 修订节点在陈旧版本下返回_rev_conflict_且不改图() {
 }
 
 #[tokio::test]
+async fn 方法模板展开到新运行图并校验版本与退役状态() {
+    let dir = TempDir::new("method-expand-new");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let app = Arc::new(
+        App::new(base_khala(&dir.0), immediate_dispatcher(recorded))
+            .await
+            .expect("构造 App 失败"),
+    );
+
+    let method = wr(
+        &app,
+        "create_method",
+        json!({"name": "调查模板", "intent": "定位原因", "version": "2"}),
+    )
+    .await;
+    let method_id = method["id"].as_str().unwrap().to_string();
+    wr(
+        &app,
+        "add_method_node",
+        json!({
+            "method": method_id,
+            "id": "collect",
+            "title": "收集日志",
+            "role": "scout",
+            "does": "读日志",
+            "returns": "问题清单",
+            "check": "清单完整",
+            "op": "generate",
+            "resolve_when": "日志可读"
+        }),
+    )
+    .await;
+    wr(
+        &app,
+        "add_method_node",
+        json!({
+            "method": method_id,
+            "id": "analyze",
+            "title": "分析",
+            "role": "worker",
+            "does": "归纳原因",
+            "returns": "结论",
+            "check": "结论有证据"
+        }),
+    )
+    .await;
+    wr(
+        &app,
+        "link_method_nodes",
+        json!({"method": method_id, "from": "collect", "to": "analyze", "kind": "needs"}),
+    )
+    .await;
+    wr(
+        &app,
+        "update_method_status",
+        json!({"method": method_id, "status": "active"}),
+    )
+    .await;
+
+    // 版本不匹配被拒。
+    let mismatch = wr_err(
+        &app,
+        "create_graph",
+        json!({"goal": "版本不对", "method_id": method_id, "method_version": "1"}),
+    )
+    .await;
+    assert_eq!(mismatch.code(), "invalid");
+
+    let created = wr(
+        &app,
+        "create_graph",
+        json!({"goal": "按模板执行", "method_id": method_id, "method_version": "2"}),
+    )
+    .await;
+    let graph = created["graph"].as_str().unwrap().to_string();
+    assert_eq!(created["method_id"], method_id);
+    assert_eq!(created["method_version"], "2");
+    let got = rd(&app, "get_graph", json!({"graph": graph})).await;
+    let nodes = got["nodes"].as_array().unwrap();
+    let collect = nodes
+        .iter()
+        .find(|node| node["id"] == "collect")
+        .expect("应有 collect 节点");
+    assert_eq!(collect["title"], "收集日志");
+    assert_eq!(collect["agent"], "scout");
+    let payload = collect["payload"].as_str().unwrap();
+    for text in ["读日志", "问题清单", "清单完整", "generate", "日志可读"] {
+        assert!(payload.contains(text), "payload 缺少 {text}：{payload}");
+    }
+    let analyze = nodes
+        .iter()
+        .find(|node| node["id"] == "analyze")
+        .expect("应有 analyze 节点");
+    assert_eq!(analyze["agent"], "worker");
+    assert_eq!(analyze["needs"], json!(["collect"]));
+    let edges = got["edges"].as_array().unwrap();
+    assert!(edges.iter().any(|edge| edge["from"] == "collect"
+        && edge["to"] == "analyze"
+        && edge["kind"] == "needs"));
+    let agents = got["agents"].as_array().unwrap();
+    assert!(
+        agents
+            .iter()
+            .any(|agent| agent["id"] == "scout" && agent["role"] == "scout")
+    );
+    assert!(
+        agents
+            .iter()
+            .any(|agent| agent["id"] == "worker" && agent["role"] == "worker")
+    );
+
+    // 上下文引用缺失时拒绝，且不留下半截图。
+    let bad = wr(&app, "create_method", json!({"name": "缺上下文"})).await;
+    let bad_id = bad["id"].as_str().unwrap().to_string();
+    wr(
+        &app,
+        "add_method_node",
+        json!({"method": bad_id, "id": "step", "context": ["missing"]}),
+    )
+    .await;
+    wr(
+        &app,
+        "update_method_status",
+        json!({"method": bad_id, "status": "active"}),
+    )
+    .await;
+    let missing_context = wr_err(
+        &app,
+        "create_graph",
+        json!({"goal": "缺条目", "method_id": bad_id}),
+    )
+    .await;
+    assert_eq!(missing_context.code(), "unknown_entry");
+
+    // 已退役的方法不能展开。
+    wr(
+        &app,
+        "update_method_status",
+        json!({"method": method_id, "status": "retired"}),
+    )
+    .await;
+    let retired = wr_err(
+        &app,
+        "create_graph",
+        json!({"goal": "退役模板", "method_id": method_id}),
+    )
+    .await;
+    assert_eq!(retired.code(), "invalid");
+    app.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn 方法模板幂等展开到已有图并拒绝冲突节点() {
+    let dir = TempDir::new("method-expand-existing");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let app = Arc::new(
+        App::new(base_khala(&dir.0), immediate_dispatcher(recorded))
+            .await
+            .expect("构造 App 失败"),
+    );
+
+    let created = wr(&app, "create_graph", json!({"goal": "已有图"})).await;
+    let graph = created["graph"].as_str().unwrap().to_string();
+    let rev = created["rev"].as_u64().unwrap();
+    let rev = wr(
+        &app,
+        "write_entry",
+        json!({"graph": graph, "rev": rev, "id": "e1", "owner": "goal", "text": "背景材料"}),
+    )
+    .await["rev"]
+        .as_u64()
+        .unwrap();
+
+    let method = wr(&app, "create_method", json!({"name": "展开到已有图"})).await;
+    let method_id = method["id"].as_str().unwrap().to_string();
+    wr(
+        &app,
+        "add_method_node",
+        json!({"method": method_id, "id": "a", "role": "worker", "does": "做 a", "context": ["e1"]}),
+    )
+    .await;
+    wr(
+        &app,
+        "add_method_node",
+        json!({"method": method_id, "id": "b", "role": "worker", "needs": ["a"], "does": "做 b"}),
+    )
+    .await;
+    wr(
+        &app,
+        "add_method_node",
+        json!({"method": method_id, "id": "c", "role": "deliverer", "does": "交付"}),
+    )
+    .await;
+    wr(
+        &app,
+        "link_method_nodes",
+        json!({"method": method_id, "from": "b", "to": "c", "kind": "joins"}),
+    )
+    .await;
+    wr(
+        &app,
+        "update_method_status",
+        json!({"method": method_id, "status": "active"}),
+    )
+    .await;
+
+    let expanded = wr(
+        &app,
+        "expand_method",
+        json!({"graph": graph, "rev": rev, "method_id": method_id}),
+    )
+    .await;
+    assert_eq!(expanded["method_id"], method_id);
+    assert_eq!(expanded["method_version"], "1");
+    assert_eq!(expanded["added"], json!(["a", "b", "c"]));
+    assert_eq!(expanded["skipped"], json!([]));
+    let rev = expanded["rev"].as_u64().unwrap();
+    let got = rd(&app, "get_graph", json!({"graph": graph})).await;
+    let a = got["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| node["id"] == "a")
+        .unwrap();
+    assert_eq!(a["context"], json!(["e1"]));
+    assert!(
+        got["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|edge| edge["from"] == "b" && edge["to"] == "c" && edge["kind"] == "joins")
+    );
+
+    // 第二次展开幂等：不新增节点、不推进 rev。
+    let again = wr(
+        &app,
+        "expand_method",
+        json!({"graph": graph, "rev": rev, "method_id": method_id}),
+    )
+    .await;
+    assert_eq!(again["rev"], rev);
+    assert_eq!(again["added"], json!([]));
+    assert_eq!(again["skipped"], json!(["a", "b", "c"]));
+
+    // 同 id 内容不同：拒绝 duplicate_node。
+    let created2 = wr(&app, "create_graph", json!({"goal": "冲突图"})).await;
+    let graph2 = created2["graph"].as_str().unwrap().to_string();
+    let rev2 = created2["rev"].as_u64().unwrap();
+    let rev2 = wr(
+        &app,
+        "write_entry",
+        json!({"graph": graph2, "rev": rev2, "id": "e1", "owner": "goal", "text": "背景材料"}),
+    )
+    .await["rev"]
+        .as_u64()
+        .unwrap();
+    let rev2 = wr(
+        &app,
+        "add_node",
+        json!({"graph": graph2, "rev": rev2, "id": "a", "agent": "planner", "payload": "已有节点"}),
+    )
+    .await["rev"]
+        .as_u64()
+        .unwrap();
+    let conflict = wr_err(
+        &app,
+        "expand_method",
+        json!({"graph": graph2, "rev": rev2, "method_id": method_id}),
+    )
+    .await;
+    assert_eq!(conflict.code(), "duplicate_node");
+    // 失败时图不被半截修改。
+    let still = rd(&app, "get_graph", json!({"graph": graph2})).await;
+    assert_eq!(still["rev"], rev2);
+    assert!(
+        !still["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|node| node["id"] == "b")
+    );
+    app.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn 回放导出与读端获取且不泄露敏感信息() {
+    let dir = TempDir::new("replay");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let app = Arc::new(
+        App::new(base_khala(&dir.0), immediate_dispatcher(recorded))
+            .await
+            .expect("构造 App 失败"),
+    );
+
+    let created = wr(
+        &app,
+        "create_graph",
+        json!({"goal": "回放测试", "criteria": "可回放"}),
+    )
+    .await;
+    let graph = created["graph"].as_str().unwrap().to_string();
+    let rev = created["rev"].as_u64().unwrap();
+    let rev = wr(
+        &app,
+        "add_node",
+        json!({"graph": graph, "rev": rev, "id": "t1", "agent": "planner", "needs": ["goal"]}),
+    )
+    .await["rev"]
+        .as_u64()
+        .unwrap();
+    wr(
+        &app,
+        "write_entry",
+        json!({"graph": graph, "rev": rev, "id": "e1", "owner": "t1", "text": "材料"}),
+    )
+    .await;
+    wr(&app, "run_graph", json!({"graph": graph})).await;
+    let graph_id = graph.clone();
+    let done_view = wait_for("回放测试的节点全部完成", || {
+        let app = &app;
+        let graph_id = graph_id.clone();
+        async move {
+            let view = app.snapshot(&graph_id).await.ok()?;
+            let done = !view.graph.nodes.is_empty()
+                && view
+                    .graph
+                    .nodes
+                    .iter()
+                    .all(|node| node.status == NodeStatus::Done);
+            (done && view.in_flight == 0 && !view.running).then_some(view)
+        }
+    })
+    .await;
+    assert!(
+        done_view.graph.nodes.iter().all(|node| node.attempt > 0),
+        "节点应记录了 attempt"
+    );
+
+    // 读端点未导出前拿不到回放。
+    let missing = rd_err(&app, "get_replay", json!({"graph": graph})).await;
+    assert_eq!(missing.code(), "not_found");
+
+    let exported = wr(&app, "export_replay", json!({"graph": graph})).await;
+    assert_eq!(exported["format"], "khala.replay.v1");
+    assert_ne!(exported["graph"], graph, "回放里的图 id 应遮蔽");
+    assert!(
+        exported["graph"].as_str().unwrap().contains('…'),
+        "遮蔽形式应保留前缀与摘要：{}",
+        exported["graph"]
+    );
+    let nodes = exported["nodes"].as_array().unwrap();
+    assert!(nodes.iter().any(|node| {
+        node["id"] == "goal"
+            && node["status"] == "done"
+            && node["attempt"] == 1
+            && node["result"].is_string()
+    }));
+    assert_eq!(exported["edges"].as_array().unwrap().len(), 1);
+    assert_eq!(exported["attempts"].as_array().unwrap().len(), 2);
+    assert!(exported["usage"]["total_tokens"].as_u64().unwrap() > 0);
+    assert!(!exported["log"].as_array().unwrap().is_empty());
+    assert_eq!(exported["contexts"].as_array().unwrap().len(), 1);
+
+    let text = exported.to_string();
+    assert!(!text.contains(&graph), "回放不能包含原始图 id：{text}");
+    for forbidden in [
+        "attempt_session",
+        "khala.graph_token",
+        "khala.node_mcp",
+        "iris.mcp",
+        "authorization",
+    ] {
+        assert!(
+            !text.contains(forbidden),
+            "回放不应包含 {forbidden}：{text}"
+        );
+    }
+
+    // 读端点能取到与导出一致的回放；未导出的图返回 not_found。
+    let fetched = rd(&app, "get_replay", json!({"graph": graph})).await;
+    assert_eq!(fetched, exported);
+    let other = wr(&app, "create_graph", json!({"goal": "未导出"})).await;
+    let other_graph = other["graph"].as_str().unwrap().to_string();
+    let none = rd_err(&app, "get_replay", json!({"graph": other_graph})).await;
+    assert_eq!(none.code(), "not_found");
+
+    // 删除图同时清掉回放记录。
+    wr(&app, "delete_graph", json!({"graph": graph})).await;
+    let gone = rd_err(&app, "get_replay", json!({"graph": graph})).await;
+    assert_eq!(gone.code(), "graph_not_found");
+    app.shutdown_all().await;
+}
+
+#[tokio::test]
 async fn 经验检索按_scope_与_tags_过滤并按综合分排序() {
     let dir = TempDir::new("expsearch");
     let recorded = Arc::new(Mutex::new(Vec::new()));

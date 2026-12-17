@@ -50,7 +50,7 @@ crates/
 | 进程 | 变量前缀 | 例 |
 | --- | --- | --- |
 | `infer` | `IRIS_INFER__` | `IRIS_INFER__SOCKET`、`IRIS_INFER__CARDS_DB`、`IRIS_INFER__HTTP__LISTEN`、`IRIS_INFER__PROVIDER__MODEL` |
-| `khala` | `IRIS_KHALA__` | `IRIS_KHALA__SOCKET`、`IRIS_KHALA__A2A__SOCKET` |
+| `khala` | `IRIS_KHALA__` | `IRIS_KHALA__SOCKET`、`IRIS_KHALA__A2A__SOCKET`、`IRIS_KHALA__WRITE_TOKEN_FILE` |
 | `irish` | `IRIS_IRISH__` | `IRIS_IRISH__A2A__SOCKET` |
 | `skill` | `IRIS_SKILL__` | `IRIS_SKILL__SOCKET`、`IRIS_SKILL__ROOTS` |
 | `boxes` | `IRIS_BOXES__` | `IRIS_BOXES__SOCKET_PATH`、`IRIS_BOXES__TENANTS` |
@@ -124,9 +124,14 @@ cargo run -p boxes --bin boxes -- serve
 套接字权限固定 `0660`，属组继承共享目录的 setgid 组；没有 mode/group 配置项。
 共享目录应由管理员或 systemd `tmpfiles.d` 预先创建为合适的组与权限。
 
-## 图 id 是写凭据（读即写）
+## 写凭据、图 id 与读即写边界
 
-khala 的秘密图 id 是「持有即能写」的凭据，而读端点（`list_graphs`、`get_graph` 等）
-仍会列出图 id：**能访问读端点就等于能写图**。分享读端点或图 id 时按读写同一凭据
-处理；也不要把图 id 写进可读库（方法 `source_runs` 已在读端点遮蔽，经验文本没有
-自动屏蔽），详见 [`docs/guide/khala.md`](docs/guide/khala.md)。
+khala 的秘密图 id 由 `create_graph` 随机生成、不可枚举。写端点套接字权限与读端点
+相同（`0660`），但配置 `IRIS_KHALA__WRITE_TOKEN_FILE` 后要求 `Authorization: Bearer
+<写凭据>`（凭据只从 0600/0400 普通文件读，不进环境变量值、日志或镜像）；此时读端点
+与它列出的图 id 都不能写图，只读端点永远没有写工具。
+
+**没配置写凭据时**为了向前兼容，写端点保持不鉴权并在启动时打印警告，此时能访问读
+端点（列出图 id）就等于能写图；生产部署应配置写凭据。不要把图 id 写进可读库（方法
+`source_runs` 与回放记录已遮蔽图 id，经验文本没有自动屏蔽），详见
+[`docs/guide/khala.md`](docs/guide/khala.md)。

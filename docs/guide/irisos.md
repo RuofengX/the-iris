@@ -9,6 +9,7 @@ irisOS 基于 Fedora bootc 45：服务二进制放 `/usr/bin`，由 systemd 把�
 - 配置渲染与镜像构建：`irisos/render-config.py`、`.agents/skills/irisos-build/SKILL.md`（用户只提供仓库根的 `irisos.toml`）
 - 系统用户/目录：`irisos/sysusers/iris.conf`、`irisos/tmpfiles/iris.conf`
 - 首次启动 provisioning：`irisos/provision.sh`
+- khala 写端点写凭据：在 `irisos.toml` 的 `[khala]` 写 `write_token_file = "<路径>"`（可写 `~`），`render-config.py` 渲染成 `IRIS_KHALA__WRITE_TOKEN_FILE`；启用后写端点（`<socket>.write`）每个请求都要 `Authorization: Bearer <写凭据>`。token 只放在文件里（普通文件、0600 或 0400、非空无空白，属主为主用户；`provision.sh` 在文件不存在时自动生成随机 token，不覆盖已有文件、不打印内容），镜像、systemd 单元、drop-in 与 `irisos.toml` 都不含 token 值；不配置则写端点不鉴权（启动打印警告，向前兼容），生产部署应配置。调用方从该文件读取 token 后放进请求 metadata 的 `iris.mcp[].authorization`；详见 [`irisos/README.md`](../../irisos/README.md) 与 [`docs/guide/khala.md`](khala.md)
 - 自带沙箱镜像：镜像构建时导出 `quay.io/fedora/fedora-minimal:42`（固定
 digest）的 docker-archive 烘到 `/usr/share/iris/boxes/sandbox-image.tar`，
   `iris-boxes.service` 默认 `IRIS_BOXES__IMAGE`/`IRIS_BOXES__IMAGE_ARCHIVE`，

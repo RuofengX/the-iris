@@ -21,7 +21,9 @@
   `IRIS_API_KEY_FILE` / `$CREDENTIALS_DIRECTORY/iris-infer-api-key` /
   `api_key_env`；环境变量里只放名字，不放密钥值。infer 的本机 UDS 入口不做鉴权，
   其它本机客户端不需要 token；可选的对外 HTTP 入口默认关闭，开启时它的 Bearer token
-  也只放在 `token_file` 指向的文件里（文件路径进配置，token 本身不进）。
+  也只放在 `token_file` 指向的文件里（文件路径进配置，token 本身不进）。khala 的写端点
+  凭据同样只给文件路径 `IRIS_KHALA__WRITE_TOKEN_FILE`（文件应为仅属主可读的 0600/0400
+  普通文件；token 不进环境变量值、日志或镜像）。
 - **套接字权限不配置**：套接字固定 `0660`，属组继承父目录的 setgid 组；
   irish 本机 MCP 的共享专用目录是 `2710`（属主 rwx、属组只能穿过、带 setgid，
   套接字 `0660`），回退专用目录 `0700`、回退套接字 `0600`。不存在 `socket_mode` /
@@ -149,6 +151,9 @@ infer 默认只提供本机 Unix 域套接字入口（`http://localhost` 卡片�
 | `IRIS_KHALA__NODE_SOCKET_DIR` | 节点作用域套接字目录，空则 `<db_dir>/node-sockets` | 空 |
 | `IRIS_KHALA__A2A__SOCKET` | infer 的 Unix 套接字路径（只走 UDS） | `/run/iris/sockets/infer.sock` |
 | `IRIS_KHALA__RETRIES` | 节点失败重试次数（总尝试 `retries + 1`） | `0` |
+| `IRIS_KHALA__WRITE_TOKEN_FILE` | 写端点凭据文件路径（0600/0400 普通文件，`~` 展开）；配置后写端点要求 `Authorization: Bearer <token>`，配置了但读不到/为空/权限过宽使 `khala serve` 启动失败；留空保持不鉴权旧行为并在 stderr 打印警告 | 空 |
+
+注：当前 `irisos/render-config.py` 的 `[khala]` 字段表还没有 `write_token_file`（写入 `irisos.toml` 会被当作未知字段拒绝）；在同步渲染器之前，irisOS 部署用 systemd drop-in 直接设置 `IRIS_KHALA__WRITE_TOKEN_FILE`。
 
 ### irish（`crates/irish`）
 

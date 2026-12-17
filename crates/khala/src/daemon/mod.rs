@@ -23,15 +23,22 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::Router;
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use rmcp::ServerHandler;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use tokio::net::UnixListener;
 
+use crate::config::WriteToken;
+
 pub mod a2a;
 mod args;
 pub mod attempts;
 mod error;
+pub(crate) mod expand;
 pub mod mcp;
 mod ops;
 mod registry;
@@ -54,7 +61,10 @@ pub fn write_socket_path(read_socket: &Path) -> PathBuf {
 }
 
 /// 把处理器挂到 `/mcp` 路由，提供 Streamable HTTP MCP。
-fn mcp_router<H>(handler: H) -> Router
+///
+/// `auth` 非空时整个端点要求 `Authorization: Bearer <写凭据>`；读端点与节点
+/// 作用域端点传 `None`（节点端点靠套接字路径 token 定作用域）。
+fn mcp_router<H>(handler: H, auth: Option<Arc<WriteToken>>) -> Router
 where
     H: ServerHandler + Clone + Send + Sync + 'static,
 {
@@ -63,7 +73,45 @@ where
         Arc::new(LocalSessionManager::default()),
         StreamableHttpServerConfig::default(),
     );
-    Router::new().route_service("/mcp", service)
+    let router = Router::new().route_service("/mcp", service);
+    match auth {
+        Some(auth) => router.layer(middleware::from_fn_with_state(auth, guard_write)),
+        None => router,
+    }
+}
+
+/// 写端点鉴权中间件：缺凭据或凭据不对都返回 401，不进入 MCP 会话。
+async fn guard_write(
+    State(token): State<Arc<WriteToken>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if !authorized(request.headers(), &token) {
+        let mut response = (
+            StatusCode::UNAUTHORIZED,
+            "写端点需要 Authorization: Bearer <写凭据>",
+        )
+            .into_response();
+        response
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        return response;
+    }
+    next.run(request).await
+}
+
+/// 验 `Authorization: Bearer <token>`；与写凭据常量时间比较。
+fn authorized(headers: &HeaderMap, token: &WriteToken) -> bool {
+    let Some(value) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    let Some((scheme, credential)) = value.split_once(' ') else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case("bearer") && token.matches(credential.trim())
 }
 
 /// 在 Unix 域套接字上提供 Streamable HTTP MCP（路径固定 `/mcp`），直到监听出错。
@@ -71,7 +119,19 @@ pub async fn serve_mcp<H>(listener: UnixListener, handler: H) -> std::io::Result
 where
     H: ServerHandler + Clone + Send + Sync + 'static,
 {
-    axum::serve(listener, mcp_router(handler).into_make_service()).await
+    serve_mcp_with_auth(listener, handler, None).await
+}
+
+/// 带可选写凭据的 Streamable HTTP MCP 监听；写端点用 `Some(token)`。
+pub async fn serve_mcp_with_auth<H>(
+    listener: UnixListener,
+    handler: H,
+    auth: Option<Arc<WriteToken>>,
+) -> std::io::Result<()>
+where
+    H: ServerHandler + Clone + Send + Sync + 'static,
+{
+    axum::serve(listener, mcp_router(handler, auth).into_make_service()).await
 }
 
 #[cfg(test)]
@@ -104,6 +164,36 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn 写端点只接受_bearer_写凭据() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new("auth");
+        let path = dir.0.join("token");
+        std::fs::write(&path, "write-secret\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let token = WriteToken::load(&path).unwrap();
+        let mut headers = HeaderMap::new();
+        assert!(!authorized(&headers, &token), "没头应拒");
+        headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer"));
+        assert!(!authorized(&headers, &token), "没凭据应拒");
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer wrong"),
+        );
+        assert!(!authorized(&headers, &token), "错凭据应拒");
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer write-secret"),
+        );
+        assert!(authorized(&headers, &token), "正确 bearer 应通过");
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("bearer write-secret"),
+        );
+        assert!(authorized(&headers, &token), "scheme 大小写不敏感");
     }
 
     #[tokio::test]

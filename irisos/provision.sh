@@ -13,9 +13,11 @@
 #     （systemd encrypted credential，只有 iris-infer.service 读得到）；
 #   - 旧的含数字 uid 的 systemd drop-in（仅在无 irisos.toml 时使用）。
 # 本机 A2A 客户端经 /run/iris/sockets/infer.sock 接入；infer 对 UDS 不做鉴权
-# （能访问该套接字的 iris-services 组内进程都可用），不生成 token、不写
-# /etc/iris/*.env；常驻密钥只剩 provider API key（boxes 的租户授权仍按连接方
-# SO_PEERCRED uid 判定，由 IRIS_BOXES__TENANTS 配置）。
+# （能访问该套接字的 iris-services 组内进程都可用），不生成 A2A token、不写
+# /etc/iris/*.env；常驻密钥只有 provider API key 与可选的 khala 写端点 token
+# （boxes 的租户授权仍按连接方 SO_PEERCRED uid 判定，由 IRIS_BOXES__TENANTS 配置）。
+# 若 irisos.toml 的 [khala].write_token_file 配了路径，本脚本会在文件不存在时生成随机写凭据
+# （主用户 0600，不覆盖已有文件、不打印内容）；没配就跳过（写端点不鉴权）。
 # 本脚本做的事：
 #   1. 应用 sysusers，确认 iris-infer 系统用户、iris-services 组与
 #      /var/lib/iris/credstore；
@@ -27,12 +29,13 @@
 #      再从 irisos.toml 渲染各服务配置并 systemctl daemon-reload；
 #   6. 从 irisos.toml 渲染各服务 /etc/systemd/.../10-config.conf 与 irish
 #      的 /etc/profile.d/60-iris-irish.sh（无 irisos.toml 时退回旧 uid drop-in）；
-#   7. 开启 iris 的 linger，并在用户管理器 daemon-reload 后启用用户级
+#   7. 按 [khala].write_token_file 生成写凭据文件（仅文件不存在时；主用户 0600）；
+#   8. 开启 iris 的 linger，并在用户管理器 daemon-reload 后启用用户级
 #      podman.socket、iris-skill、iris-khala、iris-boxes；
-#   8. 把 provider API key 用 systemd-creds 加密写入
+#   9. 把 provider API key 用 systemd-creds 加密写入
 #      /var/lib/iris/credstore/iris-infer-api-key（root:root 0600）并重启
 #      iris-infer.service；
-#   9. 可选安装 SSH 公钥（--ssh-key-file），最后打印验收命令。
+#   10. 可选安装 SSH 公钥（--ssh-key-file），最后打印验收命令。
 #
 # 不把密钥写入日志、镜像或命令行参数；密钥经文件或终端读入后直接管道给
 # systemd-creds。不要用 `bash -x` 运行本脚本。
@@ -87,6 +90,8 @@ usage() {
                          /etc/irisos/irisos.toml，渲染各单元
                          drop-in 与 irish 的 profile 环境脚本）；不给时
                          若 /usr/libexec/irisos/irisos.toml 存在则用它。
+                         配置里 [khala].write_token_file 指向的文件不存在时，
+                         自动生成随机写凭据（主用户 0600；不覆盖、不打印）。
   --api-key-file <path>  从文件读取 provider API key（去掉行尾 CR/LF），加密写入
                          /var/lib/iris/credstore/iris-infer-api-key 并重启
                          iris-infer.service。未提供时：若密文已存在则保留并重启
@@ -136,7 +141,7 @@ done
 [ "$(id -u)" -eq 0 ] || die "请以 root 运行（例如：sudo $0）"
 [ -d /run/systemd/system ] || die "未检测到运行中的 systemd；请在已启动的 irisOS 上运行，不要在镜像构建容器里执行"
 
-for cmd in useradd usermod loginctl runuser systemctl systemd-creds getent install id grep env; do
+for cmd in useradd usermod loginctl runuser systemctl systemd-creds getent install id grep env od tr stat; do
     command -v "$cmd" >/dev/null 2>&1 || die "缺少命令：$cmd"
 done
 
@@ -449,6 +454,132 @@ EOF
     fi
 }
 
+# khala 写端点凭据文件：只在已安装的 irisos.toml 里 [khala].write_token_file 配了
+# 路径时处理（与 render-config.py 同一个配置来源，不去解析 systemd 引号转义后的
+# drop-in；手改 drop-in 不属于支持路径）。行为：
+# - 文件不存在：用 /dev/urandom 生成 32 字节随机 token 的十六进制串（64 字符，无
+#   空白），属主主用户（khala 以主用户运行）、权限 0600，mv -n 原子落盘，绝不覆盖
+#   同时出现的已有文件；token 值不打印、不进环境变量。
+# - 文件已存在：不覆盖内容、不打印内容；只把属主修正为主用户、把不在 0600/0400 的
+#   权限收到 0600（已是 0400 就保留），让 khala 能读。空文件或非普通文件只告警并
+#   计入失败，不自动替换。
+# - 没配路径：跳过，写端点保持不鉴权（向前兼容，khala 启动打印警告）。
+ensure_khala_write_token() {
+    if [ -z "$CONFIG_FILE" ]; then
+        return
+    fi
+    local raw
+    raw=$(python3 -c 'import sys, tomllib; d=tomllib.load(open(sys.argv[1], "rb")); v=d.get("khala", {}).get("write_token_file", ""); print(v.strip() if isinstance(v, str) else "", end="")' "$CONFIG_FILE" 2>/dev/null || true)
+    if [ -z "$raw" ]; then
+        log "irisos.toml 未配置 [khala].write_token_file；写端点不鉴权（向前兼容）"
+        return
+    fi
+    local primary_home token_file
+    primary_home=$(getent passwd "$PRIMARY_USER" | cut -d: -f6)
+    [ -n "$primary_home" ] || die "无法取得用户 $PRIMARY_USER 的家目录"
+    token_file="$raw"
+    case "$token_file" in
+        "~") token_file="$primary_home" ;;
+        "~/"*) token_file="${primary_home}/${token_file#\~/}" ;;
+    esac
+    case "$token_file" in
+        /*) ;;
+        *)
+            warn "khala.write_token_file 必须是绝对路径或 ~ 开头：$raw；未生成写凭据文件"
+            FAILURES=$((FAILURES + 1))
+            return
+            ;;
+    esac
+    local dir="${token_file%/*}"
+    [ -n "$dir" ] || dir="/"
+
+    if [ -e "$token_file" ] || [ -L "$token_file" ]; then
+        if [ -L "$token_file" ] || [ ! -f "$token_file" ]; then
+            warn "写凭据文件 $token_file 不是普通文件（不能是符号链接或目录）；khala 会拒绝启动，请人工处理"
+            FAILURES=$((FAILURES + 1))
+            return
+        fi
+        local owner mode
+        owner=$(stat -c '%U' "$token_file" 2>/dev/null || true)
+        if [ "$owner" != "$PRIMARY_USER" ]; then
+            if chown "$PRIMARY_USER:$PRIMARY_USER" "$token_file"; then
+                log "已把写凭据文件属主改为 $PRIMARY_USER:$PRIMARY_USER（内容不变）：$token_file"
+            else
+                warn "修改写凭据文件属主失败：$token_file"
+                FAILURES=$((FAILURES + 1))
+            fi
+        fi
+        mode=$(stat -c '%a' "$token_file" 2>/dev/null || true)
+        case "$mode" in
+            600|400) ;;
+            *)
+                if chmod 0600 "$token_file"; then
+                    log "已把写凭据文件权限改为 0600（内容不变）：$token_file"
+                else
+                    warn "修改写凭据文件权限失败：$token_file"
+                    FAILURES=$((FAILURES + 1))
+                fi
+                ;;
+        esac
+        if [ ! -s "$token_file" ]; then
+            warn "写凭据文件为空：$token_file；khala 会拒绝启动，请删除后重跑本脚本以重新生成"
+            FAILURES=$((FAILURES + 1))
+        else
+            log "已存在写凭据文件 $token_file；保留现有 token（轮换：替换或删除后重跑本脚本并重启 iris-khala.service）"
+        fi
+        return
+    fi
+
+    if [ ! -d "$dir" ]; then
+        if ! install -d -m 0700 -o "$PRIMARY_USER" -g "$PRIMARY_USER" "$dir"; then
+            warn "创建写凭据目录失败：$dir；未生成写凭据文件"
+            FAILURES=$((FAILURES + 1))
+            return
+        fi
+        log "已创建写凭据目录 $dir（$PRIMARY_USER:$PRIMARY_USER 0700）"
+    fi
+
+    local token tmp
+    token=$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')
+    if [ -z "$token" ]; then
+        warn "生成随机写凭据失败（/dev/urandom）；未生成写凭据文件"
+        FAILURES=$((FAILURES + 1))
+        return
+    fi
+    tmp="${token_file}.tmp.$$"
+    rm -f "$tmp"
+    if ! ( umask 077; printf '%s\n' "$token" > "$tmp" ); then
+        unset token
+        rm -f "$tmp"
+        warn "写入写凭据临时文件失败：$tmp"
+        FAILURES=$((FAILURES + 1))
+        return
+    fi
+    unset token
+    if ! chown "$PRIMARY_USER:$PRIMARY_USER" "$tmp" || ! chmod 0600 "$tmp"; then
+        rm -f "$tmp"
+        warn "设置写凭据文件属主/权限失败：$token_file；未生成写凭据文件"
+        FAILURES=$((FAILURES + 1))
+        return
+    fi
+    if ! mv -n "$tmp" "$token_file"; then
+        rm -f "$tmp"
+        warn "写入写凭据文件失败：$token_file"
+        FAILURES=$((FAILURES + 1))
+        return
+    fi
+    if [ -e "$tmp" ]; then
+        # mv -n 在目标已存在时不覆盖，删掉本次临时文件，保留现有文件。
+        rm -f "$tmp"
+        log "写凭据文件 $token_file 已存在；保留现有文件（不覆盖）"
+        return
+    fi
+    if command -v restorecon >/dev/null 2>&1; then
+        restorecon "$token_file" >/dev/null 2>&1 || warn "restorecon $token_file 失败；请检查 SELinux 上下文"
+    fi
+    log "已生成 khala 写端点凭据文件 $token_file（$PRIMARY_USER:$PRIMARY_USER 0600；token 值不打印）"
+}
+
 # 写 boxes 的租户授权 drop-in：IRIS_BOXES__TENANTS。
 #
 # 租户 id 用主用户名，允许主用户与系统服务 iris-infer 访问。boxes 按连接方的
@@ -669,6 +800,7 @@ main() {
     # 最后注入 API key 重启 infer（此时 drop-in 已 daemon-reload）。
     cleanup_legacy_a2a_files
     write_infer_dropins
+    ensure_khala_write_token
     write_boxes_tenant_dropin
     enable_linger_and_user_services
     inject_api_key

@@ -45,6 +45,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     match args.command {
         Command::Serve => {
+            // 写凭据先读完并校验：配置不完整时不要等套接字绑好了才发现。
+            let write_auth = match khala_config.write_token()? {
+                Some(token) => Some(Arc::new(token)),
+                None => {
+                    eprintln!(
+                        "khala：警告：未配置 IRIS_KHALA__WRITE_TOKEN_FILE，写端点不要求凭据；任何能访问写端点套接字的进程都能写图"
+                    );
+                    None
+                }
+            };
             let read_socket = khala_config.control_socket_path();
             let write_socket = daemon::write_socket_path(&read_socket);
             let options = SocketOptions {
@@ -61,8 +71,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             );
             let read_serve =
                 daemon::serve_mcp(read_listener, Handler::new(app.clone(), Surface::Read));
-            let write_serve =
-                daemon::serve_mcp(write_listener, Handler::new(app.clone(), Surface::Write));
+            let write_serve = daemon::serve_mcp_with_auth(
+                write_listener,
+                Handler::new(app.clone(), Surface::Write),
+                write_auth,
+            );
             tokio::pin!(read_serve);
             tokio::pin!(write_serve);
             let mut result: Result<(), Box<dyn std::error::Error>> = Ok(());

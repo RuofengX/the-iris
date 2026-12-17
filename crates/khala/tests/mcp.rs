@@ -120,20 +120,43 @@ fn control_socket(env: &[(String, String)]) -> (PathBuf, PathBuf) {
 }
 
 /// 用 Streamable HTTP 客户端经 Unix 域套接字连 `khala serve` 的 `/mcp`。
-async fn connect(socket: &Path) -> RunningService<RoleClient, ClientConfig> {
+async fn try_connect(
+    socket: &Path,
+    token: Option<&str>,
+) -> Result<RunningService<RoleClient, ClientConfig>, String> {
     let url = "http://localhost/mcp";
+    let mut config = StreamableHttpClientTransportConfig::with_uri(url);
+    if let Some(token) = token {
+        config = config.auth_header(token);
+    }
     let transport = StreamableHttpClientTransport::with_client(
         UnixSocketHttpClient::new(&socket.to_string_lossy(), url),
-        StreamableHttpClientTransportConfig::with_uri(url),
+        config,
     );
     let client = ClientConfig::new(
         ClientCapabilities::default(),
         Implementation::new("the-iris-test", "0.1.0"),
     );
-    tokio::time::timeout(Duration::from_secs(10), client.serve(transport))
+    match tokio::time::timeout(Duration::from_secs(10), client.serve(transport)).await {
+        Ok(Ok(client)) => Ok(client),
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(_) => Err("握手超时".to_string()),
+    }
+}
+
+async fn connect(socket: &Path) -> RunningService<RoleClient, ClientConfig> {
+    try_connect(socket, None)
         .await
-        .expect("握手超时")
-        .expect("握手失败")
+        .unwrap_or_else(|error| panic!("连接 {} 失败：{error}", socket.display()))
+}
+
+async fn connect_with_token(
+    socket: &Path,
+    token: &str,
+) -> RunningService<RoleClient, ClientConfig> {
+    try_connect(socket, Some(token))
+        .await
+        .unwrap_or_else(|error| panic!("带凭据连接 {} 失败：{error}", socket.display()))
 }
 
 async fn call(
@@ -337,6 +360,93 @@ async fn 读端点与写端点分离且能建图编辑查询() {
 }
 
 #[tokio::test]
+async fn 写端点要求独立写凭据而读端点不能写() {
+    let dir = TempDir::new("write-auth");
+    let socket = dir.0.join("khala.sock");
+    let token_path = dir.0.join("write-token");
+    std::fs::write(&token_path, "write-secret\n").unwrap();
+    std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut env = khala_env(&dir.0, &socket);
+    env.push((
+        "IRIS_KHALA__WRITE_TOKEN_FILE".to_string(),
+        token_path.display().to_string(),
+    ));
+    let serve = start_serve(&env, &socket).await;
+    let (read_socket, write_socket) = control_socket(&env);
+
+    // 只读端点不需要写凭据，但永远没有写工具。
+    let read = connect(&read_socket).await;
+    let read_names = tool_names(&read).await;
+    assert!(!read_names.contains(&"create_graph".to_string()));
+    let listed = call(&read, "list_graphs", serde_json::json!({})).await;
+    assert_ne!(listed.is_error, Some(true), "{}", result_text(&listed));
+
+    // 写端点：无凭据与错凭据都不能建立会话；正确凭据可以建图。
+    assert!(
+        try_connect(&write_socket, None).await.is_err(),
+        "无写凭据访问写端点应被拒"
+    );
+    assert!(
+        try_connect(&write_socket, Some("wrong-token"))
+            .await
+            .is_err(),
+        "错写凭据访问写端点应被拒"
+    );
+    let write = connect_with_token(&write_socket, "write-secret").await;
+    let created = call(
+        &write,
+        "create_graph",
+        serde_json::json!({"goal": "凭据隔离"}),
+    )
+    .await;
+    assert_ne!(created.is_error, Some(true), "{}", result_text(&created));
+    let created = result_json(&created);
+    let graph = created["graph"].as_str().unwrap().to_string();
+
+    // 读端点即使知道图 id 也调不到写工具（unknown_tool）。
+    let denied = call(
+        &read,
+        "create_graph",
+        serde_json::json!({"goal": "读端点不能写"}),
+    )
+    .await;
+    assert_eq!(denied.is_error, Some(true));
+    assert_eq!(result_json(&denied)["error"], "unknown_tool");
+    let got = call(&read, "get_graph", serde_json::json!({"graph": graph})).await;
+    assert_ne!(got.is_error, Some(true), "{}", result_text(&got));
+
+    read.cancel().await.ok();
+    write.cancel().await.ok();
+    stop_serve(serve).await;
+}
+
+#[tokio::test]
+async fn 写凭据文件权限过宽时_serve_启动失败() {
+    let dir = TempDir::new("bad-token");
+    let socket = dir.0.join("khala.sock");
+    let token_path = dir.0.join("write-token");
+    std::fs::write(&token_path, "write-secret\n").unwrap();
+    std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let mut env = khala_env(&dir.0, &socket);
+    env.push((
+        "IRIS_KHALA__WRITE_TOKEN_FILE".to_string(),
+        token_path.display().to_string(),
+    ));
+    let output = Command::new(env!("CARGO_BIN_EXE_khala"))
+        .arg("serve")
+        .envs(env.iter().cloned())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .expect("运行 khala serve 失败");
+    assert!(!output.status.success(), "配置错误时 serve 不应启动成功");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("写凭据文件"), "实际：{stderr}");
+    assert!(!socket.exists(), "配置错误时不应绑定套接字");
+}
+
+#[tokio::test]
 async fn 旧_stdio_桥接子命令已移除() {
     let dir = TempDir::new("removed");
     let socket = dir.0.join("nope.sock");
@@ -402,8 +512,8 @@ fn 工具面与参数_schema_由宏生成且保持不变() {
 
     let read = khala::daemon::read_tool_definitions();
     let write = khala::daemon::write_tool_definitions();
-    assert_eq!(read.len(), 14, "读工具集合不变");
-    assert_eq!(write.len(), 24, "写工具集合不变");
+    assert_eq!(read.len(), 15, "读工具集合不变");
+    assert_eq!(write.len(), 26, "写工具集合不变");
     assert!(read.iter().all(|tool| tool.name != "create_graph"));
     assert!(write.iter().all(|tool| tool.name != "list_graphs"));
 
@@ -415,7 +525,14 @@ fn 工具面与参数_schema_由宏生成且保持不变() {
     assert_eq!(required(tool(&write, "create_graph")), ["goal"]);
     let create_graph = &tool(&write, "create_graph").input_schema;
     assert!(create_graph["properties"].get("method_id").is_some());
+    assert!(create_graph["properties"].get("method_version").is_some());
     assert_eq!(create_graph["additionalProperties"], false);
+    assert_eq!(required(tool(&read, "get_replay")), ["graph"]);
+    assert_eq!(required(tool(&write, "export_replay")), ["graph"]);
+    assert_eq!(
+        required(tool(&write, "expand_method")),
+        ["graph", "method_id", "rev"]
+    );
 
     let add_agent = tool(&write, "add_agent").input_schema.clone();
     assert_eq!(

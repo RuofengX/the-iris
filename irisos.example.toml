@@ -185,13 +185,25 @@ include_hidden = true
 # ============================================================================
 # khala（IRIS_KHALA__*）：图谱 MCP 服务（主用户 systemd --user）
 # ============================================================================
-# 字段全集：socket / db_dir / socket_dir / node_socket_dir / retries / a2a.socket。
+# 字段全集：socket / db_dir / socket_dir / node_socket_dir / retries /
+# write_token_file / a2a.socket。
 [khala]
 socket = "~/.agents/khala.sock"
 db_dir = "~/.agents/khala"
 socket_dir = "/run/iris/sockets"
 node_socket_dir = "/run/iris/sockets/khala-nodes"
 retries = 0
+# IRIS_KHALA__WRITE_TOKEN_FILE：写端点（<socket>.write）的 Bearer 写凭据文件路径，
+# 渲染成 IRIS_KHALA__WRITE_TOKEN_FILE。
+# - 配置后写端点的每个请求都要带 Authorization: Bearer <写凭据>；token 只放在
+#   文件里，不写进 irisos.toml、环境变量值、systemd 单元或镜像。
+# - 文件必须是普通文件、仅属主可读（0600 或 0400）、非空且不含空白；khala 以
+#   主用户运行，属主应是主用户。路径可写 ~（khala 按主用户家目录展开）。
+# - provision.sh 会在该文件不存在时自动生成随机 token（属主为主用户、0600，
+#   不覆盖已有文件、不打印内容）；放在持久目录（如 ~/.config/irisos/），不要放
+#   /run 这类重启会丢的目录，否则下次开机 khala 会因读不到文件起不来。
+# - 留空或不写：写端点保持不鉴权（向前兼容，启动打印警告）；生产部署应配置。
+# write_token_file = "~/.config/irisos/khala-write-token"
 
 [khala.a2a]
 # infer 只走本机 UDS

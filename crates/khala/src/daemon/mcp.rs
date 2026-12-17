@@ -216,13 +216,21 @@ impl Handler {
     ) -> CallToolResult {
         tool_result(ops::search_methods(&self.app, params).await)
     }
+
+    #[tool(
+        name = "get_replay",
+        description = "读取某张图最近一次导出的回放记录（JSON）：节点、边、attempt、状态、用量摘要与日志。图 id 已遮蔽，不包含节点作用域凭据、attempt_session 或 A2A 敏感 metadata；需要先在写端点调用 export_replay。"
+    )]
+    async fn get_replay(&self, Parameters(params): Parameters<ops::GraphParams>) -> CallToolResult {
+        tool_result(ops::get_replay(&self.app, params).await)
+    }
 }
 
 #[tool_router(router = write_router)]
 impl Handler {
     #[tool(
         name = "create_graph",
-        description = "新建推理图。自动生成随机、不可枚举的秘密图 id，并创建默认 planner 智能体与 goal 节点；凭返回的 graph id 即可在写端点编辑。card_url 只按路径选 infer 上的智能体（如 /agents/<id>），host 被忽略；留空用 http://localhost。返回 {graph, rev}。"
+        description = "新建推理图。自动生成随机、不可枚举的秘密图 id，并创建默认 planner 智能体与 goal 节点。给 method_id 时按方法模板展开节点、智能体与依赖（方法必须存在、版本一致、未退役/未被取代）；展开会拒绝成环、依赖缺失与上下文条目缺失。card_url 留空用 http://localhost。返回 {graph, rev, method_id, method_version}。"
     )]
     async fn create_graph(
         &self,
@@ -426,6 +434,28 @@ impl Handler {
         Parameters(params): Parameters<ops::VerifyExperienceParams>,
     ) -> CallToolResult {
         tool_result(ops::verify_experience(&self.app, params).await)
+    }
+
+    #[tool(
+        name = "expand_method",
+        description = "把方法模板幂等地展开到已有运行图：新增智能体、节点与 joins 边，needs 边由节点依赖生成；节点契约（does/returns/check/op/resolve_when）写进节点 payload，role/agent 落成运行图智能体。已存在且契约一致的节点跳过，同 id 不同内容返回 duplicate_node。要求图的 rev 当前一致，方法未退役/未被取代且版本一致。"
+    )]
+    async fn expand_method(
+        &self,
+        Parameters(params): Parameters<ops::ExpandMethodParams>,
+    ) -> CallToolResult {
+        tool_result(ops::expand_method(&self.app, params).await)
+    }
+
+    #[tool(
+        name = "export_replay",
+        description = "导出某张图的回放记录（JSON）并存进 graphs.db：节点、边、attempt、状态、用量摘要与日志；图 id 遮蔽，不包含节点作用域凭据、attempt_session 或 A2A 敏感 metadata。导出后可在读端点用 get_replay 获取。"
+    )]
+    async fn export_replay(
+        &self,
+        Parameters(params): Parameters<ops::GraphParams>,
+    ) -> CallToolResult {
+        tool_result(ops::export_replay(&self.app, params).await)
     }
 
     #[tool(

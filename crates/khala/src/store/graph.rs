@@ -10,7 +10,7 @@ use rig_core::completion::Usage;
 use rusqlite::params;
 use tokio_rusqlite::Connection as AsyncConnection;
 
-use super::{StoreError, bad_enum, from_json, json_text};
+use super::{StoreError, bad_enum, from_json, json_text, now_secs};
 use crate::graph::{
     Agent, Edge, EdgeKind, Entry, Graph, GraphStatus, LogEntry, Node, NodeStatus, Role,
 };
@@ -81,7 +81,26 @@ CREATE TABLE IF NOT EXISTS graph_log (
     detail TEXT NOT NULL,
     PRIMARY KEY (graph_id, seq)
 );
+CREATE TABLE IF NOT EXISTS replays (
+    graph_id TEXT PRIMARY KEY,
+    rev INTEGER NOT NULL,
+    exported_at INTEGER NOT NULL,
+    record TEXT NOT NULL
+);
 "#;
+
+/// 一次导出的回放记录（存于 `graphs.db` 的 `replays` 表，每图保留最近一次）。
+#[derive(Debug, Clone)]
+pub struct ReplayRecord {
+    /// 图 id。
+    pub graph_id: String,
+    /// 导出时图的 `rev`。
+    pub rev: u64,
+    /// 导出时间（Unix 秒）。
+    pub exported_at: i64,
+    /// 回放记录的 JSON 文本。
+    pub record: String,
+}
 
 fn role_from_str(value: &str) -> Result<Role, rusqlite::Error> {
     Role::parse(value).ok_or_else(|| bad_enum(2, format!("未知取值 {value}")))
@@ -304,7 +323,14 @@ impl GraphStore {
         self.conn
             .call(move |conn| {
                 let tx = conn.transaction()?;
-                for table in ["agents", "nodes", "edges", "entries", "graph_log"] {
+                for table in [
+                    "agents",
+                    "nodes",
+                    "edges",
+                    "entries",
+                    "graph_log",
+                    "replays",
+                ] {
                     tx.execute(&format!("DELETE FROM {table} WHERE graph_id = ?1"), [&id])?;
                 }
                 tx.execute("DELETE FROM graphs WHERE id = ?1", [&id])?;
@@ -312,6 +338,59 @@ impl GraphStore {
             })
             .await?;
         Ok(())
+    }
+
+    /// 保存（覆盖）一张图最近一次导出的回放记录。
+    pub async fn save_replay(
+        &self,
+        graph_id: &str,
+        rev: u64,
+        record: &str,
+    ) -> Result<(), StoreError> {
+        let graph_id = graph_id.to_string();
+        let record = record.to_string();
+        let exported_at = now_secs();
+        self.conn
+            .call(move |conn| {
+                conn.execute(
+                    "INSERT INTO replays (graph_id, rev, exported_at, record) \
+                     VALUES (?1, ?2, ?3, ?4) \
+                     ON CONFLICT(graph_id) DO UPDATE SET rev = excluded.rev, \
+                     exported_at = excluded.exported_at, record = excluded.record",
+                    params![graph_id, rev as i64, exported_at, record],
+                )?;
+                Ok(())
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// 读一张图最近一次导出的回放记录；没有导出过返回 `None`。
+    pub async fn load_replay(&self, graph_id: &str) -> Result<Option<ReplayRecord>, StoreError> {
+        let graph_id = graph_id.to_string();
+        let record = self
+            .conn
+            .call(move |conn| {
+                let row = conn.query_row(
+                    "SELECT graph_id, rev, exported_at, record FROM replays WHERE graph_id = ?1",
+                    [&graph_id],
+                    |row| {
+                        Ok(ReplayRecord {
+                            graph_id: row.get(0)?,
+                            rev: row.get::<_, i64>(1)? as u64,
+                            exported_at: row.get(2)?,
+                            record: row.get(3)?,
+                        })
+                    },
+                );
+                match row {
+                    Ok(record) => Ok(Some(record)),
+                    Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                    Err(error) => Err(error.into()),
+                }
+            })
+            .await?;
+        Ok(record)
     }
 }
 
