@@ -8,8 +8,9 @@
 # 下面的 Environment= 只是默认值。
 # - infer 只提供本机 Unix 套接字入口 /run/iris/sockets/infer.sock，不做鉴权，
 #   不对网络开放（没有 TCP 监听）；SO_PEERCRED 也不用于认证。
-# - 工具由调用者在 A2A 请求 metadata 的 iris.mcp 里按请求提供任意 stdio /
-#   HTTP MCP；也可用 IRIS_INFER__DEFAULT_MCP 配置所有智能体默认加载的 MCP。
+# - 工具由调用者在 A2A 请求 metadata 的 iris.mcp 里按请求提供 HTTP MCP 服务
+#   （url + 可选 socket）；也可用 IRIS_INFER__DEFAULT_MCP 配置默认 MCP。
+#   infer 不接受 stdio MCP，不会以自身身份启动任意命令。
 # - 只配一张默认卡片 iris；至少要有一个智能体才能启动。
 
 [Unit]

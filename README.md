@@ -19,10 +19,9 @@ crates/
 - `irish` 是交互 shell，AI 聊天经 A2A 调 `infer`，不持有模型密钥；节点推理也由
   `khala` 经 A2A 交给 `infer`。`infer` 是纯推理服务：智能体配置不挂固定 MCP，
   工具由调用者在 A2A 请求 metadata 的 `iris.mcp`（`McpConfig` JSON 数组）里按
-  请求提供（例如 `{"name":"boxes","command":"boxes","args":["mcp","--tenant","iris"]}`）；
-  `infer` 不设 MCP 白名单或形状限制：调用者可按请求提供任意 stdio/HTTP MCP；
-  也可用 `IRIS_INFER__DEFAULT_MCP` 配所有智能体默认加载的 MCP。infer 只监听本机 UDS、免鉴权。
-  `khala mcp`（可加 `--endpoint read` 或 `--endpoint write`）是 khala 的 stdio 代理。
+  请求提供 HTTP MCP 服务（例如 `{"name":"boxes","url":"http://localhost/tenants/iris/mcp","socket":"/run/iris/sockets/boxes.sock"}`）；
+  `infer` 不设 MCP 白名单或形状限制，但只接受 HTTP MCP，不接受 stdio 子进程；infer 只监听本机 UDS、免鉴权。
+  各本机服务（boxes、skill、khala、irish 本机 shell）都在自己的 UDS 上提供 Streamable HTTP MCP。
 - 不设步数、回合数、深度、上下文窗口、token 预算、单任务超时之类硬上限，只做取消
   （`CancelTask`）。
 - 操作系统/裸金属层面的集成留给 the-iris OS 项目（见 [`irisos/README.md`](irisos/README.md)）。

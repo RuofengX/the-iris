@@ -217,8 +217,8 @@ async fn 任务_history_不返回敏感_mcp_metadata() {
         "iris.mcp".to_string(),
         json!([{
             "name": "remote",
-            "transport": "http",
-            "url": "http://127.0.0.1:9000/mcp",
+            "url": "http://localhost/mcp",
+            "socket": "/tmp/infer-test-no-such-mcp.sock",
             "authorization": "Bearer super-secret"
         }]),
     )]));

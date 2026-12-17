@@ -31,9 +31,13 @@ timeout_secs = 0
 socket = "/run/iris/sockets/infer.sock"
 # IRIS_INFER__DB：会话 SQLite 库
 db = "/var/lib/iris-infer/infer.db"
-# IRIS_INFER__DEFAULT_MCP：所有智能体默认加载的 MCP 服务器数组（McpConfig JSON）；
-# 调用者还可按请求在 A2A metadata 的 iris.mcp 里提供任意 stdio / HTTP MCP。
+# IRIS_INFER__DEFAULT_MCP：所有智能体默认加载的 HTTP MCP 服务数组（McpConfig）；
+# 每项用 url + 可选 socket（Unix 域套接字路径）表达，infer 不启动任何 stdio 子进程。
 default_mcp = []
+# [[infer.default_mcp]]
+# name = "skill"
+# url = "http://localhost/mcp"
+# socket = "/run/iris/sockets/skill.sock"
 
 # IRIS_INFER__AGENTS：智能体卡片。
 [[infer.agents]]
@@ -53,9 +57,8 @@ default = true
 [irish.a2a]
 socket = "/run/iris/sockets/infer.sock"
 
-# 单冒号 `:` 把 boxes 作为按请求 MCP 交给 infer
+# 单冒号 `:` 把 boxes 作为 HTTP MCP 交给 infer（URL 路径选租户，经 boxes 套接字）
 [irish.boxes]
-command = "/usr/bin/boxes"
 socket = "/run/iris/sockets/boxes.sock"
 tenant = "iris"
 

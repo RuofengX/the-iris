@@ -57,17 +57,16 @@ infer 只提供本机 Unix 域套接字入口（`http://localhost` 卡片路由�
 `agents` 里每个元素：`id`、`name`、`description`、`version`、`model`、`system_prompt`、
 `temperature`、`allow_self`、`default`。至少要有一个智能体才能启动。
 
-按请求 MCP（请求 metadata 的 `iris.mcp`，值是 `McpConfig` JSON 数组）：
+按请求 MCP（请求 metadata 的 `iris.mcp`，值是 `McpConfig` JSON 数组）以及
+`IRIS_INFER__DEFAULT_MCP`：
 
-- **不设白名单、不做入口形状限制**：调用者可以提供任意 stdio 或 HTTP MCP
-  服务（`command`/`args`/`env`/`cwd`/`url`/`headers`/`authorization`/`timeout_secs`
-  都按 `McpConfig` 传给 `core::McpServer`）。infer 是对本机开放的推理进程。
-  唯一的例外是凭据边界：`McpConfig.env` 仍拒绝 `LD_*`、`IRIS_API_KEY_FILE`、
-  `CREDENTIALS_DIRECTORY`、`IRIS_INFER__*` 这类键，避免子进程直接继承 infer 的密钥环境。
-- **信任模型**：infer 的 UDS 免鉴权，能连上它的本机用户（irisOS 里是 `iris-services`
-  组成员）可以让 infer 以 `iris-infer` 身份启动任意 stdio MCP 命令；这些子进程与
-  infer 同 uid，能看到 `$CREDENTIALS_DIRECTORY` 里的 provider key。因此「provider key
-  只给 infer 独占」指不给其它服务和客户端配置，不等于对能连 infer 的本机用户保密。
+- **只接受 HTTP MCP 服务**：每项是 `{name, url, socket?, headers?, authorization?,
+  prefix_tools?, timeout_secs?}`；`url` 必填，`socket` 给定时 HTTP 客户端经该
+  Unix 域套接字连接并忽略 URL 的 host（本机服务用 `http://localhost/...`）。
+  `transport` 只接受 `http`（默认）；旧的 `command`/`args`/`env`/`cwd` 与
+  `transport:"stdio"` 会被反序列化直接拒绝，infer 不会启动任何子进程。
+- **不设白名单、不做入口形状限制**：任何可达的 HTTP MCP 服务都可以作为工具来源；
+  本机服务（boxes/skill/khala/irish）各自在自己的 UDS 上提供 Streamable HTTP MCP。
 - 有效工具 = 智能体默认 MCP 工具 + 自调用工具（`allow_self` 时）+ 本次请求提供的
   `iris.mcp` 工具，直接合并。
 - 自调用子任务使用新的 `contextId`；父任务 id 必须存在，否则报 `invalid_params`。
@@ -92,16 +91,17 @@ infer 只提供本机 Unix 域套接字入口（`http://localhost` 卡片路由�
 | 变量 | 含义 | 默认 |
 | --- | --- | --- |
 | `IRIS_IRISH__A2A__SOCKET` | infer 的 Unix 套接字路径（`:` 与 `::` 都走这一张根卡片） | `/run/iris/sockets/infer.sock` |
-| `IRIS_IRISH__BOXES__COMMAND` | `boxes` 程序路径（单冒号给 infer 的 MCP 命令） | `/usr/bin/boxes` |
-| `IRIS_IRISH__BOXES__SOCKET` | boxes 守护套接字，传给 `boxes mcp` 的 `IRIS_BOXES__SOCKET_PATH` | `/run/iris/sockets/boxes.sock` |
-| `IRIS_IRISH__BOXES__TENANT` | `boxes mcp --tenant` 绑定的租户 | `iris` |
+| `IRIS_IRISH__BOXES__SOCKET` | boxes 的 Unix 套接字（HTTP MCP 经它连接） | `/run/iris/sockets/boxes.sock` |
+| `IRIS_IRISH__BOXES__TENANT` | URL 路径 `/tenants/<tenant>/mcp` 选中的租户 | `iris` |
 | `IRIS_IRISH__HOST__SOCKET_DIR` | 本机 shell MCP 套接字的父目录 | `/run/iris/sockets` |
 
-- 行首 `:` 走沙盒：本轮 A2A 请求带 `iris.mcp`，内容为 `boxes mcp --tenant <tenant>` 的
-  stdio MCP 配置，环境里带 `IRIS_BOXES__SOCKET_PATH`。
-- 行首 `::` 走本机：懒启动把当前交互 shell 包装成 MCP 的本地服务，请求带
-  `irish mcp --socket <socket>` 的 stdio MCP 配置；命令输出与模型文字按时间顺序
-  印在同一个终端。
+- 行首 `:` 走沙盒：本轮 A2A 请求带 `iris.mcp`，内容为
+  `{"name":"boxes","url":"http://localhost/tenants/<tenant>/mcp","socket":"<boxes.sock>"}`
+  的 HTTP MCP 配置。
+- 行首 `::` 走本机：懒启动把当前交互 shell 包装成 Streamable HTTP MCP 的本地服务
+  （随机 UDS 上监听 `/mcp`），请求带
+  `{"name":"irish","url":"http://localhost/mcp","socket":"<随机 sock>"}`；命令输出与
+  模型文字按时间顺序印在同一个终端。
 - 本机 MCP 每次启动在 `HOST__SOCKET_DIR` 下建随机专用子目录与随机套接字名
   （`<dir>/irish-<随机>/<随机>.sock`）：专用目录 `2710+setgid`、套接字 `0660`；
   回退目录 `$XDG_RUNTIME_DIR/iris` 或临时目录收紧为 `0700` / `0600`。drop 时删除

@@ -2,7 +2,7 @@
 # 配置来自 irisos.toml 渲染的 10-config.conf；下面的 Environment= 是默认值。
 # 只读自己的 IRIS_SKILL__*，不读配置文件、没有 --config；变量表见
 # docs/design/config.md。套接字固定 0660、属组继承共享目录 setgid。
-# 调用者可在 A2A 请求 metadata 的 iris.mcp 里用 `skill mcp` 启动它。
+# 调用者在 A2A 请求 metadata 的 iris.mcp 里提供它的 HTTP MCP 即可（无需启动子进程）。
 [Unit]
 Description=irisOS skill 技能库 MCP 服务（用户级）
 

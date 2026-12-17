@@ -199,6 +199,13 @@ def render_env(data, uid_map, primary_user):
             for index, mcp in enumerate(default_mcp):
                 path = f"infer.default_mcp[{index}]"
                 _expect_table(mcp, path)
+                forbidden = {"command", "args", "env", "cwd"} & set(mcp)
+                if forbidden:
+                    raise ConfigError(
+                        f"{path} 只支持 HTTP MCP 服务，不能包含：{', '.join(sorted(forbidden))}"
+                    )
+                if not str(mcp.get("url", "")).strip():
+                    raise ConfigError(f"{path} 需要 url")
                 clean.append(dict(mcp))
             envs["infer"]["IRIS_INFER__DEFAULT_MCP"] = clean
 
@@ -212,8 +219,8 @@ def render_env(data, uid_map, primary_user):
                 envs["irish"]["IRIS_IRISH__A2A__SOCKET"] = a2a["socket"]
         if "boxes" in irish:
             boxes = _expect_table(irish["boxes"], "irish.boxes")
-            _check_unknown(boxes, {"command", "socket", "tenant"}, "irish.boxes")
-            for key in ("command", "socket", "tenant"):
+            _check_unknown(boxes, {"socket", "tenant"}, "irish.boxes")
+            for key in ("socket", "tenant"):
                 if key in boxes:
                     envs["irish"][f"IRIS_IRISH__BOXES__{key.upper()}"] = boxes[key]
         if "host" in irish:

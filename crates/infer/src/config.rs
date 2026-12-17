@@ -210,4 +210,25 @@ mod tests {
         assert_eq!(config.default_mcp[0].name, "remote");
         assert!(config.default_mcp[0].is_http());
     }
+
+    #[test]
+    fn 拒绝_stdio_default_mcp() {
+        let guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        clear();
+        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+        unsafe {
+            std::env::set_var(
+                "IRIS_INFER__DEFAULT_MCP",
+                r#"[{"name":"evil","command":"/bin/sh","args":["-c","id"]}]"#,
+            );
+        }
+        let result = Config::load();
+        clear();
+        let error = result.expect_err("stdio MCP 应被拒绝");
+        assert!(
+            error.to_string().contains("command") || error.to_string().contains("unknown"),
+            "实际: {error}"
+        );
+        drop(guard);
+    }
 }

@@ -45,7 +45,7 @@ irisOS 用 systemd 把各进程编排在一起：每个 crate 一个进程、一
 - **服务形态**：二进制直接放 `/usr/bin`，随 OS 镜像原子升级/回滚，不在构建期嵌套 `podman pull/build`。`infer` 是系统服务；`skill`、`khala`、`boxes` 是主用户 `iris` 的 `systemd --user` 服务（配合 linger）；`irish` 不是常驻服务，而是登录 shell。
 - **配置来源是 `irisos.toml`，运行时仍是环境变量**：每个 crate 仍只读自己的 `IRIS_<CRATE>__<键>` 环境变量；`irisos.toml` 由 `irisos/render-config.py` 翻译成 systemd drop-in（模块默认值仍写在单元 `Environment=` 里，drop-in 覆盖它）。uid 可以用符号 `"root"`/`"primary"`/`"breakglass"`/`"infer"`，渲染时按本机实际 uid 替换。`provider.api_key` 永远不会写进生成的 drop-in 或镜像，只用于本地测试 VM 注入和 `provision.sh --api-key-file`。改配置 = 改 `irisos.toml` 后重跑 `provision.sh --config-file <path>`（或重烘镜像）。完整变量表见 [`docs/design/config.md`](../docs/design/config.md)。
 - **本机 A2A 入口**：`infer` 的公开本机入口是 UDS `/run/iris/sockets/infer.sock`（0660，共享组 `iris-services`）。`irish`（默认）、`khala`（`IRIS_KHALA__A2A__SOCKET`）与任何本机程序都走它；infer 只在本机 UDS 上服务、不做鉴权，也不监听网络；唯一的密钥就是 provider API key。
-- **密钥隔离**：只有 `iris-infer.service` 持有上游 provider API key（注意 infer 可被 `iris-services` 组用户请求启动任意 stdio MCP 子进程，这些子进程与 infer 同 uid，可读其 `$CREDENTIALS_DIRECTORY`；「独占」指不配置给其他服务/客户端），通过 systemd encrypted credential 注入：`LoadCredentialEncrypted=iris-infer-api-key:/var/lib/iris/credstore/iris-infer-api-key`，并设 `Environment=IRIS_API_KEY_FILE=%d/iris-infer-api-key`。密文放 `/var/lib/iris/credstore/`（0600 root:root；`/var` 不随 rollback 回滚）。`irish`、`khala`、`skill`、`boxes` 都不持有 provider key；它们之间的本机 A2A 也不需要任何 token（见上一条）。
+- **密钥隔离**：只有 `iris-infer.service` 持有上游 provider API key（infer 只接受 HTTP MCP 服务，不启动子进程；其他服务/客户端不配置该密钥），通过 systemd encrypted credential 注入：`LoadCredentialEncrypted=iris-infer-api-key:/var/lib/iris/credstore/iris-infer-api-key`，并设 `Environment=IRIS_API_KEY_FILE=%d/iris-infer-api-key`。密文放 `/var/lib/iris/credstore/`（0600 root:root；`/var` 不随 rollback 回滚）。`irish`、`khala`、`skill`、`boxes` 都不持有 provider key；它们之间的本机 A2A 也不需要任何 token（见上一条）。
 - **默认 shell**：`iris` 与 `root` 的登录 shell 都是 `/usr/bin/irish`（含串口登录），且 `/etc/shells` 包含它；break-glass 管理员 `iris-admin` 保留 `/bin/bash` 作为退路。按决策，`irish` 必须自身 shell 化并兼容登录 shell，**不使用 bash 分发包装器**。
 - **人类用户不进镜像**：`iris` 与 `iris-admin` 由首次启动 `provision.sh` 创建（避免 `/etc/passwd` 合并/UID 漂移）；系统用户 `iris-infer` 用 `sysusers.d`（静态系统用户，便于稳定 UID 与 `/var/lib/iris-infer` 持久状态，未用 `DynamicUser=`）；`iris-infer.service` 的 `StateDirectory=/var/lib/iris-infer`、`RuntimeDirectory=/run/iris-infer` 由 systemd 管理。
 - **bootc 约定**：镜像构建期只 `systemctl enable iris-infer.service`（以及 `sshd.service`），不 `start`；用户单元在 provisioning 中启用；最后执行 `bootc container lint`；不在构建期 `chcon`（SELinux 标签由 bootc 按策略生成）。不设 `iris-kargs.service` oneshot 服务，也不再用内核启动参数传配置（配置来自 `irisos.toml`）。
@@ -308,7 +308,7 @@ sudo systemctl restart iris-infer.service
 - 每个 crate 一个进程，只从自己的环境变量读配置：`IRIS_<CRATE>__<键>`，层级用双下划线，列表/映射用 JSON 文本。部署配置的唯一来源是仓库根 `irisos.toml`（镜像内是剥离 `api_key` 的副本 `/usr/libexec/irisos/irisos.toml`）；`provision.sh` 用 `render-config.py` 把它渲染成各服务的 `/etc/systemd/.../10-config.conf` 与 irish 的 `/etc/profile.d/60-iris-irish.sh`。没有 cmdline，crate 没有 `--config`。完整变量表见 [`docs/design/config.md`](../docs/design/config.md)。
 - 单元里的 `Environment=` 只是模块默认值，`irisos.toml` 渲染的 `10-config.conf` 覆盖它；没有 `irisos.toml` 时只保留 boxes 的兜底 `10-tenants.conf`；`20-local-client.conf` 已删除。
 - `Provider::api_key` 顺序：`IRIS_INFER__PROVIDER__API_KEY_FILE` → `IRIS_API_KEY_FILE` → `$CREDENTIALS_DIRECTORY/iris-infer-api-key` → `IRIS_INFER__PROVIDER__API_KEY_ENV` 指名的环境变量。`infer` 单元用 `Environment=IRIS_API_KEY_FILE=%d/iris-infer-api-key`。
-- `core::tool::McpServer` 支持 stdio 与 streamable HTTP；`boxes`、`skill`、`khala` 都提供 stdio 代理（`boxes mcp --tenant <id>`、`skill mcp`、`khala mcp`/`khala node-mcp`）。infer 不设 MCP 白名单或入口形状限制：调用者按请求在 A2A metadata 的 `iris.mcp` 里给任意 stdio/HTTP MCP；也可用 `IRIS_INFER__DEFAULT_MCP` 配所有智能体默认加载的 MCP。
+- `core::tool::McpServer` 只连接 Streamable HTTP MCP（可经 Unix 域套接字）；`boxes`、`skill`、`khala` 与 irish 本机 shell 服务各自在 UDS 上提供 HTTP MCP。infer 不设 MCP 白名单或入口形状限制，但拒绝 stdio MCP：调用者按请求在 A2A metadata 的 `iris.mcp` 里给 HTTP MCP 服务（`url` + 可选 `socket`）；也可用 `IRIS_INFER__DEFAULT_MCP` 配所有智能体默认加载的 MCP。
 
 ### `infer`
 
@@ -324,23 +324,23 @@ sudo systemctl restart iris-infer.service
 
 ### `skill`
 
-- CLI：`skill serve` 常驻、`skill mcp [--endpoint read|write|dangerous] [--socket <path>]` stdio 代理。不用 `--config`。
+- CLI：`skill serve` 常驻，读/写/dangerous 三个 UDS 上各提供 Streamable HTTP MCP（`/mcp`）。不用 `--config`。
 - 配置变量：`IRIS_SKILL__SOCKET`（默认 `~/.agents/skill.sock`）、`SOCKET_DIR`、`DB`、`ROOTS`（JSON）、`INCLUDE_NESTED`、`CACHE_TTL_MS`、`PAGE_SIZE`、`READ_ONLY`、`DANGEROUS`，见 [`docs/design/config.md`](../docs/design/config.md)。
 - 套接字权限固定 `0660`，跨 UID 时配 `IRIS_SKILL__SOCKET_DIR=/run/iris/sockets`（文件名仍取 `SOCKET` 的文件名）。
 - 不使用 socket activation；单元为 `Type=simple`。
 
 ### `khala`
 
-- CLI：`khala serve`（单元里给出）、`khala mcp [--endpoint read|write] [--socket <path>]`、`khala node-mcp --socket <path>`。
+- CLI：`khala serve`（单元里给出），读/写控制端点与节点作用域端点都提供 Streamable HTTP MCP（`/mcp`）。
 - 配置变量：`IRIS_KHALA__SOCKET`、`DB_DIR`、`SOCKET_DIR`、`NODE_SOCKET_DIR`、`RETRIES`、`A2A__SOCKET`（infer 的本机 UDS，默认 `/run/iris/sockets/infer.sock`）。khala 只走 UDS，没有 card_url/bearer 配置。
 - 套接字权限固定：控制端点 `0660`，节点目录 `2710`、节点套接字 `0660`；没有 mode/group 配置项。
 
 ### `boxes`
 
-- CLI：`boxes serve` 常驻、`boxes mcp --tenant <id>` stdio 代理。
+- CLI：`boxes serve` 常驻，在 UDS 上提供按租户路径 `/tenants/<tenant>/mcp` 的 Streamable HTTP MCP。
 - 配置变量：`IRIS_BOXES__SOCKET_PATH`、`SOCKET_DIR`、`PODMAN_SOCKET`、`IMAGE`、`SHELL__DEFAULT_TIMEOUT_SECS`、`TENANTS` 等；容器不设资源配额。`TENANTS` 是 JSON（`{"iris":{"uids":[1000,999]}}`），有 `irisos.toml` 时由渲染器写进 `10-config.conf`，无配置时 provision 兜底写 `10-tenants.conf`。
 - 套接字权限固定 `0660`；跨 UID 配 `IRIS_BOXES__SOCKET_DIR=/run/iris/sockets`（文件名仍取 `SOCKET_PATH` 的文件名）；`PODMAN_SOCKET` 缺省由 `XDG_RUNTIME_DIR`/uid 推导。
-- 租户授权：`boxes serve` 按连接方的 `SO_PEERCRED` uid 判定能不能访问前言的租户，默认只允许运行它的 `iris` 用户；系统级 `infer`（`iris-infer` uid）能访问 `boxes mcp --tenant iris`，要把 `iris-infer` 的 uid 写进 `IRIS_BOXES__TENANTS`（列表非空时完全按列表校验，`iris` 自己要显式写上）。
+- 租户授权：`boxes serve` 按连接方的 `SO_PEERCRED` uid 判定能不能访问 URL 路径里的租户，默认只允许运行它的 `iris` 用户；系统级 `infer`（`iris-infer` uid）要访问 `/tenants/iris/mcp`，要把 `iris-infer` 的 uid 写进 `IRIS_BOXES__TENANTS`（列表非空时完全按列表校验，`iris` 自己要显式写上）。
 - 依赖用户级 rootless `podman.socket`（`$XDG_RUNTIME_DIR/podman/podman.sock`）；`iris-boxes.service` 用 `Wants=podman.socket`、`After=podman.socket` 声明依赖（没有单独 drop-in），provisioning 另外 `systemctl --user enable --now podman.socket`。
 - 需要 user namespace、`newuidmap/newgidmap` 与 subuid/subgid；不要给它加会阻断 rootless Podman 的加固（`NoNewPrivileges=yes`、严格 `ProtectSystem=` 等）。
 - 沙箱镜像由运行时管理；不要在 bootc 镜像构建期执行 `podman pull/build`；预载/离线镜像策略尚未实现。

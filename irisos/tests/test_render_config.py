@@ -51,7 +51,10 @@ class RenderConfigTests(unittest.TestCase):
             khala_conf = root / "etc/systemd/user/iris-khala.service.d/10-config.conf"
             self.assertIn("IRIS_KHALA__A2A__SOCKET=/run/iris/sockets/infer.sock", khala_conf.read_text())
             irish_profile = root / "etc/profile.d/60-iris-irish.sh"
-            self.assertIn("export IRIS_IRISH__A2A__SOCKET=/run/iris/sockets/infer.sock", irish_profile.read_text())
+            profile_text = irish_profile.read_text()
+            self.assertIn("export IRIS_IRISH__A2A__SOCKET=/run/iris/sockets/infer.sock", profile_text)
+            self.assertIn("export IRIS_IRISH__BOXES__SOCKET=/run/iris/sockets/boxes.sock", profile_text)
+            self.assertIn("export IRIS_IRISH__BOXES__TENANT=iris", profile_text)
             # 密钥绝不进入生成的任何文件。
             for path in root.rglob("*"):
                 if path.is_file():
@@ -69,6 +72,12 @@ class RenderConfigTests(unittest.TestCase):
             RENDER.render_env({"infer": {"not_a_field": 1}}, self.uids, "iris")
         with self.assertRaises(RENDER.ConfigError):
             RENDER.render_env({"boxes": {"not_a_field": 1}}, self.uids, "iris")
+        with self.assertRaises(RENDER.ConfigError):
+            RENDER.render_env(
+                {"infer": {"default_mcp": [{"name": "x", "command": "/bin/sh"}]}},
+                self.uids,
+                "iris",
+            )
 
     def test_剥离密钥并可重新解析(self) -> None:
         clean = RENDER.strip_secrets(self.data)

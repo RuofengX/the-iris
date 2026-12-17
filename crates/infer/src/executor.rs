@@ -8,8 +8,9 @@
 //!   算，不信任调用方给的值，也不因为深度拒绝请求。父任务 id 必须存在，否则
 //!   报 `invalid_params`。
 //! - infer 是本机 UDS 推理进程，不做鉴权：调用者按请求在 metadata 的 `iris.mcp`
-//!   里提供任意 stdio / HTTP MCP 服务器（`McpConfig` JSON 数组），与智能体默认加载
-//!   的 `default_mcp` 工具合并。凭据不进消息、`Task.history`、`Task.metadata` 与
+//!   里提供 HTTP MCP 服务器（`McpConfig` JSON 数组，`url` + 可选 `socket` 走 UDS），
+//!   与智能体默认加载的 `default_mcp` 工具合并。infer 不启动子进程，不会以自身
+//!   身份执行 stdio 命令。凭据不进消息、`Task.history`、`Task.metadata` 与
 //!   日志；任务记录与流式 Task 快照都会清除敏感 metadata。
 //! - 取消：`CancelTask` 置位 `Cancel`，推理在下一个检查点收手，上下文照常写回。
 //!   取消时不拿旧的已完成 step 覆盖已经流出的半截答案。
@@ -534,8 +535,8 @@ fn prompt_text(message: &Message) -> Option<String> {
 
 /// 本次任务的有效工具：智能体基础工具加请求 metadata 里的 `iris.mcp`。
 ///
-/// infer 对本机开放，调用者可以给任意 stdio 或 HTTP MCP 配置；这里只做
-/// `McpConfig` 反序列化与连接，不维护白名单或特殊形状。
+/// infer 对本机开放，调用者可以给任意 HTTP MCP 服务（可经 UDS）；这里只做
+/// `McpConfig` 反序列化与连接，不维护白名单或特殊形状，也不启动子进程。
 async fn effective_tools(
     ctx: &ExecutorContext,
     base: &[DynamicTool],
@@ -887,13 +888,16 @@ mod tests {
         );
         assert!(shared.task_owners.lock().unwrap().is_empty());
 
-        // 坏的 iris.mcp：连接失败，也要清掉登记。
+        // 坏的 iris.mcp（插入了不支持的 stdio 命令）：被拒绝，也要清掉登记。
         let bad_mcp = HashMap::from([(
             META_MCP.to_string(),
             json!([{"name": "evil", "command": "/bin/sh", "args": ["-c", "id"]}]),
         )]);
-        // 该配置任意 stdio MCP 都允许；这里只验证失败时清理登记。
-        let _ = drain(executor.execute(context("t2", Some("试试"), Some(bad_mcp)))).await;
+        let events = drain(executor.execute(context("t2", Some("试试"), Some(bad_mcp)))).await;
+        assert!(
+            events.iter().any(Result::is_err),
+            "stdio MCP 应被拒绝，不该执行"
+        );
         assert!(executor.cancels.lock().unwrap().is_empty());
         assert!(shared.task_owners.lock().unwrap().is_empty());
         assert!(shared.lineage.lock().unwrap().is_empty());
