@@ -2440,6 +2440,7 @@ version = "0.1.0"
 dependencies = [
  "a2a-client-lf",
  "a2a-lf",
+ "axum",
  "clap",
  "core",
  "futures",
@@ -4034,6 +4035,8 @@ dependencies = [
  "http",
  "http-body",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "indexmap",
  "jiff 1.1.1",
  "libc",

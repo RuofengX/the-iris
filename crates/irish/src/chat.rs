@@ -1116,7 +1116,6 @@ mod tests {
         let socket = dir.join("boxes.sock");
         std::fs::write(&socket, b"").unwrap();
         let boxes = Boxes {
-            command: "/usr/bin/boxes".to_string(),
             socket: socket.to_string_lossy().into_owned(),
             tenant: "iris".to_string(),
         };
@@ -1149,17 +1148,13 @@ mod tests {
         assert_eq!(servers.len(), 1, "实际: {servers:?}");
         let server = &servers[0];
         assert_eq!(server["name"], "boxes");
-        assert_eq!(server["command"], "/usr/bin/boxes");
-        assert_eq!(
-            server["args"],
-            serde_json::json!(["mcp", "--tenant", "iris"])
-        );
-        assert_eq!(
-            server["env"]["IRIS_BOXES__SOCKET_PATH"],
-            socket.to_string_lossy().as_ref()
-        );
+        assert_eq!(server["transport"], "http");
+        assert_eq!(server["url"], "http://localhost/tenants/iris/mcp");
+        assert_eq!(server["socket"], socket.to_string_lossy().as_ref());
         assert_eq!(server["prefix_tools"], false);
-        assert!(server["transport"].as_str().is_some());
+        assert!(server.get("command").is_none());
+        assert!(server.get("args").is_none());
+        assert!(server.get("env").is_none());
         handle.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1198,22 +1193,16 @@ mod tests {
         assert_eq!(servers.len(), 1, "实际: {servers:?}");
         let server = &servers[0];
         assert_eq!(server["name"], "irish");
-        assert!(
-            server["command"]
-                .as_str()
-                .is_some_and(|path| path.contains("irish")),
-            "command 应是当前 irish 可执行文件: {server}"
-        );
+        assert_eq!(server["transport"], "http");
+        assert_eq!(server["url"], "http://localhost/mcp");
         assert_eq!(
-            server["args"],
-            serde_json::json!([
-                "mcp",
-                "--socket",
-                "/run/iris/sockets/irish-4f2a9c0d/2b8e71a3.sock"
-            ])
+            server["socket"],
+            "/run/iris/sockets/irish-4f2a9c0d/2b8e71a3.sock"
         );
-        assert_eq!(server["env"], serde_json::json!({}));
         assert_eq!(server["prefix_tools"], false);
+        assert!(server.get("command").is_none());
+        assert!(server.get("args").is_none());
+        assert!(server.get("env").is_none());
         handle.abort();
     }
 
@@ -1250,7 +1239,6 @@ mod tests {
     #[test]
     fn boxes_套接字缺失时给出明确错误() {
         let boxes = Boxes {
-            command: "/usr/bin/boxes".to_string(),
             socket: "/nonexistent/boxes-irish-test.sock".to_string(),
             tenant: "iris".to_string(),
         };

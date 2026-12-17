@@ -345,9 +345,10 @@ fn 版本与用法() {
     let out = irish(&home, &["--help"], None);
     assert_eq!(code(&out), 0);
     let text = stdout(&out);
-    for expect in [": 问题", ":: 问题", "-c", "-p", "irish mcp --socket"] {
+    for expect in [": 问题", ":: 问题", "-c", "-p"] {
         assert!(text.contains(expect), "用法里应有 {expect}：{text}");
     }
+    assert!(!text.contains("irish mcp"), "已移除 mcp 子命令：{text}");
 }
 
 #[test]
@@ -370,19 +371,13 @@ fn 一次问_ai_没配地址时报错退出() {
 }
 
 #[test]
-fn mcp_子命令连不上套接字时明确报错() {
-    let home = Home::new("mcp-missing");
-    let out = irish(
-        &home,
-        &["mcp", "--socket", "/nonexistent/irish-mcp-test.sock"],
-        None,
-    );
-    assert_eq!(code(&out), 1);
-    assert!(stdout(&out).is_empty(), "MCP 协议通道不应该被错误污染");
-    let text = stderr(&out);
-    assert!(text.contains("连不上守护进程"), "实际: {text}");
-    assert!(
-        !text.contains("IRIS_IRISH__"),
-        "mcp 子命令不应该读 irish 配置：{text}"
+fn mcp_不再是子命令而按脚本处理() {
+    let home = Home::new("mcp-script");
+    let out = irish(&home, &["mcp", "--socket", "/nonexistent/x.sock"], None);
+    assert_eq!(
+        code(&out),
+        127,
+        "应尝试当脚本执行并报找不到：{}",
+        stderr(&out)
     );
 }

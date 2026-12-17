@@ -19,19 +19,20 @@ use khala::graph::{
 };
 use khala::store::{ExperienceInput, ExperienceQuery, Scope};
 use rig_core::completion::Usage;
+use rmcp::RoleClient;
 use rmcp::ServiceExt;
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig, ContentBlock,
     Implementation,
 };
 use rmcp::service::RunningService;
-use rmcp::transport::async_rw::AsyncRwTransport;
-use rmcp::{RoleClient, RoleServer};
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use rmcp::transport::{StreamableHttpClientTransport, UnixSocketHttpClient};
 use serde_json::{Map, Value, json};
-use tokio::net::UnixStream;
 use tokio::sync::{Mutex, Notify};
 
 static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
+static NEXT_SOCKET: AtomicUsize = AtomicUsize::new(0);
 
 struct TempDir(PathBuf);
 
@@ -99,59 +100,59 @@ fn json_args(value: Value) -> Map<String, Value> {
     value.as_object().cloned().unwrap_or_default()
 }
 
-/// 在进程内用 rmcp 客户端/服务端 duplex 调一次工具：走的就是真实宏生成的路由。
+/// 建一个本次调用专用的临时套接字路径。
+fn temp_socket(label: &str) -> PathBuf {
+    let id = NEXT_SOCKET.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("khala-{}-{label}-{id}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    path
+}
+
+/// 在临时 Unix 套接字上起一个 `/mcp` 端点并返回已握手的 HTTP 客户端。
+async fn serve_and_connect<H>(socket: &Path, handler: H) -> RunningService<RoleClient, ClientConfig>
+where
+    H: rmcp::ServerHandler + Clone + Send + Sync + 'static,
+{
+    let listener = core::daemon::bind_unix(socket)
+        .await
+        .expect("绑定测试套接字失败");
+    let server_socket = socket.to_path_buf();
+    tokio::spawn(async move {
+        let _ = daemon::serve_mcp(listener, handler).await;
+        let _ = std::fs::remove_file(&server_socket);
+    });
+    connect_http(socket).await
+}
+
+/// 在进程内用 Streamable HTTP 客户端经 Unix 套接字调一次工具。
 async fn call_surface(
     app: &Arc<App>,
     surface: daemon::Surface,
     tool: &str,
     arguments: Value,
 ) -> CallToolResult {
-    let (server_io, client_io) = tokio::io::duplex(256 * 1024);
+    let socket = temp_socket("surface");
     let handler = daemon::Handler::new(app.clone(), surface);
-    tokio::spawn(async move {
-        let (read, write) = tokio::io::split(server_io);
-        let transport = AsyncRwTransport::<RoleServer, _, _>::new(read, write);
-        if let Ok(running) = handler.serve(transport).await {
-            let _ = running.waiting().await;
-        }
-    });
-    let (read, write) = tokio::io::split(client_io);
-    let transport = AsyncRwTransport::<RoleClient, _, _>::new(read, write);
-    let client = ClientConfig::new(
-        ClientCapabilities::default(),
-        Implementation::new("the-iris-test", "0.1.0"),
-    );
-    let client = client.serve(transport).await.expect("握手失败");
+    let client = serve_and_connect(&socket, handler).await;
     let result = mcp_call(&client, tool, Value::Object(json_args(arguments))).await;
     client.cancel().await.unwrap();
+    let _ = std::fs::remove_file(&socket);
     result
 }
 
-/// 在进程内调一次节点作用域端点（真实 `NodeScopedHandler` + 它的工具路由）。
+/// 在进程内用 Streamable HTTP 客户端经 Unix 套接字调一次节点作用域端点。
 async fn call_node_scoped(
     registry: Arc<daemon::AttemptRegistry>,
     token: &str,
     tool: &str,
     arguments: Value,
 ) -> CallToolResult {
-    let (server_io, client_io) = tokio::io::duplex(256 * 1024);
+    let socket = temp_socket("node");
     let handler = daemon::NodeScopedHandler::new(registry, token.to_string());
-    tokio::spawn(async move {
-        let (read, write) = tokio::io::split(server_io);
-        let transport = AsyncRwTransport::<RoleServer, _, _>::new(read, write);
-        if let Ok(running) = handler.serve(transport).await {
-            let _ = running.waiting().await;
-        }
-    });
-    let (read, write) = tokio::io::split(client_io);
-    let transport = AsyncRwTransport::<RoleClient, _, _>::new(read, write);
-    let client = ClientConfig::new(
-        ClientCapabilities::default(),
-        Implementation::new("the-iris-test", "0.1.0"),
-    );
-    let client = client.serve(transport).await.expect("握手失败");
+    let client = serve_and_connect(&socket, handler).await;
     let result = mcp_call(&client, tool, Value::Object(json_args(arguments))).await;
     client.cancel().await.unwrap();
+    let _ = std::fs::remove_file(&socket);
     result
 }
 
@@ -245,17 +246,21 @@ fn immediate_dispatcher(recorded: Arc<Mutex<Vec<Recorded>>>) -> NodeDispatcher {
     })
 }
 
-async fn connect_unix(socket: &Path) -> RunningService<RoleClient, ClientConfig> {
-    let stream = UnixStream::connect(socket)
-        .await
-        .unwrap_or_else(|error| panic!("连接节点套接字 {} 失败：{error}", socket.display()));
-    let (read, write) = stream.into_split();
-    let transport = AsyncRwTransport::<RoleClient, _, _>::new(read, write);
+async fn connect_http(socket: &Path) -> RunningService<RoleClient, ClientConfig> {
+    let url = "http://localhost/mcp";
+    let transport = StreamableHttpClientTransport::with_client(
+        UnixSocketHttpClient::new(&socket.to_string_lossy(), url),
+        StreamableHttpClientTransportConfig::with_uri(url),
+    );
     let client = ClientConfig::new(
         ClientCapabilities::default(),
         Implementation::new("the-iris-test", "0.1.0"),
     );
-    client.serve(transport).await.expect("握手失败")
+    match tokio::time::timeout(Duration::from_secs(10), client.serve(transport)).await {
+        Ok(Ok(client)) => client,
+        Ok(Err(error)) => panic!("连接 {} 握手失败：{error}", socket.display()),
+        Err(_) => panic!("连接 {} 握手超时", socket.display()),
+    }
 }
 
 async fn mcp_call(
@@ -551,7 +556,7 @@ async fn 节点作用域凭据只能写本次尝试() {
         .mode()
         & 0o777;
     assert_eq!(socket_mode, 0o660, "节点套接字默认权限应为 0660");
-    let a_client = connect_unix(Path::new(&current_socket)).await;
+    let a_client = connect_http(Path::new(&current_socket)).await;
     let tools = a_client.peer().list_tools(None).await.unwrap();
     let mut names: Vec<&str> = tools.tools.iter().map(|tool| tool.name.as_ref()).collect();
     names.sort_unstable();
@@ -579,7 +584,7 @@ async fn 节点作用域凭据只能写本次尝试() {
 
     // b 的凭据只能写 b：即使参数里塞了别的图/节点也会被忽略。
     let b_socket = b_record.endpoint["socket"].as_str().unwrap().to_string();
-    let b_client = connect_unix(Path::new(&b_socket)).await;
+    let b_client = connect_http(Path::new(&b_socket)).await;
     let submitted = mcp_call(
         &b_client,
         "submit",
@@ -662,7 +667,7 @@ async fn 节点作用域凭据只能写本次尝试() {
         .await
     };
     let c_socket = c_record.endpoint["socket"].as_str().unwrap().to_string();
-    let c_client = connect_unix(Path::new(&c_socket)).await;
+    let c_client = connect_http(Path::new(&c_socket)).await;
     let cancelled = mcp_call(&c_client, "cancel", json!({"note": "节点自己取消"})).await;
     assert_ne!(
         cancelled.is_error,
@@ -1582,7 +1587,7 @@ async fn 经验检索不传_limit_不截断且_limit_0_返回空() {
 }
 
 #[tokio::test]
-async fn 节点套接字目录_0710_组内不可列目录且已知路径可连() {
+async fn 节点套接字目录_2710_组内不可列目录且已知路径可连() {
     let dir = TempDir::new("nodedirmode");
     let config = base_config(&dir.0);
     let captured: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -1625,12 +1630,15 @@ async fn 节点套接字目录_0710_组内不可列目录且已知路径可连()
         .expect("读节点套接字目录")
         .permissions()
         .mode()
-        & 0o777;
-    assert_eq!(mode, 0o710, "节点套接字目录应为 0710（组内可穿不可列）");
+        & 0o7777;
+    assert_eq!(
+        mode, 0o2710,
+        "节点套接字目录应为 2710（setgid，组内可穿不可列）"
+    );
     assert_eq!(mode & 0o040, 0, "组内不该能列目录枚举 attempt token");
 
     // infer 依然可以按已知具体路径连接并拿到节点工具。
-    let client = connect_unix(path).await;
+    let client = connect_http(path).await;
     let tools = client.peer().list_tools(None).await.unwrap();
     let mut names: Vec<&str> = tools.tools.iter().map(|tool| tool.name.as_ref()).collect();
     names.sort_unstable();
