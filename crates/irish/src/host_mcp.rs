@@ -711,8 +711,9 @@ mod tests {
     impl TempDir {
         fn new(_label: &str) -> Self {
             let id = NEXT_DIR.fetch_add(1, AtomicOrdering::Relaxed);
-            // 套接字路径受 Linux SUN_LEN 限制；测试临时目录名也尽量短。
-            let dir = std::env::temp_dir().join(format!("i{}-{id}", std::process::id()));
+            // 套接字路径受 Linux SUN_LEN 限制；测试目录固定放 /tmp，避免 TMPDIR 很长时
+            // 被误判成主目录不可用而走回退分支。
+            let dir = PathBuf::from("/tmp").join(format!("i{}-{id}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             Self(dir)
