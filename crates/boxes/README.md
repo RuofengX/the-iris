@@ -7,10 +7,10 @@
 ## 架构
 
 ```text
-MCP 客户端 --stdio--> boxes mcp --tenant <id>
-                          |  Unix 域套接字（默认 0660，可配），首行 JSON 前言 {"tenant":"<id>"}
-                          v
-                     boxes serve（按 SO_PEERCRED 校验对端 uid 能不能用这个租户）
+MCP 客户端 --Streamable HTTP over Unix 套接字--> boxes serve
+        URL 路径 /tenants/{tenant}/mcp（套接字默认 0660，可配）
+                          |
+        每个请求按 SO_PEERCRED 校验对端 uid 能不能用路径里的租户
                           |  bollard（Docker 兼容 API）
                           v
               用户 rootless podman.socket
@@ -20,14 +20,18 @@ MCP 客户端 --stdio--> boxes mcp --tenant <id>
 ```
 
 - `boxes serve`：守护进程，监听 Unix 域套接字（默认权限 `0660`，可用
-  `IRIS_BOXES__SOCKET_DIR` 配置（权限固定 0660）），按租户懒创建
-  容器，定时回收空闲容器，启动时按标签对账清理孤儿容器。
-- `boxes mcp --tenant <id>`：stdio 代理。连接先向守护进程发送租户前言，守护
-  进程校验租户 id、并按连接方的 Unix peer credentials（`SO_PEERCRED`）校验它
-  有权访问该租户后，把这条 MCP 会话绑定到该租户；工具参数里没有租户选项，模型
-  无法选择或越权访问其他租户容器。
-- 连接前言是单行 JSON，协议上限 4 KiB（含换行）；不换行的超长前言立即按协议
-  错误断开，不会无限缓冲。（见 `crates/boxes/src/daemon.rs` 的 `MAX_HELLO_BYTES`）
+  `IRIS_BOXES__SOCKET_DIR` 配置（权限固定 0660）），在
+  `/tenants/{tenant}/mcp` 上提供 Streamable HTTP MCP，按租户懒创建容器，定时
+  回收空闲容器，启动时按标签对账清理孤儿容器。
+- 客户端用 `http://localhost/tenants/<tenant>/mcp` 作 URL、通过该 Unix 域套接字
+  连接（例如 `core::tool::mcp::McpConfig` 的 `url` + `socket`）。每个请求先校
+  验路径里的租户 id，再按连接方的 Unix peer credentials（`SO_PEERCRED`）校验它
+  有权访问该租户；拒绝时分别返回 400 与 403。uid 从监听套接字读取，不能通过
+  URL 或请求头伪造，也不是只在 `initialize` 时校验。工具参数里没有租户选项，模
+  型无法选择或越权访问其他租户容器。
+- 每个租户一套 `rmcp` 的 `StreamableHttpService` 与 `LocalSessionManager`：会话
+  id 只在所属租户内有效；请求体上限沿用 `StreamableHttpServerConfig` 默认的
+  4 MiB（超限返回 413），不会无限缓冲。
 
 ## 租户是命名空间，也是授权边界
 
@@ -62,8 +66,9 @@ podman pull docker.io/library/debian:12-slim
 # 启动守护进程
 boxes serve
 
-# 另一个进程/客户端：把 stdio MCP 连接绑定到租户 alice
-boxes mcp --tenant alice
+# 另一个进程/客户端：通过 UDS 连 http://localhost/tenants/alice/mcp
+# （例如 core 的 McpConfig：url = "http://localhost/tenants/alice/mcp"，
+#   socket = "~/.agents/boxes.sock"）
 ```
 
 配置只从 `IRIS_BOXES__*` 环境变量读，标量按 `__` 分层；没有配置文件、没有
@@ -147,7 +152,7 @@ boxes serve
 - **租户校验**：租户 id 必须以 ASCII 字母或数字开头，只允许 ASCII 字母、数字、
   下划线和连字符；拒绝 `.`、`/`、空白与 `..`。租户 id 用于容器名
   `boxes-<tenant>`、标签、宿主工作目录名，避免路径穿越与标签注入。
-- **租户授权**：租户既是命名空间也是授权边界。连接前言的租户 id 只是请求，
+- **租户授权**：租户既是命名空间也是授权边界。URL 路径里的租户 id 只是请求，
   能不能用看连接方的 `SO_PEERCRED` uid：默认只允许守护进程自身的 uid；
   `IRIS_BOXES__TENANTS` 里的 `uids` 非空时完全按列表校验。详见上面「租户是命名空间，
   也是授权边界」。
@@ -232,7 +237,7 @@ fs 工具直接操作该宿主目录，而不是走 Podman archive API（避免 
 ## 测试
 
 默认测试不依赖 Podman、容器或网络，使用内存 mock 后端、真实宿主临时目录（验证
-文件与符号链接行为）以及 rmcp duplex / Unix 套接字传输：
+文件与符号链接行为）以及真实 Unix 域套接字上的 Streamable HTTP MCP 客户端：
 
 ```sh
 cargo test -p boxes
@@ -244,8 +249,8 @@ body）、容器生命周期（懒创建、复用、TTL 回收、活跃 exec 保
 超时 kill、超时为 0 不限、取消守卫）、fs 拒绝穿越与符号链接逃逸、写入 FIFO 立刻报错不挂起、
 默认不截断的读取与递归列举、分页读写、base64 往返、MCP 工具
 调用与错误文本、租户隔离（处理器绑定、文件与会话互不可见、拒绝 tenant 参数）、
-Unix 套接字权限与连接前言校验、SO_PEERCRED 取对端 uid、租户授权（默认只允许
-守护进程自身 uid、允许列表校验、无权连接被关闭）、stdio 代理桥接。
+Unix 套接字权限、租户路径校验、每个请求按 SO_PEERCRED 校验 uid（默认只允许守
+护进程自身 uid、允许列表校验、无权请求返回 403）、超大请求体返回 413。
 
 真实 Podman 集成测试在 `crates/boxes/tests/podman.rs`，默认跳过（没有 Podman 环境时
 `cargo test` 不会失败），由 `IRIS_BOXES_TEST_PODMAN=1` 门控。需要本机 rootless
@@ -270,8 +275,10 @@ cargo test -p boxes --test podman -- --nocapture
 
 ## 复用与自研边界
 
-- MCP 协议、服务端 `ServerHandler`、stdio/AsyncRw 传输：复用官方 `rmcp`；服务端
-  骨架照搬 khala 的 Unix 套接字多连接 + stdio 代理模式。
+- MCP 协议、服务端 `ServerHandler`、Streamable HTTP 服务与本地会话管理：复用官
+  方 `rmcp` 的 `StreamableHttpService`、`StreamableHttpServerConfig` 与
+  `LocalSessionManager`；HTTP 路由与 UDS 监听复用 `axum` 与 `core::daemon` 的
+  套接字绑定，只补 `SO_PEERCRED` 提取与租户路径授权。
 - 容器 API：复用 `bollard` 0.22（Docker 兼容层，连接时协商 API 版本）和
   `bollard` 的 exec/create/inspect/list/remove 类型；不自造模型或 Podman 客户端。
 - 配置：复用 `figment` 解析环境变量（与 core 一致的方式）；
@@ -309,10 +316,10 @@ cargo test -p boxes --test podman -- --nocapture
    清理容器，内存中的会话表丢失。
 10. **Podman API 兼容性**：默认单测只用 mock；真实 Podman 的 exec 流、`userns=keep-id`
     与网络模式需在目标 Podman/bootc 上跑 `#[ignore]` 集成测试确认。
-11. **传输与鉴权**：只提供本地 Unix 套接字（固定 0660，可配 `IRIS_BOXES__SOCKET_DIR`
-    用于跨 UID 接入）+ stdio 代理，没有 Streamable
-    HTTP、多用户鉴权或 OAuth；连接前言的租户绑定是内部协议，不是外部公开协议。
-    跨 UID 接入还要在 `IRIS_BOXES__TENANTS` 里显式授权对方的 uid，套接字权限
-    本身不放宽租户访问。
+11. **传输与鉴权**：只提供本地 Unix 套接字（固定 0660，可配
+    `IRIS_BOXES__SOCKET_DIR` 用于跨 UID 接入）上的 Streamable HTTP MCP，没有
+    TCP 监听、多用户鉴权或 OAuth；租户绑定走 URL 路径，不是外部公开协议。跨
+    UID 接入还要在 `IRIS_BOXES__TENANTS` 里显式授权对方的 uid，套接字权限本身
+    不放宽租户访问。
 12. **持久化**：未使用 SQLite；状态由 Podman 标签 + 宿主工作目录派生。快照/
     备份工作目录、删除租户、磁盘配额尚未实现。

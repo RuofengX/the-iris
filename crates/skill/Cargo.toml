@@ -6,7 +6,8 @@ rust-version.workspace = true
 
 [dependencies]
 core = { path = "../core" }
-rmcp = { workspace = true, features = ["macros", "server", "transport-async-rw", "transport-io"] }
+axum.workspace = true
+rmcp = { workspace = true, features = ["macros", "server", "transport-streamable-http-server"] }
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -24,5 +25,5 @@ percent-encoding = "2"
 mime_guess = "2"
 
 [dev-dependencies]
-# 测试用 rmcp 客户端通过子进程传输拉起 `skill mcp`。
-rmcp = { workspace = true, features = ["transport-child-process"] }
+# 测试用原始 HTTP 客户端通过 UDS 验证状态码与路由。
+reqwest.workspace = true

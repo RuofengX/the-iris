@@ -29,7 +29,7 @@ pub const TOOL_SKILL_DELETE: &str = "skill_delete";
 
 /// 工具面：一个 MCP 端点注册并允许哪些工具。
 ///
-/// 默认的 `skill mcp` 接读端点；写工具要显式走写端点，`skill_delete` 只在
+/// 读/写/dangerous 三个端点的工具面：写工具只在写端点，`skill_delete` 只在
 /// dangerous 端点。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolSurface {

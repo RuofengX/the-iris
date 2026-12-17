@@ -1,36 +1,37 @@
-//! 守护进程与传输层，沿用 khala 的 `serve` + `mcp` 模式：
+//! 守护进程与 Streamable HTTP MCP 传输层。
 //!
 //! ```text
-//! 读端点：MCP 客户端 --stdio--> skill mcp                         --Unix 套接字--> skill serve
-//! 写端点：MCP 客户端 --stdio--> skill mcp --endpoint write         --Unix 套接字--> skill serve
-//! dangerous：MCP 客户端 --stdio--> skill mcp --endpoint dangerous --Unix 套接字--> skill serve
+//! 读端点：MCP 客户端 --Streamable HTTP over Unix 套接字--> skill serve
+//! 写端点：MCP 客户端 --Streamable HTTP over Unix 套接字--> <socket>.write
+//! dangerous：MCP 客户端 --Streamable HTTP over Unix 套接字--> <socket>.dangerous
 //! ```
 //!
-//! - `serve` 监听 Unix 域套接字（权限固定 0660，可用 `socket_dir`
-//!   换目录）：读端点路径就是 `socket`，写端点与
-//!   dangerous 端点分别追加 `.write` 与 `.dangerous`（同 khala）。读端点只
-//!   注册读工具；写端点加创建/改写工具；`skill_delete` 只在 dangerous 端点
-//!   （默认不绑定，见配置 `dangerous`）。每个连接起一个 rmcp 会话任务，
-//!   用 `AsyncRwTransport` 承载换行分隔的 JSON-RPC。
-//! - `mcp` 把标准输入输出桥接到守护进程；默认接读端点（只读）。两端都是
-//!   同一套换行分帧，所以只做字节级双向拷贝。
-//! - 每个连接克隆一份 handler；共享状态（技能库）放在 `Arc` 里。
-//!
-//! 套接字绑定、权限、accept 循环与 stdio 桥接直接用 [`core::daemon`] 的
-//! 共享实现；这里只保留 skill 的三套工具面与端点命名（`.write`、
-//! `.dangerous`）。
-//!
-//! 标准输出是 MCP 协议通道；本模块只往 stderr 写日志与错误。
+//! - `serve` 监听 Unix 域套接字（权限固定 0660，可用 `socket_dir` 换目录）：
+//!   读端点路径就是 `socket`，写端点与 dangerous 端点分别追加 `.write` 与
+//!   `.dangerous`（同 khala）。每个端点在路径 `/mcp` 上提供 Streamable HTTP
+//!   MCP：读端点只注册读工具；写端点加创建/改写工具；`skill_delete` 只在
+//!   dangerous 端点（默认不绑定，见配置 `dangerous`）。
+//! - 每个端点一套 `StreamableHttpService` 与 `LocalSessionManager`，会话与
+//!   HTTP 协议全部复用上游 `rmcp` 与 `axum`；这里只保留 skill 的三套工具面
+//!   与端点命名（`.write`、`.dangerous`）。
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-pub use core::daemon::{
-    DaemonError, SocketOptions, bind_unix, bind_unix_with, proxy_stdio, serve_unix,
-};
+use axum::Router;
+use rmcp::ServerHandler;
+use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
+use tokio::net::UnixListener;
+
+pub use core::daemon::{DaemonError, SocketOptions, bind_unix, bind_unix_with};
 
 pub mod mcp;
 
 pub use mcp::SkillHandler;
+
+/// MCP 端点的 HTTP 路径。
+pub const MCP_PATH: &str = "/mcp";
 
 /// 写端点套接字路径：读端点路径后面追加 `.write`。
 pub fn write_socket_path(read_socket: &Path) -> PathBuf {
@@ -50,9 +51,24 @@ fn sibling_socket(read_socket: &Path, suffix: &str) -> PathBuf {
     read_socket.with_file_name(format!("{name}.{suffix}"))
 }
 
+/// 在 Unix 监听套接字上提供 `/mcp` 的 Streamable HTTP MCP 服务。
+pub async fn serve_unix<H>(listener: UnixListener, handler: H) -> Result<(), DaemonError>
+where
+    H: ServerHandler + Clone,
+{
+    let service = StreamableHttpService::new(
+        move || Ok(handler.clone()),
+        Arc::new(LocalSessionManager::default()),
+        StreamableHttpServerConfig::default(),
+    );
+    let app = Router::new().route_service(MCP_PATH, service);
+    axum::serve(listener, app).await.map_err(DaemonError::from)
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
@@ -60,9 +76,9 @@ mod tests {
         ClientCapabilities, ClientConfig, Implementation, ServerCapabilities, ServerConfig,
     };
     use rmcp::service::{RunningService, ServiceExt};
-    use rmcp::transport::async_rw::AsyncRwTransport;
+    use rmcp::transport::StreamableHttpClientTransport;
+    use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
     use rmcp::{RoleClient, ServerHandler};
-    use tokio::net::UnixStream;
 
     use super::*;
 
@@ -100,9 +116,14 @@ mod tests {
     }
 
     async fn connect_client(socket: &Path) -> RunningService<RoleClient, ClientConfig> {
-        let stream = UnixStream::connect(socket).await.expect("连接套接字失败");
-        let (read, write) = stream.into_split();
-        let transport = AsyncRwTransport::<RoleClient, _, _>::new(read, write);
+        let client = reqwest::Client::builder()
+            .unix_socket(socket)
+            .build()
+            .expect("构造 UDS HTTP 客户端失败");
+        let transport = StreamableHttpClientTransport::with_client(
+            client,
+            StreamableHttpClientTransportConfig::with_uri(format!("http://localhost{MCP_PATH}")),
+        );
         let client = ClientConfig::new(
             ClientCapabilities::default(),
             Implementation::new("the-iris-test", "0.1.0"),
@@ -114,8 +135,16 @@ mod tests {
     async fn 套接字上能握手并列出空工具表() {
         let dir = TempDir::new("handshake");
         let socket = dir.0.join("skill.sock");
-        let listener = bind_unix(&socket).await.unwrap();
-        let server = tokio::spawn(serve_unix(listener, EmptyHandler, "skill"));
+        let listener = bind_unix_with(
+            &socket,
+            SocketOptions {
+                mode: 0o660,
+                group: None,
+            },
+        )
+        .await
+        .unwrap();
+        let server = tokio::spawn(serve_unix(listener, EmptyHandler));
 
         let client = connect_client(&socket).await;
         let info = client.peer().peer_info().expect("缺少握手信息");
@@ -134,8 +163,16 @@ mod tests {
     async fn 多个客户端可以同时连接() {
         let dir = TempDir::new("multi-client");
         let socket = dir.0.join("skill.sock");
-        let listener = bind_unix(&socket).await.unwrap();
-        let server = tokio::spawn(serve_unix(listener, EmptyHandler, "skill"));
+        let listener = bind_unix_with(
+            &socket,
+            SocketOptions {
+                mode: 0o660,
+                group: None,
+            },
+        )
+        .await
+        .unwrap();
+        let server = tokio::spawn(serve_unix(listener, EmptyHandler));
 
         let first = connect_client(&socket).await;
         let second = connect_client(&socket).await;
@@ -164,79 +201,78 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 套接字文件权限是_0600() {
+    async fn 套接字文件权限是_0660() {
         let dir = TempDir::new("perm");
         let socket = dir.0.join("skill.sock");
-        let _listener = bind_unix(&socket).await.unwrap();
+        let _listener = bind_unix_with(
+            &socket,
+            SocketOptions {
+                mode: 0o660,
+                group: None,
+            },
+        )
+        .await
+        .unwrap();
         let mode = std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        assert_eq!(mode, 0o660);
     }
 
     #[tokio::test]
     async fn 旧套接字会被清理_活服务与普通文件不覆盖() {
         let dir = TempDir::new("stale");
         let socket = dir.0.join("skill.sock");
+        let options = SocketOptions {
+            mode: 0o660,
+            group: None,
+        };
 
-        let first = bind_unix(&socket).await.unwrap();
-        let error = bind_unix(&socket).await.unwrap_err();
+        let first = bind_unix_with(&socket, options).await.unwrap();
+        let error = bind_unix_with(&socket, options).await.unwrap_err();
         assert!(matches!(error, DaemonError::AlreadyRunning { .. }));
         drop(first);
 
         assert!(socket.exists());
-        let _second = bind_unix(&socket).await.unwrap();
+        let _second = bind_unix_with(&socket, options).await.unwrap();
 
         let file = dir.0.join("not-a-socket");
         std::fs::write(&file, "keep").unwrap();
-        let error = bind_unix(&file).await.unwrap_err();
+        let error = bind_unix_with(&file, options).await.unwrap_err();
         assert!(matches!(error, DaemonError::NotASocket { .. }));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep");
     }
 
     #[tokio::test]
-    async fn 桥接把_duplex_上的消息转到套接字并收到响应() {
-        let dir = TempDir::new("bridge");
+    async fn 非_mcp_路径被拒绝() {
+        let dir = TempDir::new("route");
         let socket = dir.0.join("skill.sock");
-        let listener = bind_unix(&socket).await.unwrap();
-        let server = tokio::spawn(serve_unix(listener, EmptyHandler, "skill"));
+        let listener = bind_unix_with(
+            &socket,
+            SocketOptions {
+                mode: 0o660,
+                group: None,
+            },
+        )
+        .await
+        .unwrap();
+        let server = tokio::spawn(serve_unix(listener, EmptyHandler));
 
-        let (client_io, bridge_io) = tokio::io::duplex(64 * 1024);
-        let (bridge_read, bridge_write) = tokio::io::split(bridge_io);
-        let proxy_socket = socket.clone();
-        let proxy = tokio::spawn(async move {
-            core::daemon::bridge(bridge_read, bridge_write, &proxy_socket, &[]).await
-        });
-
-        let (client_read, client_write) = tokio::io::split(client_io);
-        let transport = AsyncRwTransport::<RoleClient, _, _>::new(client_read, client_write);
-        let client = ClientConfig::new(
-            ClientCapabilities::default(),
-            Implementation::new("the-iris-test", "0.1.0"),
-        );
-        let client = client.serve(transport).await.expect("握手失败");
-
-        let tools = client.peer().list_tools(None).await.unwrap();
-        assert!(tools.tools.is_empty());
-
-        client.cancel().await.unwrap();
-        let result = tokio::time::timeout(Duration::from_secs(5), proxy)
-            .await
-            .expect("代理没有退出")
-            .expect("代理任务失败");
-        assert!(result.is_ok());
+        let client = reqwest::Client::builder()
+            .unix_socket(socket)
+            .build()
+            .unwrap();
+        let response = tokio::time::timeout(
+            Duration::from_secs(3),
+            client
+                .post("http://localhost/other")
+                .header("accept", "application/json, text/event-stream")
+                .header("content-type", "application/json")
+                .body("{}")
+                .send(),
+        )
+        .await
+        .expect("等待响应超时")
+        .expect("HTTP 请求失败");
+        assert_eq!(response.status().as_u16(), 404);
         server.abort();
-    }
-
-    #[tokio::test]
-    async fn 守护进程没启动时桥接报清楚错误() {
-        let dir = TempDir::new("missing");
-        let socket = dir.0.join("nope.sock");
-        let (io, _keep) = tokio::io::duplex(64);
-        let (read, write) = tokio::io::split(io);
-        let error = core::daemon::bridge(read, write, &socket, &[])
-            .await
-            .unwrap_err();
-        assert!(matches!(error, DaemonError::Connect { .. }));
-        let message = error.to_string();
-        assert!(message.contains("请先启动服务"), "实际: {message}");
     }
 }

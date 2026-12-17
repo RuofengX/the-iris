@@ -59,7 +59,7 @@ pub struct Config {
     pub image: String,
     /// 是否允许本地缺少镜像时自动拉取。默认关闭。
     pub allow_image_pull: bool,
-    /// 对外监听的 Unix 域套接字路径（`boxes serve` 与 `boxes mcp`）。
+    /// 对外监听的 Unix 域套接字路径（`boxes serve`）。
     pub socket_path: String,
     /// 可选的套接字目录；非空时套接字文件放在该目录下，文件名仍取
     /// `socket_path` 的文件名。

@@ -6,7 +6,7 @@
 //! - [`index`]：SQLite 索引（不存 `SKILL.md` 正文）。
 //! - [`library`]：异步运行时：刷新、读取、写入。
 //! - [`tools`]：兼容性工具面。
-//! - [`daemon`]：`serve`（Unix 套接字）与 `mcp`（stdio 代理）以及 SEP-2640 handler。
+//! - [`daemon`]：`serve`（Unix 套接字上的 Streamable HTTP MCP）与 SEP-2640 handler。
 
 pub mod config;
 pub mod daemon;

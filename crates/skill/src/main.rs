@@ -1,52 +1,25 @@
-//! the-iris 技能库服务端入口，同时提供 stdio 代理。
+//! the-iris 技能库服务端入口。
 //!
 //! 用法：
 //! - `skill serve` 监听 Unix 域套接字端点：读端点（`IRIS_SKILL__SOCKET`，只
 //!   注册读工具）、写端点（`<socket>.write`，加创建/改写工具），配置
 //!   `IRIS_SKILL__DANGEROUS=true` 时才绑定 dangerous 端点
-//!   （`<socket>.dangerous`，额外注册 `skill_delete`）。套接字权限默认 0660，
-//!   固定 0660，另有 `IRIS_SKILL__SOCKET_DIR` 可选；`IRIS_SKILL__READ_ONLY=true` 时只绑定
+//!   （`<socket>.dangerous`，额外注册 `skill_delete`）。每个端点都在 `/mcp`
+//!   上提供 Streamable HTTP MCP。套接字权限固定 0660，另有
+//!   `IRIS_SKILL__SOCKET_DIR` 可选；`IRIS_SKILL__READ_ONLY=true` 时只绑定
 //!   读端点。收到 Ctrl-C 或 SIGTERM 时停止接受新连接并删除套接字文件后退出。
-//! - `skill mcp [--endpoint read|write|dangerous] [--socket <path>]` 把标准
-//!   输入输出桥接到守护进程的某个端点，默认读端点（只读），客户端只需会说
-//!   stdio。infer 没有固定挂载的 MCP，调用者在 A2A 请求的 `iris.mcp` 里按需
-//!   启动它（需要把 `skill` 加进 infer 的 `IRIS_INFER__MCP_COMMANDS` 白名单）；
-//!   不指定 `--endpoint` 时只读。
 //!
 //! 配置只从 `IRIS_SKILL__*` 环境变量读（变量表见 `docs/design/config.md`）：
 //! 标量按 `__` 分层，`IRIS_SKILL__ROOTS` 是装 JSON 的根列表。没有配置文件、
 //! 没有 `--config`，也不生成默认配置。
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Parser, Subcommand};
 use skill::Library;
 use skill::config::Config;
 use skill::daemon::{self, SkillHandler};
 use skill::tools::ToolSurface;
-
-/// MCP 端点。
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum Endpoint {
-    /// 读端点：只注册读工具（默认）。
-    Read,
-    /// 写端点：读工具加创建/改写工具，不含 `skill_delete`。
-    Write,
-    /// dangerous 端点：额外注册 `skill_delete`（需配置 `dangerous = true`）。
-    Dangerous,
-}
-
-impl Endpoint {
-    /// 给错误提示用的中文名字。
-    fn label(self) -> &'static str {
-        match self {
-            Self::Read => "读",
-            Self::Write => "写",
-            Self::Dangerous => "dangerous",
-        }
-    }
-}
 
 /// 命令行参数。
 #[derive(Parser)]
@@ -59,17 +32,8 @@ struct Args {
 /// 子命令。
 #[derive(Subcommand)]
 enum Command {
-    /// 监听 Unix 域套接字，提供 MCP 技能库服务。
+    /// 监听 Unix 域套接字，提供 Streamable HTTP MCP 技能库服务。
     Serve,
-    /// 把标准输入输出桥接到正在运行的守护进程的某个端点。
-    Mcp {
-        /// 连接哪个端点，默认读端点（只读）。
-        #[arg(long, value_enum, default_value_t = Endpoint::Read)]
-        endpoint: Endpoint,
-        /// 直接指定套接字路径（覆盖按配置推导的路径）。
-        #[arg(long)]
-        socket: Option<PathBuf>,
-    },
 }
 
 #[tokio::main]
@@ -159,7 +123,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let handler = SkillHandler::with_surface(Arc::clone(&library), surface);
                 let done_tx = done_tx.clone();
                 tasks.push(tokio::spawn(async move {
-                    let served = daemon::serve_unix(listener, handler, "skill").await;
+                    let served = daemon::serve_unix(listener, handler).await;
                     let _ = done_tx.send(served).await;
                 }));
             }
@@ -188,28 +152,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             result?;
-        }
-        Command::Mcp { endpoint, socket } => {
-            if config.read_only && !matches!(endpoint, Endpoint::Read) {
-                return Err(format!(
-                    "配置为只读模式（IRIS_SKILL__READ_ONLY=true），没有{}端点；只能接读端点",
-                    endpoint.label()
-                )
-                .into());
-            }
-            if matches!(endpoint, Endpoint::Dangerous) && !config.dangerous {
-                return Err(
-                    "没有开 dangerous 端点：设 IRIS_SKILL__DANGEROUS=true 后重启 skill serve"
-                        .into(),
-                );
-            }
-            let read_socket = config.socket_path();
-            let socket = socket.unwrap_or_else(|| match endpoint {
-                Endpoint::Read => read_socket.clone(),
-                Endpoint::Write => daemon::write_socket_path(&read_socket),
-                Endpoint::Dangerous => daemon::dangerous_socket_path(&read_socket),
-            });
-            daemon::proxy_stdio(socket).await?;
         }
     }
     Ok(())

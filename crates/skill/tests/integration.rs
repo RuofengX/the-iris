@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use base64::Engine as _;
 use rmcp::ClientHandler;
+use rmcp::RoleClient;
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig, ContentBlock,
     GetSkillRequestParams, Implementation, PaginatedRequestParams,
@@ -14,8 +15,8 @@ use rmcp::model::{
     SkillResources,
 };
 use rmcp::service::{NotificationContext, RunningService, ServiceExt};
-use rmcp::transport::async_rw::AsyncRwTransport;
-use rmcp::{RoleClient, RoleServer};
+use rmcp::transport::StreamableHttpClientTransport;
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use serde_json::{Value, json};
 use skill::Library;
 use skill::config::{Config, Root};
@@ -132,36 +133,75 @@ async fn call_error(lib: &Library, tool: &str, args: Value) -> ToolError {
     serde_json::from_value(value["error"].clone()).unwrap()
 }
 
-async fn connect_mcp(
-    lib: Arc<Library>,
-) -> (
-    RunningService<RoleClient, ClientConfig>,
-    tokio::task::JoinHandle<()>,
-) {
+async fn connect_mcp(lib: Arc<Library>) -> (RunningService<RoleClient, ClientConfig>, ServerGuard) {
     connect_mcp_handler(SkillHandler::new(lib)).await
+}
+
+/// 跑在独立临时 UDS 上的 skill 服务；结束时清理任务与套接字目录。
+struct ServerGuard {
+    _dir: TempDir,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl ServerGuard {
+    fn abort(&self) {
+        self.task.abort();
+    }
+}
+
+impl Drop for ServerGuard {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 async fn connect_mcp_handler(
     handler: SkillHandler,
-) -> (
-    RunningService<RoleClient, ClientConfig>,
-    tokio::task::JoinHandle<()>,
-) {
-    let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
-    let (server_read, server_write) = tokio::io::split(server_io);
-    let transport = AsyncRwTransport::<RoleServer, _, _>::new(server_read, server_write);
-    let server = tokio::spawn(async move {
-        let running = handler.serve(transport).await.expect("服务端握手失败");
-        let _ = running.waiting().await;
-    });
-    let (client_read, client_write) = tokio::io::split(client_io);
-    let transport = AsyncRwTransport::<RoleClient, _, _>::new(client_read, client_write);
-    let client = ClientConfig::new(
+) -> (RunningService<RoleClient, ClientConfig>, ServerGuard) {
+    let client_handler = ClientConfig::new(
         ClientCapabilities::default(),
         Implementation::new("the-iris-test", "0.1.0"),
     );
-    let client = client.serve(transport).await.expect("客户端握手失败");
-    (client, server)
+    connect_handler(handler, client_handler).await
+}
+
+async fn connect_handler<C>(
+    handler: SkillHandler,
+    client_handler: C,
+) -> (RunningService<RoleClient, C>, ServerGuard)
+where
+    C: ClientHandler,
+{
+    let dir = TempDir::new("mcp-uds");
+    let socket = dir.0.join("skill.sock");
+    let listener = skill::daemon::bind_unix_with(
+        &socket,
+        skill::daemon::SocketOptions {
+            mode: 0o660,
+            group: None,
+        },
+    )
+    .await
+    .expect("绑定套接字失败");
+    let task = tokio::spawn(async move {
+        let _ = skill::daemon::serve_unix(listener, handler).await;
+    });
+    let http = reqwest::Client::builder()
+        .unix_socket(socket.as_path())
+        .build()
+        .expect("构造 UDS HTTP 客户端失败");
+    let transport = StreamableHttpClientTransport::with_client(
+        http,
+        StreamableHttpClientTransportConfig::with_uri(format!(
+            "http://localhost{}",
+            skill::daemon::MCP_PATH
+        )),
+    );
+    let client = client_handler
+        .serve(transport)
+        .await
+        .expect("客户端握手失败");
+    (client, ServerGuard { _dir: dir, task })
 }
 
 fn tool_result_value(result: &rmcp::model::CallToolResult) -> Value {
@@ -927,7 +967,7 @@ async fn 外部修改通过_mtime_刷新索引() {
 }
 
 #[tokio::test]
-async fn mcp_duplex_技能扩展与工具面() {
+async fn uds_http_技能扩展与工具面() {
     let tmp = TempDir::new("mcp");
     let agents = tmp.0.join("agents");
     write_skill(
@@ -1251,7 +1291,7 @@ async fn 工具面按端点裁剪_读_写_dangerous() {
 }
 
 #[tokio::test]
-async fn mcp_duplex_分页() {
+async fn uds_http_分页() {
     let tmp = TempDir::new("page");
     let agents = tmp.0.join("agents");
     write_simple_skill(&agents, "one", "one", "一");
@@ -1348,16 +1388,6 @@ async fn 写入后发送_list_changed_通知() {
     let agents = tmp.0.join("agents");
     fs::create_dir_all(&agents).unwrap();
     let lib = Arc::new(make_library(config(vec![root("agents", &agents, true, false)], 50)).await);
-    let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
-    let (server_read, server_write) = tokio::io::split(server_io);
-    let transport = AsyncRwTransport::<RoleServer, _, _>::new(server_read, server_write);
-    let handler = SkillHandler::new(lib);
-    let server = tokio::spawn(async move {
-        let running = handler.serve(transport).await.expect("服务端握手失败");
-        let _ = running.waiting().await;
-    });
-    let (client_read, client_write) = tokio::io::split(client_io);
-    let transport = AsyncRwTransport::<RoleClient, _, _>::new(client_read, client_write);
     let notified = Arc::new(AtomicBool::new(false));
     let client_handler = NotifyClient {
         config: ClientConfig::new(
@@ -1366,10 +1396,7 @@ async fn 写入后发送_list_changed_通知() {
         ),
         notified: notified.clone(),
     };
-    let client = client_handler
-        .serve(transport)
-        .await
-        .expect("客户端握手失败");
+    let (client, server) = connect_handler(SkillHandler::new(lib), client_handler).await;
 
     let args = json!({
         "name": "notify-demo",
