@@ -15,7 +15,7 @@ digest）的 docker-archive 烘到 `/usr/share/iris/boxes/sandbox-image.tar`，
   boxes 本地缺镜像时先从归档导入，不访问外网（`allow_image_pull` 默认 false）；
   换镜像/换归档看 [`irisos/README.md`](../../irisos/README.md) §3.4 与
   `[boxes].image` / `image_archive`
-- 本机端到端验证机（纯 qemu，不依赖 libvirt）：`irisos/vm-verify/`（步骤见 [`irisos/vm-verify/README.md`](../../irisos/vm-verify/README.md)，说明见 [`irisos/README.md`](../../irisos/README.md) §12）
+- 本机端到端验证机（纯 qemu，不依赖 libvirt）：`irisos/vm-verify/`（Fedora Cloud + cloud-init）与 `irisos/bootc-verify/`（宿主 rootful podman + `bootc-image-builder` 产出的真 bootc qcow2）；步骤见各自的 README，说明见 [`irisos/README.md`](../../irisos/README.md) §12
 
 完整的构建/安装步骤、A2A 接线与 boxes 租户授权、改配置（systemd 单元）、密钥注入与轮换、升级回滚、验收检查清单、与各服务的对接约定与已知风险，见 [`irisos/README.md`](../../irisos/README.md)。
 
@@ -25,4 +25,4 @@ digest）的 docker-archive 烘到 `/usr/share/iris/boxes/sandbox-image.tar`，
 
 - 工作区的六个 crate（`core`、`infer`、`irish`、`khala`、`skill`、`boxes`）已实现，不是空桩；配置来自 `irisos.toml`，由 provision 渲染成 systemd drop-in；crate 仍只读环境变量。
 - 部署文件做过静态校验；用 Fedora Cloud 45 镜像在 `irisos/vm-verify` 的纯 qemu 验证机里跑过 `provision.sh`，`iris-infer` 与三个用户服务 active，`irish -c` 可用；用真实模型端点跑通本机 A2A 推理链路。验证机不依赖 libvirt，也不要用 libvirt session 域（会与正在使用的虚拟机共用 `virtqemud`，空闲超时会停掉全部域）。
-- **bootc 镜像本身尚未实际启动验证**（构建与 lint 已在容器里做过，bootc-image-builder 在当前环境跑不了）；rootless Podman 的 boxes 沙箱、SELinux、SSH 交互与 scp/sftp 也尚未上机验证。详见 [`irisos/README.md`](../../irisos/README.md) 的「校验与未验证项」。
+- **bootc 镜像已用纯 qemu 真机启动验证**（宿主 rootful podman 构建 + `bootc-image-builder` 转 qcow2 + `irisos/bootc-verify/verify.sh`：`PASS=62 FAIL=0`，含四服务 active、UDS/对外 HTTP A2A、卡片 CRUD 重启持久、boxes 跨 UID 注入、`irish -c`，并在 SELinux enforcing 下跑通两个真实 Podman 集成测试）；仍未验：bootc 升级/回滚、真实模型 key、SSH 交互/scp/sftp。详见 [`irisos/README.md`](../../irisos/README.md) 的「校验与未验证项」。

@@ -71,7 +71,9 @@ async fn 真实_podman_的_shell_与文件读写() {
         allow_image_pull,
         workspace_root: dir.0.join("workspaces").to_string_lossy().into_owned(),
         socket_path: dir.0.join("boxes.sock").to_string_lossy().into_owned(),
-        selinux_relabel: false,
+        // 与产品默认一致用 SELinux :Z 重标记；在 enforcing 的宿主（如 bootc 镜像）上，
+        // selinux_relabel=false 时容器内读 bind 挂的工作目录会 Permission denied。
+        selinux_relabel: true,
         ..Config::default()
     };
     let backend: Arc<dyn ContainerBackend> =

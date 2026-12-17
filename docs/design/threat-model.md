@@ -111,7 +111,7 @@
 | `infer.db` / 已有文件权限不重写 | `SessionStore::open` 只对新建文件收紧（、目录新建时 0700），已有文件/目录不改；若之前被放宽，后续不会自动纠正 | 上机用 `ls -l` 核对；运维责任 |
 | boxes 工作目录内的文件默认 0644 | 工作目录自身 0700 挡住同机其他用户遍历，但通过工具创建的目录/文件是 0755/0644（受 umask 再收紧），若目录权限被改宽则内容可读；`fs_edit` 保留原文件 mode（`boxes/src/fs.rs:699`） | 单用户假设下影响有限；多用户场景需重新评估 |
 | Task 快照窗口 | infer 用 `SanitizingTaskStore` 包住任务库，`create/update/get/list` 都先清敏感 metadata（`infer/src/executor.rs:911-953`）；但 `docs/plan/final-state.md` §四指出上游 `a2a-server-lf` 的 `subscribe` 快照可能带未清理 metadata，需要上游或在入口先发一版清理快照。当前 infer 源码里没有 `subscribe` 特判 | **待确认**：需对照 a2a-server-lf 的订阅实现核实；若有窗口，`iris.mcp` 与 `khala.graph_token` 可能回给任务订阅者 |
-| 真实 Podman 与 bootc 真机验证缺口 | 真实 Podman 集成测试默认跳过（`crates/boxes/tests/podman.rs` 未设环境变量直接返回 ok）；bootc 镜像未启动验证，rootless Podman、SELinux、SSH 交互/scp/sftp 未上机（`irisos/README.md` §11） | 需要宿主 `podman.socket` 与预载镜像；bootc 需 rootful podman 或 qemu 直导 |
+| 真机验证缺口（已缩小） | 真实 Podman 集成测试默认跳过（未设 `IRIS_BOXES_TEST_PODMAN` 直接返回 ok）；已在 bootc 真机（SELinux enforcing、rootless podman、烘进镜像的 `fedora-minimal:42`）里跑通两个真实 Podman 测试，以及 bootc 镜像启动、provision、四服务、UDS/对外 HTTP、卡片 CRUD、irish；仍未验：bootc 升级/回滚、真实模型 key、SSH 交互/scp/sftp、getty 下的登录壳（`irisos/README.md` §11） | 真机验证入口入仓在 `irisos/bootc-verify/`；剩 CI 化与升级/回滚 |
 | `iris` 登录壳链路上机未验证 | `/etc/profile.d/60-iris-irish.sh` 靠 `/etc/profile` source；getty/sshd 与 `irish -c` 路径尚未在 bootc 主机跑通 | 上机验收表见 `irisos/README.md` §8 |
 | `iris.mcp` 路径进内存任务记录 | 请求 metadata 的 `iris.mcp` 不进 `Task.history`/`Task.metadata`（`sanitize_task` 清 `iris.mcp`、`authorization`、`headers`、`secret`、`token`），但会留在内存中的请求/日志可能包含本机 socket 路径（仅路径，不是凭据） | 路径本身无凭据价值；套接字权限与随机名是边界 |
 | 密码/SSH 初始凭证 | 镜像不包含密码或 SSH 密钥；provision 不设密码，需运维用 `passwd` 或 `--ssh-key-file` | 运维流程，见 `irisos/README.md` §5 |
@@ -133,16 +133,19 @@
 
 - `bash scripts/verify.sh`：六步仓库门禁（`cargo test --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo fmt --check`、`python3 -m unittest discover -s irisos/tests -v`、`bash -n irisos/provision.sh`、`python3 irisos/render-config.py --config irisos.example.toml --check`）；`nix flake check` 复用同一份离线步骤加 `rustfmt --check`。
 - `cargo test -p e2e`：四个跨服务场景（`skill_mcp`/`khala_mcp`/`http_cards`/`irish_shell`，真实 UDS/TCP 服务 + rig 脚本化 mock 模型）；其中 `http_cards` 覆盖真实 TCP 上的卡片 CRUD、鉴权、两个 token 主体会话隔离；`irish_shell` 覆盖 `::` 全链路（infer 经 UDS MCP 调 irish 本机 `shell` 工具）。
-- `python3 -m unittest discover -s irisos/tests -v`：40 项（`test_render_config.py` 22 + `test_deploy_files.py` 6 + `test_vm_verify.py` 10），覆盖渲染器校验、`--strip-secrets`、幂等与残留清理、S-2/S-3/S-4、单元加固、Containerfile digest、验证机脚本静态检查。
+- `python3 -m unittest discover -s irisos/tests -v`：44 项（`test_render_config.py` 22 + `test_deploy_files.py` 6 + `test_vm_verify.py` 10 + `test_bootc_verify.py` 4），覆盖渲染器校验、`--strip-secrets`、幂等与残留清理、S-2/S-3/S-4、单元加固、Containerfile digest、验证机脚本静态检查。
 - `bash -n irisos/provision.sh`；端到端验证机入口 `irisos/vm-verify/`（纯 qemu：`stage.sh` → `serve.py` → `launch.sh`，报告 `irisos/dist/report.log`）覆盖 provision、四服务、UDS/对外 HTTP A2A、卡片 CRUD 与 `irish -c`/`-p`（此前手工 VM 冒烟结果见 `docs/audit/current-version.md` 第六节）。
 - 相关单测覆盖：core 套接字权限/会话库权限、boxes 租户授权与标签校验、khala 节点作用域与打码、skill 根级 symlink 与写入、irish 本机 MCP 权限与回退提示、infer 主体隔离/脱敏/常量时间比较、卡片 `mcp` 建卡与 400、REST `message:send`。
 - 文档依据：`docs/audit/current-version.md`（审计与修复记录）、`docs/plan/final-state.md`（终态与未闭合点）、`docs/guide/infer.md`、`irisos/README.md` §11。
 
 未覆盖（不能声称已验证）：
 
-- 真实 Podman 的 boxes 路径（`IRIS_BOXES_TEST_PODMAN=1` 需环境）。
-- bootc 镜像启动/升级/回滚、systemd credentials 在真实 TPM2/host key 上的行为、SELinux、rootless Podman 实际沙箱隔离。
-- SSH 交互/scp/sftp 与 getty 下的 irish 登录壳行为；irish 交互循环自动化、`CancelUnconfirmed` 端到端路径。
+- 真实 Podman 的 boxes 路径已在 bootc 真机（SELinux enforcing + rootless podman + 烘进镜像的
+  `quay.io/fedora/fedora-minimal:42`）里跑通 `真实_podman_的_shell_与文件读写` 与
+  `真实_podman_mcp_端到端`（`IRIS_BOXES_TEST_PODMAN=1`）。
+- bootc 镜像启动（`irisos/bootc-verify/`）已验；升级/回滚、systemd credentials 在真实
+  TPM2/host key 上的行为、真实模型 key、SSH 交互/scp/sftp 与 getty 下的 irish 登录壳未验。
+- irish 交互循环自动化、`CancelUnconfirmed` 端到端路径。
 - 上游 `a2a-server-lf` 的 `subscribe` 快照是否绕过 `SanitizingTaskStore`（见 4.3，待确认）。
 - 任务记录层主体过滤与 `allow_self` 自调用已补集成测试（见 4.3）；仍有极短登记窗口与同 uid 内部调用信任圈。
 - 以不同 UID 连接的 `::` 端到端主体隔离（`crates/e2e/README.md` 已写明要暴露 UDS 主体中间件或可注入 `ModelFactory` 的构造器才能补）。

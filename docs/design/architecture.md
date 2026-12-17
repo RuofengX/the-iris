@@ -17,7 +17,7 @@
 | `skill` | `crates/skill` | 技能库 MCP 服务端：多根聚合 `SKILL.md`、SQLite 索引、读/写/dangerous 三端点 | 进程 `skill serve` |
 | `boxes` | `crates/boxes` | rootless Podman 沙盒 MCP 服务（原 agentbox）：每租户一容器 + 宿主持久工作目录，`shell` 与 `fs_*` 工具 | 进程 `boxes serve` |
 | `e2e` | `crates/e2e` | 跨服务端到端测试：起真实 UDS/TCP 服务，推理模型用 rig 的 `MockCompletionModel` 脚本；不进入运行镜像 | 测试 crate |
-| irisOS | `irisos/` | Fedora bootc 45 镜像、四个 systemd 单元、sysusers/tmpfiles、`provision.sh` 与 `render-config.py`、纯 qemu 验证机 `vm-verify/` | 部署 |
+| irisOS | `irisos/` | Fedora bootc 45 镜像、四个 systemd 单元、sysusers/tmpfiles、`provision.sh` 与 `render-config.py`、纯 qemu 验证机 `vm-verify/`（云镜像）与 `bootc-verify/`（真 bootc 镜像） | 部署 |
 
 ### 1.2 依赖方向
 

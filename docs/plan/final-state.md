@@ -189,14 +189,16 @@ README 与实现对齐（容器规格、生命周期、工具面、安全默认�
 
 还差：
 
-- 真实 Podman 环境下的镜像导入端到端验证（本机/VM 无外网镜像源，只有 mock 与
-  归档解析测试覆盖）。
+- boxes 自动导入镜像归档（不经 `podman load` 预载）的端到端验证：真机里是先把归档
+  `podman load` 进去再跑的；归档解析与导入失败不回退拉取有单测。
 - 租户镜像/工具链可配、快照与克隆工作目录、磁盘配额、出网代理与域名白名单、
 microVM 隔离选项、租户删除/归档 API、用 Podman 事件流替代轮询。
-- 真实 Podman 集成测试进 CI（`IRIS_BOXES_TEST_PODMAN=1`）；本轮 VM 里尚未跑。
+- 真实 Podman 集成测试进 CI（`IRIS_BOXES_TEST_PODMAN=1`）：已在 bootc 真机里跑通
+  `真实_podman_的_shell_与文件读写` 与 `真实_podman_mcp_端到端`（用镜像里的
+  `quay.io/fedora/fedora-minimal:42` 与 SELinux enforcing），剩 CI 化。
 
 验收：`cargo test -p boxes` + `IRIS_BOXES_TEST_PODMAN=1 cargo test -p boxes --test podman`
-+ VM 里四服务 active 与 MCP over UDS 握手。
++ bootc 真机四服务 active 与 MCP over UDS 握手。
 
 ### 7. irisOS（bootc 镜像与部署）
 
@@ -214,26 +216,30 @@ irish（break-glass 保留 bash）；自带沙箱镜像（`quay.io/fedora/fedora
 export 为 `/usr/share/iris/boxes/sandbox-image.tar`，`iris-boxes.service` 默认用
 `IRIS_BOXES__IMAGE_ARCHIVE` 指向它，运行时不拉取）。
 
-已有：上述均已在当前工作树（含 `irisos/vm-verify/` 纯 qemu 验证机、`scripts/verify.sh`
-一键门禁与 flake `checks.verify` 离线检查）；`python3 -m unittest discover -s irisos/tests`
-40 项通过（含 `test_vm_verify.py` 10 项）；本机纯 qemu VM 冒烟已跑通（provision 返回 0、
+已有：上述均已在当前工作树（含 `irisos/vm-verify/` 云镜像纯 qemu 验证机、
+`irisos/bootc-verify/` bootc 真机验证工具链、`scripts/verify.sh` 一键门禁与 flake
+`checks.verify` 离线检查）；`python3 -m unittest discover -s irisos/tests`
+44 项通过（含 `test_vm_verify.py` 10 项与 `test_bootc_verify.py` 4 项）；本机纯 qemu VM 冒烟已跑通（provision 返回 0、
 四个服务 active、UDS/对外 HTTP A2A、卡片 CRUD + 重启持久、boxes 跨 UID 注入、irish
-`-c`/`-p` 到模型层；模型调用因占位符 key 在提供方鉴权处失败，非代码问题），详见
-[`docs/audit/current-version.md`](../audit/current-version.md) 第六节。
+`-c`/`-p` 到模型层；模型调用因占位符 key 在提供方鉴权处失败，非代码问题）；
+**bootc 真机镜像验证也已跑通**：宿主 rootful podman 构建 `irisos:dev` →
+`bootc-image-builder` 转 qcow2（`--type qcow2 --rootfs xfs`）→ 纯 qemu 起动 →
+`verify.sh` 得 `PASS=62 FAIL=0 INFO=5`（含 provision、四服务、UDS/对外 HTTP、卡片 CRUD
+与重启持久、`irish -c`、宿主侧 hostfwd 复验），并修了真机暴露的 `provision.sh` 用户管理器
+附加组陈旧问题（重起 `user@UID.service`），详见
+[`docs/audit/current-version.md`](../audit/current-version.md) 第六、七节。
 
 还差：
 
-- 真 bootc qcow2 产出与启动/升级/回滚验证：`bootc-image-builder` 需要 rootful podman
-（本机 toolbx 不可用）；可选路线：交互 sudo 跑 rootful podman，或继续用宿主
-`qemu-system-x86_64` 直接引导 bootc qcow2。
-- TPM2 密封凭证；多用户；出厂镜像的自动化冒烟 CI 化（现有的 40 项单测、`verify.sh`、
-  flake check 与 `irisos/vm-verify` 已入仓，可接 CI）；自带沙箱镜像在 VM 里的真实
-  boxes 容器创建（目前仅验证到归档已拷入镜像与单元默认值）。
+- bootc 升级/回滚验证（需要镜像仓库；启动已验）。
+- TPM2 密封凭证；多用户；出厂镜像的自动化冒烟 CI 化（现有的 44 项单测、`verify.sh`、
+  flake check、`irisos/vm-verify` 与 `irisos/bootc-verify` 已入仓，可接 CI）。
+- 真实模型 key 下的端到端推理（占位 key 在提供方鉴权处失败）。
 
-验收：`python3 -m unittest discover -s irisos/tests`（当前 40 项）+ `bash -n
+验收：`python3 -m unittest discover -s irisos/tests`（当前 44 项）+ `bash -n
 irisos/provision.sh` + `render-config.py --check` + `bash scripts/verify.sh` +
-本机 `irisos/vm-verify` 跑通 `provision.sh` 返回 0、四服务 active、A2A/对外 HTTP/卡片
-CRUD/irish 全绿。
+`irisos/vm-verify` 与 `irisos/bootc-verify` 跑通 `provision.sh` 返回 0、四服务 active、
+A2A/对外 HTTP/卡片 CRUD/irish 全绿。
 
 ## 四、直接构建这套终态需要什么
 
@@ -271,8 +277,9 @@ qcow2（`~/.local/share/libvirt/images/irisos-cloud-45.qcow2`）；
 2. 本机 VM 冒烟（纯 qemu）：provision、四服务、UDS/HTTP A2A、卡片 CRUD、boxes 注入、
 irish —— **已跑通**，结果见 [`docs/audit/current-version.md`](../audit/current-version.md)
    六；剩余的模型调用验证需要真实 API key。
-3. bootc 镜像真机验证（先解决 rootful podman 或 qemu 直导）。
-4. 真实 Podman boxes 集成测试。
+3. bootc 镜像真机验证（宿主 rootful podman 构建 + `bootc-image-builder` 转 qcow2 + 纯
+   qemu）：**已跑通**（PASS=62 / FAIL=0），剩升级/回滚。
+4. 真实 Podman boxes 集成测试：**已跑通**（bootc 真机，镜像 `quay.io/fedora/fedora-minimal:42`）。
 5. 终态补齐项：infer 持久化 TaskStore、卡片剩余字段（技能/图 id/
    租户）、irish 交互循环自动化、跨 crate 下沉、CI 化（现有 `scripts/verify.sh` 与
    flake check 已入仓）。

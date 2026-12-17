@@ -8,7 +8,9 @@ irisOS 用 systemd 把各进程编排在一起：每个 crate 一个进程、一
 
 当前状态（重要）：
 
-- 这些部署文件已做静态校验；镜像构建与 `bootc container lint` 在容器里做过（见下），但**没有在 bootc 主机上启动或安装验证过**。
+- 这些部署文件已做静态校验；镜像构建与 `bootc container lint` 在容器里做过（见下）；
+  **已用宿主 rootful podman + `bootc-image-builder` 产出 qcow2 并用纯 qemu 起动真 bootc
+  系统验证过**（见 `irisos/bootc-verify/` 与下方 2026-12-17 记录）。
 - 工作区已实现 `core`、`infer`、`skill`、`boxes`、`khala` 与 shell 化的 `irish`（brush）。
 - 2026-12-15 验证：`podman build -f irisos/Containerfile -t localhost/irisos:dev irisos/`
   成功（`bootc container lint` 11 通过 / 3 警告）。`bootc-image-builder` 在当前
@@ -17,7 +19,18 @@ irisOS 用 systemd 把各进程编排在一起：每个 crate 一个进程、一
   cloud-init 拉取二进制与配置、跑 `provision.sh`：provision 返回 0，
   `iris-infer` 与 `iris-skill`/`iris-khala`/`iris-boxes` 四个服务 active，
   `/.well-known/agent-card.json`（默认卡片 `iris`）返回正常，`iris` 的登录 shell 是
-  `/usr/bin/irish` 且 `irish -c` 可用。bootc 镜像本身的启动未验证。
+  `/usr/bin/irish` 且 `irish -c` 可用。
+- 2026-12-17 bootc 真机验证：宿主 rootful podman 构建 `localhost/irisos:dev` →
+  `quay.io/centos-bootc/bootc-image-builder:latest`（`--local --type qcow2 --rootfs xfs`）
+  转 qcow2 → 纯 qemu（不经 libvirt，hostfwd 2225/18082）起动 → `verify.sh` 得
+  `PASS=62 FAIL=0 INFO=5`：provision 返回 0、四服务 active、UDS/对外 HTTP A2A、
+  `/cards` 增删改查与重启持久、boxes 跨 UID 注入、`irish -c`、宿主侧 hostfwd 复验；
+  另在真机（SELinux enforcing）里跑通两个真实 Podman 集成测试
+  （`IRIS_BOXES_TEST_PODMAN=1`，镜像 `quay.io/fedora/fedora-minimal:42`）。入口：
+  `irisos/bootc-verify/`。真机抓到并修掉：主用户在加入 `iris-services` 前已起的
+  `user@<uid>` 拿不到新附加组，用户服务绑套接字 `Permission denied`（`provision.sh`
+  现在无条件重起 `user@<uid>.service`）；boxes 真实 Podman 测试原先硬设
+  `selinux_relabel=false` 在 enforcing 宿主上容器读不了 bind 挂的工作目录。
 - 2026-12-16 再验证：用真实模型端点（OpenAI 兼容 + SSE）跑通推理链路——
   JSON-RPC `SendMessage` 与 `irish -p '你好'` 都返回了模型回答。跨 UID 通道
   用共享目录 `/run/iris/sockets`（3775 setgid+sticky）与 `iris-services` 组，
@@ -29,7 +42,8 @@ irisOS 用 systemd 把各进程编排在一起：每个 crate 一个进程、一
 | 仓库路径 | 镜像内路径 | 说明 |
 | --- | --- | --- |
 | `irisos/Containerfile` | - | Fedora bootc 45 派生镜像定义；构建上下文为 `irisos/` |
-| `irisos/vm-verify/*` | -（宿主机运行，不进镜像） | 纯 qemu 本机验证机工具链（stage/serve/launch/run 与 cloud-init 模板），见 §12 与 [`irisos/vm-verify/README.md`](vm-verify/README.md) |
+| `irisos/vm-verify/*` | -（宿主机运行，不进镜像） | 云镜像路线的纯 qemu 本机验证机工具链（stage/serve/launch/run 与 cloud-init 模板），见 §12 与 [`irisos/vm-verify/README.md`](vm-verify/README.md) |
+| `irisos/bootc-verify/*` | -（宿主机运行，不进镜像） | bootc 真机验证工具链（rootful podman + bootc-image-builder 转 qcow2 + 纯 qemu + SSH 驱动），见 §12 与 [`irisos/bootc-verify/README.md`](bootc-verify/README.md) |
 | `irisos/dist/*`（构建时生成，不入库） | `/usr/bin/{irish,khala,infer,skill,boxes}` | 五个服务/工具二进制 |
 | `irisos/dist/boxes-image.tar`（构建时生成，不入库） | `/usr/share/iris/boxes/sandbox-image.tar` | boxes 沙箱镜像的 docker-archive（固定 digest 的 `quay.io/fedora/fedora-minimal:42`），运行时导入不访网络，见 §3.4 |
 | `irisos/systemd/system/iris-infer.service` | `/usr/lib/systemd/system/iris-infer.service` | 系统服务；唯一持有 provider API key |
@@ -153,7 +167,7 @@ sudo /usr/libexec/irisos/provision.sh
 6. 删掉旧版（bearer token 接线）留下的文件：`/etc/iris/a2a-token`、`/etc/iris/a2a.env`、`/etc/iris/boxes.env`、`/etc/profile.d/iris-a2a.sh`、`/var/lib/iris/credstore/iris-infer-client-iris`（存在才删，幂等）。
 7. 如果有 `irisos.toml`：把无密钥副本保存到 `/etc/irisos/irisos.toml`，用 `/usr/libexec/irisos/render-config.py` 按本机实际 uid 渲染 `/etc/systemd/system/iris-infer.service.d/10-config.conf`、`/etc/systemd/user/iris-{boxes,skill,khala}.service.d/10-config.conf` 与 `/etc/profile.d/60-iris-irish.sh`；同时写 `10-user-manager.conf`（依赖 `user@<uid>.service`）；如果源配置里填了 `provider.api_key`，用它写 systemd 加密凭证（不落明文、不打印）。
 8. 在 `systemctl --user enable --now` 之前完成用户 drop-in（若使用 `irisos.toml` 则第 7 步已写 `10-config.conf`，详见 §4.1）。
-9. 开启 `loginctl enable-linger iris`，启动 `user@<uid>.service`，以 `iris` 执行 `systemctl --user daemon-reload`（读到第 7/8 步的 drop-in），然后启用 `podman.socket`、`iris-skill.service`、`iris-khala.service`、`iris-boxes.service` 并立即启动。
+9. 开启 `loginctl enable-linger iris`，**重起 `user@<uid>.service`**（主用户在之前可能已被加入 `iris-services` 前启动的用户管理器不会自动拿新附加组，用户服务绑 `/run/iris/sockets` 会 `Permission denied`），以 `iris` 执行 `systemctl --user daemon-reload`（读到第 7/8 步的 drop-in），然后启用 `podman.socket`、`iris-skill.service`、`iris-khala.service`、`iris-boxes.service` 并立即启动。
 10. 注入 API key：如果 `--api-key-file` 未提供且 credstore 已有密文则保留并重启 `iris-infer.service`；否则在交互终端提示输入（不回显）或提示手动命令；成功写入后 `chmod 0600` 并重启 `iris-infer.service`（此时第 7 步的 drop-in 已 reload）。
 11. 最后打印验收命令。
 
@@ -323,7 +337,7 @@ sudo systemctl restart iris-infer.service
 说明：
 
 - 本机 A2A 只走 UDS（`/run/iris/sockets/infer.sock`，免鉴权、无 token；对外 HTTP 默认关闭）；`irisos.toml` 渲染各服务配置，旧的 `/etc/iris/*.env`、`/etc/profile.d/iris-a2a.sh` 与 `iris-infer-client-iris` 不再生成（重跑 provision 时删除）。
-- 各服务已实现，且相关链路已在 Fedora Cloud 45 的纯 qemu 验证机（非 bootc 镜像，见 §12）里验证过；上表涉及 bootc 启动、SSH 交互、UDS 权限与 uid 认证、SELinux、`podman.socket` 与 boxes 沙箱的项需上机复核。`sftp`/`scp` 仍需上机实测。
+- 各服务已实现，且相关链路已在 Fedora Cloud 45 的纯 qemu 验证机（见 §12）与 **bootc 真机**（`irisos/bootc-verify/`）里验证过；上表涉及 SSH 交互/scp/sftp 的项仍需上机复核。
 
 ## 9. 与各服务的对接约定
 
@@ -384,7 +398,7 @@ sudo systemctl restart iris-infer.service
 
 | 项 | 影响 | 现状/后续 |
 | --- | --- | --- |
-| 服务已实现，bootc 镜像未启动验证 | 在 Fedora Cloud 45 的纯 qemu 验证机（非 bootc 镜像，见 §12）里验证过 provision、四个服务 active、agent-card 与真实模型端点下的 A2A 推理；bootc 镜像本身未启动验证 | 代码已落地并有单测；配置由 `irisos.toml` 渲染到 `10-config.conf`（无 `irisos.toml` 时退回单元默值与 boxes 的 `10-tenants.conf`），`provision.sh` 只写 provider API key 密文、`10-user-manager.conf` 与用户级 drop-in |
+| 服务已实现，bootc 镜像已启动验证 | 用宿主 rootful podman + `bootc-image-builder` 产出 qcow2，纯 qemu 起动真 bootc 系统跑 `irisos/bootc-verify/verify.sh`：`PASS=62 FAIL=0`（provision、四服务 active、UDS/对外 HTTP A2A、卡片 CRUD 与重启持久、boxes 注入、irish）；云镜像路线的 `irisos/vm-verify/` 也保留 | 代码已落地并有单测；配置由 `irisos.toml` 渲染到 `10-config.conf`（无 `irisos.toml` 时退回单元默值与 boxes 的 `10-tenants.conf`），`provision.sh` 只写 provider API key 密文、`10-user-manager.conf` 与用户级 drop-in |
 | `irish` 登录 shell 场景未在 bootc 主机验证 | getty/sshd、scp/sftp、脚本、非 TTY 需上机实测 | 已 shell 化（brush）：普通命令直接执行，行首 `:`/`::` 走 A2A 聊天；纯 qemu 验证机验证过 `irish -c` 与 `irish -p '你好'` |
 | 凭证读取已实现 | `Provider::api_key` 按 `api_key_file` → `IRIS_API_KEY_FILE` → `$CREDENTIALS_DIRECTORY/iris-infer-api-key` → `api_key_env` 顺序找密钥 | 已实现并有单测；infer 从 `IRIS_API_KEY_FILE` / `$CREDENTIALS_DIRECTORY/iris-infer-api-key` 读密钥 |
 | `khala` 已改为 A2A 交给 infer | 图存储改 SQLite 三库；只需 `IRIS_KHALA__A2A__SOCKET` 走 UDS（无 token） | 已实现并有单测；纯 qemu 验证机用真实模型端点跑过 A2A 链路 |
@@ -416,11 +430,10 @@ sudo systemctl restart iris-infer.service
 
 明确未验证（不能声称已验证）：
 
-- 没有在 **bootc 镜像**上启动验证：构建与 lint 已在容器里做过，VM 验证用的是 Fedora Cloud 45 + cloud-init，不是 bootc 镜像；`provision.sh`、四个服务启动、agent-card 与真实模型端点下的 A2A 推理是在该 VM 里验证的。
-- 没有执行 `bootc install`、`bootc upgrade`、`bootc rollback`、`bootc loader-entries`。
-- 没有验证 `systemd-creds` 在真实 TPM2/host key 上的行为、`StateDirectory` 创建、`systemd-sysusers`/`tmpfiles` 在 bootc 主机上的实际行为（静态与临时 root 验证见上）。
-- 没有验证 rootless Podman 的 boxes 沙箱（含从 `/usr/share/iris/boxes/sandbox-image.tar` 导入 fedora-minimal 镜像后跑租户容器）、SELinux、SSH 交互/scp/sftp，以及 `khala`/`irish` 与本机 UDS 链路的运行期权限组合。
-- 没有在 bootc 主机的 glibc 与 aarch64 上验证 `irisos/dist/` 的二进制（只在 Fedora 45 x86_64 容器里验证过 patchelf 后能跑）。
+- bootc 升级/回滚（`bootc upgrade`/`bootc rollback` 需要镜像仓库）；启动与 provisioning 已在 bootc 真机验过（见上面 2026-12-17）。
+- `systemd-creds` 在真实 TPM2/host key 上的行为、`StateDirectory` 创建、`systemd-sysusers`/`tmpfiles` 在 bootc 主机上的实际行为（静态与临时 root 验证见上）。
+- 真实模型 key 下的端到端推理（占位 key 在提供方鉴权处失败）；SSH 交互/scp/sftp 与 getty 下的 `irish` 登录壳；真实 Podman 的 boxes 路径已跑通两个集成测试（`IRIS_BOXES_TEST_PODMAN=1`）。
+- 没有在 bootc 主机的 aarch64 上验证 `irisos/dist/` 的二进制（x86_64 已验）。
 
 ## 12. 本机端到端验证：纯 qemu 验证机
 
@@ -437,10 +450,18 @@ sudo systemctl restart iris-infer.service
 
 它不做什么：
 
-- 不验证 bootc 镜像本身的启动/升级/回滚（验证机是 Fedora Cloud 45 + cloud-init，不是 bootc 镜像）；不替代真实 Podman 沙箱、SELinux、SSH 交互与 scp/sftp 测试；
+- 不验证 bootc 升级/回滚（启动与 provisioning 由 `irisos/bootc-verify/` 验证）；不验证 SSH 交互/scp/sftp 与 getty 下的登录壳；
 - 模型调用可能因测试占位 key 或上游不可达失败，这类项在报告里标为 `INFO` 而不是 `FAIL`。
 
-快速用法（完整参数见工具链自己的 README）：
+### bootc 真机镜像验证（`irisos/bootc-verify/`）
+
+`irisos/vm-verify/` 验的是「把 staging 装进通用云镜像」；`irisos/bootc-verify/` 验的是**真
+bootc 镜像**：`to-qcow2.sh`（宿主 rootful podman + `bootc-image-builder` 注入用户与
+SSH 公钥）→ `launch-qemu.sh`（纯 qemu，hostfwd 2225→22、18082→8080）→ `verify.sh`（SSH
+驱动 `guest-check.sh` + 宿主侧 HTTP 复验，报告 `irisos/dist/bootc-verify/report.log`）。
+完整参数与已知限制见 [`irisos/bootc-verify/README.md`](bootc-verify/README.md)。
+
+`irisos/vm-verify/` 快速用法（完整参数见工具链自己的 README）：
 
 ```sh
 bash irisos/vm-verify/stage.sh

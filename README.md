@@ -36,7 +36,7 @@ crates/
   digest）、四个 systemd 单元（`iris-infer` 系统服务加 `iris-boxes`/`iris-skill`/
   `iris-khala` 用户单元）、首次启动的 `provision.sh`、把 `irisos.toml` 渲染成 drop-in
   与 irish profile 脚本的 `render-config.py`，以及渲染器、部署文件与验证机脚本的静态测试
-  （`python3 -m unittest discover -s irisos/tests`）；端到端验证机在 `irisos/vm-verify/`。部署说明见
+  （`python3 -m unittest discover -s irisos/tests`）；端到端验证机在 `irisos/vm-verify/`（Fedora Cloud + cloud-init）与 `irisos/bootc-verify/`（真 bootc 镜像 + bootc-image-builder + 纯 qemu）。部署说明见
   [`irisos/README.md`](irisos/README.md) 与 [`docs/guide/irisos.md`](docs/guide/irisos.md)。
 
 ## 配置
@@ -69,15 +69,16 @@ nix develop
 cargo build --locked
 cargo test --locked
 
-# irisOS 的配置渲染器、部署文件与验证机脚本静态测试（不需要 VM；当前 40 项）
+# irisOS 的配置渲染器、部署文件与验证机脚本静态测试（不需要 VM；当前 44 项）
 python3 -m unittest discover -s irisos/tests -v
 ```
 
-- `irisos/tests` 当前 40 项：`test_render_config.py` 22 项 + `test_deploy_files.py` 6 项 + `test_vm_verify.py` 10 项。
+- `irisos/tests` 当前 44 项：`test_render_config.py` 22 项 + `test_deploy_files.py` 6 项 + `test_vm_verify.py` 10 项 + `test_bootc_verify.py` 4 项。
 - 跨服务端到端测试：`cargo test -p e2e`（场景见 [`crates/e2e/README.md`](crates/e2e/README.md)，也可单独跑 `cargo test -p e2e --test skill_mcp` 等）。
 - 一键门禁：`bash scripts/verify.sh`（六步：`cargo test --workspace --locked`、clippy、fmt、irisos 单测、`bash -n irisos/provision.sh`、`render-config.py --check`；`VERIFY_SKIP_CARGO=1` 只跑离线部分）。
 - `nix flake check` 复用同一份离线步骤（`scripts/verify.sh` 加 `rustfmt --check`），不需要网络。
-- 纯 qemu 端到端验证机：`irisos/vm-verify/`（`stage.sh` → `serve.py` → `launch.sh`，步骤与环境变量见 [`irisos/vm-verify/README.md`](irisos/vm-verify/README.md)）。
+- 纯 qemu 端到端验证机（云镜像路线）：`irisos/vm-verify/`（`stage.sh` → `serve.py` → `launch.sh`，步骤与环境变量见 [`irisos/vm-verify/README.md`](irisos/vm-verify/README.md)）。
+- bootc 真机镜像验证（产物路线）：`irisos/bootc-verify/`（宿主 rootful podman 构建 `irisos:dev` → `bootc-image-builder` 转 qcow2 → 纯 qemu 起动 → SSH 驱动 `verify.sh`，步骤见 [`irisos/bootc-verify/README.md`](irisos/bootc-verify/README.md)）。
 
 ```sh
 cargo run -p infer --bin infer -- serve
@@ -87,7 +88,7 @@ cargo run -p skill --bin skill -- serve
 cargo run -p boxes --bin boxes -- serve
 ```
 
-构建必须进 nix devShell（容器里没有 `cc`）。一键验证脚本与静态检查入口见上（`scripts/verify.sh`、`nix flake check`、`irisos/vm-verify`）；配置检查可单独跑 `irisos/render-config.py --config irisos.example.toml --check`。
+构建必须进 nix devShell（容器里没有 `cc`）。一键验证脚本与静态检查入口见上（`scripts/verify.sh`、`nix flake check`、`irisos/vm-verify`、`irisos/bootc-verify`）；配置检查可单独跑 `irisos/render-config.py --config irisos.example.toml --check`。
 
 ## 文档
 

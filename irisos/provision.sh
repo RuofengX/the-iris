@@ -488,10 +488,18 @@ enable_linger_and_user_services() {
     log "已为 $PRIMARY_USER 开启 linger"
 
     PRIMARY_UID=$(id -u "$PRIMARY_USER")
+    # 主用户被加入 iris-services 之前，用户管理器（user@UID）可能已经启动（例：
+    # 管理员先用主用户登录并 sudo 跑 provision；或 linger 早于 usermod 生效）。
+    # 进程的附加组在 exec 时就固定了，不重起就拿不到 iris-services，
+    # 用户服务绑 /run/iris/sockets 会 Permission denied。
+    # 重起 user@UID 只影响该用户的 systemd --user 与其管理的服务（不影响 ssh 等
+    # 登录会话），新进程按当前 NSS 组重读。
+    if ! systemctl restart "user@${PRIMARY_UID}.service"; then
+        die "重启 user@${PRIMARY_UID}.service 失败；请检查 systemctl status user@${PRIMARY_UID}.service"
+    fi
+    log "已重启 user@${PRIMARY_UID}.service（让它拿到 iris-services 组）"
     if ! systemctl is-active --quiet "user@${PRIMARY_UID}.service"; then
-        if ! systemctl start "user@${PRIMARY_UID}.service"; then
-            die "启动 user@${PRIMARY_UID}.service 失败；请检查 systemctl status user@${PRIMARY_UID}.service"
-        fi
+        die "user@${PRIMARY_UID}.service 重启后未 active；请检查 systemctl status user@${PRIMARY_UID}.service"
     fi
     if ! systemctl is-active --quiet "user@${PRIMARY_UID}.service"; then
         die "用户管理器 user@${PRIMARY_UID}.service 未处于 active"

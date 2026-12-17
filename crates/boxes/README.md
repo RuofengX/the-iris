@@ -352,6 +352,17 @@ cargo test -p boxes -- --nocapture
 并在结束时停止并删除 `boxes-podman-test-<pid>` 容器、清理临时工作目录；
 如果中途 panic，可能残留容器，需要手工 `podman rm -f`。
 
+SELinux enforcing 的宿主（例如 irisOS bootc 镜像）上，工作目录挂载靠产品默认的
+`IRIS_BOXES__SELINUX_RELABEL=true`（`:Z`）才能让容器读写；真实 Podman 测试也用这个
+默认。测试已在 bootc 真机里用烘进镜像的 `quay.io/fedora/fedora-minimal:42` 跑通（不拉网）：
+
+```sh
+IRIS_BOXES_TEST_PODMAN=1 \
+IRIS_BOXES_TEST_IMAGE=quay.io/fedora/fedora-minimal:42 \
+IRIS_BOXES_TEST_ALLOW_PULL=0 \
+cargo test -p boxes -- --nocapture
+```
+
 ## 复用与自研边界
 
 - MCP 协议、服务端 `ServerHandler`、Streamable HTTP 服务与本地会话管理：复用官

@@ -219,7 +219,7 @@
 - irish（部分已补）：`-c`/`-p`/脚本/非 TTY/登录壳/退出码有 CLI 自动化测试；
   `-p --local` 与 `::` 全链路已由 `crates/e2e/tests/irish_shell.rs` 覆盖（infer 经 UDS
   MCP 调真实 irish 本机 shell 工具）；**交互循环自动化仍无测试**。
-- irisos：`default_mcp` 凭据（已补）；第二批已补 `providers` 大小写/重名、`boxes.tenants` 非法值、uid 范围、`_systemd_quote` 的引号/换行/`\r`/C0 控制字符、`--check` 失败路径、`--strip-secrets` 往返、幂等与残留文件，并新增部署文件静态回归检查；卡片 `mcp` 与 `default_mcp` 共用一份校验（拒绝字面凭据、只允许 HTTP、需要 `url` 或 `socket`）；现共 40 项（`test_render_config.py` 22 + `test_deploy_files.py` 6 + `test_vm_verify.py` 10，含 `irisos/vm-verify` 的静态检查）。
+- irisos：`default_mcp` 凭据（已补）；第二批已补 `providers` 大小写/重名、`boxes.tenants` 非法值、uid 范围、`_systemd_quote` 的引号/换行/`\r`/C0 控制字符、`--check` 失败路径、`--strip-secrets` 往返、幂等与残留文件，并新增部署文件静态回归检查；卡片 `mcp` 与 `default_mcp` 共用一份校验（拒绝字面凭据、只允许 HTTP、需要 `url` 或 `socket`）；现共 44 项（`test_render_config.py` 22 + `test_bootc_verify.py` 4 + `test_deploy_files.py` 6 + `test_vm_verify.py` 10，含 `irisos/vm-verify` 的静态检查）。
 - 仓库级：`cargo test -p e2e` 四个跨服务场景（`skill_mcp`/`khala_mcp`/`http_cards`/
   `irish_shell`，真实 UDS/TCP 服务 + rig 脚本化 mock 模型）；`scripts/verify.sh` 一键
   门禁；`nix flake check` 的离线检查；`irisos/vm-verify` 纯 qemu 验证机。
@@ -258,6 +258,44 @@
   `/run/iris/sockets/boxes.sock` 访问主用户租户）注入成功。
 - `irish -c` 与 `irish -p` 都能走到 infer 的模型层。
 - 模型调用本身因 VM 里用的是占位符测试 key 而在模型提供方鉴权处失败（**不是代码问题**）。
-- 真实 Podman 集成测试（`IRIS_BOXES_TEST_PODMAN=1`）尚未在 VM 里跑。
+- 真实 Podman 集成测试当时未在云镜像 VM 里跑（无可用镜像源）；已在 bootc 真机验证里补跑（见下一节）。
 - 上面这套冒烟已固化为可重跑入口：`irisos/vm-verify/`（纯 qemu 验证机，`stage.sh` →
   `serve.py` → `launch.sh` → 看 `irisos/dist/report.log`）与 `scripts/verify.sh`（仓库门禁）。
+
+## 七、bootc 真机镜像验证结果（2026-12-17）
+
+宿主 rootful podman（经 `flatpak-spawn --host sudo -n podman`）构建 `irisos:dev`，
+用 `quay.io/centos-bootc/bootc-image-builder:latest` 转 qcow2（`--local --type qcow2
+--rootfs xfs --config`），再用纯 qemu（不经 libvirt）起动真实 bootc 系统；入口与步骤入仓
+在 `irisos/bootc-verify/`（`to-qcow2.sh` → `launch-qemu.sh` → `verify.sh` + `guest-check.sh`）。
+
+报告：`PASS=62 FAIL=0 INFO=5`（宿主侧 9 + 验证机内 53）。已验证：
+
+- `provision.sh` 返回 0；`/etc/irisos/irisos.toml` 0600 且无 `api_key`；主用户登录 shell
+  `/usr/bin/irish`、属于 wheel；
+- `/run/iris/sockets` 3775 root:iris-services，四个套接字属组/0660；`iris-infer`、
+  `podman.socket`、`iris-boxes`/`iris-skill`/`iris-khala` 全部 active；
+- 烘进镜像的沙箱归档 `quay.io/fedora/fedora-minimal:42`（126 MiB）可 `podman load`；
+  `IRIS_BOXES__IMAGE_ARCHIVE` 与 `IRIS_BOXES__TENANTS` 已在 `iris-boxes` 环境里；
+- UDS 与对外 HTTP 的 401/鉴权、`/cards` 增删改查（200/201/204/400/409）、卡片更新
+  同步 agent-card、重启 infer 后卡片持久、`irish -c`；宿主侧经 hostfwd 18082 复验
+  对外 HTTP 也都通过；
+- 真实 Podman 集成测试（`IRIS_BOXES_TEST_PODMAN=1`，镜像 `quay.io/fedora/fedora-minimal:42`）
+  在 bootc 真机里跑通：`真实_podman_的_shell_与文件读写` 与 `真实_podman_mcp_端到端` 均 ok。
+- 模型调用仍是占位符 key，在模型提供方鉴权处失败，标 `INFO`（非代码问题）。
+
+这次真机验证抓到并修掉三个只在 bootc/SELinux enforcing 上暴露的问题：
+
+1. `provision.sh`：主用户被加入 `iris-services` 前用户管理器（`user@UID`）可能已启动
+   （管理员先以主用户登录跑 provision），其进程附加组停在旧值，用户服务绑
+   `/run/iris/sockets` 报 `Permission denied` 并 start-limit-hit。现无条件重起
+   `user@UID.service`（只影响该用户的 systemd --user 与其服务，不影响 ssh 会话）。
+2. `crates/boxes/tests/podman.rs`：真实 Podman 测试把 `selinux_relabel` 硬设成 `false`，
+   在 enforcing 宿主上容器读 bind 挂的工作目录 `Permission denied`；改为与产品默认一致的
+   `true`。
+3. `irisos/bootc-verify/`：按实测修 `--type qcow2`（该版本 BIB 无 `-t`）、`--rootfs xfs`
+   （不传报 `missing required info: DefaultRootFs`）、`localhost/irisos:dev` 源镜像前缀、
+   BIB 产物属主 `nobody` 导致的 `mv` 权限不够；另修 `guest-check.sh` 对 `IRIS_BOXES__TENANTS`
+   的断言（`systemctl show` 输出的 JSON 引号是转义的）。
+
+未做：bootc 升级/回滚（需镜像仓库）、真实模型调用（需真 key）、libvirt 相关。
