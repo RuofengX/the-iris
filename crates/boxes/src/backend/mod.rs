@@ -217,13 +217,13 @@ fn validate_ssh_address(rest: &str) -> Result<(), String> {
 /// 容器后端错误。
 #[derive(Debug, Error)]
 pub enum BackendError {
-    /// 连接 Podman API 失败。
+    /// 连不上容器引擎（套接字或命令行）。
     #[error(
-        "连不上 Podman 套接字 {socket}: {message}。请确认 rootless Podman 的 podman.socket 已启用（systemctl --user enable --now podman.socket）。"
+        "连不上容器引擎 {target}：{message}。套接字端点请确认引擎套接字已启用（rootless Podman 用 systemctl --user enable --now podman.socket）；命令行端点在终端里先运行同样的命令确认可用。"
     )]
     Connect {
-        /// 配置的套接字。
-        socket: String,
+        /// 目标：套接字地址或命令行文本。
+        target: String,
         /// 具体原因。
         message: String,
     },

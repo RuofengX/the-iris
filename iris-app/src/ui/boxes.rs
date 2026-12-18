@@ -415,7 +415,7 @@ pub(crate) fn render(
         );
     }
     let current_label = if view.boxes.current_tenant.trim().is_empty() {
-        "—".to_string()
+        "未选择".to_string()
     } else {
         view.boxes.current_tenant.clone()
     };

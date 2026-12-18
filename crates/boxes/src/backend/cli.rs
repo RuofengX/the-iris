@@ -92,7 +92,7 @@ impl CliBackend {
     ) -> Result<Self, BackendError> {
         if command.is_empty() {
             return Err(BackendError::Connect {
-                socket: String::new(),
+                target: String::new(),
                 message: "引擎命令行不能为空（如 podman、docker、wsl -d iris -u iris podman）"
                     .to_string(),
             });
@@ -100,7 +100,7 @@ impl CliBackend {
         let timeout = (timeout_secs > 0).then(|| Duration::from_secs(timeout_secs));
         let line = command.join(" ");
         let connect_error = |message: String| BackendError::Connect {
-            socket: line.clone(),
+            target: line.clone(),
             message,
         };
         let output = run_cli(&command, &["--version".to_string()], timeout)

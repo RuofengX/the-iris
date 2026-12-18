@@ -1146,10 +1146,7 @@ fn render_experiences(view: &mut AppView, cx: &mut Context<AppView>) -> AnyEleme
             );
         }
         None => {
-            body = body.child(widgets::hint(
-                "输入问题（可空）搜索经验库；结果会累加检索计数。",
-                cx,
-            ));
+            body = body.child(widgets::hint("输入问题（可空）搜索经验库。", cx));
         }
     }
     let _ = colors;

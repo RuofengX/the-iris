@@ -672,7 +672,7 @@ pub(crate) fn render(
                         .text_color(colors.foreground),
                 )
                 .child(
-                    Label::new("问题会交给 infer；对外 HTTP 入口会自动挂上 boxes 沙箱工具。")
+                    Label::new("在下方输入问题；回答会流式显示，工具执行进度按行出现。")
                         .text_size(px(12.0))
                         .text_color(colors.muted_foreground),
                 )
@@ -732,7 +732,7 @@ pub(crate) fn render(
                 }),
         )
         .child(
-            Label::new("Enter 发送 · Shift+Enter 换行 · 没有步数、回合或 token 上限，只有取消")
+            Label::new("Enter 发送 · Shift+Enter 换行")
                 .text_size(px(11.0))
                 .text_color(colors.muted_foreground),
         );

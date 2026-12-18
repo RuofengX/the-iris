@@ -475,7 +475,7 @@ impl AppView {
                         self.notice = Some(Notice {
                             level: NoticeLevel::Info,
                             text: format!(
-                                "WSL2 工具完成：{} 已装好 podman。把 boxes 引擎命令行填为 `{}` 后保存并连接。",
+                                "WSL2 工具完成：{} 已装好 podman。把 boxes 引擎命令行填成「{}」后保存并连接。",
                                 report.distro, report.boxes_cli
                             ),
                         });

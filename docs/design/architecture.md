@@ -358,7 +358,7 @@ flowchart TB
   在聊天请求的 `iris.mcp` 里连同 boxes 一起交给 infer（同机，直接绑 127.0.0.1）。
 - 还差的一步：`crates/infer`、`crates/khala`、`crates/boxes` 目前依赖 Unix 域套接字、
   uid 授权与 `openat2` 安全文件操作，尚未移植到 Windows；桌面端已按「同机原生进程」
-  的形态拉起并连接，等三个 crate 走原生 Windows 构建后即整条链路可用。
+  的形态拉起并连接，等这三个 crate 走原生 Windows 构建后整条链路可用。
 - 详细构建与测试见 [`iris-app/README.md`](../../iris-app/README.md)、
   [`docs/guide/iris-app.md`](../guide/iris-app.md)、
   [`docs/plan/iris-app.md`](../plan/iris-app.md)。

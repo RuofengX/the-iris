@@ -65,11 +65,11 @@ impl AgentsState {
             name: widgets::new_input(window, cx, "卡片显示名", ""),
             description: widgets::new_input(window, cx, "这张卡片做什么", ""),
             version: widgets::new_input(window, cx, "1.0", "1.0"),
-            model: widgets::new_input(window, cx, "provider/model，空则用默认 provider", ""),
+            model: widgets::new_input(window, cx, "如 fast/deepseek-chat；留空用默认模型", ""),
             system_prompt: widgets::new_textarea(
                 window,
                 cx,
-                "系统提示词（空则由 infer 按工具自动生成）",
+                "系统提示词（留空则按可用工具自动生成）",
                 "",
                 6,
             ),
@@ -363,14 +363,14 @@ pub(crate) fn render(
                 )))
                 .child(div().flex_1().child(widgets::field(
                     "模型",
-                    Some("provider/model；空则用默认 provider"),
+                    Some("如 fast/deepseek-chat；留空用默认模型"),
                     cx,
                     Input::new(&view.agents.model),
                 ))),
         )
         .child(widgets::field(
             "系统提示词",
-            Some("空串时由 infer 按实际工具生成"),
+            Some("留空则按可用工具自动生成"),
             cx,
             Textarea::new(&view.agents.system_prompt),
         ))
@@ -386,7 +386,7 @@ pub(crate) fn render(
                 .gap(px(24.0))
                 .child(
                     Switch::new("card-allow-self")
-                        .label("允许自调用（allow_self）")
+                        .label("允许自调用")
                         .checked(view.agents.allow_self)
                         .on_change(cx.listener(|view, checked, _, cx| {
                             view.agents.allow_self = *checked;
@@ -395,7 +395,7 @@ pub(crate) fn render(
                 )
                 .child(
                     Switch::new("card-default")
-                        .label("设为默认卡片（default）")
+                        .label("设为默认卡片")
                         .checked(view.agents.default_card)
                         .on_change(cx.listener(|view, checked, _, cx| {
                             view.agents.default_card = *checked;

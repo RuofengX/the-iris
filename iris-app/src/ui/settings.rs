@@ -216,7 +216,7 @@ impl SettingsModel {
             "接口地址（OpenAI 兼容，填到 /v1；空用官方地址）",
             &settings.provider.base_url,
         );
-        let api_key = input(window, cx, "API key（write-only，留空保留已有密钥）", "");
+        let api_key = input(window, cx, "留空保留已有密钥", "");
         let deploy_distro = input(
             window,
             cx,
@@ -545,7 +545,7 @@ fn save_group(model: Entity<SettingsModel>) -> SettingGroup {
                         ),
                 )
                 .child(widgets::hint(
-                    "保存后立即拉起本机 infer / boxes / khala 并重连；API key 只写进数据目录下权限 0600 的密钥文件，不进 settings.json。",
+                    "保存后立即拉起本机 infer / boxes / khala 并重连；API key 只写进数据目录下的密钥文件，不进 settings.json。",
                     cx,
                 ))
         }))
@@ -571,8 +571,8 @@ fn model_group(model: Entity<SettingsModel>) -> SettingGroup {
         .item(input_item(
             model,
             "field-api-key",
-            "API key（write-only）",
-            Some("写进本机密钥文件，不落 settings.json；留空保留已有密钥"),
+            "API key",
+            Some("只写不读，不显示已保存的值；写进本机密钥文件，不进 settings.json"),
             |model| model.api_key.clone(),
         ))
 }
@@ -641,7 +641,7 @@ fn deploy_steps_group(model: Entity<SettingsModel>) -> SettingGroup {
                 .when_some(result, |this, report| {
                     this.child(
                         Label::new(format!(
-                            "{} 已就绪。把 boxes 引擎设为「容器引擎命令行」并填 `{}`，再保存并连接。",
+                            "{} 已就绪。把 boxes 引擎设为「容器引擎命令行」，填成「{}」，再保存并连接。",
                             report.distro, report.boxes_cli
                         ))
                         .text_size(px(13.0))
@@ -660,7 +660,7 @@ fn deploy_steps_group(model: Entity<SettingsModel>) -> SettingGroup {
                         }),
                 )
                 .child(widgets::hint(
-                    "联网部署：下载并校验 AlmaLinux 10 官方 WSL 镜像 → 导入发行版 → 安装 podman → 创建 iris 用户（rootless podman 需要 subuid/subgid）→ 验证 podman。这是和 boxes 无关的独立工具，不改动当前设置；启用 WSL2 需要管理员权限，必要时重启 Windows 后重试。",
+                    "联网部署：下载并校验 AlmaLinux 10 官方 WSL 镜像 → 导入发行版 → 安装 podman → 创建 iris 用户（rootless podman 需要 subuid/subgid）→ 验证 podman。不改动当前设置；启用 WSL2 需要管理员权限，必要时重启 Windows 后重试。",
                     cx,
                 ))
         }))
@@ -712,9 +712,7 @@ fn tools_group(model: Entity<SettingsModel>) -> SettingGroup {
             ),
         )
         .id("local-shell")
-        .description(
-            "向 infer 暴露本机 shell 工具（随机端口 + 随机 Bearer 凭据；高风险，默认关闭）",
-        ),
+        .description("允许模型在本机执行 shell 命令；高风险，默认关闭。"),
     )
 }
 
@@ -766,19 +764,19 @@ pub(crate) fn render(
     };
     let backend_page = SettingPage::new("沙盒引擎")
         .icon(Icon::new(IconName::Settings))
-        .description("boxes 用套接字还是命令行接容器引擎；infer / boxes / khala 都是本机原生进程，由应用自己拉起。")
+        .description("boxes 怎么连接容器引擎：套接字或命令行。")
         .group(engine_group(model.clone(), engine_kind))
         .group(save_group(model.clone()));
 
     let model_page = SettingPage::new("模型")
         .icon(Icon::new(IconName::Settings))
-        .description("infer 默认 provider 的模型与接口地址；API key 只写不读。")
+        .description("默认模型提供方的模型与接口地址；API key 只写不读。")
         .group(model_group(model.clone()))
         .group(save_group(model.clone()));
 
     let deploy_page = SettingPage::new("WSL2 工具")
         .icon(Icon::new(IconName::Play))
-        .description("在新系统里联网部署 WSL2 + AlmaLinux 10 + podman；与 boxes 无关，装好后把引擎命令行指向它即可。")
+        .description("在新系统里联网部署 WSL2 + AlmaLinux 10 + podman；装好后在「沙盒引擎」里把引擎命令行填成 wsl -d <发行版> -u iris podman。")
         .group(deploy_group(model.clone()))
         .group(deploy_steps_group(model.clone()));
 
@@ -789,7 +787,6 @@ pub(crate) fn render(
 
     let tools_page = SettingPage::new("本机工具")
         .icon(Icon::new(IconName::Settings))
-        .description("高风险能力默认关闭。")
         .group(tools_group(model.clone()))
         .group(save_group(model.clone()));
 

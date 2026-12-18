@@ -1072,7 +1072,7 @@ async fn boxes_of(shared: &Shared) -> Result<Arc<BoxesClient>, String> {
     let sessions = clients
         .boxes
         .as_ref()
-        .ok_or_else(|| "尚未连接 boxes（需要对外 HTTP 端点与凭据）".to_string())?;
+        .ok_or_else(|| "尚未连接 boxes：先在设置里保存并连接".to_string())?;
     sessions.current_client().await
 }
 
@@ -1083,7 +1083,7 @@ async fn boxes_sessions_of(shared: &Shared) -> Result<Arc<BoxesSessions>, String
     clients
         .boxes
         .clone()
-        .ok_or_else(|| "尚未连接 boxes（需要对外 HTTP 端点与凭据）".to_string())
+        .ok_or_else(|| "尚未连接 boxes：先在设置里保存并连接".to_string())
 }
 
 async fn send_chat(

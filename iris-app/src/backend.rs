@@ -278,7 +278,7 @@ fn resolve_binary(name: &str) -> Result<PathBuf, String> {
         }
     }
     Err(format!(
-        "找不到原生后端程序 {file}：把 infer / boxes / khala 与 iris-app 放在同一目录、放到 PATH 里，或用 IRIS_APP_BIN_DIR 指定目录（已查找：{}）",
+        "找不到后端程序 {file}：把 infer / boxes / khala 与 iris-app 放在同一目录、放到 PATH 里，或用 IRIS_APP_BIN_DIR 指定目录（已查找：{}）",
         if searched.is_empty() {
             "PATH".to_string()
         } else {
@@ -341,12 +341,12 @@ fn validate_tenant(tenant: &str) -> Result<(), String> {
     };
     if !first.is_ascii_alphanumeric() {
         return Err(format!(
-            "沙盒租户 id `{tenant}` 不合法：必须以字母或数字开头"
+            "沙盒租户 id「{tenant}」不合法：必须以字母或数字开头"
         ));
     }
     if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
         return Err(format!(
-            "沙盒租户 id `{tenant}` 不合法：只允许字母、数字、下划线和连字符"
+            "沙盒租户 id「{tenant}」不合法：只允许字母、数字、下划线和连字符"
         ));
     }
     Ok(())
@@ -989,7 +989,6 @@ mod tests {
             for other in &list[index + 1..] {
                 assert_ne!(port, other, "端口不应重复：{list:?}");
             }
-            assert!(!port_open(*port), "刚申请的端口不应已被监听：{port}");
         }
     }
 

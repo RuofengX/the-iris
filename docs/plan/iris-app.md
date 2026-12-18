@@ -87,9 +87,9 @@ id 与 khala 工具参数映射、图模型解析、状态标签与流式增量�
 - Windows 真机上的 GUI 端到端、WSL2 工具联网部署、Docker Desktop 套接字与
   `wsl podman` 命令行；当前 Linux 环境只能编译与逻辑单测。
 - 更多 `#[gpui_kit::test]` 界面回归用例（输入提交、列表点击、表单同步等）。
-- 后续需求（调研线程计划，未在本轮实现）：内置浏览器 + CDP 自动化 + 民警数字
-  证书桥、A2A 卡片看板与分布式浏览器调用、跨平台无外部依赖嵌入式数据库（先继续
-  用 `rig-memory` 的 `DirStore`）。
+- 后续需求（尚未实现）：内置浏览器 + CDP 自动化 + 民警数字证书桥、A2A 卡片看板与
+  分布式浏览器调用、跨平台无外部依赖嵌入式数据库（先继续用 `rig-memory` 的
+  `DirStore`）。
 - 代码签名、安装器与自动更新；Windows 图标资源。
 - 列表较长时的虚拟化（当前用普通滚动列表）。
 
@@ -148,8 +148,8 @@ khala 的 TCP 读写端点（Bearer 401/读/写分离/tool 调用）与 boxes �
 - exec 的输出与退出码两个后端同一套语义（复用 bollard 的 `LogOutput` /
   `ExecInspectResponse` 类型），`shell.rs` 的取消、超时与进程组清理行为不变。
 
-已有：套接字模式（bollard）已在 irisOS 与单测里跑通；命令行模式由本轮加入，见
-`crates/boxes/README.md` 与本轮验证记录。
+已有：套接字模式（bollard）已在 irisOS 与单测里跑通；命令行模式有假 CLI 脚本的
+单元测试与真实 `podman` 命令行端到端测试，说明见 `crates/boxes/README.md`。
 
 还差：
 
@@ -199,4 +199,3 @@ boxes 无关的独立小工具，不改设置、不启动 boxes。
 - GPUI 在 Windows 上需要 MSVC 工具链与 Windows SDK；Linux 交叉编译不可靠（与
   final-type 的结论一致：Windows 产物在 Windows 上构建）。
 - boxes 是共享内核隔离（容器），不是虚拟机边界；与 irisOS 一致。
-- 本文所述“已有”以当前工作树为准；未声明推送/合并状态。

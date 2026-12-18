@@ -43,19 +43,19 @@ infer、boxes 与 khala。infer / boxes / khala 与桌面端同样走本机原�
    - 默认沙盒租户：初始沙箱的租户 id（默认 `iris`），其余沙箱在沙盒面板里新建、
      切换、删除。
    - 「本机后端」：连接状态、保存并连接、停止本机后端；错误就地显示。
-2. **模型**：模型名、接口地址（OpenAI 兼容，填到 `/v1`）；**API key 是 write-only**，
-   写进数据目录下 0600 的 `provider.key`（不进 `settings.json`、不进日志）；留空就是
-   保留已有密钥。页尾也有「保存并连接」。
+2. **模型**：模型名、接口地址（OpenAI 兼容，填到 `/v1`）；**API key 只写不读**，写进
+   数据目录下的 `provider.key`（不进 `settings.json`、不进日志）；留空保留已有密钥。
+   页尾也有「保存并连接」。
 3. **WSL2 工具**：目标发行版与 7 步进度：检查 WSL2 → 必要时启用（需管理员，可能需
    重启后重试）→ 联网下载并校验 AlmaLinux 10 官方 WSL 镜像 → 解压导入发行版 →
    在 AlmaLinux 里安装 podman 与依赖 → 创建 `iris` 用户并配 subuid/subgid（rootless
-   podman 需要）→ 验证 podman。这是**和 boxes 无关的独立小工具**：它不改动任何设置、
-   不启动 boxes、也不建沙箱容器；完成后把结果里的命令（`wsl -d <发行版> -u iris podman`）
-   填到「沙盒引擎 → 容器引擎命令行」即可。
+   podman 需要）→ 验证 podman。它不改动任何设置、不启动 boxes、也不建沙箱容器；
+   完成后把结果里的命令（`wsl -d <发行版> -u iris podman`）填到「沙盒引擎 → 容器引擎
+   命令行」即可。
 4. **外观**：跟随系统 / 亮色 / 暗色，切换即时生效并写入设置。
-5. **本机工具**：默认关闭。打开后，桌面端在随机端口上以 Bearer 鉴权的 MCP 端点
-   （随机路径 + 随机令牌）暴露本机 `shell` 工具，并在聊天请求的 `iris.mcp` 里连同
-   boxes 一起交给 infer。**高风险**：等价于把当前系统账户交给模型。
+5. **本机工具**：默认关闭。打开后允许模型在本机执行 shell 命令（`shell` 工具经随机
+   端口 + 随机令牌的 MCP 端点暴露给 infer）。**高风险**：等价于把当前系统账户交给
+   模型。
 6. **关于**：连接状态、版本号、数据目录、设置文件路径。
 
 「保存并连接」会写设置、应用主题、把（如有）新 API key 交给后端，然后拉起（或复用）
@@ -123,9 +123,9 @@ infer、boxes 与 khala。infer / boxes / khala 与桌面端同样走本机原�
 
 ## 5. 常见问题
 
-- **连接失败提示“找不到原生后端程序 infer/boxes/khala”**：把三个后端可执行文件放到
+- **连接失败提示“找不到后端程序 infer/boxes/khala”**：把三个后端可执行文件放到
   `iris-app.exe` 同目录、放进 `PATH`，或用 `IRIS_APP_BIN_DIR` 指定目录。
-- **boxes 报“引擎连接失败”**：套接字模式检查路径（Docker Desktop 是
+- **boxes 报“连不上容器引擎”**：套接字模式检查路径（Docker Desktop 是
   `npipe:////./pipe/docker_engine`）；命令行模式在终端里先跑一遍同样的命令
   （例如 `wsl -d iris-app -u iris podman --version`）确认可用。
 - **沙盒首次启动很慢**：镜像是首次使用时从注册表拉取的（默认

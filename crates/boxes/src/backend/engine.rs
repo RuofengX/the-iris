@@ -69,12 +69,12 @@ impl EngineBackend {
     ) -> Result<Self, BackendError> {
         let endpoint = endpoint.trim().to_string();
         let parsed = parse_engine_endpoint(&endpoint).map_err(|message| BackendError::Connect {
-            socket: endpoint.clone(),
+            target: endpoint.clone(),
             message,
         })?;
         let timeout = bollard_timeout(timeout_secs);
         let connect_error = |message: String| BackendError::Connect {
-            socket: endpoint.clone(),
+            target: endpoint.clone(),
             message,
         };
         let docker = match &parsed {

@@ -102,7 +102,7 @@ GPUI 在 Windows 上自带 Common-Controls 6.0 应用清单（`windows-manifest`
 root nix devShell 的 rustc 是 1.99.1，低于 GPUI Kit 1.0 需要的 1.100；Linux 下做
 `cargo check/test` 需要 Rust 1.100+ 与 GPUI 的 Linux 系统依赖（fontconfig、freetype、
 libxkbcommon、wayland、X11、vulkan-loader、mesa 等，可参考 GPUI Kit 安装文档）。
-本工作树用 1.102.0-nightly 完成了 clippy、33 项库测试与 1 项无头界面测试（`tests/ui.rs`）。
+在 Linux 上用 1.102.0-nightly 跑过 clippy、33 项库测试与 1 项无头界面测试（`tests/ui.rs`）。
 
 ## 运行与首次连接
 
@@ -128,7 +128,7 @@ libxkbcommon、wayland、X11、vulkan-loader、mesa 等，可参考 GPUI Kit 安
 | 引擎接线（boxes） | 二选一：`容器引擎套接字`（`unix:///...`、`npipe:////./pipe/docker_engine`、`ssh://user@host[:port]`）或 `容器引擎命令行`（`podman`、`docker`、`wsl -d iris-app -u iris podman`）；由 `backend.rs` 下发给 boxes 的 `IRIS_BOXES__ENGINE_ENDPOINT` / `IRIS_BOXES__ENGINE_CLI` |
 | 默认沙盒租户 | 默认 `iris`；初始租户之外，可在沙盒面板新建/切换/删除多个沙箱 |
 | 模型 / 接口地址 | infer 默认 provider 的非敏感配置（OpenAI 兼容） |
-| API key | write-only；留空保留已有密钥；只写 `provider.key`（0600） |
+| API key | 只写不读；留空保留已有密钥；只写 `provider.key`（0600） |
 | WSL2 工具 | 独立小工具（与 boxes 无关）：目标发行版；联网下载校验 AlmaLinux 10 官方镜像、导入、装 podman、建 `iris` 用户（subuid/subgid）、验证 podman；完成后给出 `wsl -d <发行版> -u iris podman` |
 | 主题 | 跟随系统 / 亮色 / 暗色；即时生效并保存 |
 | 本机 shell 工具 | 默认关闭；开启后暴露本机 `shell` MCP 端点（随机端口 + 随机路径 + 随机 Bearer 令牌），经 `iris.mcp` 交给 infer |
@@ -199,6 +199,5 @@ boxes 的引擎套接字/命令行驱动测试）与 iris-app 的 `cargo fmt --c
   拉起并连接（Linux 上可以直接跑通），Windows 上需要先把这三个 crate 移植到 Windows
   （内部链路改回环 TCP + 令牌、boxes 的租户授权与文件安全层按 Windows 语义重做）。
 - Windows 真机上的 GUI 端到端、WSL2 工具联网部署与真实 Docker Desktop / `wsl podman`
-  还没跑过；本工作树验证的是 Linux 上的编译、单测与无头界面测试，以及三个后端的
-  逻辑单测。
+  还没跑过；已做的是 Linux 上的编译、单测与无头界面测试，以及三个后端的逻辑单测。
 - 尚未做代码签名、安装程序与自动更新；目前分发是四个 exe。
