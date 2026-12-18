@@ -15,6 +15,7 @@
 pub mod backend;
 pub mod config;
 pub mod daemon;
+pub mod embed;
 pub mod fs;
 pub mod mcp;
 pub mod service;

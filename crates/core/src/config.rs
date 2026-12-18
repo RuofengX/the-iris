@@ -443,6 +443,28 @@ impl fmt::Debug for EndpointToken {
 }
 
 impl EndpointToken {
+    /// 从内存里的明文 token 构造端点凭据（不走文件）。
+    ///
+    /// 校验规则与 [`EndpointToken::load`] 一致：非空、无空白或控制字符。
+    /// 给嵌入模式下由宿主自己生成 token 的场景使用（不落盘）。
+    pub fn from_token(token: &str) -> Result<Self, TokenError> {
+        let token = token.trim();
+        if token.is_empty() {
+            return Err(TokenError("端点凭据不能为空".to_string()));
+        }
+        if token
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+        {
+            return Err(TokenError(
+                "端点凭据含空白或控制字符，不能作为 Authorization Bearer token".to_string(),
+            ));
+        }
+        Ok(Self {
+            token: token.as_bytes().to_vec(),
+        })
+    }
+
     /// 从文件读取端点凭据并校验权限与内容。
     pub fn load(path: &Path) -> Result<Self, TokenError> {
         let meta = std::fs::symlink_metadata(path)

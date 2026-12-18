@@ -23,6 +23,9 @@ path = "src/main.rs"
 [dependencies]
 # 只复用 core 的 A2A/MCP 客户端与协议常量；服务端会话存储（SQLite）不在桌面端。
 core = { path = "../crates/core", default-features = false }
+infer = { path = "../crates/infer" }
+boxes = { path = "../crates/boxes" }
+khala = { path = "../crates/khala" }
 gpui-kit = "=1.0.0"
 # 与 root 工作区锁定同版本，保证跨 crate 的 A2A/MCP 类型是同一份。
 a2a-lf = "=0.4.3"

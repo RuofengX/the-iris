@@ -1,64 +1,72 @@
 //! 应用设置（不含任何密钥）：保存到用户配置目录的 `settings.json`。
 //!
-//! 设置分四部分：boxes 沙盒引擎的接线方式（容器引擎套接字，或命令行——
-//! 例如 `podman`、`docker`、`wsl -d iris -u iris podman`）、沙盒默认租户、模型
-//! 提供方的非敏感字段（模型名/地址；密钥只以 write-only 形式送给后端，不写盘），
-//! 以及界面偏好与 WSL2 工具（部署 AlmaLinux + podman）的选项。
-//!
-//! infer / boxes / khala 都是本机原生进程（见 `backend` 模块），由应用自己拉起，
-//! 配置里没有「连接方式」这一项；跨发行版或跨平台的差别只体现在 boxes 的引擎
-//! 接线上。
+//! 设置只留普通人需要填的几项：容器引擎（一个输入框：命令或引擎地址）、模型名与
+//! 接口地址（密钥只写不读）、界面主题与 WSL2 工具选项。infer / boxes / khala 都跑在
+//! iris-app 进程里，没有地址、端口或「连接方式」可配。
 
 use std::path::{Path, PathBuf};
 
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 
-/// 模型提供方（infer）的非敏感配置。
+/// 模型提供方的非敏感配置。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProviderConfig {
-    /// 模型名（infer 默认 provider 的模型）。
+    /// 模型名。
     pub model: String,
     /// OpenAI 兼容接口地址（填到 `/v1`）；空用官方地址。
     pub base_url: String,
 }
 
-/// boxes 沙盒引擎的接线方式：套接字端点，或命令行。
+/// 容器引擎的输入：命令（`docker`、`podman`、`wsl -d iris-app -u iris podman`）或
+/// 引擎地址（`unix://...`、`npipe://...`）；留空自动探测。
 ///
-/// 两者二选一：引擎套接字直接说容器引擎的 API（`unix://`、`npipe://`）；命令行
-/// 则调 `podman` / `docker` 或带前缀的命令（`wsl -d iris -u iris podman`），
-/// 由 boxes 自己解析每个子命令的输出，因此不需要预先配任何 WSL 细节。
+/// 用户在设置里只填一个字段，程序按内容分到两种接线：看起来像地址就直连引擎，
+/// 否则当做命令调。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum BoxesEngine {
-    /// 容器引擎套接字：`unix:///var/run/docker.sock`、
-    /// `npipe:////./pipe/docker_engine` 等。
-    Socket {
-        /// 引擎端点。
-        endpoint: String,
-    },
-    /// 容器引擎命令行：`podman`、`docker`、`wsl -d iris -u iris podman`。
-    Cli {
-        /// 命令（按空白切成程序与固定参数）。
-        command: String,
-    },
+pub struct ContainerEngine {
+    /// 用户填的原文；留空表示自动探测。
+    pub value: String,
 }
 
-impl Default for BoxesEngine {
+impl Default for ContainerEngine {
     fn default() -> Self {
-        // Windows 上最常见的是 Docker Desktop；Linux/macOS 上 podman 与 docker
-        // 都行，设置里改一次即可。
-        Self::Cli {
-            command: "docker".to_string(),
+        Self {
+            value: String::new(),
+        }
+    }
+}
+
+impl ContainerEngine {
+    /// 填的是不是引擎地址（`unix://`、`npipe://`、`ssh://` 或绝对路径）。
+    pub fn looks_like_address(&self) -> bool {
+        let raw = self.value.trim();
+        raw.starts_with("unix://")
+            || raw.starts_with("npipe://")
+            || raw.starts_with("ssh://")
+            || raw.starts_with('/')
+    }
+
+    /// 命令形式的引擎（地址形式或自动探测时返回 `None`）。
+    pub fn command(&self) -> Option<&str> {
+        let raw = self.value.trim();
+        (!raw.is_empty() && !self.looks_like_address()).then_some(raw)
+    }
+
+    /// 自动探测时依次尝试的命令（docker 优先，然后 podman）。
+    pub fn candidates(&self) -> Vec<String> {
+        match self.command() {
+            Some(command) => vec![command.to_string()],
+            None => vec!["docker".to_string(), "podman".to_string()],
         }
     }
 }
 
 /// WSL2 工具选项（不含密钥）。
 ///
-/// 这是与 boxes 无关的独立小工具：在新系统里联网部署 WSL2 + AlmaLinux 10 +
-/// podman，装好后可以把 boxes 引擎命令行填成 `wsl -d <发行版> -u iris podman`。
+/// 这是与沙盒无关的独立小工具：在新系统里联网部署 WSL2 + AlmaLinux 10 +
+/// podman，装好后把容器引擎填成 `wsl -d <发行版> -u iris podman`。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WslDeployConfig {
@@ -91,27 +99,24 @@ pub enum ThemeChoice {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    /// boxes 沙盒引擎接线方式。
-    pub boxes: BoxesEngine,
-    /// 默认沙盒租户 id（初始沙箱；其余沙箱在沙盒面板里新建、切换、删除）。
-    pub tenant: String,
-    /// infer 的模型提供方（非敏感部分）。
+    /// 容器引擎。
+    pub engine: ContainerEngine,
+    /// 模型提供方（非敏感部分）。
     pub provider: ProviderConfig,
     /// 主题。
     pub theme: ThemeChoice,
     /// 上次使用的智能体 id。
     pub last_agent: Option<String>,
-    /// 是否向 infer 暴露本机 shell MCP 工具（默认关闭；高风险）。
+    /// 是否允许模型在本机执行 shell 命令（默认关闭；高风险）。
     pub local_shell: bool,
-    /// WSL2 工具选项（部署 WSL2 + AlmaLinux + podman，与 boxes 无关）。
+    /// WSL2 工具选项。
     pub wsl_deploy: WslDeployConfig,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            boxes: BoxesEngine::default(),
-            tenant: "iris".to_string(),
+            engine: ContainerEngine::default(),
             provider: ProviderConfig::default(),
             theme: ThemeChoice::System,
             last_agent: None,
@@ -212,8 +217,7 @@ mod tests {
     #[test]
     fn 默认设置不包含任何密钥字段() {
         let settings = Settings::default();
-        assert!(matches!(settings.boxes, BoxesEngine::Cli { .. }));
-        assert_eq!(settings.tenant, "iris");
+        assert_eq!(settings.engine.value, "");
         assert_eq!(settings.wsl_deploy.distro, "iris-app");
         let text = serde_json::to_string(&settings).unwrap();
         assert!(!text.contains("api_key"));
@@ -227,18 +231,14 @@ mod tests {
         let mut settings = Settings::default();
         settings.provider.model = "gpt-4o-mini".to_string();
         settings.theme = ThemeChoice::Dark;
-        settings.boxes = BoxesEngine::Socket {
-            endpoint: "npipe:////./pipe/docker_engine".to_string(),
-        };
-        settings.tenant = "team".to_string();
+        settings.engine.value = "npipe:////./pipe/docker_engine".to_string();
         store.save(&settings).unwrap();
         assert_eq!(store.load(), settings);
 
         std::fs::write(store.path(), r#"{"theme":"light","unknown_field":123}"#).unwrap();
         let loaded = store.load();
         assert_eq!(loaded.theme, ThemeChoice::Light);
-        assert_eq!(loaded.tenant, "iris");
-        assert!(matches!(loaded.boxes, BoxesEngine::Cli { .. }));
+        assert_eq!(loaded.engine.value, "");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -253,36 +253,66 @@ mod tests {
     }
 
     #[test]
-    fn 两种_boxes_引擎接线都能往返且不含密钥值() {
+    fn 容器引擎按填写内容分成命令与地址() {
+        // 留空：自动探测 docker、podman。
+        let auto = ContainerEngine::default();
+        assert!(!auto.looks_like_address());
+        assert_eq!(auto.command(), None);
+        assert_eq!(
+            auto.candidates(),
+            vec!["docker".to_string(), "podman".to_string()]
+        );
+
+        // 命令。
+        let cli = ContainerEngine {
+            value: "wsl -d iris-app -u iris podman".to_string(),
+        };
+        assert!(!cli.looks_like_address());
+        assert_eq!(cli.command(), Some("wsl -d iris-app -u iris podman"));
+        assert_eq!(cli.candidates(), vec!["wsl -d iris-app -u iris podman"]);
+
+        // 地址。
+        for address in [
+            "unix:///var/run/docker.sock",
+            "npipe:////./pipe/docker_engine",
+            "ssh://user@host:22",
+            "/var/run/docker.sock",
+        ] {
+            let engine = ContainerEngine {
+                value: address.to_string(),
+            };
+            assert!(engine.looks_like_address(), "应识别为地址：{address}");
+            assert_eq!(engine.command(), None);
+        }
+    }
+
+    #[test]
+    fn 容器引擎能往返且不含密钥值() {
         let dir = temp_dir("boxes-engine");
         let store = SettingsStore::new(dir.join("settings.json"));
-        let engines = [
-            BoxesEngine::Socket {
-                endpoint: "unix:///var/run/docker.sock".to_string(),
-            },
-            BoxesEngine::Cli {
-                command: "wsl -d iris-app -u iris podman".to_string(),
-            },
-        ];
-        for engine in engines {
+        for value in [
+            "unix:///var/run/docker.sock",
+            "wsl -d iris-app -u iris podman",
+            "",
+        ] {
             let settings = Settings {
-                boxes: engine.clone(),
+                engine: ContainerEngine {
+                    value: value.to_string(),
+                },
                 ..Settings::default()
             };
             store.save(&settings).unwrap();
-            let loaded = store.load();
-            assert_eq!(loaded.boxes, engine);
+            assert_eq!(store.load().engine.value, value);
             let text = std::fs::read_to_string(store.path()).unwrap();
             assert!(
                 !text.contains("api_key"),
                 "设置文件不应包含密钥字段：{text}"
             );
         }
-        // 没有 boxes/tenant 字段的旧设置仍能读，用默认值。
+        // 只有 theme 的旧设置仍能读，其余用默认值。
         std::fs::write(store.path(), r#"{"theme":"dark"}"#).unwrap();
         let loaded = store.load();
-        assert!(matches!(loaded.boxes, BoxesEngine::Cli { .. }));
-        assert_eq!(loaded.tenant, "iris");
+        assert_eq!(loaded.engine.value, "");
         assert_eq!(loaded.theme, ThemeChoice::Dark);
         let _ = std::fs::remove_dir_all(&dir);
     }

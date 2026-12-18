@@ -29,8 +29,22 @@
 //! 的官方 `jsonrpc_router` / `rest::rest_router` / `agent_card_router`；卡片增删改查
 //! 只对外 HTTP 入口开放。建卡时卡片自带的 `mcp` 连不上或列工具失败会返回 400
 //! （[`CardError::Invalid`]，错误文案指明是卡片 `mcp` 的连接失败）。
+//!
+//! 嵌入模式（infer 跑在宿主进程自己的 tokio 运行时里，例如 `iris-app`）：
+//! 宿主用 [`crate::config::Config::into_embedded`] 注入内存里的 token 与 boxes MCP
+//! 配置，[`build`] 照常建出服务，然后按宿主的需要选启动方式：
+//!
+//! - [`InferServer::serve_tcp`]：只提供对外 HTTP，监听器由宿主自己绑好（回环端口）
+//!   传进来；不绑也不删本机 Unix 域套接字；
+//! - [`InferServer::run_with_shutdown`]：与 [`InferServer::run`] 一样本机 UDS 与
+//!   （可选的）对外 HTTP 都绑，只是把 Ctrl-C/SIGTERM 换成调用方给的 shutdown
+//!   future（例如宿主应用退出时触发）；khala 也跑在宿主进程里、通过
+//!   `IRIS_KHALA__A2A__SOCKET` 连 infer 的 UDS 时就用这个。
+//!
+//! 两种方式的主体规则不变：对外入口用 token 摘要，本机 UDS 用连接方 uid。
 
 use std::collections::HashSet;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -42,6 +56,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
 use axum::{Json, Router};
+use futures::future::FutureExt;
 use rig_core::tool::DynamicTool;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -187,59 +202,167 @@ impl InferServer {
         self.uds.clone()
     }
 
-    /// 对外 HTTP 路由；没配 `http.listen` 时为 `None`。
+    /// 对外 HTTP 路由；没开启对外入口时为 `None`。
     pub fn http_router(&self) -> Option<Router> {
         self.http.as_ref().map(|http| http.router.clone())
     }
 
-    /// 对外 HTTP 监听地址；没开启时为 `None`。
+    /// 对外 HTTP 监听地址；没开启对外入口或没给监听地址（嵌入模式由宿主自己绑）
+    /// 时为 `None`。
     pub fn http_listen(&self) -> Option<&str> {
-        self.http.as_ref().map(|http| http.listen.as_str())
+        self.http
+            .as_ref()
+            .map(|http| http.listen.as_str())
+            .filter(|listen| !listen.is_empty())
     }
 
-    /// 启动服务，收到 Ctrl-C 或 SIGTERM 时优雅退出。
+    /// 启动服务，收到 Ctrl-C 或 SIGTERM 时优雅退出，并删掉自己绑的 UDS 文件
+    /// （与 khala / boxes 一致，不留死套接字）。
     ///
     /// 套接字固定 `0660`，属组依赖父目录的 setgid 继承，不再做可调配置。
     ///
     /// 本机入口必须带 `ConnectInfo<PeerUid>` 起服务，否则取不到调用方的 uid，
     /// 所有本机请求会落到同一个 `uid:unknown` 主体。
     pub async fn run(self) -> Result<(), InferError> {
-        let tcp = match &self.http {
-            Some(http) => Some((
-                http.listen.clone(),
-                tokio::net::TcpListener::bind(&http.listen)
+        self.serve(None, true, shutdown_signal("infer")).await
+    }
+
+    /// 与 [`InferServer::run`] 相同（绑本机 UDS，开启了对外入口时再绑 `http.listen`），
+    /// 但不装信号处理：`shutdown` 到时优雅退出，并删掉自己绑的 UDS 文件。
+    ///
+    /// 嵌入模式用这个：宿主在自己的 tokio 运行时里跑 infer，应用退出时用这个 future
+    /// 收掉它；khala 也在宿主进程里时，卡片自调用与 `IRIS_KHALA__A2A__SOCKET` 都靠
+    /// 这条 UDS。对外端口要自己先定（用 [`InferServer::run_on`] 可以把宿主绑好的
+    /// 监听器交给它）。
+    ///
+    /// `shutdown` 要求 `'static`：axum 的 `with_graceful_shutdown` 的硬要求；
+    /// 宿主通常传 `CancellationToken::cancelled_owned()` 或 `move` 进一个通道的 future。
+    ///
+    /// 开了对外入口但 `http.listen` 为空时报 [`InferError::Config`]：没有地址就没法绑。
+    pub async fn run_with_shutdown(
+        self,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+    ) -> Result<(), InferError> {
+        self.serve(None, true, shutdown).await
+    }
+
+    /// 同 [`InferServer::run_with_shutdown`]，但对外 HTTP 的监听器由宿主自己绑好
+    /// 传进来（宿主自己申请回环端口，才能把端口号告诉客户端）；仍然绑本机 UDS。
+    ///
+    /// 没开启对外入口（没 token）时报 [`InferError::Config`]。
+    pub async fn run_on(
+        self,
+        listener: tokio::net::TcpListener,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+    ) -> Result<(), InferError> {
+        self.serve(Some(listener), true, shutdown).await
+    }
+
+    /// 在已有的 TCP 监听上只提供对外 HTTP 入口（Bearer 鉴权、`/cards`、boxes 注入）。
+    ///
+    /// 用于把 infer 嵌进宿主进程：宿主自己申请回环端口、自己持有 shutdown（应用退出
+    /// 时触发）。不绑也不删本机 Unix 域套接字（要同时提供本机 UDS 就用
+    /// [`InferServer::run_on`]）。
+    ///
+    /// 主体仍用 token 摘要（[`token_principal`]），与 [`InferServer::run`] 一致。
+    /// `build` 时没有开启对外入口（既没 `http.listen` 也没注入 token）时报
+    /// [`InferError::Config`]。
+    pub async fn serve_tcp(
+        self,
+        listener: tokio::net::TcpListener,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+    ) -> Result<(), InferError> {
+        self.serve(Some(listener), false, shutdown).await
+    }
+
+    /// [`run`](Self::run) / [`run_with_shutdown`](Self::run_with_shutdown) /
+    /// [`run_on`](Self::run_on) / [`serve_tcp`](Self::serve_tcp) 的共同实现。
+    ///
+    /// `tcp` 是宿主绑好的对外 HTTP 监听器；`None` 时按 `http.listen` 自己绑
+    /// （没开对外入口就不绑）。`with_uds` 决定要不要绑本机 UDS（绑了就负责退出时删）。
+    async fn serve(
+        self,
+        tcp: Option<tokio::net::TcpListener>,
+        with_uds: bool,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+    ) -> Result<(), InferError> {
+        let InferServer { socket, uds, http } = self;
+        let http = match (http, tcp) {
+            (Some(http), Some(listener)) => Some((http.router, listener)),
+            (Some(http), None) => {
+                let listen = http.listen.trim();
+                if listen.is_empty() {
+                    return Err(InferError::Config(
+                        "开了对外 HTTP 入口但没有监听地址：请设 IRIS_INFER__HTTP__LISTEN；\
+                         嵌入模式下由宿主绑监听器的，用 InferServer::serve_tcp 或 run_on"
+                            .to_string(),
+                    ));
+                }
+                let listener = tokio::net::TcpListener::bind(listen)
                     .await
                     .map_err(|source| InferError::Bind {
-                        addr: http.listen.clone(),
+                        addr: listen.to_string(),
                         source,
-                    })?,
-            )),
-            None => None,
+                    })?;
+                Some((http.router, listener))
+            }
+            (None, Some(_)) => {
+                return Err(InferError::Config(
+                    "没开启对外 HTTP 入口：嵌入模式下要给 Config 注入 token（Config::into_embedded）\
+                     ，或设 IRIS_INFER__HTTP__LISTEN"
+                        .to_string(),
+                ));
+            }
+            (None, None) => None,
         };
-        let listener = bind_unix_with(
-            &self.socket,
-            SocketOptions {
-                mode: 0o660,
-                group: None,
-            },
-        )
-        .await?;
 
-        let uds = axum::serve(
-            listener,
-            self.uds.into_make_service_with_connect_info::<PeerUid>(),
-        )
-        .with_graceful_shutdown(shutdown_signal("infer"));
-        let Some(http) = self.http else {
-            return uds.await.map_err(InferError::Serve);
+        let uds_listener = if with_uds {
+            Some(
+                bind_unix_with(
+                    &socket,
+                    SocketOptions {
+                        mode: 0o660,
+                        group: None,
+                    },
+                )
+                .await?,
+            )
+        } else {
+            None
         };
-        let (_, tcp) = tcp.expect("开启了 HTTP 入口就有绑定好的监听");
-        let http = axum::serve(tcp, http.router.into_make_service())
-            .with_graceful_shutdown(shutdown_signal("infer"));
-        tokio::select! {
-            result = uds => result.map_err(InferError::Serve),
-            result = http => result.map_err(InferError::Serve),
+
+        // 两个入口共用同一个 shutdown：`Shared` 让多个等待方共用一次完成。
+        let shutdown = shutdown.fuse().shared();
+        let uds = uds_listener.map(|listener| {
+            axum::serve(
+                listener,
+                uds.into_make_service_with_connect_info::<PeerUid>(),
+            )
+            .with_graceful_shutdown(shutdown.clone())
+        });
+        let http = http.map(|(router, listener)| {
+            axum::serve(listener, router.into_make_service())
+                .with_graceful_shutdown(shutdown.clone())
+        });
+
+        let result = match (uds, http) {
+            (Some(uds), Some(http)) => tokio::select! {
+                result = uds => result.map_err(InferError::Serve),
+                result = http => result.map_err(InferError::Serve),
+            },
+            (Some(uds), None) => uds.await.map_err(InferError::Serve),
+            (None, Some(http)) => http.await.map_err(InferError::Serve),
+            (None, None) => Ok(()),
+        };
+        if with_uds {
+            // 与 boxes / khala 一致：自己绑的套接字在退出时删掉，不留死文件。
+            match tokio::fs::remove_file(&socket).await {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => eprintln!("infer：删除套接字 {} 失败：{error}", socket.display()),
+            }
         }
+        result
     }
 }
 
@@ -259,31 +382,7 @@ pub async fn build(config: &Config) -> Result<InferServer, InferError> {
     let tools = connect_default_mcp(config).await?;
 
     // 对外 HTTP 入口的 token 先读出来：配置不完整时不要在服务起来之后才发现。
-    let auth = if config.http.listen.trim().is_empty() {
-        None
-    } else {
-        if config.http.token_file.trim().is_empty() {
-            return Err(InferError::Config(
-                "开了对外 HTTP（IRIS_INFER__HTTP__LISTEN 非空）就必须配 IRIS_INFER__HTTP__TOKEN_FILE"
-                    .to_string(),
-            ));
-        }
-        let path = config.token_file_path();
-        let token = std::fs::read_to_string(&path).map_err(|error| {
-            InferError::Config(format!(
-                "读对外 HTTP token 文件 {} 失败: {error}",
-                path.display()
-            ))
-        })?;
-        let token = token.trim().to_string();
-        if token.is_empty() {
-            return Err(InferError::Config(format!(
-                "对外 HTTP token 文件 {} 是空的",
-                path.display()
-            )));
-        }
-        Some(Arc::new(ExternalAuth::new(token, config.boxes_mcp())))
-    };
+    let auth = http_auth(config)?;
 
     let model_config = config.clone();
     let model: ModelFactory = Arc::new(move |reference: &str| {
@@ -311,6 +410,50 @@ pub async fn build(config: &Config) -> Result<InferServer, InferError> {
         router: external_router(registry, auth),
     });
     Ok(InferServer { socket, uds, http })
+}
+
+/// 按配置算出对外 HTTP 入口的鉴权；不开该入口时返回 `None`。
+///
+/// 对外入口开不开看两处：`http.listen`（本机 `run` 自己绑端口）与 `http.token`
+/// （嵌入模式下宿主内存里的 token）。`http.token` 非空时即使没 `http.listen`
+/// 也开：监听器由宿主绑好交给 [`InferServer::serve_tcp`]。只配了 `token_file`
+/// 而没 `http.listen` 时不开（与旧行为一致：没有监听地址就不存在对外入口）。
+///
+/// token 优先读 `http.token_file`，为空时用内存里的 `http.token`。boxes 注入用
+/// [`Config::boxes_mcp`]（内存里的 `http.boxes_mcp` 优先于 `http.boxes` 的套接字）。
+fn http_auth(config: &Config) -> Result<Option<Arc<ExternalAuth>>, InferError> {
+    let listen = config.http.listen.trim();
+    let token_file = config.http.token_file.trim();
+    let memory = config.http.token.trim();
+    if listen.is_empty() && memory.is_empty() {
+        return Ok(None);
+    }
+    let token = if !token_file.is_empty() {
+        let path = config.token_file_path();
+        let token = std::fs::read_to_string(&path).map_err(|error| {
+            InferError::Config(format!(
+                "读对外 HTTP token 文件 {} 失败: {error}",
+                path.display()
+            ))
+        })?;
+        let token = token.trim().to_string();
+        if token.is_empty() {
+            return Err(InferError::Config(format!(
+                "对外 HTTP token 文件 {} 是空的",
+                path.display()
+            )));
+        }
+        token
+    } else if !memory.is_empty() {
+        memory.to_string()
+    } else {
+        return Err(InferError::Config(
+            "开了对外 HTTP（IRIS_INFER__HTTP__LISTEN 非空）就必须配 IRIS_INFER__HTTP__TOKEN_FILE\
+             ，或在嵌入模式下用 Config::into_embedded 注入 token"
+                .to_string(),
+        ));
+    };
+    Ok(Some(Arc::new(ExternalAuth::new(token, config.boxes_mcp()))))
 }
 
 /// 连接配置里的默认 MCP，取回工具供所有卡片共享。

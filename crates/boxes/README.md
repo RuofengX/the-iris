@@ -188,6 +188,49 @@ boxes serve
 一致。导入请求的超时与取消沿用 `engine_timeout_secs` 的 client 超时与任务
 取消（与其它 Podman 请求一致）。
 
+## 嵌入模式（宿主进程内跑）
+
+`iris-app` 是单进程的桌面端，不把 `boxes` 当子进程拉起来，而是直接调用
+`boxes::embed` 在自己的 tokio 运行时里跑同一套服务：
+
+```rust
+use boxes::embed::{EmbeddedOptions, HttpTenants, serve_tcp_embedded};
+
+let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+serve_tcp_embedded(
+    config,                       // 与 `boxes serve` 同一份 Config
+    listener,                     // 宿主自己申请的回环端口
+    EmbeddedOptions {
+        token,                    // 内存 Bearer 凭据，不落盘
+        tenants: HttpTenants::new(Vec::<String>::new(), true), // 或列出具体租户
+    },
+    shutdown_future,              // 宿主的退出信号
+)
+.await?;
+```
+
+与 `boxes serve` 的差别只在装配，路由、鉴权、租户隔离、MCP 会话与沙箱管理全部复用
+同一份 `crate::daemon`：
+
+- **只开回环 TCP**：端口由宿主 `TcpListener::bind` 后传入；不绑 Unix 域套接字
+  （配置里的 `socket_path` 不参与，也不会删它）。
+- **内存 token**：Bearer 凭据由宿主用 `EmbeddedOptions.token` 直接给（`HttpToken::memory`，
+  校验规则与凭据文件一致：非空、无空白与控制字符；比较用 `core::config::bearer_matches`
+  的常量时间比较），不读 `IRIS_BOXES__HTTP__TOKEN_FILE`。
+- **不装信号处理**：也不读 `IRIS_BOXES__HTTP__*` 的监听地址与凭据文件（这两项是
+  `boxes serve` 自己的 TCP 端点配置；嵌入模式会先抹掉它们再跑统一的 `Config::validate()`）。
+  上游转发（`IRIS_BOXES__UPSTREAM__URL`）在嵌入模式里直接报错：嵌入就是进程内的真
+  boxes，应直连容器引擎。
+- **生命周期归宿主**：传进来的 `shutdown` future 到时先 `service.shutdown()` 停掉
+  租户容器（保留工作目录，下次启动可接管），再返回 `Ok(())`；后台空闲回收 task 在
+  退出时 abort。启动对账（`reconcile`）与 `boxes serve` 一致。
+- `Config::validate()` 仍要求 `socket_path` 非空；嵌入模式不读它，默认值即可，无需另设。
+
+`serve_tcp_embedded` 按 `config.engine_target()` 自己连引擎；宿主已经连好引擎（或要
+注入 mock 后端）时用 `serve_with_backend(config, backend, listener, options, shutdown)`。
+`boxes serve` 的 `main.rs` 行为不受影响：irisOS 单元与 CLI 用法照旧走 UDS（加可选
+`IRIS_BOXES__HTTP__*` 的 TCP）。
+
 ## 引擎接线：套接字或命令行
 
 容器的访问方式与引擎种类解耦成两件事：
@@ -458,6 +501,11 @@ cargo test -p boxes -- --nocapture
 - 自研部分仅为项目独有编排：租户校验、容器规格与标签/指纹、生命周期与对账、
   空闲回收、shell wrapper 与会话表、fs 路径校验。未自造 JSON-RPC 服务器或终端
   屏幕模拟。
+- 嵌入模式（`boxes::embed`）：不复用新的 HTTP 栈，`http_router` / `serve_tcp` /
+  `spawn_reaper` / `DaemonBackend::local` 全部用 `crate::daemon` 同款；只补一层
+  `HttpToken`（凭据文件或内存凭据）——因为 `core::config::EndpointToken` 只能从
+  0600/0400 文件加载、字节不公开，而嵌入模式要在内存里给凭据；内存路径直接用
+  `core::config::bearer_matches` 的常量时间比较，不自写比较逻辑。
 
 ## 已知限制与待确认点
 

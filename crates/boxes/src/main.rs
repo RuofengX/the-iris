@@ -14,7 +14,6 @@
 //! 没有 `--config`，也不生成默认配置。
 
 use std::sync::Arc;
-use std::time::Instant;
 
 use boxes::backend::cli::CliBackend;
 use boxes::backend::engine::EngineBackend;
@@ -154,22 +153,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             let reaper = match &service {
-                Some(service) => tokio::spawn({
-                    let service = Arc::clone(service);
-                    let interval = config.reaper_interval();
-                    async move {
-                        let mut ticker = tokio::time::interval(interval);
-                        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                        ticker.tick().await;
-                        loop {
-                            ticker.tick().await;
-                            let removed = service.reap_idle(Instant::now()).await;
-                            if !removed.is_empty() {
-                                eprintln!("boxes：空闲回收租户容器: {}", removed.join(", "));
-                            }
-                        }
-                    }
-                }),
+                Some(service) => {
+                    daemon::spawn_reaper(Arc::clone(service), config.reaper_interval())
+                }
                 None => tokio::spawn(std::future::pending::<()>()),
             };
 

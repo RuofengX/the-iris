@@ -20,6 +20,12 @@
 //! 所以能连上任一入口的调用方就等同于 `iris-infer` 进程，包括以它的身份出网与
 //! 带任意请求头。入口的套接字权限与（对外 HTTP 的）Bearer token 是唯一的边界，
 //! 详见 [`crate::server`] 模块文档。
+//!
+//! 嵌入模式（infer 跑在宿主进程的 tokio 运行时里，见 [`Config::into_embedded`]）：
+//! 对外 HTTP 的 token 与默认注入的 boxes 都由宿主在内存里给，不读 token 文件、
+//! 也不用 `http.boxes` 的套接字拼装；监听地址由宿主自己绑好交给
+//! [`crate::server::InferServer::serve_tcp`]。这两个值只由代码注入，不从环境变量读
+//! （`#[serde(skip)]`），因此 token 不会因为多设一个环境变量而落到环境里。
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -58,25 +64,38 @@ pub struct Config {
     pub agents: Vec<InferAgent>,
     /// 所有智能体默认加载的 MCP 服务器（JSON 数组的 `McpConfig`）。
     pub default_mcp: Vec<McpConfig>,
-    /// 对外的 TCP HTTP 入口；`listen` 为空时不开启。
+    /// 对外的 TCP HTTP 入口；`listen` 与嵌入模式的内存 `token` 都空时不开启。
     pub http: HttpConfig,
 }
 
 /// 对外的 TCP HTTP 入口。
 ///
-/// 空 `listen` 时整个入口不开启。开启后它和 UDS 入口共用同一套 A2A 路由，
-/// 另外多出 Bearer 鉴权、卡片增删改查（`/cards`）与 boxes 沙箱工具注入。
+/// 入口的开启条件：`listen` 非空，或嵌模式下 `token` 非空（内存 token，监听器由
+/// 宿主自己绑好交给 [`crate::server::InferServer::serve_tcp`]）；两者都空时不开启。
+/// 开启后它和 UDS 入口共用同一套 A2A 路由，另外多出 Bearer 鉴权、卡片增删改查
+/// （`/cards`）与 boxes 沙箱工具注入。
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct HttpConfig {
-    /// 监听地址（如 `127.0.0.1:8080`）；空串表示不开启对外 HTTP 服务。
+    /// 监听地址（如 `127.0.0.1:8080`）；空串表示不在本进程绑对外端口。
     pub listen: String,
     /// Bearer token 文件路径（`~` 展开）；`listen` 非空时必须可读且非空。
     pub token_file: String,
+    /// 嵌入模式的内存 token（明文）；`token_file` 为空时用它。
+    ///
+    /// 不从环境变量读：只由 [`Config::into_embedded`] 注入，避免多一个把 token
+    /// 放进环境的入口。
+    #[serde(skip)]
+    pub token: String,
     /// 写进卡片 `supportedInterfaces` 的外部地址；空串用 `http://<listen>`。
     pub public_url: String,
     /// 对外请求默认注入的 boxes 沙箱 MCP。
     pub boxes: BoxesConfig,
+    /// 嵌入模式的内存 boxes 沙箱 MCP；设了就优先于 `boxes` 的套接字拼装。
+    ///
+    /// 不从环境变量读：只由 [`Config::into_embedded`] 注入。
+    #[serde(skip)]
+    pub boxes_mcp: Option<McpConfig>,
 }
 
 /// 对外 HTTP 入口默认挂的 boxes 沙箱 MCP。
@@ -112,6 +131,18 @@ impl Default for Config {
             http: HttpConfig::default(),
         }
     }
+}
+
+/// 嵌入模式的对外入口参数：token 与 boxes 都由宿主在内存里给。
+///
+/// 嵌入模式指 infer 跑在宿主进程自己的 tokio 运行时里（宿主自己绑回环端口），
+/// 既不需要 `IRIS_INFER__HTTP__TOKEN_FILE`，也不需要 boxes 的 Unix 套接字。
+#[derive(Debug, Clone, Default)]
+pub struct EmbeddedConfig {
+    /// 对外 HTTP 的 Bearer token（明文；宿主自己生成，不落盘）。
+    pub token: String,
+    /// 对外请求默认注入的 boxes 沙箱 MCP；`None` 表示不注入。
+    pub boxes_mcp: Option<McpConfig>,
 }
 
 /// infer 里的一个智能体（也就是它的卡片定义）。
@@ -207,6 +238,31 @@ impl Config {
         core::config::expand_home(self.http.token_file.trim())
     }
 
+    /// 按嵌入模式补齐对外 HTTP 入口：token 与 boxes MCP 都从内存给，不读 token
+    /// 文件，也不用 `http.boxes` 的套接字拼装。
+    ///
+    /// - `http.token_file` 清空、`http.token` 设为 `embedded.token`；只要 `http.token`
+    ///   或 `http.listen` 非空，[`crate::server::build`] 就开启对外入口；
+    /// - `http.boxes_mcp` 设为 `embedded.boxes_mcp`，`http.boxes` 的套接字与租户
+    ///   一并清空，否则 `None` 会回落到默认的 boxes 套接字；
+    /// - `http.listen` 不动：`serve_tcp` 用不到它（监听器由宿主绑），而要同时提供
+    ///   本机 UDS 时用 `InferServer::run_with_shutdown`，`listen` 就得是宿主自己的
+    ///   回环地址；
+    /// - `socket` 也不动：`serve_tcp` 不碰本机 UDS；khala 的 A2A 节点派发器要连它时
+    ///   （`IRIS_KHALA__A2A__SOCKET`）就用 `run_with_shutdown`；
+    /// - `http.public_url` 由宿主自己设成实际监听的地址（卡片里的
+    ///   `supportedInterfaces` 在 `build` 时就写死了，那时监听器还不存在）。
+    pub fn into_embedded(mut self, embedded: EmbeddedConfig) -> Self {
+        self.http.token_file = String::new();
+        self.http.token = embedded.token;
+        self.http.boxes = BoxesConfig {
+            socket: String::new(),
+            tenant: String::new(),
+        };
+        self.http.boxes_mcp = embedded.boxes_mcp;
+        self
+    }
+
     /// 卡片与自调用使用的固定 base URL。
     ///
     /// 配了 `http.public_url` 就用它；否则配了 `http.listen` 就用 `http://<listen>`；
@@ -223,8 +279,14 @@ impl Config {
         "http://localhost".to_string()
     }
 
-    /// 对外请求默认注入的 boxes MCP 配置；租户或套接字为空时返回 `None`。
+    /// 对外请求默认注入的 boxes MCP 配置。
+    ///
+    /// `http.boxes_mcp`（嵌入模式的内存配置）优先；没设时按 `http.boxes` 的套接字
+    /// 与租户拼装，租户或套接字为空时返回 `None`。
     pub fn boxes_mcp(&self) -> Option<McpConfig> {
+        if let Some(mcp) = &self.http.boxes_mcp {
+            return Some(mcp.clone());
+        }
         let socket = self.http.boxes.socket.trim();
         let tenant = self.http.boxes.tenant.trim();
         if socket.is_empty() || tenant.is_empty() {
@@ -270,6 +332,7 @@ mod tests {
         "IRIS_INFER__DEFAULT_MCP",
         "IRIS_INFER__HTTP__LISTEN",
         "IRIS_INFER__HTTP__TOKEN_FILE",
+        "IRIS_INFER__HTTP__TOKEN",
         "IRIS_INFER__HTTP__PUBLIC_URL",
         "IRIS_INFER__HTTP__BOXES__SOCKET",
         "IRIS_INFER__HTTP__BOXES__TENANT",
@@ -347,6 +410,57 @@ mod tests {
         assert_eq!(config.base_url(), "http://0.0.0.0:8080");
         config.http.public_url = "https://iris.example.com/".to_string();
         assert_eq!(config.base_url(), "https://iris.example.com");
+    }
+
+    #[test]
+    fn 嵌入模式用内存_token_与内存_boxes() {
+        let boxes = McpConfig {
+            name: "boxes".to_string(),
+            url: Some("http://127.0.0.1:4723/mcp".to_string()),
+            ..McpConfig::default()
+        };
+        let config = Config::default().into_embedded(EmbeddedConfig {
+            token: "memory-token".to_string(),
+            boxes_mcp: Some(boxes.clone()),
+        });
+        // token 与 boxes 都在内存里，没有 token 文件、没有 boxes 套接字。
+        assert_eq!(config.http.token, "memory-token");
+        assert!(config.http.token_file.is_empty());
+        assert!(config.http.boxes.socket.is_empty());
+        assert!(config.http.boxes.tenant.is_empty());
+        let got = config.boxes_mcp().expect("内存里的 boxes MCP");
+        assert_eq!(got.name, "boxes");
+        assert_eq!(got.url.as_deref(), Some("http://127.0.0.1:4723/mcp"));
+        assert!(got.socket.is_none());
+    }
+
+    #[test]
+    fn 嵌入模式不注入_boxes_时不回落到默认套接字() {
+        // 否则 `None` 会被读成「用默认的 /run/iris/sockets/boxes.sock」。
+        let config = Config::default().into_embedded(EmbeddedConfig {
+            token: "memory-token".to_string(),
+            boxes_mcp: None,
+        });
+        assert!(config.boxes_mcp().is_none());
+    }
+
+    #[test]
+    fn 内存_token_与_boxes_不从环境变量读() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        clear();
+        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+        unsafe {
+            std::env::set_var("IRIS_INFER__HTTP__TOKEN", "from-env");
+        }
+        let config = Config::load().unwrap();
+        clear();
+        // 这两个字段只能由 into_embedded 注入：环境变量里写了也不生效。
+        assert!(config.http.token.is_empty(), "实际: {}", config.http.token);
+        assert!(config.http.token_file.is_empty());
+        assert!(
+            config.http.boxes_mcp.is_none(),
+            "boxes_mcp 不能从环境变量读"
+        );
     }
 
     #[test]

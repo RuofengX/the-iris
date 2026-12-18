@@ -13,7 +13,7 @@ use std::time::Duration;
 use serde_json::Value;
 use tokio::sync::{RwLock, mpsc as tokio_mpsc};
 
-use crate::backend::NativeBackend;
+use crate::backend::{self, Started};
 use crate::client::boxes::{BoxesApi, BoxesClient};
 use crate::client::chat::{self, TurnResult, Update};
 use crate::client::{infer::InferClient, khala::KhalaClient};
@@ -380,6 +380,7 @@ impl WorkerHandle {
             runner,
             data_dir,
             clients: RwLock::new(None),
+            services: Mutex::new(None),
             connect_lock: tokio::sync::Mutex::new(()),
             cancels: Mutex::new(HashMap::new()),
         });
@@ -498,6 +499,8 @@ struct Shared {
     runner: Arc<dyn CommandRunner>,
     data_dir: PathBuf,
     clients: RwLock<Option<Arc<Clients>>>,
+    /// 本进程里正在跑的三个服务（infer / boxes / khala）。
+    services: Mutex<Option<Started>>,
     connect_lock: tokio::sync::Mutex<()>,
     cancels: Mutex<HashMap<String, core::Cancel>>,
 }
@@ -885,16 +888,21 @@ async fn connect(settings: Settings, api_key: Option<String>, shared: Arc<Shared
         .unwrap_or_else(|error| error.into_inner())
         .clear();
 
-    // 拉起本机原生后端（infer / boxes / khala）；配置没变且已在跑时直接复用。
-    let backend = NativeBackend::new(shared.data_dir.clone());
-    let backend_settings = settings.clone();
-    let connection = match tokio::task::spawn_blocking(move || {
-        backend.ensure_ready(&backend_settings, api_key.as_deref())
-    })
-    .await
-    .unwrap_or_else(|error| Err(format!("启动后端线程失败：{error}")))
+    // 先把上一次性实例停掉（同一进程内只跑一套服务）。
     {
-        Ok(connection) => connection,
+        let previous = shared
+            .services
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(previous) = previous {
+            previous.stop().await;
+        }
+    }
+
+    // 在同一个进程里直接启动 infer / boxes / khala（都是库，不是子进程）。
+    let started = match backend::start(&settings, api_key.as_deref(), &shared.data_dir).await {
+        Ok(started) => started,
         Err(error) => {
             shared.notice(NoticeLevel::Error, error.clone());
             shared.emit(Event::Connection {
@@ -903,7 +911,12 @@ async fn connect(settings: Settings, api_key: Option<String>, shared: Arc<Shared
             return;
         }
     };
-    let mut warnings = Vec::new();
+    let connection = started.connection.clone();
+    let mut warnings = started.warnings.clone();
+    *shared
+        .services
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(started);
     let mut boxes_sandboxes: Option<Result<Vec<SandboxInfo>, String>> = None;
     let infer = InferClient::new(&connection.infer_url, connection.infer_token.clone());
     let cards = match infer.list_cards().await {
@@ -1039,14 +1052,15 @@ async fn stop_backend(shared: Arc<Shared>) {
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .clear();
-    let backend = NativeBackend::new(shared.data_dir.clone());
-    let result = tokio::task::spawn_blocking(move || backend.stop())
-        .await
-        .unwrap_or_else(|error| Err(format!("停止后端线程失败：{error}")));
-    match result {
-        Ok(()) => shared.notice(NoticeLevel::Info, "本机后端已停止"),
-        Err(error) => shared.notice(NoticeLevel::Warn, format!("停止本机后端失败：{error}")),
+    let started = shared
+        .services
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take();
+    if let Some(started) = started {
+        started.stop().await;
     }
+    shared.notice(NoticeLevel::Info, "已停止");
     shared.emit(Event::Connection {
         state: ConnectionState::Disconnected,
     });

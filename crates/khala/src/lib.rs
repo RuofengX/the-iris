@@ -6,6 +6,15 @@
 //! （图谱/经验/方法），图 id 不可枚举且凭图 id 即能编辑。
 //!
 //! 公共基础（取消语义、配置加载）来自 `core`。
+//!
+//! # 两种运行方式
+//!
+//! - **子进程**：`khala serve` 监听 UDS 读/写端点（可选对外回环 TCP），见
+//!   `crates/khala/src/main.rs`。
+//! - **嵌入模式**：宿主进程（`iris-app` 单进程）在自己的 Tokio 运行时里调用
+//!   `daemon::serve_embedded`，读/写 MCP 只用宿主申请的回环 TCP 监听与内存 Bearer
+//!   凭据，不绑 UDS 读/写套接字；节点作用域端点仍按 `node_socket_dir` 走 UDS
+//!   （那是进程内部通路）。
 
 pub mod config;
 pub mod daemon;

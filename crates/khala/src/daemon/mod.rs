@@ -17,6 +17,8 @@
 //!   用 rmcp 的 Streamable HTTP 服务端与本地会话管理；套接字命名由
 //!   [`write_socket_path`] 补齐。`serve_mcp_tcp` 是同一套路由的 TCP 监听版本，
 //!   供 Windows 桌面端经 WSL2 本机端口转发直连（必须配 Bearer 凭据）。
+//! - `embed`：嵌入模式入口 [`serve_embedded`]，宿主进程在自己的 Tokio 运行时里直接
+//!   跑读/写 MCP（只用 TCP + 内存 token，不绑 UDS 读/写套接字）。
 //!
 //! 日志与错误只写 stderr；MCP 协议只走 `/mcp` 的 HTTP 端点。
 
@@ -38,6 +40,7 @@ use crate::config::EndpointToken;
 pub mod a2a;
 mod args;
 pub mod attempts;
+mod embed;
 mod error;
 pub(crate) mod expand;
 pub mod mcp;
@@ -46,6 +49,7 @@ mod registry;
 mod session;
 
 pub use attempts::{AttemptRegistry, NodeScopedHandler, NodeScoper};
+pub use embed::{EmbedError, EmbeddedServe, serve_embedded};
 pub use error::{AppError, OpError};
 pub use mcp::{Handler, Surface, read_tool_definitions, write_tool_definitions};
 pub use ops::*;

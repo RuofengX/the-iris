@@ -236,6 +236,66 @@ impl HttpTenants {
     }
 }
 
+/// 对外 HTTP 端点的 Bearer 凭据：凭据文件，或宿主进程内直传的内存凭据。
+///
+/// `core` 的 [`EndpointToken`] 只能从 0600/0400 普通文件加载，内部字节不公开，
+/// 而嵌入模式（宿主进程内跑 boxes）由宿主在内存里给凭据、不落盘。这里只补一层
+/// 来源区分：文件路径直接转调 `EndpointToken::matches_authorization`，内存路径
+/// 用 `core` 公开的 [`core::config::bearer_matches`]（同一套 `Bearer <token>`
+/// 解析与常量时间比较），构造时的校验规则（非空、无空白与控制字符）与凭据文件
+/// 一致。`Debug` 不打印凭据内容。
+#[derive(Clone)]
+pub enum HttpToken {
+    /// 从凭据文件加载的凭据（`IRIS_BOXES__HTTP__TOKEN_FILE`）。
+    File(Arc<EndpointToken>),
+    /// 内存凭据（嵌入模式）。
+    Memory(Arc<str>),
+}
+
+impl HttpToken {
+    /// 用已经加载好的凭据文件 token 构造。
+    pub fn file(token: Arc<EndpointToken>) -> Self {
+        Self::File(token)
+    }
+
+    /// 用内存字符串构造；规则与凭据文件一致：非空、不含空白或控制字符。
+    pub fn memory(token: impl Into<String>) -> Result<Self, String> {
+        let token: String = token.into();
+        if token.is_empty() {
+            return Err("Bearer 凭据不能为空".to_string());
+        }
+        if token
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+        {
+            return Err(
+                "Bearer 凭据含空白或控制字符，不能作为 Authorization Bearer token".to_string(),
+            );
+        }
+        Ok(Self::Memory(token.into()))
+    }
+
+    /// `Authorization` 头的值是否携带与配置凭据一致的 Bearer token。
+    pub fn matches_authorization(&self, header: Option<&str>) -> bool {
+        match self {
+            Self::File(token) => token.matches_authorization(header),
+            Self::Memory(token) => core::config::bearer_matches(header, token.as_bytes()),
+        }
+    }
+}
+
+impl From<Arc<EndpointToken>> for HttpToken {
+    fn from(token: Arc<EndpointToken>) -> Self {
+        Self::File(token)
+    }
+}
+
+impl std::fmt::Debug for HttpToken {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("HttpToken(***)")
+    }
+}
+
 /// 对外 HTTP（loopback TCP）端点的状态：允许的租户范围与租户服务路由表。
 struct HttpState {
     state: Arc<AppState>,
@@ -249,11 +309,15 @@ struct CreateSandboxRequest {
 }
 
 /// 建好对外 HTTP 路由：租户 MCP 与沙箱管理接口，每个请求都要求 Bearer 凭据。
+///
+/// `token` 可以是 `Arc<EndpointToken>`（凭据文件），也可以是 [`HttpToken::memory`]
+/// 造的内存凭据。
 pub fn http_router(
     backend: Arc<DaemonBackend>,
     tenants: HttpTenants,
-    token: Arc<EndpointToken>,
+    token: impl Into<HttpToken>,
 ) -> Router {
+    let token: HttpToken = token.into();
     // 对外 HTTP 不做 uid 校验；租户边界由「允许的租户列表/ALLOW_ALL_TENANTS + Bearer 凭据」保证。
     let access = Arc::new(TenantAccess::new(
         crate::config::current_uid_gid().0,
@@ -276,7 +340,7 @@ pub fn http_router(
 
 /// 对外 HTTP 端点鉴权中间件：缺凭据或凭据不对返回 401，不进入 MCP 会话。
 async fn guard_http_token(
-    State(token): State<Arc<EndpointToken>>,
+    State(token): State<HttpToken>,
     request: Request<Body>,
     next: Next,
 ) -> Response {
@@ -417,13 +481,35 @@ pub async fn serve_tcp(
     listener: TcpListener,
     backend: Arc<DaemonBackend>,
     tenants: HttpTenants,
-    token: Arc<EndpointToken>,
+    token: impl Into<HttpToken>,
 ) -> std::io::Result<()> {
     axum::serve(
         listener,
         http_router(backend, tenants, token).into_make_service(),
     )
     .await
+}
+
+/// 起一个后台空闲回收任务：每拍 `interval` 调一次 `service.reap_idle(now)`。
+///
+/// `boxes serve` 与嵌入模式共用这一段；调用方负责在退出时 `abort()`。
+pub fn spawn_reaper(
+    service: Arc<Service>,
+    interval: std::time::Duration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // 第一次 tick 立刻返回，先跳过，避免启动瞬间就扫一遍。
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            let removed = service.reap_idle(std::time::Instant::now()).await;
+            if !removed.is_empty() {
+                eprintln!("boxes：空闲回收租户容器: {}", removed.join(", "));
+            }
+        }
+    })
 }
 
 async fn handle_mcp(

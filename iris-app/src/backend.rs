@@ -1,219 +1,341 @@
-//! 本机原生后端：infer / boxes / khala 都是本机原生进程，由应用自己拉起并连接。
+//! 单进程后端：infer / boxes / khala 都作为库跑在 iris-app 自己的 tokio 运行时里。
 //!
-//! 三个服务与 irisOS 上跑的是同一套二进制，配置也只用同一套 `IRIS_*` 环境变量；
-//! 差别在于桌面端把它们当普通子进程起在本机上（不在 WSL 里跑），并通过**回环
-//! TCP + Bearer 凭据**连接。引擎接线的差别全部落在 boxes 的 `IRIS_BOXES__ENGINE_*`
-//! 上（套接字或命令行，例如 `wsl -d iris-app -u iris podman`）。
+//! 只有一个进程、一个可执行文件。启动时在数据目录 `<数据目录>/backend/` 下准备数据库与
+//! 沙盒工作目录，申请四个回环端口，生成进程内的 Bearer 凭据，然后把三个服务分别
+//! 挂到这些端口上：
 //!
-//! 状态目录（`<数据目录>/backend/`）：
-//! - `logs/<服务>.log`：子进程 stdout/stderr（只追加）；
-//! - `run/<服务>.pid`：进程 pid，下次启动时按它停掉残留进程；
-//! - `*.token` 与 `provider.key`：只属主可读的凭据文件（`Debug` 不打印内容）；
-//! - `state.json`：当前端口与配置指纹，指纹没变且端口都在就能直接复用，不重启。
-//! - `workspaces/`、`khala/`、`khala-nodes/` 与三个内部套接字：服务自己的数据。
+//! - infer 通过 `InferServer::run_on` 在本机 Unix 域套接字（khala 的 A2A 要用）与回环
+//!   TCP 上提供 A2A 与卡片管理，并把 boxes 的 MCP 配置直接注入到推理请求；
+//! - boxes 通过 `boxes::embed::serve_tcp_embedded` 只开回环 TCP，用容器引擎（由设置里
+//!   的一个字段决定：命令或引擎地址）管理每租户的容器；
+//! - khala 通过 `khala::daemon::serve_embedded` 开读/写两个回环端口，节点作用域端点
+//!   仍走它自己的 Unix 域套接字（进程内部通路）。
+//!
+//! 退出时通过 `shutdown` 通知三个服务收尾（停容器、关图会话、删本机套接字）。凭据只在
+//! 进程内存里，不落盘；模型密钥写进 0600 的 `provider.key`（API key 只写不读）。
 
-use std::io::Read as _;
-use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use core::config::Provider;
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 
 use crate::connection::{Connection, Endpoint};
-use crate::settings::{BoxesEngine, Settings};
+use crate::settings::{ContainerEngine, Settings};
 
-/// 后端三个服务的名字（也就是二进制文件名）。
-const SERVICES: [&str; 3] = ["infer", "boxes", "khala"];
-/// 等接口就绪的上限。
-const READY_TIMEOUT: Duration = Duration::from_secs(30);
-/// 停后端时等端口释放的上限。
-const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+/// 默认沙盒租户（沙箱面板里的初始沙箱）。
+pub const DEFAULT_TENANT: &str = "iris";
+/// 等三个服务接口就绪的上限。
+const READY_TIMEOUT: Duration = Duration::from_secs(60);
+/// 停服务时等它们收尾的上限。
+const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// 本机原生后端控制器。
-#[derive(Clone, Debug)]
-pub struct NativeBackend {
-    data_dir: PathBuf,
+/// 一个服务启动时的错误槽：后台任务把首个错误写进去，主线程据此报错。
+type ErrorSlot = Arc<Mutex<Option<String>>>;
+
+/// 已经在本进程里跑起来的三个服务。
+pub struct Started {
+    /// 客户端连回环端口要用的地址与凭据。
+    pub connection: Connection,
+    /// 启动告警（例如容器引擎不可用，但 infer / khala 照跑）。
+    pub warnings: Vec<String>,
+    shutdown: Vec<oneshot::Sender<()>>,
+    tasks: Vec<JoinHandle<()>>,
 }
 
-impl NativeBackend {
-    /// 用应用数据目录构造（后端状态在它下面的 `backend/`）。
-    pub fn new(data_dir: PathBuf) -> Self {
-        Self { data_dir }
+impl Started {
+    /// 通知三个服务收尾并等它们结束（最多等 `STOP_TIMEOUT`）。
+    pub async fn stop(self) {
+        for sender in self.shutdown {
+            let _ = sender.send(());
+        }
+        let join = async {
+            for task in self.tasks {
+                let _ = task.await;
+            }
+        };
+        let _ = tokio::time::timeout(STOP_TIMEOUT, join).await;
+    }
+}
+
+/// 在调用方的 tokio 运行时里启动三个服务，返回回环地址与凭据。
+///
+/// `api_key` 为 `None` 时保留数据目录里已有的 `provider.key`。
+/// boxes 连不上容器引擎时只记一条告警，infer 与 khala 照常启动（用户还能用对话与图谱）。
+pub async fn start(
+    settings: &Settings,
+    api_key: Option<&str>,
+    data_dir: &Path,
+) -> Result<Started, String> {
+    let layout = Layout::new(data_dir);
+    layout.prepare()?;
+    write_provider_key(&layout, api_key)?;
+
+    let tokens = Tokens::random()?;
+    let infer_tcp = bind_loopback("infer").await?;
+    let boxes_tcp = bind_loopback("boxes").await?;
+    let khala_read_tcp = bind_loopback("khala 读端点").await?;
+    let khala_write_tcp = bind_loopback("khala 写端点").await?;
+    let infer_port = local_port(&infer_tcp)?;
+    let boxes_port = local_port(&boxes_tcp)?;
+    let khala_read_port = local_port(&khala_read_tcp)?;
+    let khala_write_port = local_port(&khala_write_tcp)?;
+
+    let connection = Connection {
+        infer_url: format!("http://127.0.0.1:{infer_port}"),
+        infer_token: Some(tokens.infer.clone()),
+        khala_read: Some(Endpoint {
+            url: format!("http://127.0.0.1:{khala_read_port}/mcp"),
+            token: Some(tokens.khala_read.clone()),
+        }),
+        khala_write: Some(Endpoint {
+            url: format!("http://127.0.0.1:{khala_write_port}/mcp"),
+            token: Some(tokens.khala_write.clone()),
+        }),
+        boxes: Some(Endpoint {
+            url: format!("http://127.0.0.1:{boxes_port}/tenants/{DEFAULT_TENANT}/mcp"),
+            token: Some(tokens.boxes.clone()),
+        }),
+        boxes_tenant: DEFAULT_TENANT.to_string(),
+    };
+
+    let mut shutdowns = Vec::new();
+    let mut tasks = Vec::new();
+
+    // 1. boxes：只开回环 TCP，用设置里的容器引擎。连不上引擎只告警，不拦其它服务。
+    let boxes_error: ErrorSlot = Arc::new(Mutex::new(None));
+    {
+        let config = boxes_config(settings, &layout)?;
+        let options = boxes::embed::EmbeddedOptions {
+            token: tokens.boxes.clone(),
+            tenants: boxes::embed::HttpTenants::new(Vec::<String>::new(), true),
+        };
+        let (tx, rx) = oneshot::channel::<()>();
+        shutdowns.push(tx);
+        let slot = Arc::clone(&boxes_error);
+        tasks.push(tokio::spawn(async move {
+            let result = boxes::embed::serve_tcp_embedded(config, boxes_tcp, options, async move {
+                let _ = rx.await;
+            })
+            .await;
+            if let Err(error) = result {
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(format!("沙盒没有启动：{error}"));
+            }
+        }));
     }
 
-    /// 完整启动流程：写凭据 → 写环境 → 拉起三个服务（配置没变且已在跑则复用）
-    /// → 等端口就绪 → 返回连接信息。
-    ///
-    /// `api_key` 为 `None` 时保留状态目录里已有的密钥文件。
-    pub fn ensure_ready(
-        &self,
-        settings: &Settings,
-        api_key: Option<&str>,
-    ) -> Result<Connection, String> {
-        validate_settings(settings)?;
-        let layout = Layout::new(&self.data_dir);
-        layout.prepare()?;
-        if let Some(key) = api_key.map(str::trim).filter(|key| !key.is_empty()) {
-            write_secret(&layout.provider_key, key)?;
-        }
-        let tokens = Tokens::ensure(&layout)?;
-        let fingerprint = fingerprint(settings, &layout)?;
-        // 配置没变、三个服务都还在：直接复用，不重启（重启会断掉正在跑的推理）。
-        if let Some(state) = read_state(&layout)
-            && state.fingerprint == fingerprint
-            && ports_ready(&state.ports)
-        {
-            return Ok(connection_for(&state.ports, &tokens, settings));
-        }
-        self.stop()?;
-        let binaries = Binaries::resolve()?;
-        let ports = Ports::allocate()?;
-        start_all(&layout, &binaries, settings, &ports)?;
-        wait_ready(&layout, &ports)?;
-        write_state(&layout, &PersistedState { fingerprint, ports })?;
-        Ok(connection_for(&ports, &tokens, settings))
+    // 2. khala：读/写两个回环端口；A2A 连 infer 的本机套接字。
+    let khala_error: ErrorSlot = Arc::new(Mutex::new(None));
+    {
+        let config = khala_config(&layout)?;
+        let serve = khala::daemon::EmbeddedServe {
+            read: khala_read_tcp,
+            write: khala_write_tcp,
+            read_token: tokens.khala_read.clone(),
+            write_token: tokens.khala_write.clone(),
+        };
+        let (tx, rx) = oneshot::channel::<()>();
+        shutdowns.push(tx);
+        let slot = Arc::clone(&khala_error);
+        tasks.push(tokio::spawn(async move {
+            let result = khala::daemon::serve_embedded(config, serve, async move {
+                let _ = rx.await;
+            })
+            .await;
+            if let Err(error) = result {
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(format!("图谱服务启动失败：{error}"));
+            }
+        }));
     }
 
-    /// 停掉 pid 文件里记录的后端进程，并等端口释放。
-    pub fn stop(&self) -> Result<(), String> {
-        let layout = Layout::new(&self.data_dir);
-        let mut errors = Vec::new();
-        for service in SERVICES {
-            let pid_file = layout.run.join(format!("{service}.pid"));
-            if let Some(pid) = read_pid(&pid_file)
-                && let Err(error) = kill_pid(pid)
+    // 3. infer：本机套接字（khala 的 A2A 要用）+ 回环 TCP（桌面端与卡片自调用）。
+    let infer_error: ErrorSlot = Arc::new(Mutex::new(None));
+    {
+        let boxes_mcp = core::McpConfig {
+            name: "boxes".to_string(),
+            url: connection
+                .boxes
+                .as_ref()
+                .map(|endpoint| endpoint.url.clone()),
+            authorization: connection
+                .boxes
+                .as_ref()
+                .and_then(|endpoint| endpoint.authorization()),
+            ..core::McpConfig::default()
+        };
+        let config = infer_config(settings, &layout, infer_port, &tokens, boxes_mcp)?;
+        let (tx, rx) = oneshot::channel::<()>();
+        shutdowns.push(tx);
+        let slot = Arc::clone(&infer_error);
+        tasks.push(tokio::spawn(async move {
+            let result = async {
+                let server = infer::server::build(&config)
+                    .await
+                    .map_err(|error| format!("推理服务启动失败：{error}"))?;
+                server
+                    .run_on(infer_tcp, async move {
+                        let _ = rx.await;
+                    })
+                    .await
+                    .map_err(|error| format!("推理服务运行出错：{error}"))
+            }
+            .await;
+            if let Err(error) = result {
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
+            }
+        }));
+    }
+
+    let warnings = wait_ready(
+        &layout,
+        &connection,
+        &boxes_error,
+        &khala_error,
+        &infer_error,
+    )
+    .await?;
+    Ok(Started {
+        connection,
+        warnings,
+        shutdown: shutdowns,
+        tasks,
+    })
+}
+
+/// 等三个服务就绪：infer 和 khala 必须起来（起不来直接报错）；boxes 起不来只记告警。
+async fn wait_ready(
+    layout: &Layout,
+    connection: &Connection,
+    boxes_error: &ErrorSlot,
+    khala_error: &ErrorSlot,
+    infer_error: &ErrorSlot,
+) -> Result<Vec<String>, String> {
+    let deadline = tokio::time::Instant::now() + READY_TIMEOUT;
+    let infer_url = connection.infer_url.clone();
+    let khala_read = connection
+        .khala_read
+        .as_ref()
+        .map(|endpoint| endpoint.url.clone())
+        .unwrap_or_default();
+    let boxes_url = connection
+        .boxes
+        .as_ref()
+        .map(|endpoint| endpoint.url.clone())
+        .unwrap_or_default();
+    loop {
+        let infer_ok = tcp_open(&infer_url).await;
+        let khala_ok = !khala_read.is_empty() && tcp_open(&khala_read).await;
+        let boxes_ok = !boxes_url.is_empty() && tcp_open(&boxes_url).await;
+        if let Some(error) = infer_error.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            return Err(error);
+        }
+        if let Some(error) = khala_error.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            return Err(error);
+        }
+        if infer_ok && khala_ok {
+            let mut warnings = Vec::new();
+            if !boxes_ok
+                && let Some(error) = boxes_error.lock().unwrap_or_else(|e| e.into_inner()).take()
             {
-                errors.push(format!("停止 {service}（pid {pid}）失败：{error}"));
+                warnings.push(error);
             }
-            let _ = std::fs::remove_file(&pid_file);
+            return Ok(warnings);
         }
-        if let Some(state) = read_state(&layout) {
-            let deadline = Instant::now() + STOP_TIMEOUT;
-            while ports_ready(&state.ports) && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(100));
+        if tokio::time::Instant::now() >= deadline {
+            let mut detail = String::new();
+            if !infer_ok {
+                detail.push_str("推理服务");
             }
+            if !khala_ok {
+                if !detail.is_empty() {
+                    detail.push('、');
+                }
+                detail.push_str("图谱服务");
+            }
+            return Err(format!(
+                "等待{detail}就绪超时（{} 秒）；数据目录：{}",
+                READY_TIMEOUT.as_secs(),
+                layout.root.display()
+            ));
         }
-        let _ = std::fs::remove_file(&layout.state);
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors.join("；"))
-        }
-    }
-
-    /// 后端状态目录（测试与关于页用）。
-    pub fn root(&self) -> PathBuf {
-        Layout::new(&self.data_dir).root
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
-/// 后端状态目录里的各路径。
+/// 申请一个回环空闲端口；`label` 只用于报错文案。
+async fn bind_loopback(label: &str) -> Result<TcpListener, String> {
+    TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|error| format!("申请 {label} 端口失败：{error}"))
+}
+
+fn local_port(listener: &TcpListener) -> Result<u16, String> {
+    listener
+        .local_addr()
+        .map(|addr| addr.port())
+        .map_err(|error| format!("读取监听端口失败：{error}"))
+}
+
+/// 该地址的端口是否已经在监听。
+async fn tcp_open(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let Some(port) = parsed.port_or_known_default() else {
+        return false;
+    };
+    matches!(
+        tokio::time::timeout(
+            Duration::from_millis(300),
+            tokio::net::TcpStream::connect((host, port)),
+        )
+        .await,
+        Ok(Ok(_))
+    )
+}
+
+/// 后端数据目录里的各路径。
 struct Layout {
     root: PathBuf,
-    logs: PathBuf,
-    run: PathBuf,
     workspaces: PathBuf,
     khala: PathBuf,
     khala_nodes: PathBuf,
     infer_socket: PathBuf,
-    boxes_socket: PathBuf,
-    khala_socket: PathBuf,
     provider_key: PathBuf,
-    infer_token: PathBuf,
-    boxes_token: PathBuf,
-    khala_read_token: PathBuf,
-    khala_write_token: PathBuf,
-    state: PathBuf,
 }
 
 impl Layout {
     fn new(data_dir: &Path) -> Self {
         let root = data_dir.join("backend");
-        let root = root.clone();
         let inner = |name: &str| root.join(name);
         Self {
-            logs: inner("logs"),
-            run: inner("run"),
             workspaces: inner("workspaces"),
             khala: inner("khala"),
             khala_nodes: inner("khala-nodes"),
             infer_socket: inner("infer.sock"),
-            boxes_socket: inner("boxes.sock"),
-            khala_socket: inner("khala.sock"),
             provider_key: inner("provider.key"),
-            infer_token: inner("infer.token"),
-            boxes_token: inner("boxes.token"),
-            khala_read_token: inner("khala-read.token"),
-            khala_write_token: inner("khala-write.token"),
-            state: inner("state.json"),
             root,
         }
     }
 
     fn prepare(&self) -> Result<(), String> {
-        for dir in [
-            &self.root,
-            &self.logs,
-            &self.run,
-            &self.workspaces,
-            &self.khala,
-            &self.khala_nodes,
-        ] {
+        for dir in [&self.root, &self.workspaces, &self.khala, &self.khala_nodes] {
             std::fs::create_dir_all(dir)
-                .map_err(|error| format!("创建后端目录 {} 失败：{error}", dir.display()))?;
+                .map_err(|error| format!("创建数据目录 {} 失败：{error}", dir.display()))?;
         }
         Ok(())
     }
 }
 
-/// 三个服务的回环端口。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct Ports {
-    infer: u16,
-    boxes: u16,
-    khala_read: u16,
-    khala_write: u16,
-}
-
-impl Ports {
-    fn allocate() -> Result<Self, String> {
-        // 四个监听器同时持有再一起释放：先释放再申请时，系统会把刚空出来的
-        // 端口再发给下一个，四个服务就会撞端口。
-        let mut listeners = Vec::with_capacity(4);
-        for _ in 0..4 {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0")
-                .map_err(|error| format!("申请本机可用端口失败：{error}"))?;
-            listeners.push(listener);
-        }
-        let mut ports = Vec::with_capacity(4);
-        for listener in &listeners {
-            ports.push(
-                listener
-                    .local_addr()
-                    .map_err(|error| format!("读取本机可用端口失败：{error}"))?
-                    .port(),
-            );
-        }
-        drop(listeners);
-        Ok(Self {
-            infer: ports[0],
-            boxes: ports[1],
-            khala_read: ports[2],
-            khala_write: ports[3],
-        })
-    }
-}
-
-/// 上一次成功启动的端口与配置指纹。
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct PersistedState {
-    fingerprint: String,
-    ports: Ports,
-}
-
-/// 四个入口的 Bearer 凭据。
+/// 进程内的 Bearer 凭据（随机生成，只在内存里）。
 struct Tokens {
     infer: String,
     boxes: String,
@@ -222,462 +344,34 @@ struct Tokens {
 }
 
 impl Tokens {
-    fn ensure(layout: &Layout) -> Result<Self, String> {
+    fn random() -> Result<Self, String> {
         Ok(Self {
-            infer: ensure_token(&layout.infer_token)?,
-            boxes: ensure_token(&layout.boxes_token)?,
-            khala_read: ensure_token(&layout.khala_read_token)?,
-            khala_write: ensure_token(&layout.khala_write_token)?,
+            infer: random_token()?,
+            boxes: random_token()?,
+            khala_read: random_token()?,
+            khala_write: random_token()?,
         })
     }
 }
 
-/// 三个原生后端的二进制位置。
-struct Binaries {
-    infer: PathBuf,
-    boxes: PathBuf,
-    khala: PathBuf,
-}
-
-impl Binaries {
-    fn resolve() -> Result<Self, String> {
-        Ok(Self {
-            infer: resolve_binary("infer")?,
-            boxes: resolve_binary("boxes")?,
-            khala: resolve_binary("khala")?,
-        })
-    }
-}
-
-/// 按顺序查找后端二进制：`IRIS_APP_BIN_DIR` → 与可执行文件同目录 → `PATH`。
-fn resolve_binary(name: &str) -> Result<PathBuf, String> {
-    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
-    let mut searched = Vec::new();
-    if let Some(dir) = std::env::var_os("IRIS_APP_BIN_DIR").filter(|dir| !dir.is_empty()) {
-        let candidate = PathBuf::from(&dir).join(&file);
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-        searched.push(candidate.display().to_string());
-    }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let candidate = dir.join(&file);
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-        searched.push(candidate.display().to_string());
-    }
-    if let Some(path) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path) {
-            let candidate = dir.join(&file);
-            if candidate.is_file() {
-                return Ok(candidate);
-            }
-        }
-    }
-    Err(format!(
-        "找不到后端程序 {file}：把 infer / boxes / khala 与 iris-app 放在同一目录、放到 PATH 里，或用 IRIS_APP_BIN_DIR 指定目录（已查找：{}）",
-        if searched.is_empty() {
-            "PATH".to_string()
-        } else {
-            searched.join("、")
-        }
-    ))
-}
-
-/// 校验设置：租户与 boxes 引擎接线在启动前就要合法，报错要告诉用户填什么。
-fn validate_settings(settings: &Settings) -> Result<(), String> {
-    validate_tenant(settings.tenant.trim())?;
-    match &settings.boxes {
-        BoxesEngine::Socket { endpoint } => {
-            let endpoint = endpoint.trim();
-            if endpoint.is_empty() {
-                return Err(
-                    "boxes 引擎套接字不能为空（例如 unix:///var/run/docker.sock 或 npipe:////./pipe/docker_engine）"
-                        .to_string(),
-                );
-            }
-            if endpoint
-                .chars()
-                .any(|c| c.is_whitespace() || c.is_control())
-            {
-                return Err("boxes 引擎套接字不能包含空白或控制字符".to_string());
-            }
-            if !(endpoint.starts_with("unix://")
-                || endpoint.starts_with("npipe://")
-                || endpoint.starts_with("ssh://")
-                || endpoint.starts_with('/'))
-            {
-                return Err(
-                    "boxes 引擎套接字必须是 unix://...、npipe://...、ssh://... 开头，或绝对路径"
-                        .to_string(),
-                );
-            }
-        }
-        BoxesEngine::Cli { command } => {
-            let command = command.trim();
-            if command.is_empty() {
-                return Err(
-                    "boxes 引擎命令行不能为空（例如 podman、docker、wsl -d iris-app -u iris podman）"
-                        .to_string(),
-                );
-            }
-            if command.chars().any(|c| c.is_control()) {
-                return Err("boxes 引擎命令行不能包含控制字符".to_string());
-            }
-        }
-    }
-    Ok(())
-}
-
-/// 租户 id：首字符 ASCII 字母或数字，其余只允许字母、数字、下划线、连字符
-/// （与 boxes 的租户规则一致）。
-fn validate_tenant(tenant: &str) -> Result<(), String> {
-    let mut chars = tenant.chars();
-    let Some(first) = chars.next() else {
-        return Err("沙盒租户 id 不能为空（默认 iris）".to_string());
-    };
-    if !first.is_ascii_alphanumeric() {
-        return Err(format!(
-            "沙盒租户 id「{tenant}」不合法：必须以字母或数字开头"
-        ));
-    }
-    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
-        return Err(format!(
-            "沙盒租户 id「{tenant}」不合法：只允许字母、数字、下划线和连字符"
-        ));
-    }
-    Ok(())
-}
-
-/// 配置指纹：模型、boxes 引擎接线、租户与当前密钥文件内容。
-fn fingerprint(settings: &Settings, layout: &Layout) -> Result<String, String> {
-    let key_digest = match std::fs::read(&layout.provider_key) {
-        Ok(bytes) => hex::encode(Sha256::digest(&bytes)),
-        Err(_) => String::new(),
-    };
-    let engine = match &settings.boxes {
-        BoxesEngine::Socket { endpoint } => format!("socket:{}", endpoint.trim()),
-        BoxesEngine::Cli { command } => format!("cli:{}", command.trim()),
-    };
-    let material = format!(
-        "{}|{}|{}|{}|{}",
-        settings.provider.model.trim(),
-        settings.provider.base_url.trim(),
-        engine,
-        settings.tenant.trim(),
-        key_digest
-    );
-    Ok(hex::encode(Sha256::digest(material)))
-}
-
-/// 一个待启动的服务：名字、二进制与环境变量。
-struct ServiceStart<'a> {
-    name: &'a str,
-    binary: &'a Path,
-    envs: Vec<(String, String)>,
-}
-
-/// 拉起三个服务（infer → boxes → khala）。
-fn start_all(
-    layout: &Layout,
-    binaries: &Binaries,
-    settings: &Settings,
-    ports: &Ports,
-) -> Result<(), String> {
-    let plan = [
-        ServiceStart {
-            name: "infer",
-            binary: &binaries.infer,
-            envs: infer_env(layout, settings, ports),
-        },
-        ServiceStart {
-            name: "boxes",
-            binary: &binaries.boxes,
-            envs: boxes_env(layout, settings, ports),
-        },
-        ServiceStart {
-            name: "khala",
-            binary: &binaries.khala,
-            envs: khala_env(layout, ports),
-        },
-    ];
-    let mut started: Vec<&str> = Vec::new();
-    for service in plan {
-        if let Err(error) = spawn_service(service.name, service.binary, &service.envs, layout) {
-            let mut message = error;
-            if !started.is_empty() {
-                message.push_str(&format!(
-                    "（已启动的 {} 会在下次连接或「停止本机后端」时清理）",
-                    started.join("、")
-                ));
-            }
-            return Err(message);
-        }
-        started.push(service.name);
-    }
-    Ok(())
-}
-
-/// 起一个服务子进程，日志追写到 `logs/<服务>.log`，pid 写进 `run/<服务>.pid`。
-fn spawn_service(
-    name: &str,
-    binary: &Path,
-    envs: &[(String, String)],
-    layout: &Layout,
-) -> Result<u32, String> {
-    let log_path = layout.logs.join(format!("{name}.log"));
-    let log = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-        .map_err(|error| format!("打开日志 {} 失败：{error}", log_path.display()))?;
-    let log_err = log
-        .try_clone()
-        .map_err(|error| format!("复制 {name} 日志句柄失败：{error}"))?;
-    let mut command = Command::new(binary);
-    command
-        .arg("serve")
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log))
-        .stderr(Stdio::from(log_err));
-    command.envs(
-        envs.iter()
-            .map(|(key, value)| (key.as_str(), value.as_str())),
-    );
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // CREATE_NO_WINDOW：不要在桌面应用后面闪黑窗。
-        command.creation_flags(0x0800_0000);
-    }
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("启动 {name}（{}）失败：{error}", binary.display()))?;
-    let pid = child.id();
-    // 后台线程回收子进程，避免僵尸；应用退出后进程仍在，下次连接按 pid 文件接管或停掉。
-    let _ = std::thread::Builder::new()
-        .name(format!("iris-{name}"))
-        .spawn(move || {
-            let _ = child.wait();
-        });
-    write_pid(&layout.run.join(format!("{name}.pid")), pid)?;
-    Ok(pid)
-}
-
-/// 等四个入口都能连上；有服务提前退出就报错并把日志尾巴带上。
-fn wait_ready(layout: &Layout, ports: &Ports) -> Result<(), String> {
-    let deadline = Instant::now() + READY_TIMEOUT;
-    loop {
-        if ports_ready(ports) {
-            return Ok(());
-        }
-        for service in SERVICES {
-            if let Some(pid) = read_pid(&layout.run.join(format!("{service}.pid")))
-                && !pid_alive(pid)
-            {
-                return Err(format!(
-                    "后端服务 {service} 启动后立即退出。{}",
-                    log_tail(&layout.logs.join(format!("{service}.log")), 800)
-                ));
-            }
-        }
-        if Instant::now() >= deadline {
-            let tails = SERVICES
-                .iter()
-                .map(|service| log_tail(&layout.logs.join(format!("{service}.log")), 400))
-                .collect::<Vec<_>>()
-                .join("\n");
-            return Err(format!(
-                "等待后端就绪超时（{} 秒）。\n{tails}",
-                READY_TIMEOUT.as_secs()
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-}
-
-/// 四个入口是否都在监听。
-fn ports_ready(ports: &Ports) -> bool {
-    [
-        ports.infer,
-        ports.boxes,
-        ports.khala_read,
-        ports.khala_write,
-    ]
-    .iter()
-    .all(|&port| port_open(port))
-}
-
-fn port_open(port: u16) -> bool {
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
-}
-
-/// infer 的环境变量（与 `irisos` / 旧 WSL stack 同一套 `IRIS_INFER__*`）。
-fn infer_env(layout: &Layout, settings: &Settings, ports: &Ports) -> Vec<(String, String)> {
-    let listen = format!("127.0.0.1:{}", ports.infer);
-    let mut envs = vec![
-        path_env("IRIS_INFER__SOCKET", &layout.infer_socket),
-        path_env("IRIS_INFER__DB", &layout.root.join("infer.db")),
-        path_env("IRIS_INFER__CARDS_DB", &layout.root.join("cards.db")),
-        path_env("IRIS_INFER__TASKS_DB", &layout.root.join("tasks.db")),
-        text_env("IRIS_INFER__HTTP__LISTEN", &listen),
-        text_env("IRIS_INFER__HTTP__PUBLIC_URL", &format!("http://{listen}")),
-        path_env("IRIS_INFER__HTTP__TOKEN_FILE", &layout.infer_token),
-        path_env("IRIS_INFER__HTTP__BOXES__SOCKET", &layout.boxes_socket),
-        text_env("IRIS_INFER__HTTP__BOXES__TENANT", settings.tenant.trim()),
-        text_env(
-            "IRIS_INFER__PROVIDER__MODEL",
-            settings.provider.model.trim(),
-        ),
-        text_env(
-            "IRIS_INFER__AGENTS",
-            r#"[{"id":"iris","name":"Iris","description":"Iris 默认桌面智能体","version":"1.0","model":"","default":true}]"#,
-        ),
-    ];
-    let base_url = settings.provider.base_url.trim();
-    if !base_url.is_empty() {
-        envs.push(text_env("IRIS_INFER__PROVIDER__BASE_URL", base_url));
-    }
-    if layout.provider_key.is_file() {
-        envs.push(path_env(
-            "IRIS_INFER__PROVIDER__API_KEY_FILE",
-            &layout.provider_key,
-        ));
-    }
-    envs
-}
-
-/// boxes 的环境变量；引擎接线按设置里的套接字或命令行下发。
-fn boxes_env(layout: &Layout, settings: &Settings, ports: &Ports) -> Vec<(String, String)> {
-    let mut envs = vec![
-        path_env("IRIS_BOXES__SOCKET_PATH", &layout.boxes_socket),
-        text_env("IRIS_BOXES__ENGINE", "auto"),
-        path_env("IRIS_BOXES__WORKSPACE_ROOT", &layout.workspaces),
-        // 桌面端没有预置镜像归档，缺镜像时让 boxes 按需拉取。
-        text_env("IRIS_BOXES__ALLOW_IMAGE_PULL", "true"),
-        text_env(
-            "IRIS_BOXES__HTTP__LISTEN",
-            &format!("127.0.0.1:{}", ports.boxes),
-        ),
-        text_env("IRIS_BOXES__HTTP__TENANT", settings.tenant.trim()),
-        text_env("IRIS_BOXES__HTTP__ALLOW_ALL_TENANTS", "true"),
-        path_env("IRIS_BOXES__HTTP__TOKEN_FILE", &layout.boxes_token),
-    ];
-    match &settings.boxes {
-        BoxesEngine::Socket { endpoint } => {
-            envs.push(text_env("IRIS_BOXES__ENGINE_ENDPOINT", endpoint.trim()));
-        }
-        BoxesEngine::Cli { command } => {
-            envs.push(text_env("IRIS_BOXES__ENGINE_CLI", command.trim()));
-        }
-    }
-    envs
-}
-
-/// khala 的环境变量。
-fn khala_env(layout: &Layout, ports: &Ports) -> Vec<(String, String)> {
-    vec![
-        path_env("IRIS_KHALA__SOCKET", &layout.khala_socket),
-        path_env("IRIS_KHALA__DB_DIR", &layout.khala),
-        path_env("IRIS_KHALA__NODE_SOCKET_DIR", &layout.khala_nodes),
-        path_env("IRIS_KHALA__A2A__SOCKET", &layout.infer_socket),
-        text_env(
-            "IRIS_KHALA__HTTP__LISTEN",
-            &format!("127.0.0.1:{}", ports.khala_read),
-        ),
-        text_env(
-            "IRIS_KHALA__HTTP__WRITE_LISTEN",
-            &format!("127.0.0.1:{}", ports.khala_write),
-        ),
-        path_env(
-            "IRIS_KHALA__HTTP__READ_TOKEN_FILE",
-            &layout.khala_read_token,
-        ),
-        path_env("IRIS_KHALA__WRITE_TOKEN_FILE", &layout.khala_write_token),
-    ]
-}
-
-fn text_env(key: &str, value: &str) -> (String, String) {
-    (key.to_string(), value.to_string())
-}
-
-fn path_env(key: &str, path: &Path) -> (String, String) {
-    (key.to_string(), path.display().to_string())
-}
-
-/// 按端口与凭据拼出连接信息。
-fn connection_for(ports: &Ports, tokens: &Tokens, settings: &Settings) -> Connection {
-    let tenant = settings.tenant.trim();
-    let tenant = if tenant.is_empty() { "iris" } else { tenant };
-    let endpoint = |url: String, token: &str| Endpoint {
-        url,
-        token: Some(token.to_string()),
-    };
-    Connection {
-        infer_url: format!("http://127.0.0.1:{}", ports.infer),
-        infer_token: Some(tokens.infer.clone()),
-        khala_read: Some(endpoint(
-            format!("http://127.0.0.1:{}/mcp", ports.khala_read),
-            &tokens.khala_read,
-        )),
-        khala_write: Some(endpoint(
-            format!("http://127.0.0.1:{}/mcp", ports.khala_write),
-            &tokens.khala_write,
-        )),
-        boxes: Some(endpoint(
-            format!("http://127.0.0.1:{}/tenants/{tenant}/mcp", ports.boxes),
-            &tokens.boxes,
-        )),
-        boxes_tenant: tenant.to_string(),
-    }
-}
-
-fn read_state(layout: &Layout) -> Option<PersistedState> {
-    let text = std::fs::read_to_string(&layout.state).ok()?;
-    serde_json::from_str(&text).ok()
-}
-
-fn write_state(layout: &Layout, state: &PersistedState) -> Result<(), String> {
-    let text = serde_json::to_string_pretty(state)
-        .map_err(|error| format!("序列化后端状态失败：{error}"))?;
-    std::fs::write(&layout.state, text)
-        .map_err(|error| format!("写入后端状态 {} 失败：{error}", layout.state.display()))
-}
-
-fn read_pid(path: &Path) -> Option<u32> {
-    std::fs::read_to_string(path).ok()?.trim().parse().ok()
-}
-
-fn write_pid(path: &Path, pid: u32) -> Result<(), String> {
-    std::fs::write(path, format!("{pid}\n"))
-        .map_err(|error| format!("写入 pid 文件 {} 失败：{error}", path.display()))
-}
-
-/// 读已有凭据，没有（或为空）就生成一个并落盘。
-fn ensure_token(path: &Path) -> Result<String, String> {
-    if let Ok(text) = std::fs::read_to_string(path) {
-        let token = text.trim();
-        if !token.is_empty() {
-            restrict(path);
-            return Ok(token.to_string());
-        }
-    }
+fn random_token() -> Result<String, String> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|error| format!("生成随机凭据失败：{error}"))?;
-    let token = hex::encode(bytes);
-    write_secret(path, &token)?;
-    Ok(token)
+    Ok(hex::encode(bytes))
 }
 
-/// 写密钥文件并收紧权限。
-fn write_secret(path: &Path, text: &str) -> Result<(), String> {
-    std::fs::write(path, format!("{}\n", text.trim()))
-        .map_err(|error| format!("写入 {} 失败：{error}", path.display()))?;
-    restrict(path);
+/// `api_key` 非空时写进 0600 的 `provider.key`；为空则保留已有文件。
+fn write_provider_key(layout: &Layout, api_key: Option<&str>) -> Result<(), String> {
+    let Some(key) = api_key.map(str::trim).filter(|key| !key.is_empty()) else {
+        return Ok(());
+    };
+    std::fs::write(&layout.provider_key, format!("{key}\n")).map_err(|error| {
+        format!(
+            "写入密钥文件 {} 失败：{error}",
+            layout.provider_key.display()
+        )
+    })?;
+    restrict(&layout.provider_key);
     Ok(())
 }
 
@@ -692,395 +386,244 @@ fn restrict(path: &Path) {
     let _ = path;
 }
 
-/// 给用户看的日志尾巴（取最后 `max` 个字符）。
-fn log_tail(path: &Path, max: usize) -> String {
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return format!("（没有日志 {}）", path.display());
-    };
-    // 只读尾部一段：日志可能很大，不需要整份进内存。
-    let mut text = String::new();
-    let _ = file.read_to_string(&mut text);
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return format!("（日志 {} 是空的）", path.display());
+/// infer 配置：模型、数据库、本机套接字、回环端口与内存 token。
+fn infer_config(
+    settings: &Settings,
+    layout: &Layout,
+    port: u16,
+    tokens: &Tokens,
+    boxes_mcp: core::McpConfig,
+) -> Result<infer::config::Config, String> {
+    let model = settings.provider.model.trim();
+    if model.is_empty() {
+        return Err("请先在设置里填模型名".to_string());
     }
-    let chars: Vec<char> = trimmed.chars().collect();
-    let start = chars.len().saturating_sub(max);
-    chars[start..].iter().collect()
-}
-
-/// 发 SIGTERM 停进程（Windows 用 `taskkill`）。
-#[cfg(unix)]
-fn kill_pid(pid: u32) -> Result<(), String> {
-    use rustix::process::{Pid, Signal, kill_process};
-    let Ok(raw) = i32::try_from(pid) else {
-        return Err(format!("非法 pid：{pid}"));
+    let mut config = infer::config::Config {
+        provider: Provider {
+            model: model.to_string(),
+            base_url: {
+                let raw = settings.provider.base_url.trim();
+                (!raw.is_empty()).then(|| raw.to_string())
+            },
+            ..Provider::default()
+        },
+        providers: Default::default(),
+        socket: layout.infer_socket.display().to_string(),
+        db: layout.root.join("infer.db").display().to_string(),
+        cards_db: layout.root.join("cards.db").display().to_string(),
+        tasks_db: layout.root.join("tasks.db").display().to_string(),
+        agents: vec![infer::config::InferAgent {
+            id: "iris".to_string(),
+            name: "Iris".to_string(),
+            description: "Iris 默认桌面智能体".to_string(),
+            version: "1.0".to_string(),
+            model: String::new(),
+            system_prompt: String::new(),
+            temperature: None,
+            allow_self: false,
+            default: true,
+            mcp: Vec::new(),
+        }],
+        default_mcp: Vec::new(),
+        http: infer::config::HttpConfig {
+            listen: format!("127.0.0.1:{port}"),
+            public_url: format!("http://127.0.0.1:{port}"),
+            ..infer::config::HttpConfig::default()
+        },
     };
-    let Some(pid) = Pid::from_raw(raw) else {
-        return Err(format!("非法 pid：{pid}"));
-    };
-    match kill_process(pid, Signal::TERM) {
-        Ok(()) => Ok(()),
-        // 进程已经退出：停进程的目标已经达成。
-        Err(rustix::io::Errno::SRCH) => Ok(()),
-        Err(errno) => Err(format!("发信号失败：{errno}")),
+    if layout.provider_key.is_file() {
+        config.provider.api_key_file = Some(layout.provider_key.display().to_string());
     }
+    Ok(config.into_embedded(infer::EmbeddedConfig {
+        token: tokens.infer.clone(),
+        boxes_mcp: Some(boxes_mcp),
+    }))
 }
 
-#[cfg(windows)]
-fn kill_pid(pid: u32) -> Result<(), String> {
-    use std::os::windows::process::CommandExt as _;
-    let mut command = Command::new("taskkill");
-    command
-        .args(["/PID", &pid.to_string(), "/T", "/F"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(0x0800_0000);
-    command
-        .status()
-        .map(|_| ())
-        .map_err(|error| format!("运行 taskkill 失败：{error}"))
+/// boxes 配置：容器引擎、工作目录、镜像拉取开关。
+fn boxes_config(settings: &Settings, layout: &Layout) -> Result<boxes::config::Config, String> {
+    let engine: &ContainerEngine = &settings.engine;
+    let mut config = boxes::config::Config {
+        workspace_root: layout.workspaces.display().to_string(),
+        // 桌面端没有预置镜像归档，缺镜像时按需拉取。
+        allow_image_pull: true,
+        ..boxes::config::Config::default()
+    };
+    if engine.looks_like_address() {
+        config.engine_endpoint = engine.value.trim().to_string();
+    } else if let Some(command) = engine.command() {
+        config.engine_cli = command.to_string();
+    } else {
+        // 留空：自动探测。先试 docker，再试 podman（`engine` 保持 auto）。
+        config.engine_cli = pick_available_engine()?;
+    }
+    Ok(config)
 }
 
-/// 进程是否还活着。
-#[cfg(unix)]
-fn pid_alive(pid: u32) -> bool {
-    use rustix::process::{Pid, test_kill_process};
-    i32::try_from(pid)
-        .ok()
-        .and_then(Pid::from_raw)
-        .map(|pid| test_kill_process(pid).is_ok())
-        .unwrap_or(false)
+/// 留空时挑一个本机有的引擎命令：优先 docker，其次 podman。
+fn pick_available_engine() -> Result<String, String> {
+    for candidate in ["docker", "podman"] {
+        if std::process::Command::new(candidate)
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok()
+        {
+            return Ok(candidate.to_string());
+        }
+    }
+    // 都没找到也给出一个名字：boxes 会报清楚「连不上容器引擎 docker」，
+    // 提示用户在设置里填引擎命令或引擎地址。
+    Ok("docker".to_string())
 }
 
-#[cfg(not(unix))]
-fn pid_alive(_pid: u32) -> bool {
-    // Windows 上没有免依赖的存活探测，交给就绪超时兜底。
-    true
+/// khala 配置：数据库、节点作用域套接字目录、A2A 指向 infer 的本机套接字。
+fn khala_config(layout: &Layout) -> Result<khala::config::KhalaConfig, String> {
+    let mut config = khala::config::KhalaConfig {
+        socket: layout.root.join("khala.sock").display().to_string(),
+        db_dir: layout.khala.display().to_string(),
+        node_socket_dir: layout.khala_nodes.display().to_string(),
+        ..khala::config::KhalaConfig::default()
+    };
+    config.a2a.socket = layout.infer_socket.display().to_string();
+    Ok(config)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::ProviderConfig;
-
-    fn settings() -> Settings {
-        Settings::default()
-    }
 
     #[test]
-    fn 租户_id_按_boxes_规则校验() {
-        for good in ["iris", "team_1", "a-b", "9x"] {
-            assert!(validate_tenant(good).is_ok(), "应接受 {good}");
-        }
-        for bad in ["", "-iris", ".hidden", "a b", "a/b", "租户"] {
-            assert!(validate_tenant(bad).is_err(), "应拒绝 {bad}");
-        }
-    }
-
-    #[test]
-    fn 引擎接线不合法时启动前就报错() {
-        let mut bad = settings();
-        bad.boxes = BoxesEngine::Cli {
-            command: " ".to_string(),
-        };
-        assert!(validate_settings(&bad).is_err());
-
-        bad.boxes = BoxesEngine::Socket {
-            endpoint: String::new(),
-        };
-        assert!(validate_settings(&bad).is_err());
-
-        bad.boxes = BoxesEngine::Socket {
-            endpoint: "tcp://127.0.0.1:2375".to_string(),
-        };
-        assert!(validate_settings(&bad).is_err(), "明文 tcp 套接字应拒绝");
-
-        bad.boxes = BoxesEngine::Cli {
-            command: "wsl -d iris-app -u iris podman".to_string(),
-        };
-        assert!(validate_settings(&bad).is_ok());
-
-        bad.boxes = BoxesEngine::Socket {
-            endpoint: "npipe:////./pipe/docker_engine".to_string(),
-        };
-        assert!(validate_settings(&bad).is_ok());
-    }
-
-    #[test]
-    fn 环境变量按引擎接线选套接字或命令行() {
-        let dir = std::env::temp_dir().join(format!("iris-app-backend-env-{}", std::process::id()));
-        let layout = Layout::new(&dir);
-        let ports = Ports {
-            infer: 4720,
-            boxes: 4723,
-            khala_read: 4721,
-            khala_write: 4722,
-        };
-        let mut value = settings();
-        value.tenant = "team".to_string();
-        value.boxes = BoxesEngine::Cli {
-            command: "wsl -d iris-app -u iris podman".to_string(),
-        };
-        let envs = boxes_env(&layout, &value, &ports);
-        let get = |key: &str| {
-            envs.iter()
-                .find(|(name, _)| name == key)
-                .map(|(_, value)| value.clone())
-        };
-        assert_eq!(
-            get("IRIS_BOXES__ENGINE_CLI").as_deref(),
-            Some("wsl -d iris-app -u iris podman")
-        );
-        assert_eq!(get("IRIS_BOXES__ENGINE_ENDPOINT"), None);
-        assert_eq!(get("IRIS_BOXES__HTTP__TENANT").as_deref(), Some("team"));
-        assert_eq!(
-            get("IRIS_BOXES__HTTP__LISTEN").as_deref(),
-            Some("127.0.0.1:4723")
-        );
-        assert_eq!(
-            get("IRIS_BOXES__HTTP__ALLOW_ALL_TENANTS").as_deref(),
-            Some("true")
-        );
-
-        value.boxes = BoxesEngine::Socket {
-            endpoint: "unix:///var/run/docker.sock".to_string(),
-        };
-        let envs = boxes_env(&layout, &value, &ports);
-        let get = |key: &str| {
-            envs.iter()
-                .find(|(name, _)| name == key)
-                .map(|(_, value)| value.clone())
-        };
-        assert_eq!(
-            get("IRIS_BOXES__ENGINE_ENDPOINT").as_deref(),
-            Some("unix:///var/run/docker.sock")
-        );
-        assert_eq!(get("IRIS_BOXES__ENGINE_CLI"), None);
-    }
-
-    #[test]
-    fn 连接信息指向回环端口并带上凭据() {
-        let ports = Ports {
-            infer: 4720,
-            boxes: 4723,
-            khala_read: 4721,
-            khala_write: 4722,
-        };
-        let tokens = Tokens {
-            infer: "i".to_string(),
-            boxes: "b".to_string(),
-            khala_read: "r".to_string(),
-            khala_write: "w".to_string(),
-        };
-        let connection = connection_for(&ports, &tokens, &settings());
-        assert_eq!(connection.infer_url, "http://127.0.0.1:4720");
-        assert_eq!(connection.infer_token.as_deref(), Some("i"));
-        assert_eq!(
-            connection.khala_read.as_ref().unwrap().url,
-            "http://127.0.0.1:4721/mcp"
-        );
-        assert_eq!(
-            connection.khala_write.as_ref().unwrap().token.as_deref(),
-            Some("w")
-        );
-        assert_eq!(
-            connection.boxes.as_ref().unwrap().url,
-            "http://127.0.0.1:4723/tenants/iris/mcp"
-        );
-        assert_eq!(connection.boxes_tenant, "iris");
-        assert_eq!(
-            connection.boxes_base().as_deref(),
-            Some("http://127.0.0.1:4723")
-        );
-        let debug = format!("{connection:?}");
-        assert!(!debug.contains("\"i\""), "Debug 不应带出凭据：{debug}");
-    }
-
-    #[test]
-    fn 配置指纹随引擎接线租户与密钥变化() {
-        let dir = std::env::temp_dir().join(format!("iris-app-fp-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let layout = Layout::new(&dir);
-        layout.prepare().unwrap();
-        let base = fingerprint(&settings(), &layout).unwrap();
-        assert_eq!(base, fingerprint(&settings(), &layout).unwrap());
-
-        let mut changed = settings();
-        changed.tenant = "team".to_string();
-        assert_ne!(base, fingerprint(&changed, &layout).unwrap());
-
-        let mut changed = settings();
-        changed.boxes = BoxesEngine::Socket {
-            endpoint: "unix:///var/run/docker.sock".to_string(),
-        };
-        assert_ne!(base, fingerprint(&changed, &layout).unwrap());
-
-        // 换了密钥就要重启（infer 在启动时读密钥文件）。
-        write_secret(&layout.provider_key, "sk-one").unwrap();
-        let with_key = fingerprint(&settings(), &layout).unwrap();
-        assert_ne!(base, with_key);
-        write_secret(&layout.provider_key, "sk-two").unwrap();
-        assert_ne!(with_key, fingerprint(&settings(), &layout).unwrap());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn 二进制按_bin_dir_查找并给出清楚报错() {
-        let dir = std::env::temp_dir().join(format!("iris-app-bin-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join(format!("boxes{}", std::env::consts::EXE_SUFFIX));
-        std::fs::write(&file, b"").unwrap();
-        // SAFETY: 测试进程内只在这里改 IRIS_APP_BIN_DIR，其它测试不读它。
-        unsafe {
-            std::env::set_var("IRIS_APP_BIN_DIR", &dir);
-        }
-        assert_eq!(resolve_binary("boxes").unwrap(), file);
-        // SAFETY: 同上，清理环境变量。
-        unsafe {
-            std::env::remove_var("IRIS_APP_BIN_DIR");
-        }
-        let missing = resolve_binary("iris-app-不存在的二进制").unwrap_err();
-        assert!(missing.contains("IRIS_APP_BIN_DIR"), "实际：{missing}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn 写_凭据_文件不可被同组读取() {
-        let dir = std::env::temp_dir().join(format!("iris-app-secret-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("infer.token");
-        let token = ensure_token(&path).unwrap();
-        assert_eq!(token.len(), 64);
-        assert_eq!(ensure_token(&path).unwrap(), token, "已有凭据应复用");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600, "凭据文件应为 0600");
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn 关联_默认设置满足启动前校验() {
-        let mut value = settings();
-        value.provider = ProviderConfig {
-            model: "gpt-4o-mini".to_string(),
-            base_url: String::new(),
-        };
-        assert!(validate_settings(&value).is_ok());
-    }
-
-    #[test]
-    fn 端口都是互不相同的空闲端口() {
-        let ports = Ports::allocate().unwrap();
+    fn 随机凭据长度固定且互不相同() {
+        let tokens = Tokens::random().unwrap();
         let list = [
-            ports.infer,
-            ports.boxes,
-            ports.khala_read,
-            ports.khala_write,
+            &tokens.infer,
+            &tokens.boxes,
+            &tokens.khala_read,
+            &tokens.khala_write,
         ];
-        for (index, port) in list.iter().enumerate() {
-            assert_ne!(*port, 0);
-            for other in &list[index + 1..] {
-                assert_ne!(port, other, "端口不应重复：{list:?}");
-            }
+        for token in list {
+            assert_eq!(token.len(), 64);
+            assert!(token.chars().all(|ch| ch.is_ascii_hexdigit()));
         }
+        let unique: std::collections::HashSet<_> = list.iter().collect();
+        assert_eq!(unique.len(), 4);
     }
 
     #[test]
-    fn 状态文件往返() {
-        let dir = std::env::temp_dir().join(format!("iris-app-state-{}", std::process::id()));
+    fn 数据目录准备会创建所有子目录() {
+        let dir = std::env::temp_dir().join(format!("iris-app-layout-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let layout = Layout::new(&dir);
         layout.prepare().unwrap();
-        assert!(read_state(&layout).is_none());
-        let state = PersistedState {
-            fingerprint: "abc".to_string(),
-            ports: Ports {
-                infer: 1,
-                boxes: 2,
-                khala_read: 3,
-                khala_write: 4,
-            },
+        for path in [
+            &layout.root,
+            &layout.workspaces,
+            &layout.khala,
+            &layout.khala_nodes,
+        ] {
+            assert!(path.is_dir(), "应创建 {}", path.display());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 写密钥只在给了非空密钥时覆盖() {
+        let dir = std::env::temp_dir().join(format!("iris-app-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let layout = Layout::new(&dir);
+        layout.prepare().unwrap();
+        write_provider_key(&layout, Some("sk-one")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&layout.provider_key)
+                .unwrap()
+                .trim(),
+            "sk-one"
+        );
+        // 空字符串或 None：保留已有密钥。
+        write_provider_key(&layout, None).unwrap();
+        write_provider_key(&layout, Some("  ")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&layout.provider_key)
+                .unwrap()
+                .trim(),
+            "sk-one"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 容器引擎按设置分到命令行或地址() {
+        let dir = std::env::temp_dir().join(format!("iris-app-engine-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let layout = Layout::new(&dir);
+        layout.prepare().unwrap();
+
+        let mut settings = Settings::default();
+        settings.engine = ContainerEngine {
+            value: "wsl -d iris-app -u iris podman".to_string(),
         };
-        write_state(&layout, &state).unwrap();
-        let loaded = read_state(&layout).unwrap();
-        assert_eq!(loaded.fingerprint, "abc");
-        assert_eq!(loaded.ports, state.ports);
+        let config = boxes_config(&settings, &layout).unwrap();
+        assert_eq!(config.engine_cli, "wsl -d iris-app -u iris podman");
+        assert_eq!(config.engine_endpoint, "");
+
+        settings.engine = ContainerEngine {
+            value: "unix:///var/run/docker.sock".to_string(),
+        };
+        let config = boxes_config(&settings, &layout).unwrap();
+        assert_eq!(config.engine_endpoint, "unix:///var/run/docker.sock");
+        assert_eq!(config.engine_cli, "");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)]
     #[test]
-    fn 停止按_pid_文件清理进程并删状态() {
-        let dir = std::env::temp_dir().join(format!("iris-app-stop-{}", std::process::id()));
+    fn 没有模型名时启动前就报错() {
+        let dir = std::env::temp_dir().join(format!("iris-app-model-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let layout = Layout::new(&dir);
         layout.prepare().unwrap();
-        // 用 sh 在后台起一个 sleep 并立即退出：sleep 被 init 接管，和「上一次应用运行
-        // 留下的残留进程」一样，不是本进程的子进程（不会因没 wait 而变僵尸）。
-        let output = Command::new("sh")
-            .args(["-c", "sleep 30 >/dev/null 2>&1 & echo $!"])
-            .output()
-            .expect("后台起 sleep");
-        let pid: u32 = String::from_utf8_lossy(&output.stdout)
-            .trim()
-            .parse()
-            .expect("读出 sleep 的 pid");
-        write_pid(&layout.run.join("infer.pid"), pid).unwrap();
-        assert!(pid_alive(pid));
-        write_state(
+        let tokens = Tokens::random().unwrap();
+        let settings = Settings::default();
+        let error = infer_config(
+            &settings,
             &layout,
-            &PersistedState {
-                fingerprint: "x".to_string(),
-                ports: Ports {
-                    infer: 1,
-                    boxes: 2,
-                    khala_read: 3,
-                    khala_write: 4,
-                },
-            },
+            4720,
+            &tokens,
+            core::McpConfig::default(),
+        )
+        .unwrap_err();
+        assert!(error.contains("模型名"), "实际：{error}");
+
+        let mut with_model = settings;
+        with_model.provider.model = "deepseek-chat".to_string();
+        let config = infer_config(
+            &with_model,
+            &layout,
+            4720,
+            &tokens,
+            core::McpConfig::default(),
         )
         .unwrap();
-        let backend = NativeBackend::new(dir.clone());
-        backend.stop().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while pid_alive(pid) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        assert!(!pid_alive(pid), "stop 后进程应已退出");
-        assert!(!layout.run.join("infer.pid").exists());
-        assert!(!layout.state.exists());
+        assert_eq!(config.provider.model, "deepseek-chat");
+        assert_eq!(config.http.token, tokens.infer);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)]
     #[test]
-    fn 服务提前退出时报错带日志尾巴() {
-        let dir = std::env::temp_dir().join(format!("iris-app-exit-{}", std::process::id()));
+    fn khala_的_a2a_与节点套接字指向本机数据目录() {
+        let dir = std::env::temp_dir().join(format!("iris-app-khala-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let layout = Layout::new(&dir);
         layout.prepare().unwrap();
-        std::fs::write(layout.logs.join("infer.log"), "启动失败：模型未配置\n").unwrap();
-        // 一个已经退出的 pid：wait_ready 应立刻发现并报错，不用等满超时。
-        let mut exited = Command::new("true").spawn().expect("启动 true");
-        let pid = exited.id();
-        let _ = exited.wait();
-        write_pid(&layout.run.join("infer.pid"), pid).unwrap();
-        let ports = Ports {
-            infer: 1,
-            boxes: 2,
-            khala_read: 3,
-            khala_write: 4,
-        };
-        let error = wait_ready(&layout, &ports).unwrap_err();
-        assert!(error.contains("立即退出"), "实际：{error}");
-        assert!(error.contains("模型未配置"), "应带日志尾巴：{error}");
+        let config = khala_config(&layout).unwrap();
+        assert_eq!(
+            config.a2a.socket_path(),
+            layout.infer_socket.as_path().to_path_buf()
+        );
+        assert_eq!(config.db_dir(), layout.khala.clone());
+        assert_eq!(config.node_socket_dir(), layout.khala_nodes.clone());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

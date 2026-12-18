@@ -3,33 +3,31 @@
 运行在 Windows 10 及以上、基于 **GPUI Kit 1.0**（`gpui-kit`）的桌面应用，集成
 **infer**（A2A 推理）、**boxes**（沙盒：可管理多个沙箱）与 **khala**（图推理框架）。
 
-与 `irisos/` 的 Linux appliance 平行：Linux 侧用 UDS 与系统服务，桌面端把**同一套二进制
-按本机原生编译**，由应用自己拉起并连接（不在 WSL 里跑）。跨发行版、跨平台的差别只落在
-boxes 的引擎接线上：**容器引擎套接字**（`unix://` / `npipe://` / `ssh://`，Docker
-Desktop 的命名管道或 Linux 的 unix 套接字）或**容器引擎命令行**（`podman`、`docker`、
-`wsl -d <发行版> -u iris podman`）。设置里的「WSL2 工具」是与 boxes 无关的独立小工具：
-在新系统上联网部署 WSL2 + AlmaLinux 10 + podman。
+与 `irisos/` 的 Linux appliance 平行：Linux 侧是多个 systemd 服务，桌面端只有**一个进程、
+一个可执行文件**——infer / boxes / khala 都作为库编进 `iris-app.exe`，在应用自己的 tokio
+运行时里跑（不在 WSL 里跑，也不起子进程）。沙盒用哪种容器引擎由设置里的一个字段决定：
+填命令（`docker`、`podman`、`wsl -d iris-app -u iris podman`）就调命令行，填引擎地址
+（`unix://…`、`npipe://…`）就直连引擎。设置里的「WSL2 工具」是独立小工具：在新系统上
+联网部署 WSL2 + AlmaLinux 10 + podman。
 
 ## 架构
 
 ```text
-本机（Windows 10+ / Linux）
-  iris-app.exe（GPUI Kit 1.0 桌面端：iris-app/）
-    |  本机回环 TCP，全带 Bearer 凭据（端口启动时申请空闲端口）
-    |  infer  /cards、/agents/<id>/jsonrpc、/healthz
-    |  khala  读端点 /mcp、写端点 /mcp
-    |  boxes  多租户 MCP /tenants/<tenant>/mcp + 沙箱管理 /sandboxes
-    v
-  infer / boxes / khala（本机原生进程，`<bin> serve`，配置只走 IRIS_* 环境变量）
-    infer   --HTTP 入口自动注入 boxes 沙箱工具--> boxes --容器引擎--> 租户容器
-    infer   <--A2A 节点推理-- khala
-  容器引擎：套接字（unix:// / npipe://）或命令行（podman / docker / wsl -d ... podman）
+iris-app.exe（GPUI Kit 1.0 桌面端 + 三个库，一个进程）
+  |  进程内回环 TCP，全带进程内 Bearer 凭据（启动时申请空闲端口，凭据不落盘）
+  |  infer  /cards、/agents/<id>/jsonrpc、/healthz
+  |  khala  读端点 /mcp、写端点 /mcp
+  |  boxes  多租户 MCP /tenants/<tenant>/mcp + 沙箱管理 /sandboxes
+  |  本机 Unix 套接字：infer 的 A2A 入口（khala 节点派发用）与 khala 的节点作用域端点
+  v
+infer   --自动注入 boxes 沙箱工具--> boxes --容器引擎--> 租户容器
+infer   <--A2A 节点推理-- khala
+容器引擎：命令（docker / podman / wsl -d ... podman）或引擎地址（unix:// / npipe://）
 ```
 
-后端状态在数据目录的 `backend/` 下：`logs/<服务>.log`、`run/*.pid`、四个
-`*.token` 与 `provider.key`（0600）、`state.json`（端口 + 配置指纹）、沙盒工作目录
-`workspaces/`。配置指纹（模型、接口地址、引擎接线、租户、密钥摘要）没变且端口都在就
-直接复用，不重启。
+后端状态在数据目录的 `backend/` 下：数据库（`infer.db`、`cards.db`、`tasks.db`）、
+`khala/`、`khala-nodes/`、沙盒工作目录 `workspaces/`、`provider.key`（0600）与两个
+Unix 域套接字（`infer.sock`、内部节点端点）。
 
 ## 视图与能力
 
@@ -55,9 +53,9 @@ iris-app/                 # 独立 Cargo 工作区（不进入 root 工作区构
     main.rs               # GPUI 启动，窗口与主题
     app.rs                # 根视图：导航、状态栏、事件轮询、事件分发
     lib.rs                # 模块树
-    settings.rs           # settings.json（不含密钥）：boxes 引擎接线、默认租户、模型、WSL2 工具选项
+    settings.rs           # settings.json（不含密钥）：容器引擎、模型、WSL2 工具选项
     connection.rs         # 连接信息端点与凭据（Debug 脱敏）
-    backend.rs            # 本机原生后端：拉起 infer/boxes/khala、写凭据与 env、等端口、复用或重启
+    backend.rs            # 单进程后端：在应用运行时里起 infer / boxes / khala 三个库、申请端口、内存凭据
     command.rs            # 外部命令执行抽象（经 CommandRunner 注入，测试用假实现）
     wsl.rs                # WSL2 原语：启停/导入发行版、在发行版里跑命令
     wsl_deploy.rs         # WSL2 工具：联网下载 AlmaLinux 10、导入、装 podman、建 iris 用户
@@ -68,7 +66,7 @@ iris-app/                 # 独立 Cargo 工作区（不进入 root 工作区构
     client/               # infer（A2A + /cards）、khala、boxes、MCP 小工具
     ui/                   # 对话/智能体/图谱/沙盒/设置视图与共用 widget
   scripts/
-    build-windows.ps1     # 在 Windows（MSVC + Rust 1.100+）上构建桌面端与三个原生后端
+    build-windows.ps1     # 在 Windows（MSVC + Rust 1.100+）上构建 iris-app.exe
   tests/ui.rs             # 无头 GPUI 界面冒烟测试（开应用壳并切完五个视图）
   dist/                   # 构建产物（不入库）
 ```
@@ -90,9 +88,8 @@ iris-app/                 # 独立 Cargo 工作区（不进入 root 工作区构
 powershell -ExecutionPolicy Bypass -File iris-app/scripts/build-windows.ps1
 ```
 
-产物在 `iris-app/dist/windows/`：`iris-app.exe` 与三个本机原生后端 `infer.exe`、
-`boxes.exe`、`khala.exe`（脚本从仓库根工作区按 `--target x86_64-pc-windows-msvc` 构建；
-三个 crate 尚未完成 Windows 移植时，这一步会给出警告而不拦桌面端构建）。
+产物在 `iris-app/dist/windows/`：只有一个 `iris-app.exe`（infer / boxes / khala 已经
+编进里面）。
 
 GPUI 在 Windows 上自带 Common-Controls 6.0 应用清单（`windows-manifest` 特性），
 因此不需要额外的 manifest 或 `build.rs`。
@@ -106,41 +103,35 @@ libxkbcommon、wayland、X11、vulkan-loader、mesa 等，可参考 GPUI Kit 安
 
 ## 运行与首次连接
 
-1. 把 `iris-app.exe` 与 `infer.exe` / `boxes.exe` / `khala.exe` 放同一目录（或放进
-   `PATH`，或设 `IRIS_APP_BIN_DIR`）。
-2. 准备容器引擎：Docker Desktop（套接字 `npipe:////./pipe/docker_engine`）或某条 WSL
-   发行版里的 podman（命令行 `wsl -d iris-app -u iris podman`）。
-3. 启动 `iris-app.exe`，到「设置 → 沙盒引擎」填引擎接线与默认租户，到「设置 → 模型」
-   填模型名、接口地址与 API key，点「保存并连接」。
-4. 首次连接会：在数据目录 `backend/` 下生成四个随机 token（0600）与 `provider.key`，
-   申请四个空闲回环端口，按 `IRIS_*` 环境变量拉起 infer / boxes / khala，等端口就绪
-   后连上；API key 只写进 0600 的 `provider.key`，不进 `settings.json`、不进命令行参数。
-5. 到「智能体」页（首次连接 infer 会种一张默认卡片 `iris`），或新建卡片；再到「对话」
-   页提问。infer 对外 HTTP 入口在请求没有自带 `iris.mcp` 时会自动注入 boxes 沙箱工具。
+1. 准备容器引擎：Docker Desktop，或某条 WSL 发行版里的 podman。也可以留空（自动找
+   `docker` / `podman`）。
+2. 启动 `iris-app.exe`，到「设置 → 开始使用」填模型名与 API key（引擎留空会自动识别），
+   到「设置 → WSL2 工具」可在没有容器引擎的电脑上装一个，点「保存并开始」。
+3. 首次启动会在数据目录 `backend/` 下建数据库、申请四个回环端口、生成进程内 Bearer
+   凭据，把 infer / boxes / khala 三个库挂到这些端口上；API key 只写进 0600 的
+   `provider.key`，不进 `settings.json`。
+4. 到「智能体」页（首次启动 infer 会种一张默认卡片 `iris`），或新建卡片；再到「对话」
+   页提问。推理请求没自带沙箱工具时，infer 会自动挂上进程内 boxes 的沙箱工具。
 
 数据目录：`%APPDATA%\the-iris\iris-app` 一类平台目录；可用 `IRIS_APP_DATA_DIR`
-覆盖（便携部署与测试）。设置文件、历史会话、后端状态、WSL 发行版安装目录都在其下。
+覆盖（便携部署与测试）。设置文件、历史会话、数据库与沙盒工作目录都在其下。
 
 ## 设置项
 
 | 项 | 说明 |
 | --- | --- |
-| 引擎接线（boxes） | 二选一：`容器引擎套接字`（`unix:///...`、`npipe:////./pipe/docker_engine`、`ssh://user@host[:port]`）或 `容器引擎命令行`（`podman`、`docker`、`wsl -d iris-app -u iris podman`）；由 `backend.rs` 下发给 boxes 的 `IRIS_BOXES__ENGINE_ENDPOINT` / `IRIS_BOXES__ENGINE_CLI` |
-| 默认沙盒租户 | 默认 `iris`；初始租户之外，可在沙盒面板新建/切换/删除多个沙箱 |
+| 容器引擎 | 一个字段：填命令（`docker`、`podman`、`wsl -d iris-app -u iris podman`）或引擎地址（`unix://…`、`npipe://…`），留空自动识别 |
 | 模型 / 接口地址 | infer 默认 provider 的非敏感配置（OpenAI 兼容） |
 | API key | 只写不读；留空保留已有密钥；只写 `provider.key`（0600） |
-| WSL2 工具 | 独立小工具（与 boxes 无关）：目标发行版；联网下载校验 AlmaLinux 10 官方镜像、导入、装 podman、建 `iris` 用户（subuid/subgid）、验证 podman；完成后给出 `wsl -d <发行版> -u iris podman` |
+| WSL2 工具 | 独立小工具：目标发行版；联网下载校验 AlmaLinux 10 官方镜像、导入、装 podman、建 `iris` 用户（subuid/subgid）、验证 podman；完成后给出 `wsl -d <发行版> -u iris podman` |
 | 主题 | 跟随系统 / 亮色 / 暗色；即时生效并保存 |
-| 本机 shell 工具 | 默认关闭；开启后暴露本机 `shell` MCP 端点（随机端口 + 随机路径 + 随机 Bearer 令牌），经 `iris.mcp` 交给 infer |
+| 本机工具 | 默认关闭；开启后允许模型直接操作这台电脑（在本机执行 shell 命令，不经过沙箱） |
 
-### boxes 引擎接线与多沙箱
+### 多沙箱
 
-| 方式 | 作用 | 下发 |
-| --- | --- | --- |
-| 套接字 | boxes 用 bollard 直接说容器引擎的 API（Docker Desktop 命名管道、Linux 的 unix 套接字或 `ssh://` 远端引擎）；Docker 不支持的 `userns=keep-id` 与 SELinux `:Z` 自动省掉 | `IRIS_BOXES__ENGINE_ENDPOINT` |
-| 命令行 | boxes 调 `podman` / `docker` / 带前缀的命令（`wsl -d iris-app -u iris podman`）并解析输出；命令按空白切成程序与固定参数 | `IRIS_BOXES__ENGINE_CLI` |
+多沙箱由进程内 boxes 的回环管理接口驱动；初始沙箱是 `iris`：
 
-多沙箱：`boxes` 对外 HTTP 端点同时提供同 Bearer 凭据保护的管理接口
+`boxes` 对外 HTTP 端点同时提供同 Bearer 凭据保护的管理接口
 `GET/POST /sandboxes`、`DELETE /sandboxes/{tenant}`；桌面端默认开
 `IRIS_BOXES__HTTP__ALLOW_ALL_TENANTS=true`（仍要求 Bearer 凭据）。沙盒面板左侧
 列出所有沙箱（容器运行状态），可新建沙箱（建工作目录与容器并切过去）、切换（工作
@@ -177,13 +168,13 @@ libxkbcommon、wayland、X11、vulkan-loader、mesa 等，可参考 GPUI Kit 安
 - **本机 shell MCP**：默认关闭。开启后只在回环随机端口上监听，每个请求都要求随机
   Bearer 令牌（另有随机路径段）。它会向 infer 暴露当前用户的 shell 执行能力，风险
   高于 boxes 沙箱，只应在信任的本地环境开启。
-- 能连上 infer 任一入口就等同于 `iris-infer` 进程身份（可让模型经请求指定的 MCP
-  出网）；不要把 infer 入口暴露给不受信任的调用方。
+- 能连上 infer 任一入口（回环端口或本机套接字）就等同于 `iris-infer` 进程身份（可让
+  模型经请求指定的 MCP 出网）；入口只绑回环与本机套接字，不要改到对外地址。
 
 ## 测试与门禁
 
 ```sh
-# 库单测（设置/连接/后端 env 与凭据/引擎接线校验/WSL2 工具/会话/模型/工具映射/本机 shell MCP）与无头界面冒烟
+# 库单测（设置/连接/单进程装配/容器引擎字段/WSL2 工具/会话/模型/工具映射/本机 shell MCP）与无头界面冒烟
 cargo test --manifest-path iris-app/Cargo.toml
 # 格式
 cargo fmt --manifest-path iris-app/Cargo.toml --check
@@ -196,8 +187,8 @@ boxes 的引擎套接字/命令行驱动测试）与 iris-app 的 `cargo fmt --c
 
 - **三个后端 crate 还没有 Windows 原生构建**：`infer` / `khala` / `boxes` 目前依赖
   Unix 域套接字、uid 授权与 `openat2` 安全文件操作。桌面端已按「同机原生进程」的形态
-  拉起并连接（Linux 上可以直接跑通），Windows 上需要先把这三个 crate 移植到 Windows
-  （内部链路改回环 TCP + 令牌、boxes 的租户授权与文件安全层按 Windows 语义重做）。
+  仍跑在进程内（Linux 上可以直接跑通），Windows 上需要先把这三个 crate 的 Unix 依赖
+  （域套接字、uid 授权与 `openat2` 安全文件操作）按 Windows 语义重做。
 - Windows 真机上的 GUI 端到端、WSL2 工具联网部署与真实 Docker Desktop / `wsl podman`
   还没跑过；已做的是 Linux 上的编译、单测与无头界面测试，以及三个后端的逻辑单测。
-- 尚未做代码签名、安装程序与自动更新；目前分发是四个 exe。
+- 尚未做代码签名、安装程序与自动更新；目前分发是一个 exe。

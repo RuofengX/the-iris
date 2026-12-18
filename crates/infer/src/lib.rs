@@ -16,6 +16,12 @@
 //! - 两套入口：本机 Unix 套接字免鉴权；配置了 `http.listen` 时另开一个对外
 //!   HTTP 入口，带 Bearer 鉴权、卡片增删改查，并给没自带 `iris.mcp` 的推理请求
 //!   注入 boxes 沙箱工具。
+//! - 嵌入模式（宿主进程在自己的 tokio 运行时里跑 infer，例如 `iris-app`）：
+//!   用 [`config::Config::into_embedded`] 注入内存里的 token 与 boxes MCP 配置
+//!   （不落盘 token 文件、不用 boxes 套接字拼装），[`build`] 照常建服务，然后
+//!   [`InferServer::serve_tcp`]（只提供对外 HTTP，监听器由宿主自己绑）或
+//!   [`InferServer::run_with_shutdown`]（本机 UDS 与可选对外 HTTP 都绑，shutdown
+//!   由宿主给，不装信号处理）。
 //! - 会话与任务都落到 infer 自己的 SQLite：会话上下文在 `IRIS_INFER__DB`，任务
 //!   记录在 `IRIS_INFER__TASKS_DB`（默认与 `cards_db` 同目录的 `tasks.db`），重启
 //!   后同主体仍能查到自己的任务记录。
@@ -42,5 +48,6 @@ pub mod server;
 mod tasks;
 
 pub use cards::{CardError, Registry, build_card};
+pub use config::EmbeddedConfig;
 pub use executor::{AgentRuntime, InferExecutor, Shared};
 pub use server::{ExternalAuth, InferError, InferServer, agents_router, build, external_router};

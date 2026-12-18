@@ -1,10 +1,9 @@
 //! 设置视图：多层菜单（GPUI Kit `Settings`：分组 -> 页面 -> 设置组）。
 //!
-//! 页面：沙盒引擎（boxes 的套接字或命令行 + 默认租户 + 保存并连接）、模型、
-//! WSL2 工具（部署 WSL2 + AlmaLinux + podman，与 boxes 无关的独立小工具）、外观、
-//! 本机工具、关于。字段写入 `SettingsModel`（Entity），保存时组装成 [`Settings`]
-//! 发出事件由 `AppView` 落盘并重连；API key 只以 write-only 输入框传入后端，
-//! 不写进 settings.json。
+//! 六个页面：开始使用（容器引擎 + 模型 + API key + 保存并连接）、WSL2 工具、外观、
+//! 本机工具、关于。页面文案只用人话：不出现「套接字」「租户」「MCP」这类词。
+//! 字段写入 `SettingsModel`（Entity），保存时组装成 [`Settings`] 发出事件由
+//! `AppView` 落盘并重连；API key 只写不读，不写进 settings.json。
 
 use std::path::Path;
 
@@ -29,38 +28,10 @@ use gpui_kit::{
 };
 
 use crate::app::AppView;
-use crate::settings::{BoxesEngine, ProviderConfig, Settings, ThemeChoice, WslDeployConfig};
+use crate::settings::{ContainerEngine, ProviderConfig, Settings, ThemeChoice, WslDeployConfig};
 use crate::ui::widgets;
 use crate::worker::{ConnectionState, DeployReport};
 use crate::wsl_deploy::{self, StepStatus};
-
-/// boxes 引擎的接线方式（界面单选项）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EngineKind {
-    /// 容器引擎套接字（unix:// / npipe:// / ssh://）。
-    Socket,
-    /// 容器引擎命令行（podman / docker / `wsl -d <发行版> -u iris podman`）。
-    Cli,
-}
-
-impl EngineKind {
-    /// 单选项标签（顺序与 index 一致）。
-    pub const LABELS: [&'static str; 2] = ["容器引擎套接字", "容器引擎命令行"];
-
-    fn index(self) -> usize {
-        match self {
-            Self::Socket => 0,
-            Self::Cli => 1,
-        }
-    }
-
-    fn from_index(index: usize) -> Self {
-        match index {
-            0 => Self::Socket,
-            _ => Self::Cli,
-        }
-    }
-}
 
 /// 设置模型发出的事件，由 `AppView` 订阅并执行副作用。
 #[derive(Clone, Debug)]
@@ -72,7 +43,7 @@ pub enum SettingsEvent {
         /// 新的 API key（空为保留已有密钥）。
         api_key: Option<String>,
     },
-    /// 停止并断开本机后端。
+    /// 停止并断开后台服务。
     StopBackend,
     /// 主题切换即时生效并保存。
     ThemeChanged(ThemeChoice),
@@ -124,23 +95,17 @@ pub struct SettingsModel {
     pub settings: Settings,
     /// GPUI Kit `Settings` 的选中页/搜索状态。
     pub panel: Entity<SettingsPanelState>,
-    /// 引擎接线方式。
-    pub engine_kind: EngineKind,
-    /// 引擎套接字端点。
-    pub endpoint: Entity<InputState>,
-    /// 引擎命令行。
-    pub command: Entity<InputState>,
-    /// 默认沙盒租户。
-    pub tenant: Entity<InputState>,
+    /// 容器引擎（命令或地址，留空自动探测）。
+    pub engine: Entity<InputState>,
     /// 模型名。
     pub model: Entity<InputState>,
     /// 接口地址。
     pub base_url: Entity<InputState>,
-    /// API key（write-only）。
+    /// API key（只写不读）。
     pub api_key: Entity<InputState>,
     /// 主题。
     pub theme: ThemeChoice,
-    /// 是否启用本机 shell MCP。
+    /// 是否允许模型在本机执行 shell 命令。
     pub local_shell: bool,
     /// WSL2 工具目标发行版。
     pub deploy_distro: Entity<InputState>,
@@ -148,7 +113,7 @@ pub struct SettingsModel {
     pub deploying: bool,
     /// 向导步骤状态。
     pub deploy_steps: Vec<DeployStepView>,
-    /// 部署结果（装好的发行版与建议填进 boxes 的命令行）。
+    /// 部署结果（装好的发行版与建议填的命令）。
     pub deploy_result: Option<DeployReport>,
     /// 部署错误。
     pub deploy_error: Option<String>,
@@ -177,33 +142,16 @@ impl SettingsModel {
         connection: ConnectionState,
     ) -> Self {
         let panel = cx.new(|cx| SettingsPanelState::new(window, cx));
-        let (engine_kind, endpoint, command) = match &settings.boxes {
-            BoxesEngine::Socket { endpoint } => {
-                (EngineKind::Socket, endpoint.clone(), "docker".to_string())
-            }
-            BoxesEngine::Cli { command } => (
-                EngineKind::Cli,
-                "unix:///var/run/docker.sock".to_string(),
-                command.clone(),
-            ),
-        };
         let input =
             |window: &mut Window, cx: &mut Context<Self>, placeholder: &str, value: &str| {
                 widgets::new_input(window, cx, placeholder, value)
             };
-        let endpoint = input(
+        let engine = input(
             window,
             cx,
-            "unix:///var/run/docker.sock 或 npipe:////./pipe/docker_engine",
-            &endpoint,
+            "留空自动识别；也可以填 docker、podman 或引擎地址",
+            &settings.engine.value,
         );
-        let command = input(
-            window,
-            cx,
-            "podman、docker 或 wsl -d iris-app -u iris podman",
-            &command,
-        );
-        let tenant = input(window, cx, "默认沙盒租户（如 iris）", &settings.tenant);
         let model_input = input(
             window,
             cx,
@@ -220,16 +168,13 @@ impl SettingsModel {
         let deploy_distro = input(
             window,
             cx,
-            "部署到哪条 WSL 发行版（如 iris-app）",
+            "发行版名（默认 iris-app）",
             &settings.wsl_deploy.distro,
         );
         Self {
             settings: settings.clone(),
             panel,
-            engine_kind,
-            endpoint,
-            command,
-            tenant,
+            engine,
             model: model_input,
             base_url,
             api_key,
@@ -258,47 +203,13 @@ impl SettingsModel {
 
     fn collect(&self, cx: &App) -> Result<(Settings, Option<String>), String> {
         let mut settings = self.settings.clone();
-        let boxes = match self.engine_kind {
-            EngineKind::Socket => {
-                let endpoint = widgets::input_value(&self.endpoint, cx).trim().to_string();
-                if endpoint.is_empty() {
-                    return Err(
-                        "引擎套接字不能为空（如 unix:///var/run/docker.sock 或 npipe:////./pipe/docker_engine）"
-                            .to_string(),
-                    );
-                }
-                if !(endpoint.starts_with("unix://")
-                    || endpoint.starts_with("npipe://")
-                    || endpoint.starts_with("ssh://")
-                    || endpoint.starts_with('/'))
-                {
-                    return Err(
-                        "引擎套接字必须是 unix://、npipe://、ssh:// 开头或绝对路径".to_string()
-                    );
-                }
-                BoxesEngine::Socket { endpoint }
-            }
-            EngineKind::Cli => {
-                let command = widgets::input_value(&self.command, cx).trim().to_string();
-                if command.is_empty() {
-                    return Err(
-                        "引擎命令行不能为空（如 podman、docker 或 wsl -d iris-app -u iris podman）"
-                            .to_string(),
-                    );
-                }
-                BoxesEngine::Cli { command }
-            }
+        settings.engine = ContainerEngine {
+            value: widgets::input_value(&self.engine, cx).trim().to_string(),
         };
-        let tenant = widgets::input_value(&self.tenant, cx).trim().to_string();
-        if tenant.is_empty() {
-            return Err("默认沙盒租户不能为空（如 iris）".to_string());
-        }
         settings.provider = ProviderConfig {
             model: widgets::input_value(&self.model, cx).trim().to_string(),
             base_url: widgets::input_value(&self.base_url, cx).trim().to_string(),
         };
-        settings.boxes = boxes;
-        settings.tenant = tenant;
         settings.theme = self.theme;
         settings.local_shell = self.local_shell;
         let deploy_distro = {
@@ -346,8 +257,6 @@ impl SettingsModel {
         if self.deploying {
             return;
         }
-        // WSL2 工具只看自己的一个字段：不要求沙盒引擎已经填对（它跟 boxes 无关，
-        // 部署期间用户可以继续改 boxes 的设置）。
         let distro = widgets::input_value(&self.deploy_distro, cx)
             .trim()
             .to_string();
@@ -386,7 +295,7 @@ impl SettingsModel {
         cx.notify();
     }
 
-    /// 部署结束：成功时记下可用的引擎命令行，失败时记下错误。
+    /// 部署结束：成功时记下可用的命令，失败时记下错误。
     pub fn on_deploy_finished(
         &mut self,
         result: Result<DeployReport, String>,
@@ -442,70 +351,18 @@ fn input_item(
     }
 }
 
-fn engine_group(model: Entity<SettingsModel>, kind: EngineKind) -> SettingGroup {
-    let radio_model = model.clone();
-    let group = SettingGroup::new()
-        .title("沙盒引擎（boxes）")
-        .item(
-            SettingItem::new(
-                "引擎接线方式",
-                SettingField::<SharedString>::render(move |_, _, cx| {
-                    let current = radio_model.read(cx).engine_kind.index();
-                    let entity = radio_model.clone();
-                    RadioGroup::horizontal("settings-engine-radio")
-                        .children(EngineKind::LABELS)
-                        .selected_index(Some(current))
-                        .on_change(move |index, _, cx| {
-                            let kind = EngineKind::from_index(*index);
-                            entity.update(cx, |model, cx| {
-                                model.engine_kind = kind;
-                                cx.notify();
-                            });
-                        })
-                }),
-            )
-            .id("engine-kind")
-            .description(
-                "套接字：直接连容器引擎的 API（Docker Desktop 的命名管道或 Linux 的 unix://）；命令行：调 podman / docker，可以是带前缀的命令（如 wsl -d iris-app -u iris podman）。",
-            ),
-        )
-        .item(input_item(
-            model.clone(),
-            "field-tenant",
-            "默认沙盒租户",
-            Some("初始沙箱的租户 id；其余沙箱在沙盒面板里新建、切换、删除"),
-            |model| model.tenant.clone(),
-        ));
-    match kind {
-        EngineKind::Socket => group.item(input_item(
-            model,
-            "field-engine-endpoint",
-            "引擎套接字",
-            Some("unix:///var/run/docker.sock、npipe:////./pipe/docker_engine 或 ssh://user@host[:port]"),
-            |model| model.endpoint.clone(),
-        )),
-        EngineKind::Cli => group.item(input_item(
-            model,
-            "field-engine-command",
-            "引擎命令行",
-            Some("podman、docker 或 wsl -d iris-app -u iris podman；命令按空白切成程序与固定参数"),
-            |model| model.command.clone(),
-        )),
-    }
-}
-
 fn connection_label(state: &ConnectionState) -> &'static str {
     match state {
-        ConnectionState::Connecting => "正在连接…",
-        ConnectionState::Ready => "已连接",
-        ConnectionState::Disconnected => "未连接",
-        ConnectionState::Error(_) => "连接失败",
+        ConnectionState::Connecting => "正在启动…",
+        ConnectionState::Ready => "运行中",
+        ConnectionState::Disconnected => "已停止",
+        ConnectionState::Error(_) => "启动失败",
     }
 }
 
-fn save_group(model: Entity<SettingsModel>) -> SettingGroup {
+fn status_group(model: Entity<SettingsModel>) -> SettingGroup {
     SettingGroup::new()
-        .title("本机后端")
+        .title("运行状态")
         .item(SettingItem::render(move |_, _, cx| {
             let state = model.read(cx).connection.clone();
             let error = model.read(cx).save_error.clone();
@@ -529,7 +386,7 @@ fn save_group(model: Entity<SettingsModel>) -> SettingGroup {
                             Button::new("settings-save-connect")
                                 .primary()
                                 .icon(Icon::new(IconName::Check))
-                                .label("保存并连接")
+                                .label("保存并开始")
                                 .on_click(move |_, window, cx| {
                                     save_entity
                                         .update(cx, |model, cx| model.save_and_connect(window, cx));
@@ -538,58 +395,66 @@ fn save_group(model: Entity<SettingsModel>) -> SettingGroup {
                         .child(
                             Button::new("settings-stop-backend")
                                 .outline()
-                                .label("停止本机后端")
+                                .label("停止")
                                 .on_click(move |_, _, cx| {
                                     stop_entity.update(cx, |model, cx| model.stop_backend(cx));
                                 }),
                         ),
                 )
-                .child(widgets::hint(
-                    "保存后立即拉起本机 infer / boxes / khala 并重连；API key 只写进数据目录下的密钥文件，不进 settings.json。",
-                    cx,
-                ))
         }))
+}
+
+fn engine_group(model: Entity<SettingsModel>) -> SettingGroup {
+    SettingGroup::new()
+        .title("智能体运行在哪")
+        .item(input_item(
+            model,
+            "field-engine",
+            "容器引擎",
+            Some("留空会自动找你电脑上的 Docker 或 Podman；也可以用 WSL2 工具装好后填 wsl -d iris-app -u iris podman，或填引擎地址（unix://…、npipe://…）"),
+            |model| model.engine.clone(),
+        ))
 }
 
 fn model_group(model: Entity<SettingsModel>) -> SettingGroup {
     SettingGroup::new()
-        .title("模型提供方（infer）")
+        .title("模型")
         .item(input_item(
             model.clone(),
             "field-model",
-            "模型",
-            Some("默认 provider 的模型名，如 gpt-4o-mini"),
+            "模型名",
+            Some("比如 gpt-4o-mini、deepseek-chat"),
             |model| model.model.clone(),
         ))
         .item(input_item(
             model.clone(),
             "field-base-url",
             "接口地址",
-            Some("OpenAI 兼容，填到 /v1；空用官方地址"),
+            Some("OpenAI 兼容的地址，填到 /v1 为止；留空用官方地址"),
             |model| model.base_url.clone(),
         ))
         .item(input_item(
             model,
             "field-api-key",
             "API key",
-            Some("只写不读，不显示已保存的值；写进本机密钥文件，不进 settings.json"),
+            Some("只写不读：保存后不再显示；留空就是沿用上次填的"),
             |model| model.api_key.clone(),
         ))
 }
 
 fn deploy_group(model: Entity<SettingsModel>) -> SettingGroup {
-    SettingGroup::new().title("工具选项").item(input_item(
+    SettingGroup::new().title("装到哪").item(input_item(
         model,
         "field-deploy-distro",
-        "部署到哪条 WSL 发行版",
-        Some("默认 iris-app；已存在则复用，缺失则从 AlmaLinux 官方镜像导入"),
+        "WSL 发行版名",
+        Some("默认 iris-app；已经有同名发行版会直接用它"),
         |model| model.deploy_distro.clone(),
     ))
 }
 
 fn deploy_steps_group(model: Entity<SettingsModel>) -> SettingGroup {
     SettingGroup::new()
-        .title("部署步骤")
+        .title("安装进度")
         .item(SettingItem::render(move |_, _, cx| {
             let model_ref = model.read(cx);
             let deploying = model_ref.deploying;
@@ -641,8 +506,8 @@ fn deploy_steps_group(model: Entity<SettingsModel>) -> SettingGroup {
                 .when_some(result, |this, report| {
                     this.child(
                         Label::new(format!(
-                            "{} 已就绪。把 boxes 引擎设为「容器引擎命令行」，填成「{}」，再保存并连接。",
-                            report.distro, report.boxes_cli
+                            "装好了。回「开始使用」，在「容器引擎」里填「{}」，再点「保存并开始」。",
+                            report.boxes_cli
                         ))
                         .text_size(px(13.0))
                         .text_color(colors.foreground),
@@ -652,7 +517,7 @@ fn deploy_steps_group(model: Entity<SettingsModel>) -> SettingGroup {
                     Button::new("deploy-wsl2")
                         .primary()
                         .icon(Icon::new(IconName::Play))
-                        .label(if deploying { "正在部署…" } else { "开始部署" })
+                        .label(if deploying { "正在安装…" } else { "开始安装" })
                         .loading(deploying)
                         .disabled(deploying)
                         .on_click(move |_, _, cx| {
@@ -660,7 +525,7 @@ fn deploy_steps_group(model: Entity<SettingsModel>) -> SettingGroup {
                         }),
                 )
                 .child(widgets::hint(
-                    "联网部署：下载并校验 AlmaLinux 10 官方 WSL 镜像 → 导入发行版 → 安装 podman → 创建 iris 用户（rootless podman 需要 subuid/subgid）→ 验证 podman。不改动当前设置；启用 WSL2 需要管理员权限，必要时重启 Windows 后重试。",
+                    "需要联网；启用 WSL2 要管理员权限，可能要重启电脑后再点一次。",
                     cx,
                 ))
         }))
@@ -687,14 +552,14 @@ fn appearance_group(model: Entity<SettingsModel>) -> SettingGroup {
             }),
         )
         .id("theme")
-        .description("主题切换即时生效并保存"),
+        .description("切换后立即生效"),
     )
 }
 
 fn tools_group(model: Entity<SettingsModel>) -> SettingGroup {
     SettingGroup::new().title("本机工具").item(
         SettingItem::new(
-            "本机 shell MCP",
+            "允许模型直接操作这台电脑",
             SettingField::switch(
                 {
                     let model = model.clone();
@@ -712,13 +577,13 @@ fn tools_group(model: Entity<SettingsModel>) -> SettingGroup {
             ),
         )
         .id("local-shell")
-        .description("允许模型在本机执行 shell 命令；高风险，默认关闭。"),
+        .description("打开后，模型可以在你的电脑上执行命令（不经过沙盒）。风险很高，默认关闭。"),
     )
 }
 
 fn about_group(model: Entity<SettingsModel>) -> SettingGroup {
     SettingGroup::new()
-        .title("当前状态")
+        .title("关于")
         .item(SettingItem::render(move |_, _, cx| {
             let model_ref = model.read(cx);
             let state = model_ref.connection.clone();
@@ -758,25 +623,18 @@ pub(crate) fn render(
     cx: &mut Context<AppView>,
 ) -> AnyElement {
     let model = view.settings_ui.clone();
-    let (engine_kind, panel) = {
-        let model_ref = model.read(cx);
-        (model_ref.engine_kind, model_ref.panel.clone())
-    };
-    let backend_page = SettingPage::new("沙盒引擎")
-        .icon(Icon::new(IconName::Settings))
-        .description("boxes 怎么连接容器引擎：套接字或命令行。")
-        .group(engine_group(model.clone(), engine_kind))
-        .group(save_group(model.clone()));
+    let panel = model.read(cx).panel.clone();
 
-    let model_page = SettingPage::new("模型")
+    let start_page = SettingPage::new("开始使用")
         .icon(Icon::new(IconName::Settings))
-        .description("默认模型提供方的模型与接口地址；API key 只写不读。")
+        .description("填好模型和 API key 就能开始对话；容器引擎留空会自动识别。")
         .group(model_group(model.clone()))
-        .group(save_group(model.clone()));
+        .group(engine_group(model.clone()))
+        .group(status_group(model.clone()));
 
     let deploy_page = SettingPage::new("WSL2 工具")
         .icon(Icon::new(IconName::Play))
-        .description("在新系统里联网部署 WSL2 + AlmaLinux 10 + podman；装好后在「沙盒引擎」里把引擎命令行填成 wsl -d <发行版> -u iris podman。")
+        .description("电脑上没有容器引擎时，用它联网装一个（WSL2 + AlmaLinux + podman）。")
         .group(deploy_group(model.clone()))
         .group(deploy_steps_group(model.clone()));
 
@@ -788,7 +646,7 @@ pub(crate) fn render(
     let tools_page = SettingPage::new("本机工具")
         .icon(Icon::new(IconName::Settings))
         .group(tools_group(model.clone()))
-        .group(save_group(model.clone()));
+        .group(status_group(model.clone()));
 
     let about_page = SettingPage::new("关于")
         .icon(Icon::new(IconName::Settings))
@@ -803,11 +661,7 @@ pub(crate) fn render(
                 .state(&panel)
                 .sidebar_width(px(230.0))
                 .with_group_variant(GroupBoxVariant::Outline)
-                .section(
-                    SettingSection::new("后端")
-                        .page(backend_page)
-                        .page(model_page),
-                )
+                .section(SettingSection::new("基本").page(start_page))
                 .section(SettingSection::new("工具").page(deploy_page))
                 .section(
                     SettingSection::new("应用")
