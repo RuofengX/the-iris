@@ -89,11 +89,10 @@ impl KhalaClient {
     /// 执行一个图操作（读工具走读端点，写工具走写端点）。
     pub async fn exec(&self, op: &KhalaOp) -> Result<Value, String> {
         let (tool, args) = op.tool_call()?;
-        let server = match op {
-            KhalaOp::SearchExperiences { .. }
-            | KhalaOp::ListMethods
-            | KhalaOp::GetMethod { .. } => self.read.as_ref(),
-            _ => self.writer()?.as_ref(),
+        let server = if op.is_read() {
+            self.read.as_ref()
+        } else {
+            self.writer()?.as_ref()
         };
         mcp::call_json(server, tool, args).await
     }

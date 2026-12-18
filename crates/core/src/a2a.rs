@@ -46,7 +46,8 @@ use std::time::Duration;
 
 use ::a2a::{
     A2AError, AgentCard, Artifact, CancelTaskRequest, GetTaskRequest, Message, Part, PartContent,
-    SendMessageConfiguration, SendMessageRequest, SendMessageResponse, StreamResponse, TaskState,
+    SendMessageConfiguration, SendMessageRequest, SendMessageResponse, StreamResponse,
+    TaskArtifactUpdateEvent, TaskState, TaskStatus,
 };
 use a2a_client::agent_card::AgentCardResolver;
 use a2a_client::auth::AuthInterceptor;
@@ -521,6 +522,170 @@ fn event_task_id(event: &StreamResponse) -> Option<String> {
 /// 是否已经到了可以给调用方回话的状态：终态，或需要调用方输入/鉴权。
 fn task_settled(state: &TaskState) -> bool {
     state.is_terminal() || matches!(state, TaskState::InputRequired | TaskState::AuthRequired)
+}
+
+/// 流式界面更新：把 A2A 事件折成界面可显示的增量。
+///
+/// 规则（irish 与 iris-app 共用一份）：
+/// - 流式路径不重算整段：服务端分片本身就是增量，直接发新增部分；
+/// - 非流式路径与收尾时用 [`Assembly`] 给出整段，再与已发内容对比，延伸只发
+///   差额，否则整段替换；
+/// - 思考走 `reasoning` artifact，与回答分开。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Update {
+    /// 回答文本的新增片段（追加）。
+    Text(String),
+    /// 用整段文本替掉当前显示的内容。
+    Replace(String),
+    /// 思考文本的新增片段（追加）。
+    Reasoning(String),
+    /// 用整段文字替掉当前思考内容。
+    ReplaceReasoning(String),
+    /// 服务端正在干活的状态说明。
+    Progress(String),
+}
+
+/// 事件折叠器：吃进 [`StreamResponse`]，产出 [`Update`]。
+pub struct Emitter<'a, F> {
+    on: &'a mut F,
+    /// 卡片支持流式：内容来自增量事件。
+    streaming: bool,
+    assembly: Assembly,
+    /// 已经发出去的回答文本。
+    emitted: String,
+    /// 已经发出去的思考文本。
+    emitted_reasoning: String,
+}
+
+impl<'a, F> Emitter<'a, F>
+where
+    F: FnMut(Update),
+{
+    /// `streaming` 为真时按流式分片发增量；`on` 收起每次更新。
+    pub fn new(streaming: bool, on: &'a mut F) -> Self {
+        Self {
+            on,
+            streaming,
+            assembly: Assembly::default(),
+            emitted: String::new(),
+            emitted_reasoning: String::new(),
+        }
+    }
+
+    /// 吃进一个流事件，把能显示的增量发出去。
+    pub fn apply(&mut self, event: &StreamResponse) {
+        match event {
+            StreamResponse::Task(task) => {
+                self.progress(&task.status);
+                // 流式路径的内容来自增量事件：任务快照只是服务端当前状态，可能
+                // 带上一轮的旧 artifact；非流式路径轮询到的任务才是内容来源。
+                if self.streaming {
+                    return;
+                }
+            }
+            StreamResponse::StatusUpdate(update) => {
+                self.progress(&update.status);
+                if self.streaming {
+                    return;
+                }
+            }
+            StreamResponse::ArtifactUpdate(update) if self.streaming => {
+                self.chunk(update);
+                return;
+            }
+            _ => {}
+        }
+        self.assembly.apply(event);
+        self.emit();
+    }
+
+    /// 收尾对齐：最终结果比流里发出去的多一截时补发差额。
+    pub fn finish(&mut self, reply: &Reply) {
+        self.set_text(reply.text());
+        self.set_reasoning(reply.reasoning.clone());
+    }
+
+    /// 工作态的消息当进度；其它状态的消息进最终文本。
+    fn progress(&mut self, status: &TaskStatus) {
+        if !matches!(status.state, TaskState::Working | TaskState::Submitted) {
+            return;
+        }
+        let Some(message) = &status.message else {
+            return;
+        };
+        let text = parts_text(&message.parts);
+        if !text.trim().is_empty() {
+            (self.on)(Update::Progress(text));
+        }
+    }
+
+    /// 流式路径的一片 artifact：思考进思考通道，其余进回答。
+    fn chunk(&mut self, update: &TaskArtifactUpdateEvent) {
+        let text = parts_text(&update.artifact.parts);
+        if text.is_empty() {
+            return;
+        }
+        let append = update.append.unwrap_or(false);
+        if update.artifact.artifact_id == ARTIFACT_REASONING {
+            if append {
+                self.add_reasoning(&text);
+            } else {
+                self.set_reasoning(text);
+            }
+        } else if append {
+            self.add_text(&text);
+        } else {
+            self.set_text(text);
+        }
+    }
+
+    fn emit(&mut self) {
+        let reply = self.assembly.current();
+        self.set_text(reply.text());
+        self.set_reasoning(reply.reasoning);
+    }
+
+    fn add_text(&mut self, delta: &str) {
+        (self.on)(Update::Text(delta.to_string()));
+        self.emitted.push_str(delta);
+    }
+
+    fn set_text(&mut self, text: String) {
+        if text == self.emitted {
+            return;
+        }
+        match text.strip_prefix(self.emitted.as_str()) {
+            Some(suffix) => {
+                let suffix = suffix.to_string();
+                if !suffix.is_empty() {
+                    (self.on)(Update::Text(suffix));
+                }
+            }
+            None => (self.on)(Update::Replace(text.clone())),
+        }
+        self.emitted = text;
+    }
+
+    fn add_reasoning(&mut self, delta: &str) {
+        (self.on)(Update::Reasoning(delta.to_string()));
+        self.emitted_reasoning.push_str(delta);
+    }
+
+    fn set_reasoning(&mut self, text: String) {
+        if text == self.emitted_reasoning {
+            return;
+        }
+        match text.strip_prefix(self.emitted_reasoning.as_str()) {
+            Some(suffix) => {
+                let suffix = suffix.to_string();
+                if !suffix.is_empty() {
+                    (self.on)(Update::Reasoning(suffix));
+                }
+            }
+            None => (self.on)(Update::ReplaceReasoning(text.clone())),
+        }
+        self.emitted_reasoning = text;
+    }
 }
 
 /// 把流式事件与轮询到的任务累积成回答。

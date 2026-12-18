@@ -9,6 +9,7 @@ pub mod backend;
 pub mod client;
 pub mod connection;
 pub mod format;
+pub mod local_shell;
 pub mod model;
 pub mod session;
 pub mod settings;

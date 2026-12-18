@@ -20,7 +20,7 @@ digest）的 docker-archive 烘到 `/usr/share/iris/boxes/sandbox-image.tar`，
 
 完整的构建/安装步骤、A2A 接线与 boxes 租户授权、改配置（systemd 单元）、密钥注入与轮换、升级回滚、验收检查清单、与各服务的对接约定与已知风险，见 [`irisos/README.md`](../../irisos/README.md)。
 
-决策与风险背景见 [`docs/research/overview.md`](../research/overview.md) 与 [`docs/research/irisos.md`](../research/irisos.md)。
+决策与风险背景见 [`docs/research/overview.md`](../research/overview.md)。
 
 当前状态：
 

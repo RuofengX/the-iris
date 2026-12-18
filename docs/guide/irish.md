@@ -185,5 +185,5 @@ irisOS 里 `iris` 与 `root` 的登录 shell 都是 `/usr/bin/irish`，break-gla
 
 1. `docs/plan/final-state.md` 第 87 行写「`?` 切换模式」，当前 `route.rs` 没有该功能；`irisos/README.md` 的 `irish` 一节也明确写「没有模式切换开关」，两处文档互相矛盾。
 2. `docs/design/config.md` 第 133-152 行的 irish 变量表与行为描述与代码一致；其中「回退目录 `$XDG_RUNTIME_DIR/iris` 或临时目录收紧为 `0700` / `0600`」对应 `host_mcp.rs:120-139`，确认无误。
-3. `docs/research/irish.md` 是调研报告（记录旧形态），不代表当前实现；当前实现以 `crates/irish` 与本文为准。
+3. 历史调研文档已删除（决策摘要见 `docs/research/overview.md`）；当前实现以 `crates/irish` 与本文为准。
 4. `docs/plan/final-state.md` 第 124-128 行仍把 irish 交互循环自动化与「当前 irish 会话登记为 infer 卡片动态工具」列为还差；交互循环自动化已在 `crates/irish/src/interactive.rs` 补齐（本文第 8 节），「会话即工具」按每请求 `iris.mcp` 的现有语义落地（本文 5.3 节）。本次改动范围限制在 `crates/irish` 与 `docs/guide/irish.md`，未修改 `final-state.md`。

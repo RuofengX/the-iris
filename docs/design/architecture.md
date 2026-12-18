@@ -363,7 +363,6 @@ flowchart TB
 | [`docs/plan/khala.md`](../plan/khala.md) | 多图守护进程与 MCP 接口计划（早期草案） |
 | [`docs/audit/current-version.md`](../audit/current-version.md) | 当前版本审计与修复记录 |
 | [`docs/audit/tui-interleave.md`](../audit/tui-interleave.md) | TUI 输出穿插审计 |
-| [`docs/audit/wheel-audit.md`](../audit/wheel-audit.md) | 构建产物与依赖审计 |
 | [`docs/design/khala-concepts.md`](khala-concepts.md) | 从同名 khala 项目合并的概念（共享经验库） |
 | [`docs/research/overview.md`](../research/overview.md) | 决策记录总览，含 2026-12-15 的关键决定 |
 | [`irisos/README.md`](../../irisos/README.md) | 镜像打包、首次启动 provisioning、跨 UID 通道、密钥注入与轮换、验收清单 |

@@ -1,10 +1,17 @@
-//! 会话持久化：rig-memory 的会话日志，落在 rig-sqlite 的 SQLite 库上。
+//! 会话持久化：rig-memory 的会话日志，落在 rig-sqlite 的 SQLite 库或 rig-memory 的
+//! 文件目录（[`rig_memory::DirStore`]）上。
 //!
 //! 会话格式、并发校验与增量保存都用 `rig-memory` + `rig-sqlite` 的官方实现，
 //! 本模块只做三件不属于上游协议的事：
-//! - 把数据库路径或连接包装成 [`SessionStore`]，每个模块各自持有自己的库；
+//! - 把数据库路径、连接或目录包装成 [`SessionStore`]，每个模块各自持有自己的库；
 //! - 把 [`Context`] 的消息列表与 rig 的 [`Conversation`] 互转；
 //! - 在覆盖保存时用官方的 `set_entries` 生成变更，不另造会话格式。
+//!
+//! 两种存储后端：
+//! - SQLite（`store` feature）：`rig-sqlite::SqliteSessionStore` + `tokio-rusqlite`，
+//!   服务端默认用这个；
+//! - 纯文件目录（`store-dir` feature）：`rig_memory::DirStore`，只有标准库（文件锁与
+//!   原子重命名都是 `std::fs`），没有 SQLite 的 C 依赖，Windows 上可用。
 //!
 //! 内存 [`Context`] 仍可用于测试或临时运行，不碰数据库。
 //!
@@ -12,18 +19,23 @@
 //!
 //! 新会话库的父目录按 0700 创建（已存在的目录不改）；新建的库文件创建后收紧到
 //! 0600（已存在的文件不改）。权限位仍受进程 umask 再收紧，但结果不会依赖宽松的
-//! umask 才不过宽；会话历史不对外共享。
+//! umask 才不过宽；会话历史不对外共享。Windows 没有 POSIX 权限位，目录按系统默认
+//! ACL 创建。
 
 use std::io;
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::DirBuilderExt;
+#[cfg(feature = "store")]
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use rig_core::completion::Message;
 use rig_core::conversation::{Author, Conversation, Entry};
 use rig_memory::{SessionError, load_async, save_async};
+#[cfg(feature = "store")]
 use rig_sqlite::SqliteSessionStore;
 use thiserror::Error;
+#[cfg(feature = "store")]
 use tokio_rusqlite::Connection;
 
 use crate::context::Context;
@@ -40,17 +52,47 @@ pub enum StoreError {
     Session(#[from] SessionError),
 }
 
-/// 按会话名保存和读取 [`Context`] 的 SQLite 会话存储。
+/// 按会话名保存和读取 [`Context`] 的会话存储。
 ///
-/// 底层是 `rig-sqlite` 的 `SqliteSessionStore`（实现 `rig_memory::AsyncStore`）
-/// 与 `rig_memory::load_async` / `save_async`。一个数据库可装多个会话名，
-/// 每个会话名对应一条 rig-memory 日志；同时保存多个会话名互不影响。
+/// 底层是 `rig-sqlite` 的 `SqliteSessionStore`（`store` feature）或
+/// `rig_memory::DirStore`（`store-dir` feature，纯文件、无 SQLite 依赖），两者都实现
+/// `rig_memory::AsyncStore`，读写共用 `load_async` / `save_async`。一个库
+/// （数据库或目录）可装多个会话名，每个会话名对应一条 rig-memory 日志；同时保存
+/// 多个会话名互不影响。
 ///
 /// 存储只接收调用方给的路径或连接，不硬编码共享数据库。调用方（infer、irish 等）
 /// 各自打开自己的库。
 #[derive(Clone)]
 pub struct SessionStore {
-    inner: SqliteSessionStore,
+    inner: Inner,
+}
+
+#[derive(Clone)]
+enum Inner {
+    #[cfg(feature = "store")]
+    Sqlite(SqliteSessionStore),
+    #[cfg(feature = "store-dir")]
+    Dir(rig_memory::DirStore),
+}
+
+impl Inner {
+    async fn load(&self, name: &str) -> Result<Conversation, SessionError> {
+        match self {
+            #[cfg(feature = "store")]
+            Inner::Sqlite(inner) => load_async(inner, name).await,
+            #[cfg(feature = "store-dir")]
+            Inner::Dir(inner) => load_async(inner, name).await,
+        }
+    }
+
+    async fn save(&self, name: &str, conversation: &mut Conversation) -> Result<(), SessionError> {
+        match self {
+            #[cfg(feature = "store")]
+            Inner::Sqlite(inner) => save_async(inner, name, conversation).await,
+            #[cfg(feature = "store-dir")]
+            Inner::Dir(inner) => save_async(inner, name, conversation).await,
+        }
+    }
 }
 
 impl SessionStore {
@@ -58,28 +100,10 @@ impl SessionStore {
     ///
     /// 新建的目录为 0700、新建的库文件收紧到 0600（均受 umask 再收紧）；
     /// 已存在的目录与文件不改。
+    #[cfg(feature = "store")]
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref().to_path_buf();
-        if let Some(parent) = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            let parent = parent.to_path_buf();
-            tokio::task::spawn_blocking(move || {
-                #[cfg(unix)]
-                {
-                    let mut builder = std::fs::DirBuilder::new();
-                    builder.recursive(true).mode(0o700);
-                    builder.create(&parent).map_err(StoreError::Open)
-                }
-                #[cfg(not(unix))]
-                {
-                    std::fs::create_dir_all(&parent).map_err(StoreError::Open)
-                }
-            })
-            .await
-            .map_err(|error| StoreError::Open(io::Error::other(error)))??;
-        }
+        ensure_private_parent(&path).await?;
         let existed = tokio::fs::try_exists(&path).await.unwrap_or(false);
         let conn = Connection::open(&path)
             .await
@@ -95,17 +119,37 @@ impl SessionStore {
         Self::from_connection(conn).await
     }
 
+    /// 打开（或创建）指定目录的纯文件会话存储（`rig_memory::DirStore`）。
+    ///
+    /// 日志写成 `logs/<会话名>.jsonl`，附件在 `files/`；并发锁与原子写用的是
+    /// rig-memory 的官方实现（`std::fs::File::lock` 与重命名），不需要 SQLite 或 C
+    /// 编译器。新目录按 0700 创建（Unix；已存在的目录不改）。
+    #[cfg(feature = "store-dir")]
+    pub fn open_dir(dir: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let dir = dir.as_ref().to_path_buf();
+        if !dir.as_os_str().is_empty() {
+            create_private_dir(&dir).map_err(StoreError::Open)?;
+        }
+        let inner = rig_memory::DirStore::open(&dir)?;
+        Ok(Self {
+            inner: Inner::Dir(inner),
+        })
+    }
+
     /// 接管一条已经打开的 `tokio-rusqlite` 连接。
+    #[cfg(feature = "store")]
     pub async fn from_connection(conn: Connection) -> Result<Self, StoreError> {
         let inner = SqliteSessionStore::open(conn)
             .await
             .map_err(StoreError::Open)?;
-        Ok(Self { inner })
+        Ok(Self {
+            inner: Inner::Sqlite(inner),
+        })
     }
 
     /// 按会话名读回上下文。会话不存在时返回空上下文。
     pub async fn load(&self, name: &str) -> Result<Context, StoreError> {
-        let conversation = load_async(&self.inner, name).await?;
+        let conversation = self.inner.load(name).await?;
         let messages: Vec<Message> = conversation
             .messages()
             .iter()
@@ -122,7 +166,7 @@ impl SessionStore {
     /// 日志长度校验拒绝，不会静默覆盖另一个写入者。
     pub async fn save(&self, name: &str, context: &Context) -> Result<(), StoreError> {
         let desired = context.messages();
-        let mut stored = load_async(&self.inner, name).await?;
+        let mut stored = self.inner.load(name).await?;
         if same_messages(&stored, desired) {
             return Ok(());
         }
@@ -130,7 +174,7 @@ impl SessionStore {
         // 空日志（新会话）可以直接用官方 from_messages 整段保存。
         if stored.messages().is_empty() {
             let mut conversation = Conversation::from_messages(desired.iter().cloned());
-            save_async(&self.inner, name, &mut conversation).await?;
+            self.inner.save(name, &mut conversation).await?;
             return Ok(());
         }
 
@@ -159,7 +203,7 @@ impl SessionStore {
             }
             stored.set_entries(entries, Author::plugin("core"));
         }
-        save_async(&self.inner, name, &mut stored).await?;
+        self.inner.save(name, &mut stored).await?;
         Ok(())
     }
 }
@@ -174,7 +218,38 @@ fn same_messages(stored: &Conversation, desired: &[Message]) -> bool {
             .all(|(left, right)| left.as_ref() == right)
 }
 
-#[cfg(test)]
+/// 建父目录：Unix 上新建目录为 0700，Windows 按默认 ACL。
+#[cfg(feature = "store")]
+async fn ensure_private_parent(path: &Path) -> Result<(), StoreError> {
+    let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    else {
+        return Ok(());
+    };
+    let parent = parent.to_path_buf();
+    tokio::task::spawn_blocking(move || create_private_dir(&parent))
+        .await
+        .map_err(|error| StoreError::Open(io::Error::other(error)))?
+        .map_err(StoreError::Open)
+}
+
+/// 建目录（已存在不报错）；Unix 上新建目录收紧到 0700。
+#[cfg(any(feature = "store", feature = "store-dir"))]
+fn create_private_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+    }
+}
+
+#[cfg(all(test, feature = "store"))]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -358,6 +433,7 @@ mod tests {
 
     /// 两个写入者先后基于同一份旧读取保存：后写的一方被 rig-memory 拒绝，
     /// 不静默覆盖先写的。
+    #[cfg(feature = "store")]
     #[tokio::test]
     async fn 并发写冲突报_changed() {
         let path = temp_db("conflict");
@@ -369,16 +445,14 @@ mod tests {
         left.save("chat", &base).await.unwrap();
 
         // 另一个写入者读到同一份日志后，这边先追加一条。
-        let mut stale = load_async(&right.inner, "chat").await.unwrap();
+        let mut stale = right.inner.load("chat").await.unwrap();
         let mut fresh = base.clone();
         fresh.push(Message::assistant("二")).await;
         left.save("chat", &fresh).await.unwrap();
 
         // 基于旧读取的保存被拒绝。
         stale.extend([Message::user("别处的三")]);
-        let error = save_async(&right.inner, "chat", &mut stale)
-            .await
-            .unwrap_err();
+        let error = right.inner.save("chat", &mut stale).await.unwrap_err();
         assert!(
             matches!(error, SessionError::Changed { ref log } if log == "chat"),
             "实际: {error:?}"
@@ -390,12 +464,10 @@ mod tests {
         );
 
         // 两个写入者都从空日志开始：后写的一方也报冲突。
-        let mut newcomer = load_async(&right.inner, "fresh").await.unwrap();
+        let mut newcomer = right.inner.load("fresh").await.unwrap();
         left.save("fresh", &base).await.unwrap();
         newcomer.extend([Message::user("另一个人")]);
-        let error = save_async(&right.inner, "fresh", &mut newcomer)
-            .await
-            .unwrap_err();
+        let error = right.inner.save("fresh", &mut newcomer).await.unwrap_err();
         assert!(
             matches!(error, SessionError::Changed { ref log } if log == "fresh"),
             "实际: {error:?}"
@@ -428,5 +500,44 @@ mod tests {
         store.save("chat", &context).await.unwrap();
         assert_eq!(store.load("chat").await.unwrap(), context);
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(all(test, feature = "store-dir"))]
+mod dir_tests {
+    use super::*;
+    use rig_core::completion::Message;
+
+    /// 纯文件目录存储（rig-memory 的 DirStore）：读写、覆盖与重启后重开一致。
+    #[cfg(feature = "store-dir")]
+    #[tokio::test]
+    async fn 目录存储读写与重开一致() {
+        let dir = std::env::temp_dir().join(format!(
+            "the-iris-store-dir-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = SessionStore::open_dir(&dir).unwrap();
+        assert!(store.load("chat").await.unwrap().is_empty());
+
+        let first = Context::from_messages([
+            Message::system("规则"),
+            Message::user("你好"),
+            Message::assistant("你好。"),
+        ])
+        .await;
+        store.save("chat", &first).await.unwrap();
+        assert_eq!(store.load("chat").await.unwrap(), first);
+
+        let mut appended = first.clone();
+        appended.push(Message::assistant("还有")).await;
+        store.save("chat", &appended).await.unwrap();
+
+        // 重开目录读回同一份内容；日志写成 logs/chat.jsonl。
+        let reopened = SessionStore::open_dir(&dir).unwrap();
+        assert_eq!(reopened.load("chat").await.unwrap(), appended);
+        assert!(dir.join("logs").join("chat.jsonl").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

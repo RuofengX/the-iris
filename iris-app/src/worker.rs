@@ -17,6 +17,7 @@ use crate::backend::{CommandRunner, RealRunner, WslBackend};
 use crate::client::chat::{self, TurnResult, Update};
 use crate::client::{boxes::BoxesClient, infer::InferClient, khala::KhalaClient};
 use crate::connection::Connection;
+use crate::local_shell::{LocalShellConfig, LocalShellServer};
 use crate::model::{
     BoxEntry, BoxFile, CardSpec, GraphDetail, GraphSummary, KhalaOp, MethodSummary,
 };
@@ -369,7 +370,16 @@ struct Clients {
     infer: InferClient,
     khala: Option<KhalaClient>,
     boxes: Option<BoxesClient>,
+    /// 本机 shell MCP（仅在本地 WSL2 后端且设置开启时启动）。
+    local_shell: Option<Arc<LocalShell>>,
     connection: Connection,
+}
+
+/// 已启动的本机 shell MCP：服务句柄 + 写给 infer 的 `McpConfig`。
+struct LocalShell {
+    /// 持有服务句柄，`Clients` 存活期间服务不停止。
+    _server: LocalShellServer,
+    config: core::McpConfig,
 }
 
 struct Shared {
@@ -660,6 +670,28 @@ async fn connect(settings: Settings, api_key: Option<String>, shared: Arc<Shared
         }
         Profile::Remote { remote } => Connection::from_remote(remote),
     };
+    let host_address = match &settings.profile {
+        Profile::LocalWsl { .. } if settings.local_shell => {
+            let runner = Arc::clone(&shared.runner);
+            let install_dir = shared.data_dir.join("wsl");
+            let distro = match &settings.profile {
+                Profile::LocalWsl { distro, .. } => distro.clone(),
+                Profile::Remote { .. } => String::new(),
+            };
+            let tenant = match &settings.profile {
+                Profile::LocalWsl { tenant, .. } => tenant.clone(),
+                Profile::Remote { .. } => String::new(),
+            };
+            tokio::task::spawn_blocking(move || {
+                let backend = WslBackend::new(runner, distro, tenant, install_dir, None);
+                backend.host_address()
+            })
+            .await
+            .map_err(|error| format!("启动后端线程失败：{error}"))
+            .and_then(|result| result)
+        }
+        _ => Ok(String::new()),
+    };
     let connection = match connection_result {
         Ok(connection) => connection,
         Err(error) => {
@@ -703,10 +735,43 @@ async fn connect(settings: Settings, api_key: Option<String>, shared: Arc<Shared
         None => None,
     };
 
+    let local_shell = match (&settings.profile, &host_address) {
+        (Profile::LocalWsl { .. }, Ok(host)) if settings.local_shell && !host.is_empty() => {
+            match LocalShellServer::start(
+                "0.0.0.0:0".parse().expect("本机 shell MCP 监听地址"),
+                LocalShellConfig::default(),
+            )
+            .await
+            {
+                Ok(server) => {
+                    let config = server.mcp_config(host);
+                    Some(Arc::new(LocalShell {
+                        _server: server,
+                        config,
+                    }))
+                }
+                Err(error) => {
+                    warnings.push(format!("本机 shell MCP 启动失败：{error}"));
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+    if settings.local_shell && local_shell.is_none() {
+        match &host_address {
+            Err(error) => warnings.push(format!("本机 shell MCP 不可用：{error}")),
+            Ok(host) if host.is_empty() => warnings
+                .push("本机 shell MCP 只在本地 WSL2 后端可用（远端模式没有反向隧道）".to_string()),
+            _ => {}
+        }
+    }
+
     let clients = Arc::new(Clients {
         infer,
         khala,
         boxes,
+        local_shell,
         connection,
     });
     *shared.clients.write().await = Some(Arc::clone(&clients));
@@ -847,19 +912,29 @@ async fn send_chat(
         });
         let events_for_update = events.clone();
         let session_for_update = session_id.clone();
+        let mut mcp = Vec::new();
+        if let Some(local_shell) = &clients.local_shell {
+            mcp.push(local_shell.config.clone());
+            // infer 对外 HTTP 入口只在请求没有 `iris.mcp` 时才自动注入 boxes；
+            // 自带本机 shell MCP 时必须把 boxes 一起带上。
+            if let Some(boxes) = boxes_mcp_config(&clients.connection) {
+                mcp.push(boxes);
+            }
+        }
         let result: Result<TurnResult, String> = chat::run_turn(
             client,
             streaming,
             text,
             context_id,
             task_id,
+            mcp,
             cancel,
             move |update| {
                 let event = match update {
-                    Update::TextDelta(delta) => ChatEvent::TextDelta(delta),
-                    Update::TextReplace(text) => ChatEvent::TextReplace(text),
-                    Update::ReasoningDelta(delta) => ChatEvent::ReasoningDelta(delta),
-                    Update::ReasoningReplace(text) => ChatEvent::ReasoningReplace(text),
+                    Update::Text(delta) => ChatEvent::TextDelta(delta),
+                    Update::Replace(text) => ChatEvent::TextReplace(text),
+                    Update::Reasoning(delta) => ChatEvent::ReasoningDelta(delta),
+                    Update::ReplaceReasoning(text) => ChatEvent::ReasoningReplace(text),
                     Update::Progress(text) => ChatEvent::Progress(text),
                 };
                 let _ = events_for_update.send(Event::Chat {
@@ -894,6 +969,17 @@ async fn send_chat(
         };
         let _ = events.send(Event::Chat { session_id, event });
     });
+}
+
+/// 连接信息里的 boxes 端点转成 infer 的 `McpConfig`（带 Bearer）。
+fn boxes_mcp_config(connection: &Connection) -> Option<core::McpConfig> {
+    let endpoint = connection.boxes.as_ref()?;
+    Some(core::McpConfig {
+        name: "boxes".to_string(),
+        url: Some(endpoint.url.clone()),
+        authorization: endpoint.authorization(),
+        ..core::McpConfig::default()
+    })
 }
 
 async fn tcp_reachable(url: &str) -> bool {

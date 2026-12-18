@@ -40,6 +40,10 @@ Podman、内置沙箱镜像），也能连远端 irisOS 的对外 HTTP 入口；
   （GPUI Kit 1.0 的 `gpui-macros` 需要 Rust 1.100 稳定的 `str::trim_prefix`）。
 - 根视图：Kit `TitleBar`（自绘、窗口拖动与控制）+ Kit `Sidebar`（五个视图）+ Kit
   `StatusBar`（连接、infer/khala/boxes 健康点与最近提示）；主题亮/暗/跟随系统。
+- 本机 shell MCP（`src/local_shell.rs`）：设置里默认关闭；开启且为本地 WSL2 后端时，
+  在随机端口上暴露 `/mcp/<随机路径>` + Bearer 令牌的 Streamable HTTP MCP（工具
+  `shell`），并把它和 boxes 一起写进聊天请求的 `iris.mcp`；infer 的宿主地址由
+  WSL 默认路由自动查出。取消结束子进程。
 - 五个视图：**对话**（本地会话持久、智能体选择、A2A 流式 Markdown、思考/进度、
   取消）、**智能体**（卡片 CRUD、默认卡片、`allow_self`、自带 MCP JSON）、
   **图谱**（图列表与详情、运行控制、节点操作、图编辑表单、经验、方法）、
@@ -47,9 +51,11 @@ Podman、内置沙箱镜像），也能连远端 irisOS 的对外 HTTP 入口；
   远端、模型、主题、状态、停止后端）。
 - 后台 worker 在线程内 tokio 运行时里处理连接、聊天流与全部请求；界面用 30ms
   轮询收取事件，只在有事件时重绘；聊天任务与其它请求互不阻塞。
+- 界面与 irish 共用 `core::a2a::{Update, Emitter}` 做事件折叠；khala 操作表驱动
+  （`KhalaOp` 工具名 + 参数表，不再为每个操作写枚举与 match）。
 - 可注入 `CommandRunner` 的 WSL2 控制层，使 `wsl.exe` 交互可在非 Windows 上单测。
 
-已有：上述全部已实现并通过编译；18 项库测试覆盖设置往返与坏文件回退、连接 wire
+已有：上述全部已实现并通过编译；20 项库测试覆盖设置往返与坏文件回退、连接 wire
 解析与 token 脱敏、远端 token 文件强制、WSL 命令序列/导入/密钥只走 stdin、
 会话存储、卡片 id 与 khala 工具参数映射、图模型解析、状态标签与流式增量规则；
 `tests/ui.rs` 的 1 项 GPUI Kit 无头界面测试打开应用壳并点导航依次切完五个视图。
@@ -61,10 +67,13 @@ GPUI Kit 官方技能存在 `.agents/skills/gpui-kit` 与 `gpui-kit-design-guide
   没有 Windows 与 WSL2）。
 - 更多 `#[gpui_kit::test]` 界面回归用例（输入提交、列表点击、表单同步等）：
   已有导航切页用例，其余待补。
+- 后续需求（调研线程计划，未在本轮实现）：多后端（SSH / docker.socket）、
+  内置浏览器 + CDP 自动化 + 民警数字证书桥、A2A 卡片看板与分布式浏览器调用、
+  跨平台无外部依赖嵌入式数据库（先继续用 `rig-memory` 的 `DirStore`）。
 - 代码签名、安装器与自动更新；Windows 图标资源。
 - 列表较长时的虚拟化（当前用普通滚动列表；数据量小不影响，但不是终态性能）。
 
-验收：`cargo test --manifest-path iris-app/Cargo.toml`（18 库 + 1 界面）+ 编译
+验收：`cargo test --manifest-path iris-app/Cargo.toml`（20 库 + 1 界面）+ 编译
 `cargo check --lib --bins`；Windows 上 `scripts/build-windows.ps1` 产出 exe；
 真机验收首次导入、连接、对话流与取消、卡片 CRUD、图操作、沙盒读写/shell。
 

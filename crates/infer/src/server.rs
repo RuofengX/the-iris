@@ -441,28 +441,10 @@ async fn guard(
 const MAX_REQUEST_BODY_BYTES: usize = a2a_server::jsonrpc::MAX_REQUEST_BODY_BYTES;
 
 fn authorized(headers: &HeaderMap, token: &[u8]) -> bool {
-    let Some(value) = headers
+    let value = headers
         .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-    else {
-        return false;
-    };
-    let Some((scheme, credential)) = value.split_once(' ') else {
-        return false;
-    };
-    scheme.eq_ignore_ascii_case("bearer") && constant_time_eq(credential.trim().as_bytes(), token)
-}
-
-/// 不提前退出的字节比较，避免用响应时间试探 token。
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (a, b) in left.iter().zip(right.iter()) {
-        diff |= a ^ b;
-    }
-    diff == 0
+        .and_then(|value| value.to_str().ok());
+    core::config::bearer_matches(value, token)
 }
 
 /// 给 JSON-RPC 的 `SendMessage` / `SendStreamingMessage` 请求补上 boxes 的 `iris.mcp`。
@@ -644,10 +626,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use super::{
-        PeerUid, build, check_defaults, constant_time_eq, inject_boxes, token_principal,
-        uid_principal,
-    };
+    use super::{PeerUid, build, check_defaults, inject_boxes, token_principal, uid_principal};
     use crate::config::{Config, InferAgent};
     use core::protocol::META_MCP;
     use serde_json::{Value, json};
@@ -689,13 +668,6 @@ mod tests {
         assert!(message.contains("b, c"), "错误要指出是哪几个: {message}");
         assert!(check_defaults(&[agent("a", false), agent("b", true)]).is_ok());
         assert!(check_defaults(&[agent("a", false), agent("b", false)]).is_ok());
-    }
-
-    #[test]
-    fn 常量时间比较只对相等字节返回真() {
-        assert!(constant_time_eq(b"abc", b"abc"));
-        assert!(!constant_time_eq(b"abc", b"abd"));
-        assert!(!constant_time_eq(b"abc", b"ab"));
     }
 
     #[test]

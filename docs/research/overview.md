@@ -1,16 +1,6 @@
 # 下一里程碑调研总览
 
-日期：2026-12-15。基线：`master 8efb8c3`。调研原文：
-
-| 主题 | 文档 |
-| --- | --- |
-| 技能库与 MCP 技能服务 | [`skill.md`](skill.md) |
-| irisOS：bootc、启动参数与默认 shell | [`irisos.md`](irisos.md) |
-| rootless Podman 沙盒 toolbox（已改名 boxes） | [`toolbox.md`](toolbox.md) |
-| khala 图谱服务与 A2A 推理解耦 | [`khala.md`](khala.md) |
-| A2A 协议、infer 与 AgentCard 工具 | [`infer-a2a.md`](infer-a2a.md) |
-| irish 交互壳与接入 | [`irish.md`](irish.md) |
-| rig 上下文存储（rig-memory / rig-sqlite） | [`rig-context-storage.md`](rig-context-storage.md) |
+日期：2026-12-15。基线：`master 8efb8c3`。历史调研原文已删除，只保留这份决策摘要。
 
 ## 决策记录（2026-12-15，覆盖下文冲突内容）
 

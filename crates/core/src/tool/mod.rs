@@ -1,7 +1,6 @@
-//! 对外工具：系统外壳、A2A 智能体卡片与外部 MCP 服务器的工具。
+//! 对外工具：A2A 智能体卡片与外部 MCP 服务器的工具。
 //!
 //! 工具：
-//! - [`ShellTool`]：调用系统自带外壳；默认后台运行，也可以显式前台等待。
 //! - [`a2a`]：把一张 A2A `AgentCard` 变成 `DynamicTool`，一张卡一个工具。
 //! - [`mcp`]：把外部 MCP 服务器的工具接成 `DynamicTool`。
 //! - [`mcp_result`]：MCP 服务端的工具结果文本与参数反序列化错误归一化。
@@ -11,13 +10,9 @@
 pub mod a2a;
 pub mod mcp;
 pub mod mcp_result;
-#[cfg(unix)]
-mod shell;
 
 pub use a2a::{A2aCardBuilder, A2aToolError, AgentCard, DEFAULT_PREFIX};
 pub use mcp::{McpConfig, McpError, McpServer};
-#[cfg(unix)]
-pub use shell::{Action, Mode, Shell, ShellTool};
 
 use std::collections::HashSet;
 

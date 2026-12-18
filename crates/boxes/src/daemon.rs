@@ -169,14 +169,12 @@ async fn guard_http_token(
     request: Request<Body>,
     next: Next,
 ) -> Response {
-    let authorized = request
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split_once(' '))
-        .is_some_and(|(scheme, credential)| {
-            scheme.eq_ignore_ascii_case("bearer") && token.matches(credential.trim())
-        });
+    let authorized = token.matches_authorization(
+        request
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok()),
+    );
     if !authorized {
         let mut response = (
             StatusCode::UNAUTHORIZED,

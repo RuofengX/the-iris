@@ -18,14 +18,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
-use ::a2a::{
-    A2AError, AgentCard, Message, Part, Role, StreamResponse, TaskArtifactUpdateEvent, TaskState,
-    TaskStatus,
-};
+use ::a2a::{A2AError, AgentCard, Message, Part, Role, TaskState};
 use a2a_client::{A2AClient, Transport};
 use core::Cancel;
-use core::a2a::{Assembly, Call, client_from_card_over_socket, parts_text};
-use core::protocol::{ARTIFACT_REASONING, META_MCP};
+use core::a2a::{Call, client_from_card_over_socket};
+use core::protocol::META_MCP;
 use core::tool::McpConfig;
 use thiserror::Error;
 
@@ -57,20 +54,8 @@ pub enum ChatError {
     McpSetup(String),
 }
 
-/// 流式更新。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Update {
-    /// 回答文本的新增片段（追加）。
-    Text(String),
-    /// 用整段文本替掉当前显示的内容（服务端重发 artifact 或收尾时定稿）。
-    Replace(String),
-    /// 思考文本的新增片段（追加）。
-    Reasoning(String),
-    /// 用整段文字替掉当前思考内容（服务端重发思考 artifact）。
-    ReplaceReasoning(String),
-    /// 服务端正在干活的状态说明。
-    Progress(String),
-}
+/// 流式更新：统一用 `core::a2a::Update`。
+pub use core::a2a::Update;
 
 /// 一轮聊天的结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -303,187 +288,7 @@ fn call_error(error: core::a2a::CallError) -> ChatError {
     }
 }
 
-/// 把调用助手交出来的事件折成界面增量，并记住已经发出去的内容。
-///
-/// 事件累积用 [`Assembly`]（只在非流式路径用）：artifact 合并、答案取舍与思考
-/// 分离都和 [`core::a2a::call`] 的最终回答同一套规则；这里只把它折成界面增量。
-///
-/// 流式路径不重算整段：服务端的分片本来就是增量，直接发新增的部分，每来一个分片
-/// 不再把已收到的全部文本重新拼一遍（那是 O(n²)）。
-struct Emitter<'a, F> {
-    on: &'a mut F,
-    /// 卡片支持流式：内容来自增量事件。
-    streaming: bool,
-    assembly: Assembly,
-    /// 已经通过 [`Update::Text`] 发出去的那段回答文本。
-    emitted: String,
-    /// 已经通过 [`Update::Reasoning`] 发出去的思考文本。
-    emitted_reasoning: String,
-}
-
-impl<F: FnMut(Update)> Emitter<'_, F> {
-    fn new(streaming: bool, on: &mut F) -> Emitter<'_, F> {
-        Emitter {
-            on,
-            streaming,
-            assembly: Assembly::default(),
-            emitted: String::new(),
-            emitted_reasoning: String::new(),
-        }
-    }
-
-    /// 吃进一个流事件，把能显示的增量发出去。
-    fn apply(&mut self, event: &StreamResponse) {
-        match event {
-            StreamResponse::Task(task) => {
-                self.progress(&task.status);
-                // 流式路径的内容来自增量事件：任务快照只是服务端当前状态，可能
-                // 带上一轮的旧 artifact，不能当本轮的输出。非流式路径轮询到的
-                // 任务才是内容来源。
-                if self.streaming {
-                    return;
-                }
-            }
-            // 流式路径：状态事件只当进度，分片直接当增量发，都不问 Assembly 要整段。
-            StreamResponse::StatusUpdate(update) => {
-                self.progress(&update.status);
-                if self.streaming {
-                    return;
-                }
-            }
-            StreamResponse::ArtifactUpdate(update) if self.streaming => {
-                self.chunk(update);
-                return;
-            }
-            _ => {}
-        }
-        self.assembly.apply(event);
-        self.emit();
-    }
-
-    /// 收尾对齐：最终结果比流里发出去的多一截时补发差额。
-    ///
-    /// 流式路径里本结构忽略了任务快照，所以服务端只把内容放在快照里时，最终结果
-    /// 会比发出的多；已经发过的部分不重复发。
-    fn finish(&mut self, reply: &core::a2a::Reply) {
-        let text = reply.text();
-        if text != self.emitted {
-            match text.strip_prefix(self.emitted.as_str()) {
-                Some(suffix) => {
-                    let suffix = suffix.to_string();
-                    if !suffix.is_empty() {
-                        (self.on)(Update::Text(suffix));
-                    }
-                }
-                None => (self.on)(Update::Replace(text.clone())),
-            }
-            self.emitted = text;
-        }
-        if reply.reasoning != self.emitted_reasoning {
-            match reply
-                .reasoning
-                .strip_prefix(self.emitted_reasoning.as_str())
-            {
-                Some(suffix) => {
-                    let suffix = suffix.to_string();
-                    if !suffix.is_empty() {
-                        (self.on)(Update::Reasoning(suffix));
-                    }
-                }
-                None => (self.on)(Update::ReplaceReasoning(reply.reasoning.clone())),
-            }
-            self.emitted_reasoning.clone_from(&reply.reasoning);
-        }
-    }
-
-    /// 工作态的消息当进度；其它状态的消息进最终文本（由 [`Assembly`] 给出）。
-    fn progress(&mut self, status: &TaskStatus) {
-        if !matches!(status.state, TaskState::Working | TaskState::Submitted) {
-            return;
-        }
-        let Some(message) = &status.message else {
-            return;
-        };
-        let text = parts_text(&message.parts);
-        if !text.trim().is_empty() {
-            (self.on)(Update::Progress(text));
-        }
-    }
-
-    /// 流式路径的一片 artifact：思考进思考通道，其余进回答。
-    fn chunk(&mut self, update: &TaskArtifactUpdateEvent) {
-        let text = parts_text(&update.artifact.parts);
-        if text.is_empty() {
-            return;
-        }
-        let append = update.append.unwrap_or(false);
-        if update.artifact.artifact_id == ARTIFACT_REASONING {
-            if append {
-                self.add_reasoning(&text);
-            } else {
-                self.set_reasoning(text);
-            }
-        } else if append {
-            self.add_text(&text);
-        } else {
-            self.set_text(text);
-        }
-    }
-
-    /// 把当前文本与已发出的对比：思考走独立的 [`Update::Reasoning`]，
-    /// 回答走增量或整段替换。
-    fn emit(&mut self) {
-        let reply = self.assembly.current();
-        self.set_text(reply.text());
-        self.set_reasoning(reply.reasoning);
-    }
-
-    /// 回答文本新增一段（追加）。
-    fn add_text(&mut self, delta: &str) {
-        (self.on)(Update::Text(delta.to_string()));
-        self.emitted.push_str(delta);
-    }
-
-    /// 回答文本整段更新：是已发内容的延伸就只发差额，否则整段替掉。
-    fn set_text(&mut self, text: String) {
-        if text == self.emitted {
-            return;
-        }
-        match text.strip_prefix(self.emitted.as_str()) {
-            Some(suffix) => {
-                let suffix = suffix.to_string();
-                if !suffix.is_empty() {
-                    (self.on)(Update::Text(suffix));
-                }
-            }
-            None => (self.on)(Update::Replace(text.clone())),
-        }
-        self.emitted = text;
-    }
-
-    /// 思考文本新增一段（追加）。
-    fn add_reasoning(&mut self, delta: &str) {
-        (self.on)(Update::Reasoning(delta.to_string()));
-        self.emitted_reasoning.push_str(delta);
-    }
-
-    /// 思考文本整段更新：是已发内容的延伸就只发差额，否则整段替掉。
-    fn set_reasoning(&mut self, text: String) {
-        if text == self.emitted_reasoning {
-            return;
-        }
-        match text.strip_prefix(self.emitted_reasoning.as_str()) {
-            Some(suffix) => {
-                let suffix = suffix.to_string();
-                if !suffix.is_empty() {
-                    (self.on)(Update::Reasoning(suffix));
-                }
-            }
-            None => (self.on)(Update::ReplaceReasoning(text.clone())),
-        }
-        self.emitted_reasoning = text;
-    }
-}
+use core::a2a::Emitter;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -493,8 +298,8 @@ pub(crate) mod tests {
     use std::time::{Duration, Instant};
 
     use ::a2a::{
-        AgentCapabilities, AgentInterface, Artifact, TRANSPORT_PROTOCOL_JSONRPC, Task,
-        TaskArtifactUpdateEvent, TaskStatus, TaskStatusUpdateEvent,
+        AgentCapabilities, AgentInterface, Artifact, StreamResponse, TRANSPORT_PROTOCOL_JSONRPC,
+        Task, TaskArtifactUpdateEvent, TaskStatus, TaskStatusUpdateEvent,
     };
     use a2a_server::agent_card::agent_card_router;
     use a2a_server::jsonrpc::jsonrpc_router;

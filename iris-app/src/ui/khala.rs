@@ -162,6 +162,21 @@ impl KhalaState {
 
 impl AppView {
     /// 发一个 khala 操作并记下忙碌标签。
+    /// 发送一个构造结果可能失败的操作（缺必填参数时给出提示）。
+    pub(crate) fn send_khala_result(
+        &mut self,
+        result: Result<KhalaOp, String>,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(op) => self.send_khala_op(op, cx),
+            Err(error) => {
+                self.khala.last_result = Some(Err(error));
+                cx.notify();
+            }
+        }
+    }
+
     pub(crate) fn send_khala_op(&mut self, op: KhalaOp, cx: &mut Context<Self>) {
         self.khala.busy = Some(op.label().to_string());
         self.khala.last_result = None;
@@ -391,7 +406,7 @@ fn render_graphs(view: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                         .on_click(cx.listener(|view, _, _, cx| {
                             let goal = widgets::input_value(&view.khala.create_goal, cx);
                             let criteria = widgets::input_value(&view.khala.create_criteria, cx);
-                            view.send_khala_op(KhalaOp::CreateGraph { goal, criteria }, cx);
+                            view.send_khala_result(KhalaOp::create_graph(&goal, &criteria), cx);
                         })),
                 )
                 .when_some(view.khala.graphs_error.clone(), |this, error| {
@@ -500,7 +515,7 @@ fn render_graphs(view: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                             .on_click(cx.listener({
                                 let id = graph_id.clone();
                                 move |view, _, _, cx| {
-                                    view.send_khala_op(KhalaOp::RunGraph { graph: id.clone() }, cx);
+                                    view.send_khala_result(KhalaOp::run_graph(&id), cx);
                                 }
                             })),
                     )
@@ -512,10 +527,7 @@ fn render_graphs(view: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                             .on_click(cx.listener({
                                 let id = graph_id.clone();
                                 move |view, _, _, cx| {
-                                    view.send_khala_op(
-                                        KhalaOp::StepGraph { graph: id.clone() },
-                                        cx,
-                                    );
+                                    view.send_khala_result(KhalaOp::step_graph(&id), cx);
                                 }
                             })),
                     )
@@ -527,10 +539,7 @@ fn render_graphs(view: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                             .on_click(cx.listener({
                                 let id = graph_id.clone();
                                 move |view, _, _, cx| {
-                                    view.send_khala_op(
-                                        KhalaOp::PauseGraph { graph: id.clone() },
-                                        cx,
-                                    );
+                                    view.send_khala_result(KhalaOp::pause_graph(&id), cx);
                                 }
                             })),
                     )
@@ -549,13 +558,7 @@ fn render_graphs(view: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                                         .as_ref()
                                         .map(|d| d.graph.rev)
                                         .unwrap_or(rev);
-                                    view.send_khala_op(
-                                        KhalaOp::AcceptGraph {
-                                            graph: id.clone(),
-                                            rev,
-                                        },
-                                        cx,
-                                    );
+                                    view.send_khala_result(KhalaOp::accept_graph(&id, rev), cx);
                                 }
                             })),
                     )
@@ -573,13 +576,7 @@ fn render_graphs(view: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                                         .as_ref()
                                         .map(|d| d.graph.rev)
                                         .unwrap_or(rev);
-                                    view.send_khala_op(
-                                        KhalaOp::FinishGraph {
-                                            graph: id.clone(),
-                                            rev,
-                                        },
-                                        cx,
-                                    );
+                                    view.send_khala_result(KhalaOp::finish_graph(&id, rev), cx);
                                 }
                             })),
                     )
@@ -592,10 +589,7 @@ fn render_graphs(view: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                             .on_click(cx.listener({
                                 let id = graph_id.clone();
                                 move |view, _, _, cx| {
-                                    view.send_khala_op(
-                                        KhalaOp::DeleteGraph { graph: id.clone() },
-                                        cx,
-                                    );
+                                    view.send_khala_result(KhalaOp::delete_graph(&id), cx);
                                 }
                             })),
                     ),
@@ -726,12 +720,8 @@ fn render_graphs(view: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                                         .as_ref()
                                         .map(|d| d.graph.rev)
                                         .unwrap_or(0);
-                                    view.send_khala_op(
-                                        KhalaOp::ClaimNode {
-                                            graph: id,
-                                            rev,
-                                            node: node.clone(),
-                                        },
+                                    view.send_khala_result(
+                                        KhalaOp::claim_node(&id, rev, &node),
                                         cx,
                                     );
                                 }
@@ -759,13 +749,8 @@ fn render_graphs(view: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                                             .unwrap_or(0);
                                         let result =
                                             widgets::input_value(&view.khala.node_note, cx);
-                                        view.send_khala_op(
-                                            KhalaOp::SubmitNode {
-                                                graph: id,
-                                                rev,
-                                                node: node.clone(),
-                                                result,
-                                            },
+                                        view.send_khala_result(
+                                            KhalaOp::submit_node(&id, rev, &node, &result),
                                             cx,
                                         );
                                     }
@@ -792,13 +777,8 @@ fn render_graphs(view: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                                             .map(|d| d.graph.rev)
                                             .unwrap_or(0);
                                         let note = widgets::input_value(&view.khala.node_note, cx);
-                                        view.send_khala_op(
-                                            KhalaOp::FailNode {
-                                                graph: id,
-                                                rev,
-                                                node: node.clone(),
-                                                note,
-                                            },
+                                        view.send_khala_result(
+                                            KhalaOp::fail_node(&id, rev, &node, &note),
                                             cx,
                                         );
                                     }
@@ -821,13 +801,8 @@ fn render_graphs(view: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                                         .map(|d| d.graph.rev)
                                         .unwrap_or(0);
                                     let note = widgets::input_value(&view.khala.node_note, cx);
-                                    view.send_khala_op(
-                                        KhalaOp::CancelNode {
-                                            graph: id,
-                                            rev,
-                                            node: node.clone(),
-                                            note,
-                                        },
+                                    view.send_khala_result(
+                                        KhalaOp::cancel_node(&id, rev, &node, &note),
                                         cx,
                                     );
                                 }
@@ -849,12 +824,8 @@ fn render_graphs(view: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                                         .as_ref()
                                         .map(|d| d.graph.rev)
                                         .unwrap_or(0);
-                                    view.send_khala_op(
-                                        KhalaOp::RetryNode {
-                                            graph: id,
-                                            rev,
-                                            node: node.clone(),
-                                        },
+                                    view.send_khala_result(
+                                        KhalaOp::retry_node(&id, rev, &node),
                                         cx,
                                     );
                                 }
@@ -880,13 +851,8 @@ fn render_graphs(view: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                                             .map(|d| d.graph.rev)
                                             .unwrap_or(0);
                                         let note = widgets::input_value(&view.khala.node_note, cx);
-                                        view.send_khala_op(
-                                            KhalaOp::SupersedeNode {
-                                                graph: id,
-                                                rev,
-                                                node: node.clone(),
-                                                note,
-                                            },
+                                        view.send_khala_result(
+                                            KhalaOp::supersede_node(&id, rev, &node, &note),
                                             cx,
                                         );
                                     }
@@ -930,14 +896,10 @@ fn render_graphs(view: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                                                 widgets::input_value(&view.khala.agent_role, cx);
                                             let card_url =
                                                 widgets::input_value(&view.khala.agent_card, cx);
-                                            view.send_khala_op(
-                                                KhalaOp::AddAgent {
-                                                    graph: graph_id.clone(),
-                                                    rev,
-                                                    id,
-                                                    role,
-                                                    card_url,
-                                                },
+                                            view.send_khala_result(
+                                                KhalaOp::add_agent(
+                                                    &graph_id, rev, &id, &role, &card_url,
+                                                ),
                                                 cx,
                                             );
                                         }
@@ -966,28 +928,16 @@ fn render_graphs(view: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                                                 .as_ref()
                                                 .map(|d| d.graph.rev)
                                                 .unwrap_or(0);
-                                            let op = KhalaOp::AddNode {
-                                                graph: graph_id.clone(),
+                                            let op = KhalaOp::add_node(
+                                                &graph_id,
                                                 rev,
-                                                id: widgets::input_value(&view.khala.node_id, cx),
-                                                agent: widgets::input_value(
-                                                    &view.khala.node_agent,
-                                                    cx,
-                                                ),
-                                                title: widgets::input_value(
-                                                    &view.khala.node_title,
-                                                    cx,
-                                                ),
-                                                payload: widgets::input_value(
-                                                    &view.khala.node_payload,
-                                                    cx,
-                                                ),
-                                                needs: widgets::input_value(
-                                                    &view.khala.node_needs,
-                                                    cx,
-                                                ),
-                                            };
-                                            view.send_khala_op(op, cx);
+                                                &widgets::input_value(&view.khala.node_id, cx),
+                                                &widgets::input_value(&view.khala.node_agent, cx),
+                                                &widgets::input_value(&view.khala.node_title, cx),
+                                                &widgets::input_value(&view.khala.node_payload, cx),
+                                                &widgets::input_value(&view.khala.node_needs, cx),
+                                            );
+                                            view.send_khala_result(op, cx);
                                         }
                                     })),
                             ),
@@ -1009,14 +959,14 @@ fn render_graphs(view: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                                             .as_ref()
                                             .map(|d| d.graph.rev)
                                             .unwrap_or(0);
-                                        let op = KhalaOp::LinkNodes {
-                                            graph: graph_id.clone(),
+                                        let op = KhalaOp::link_nodes(
+                                            &graph_id,
                                             rev,
-                                            from: widgets::input_value(&view.khala.link_from, cx),
-                                            to: widgets::input_value(&view.khala.link_to, cx),
-                                            kind: widgets::input_value(&view.khala.link_kind, cx),
-                                        };
-                                        view.send_khala_op(op, cx);
+                                            &widgets::input_value(&view.khala.link_from, cx),
+                                            &widgets::input_value(&view.khala.link_to, cx),
+                                            &widgets::input_value(&view.khala.link_kind, cx),
+                                        );
+                                        view.send_khala_result(op, cx);
                                     }
                                 }),
                             )),
@@ -1046,24 +996,15 @@ fn render_graphs(view: &mut AppView, cx: &mut Context<AppView>) -> AnyElement {
                                                 .as_ref()
                                                 .map(|d| d.graph.rev)
                                                 .unwrap_or(0);
-                                            let op = KhalaOp::WriteEntry {
-                                                graph: graph_id.clone(),
+                                            let op = KhalaOp::write_entry(
+                                                &graph_id,
                                                 rev,
-                                                id: widgets::input_value(&view.khala.entry_id, cx),
-                                                owner: widgets::input_value(
-                                                    &view.khala.entry_owner,
-                                                    cx,
-                                                ),
-                                                text: widgets::input_value(
-                                                    &view.khala.entry_text,
-                                                    cx,
-                                                ),
-                                                kind: widgets::input_value(
-                                                    &view.khala.entry_kind,
-                                                    cx,
-                                                ),
-                                            };
-                                            view.send_khala_op(op, cx);
+                                                &widgets::input_value(&view.khala.entry_id, cx),
+                                                &widgets::input_value(&view.khala.entry_owner, cx),
+                                                &widgets::input_value(&view.khala.entry_text, cx),
+                                                &widgets::input_value(&view.khala.entry_kind, cx),
+                                            );
+                                            view.send_khala_result(op, cx);
                                         }
                                     })),
                             ),

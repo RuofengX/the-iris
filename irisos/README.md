@@ -4,7 +4,7 @@
 
 irisOS 用 systemd 把各进程编排在一起：每个 crate 一个进程、一个单元。部署配置的唯一来源是仓库根的 `irisos.toml`（字段全集见 `irisos.example.toml`）；`provision.sh` 用 `irisos/render-config.py` 把它渲染成各服务的 systemd drop-in（`/etc/systemd/.../10-config.conf`）与 `irish` 的 `/etc/profile.d/60-iris-irish.sh`，进程本身仍然只从环境变量读配置。完整变量表见 [`docs/design/config.md`](../docs/design/config.md)。
 
-依据：`docs/research/overview.md` 的 2026-12-15 决策记录与 `docs/research/irisos.md` 的详细草案/风险。
+依据：`docs/research/overview.md` 的 2026-12-15 决策记录。
 
 当前状态（重要）：
 
@@ -494,7 +494,5 @@ kill "$(cat irisos/dist/vm-verify/qemu.pid)"
 ## 13. 参考
 
 - 决策记录：`docs/research/overview.md`
-- irisOS 调研与风险：`docs/research/irisos.md`
-- 其他相关调研：`docs/research/infer-a2a.md`、`docs/research/irish.md`、`docs/research/skill.md`、`docs/research/toolbox.md`、`docs/research/khala.md`
 - bootc 文档：<https://bootc.dev/bootc/building/bootc-users-and-groups.7.html>、<https://bootc.dev/bootc/building/bootc-building-images.7.html>、<https://bootc.dev/bootc/bootc-filesystem.7.html>
 - systemd：`systemd.exec(5)`、`systemd-creds(1)`、`sysusers.d(5)`、`tmpfiles.d(5)`、`systemd.unit(5)`

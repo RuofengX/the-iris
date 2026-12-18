@@ -103,16 +103,11 @@ async fn guard_bearer(
 
 /// 验 `Authorization: Bearer <token>`；与配置的凭据常量时间比较。
 fn authorized(headers: &HeaderMap, token: &EndpointToken) -> bool {
-    let Some(value) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-    else {
-        return false;
-    };
-    let Some((scheme, credential)) = value.split_once(' ') else {
-        return false;
-    };
-    scheme.eq_ignore_ascii_case("bearer") && token.matches(credential.trim())
+    token.matches_authorization(
+        headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok()),
+    )
 }
 
 /// 在 Unix 域套接字上提供 Streamable HTTP MCP（路径固定 `/mcp`），直到监听出错。

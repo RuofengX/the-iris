@@ -138,6 +138,7 @@ Windows 构建请用稳定版 1.100+（`build-windows.ps1` 会检查版本与 MS
 | API key | write-only；留空保留已有密钥；只走 stdin |
 | 远端入口 | infer URL + token 文件、khala 读/写 URL + token 文件、boxes URL + token 文件 + 租户；填了 URL 就必须给对应 token 文件 |
 | 主题 | 跟随系统 / 亮色 / 暗色；即时生效并保存 |
+| 本机 shell 工具 | 默认关闭；开启后暴露本机 `shell` MCP 端点（随机路径 + 随机 Bearer 令牌），经 `iris.mcp` 交给 infer；只在本地 WSL2 后端可用 |
 
 远端模式需要在 irisOS / 服务器端启用新增的环境变量（详见 `docs/design/config.md`）：
 
@@ -167,13 +168,16 @@ IRIS_BOXES__HTTP__TOKEN_FILE=/run/iris/secrets/boxes-token
 - **boxes 固定租户**：对外 HTTP 端点只服务配置的固定租户，路径里的租户必须与
   之一致；UDS 端点仍按 `SO_PEERCRED` 的 uid 校验租户。
 - **khala 读/写分离**：读端点只有查询工具；写端点单独监听并要求写凭据。
+- **本机 shell MCP**：默认关闭。开启后只在随机端口上监听，且每个请求都要求随机
+  Bearer 令牌（另有随机路径段）；令牌只存在进程内存。它会向 infer 暴露当前用户的
+  shell 执行能力，风险高于 boxes 沙箱，只应在信任的本地环境开启。
 - 能连上 infer 任一入口就等同于 `iris-infer` 进程身份（可让模型经请求指定的 MCP
   出网）；不要把 infer 入口暴露给不受信任的调用方。
 
 ## 测试与门禁
 
 ```sh
-# 库单测（设置/连接/后端命令/wire 协议/会话/模型/工具映射，18 项）与无头界面冒烟（1 项）
+# 库单测（设置/连接/后端命令/wire 协议/会话/模型/工具映射/本机 shell MCP，20 项）与无头界面冒烟（1 项）
 cargo test --manifest-path iris-app/Cargo.toml
 # WSL stack 脚本与部署文件测试（6 项）
 python3 -m unittest discover -s iris-app/tests -v

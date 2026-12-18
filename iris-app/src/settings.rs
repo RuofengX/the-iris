@@ -103,6 +103,8 @@ pub struct Settings {
     pub theme: ThemeChoice,
     /// 上次使用的智能体 id。
     pub last_agent: Option<String>,
+    /// 是否向 infer 暴露本机 shell MCP 工具（默认关闭；高风险）。
+    pub local_shell: bool,
 }
 
 impl Default for Settings {
@@ -112,6 +114,7 @@ impl Default for Settings {
             provider: ProviderConfig::default(),
             theme: ThemeChoice::System,
             last_agent: None,
+            local_shell: false,
         }
     }
 }

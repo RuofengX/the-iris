@@ -364,481 +364,231 @@ pub struct BoxFile {
     pub size: Option<u64>,
 }
 
-/// 图面板里的写操作。
+/// 图面板里的 khala 操作：工具名、显示名与参数表统一保存，不再为每个操作写一份
+/// 结构与 match。必填字段缺值时在构造时返回给用户看的错误（`empty` 字段跳过）。
 #[derive(Clone, Debug)]
-pub enum KhalaOp {
-    /// 新建图。
-    CreateGraph {
-        /// 目标。
-        goal: String,
-        /// 验收标准。
-        criteria: String,
-    },
-    /// 自动推进。
-    RunGraph {
-        /// 图 id。
-        graph: String,
-    },
-    /// 暂停调度。
-    PauseGraph {
-        /// 图 id。
-        graph: String,
-    },
-    /// 跑一轮前沿。
-    StepGraph {
-        /// 图 id。
-        graph: String,
-    },
-    /// 结束图。
-    FinishGraph {
-        /// 图 id。
-        graph: String,
-        /// 当前 rev。
-        rev: u64,
-    },
-    /// 标记验收通过。
-    AcceptGraph {
-        /// 图 id。
-        graph: String,
-        /// 当前 rev。
-        rev: u64,
-    },
-    /// 删除图。
-    DeleteGraph {
-        /// 图 id。
-        graph: String,
-    },
-    /// 加节点。
-    AddNode {
-        /// 图 id。
-        graph: String,
-        /// 当前 rev。
-        rev: u64,
-        /// 节点 id。
-        id: String,
-        /// 智能体 id。
-        agent: String,
-        /// 标题。
-        title: String,
-        /// 指令。
-        payload: String,
-        /// 上游节点（逗号或空白分隔）。
-        needs: String,
-    },
-    /// 加智能体。
-    AddAgent {
-        /// 图 id。
-        graph: String,
-        /// 当前 rev。
-        rev: u64,
-        /// 智能体 id。
-        id: String,
-        /// 角色（planner/scout/worker/deliverer）。
-        role: String,
-        /// A2A 卡片地址。
-        card_url: String,
-    },
-    /// 连边。
-    LinkNodes {
-        /// 图 id。
-        graph: String,
-        /// 当前 rev。
-        rev: u64,
-        /// 上游。
-        from: String,
-        /// 下游。
-        to: String,
-        /// 边类型（needs/joins）。
-        kind: String,
-    },
-    /// 写上下文条目。
-    WriteEntry {
-        /// 图 id。
-        graph: String,
-        /// 当前 rev。
-        rev: u64,
-        /// 条目 id。
-        id: String,
-        /// 所属节点。
-        owner: String,
-        /// 文本。
-        text: String,
-        /// 用途标记。
-        kind: String,
-    },
-    /// 领取节点。
-    ClaimNode {
-        /// 图 id。
-        graph: String,
-        /// 当前 rev。
-        rev: u64,
-        /// 节点 id。
-        node: String,
-    },
-    /// 提交节点结果。
-    SubmitNode {
-        /// 图 id。
-        graph: String,
-        /// 当前 rev。
-        rev: u64,
-        /// 节点 id。
-        node: String,
-        /// 结果文本。
-        result: String,
-    },
-    /// 标记节点失败。
-    FailNode {
-        /// 图 id。
-        graph: String,
-        /// 当前 rev。
-        rev: u64,
-        /// 节点 id。
-        node: String,
-        /// 备注。
-        note: String,
-    },
-    /// 取消节点。
-    CancelNode {
-        /// 图 id。
-        graph: String,
-        /// 当前 rev。
-        rev: u64,
-        /// 节点 id。
-        node: String,
-        /// 备注。
-        note: String,
-    },
-    /// 重试被中断的节点。
-    RetryNode {
-        /// 图 id。
-        graph: String,
-        /// 当前 rev。
-        rev: u64,
-        /// 节点 id。
-        node: String,
-    },
-    /// 取代节点。
-    SupersedeNode {
-        /// 图 id。
-        graph: String,
-        /// 当前 rev。
-        rev: u64,
-        /// 节点 id。
-        node: String,
-        /// 备注。
-        note: String,
-    },
-    /// 搜索经验。
-    SearchExperiences {
-        /// 问题文本（可空）。
-        question: String,
-    },
-    /// 列方法。
-    ListMethods,
-    /// 取方法详情。
-    GetMethod {
-        /// 方法 id。
-        id: String,
-    },
+pub struct KhalaOp {
+    tool: &'static str,
+    label: &'static str,
+    args: Map<String, Value>,
 }
 
 impl KhalaOp {
+    fn new(tool: &'static str, label: &'static str) -> Self {
+        Self {
+            tool,
+            label,
+            args: Map::new(),
+        }
+    }
+
+    fn text(mut self, key: &str, value: &str, name: &str) -> Result<Self, String> {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return Err(format!("{name} 不能为空"));
+        }
+        self.args
+            .insert(key.to_string(), Value::String(trimmed.to_string()));
+        Ok(self)
+    }
+
+    fn opt(mut self, key: &str, value: &str) -> Self {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            self.args
+                .insert(key.to_string(), Value::String(trimmed.to_string()));
+        }
+        self
+    }
+
+    fn rev(mut self, rev: u64) -> Self {
+        self.args.insert("rev".to_string(), json!(rev));
+        self
+    }
+
+    /// 新建图。
+    pub fn create_graph(goal: &str, criteria: &str) -> Result<Self, String> {
+        let op = Self::new("create_graph", "新建图").text("goal", goal, "目标")?;
+        Ok(op.opt("criteria", criteria))
+    }
+    /// 自动推进。
+    pub fn run_graph(graph: &str) -> Result<Self, String> {
+        Self::new("run_graph", "开始自动推进").text("graph", graph, "图 id")
+    }
+    /// 暂停调度。
+    pub fn pause_graph(graph: &str) -> Result<Self, String> {
+        Self::new("pause_graph", "暂停").text("graph", graph, "图 id")
+    }
+    /// 跑一轮前沿。
+    pub fn step_graph(graph: &str) -> Result<Self, String> {
+        Self::new("step_graph", "单步").text("graph", graph, "图 id")
+    }
+    /// 结束图。
+    pub fn finish_graph(graph: &str, rev: u64) -> Result<Self, String> {
+        Ok(Self::new("finish_graph", "结束图")
+            .text("graph", graph, "图 id")?
+            .rev(rev))
+    }
+    /// 标记验收通过。
+    pub fn accept_graph(graph: &str, rev: u64) -> Result<Self, String> {
+        Ok(Self::new("accept_graph", "验收通过")
+            .text("graph", graph, "图 id")?
+            .rev(rev))
+    }
+    /// 删除图。
+    pub fn delete_graph(graph: &str) -> Result<Self, String> {
+        Self::new("delete_graph", "删除图").text("graph", graph, "图 id")
+    }
+    /// 加节点。
+    pub fn add_node(
+        graph: &str,
+        rev: u64,
+        id: &str,
+        agent: &str,
+        title: &str,
+        payload: &str,
+        needs: &str,
+    ) -> Result<Self, String> {
+        let op = Self::new("add_node", "加节点")
+            .text("graph", graph, "图 id")?
+            .rev(rev)
+            .text("id", id, "节点 id")?
+            .text("agent", agent, "智能体 id")?
+            .opt("title", title)
+            .opt("payload", payload);
+        let needs = split_list(needs);
+        let mut op = op;
+        if !needs.is_empty() {
+            op.args.insert("needs".to_string(), json!(needs));
+        }
+        Ok(op)
+    }
+    /// 加智能体。
+    pub fn add_agent(
+        graph: &str,
+        rev: u64,
+        id: &str,
+        role: &str,
+        card_url: &str,
+    ) -> Result<Self, String> {
+        Ok(Self::new("add_agent", "加智能体")
+            .text("graph", graph, "图 id")?
+            .rev(rev)
+            .text("id", id, "智能体 id")?
+            .text("role", role, "角色")?
+            .opt("card_url", card_url))
+    }
+    /// 连边。
+    pub fn link_nodes(
+        graph: &str,
+        rev: u64,
+        from: &str,
+        to: &str,
+        kind: &str,
+    ) -> Result<Self, String> {
+        Ok(Self::new("link_nodes", "连边")
+            .text("graph", graph, "图 id")?
+            .rev(rev)
+            .text("from", from, "上游节点")?
+            .text("to", to, "下游节点")?
+            .opt("kind", kind))
+    }
+    /// 写上下文条目。
+    pub fn write_entry(
+        graph: &str,
+        rev: u64,
+        id: &str,
+        owner: &str,
+        text: &str,
+        kind: &str,
+    ) -> Result<Self, String> {
+        Ok(Self::new("write_entry", "写上下文")
+            .text("graph", graph, "图 id")?
+            .rev(rev)
+            .text("id", id, "条目 id")?
+            .text("owner", owner, "所属节点")?
+            .text("text", text, "条目文本")?
+            .opt("kind", kind))
+    }
+    /// 领取节点。
+    pub fn claim_node(graph: &str, rev: u64, node: &str) -> Result<Self, String> {
+        Self::node_op("claim_node", "领取节点", graph, rev, node, None)
+    }
+    /// 提交节点结果。
+    pub fn submit_node(graph: &str, rev: u64, node: &str, result: &str) -> Result<Self, String> {
+        Ok(Self::new("submit_node", "提交节点")
+            .text("graph", graph, "图 id")?
+            .rev(rev)
+            .text("node", node, "节点 id")?
+            .text("result", result, "结果")?)
+    }
+    /// 标记节点失败。
+    pub fn fail_node(graph: &str, rev: u64, node: &str, note: &str) -> Result<Self, String> {
+        Self::node_op("fail_node", "节点失败", graph, rev, node, Some(note))
+    }
+    /// 取消节点。
+    pub fn cancel_node(graph: &str, rev: u64, node: &str, note: &str) -> Result<Self, String> {
+        Self::node_op("cancel_node", "取消节点", graph, rev, node, Some(note))
+    }
+    /// 重试被中断的节点。
+    pub fn retry_node(graph: &str, rev: u64, node: &str) -> Result<Self, String> {
+        Self::node_op("retry_node", "重试节点", graph, rev, node, None)
+    }
+    /// 取代节点。
+    pub fn supersede_node(graph: &str, rev: u64, node: &str, note: &str) -> Result<Self, String> {
+        Self::node_op("supersede_node", "取代节点", graph, rev, node, Some(note))
+    }
+    fn node_op(
+        tool: &'static str,
+        label: &'static str,
+        graph: &str,
+        rev: u64,
+        node: &str,
+        note: Option<&str>,
+    ) -> Result<Self, String> {
+        let op = Self::new(tool, label)
+            .text("graph", graph, "图 id")?
+            .rev(rev)
+            .text("node", node, "节点 id")?;
+        Ok(match note {
+            Some(note) => op.opt("note", note),
+            None => op,
+        })
+    }
+    /// 搜索经验。
+    pub fn search_experiences(question: &str) -> Self {
+        Self::new("search_experiences", "搜索经验").opt("question", question)
+    }
+    /// 列方法。
+    pub fn list_methods() -> Self {
+        Self::new("list_methods", "列方法")
+    }
+    /// 取方法详情。
+    pub fn get_method(id: &str) -> Result<Self, String> {
+        Self::new("get_method", "读方法").text("id", id, "方法 id")
+    }
+
     /// 给界面显示的操作名。
     pub fn label(&self) -> &'static str {
-        match self {
-            Self::CreateGraph { .. } => "新建图",
-            Self::RunGraph { .. } => "开始自动推进",
-            Self::PauseGraph { .. } => "暂停",
-            Self::StepGraph { .. } => "单步",
-            Self::FinishGraph { .. } => "结束图",
-            Self::AcceptGraph { .. } => "验收通过",
-            Self::DeleteGraph { .. } => "删除图",
-            Self::AddNode { .. } => "加节点",
-            Self::AddAgent { .. } => "加智能体",
-            Self::LinkNodes { .. } => "连边",
-            Self::WriteEntry { .. } => "写上下文",
-            Self::ClaimNode { .. } => "领取节点",
-            Self::SubmitNode { .. } => "提交节点",
-            Self::FailNode { .. } => "节点失败",
-            Self::CancelNode { .. } => "取消节点",
-            Self::RetryNode { .. } => "重试节点",
-            Self::SupersedeNode { .. } => "取代节点",
-            Self::SearchExperiences { .. } => "搜索经验",
-            Self::ListMethods => "列方法",
-            Self::GetMethod { .. } => "读方法",
-        }
+        self.label
     }
 
     /// 操作涉及的图 id（如果有），用于操作完成后刷新图详情。
     pub fn graph_id(&self) -> Option<&str> {
-        match self {
-            Self::CreateGraph { .. }
-            | Self::SearchExperiences { .. }
-            | Self::ListMethods
-            | Self::GetMethod { .. } => None,
-            Self::RunGraph { graph }
-            | Self::PauseGraph { graph }
-            | Self::StepGraph { graph }
-            | Self::FinishGraph { graph, .. }
-            | Self::AcceptGraph { graph, .. }
-            | Self::DeleteGraph { graph }
-            | Self::AddNode { graph, .. }
-            | Self::AddAgent { graph, .. }
-            | Self::LinkNodes { graph, .. }
-            | Self::WriteEntry { graph, .. }
-            | Self::ClaimNode { graph, .. }
-            | Self::SubmitNode { graph, .. }
-            | Self::FailNode { graph, .. }
-            | Self::CancelNode { graph, .. }
-            | Self::RetryNode { graph, .. }
-            | Self::SupersedeNode { graph, .. } => Some(graph.as_str()),
-        }
+        self.args.get("graph").and_then(Value::as_str)
     }
 
-    /// 转成 khala 的 `(tool_name, arguments)`；参数不完整时返回给用户看的错误。
+    /// 读端点工具（不写图）。
+    pub fn is_read(&self) -> bool {
+        matches!(
+            self.tool,
+            "search_experiences" | "list_methods" | "get_method"
+        )
+    }
+
+    /// 转成 khala 的 `(tool_name, arguments)`。
     pub fn tool_call(&self) -> Result<(&'static str, Value), String> {
-        let require = |value: &str, name: &str| -> Result<String, String> {
-            let trimmed = value.trim();
-            if trimmed.is_empty() {
-                Err(format!("{name} 不能为空"))
-            } else {
-                Ok(trimmed.to_string())
-            }
-        };
-        let op = |tool: &'static str, mut args: Map<String, Value>| {
-            Ok((tool, Value::Object(std::mem::take(&mut args))))
-        };
-        match self {
-            Self::CreateGraph { goal, criteria } => {
-                let mut args = Map::new();
-                args.insert("goal".to_string(), Value::String(require(goal, "目标")?));
-                let criteria = criteria.trim();
-                if !criteria.is_empty() {
-                    args.insert("criteria".to_string(), Value::String(criteria.to_string()));
-                }
-                op("create_graph", args)
-            }
-            Self::RunGraph { graph } => {
-                let mut args = Map::new();
-                args.insert("graph".to_string(), Value::String(require(graph, "图 id")?));
-                op("run_graph", args)
-            }
-            Self::PauseGraph { graph } => {
-                let mut args = Map::new();
-                args.insert("graph".to_string(), Value::String(require(graph, "图 id")?));
-                op("pause_graph", args)
-            }
-            Self::StepGraph { graph } => {
-                let mut args = Map::new();
-                args.insert("graph".to_string(), Value::String(require(graph, "图 id")?));
-                op("step_graph", args)
-            }
-            Self::FinishGraph { graph, rev } => {
-                let mut args = Map::new();
-                args.insert("graph".to_string(), Value::String(require(graph, "图 id")?));
-                args.insert("rev".to_string(), json!(rev));
-                op("finish_graph", args)
-            }
-            Self::AcceptGraph { graph, rev } => {
-                let mut args = Map::new();
-                args.insert("graph".to_string(), Value::String(require(graph, "图 id")?));
-                args.insert("rev".to_string(), json!(rev));
-                op("accept_graph", args)
-            }
-            Self::DeleteGraph { graph } => {
-                let mut args = Map::new();
-                args.insert("graph".to_string(), Value::String(require(graph, "图 id")?));
-                op("delete_graph", args)
-            }
-            Self::AddNode {
-                graph,
-                rev,
-                id,
-                agent,
-                title,
-                payload,
-                needs,
-            } => {
-                let mut args = Map::new();
-                args.insert("graph".to_string(), Value::String(require(graph, "图 id")?));
-                args.insert("rev".to_string(), json!(rev));
-                args.insert("id".to_string(), Value::String(require(id, "节点 id")?));
-                args.insert(
-                    "agent".to_string(),
-                    Value::String(require(agent, "智能体 id")?),
-                );
-                let title = title.trim();
-                if !title.is_empty() {
-                    args.insert("title".to_string(), Value::String(title.to_string()));
-                }
-                let payload = payload.trim();
-                if !payload.is_empty() {
-                    args.insert("payload".to_string(), Value::String(payload.to_string()));
-                }
-                let needs = split_list(needs);
-                if !needs.is_empty() {
-                    args.insert("needs".to_string(), json!(needs));
-                }
-                op("add_node", args)
-            }
-            Self::AddAgent {
-                graph,
-                rev,
-                id,
-                role,
-                card_url,
-            } => {
-                let mut args = Map::new();
-                args.insert("graph".to_string(), Value::String(require(graph, "图 id")?));
-                args.insert("rev".to_string(), json!(rev));
-                args.insert("id".to_string(), Value::String(require(id, "智能体 id")?));
-                args.insert("role".to_string(), Value::String(require(role, "角色")?));
-                let card_url = card_url.trim();
-                if !card_url.is_empty() {
-                    args.insert("card_url".to_string(), Value::String(card_url.to_string()));
-                }
-                op("add_agent", args)
-            }
-            Self::LinkNodes {
-                graph,
-                rev,
-                from,
-                to,
-                kind,
-            } => {
-                let mut args = Map::new();
-                args.insert("graph".to_string(), Value::String(require(graph, "图 id")?));
-                args.insert("rev".to_string(), json!(rev));
-                args.insert(
-                    "from".to_string(),
-                    Value::String(require(from, "上游节点")?),
-                );
-                args.insert("to".to_string(), Value::String(require(to, "下游节点")?));
-                let kind = kind.trim();
-                if !kind.is_empty() {
-                    args.insert("kind".to_string(), Value::String(kind.to_string()));
-                }
-                op("link_nodes", args)
-            }
-            Self::WriteEntry {
-                graph,
-                rev,
-                id,
-                owner,
-                text,
-                kind,
-            } => {
-                let mut args = Map::new();
-                args.insert("graph".to_string(), Value::String(require(graph, "图 id")?));
-                args.insert("rev".to_string(), json!(rev));
-                args.insert("id".to_string(), Value::String(require(id, "条目 id")?));
-                args.insert(
-                    "owner".to_string(),
-                    Value::String(require(owner, "所属节点")?),
-                );
-                args.insert(
-                    "text".to_string(),
-                    Value::String(require(text, "条目文本")?),
-                );
-                let kind = kind.trim();
-                if !kind.is_empty() {
-                    args.insert("kind".to_string(), Value::String(kind.to_string()));
-                }
-                op("write_entry", args)
-            }
-            Self::ClaimNode { graph, rev, node } => {
-                let mut args = Map::new();
-                args.insert("graph".to_string(), Value::String(require(graph, "图 id")?));
-                args.insert("rev".to_string(), json!(rev));
-                args.insert("node".to_string(), Value::String(require(node, "节点 id")?));
-                op("claim_node", args)
-            }
-            Self::SubmitNode {
-                graph,
-                rev,
-                node,
-                result,
-            } => {
-                let mut args = Map::new();
-                args.insert("graph".to_string(), Value::String(require(graph, "图 id")?));
-                args.insert("rev".to_string(), json!(rev));
-                args.insert("node".to_string(), Value::String(require(node, "节点 id")?));
-                args.insert(
-                    "result".to_string(),
-                    Value::String(require(result, "结果")?),
-                );
-                op("submit_node", args)
-            }
-            Self::FailNode {
-                graph,
-                rev,
-                node,
-                note,
-            } => {
-                let mut args = Map::new();
-                args.insert("graph".to_string(), Value::String(require(graph, "图 id")?));
-                args.insert("rev".to_string(), json!(rev));
-                args.insert("node".to_string(), Value::String(require(node, "节点 id")?));
-                let note = note.trim();
-                if !note.is_empty() {
-                    args.insert("note".to_string(), Value::String(note.to_string()));
-                }
-                op("fail_node", args)
-            }
-            Self::CancelNode {
-                graph,
-                rev,
-                node,
-                note,
-            } => {
-                let mut args = Map::new();
-                args.insert("graph".to_string(), Value::String(require(graph, "图 id")?));
-                args.insert("rev".to_string(), json!(rev));
-                args.insert("node".to_string(), Value::String(require(node, "节点 id")?));
-                let note = note.trim();
-                if !note.is_empty() {
-                    args.insert("note".to_string(), Value::String(note.to_string()));
-                }
-                op("cancel_node", args)
-            }
-            Self::RetryNode { graph, rev, node } => {
-                let mut args = Map::new();
-                args.insert("graph".to_string(), Value::String(require(graph, "图 id")?));
-                args.insert("rev".to_string(), json!(rev));
-                args.insert("node".to_string(), Value::String(require(node, "节点 id")?));
-                op("retry_node", args)
-            }
-            Self::SupersedeNode {
-                graph,
-                rev,
-                node,
-                note,
-            } => {
-                let mut args = Map::new();
-                args.insert("graph".to_string(), Value::String(require(graph, "图 id")?));
-                args.insert("rev".to_string(), json!(rev));
-                args.insert("node".to_string(), Value::String(require(node, "节点 id")?));
-                let note = note.trim();
-                if !note.is_empty() {
-                    args.insert("note".to_string(), Value::String(note.to_string()));
-                }
-                op("supersede_node", args)
-            }
-            Self::SearchExperiences { question } => {
-                let mut args = Map::new();
-                let question = question.trim();
-                if !question.is_empty() {
-                    args.insert("question".to_string(), Value::String(question.to_string()));
-                }
-                op("search_experiences", args)
-            }
-            Self::ListMethods => op("list_methods", Map::new()),
-            Self::GetMethod { id } => {
-                let mut args = Map::new();
-                args.insert("id".to_string(), Value::String(require(id, "方法 id")?));
-                op("get_method", args)
-            }
-        }
+        Ok((self.tool, Value::Object(self.args.clone())))
     }
 }
 
@@ -862,42 +612,27 @@ mod tests {
         assert!(validate_agent_id("A").is_err());
         assert!(validate_agent_id("a_b").is_err());
 
-        let (tool, args) = KhalaOp::AddNode {
-            graph: "g".to_string(),
-            rev: 3,
-            id: "research".to_string(),
-            agent: "worker".to_string(),
-            title: "调研".to_string(),
-            payload: "".to_string(),
-            needs: "goal, spec  ".to_string(),
-        }
-        .tool_call()
-        .unwrap();
+        let (tool, args) =
+            KhalaOp::add_node("g", 3, "research", "worker", "调研", "", "goal, spec  ")
+                .unwrap()
+                .tool_call()
+                .unwrap();
         assert_eq!(tool, "add_node");
         assert_eq!(args["rev"], 3);
         assert_eq!(args["needs"], json!(["goal", "spec"]));
         assert!(args.get("payload").is_none(), "空的可选字段不发送");
 
-        let error = KhalaOp::CreateGraph {
-            goal: "  ".to_string(),
-            criteria: String::new(),
-        }
-        .tool_call()
-        .unwrap_err();
+        let error = KhalaOp::create_graph("  ", "").err().expect("缺目标应报错");
         assert!(error.contains("目标"));
 
-        let (tool, args) = KhalaOp::WriteEntry {
-            graph: "g".to_string(),
-            rev: 2,
-            id: "e1".to_string(),
-            owner: "goal".to_string(),
-            text: "hello".to_string(),
-            kind: String::new(),
-        }
-        .tool_call()
-        .unwrap();
+        let (tool, args) = KhalaOp::write_entry("g", 2, "e1", "goal", "hello", "")
+            .unwrap()
+            .tool_call()
+            .unwrap();
         assert_eq!(tool, "write_entry");
         assert!(args.get("kind").is_none());
+        assert_eq!(KhalaOp::list_methods().graph_id(), None);
+        assert!(KhalaOp::get_method("m").unwrap().is_read());
     }
 
     #[test]

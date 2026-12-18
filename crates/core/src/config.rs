@@ -489,6 +489,21 @@ impl EndpointToken {
     pub fn matches(&self, candidate: &str) -> bool {
         constant_time_eq(candidate.as_bytes(), &self.token)
     }
+
+    /// `Authorization` 头的值是否携带与配置凭据一致的 Bearer token。
+    pub fn matches_authorization(&self, header: Option<&str>) -> bool {
+        header.is_some_and(|value| bearer_matches(Some(value), &self.token))
+    }
+}
+
+/// `Authorization` 头的值是否携带与 `token` 一致的 Bearer 凭据。
+pub fn bearer_matches(header: Option<&str>, token: &[u8]) -> bool {
+    header
+        .and_then(|value| value.split_once(' '))
+        .is_some_and(|(scheme, credential)| {
+            scheme.eq_ignore_ascii_case("bearer")
+                && constant_time_eq(credential.trim().as_bytes(), token)
+        })
 }
 
 /// 不提前退出的字节比较，避免用响应时间试探 token。

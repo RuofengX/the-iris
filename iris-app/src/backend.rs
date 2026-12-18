@@ -332,6 +332,30 @@ impl WslBackend {
         Ok(self.stack_ok("logs", &extra, None)?.stdout)
     }
 
+    /// 从 WSL 发行版里查出 Windows 宿主地址（WSL 里访问 Windows 上的服务用这个
+    /// 地址，不是 127.0.0.1）。取 WSL 默认路由的网关；查不到时退回错误。
+    pub fn host_address(&self) -> Result<String, String> {
+        let args = vec![
+            "-d".to_string(),
+            self.distro.clone(),
+            "-u".to_string(),
+            "iris".to_string(),
+            "--".to_string(),
+            "sh".to_string(),
+            "-c".to_string(),
+            "ip route show default | awk '{print $3; exit}'".to_string(),
+        ];
+        let output = self.run_wsl(&args, None)?;
+        let address = output.stdout.trim().to_string();
+        if output.status != 0 || address.is_empty() {
+            return Err(format!(
+                "查不到 WSL 里访问 Windows 宿主的地址：{}",
+                output.summary()
+            ));
+        }
+        Ok(address)
+    }
+
     /// 完整启动流程：导入（如需）→ 配置 → 拉起 → 拿连接信息。
     pub fn ensure_ready(
         &self,

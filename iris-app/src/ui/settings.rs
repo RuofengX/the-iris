@@ -3,6 +3,7 @@
 
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::radio::RadioGroup;
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
     ActiveTheme as _,
     button::{Button, ButtonVariants as _},
@@ -79,6 +80,8 @@ pub struct SettingsState {
     pub boxes_token_file: Entity<InputState>,
     /// 远端 boxes 租户。
     pub boxes_tenant: Entity<InputState>,
+    /// 是否向 infer 暴露本机 shell 工具。
+    pub local_shell: bool,
     /// 错误。
     pub error: Option<String>,
     /// 信息提示。
@@ -163,6 +166,7 @@ impl SettingsState {
                 &remote.boxes_token_file,
             ),
             boxes_tenant: widgets::new_input(window, cx, "iris", &remote.boxes_tenant),
+            local_shell: settings.local_shell,
             error: None,
             note: None,
         }
@@ -248,6 +252,7 @@ impl AppView {
             provider,
             theme: crate::theme::theme_from_index(self.settings_ui.theme_index),
             last_agent,
+            local_shell: self.settings_ui.local_shell,
         })
     }
 
@@ -501,6 +506,25 @@ pub(crate) fn render(
             ));
         }
     }
+
+    // 本机工具（MCP 形式提供给 infer）
+    body = body.child(group(
+        "本机工具（工具管理）",
+        Some("开启后桌面端在随机回环端口上以 Bearer 鉴权的 MCP 端点暴露本机 shell 工具，经 iris.mcp 交给 infer。高风险：模型可直接在本机执行命令；只在本地 WSL2 后端可用。"),
+        cx,
+        h_flex()
+            .items_center()
+            .gap(px(10.0))
+            .child(
+                Switch::new("settings-local-shell")
+                    .checked(view.settings_ui.local_shell)
+                    .on_change(cx.listener(|view, checked, _, cx| {
+                        view.settings_ui.local_shell = *checked;
+                        cx.notify();
+                    })),
+            )
+            .child(widgets::hint("向 infer 暴露本机 shell MCP 工具", cx)),
+    ));
 
     // 操作按钮
     let stop_label = match view.settings_ui.profile_kind {

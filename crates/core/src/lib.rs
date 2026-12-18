@@ -26,7 +26,7 @@ pub mod infer;
 pub mod protocol;
 #[cfg(unix)]
 pub mod safe_fs;
-#[cfg(feature = "store")]
+#[cfg(any(feature = "store", feature = "store-dir"))]
 pub mod store;
 pub mod tool;
 
@@ -38,10 +38,8 @@ pub use infer::{Cancel, End, InferError, Inference, Run, Step, TaskScope};
 pub use rig_core::streaming::{Item, PartKind, StreamEvent};
 #[cfg(unix)]
 pub use safe_fs::SafeError;
-#[cfg(feature = "store")]
+#[cfg(any(feature = "store", feature = "store-dir"))]
 pub use store::{SessionStore, StoreError};
 pub use tool::{
     A2aCardBuilder, A2aToolError, McpConfig, McpError, McpServer, Toolbox, ToolboxError,
 };
-#[cfg(unix)]
-pub use tool::{Shell, ShellTool};

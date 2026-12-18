@@ -1,30 +1,17 @@
 //! 一轮 A2A 对话：流式/非流式统一走 `core::a2a::call`，把事件折成界面增量。
 //!
-//! 事件累积复用 `core::a2a::Assembly`（artifact 合并、答案取舍与思考分离与最终
-//! 回答同一套规则）；增量规则与 irish 的一致（流式路径分片直接发，非流式重算）。
+//! 事件折叠复用 `core::a2a::Emitter` 与 `core::a2a::Update`（与 irish 同一份规则：
+//! 流式路径分片直接发，非流式路径用 `Assembly` 重算整段）。
 
 use std::sync::Arc;
 
-use a2a::{Message, Part, Role, StreamResponse, TaskArtifactUpdateEvent, TaskState, TaskStatus};
+use a2a::{Message, Part, Role, TaskState};
 use a2a_client::{A2AClient, Transport};
 use core::Cancel;
-use core::a2a::{Assembly, Call, parts_text};
-use core::protocol::ARTIFACT_REASONING;
+use core::a2a::{Call, Emitter};
 
-/// 界面增量。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Update {
-    /// 回答文本追加。
-    TextDelta(String),
-    /// 回答整段替换。
-    TextReplace(String),
-    /// 思考文本追加。
-    ReasoningDelta(String),
-    /// 思考整段替换。
-    ReasoningReplace(String),
-    /// 工作态进度文本。
-    Progress(String),
-}
+/// 界面增量：统一用 `core::a2a::Update`。
+pub use core::a2a::Update;
 
 /// 一轮结束后的结果。
 #[derive(Clone, Debug, Default)]
@@ -111,6 +98,7 @@ pub async fn run_turn<F>(
     text: String,
     context_id: Option<String>,
     task_id: Option<String>,
+    mcp: Vec<core::McpConfig>,
     cancel: Cancel,
     mut on_update: F,
 ) -> Result<TurnResult, String>
@@ -120,9 +108,19 @@ where
     let mut message = Message::new(Role::User, vec![Part::text(text)]);
     message.context_id = context_id.clone();
     message.task_id = task_id.clone();
+    let metadata = if mcp.is_empty() {
+        None
+    } else {
+        let mut metadata = std::collections::HashMap::new();
+        metadata.insert(
+            core::protocol::META_MCP.to_string(),
+            serde_json::to_value(mcp).expect("McpConfig 应当可以序列化"),
+        );
+        Some(metadata)
+    };
     let call = Call::new(message)
         .streaming(streaming)
-        .metadata(None)
+        .metadata(metadata)
         .cancel(cancel);
     let mut emitter = Emitter::new(streaming, &mut on_update);
     let result = core::a2a::call(&client, call, |event| emitter.apply(event)).await;
@@ -146,139 +144,6 @@ where
     }
 }
 
-/// 把流事件折成界面增量，并记住已发出去的内容。
-struct Emitter<'a, F> {
-    on: &'a mut F,
-    streaming: bool,
-    assembly: Assembly,
-    emitted: String,
-    emitted_reasoning: String,
-}
-
-impl<'a, F> Emitter<'a, F>
-where
-    F: FnMut(Update),
-{
-    fn new(streaming: bool, on: &'a mut F) -> Self {
-        Self {
-            on,
-            streaming,
-            assembly: Assembly::default(),
-            emitted: String::new(),
-            emitted_reasoning: String::new(),
-        }
-    }
-
-    fn apply(&mut self, event: &StreamResponse) {
-        match event {
-            StreamResponse::Task(task) => {
-                self.progress(&task.status);
-                if self.streaming {
-                    return;
-                }
-            }
-            StreamResponse::StatusUpdate(update) => {
-                self.progress(&update.status);
-                if self.streaming {
-                    return;
-                }
-            }
-            StreamResponse::ArtifactUpdate(update) if self.streaming => {
-                self.chunk(update);
-                return;
-            }
-            _ => {}
-        }
-        self.assembly.apply(event);
-        self.emit();
-    }
-
-    fn finish(&mut self, reply: &core::a2a::Reply) {
-        self.set_text(reply.text());
-        self.set_reasoning(reply.reasoning.clone());
-    }
-
-    fn progress(&mut self, status: &TaskStatus) {
-        if !matches!(status.state, TaskState::Working | TaskState::Submitted) {
-            return;
-        }
-        let Some(message) = &status.message else {
-            return;
-        };
-        let text = parts_text(&message.parts);
-        if !text.trim().is_empty() {
-            (self.on)(Update::Progress(text));
-        }
-    }
-
-    fn chunk(&mut self, update: &TaskArtifactUpdateEvent) {
-        let text = parts_text(&update.artifact.parts);
-        if text.is_empty() {
-            return;
-        }
-        let append = update.append.unwrap_or(false);
-        if update.artifact.artifact_id == ARTIFACT_REASONING {
-            if append {
-                self.add_reasoning(&text);
-            } else {
-                self.set_reasoning(text);
-            }
-        } else if append {
-            self.add_text(&text);
-        } else {
-            self.set_text(text);
-        }
-    }
-
-    fn emit(&mut self) {
-        let reply = self.assembly.current();
-        self.set_text(reply.text());
-        self.set_reasoning(reply.reasoning);
-    }
-
-    fn add_text(&mut self, delta: &str) {
-        (self.on)(Update::TextDelta(delta.to_string()));
-        self.emitted.push_str(delta);
-    }
-
-    fn set_text(&mut self, text: String) {
-        if text == self.emitted {
-            return;
-        }
-        match text.strip_prefix(self.emitted.as_str()) {
-            Some(suffix) => {
-                let suffix = suffix.to_string();
-                if !suffix.is_empty() {
-                    (self.on)(Update::TextDelta(suffix));
-                }
-            }
-            None => (self.on)(Update::TextReplace(text.clone())),
-        }
-        self.emitted = text;
-    }
-
-    fn add_reasoning(&mut self, delta: &str) {
-        (self.on)(Update::ReasoningDelta(delta.to_string()));
-        self.emitted_reasoning.push_str(delta);
-    }
-
-    fn set_reasoning(&mut self, text: String) {
-        if text == self.emitted_reasoning {
-            return;
-        }
-        match text.strip_prefix(self.emitted_reasoning.as_str()) {
-            Some(suffix) => {
-                let suffix = suffix.to_string();
-                if !suffix.is_empty() {
-                    (self.on)(Update::ReasoningDelta(suffix));
-                }
-            }
-            None => (self.on)(Update::ReasoningReplace(text.clone())),
-        }
-        self.emitted_reasoning = text;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,8 +153,8 @@ mod tests {
         let mut updates = Vec::new();
         let mut sink = |update| updates.push(update);
         let mut emitter = Emitter::new(true, &mut sink);
-        // 流式分片直接追加。
-        let update = TaskArtifactUpdateEvent {
+        // 流式分片直接追加（折叠规则由 core 的 Emitter 单测覆盖）。
+        let update = a2a::TaskArtifactUpdateEvent {
             task_id: "t".to_string(),
             context_id: "c".to_string(),
             artifact: a2a::Artifact {
@@ -304,8 +169,8 @@ mod tests {
             last_chunk: Some(false),
             metadata: None,
         };
-        emitter.apply(&StreamResponse::ArtifactUpdate(update));
-        assert_eq!(updates, vec![Update::TextDelta("你好".to_string())]);
+        emitter.apply(&a2a::StreamResponse::ArtifactUpdate(update));
+        assert_eq!(updates, vec![Update::Text("你好".to_string())]);
         assert_eq!(state_label(&Some(TaskState::Completed)), "完成");
         assert_eq!(state_label_from_name("TASK_STATE_CANCELED"), "已取消");
     }

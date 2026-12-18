@@ -298,7 +298,7 @@ JSON-RPC `invalid_params` 错误。
 
 安全实现路径：宿主工作目录由每租户的 bind mount 与容器 `/workspace` 共享，
 fs 工具直接操作该宿主目录，而不是走 Podman archive API（避免 tar 历史安全问题
-与整目录传输开销，也与 `docs/research/toolbox.md` 方案对比里「宿主直接操作租户
+与整目录传输开销，也与「宿主直接操作租户
 工作目录」的 v1 主路径结论一致）。语法层先拒绝 `..`、出界绝对路径与 NUL；再从
 可信工作目录 FD 出发，用 `openat2`（`RESOLVE_BENEATH` / `NO_SYMLINKS` / `O_NOFOLLOW`）
 逐段打开，所有实际 I/O 都基于已打开的 FD，不在路径检查后再按路径重开。写入/创建

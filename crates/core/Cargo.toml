@@ -9,7 +9,7 @@ tokio.workspace = true
 tokio-util.workspace = true
 rig-core.workspace = true
 rig-reqwest.workspace = true
-rig-memory = { workspace = true, optional = true }
+rig-memory = { workspace = true, optional = true, features = ["fs"] }
 rig-sqlite = { workspace = true, optional = true }
 rig-rmcp.workspace = true
 rmcp = { workspace = true, features = ["server", "transport-async-rw", "transport-io", "transport-streamable-http-server"] }
@@ -33,10 +33,12 @@ hex.workspace = true
 url.workspace = true
 
 [features]
-# 会话存储（rig-memory + rig-sqlite + tokio-rusqlite）。服务端与 irish 用默认特征；
-# Windows 桌面端只复用 A2A/MCP 客户端，可关掉以免引入不相关的 SQLite/C 依赖。
+# 会话存储：`store` 是 SQLite（rig-sqlite + tokio-rusqlite），服务端与 irish 用默认特征；
+# `store-dir` 是 rig-memory 的纯文件 DirStore（feature fs，只有标准库，无 C 依赖），
+# Windows 桌面端或不需要 SQLite 的部署只开它。两个可以同时开。
 default = ["store"]
 store = ["dep:rig-memory", "dep:rig-sqlite", "dep:tokio-rusqlite"]
+store-dir = ["dep:rig-memory"]
 
 [target.'cfg(unix)'.dependencies]
 # 安全文件操作用 openat2/RESOLVE_BENEATH，进程组与文件属主/权限用 process 扩展。
