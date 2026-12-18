@@ -293,6 +293,39 @@ async fn 一次流式推理并把上下文落库() {
     assert_eq!(context[1], rig_core::completion::Message::user("在吗"));
 }
 
+/// 高频逐 token 文本增量不能把流式订阅者挤出上游的 32 条广播缓冲。
+/// 旧实现每个 chunk 发一条事件，消费者稍慢就会收到
+/// `subscription fell behind active execution`（客户端只看到 Internal error）。
+#[tokio::test]
+async fn 高频文本增量不会让流式订阅者落后() {
+    let chunks = (0..200).map(|_| MockStreamEvent::text("字"));
+    let running = start(model([turn(chunks)]), vec![]).await;
+    let card = AgentCardResolver::new(None)
+        .resolve(&format!("{}/agents/{AGENT}", running.base))
+        .await
+        .expect("能读到卡片");
+    let client = client(&card).await;
+    let mut stream = client
+        .send_streaming_message(&request("说很多"))
+        .await
+        .expect("开始流式推理");
+    // 拉一项（任务快照）后故意停顿，让服务端把整轮事件都产完；旧实现下
+    // 200 条逐 token 事件会把接收端落下 32 条以上。
+    let first = stream.next().await.expect("应有事件").expect("首个事件");
+    assert!(
+        matches!(first, StreamResponse::Task(_)),
+        "首个事件应是任务快照"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let mut events = vec![first];
+    while let Some(event) = stream.next().await {
+        events.push(event.expect("停顿后不应收到落后错误"));
+    }
+    let (_, state, text) = summarize(&events);
+    assert_eq!(state, Some(TaskState::Completed));
+    assert_eq!(text, "字".repeat(200));
+}
+
 /// 等会话落库完成：答案与终态先发给客户端，落库在之后完成。
 async fn wait_saved(shared: &Shared, key: &str, expected: usize) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);

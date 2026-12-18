@@ -525,48 +525,111 @@ async fn run_task(
         inference = inference.with_temperature(temperature);
     }
 
-    let mut text_started = false;
-    let mut reasoning_started = false;
+    // 上游 a2a-server-lf 用容量 32 的 broadcast 把执行事件交给流式订阅者；
+    // 模型逐 token 吐文本时事件数很容易超过 32，订阅者稍慢就收到
+    // 「subscription fell behind active execution」（客户端只能看到一条
+    // Internal error）。把文本/思考增量按字节攒一批再发，既保留流式观感，
+    // 又把事件数压到缓冲容量以内。
+    const STREAM_FLUSH_BYTES: usize = 128;
+    #[derive(Default)]
+    struct StreamBuffer {
+        text: String,
+        text_started: bool,
+        reasoning: String,
+        reasoning_started: bool,
+    }
+    let buffer = Arc::new(Mutex::new(StreamBuffer::default()));
     // 有没有文本真的流出去过。取消时据此决定要不要补发答案：已经流出去的
     // 半截文本不能被旧的已完成 step 整段替换。
     let streamed_text = Arc::new(AtomicBool::new(false));
-    let text_streamed = Arc::clone(&streamed_text);
     let event_sender = sender.clone();
     let event_cancel = cancel.clone();
     let event_task = task_id.clone();
     let event_context = context_id.clone();
+    let event_buffer = Arc::clone(&buffer);
+    let event_streamed = Arc::clone(&streamed_text);
     let on_event = move |item: Item<StreamEvent>| {
         let Item::Event(event) = item else {
             return;
         };
-        let update = match event {
+        let mut buffer = event_buffer
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        match event {
             StreamEvent::Text { text, .. } if !text.is_empty() => {
-                let append = text_started;
-                text_started = true;
-                text_streamed.store(true, Ordering::Relaxed);
-                Some(artifact_update(
-                    &event_task,
-                    &event_context,
-                    ARTIFACT_RESPONSE,
-                    append,
-                    text,
-                ))
+                buffer.text.push_str(&text);
+                if buffer.text.len() >= STREAM_FLUSH_BYTES {
+                    let append = buffer.text_started;
+                    buffer.text_started = true;
+                    let chunk = std::mem::take(&mut buffer.text);
+                    event_streamed.store(true, Ordering::Relaxed);
+                    send(
+                        &event_sender,
+                        &event_cancel,
+                        artifact_update(
+                            &event_task,
+                            &event_context,
+                            ARTIFACT_RESPONSE,
+                            append,
+                            chunk,
+                        ),
+                    );
+                }
             }
             StreamEvent::Reasoning { text, .. } if !text.is_empty() => {
-                let append = reasoning_started;
-                reasoning_started = true;
-                Some(artifact_update(
-                    &event_task,
-                    &event_context,
-                    ARTIFACT_REASONING,
-                    append,
-                    text,
-                ))
+                buffer.reasoning.push_str(&text);
+                if buffer.reasoning.len() >= STREAM_FLUSH_BYTES {
+                    let append = buffer.reasoning_started;
+                    buffer.reasoning_started = true;
+                    let chunk = std::mem::take(&mut buffer.reasoning);
+                    send(
+                        &event_sender,
+                        &event_cancel,
+                        artifact_update(
+                            &event_task,
+                            &event_context,
+                            ARTIFACT_REASONING,
+                            append,
+                            chunk,
+                        ),
+                    );
+                }
             }
-            _ => None,
-        };
-        if let Some(update) = update {
-            send(&event_sender, &event_cancel, update);
+            _ => {}
+        }
+    };
+
+    // 把攒着的文本/思考增量在终态（或失败）之前发掉。
+    let flush_pending = {
+        let sender = sender.clone();
+        let cancel = cancel.clone();
+        let task_id = task_id.clone();
+        let context_id = context_id.clone();
+        let streamed_text = Arc::clone(&streamed_text);
+        let buffer = Arc::clone(&buffer);
+        move || {
+            let mut buffer = buffer.lock().unwrap_or_else(|error| error.into_inner());
+            if !buffer.text.is_empty() {
+                let append = buffer.text_started;
+                buffer.text_started = true;
+                let chunk = std::mem::take(&mut buffer.text);
+                streamed_text.store(true, Ordering::Relaxed);
+                send(
+                    &sender,
+                    &cancel,
+                    artifact_update(&task_id, &context_id, ARTIFACT_RESPONSE, append, chunk),
+                );
+            }
+            if !buffer.reasoning.is_empty() {
+                let append = buffer.reasoning_started;
+                buffer.reasoning_started = true;
+                let chunk = std::mem::take(&mut buffer.reasoning);
+                send(
+                    &sender,
+                    &cancel,
+                    artifact_update(&task_id, &context_id, ARTIFACT_REASONING, append, chunk),
+                );
+            }
         }
     };
 
@@ -587,6 +650,7 @@ async fn run_task(
     };
 
     let outcome = inference.run_streaming_with_tools(on_event, on_tool).await;
+    flush_pending();
     let context = inference.into_context();
     // 最后一份上下文走同一个队列；关掉队列后由 saver 把队列排空并落盘。
     let _ = save_tx.send(context);

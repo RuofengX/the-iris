@@ -128,6 +128,7 @@ MCP 工具有三个来源：所有卡片共享的默认 MCP（`IRIS_INFER__DEFAU
 - 任务开始后先发一条 `Task` 快照（状态 `Working`，带 `history`、已有 artifacts 与清理后的 metadata），之后发事件：
   - 模型文本分片进 artifact id `response`（第一片 `append=false`，之后 `append=true`）；
   - 思考分片进独立的 artifact id `reasoning`（不算答案正文）；
+  - 文本/思考增量按 128 字节攒一批再发（不是每个 token 一条事件）：上游 `a2a-server-lf` 的流式广播缓冲只有 32 条，逐 token 事件一快就会让稍慢的调用方收到 `subscription fell behind active execution`（客户端只能看到一条 `Internal error`）；每批首片 `append=false`、后续 `append=true`，顺序与内容不变；
   - 工具执行结果发 `Working` status update（文本 `工具 <名字> 完成` 或 `失败`）；
   - 结束时用完整答案替换 `response` artifact（`append=false`、`last_chunk=true`），然后发终态 status update；本轮答案为空时也会发一次空文本的替换，避免续接非终态任务时上一轮留在 `Task.artifacts` 里的 `response` 被当成本轮答案。
 - 终态 status update 与终态答案 artifact 的 metadata 都带 `iris.usage`（rig `Usage` 的 JSON），供 khala 等客户端读回用量。失败原因文本覆盖模型停止原因（如 `模型输出被长度截断`、`模型调用失败: ...`）以及模型要调用工具但没有可用工具的情况；`iris.mcp` 非法或连不上时任务以 `Failed` 或流错误结束。
