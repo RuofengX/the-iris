@@ -54,18 +54,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     match args.command {
         Command::Serve => {
             // 对外 HTTP 端点的配置先取完并校验；缺凭据/租户时启动即失败。
-            let http = match (
-                config.http_listen(),
-                config.http_tenant(),
-                config.http_token()?,
-            ) {
-                (Some(listen), Some(tenant), Some(token)) => {
-                    Some((listen, tenant, Arc::new(token)))
-                }
-                (None, _, _) => None,
-                _ => {
+            let http = match (config.http_listen(), config.http_token()?) {
+                (Some(listen), Some(token)) => Some((
+                    listen,
+                    daemon::HttpTenants::from_config(&config),
+                    Arc::new(token),
+                )),
+                (None, _) => None,
+                (Some(_), None) => {
                     return Err(
-                        "配置了对外 HTTP 监听但租户或 Bearer 凭据不完整（IRIS_BOXES__HTTP__TENANT / TOKEN_FILE）"
+                        "配置了对外 HTTP 监听但缺少 Bearer 凭据文件（IRIS_BOXES__HTTP__TOKEN_FILE）"
                             .into(),
                     );
                 }
@@ -156,9 +154,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             };
 
             eprintln!("boxes 正在监听 {}", socket.display());
-            if let Some((listen, tenant, _)) = &http {
+            if let Some((listen, tenants, _)) = &http {
                 eprintln!(
-                    "boxes 正在监听 http://{listen}/tenants/{tenant}/mcp（对外 HTTP，需 Bearer 凭据）"
+                    "boxes 正在监听 http://{listen}/tenants/<tenant>/mcp（对外 HTTP，需 Bearer 凭据；租户范围：{}）",
+                    if tenants.allow_all {
+                        "任意合法租户".to_string()
+                    } else {
+                        tenants.tenants.join(", ")
+                    }
                 );
             }
             let access = Arc::new(boxes::tenant::TenantAccess::new(
@@ -169,8 +172,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let tcp_backend = Arc::clone(&backend);
             let tcp_serve = async move {
                 match (tcp, http) {
-                    (Some(listener), Some((_, tenant, token))) => {
-                        daemon::serve_tcp(listener, tcp_backend, tenant, token).await
+                    (Some(listener), Some((_, tenants, token))) => {
+                        daemon::serve_tcp(listener, tcp_backend, tenants, token).await
                     }
                     _ => std::future::pending().await,
                 }

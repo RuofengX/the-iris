@@ -47,38 +47,48 @@ Windows 10 及以上的一台桌面智能体：一个基于 GPUI Kit 1.0 的本�
 - 五个视图：**对话**（本地会话持久、智能体选择、A2A 流式 Markdown、思考/进度、
   取消）、**智能体**（卡片 CRUD、默认卡片、`allow_self`、自带 MCP JSON）、
   **图谱**（图列表与详情、运行控制、节点操作、图编辑表单、经验、方法）、
-  **沙盒**（工作目录浏览、文件读写、目录/删除、前台 shell）、**设置**（本地 WSL2 /
-  远端、模型、主题、状态、停止后端）。
+  **沙盒**（多沙箱列表/新建/切换/删除、工作目录浏览、文件读写、目录/删除、前台 shell）、**设置**（多层菜单：主后端 + 四种 boxes 后端、模型、WSL2 一键部署向导、主题、本机工具、关于与状态、停止后端）。
 - 后台 worker 在线程内 tokio 运行时里处理连接、聊天流与全部请求；界面用 30ms
   轮询收取事件，只在有事件时重绘；聊天任务与其它请求互不阻塞。
 - 界面与 irish 共用 `core::a2a::{Update, Emitter}` 做事件折叠；khala 操作表驱动
   （`KhalaOp` 工具名 + 参数表，不再为每个操作写枚举与 match）。
 - 可注入 `CommandRunner` 的 WSL2 控制层，使 `wsl.exe` 交互可在非 Windows 上单测。
 
-已有：上述全部已实现并通过编译；24 项库测试覆盖设置往返与坏文件回退、连接 wire
+- 设置是多层菜单（GPUI Kit `Settings`：分组 → 页面 → 设置组）：连接与后端、模型、
+  WSL2 一键部署、外观、本机工具、关于；状态与错误就地显示。
+- 沙盒面板管理**多个沙箱**（左侧列表显示运行状态，新建/切换/删除确认框）；每个
+  沙箱是一个租户工作目录 + 一个容器，切换后文件区与 `iris.mcp` 的 boxes 端点跟着切。
+- boxes 后端四种分别配置：podman（irisOS 原生）、docker、wsl2（AlmaLinux 镜像里的
+  podman）、ssh；不再在桌面端单独暴露「另一个 boxes MCP 服务」（转发能力保留在
+  boxes 二进制，供 irisOS 侧做代理层）。
+- WSL2 一键部署向导（`src/wsl_deploy.rs`）：在新系统联网部署 WSL2 + AlmaLinux 10
+  官方 WSL 镜像（校验 SHA-256）+ podman + Iris 后端套件 + AlmaLinux 沙箱镜像 +
+  boxes + 初始沙箱容器；步骤进度在设置页实时显示。
+
+已有：上述全部已实现并通过编译；26 项库测试覆盖设置往返与坏文件回退、连接 wire
 解析与 token 脱敏、远端 token 文件强制、WSL 命令序列/导入/密钥只走 stdin、
-会话存储、卡片 id 与 khala 工具参数映射、图模型解析、状态标签与流式增量规则；
-`tests/ui.rs` 的 1 项 GPUI Kit 无头界面测试打开应用壳并点导航依次切完五个视图。
+WSL2 部署向导（缓存镜像 + 假 runner 走完八步）、多沙箱客户端与管理接口、会话存储、
+卡片 id 与 khala 工具参数映射、图模型解析、状态标签与流式增量规则；`tests/ui.rs`
+的 1 项 GPUI Kit 无头界面测试打开应用壳并点导航依次切完五个视图（含设置面板）。
 GPUI Kit 官方技能存在 `.agents/skills/gpui-kit` 与 `gpui-kit-design-guides`。
 
 还差：
 
 - Windows 真机上跑 GUI 与 WSL2 的端到端验收（当前 Linux 容器只能编译与逻辑单测，
-  没有 Windows 与 WSL2）。
+  没有 Windows 与 WSL2）；向导的联网下载/导入/安装只在假 runner 上测过，需要在
+  Windows 真机跑一次完整部署。
 - 更多 `#[gpui_kit::test]` 界面回归用例（输入提交、列表点击、表单同步等）：
   已有导航切页用例，其余待补。
-- 已实现 boxes 多后端（见下文第 3 节）：`boxes` 支持 podman / docker / SSH 引擎与
-  「上游 boxes MCP 转发」，`iris-app` 设置分别配置 podman（irisOS 原生）、docker、
-  wsl2（最新 AlmaLinux + podman）、SSH、另一个 boxes MCP HTTP 服务五种后端。
 - 后续需求（调研线程计划，未在本轮实现）：内置浏览器 + CDP 自动化 + 民警数字
   证书桥、A2A 卡片看板与分布式浏览器调用、跨平台无外部依赖嵌入式数据库（先继续
   用 `rig-memory` 的 `DirStore`）。
 - 代码签名、安装器与自动更新；Windows 图标资源。
 - 列表较长时的虚拟化（当前用普通滚动列表；数据量小不影响，但不是终态性能）。
 
-验收：`cargo test --manifest-path iris-app/Cargo.toml`（24 库 + 1 界面）+ 编译
-`cargo check --lib --bins`；Windows 上 `scripts/build-windows.ps1` 产出 exe；
-真机验收首次导入、连接、对话流与取消、卡片 CRUD、图操作、沙盒读写/shell。
+验收：`cargo test --manifest-path iris-app/Cargo.toml`（26 库 + 1 界面）+ 编译
+`cargo check --lib --bins`；Windows 上 `scripts/build-windows.ps1` 产出 exe（发布时
+同时带上 `iris-wsl-backend.tar.gz` 供一键部署）；真机验收首次导入/向导、连接、对话流与取消、
+卡片 CRUD、图操作、多沙箱管理/读写/shell。
 
 ### 2. 后端传输（root 工作区）
 
@@ -90,8 +100,10 @@ GPUI Kit 官方技能存在 `.agents/skills/gpui-kit` 与 `gpui-kit-design-guide
   - khala：新增 `IRIS_KHALA__HTTP__LISTEN`（读）、`HTTP__WRITE_LISTEN`（写）、
     `HTTP__READ_TOKEN_FILE`；写端点复用 `WRITE_TOKEN_FILE`。开了监听却缺凭据文件
     启动即失败，不静默降级。
-  - boxes：新增 `IRIS_BOXES__HTTP__LISTEN`、`HTTP__TENANT`（固定租户）、
-    `HTTP__TOKEN_FILE`；对外 HTTP 端点只服务固定租户且每个请求校 Bearer。
+  - boxes：新增 `IRIS_BOXES__HTTP__LISTEN`、`HTTP__TENANT` / `HTTP__TENANTS` /
+    `HTTP__ALLOW_ALL_TENANTS`（multitenant / 多沙箱管理）、`HTTP__TOKEN_FILE`；对外
+    HTTP 端点每个请求校 Bearer，租户边界由允许列表或 allow-all 决定，并新增
+    `GET/POST /sandboxes`、`DELETE /sandboxes/{tenant}` 管理接口。
 - 凭据加载统一到 `core::config::EndpointToken`（0600/0400 普通文件、非空、无空白/
   控制字符、常量时间比较、`Debug` 脱敏），khala 与 boxes 共用。
 - `core` 跨平台：`daemon`/`safe_fs`/`shell` 在 Unix 下；`store` 是可关的 feature；
@@ -99,9 +111,9 @@ GPUI Kit 官方技能存在 `.agents/skills/gpui-kit` 与 `gpui-kit-design-guide
   （直接调工具）供桌面客户端复用。
 
 已有：khala/boxes 的 TCP 入口与凭据、core 的跨平台 cfg 与 client 助手均已实现；
-khala 的 TCP 读写端点（Bearer 401/读/写分离/tool 调用）与 boxes 的 TCP 固定租户
-（无凭据 401、错误租户拒绝、fs_write 成功）有真实服务测试并通过；core/khala/boxes
-原有测试保持通过。
+khala 的 TCP 读写端点（Bearer 401/读/写分离/tool 调用）与 boxes 的 TCP 多租户/管理接口
+（无凭据 401、租户 403、新建/列表/删除沙箱、同凭据多租户 MCP 隔离）有真实服务测试
+并通过；core/khala/boxes 原有测试保持通过。
 
 还差：
 
@@ -129,11 +141,12 @@ khala 的 TCP 读写端点（Bearer 401/读/写分离/tool 调用）与 boxes �
   `IRIS_BOXES__ENGINE_ENDPOINT`（unix/npipe/ssh）支持 Podman（irisOS 原生）、Docker
   引擎与 SSH 远端引擎；`IRIS_BOXES__UPSTREAM__URL/TOKEN_FILE/TENANT` 进入上游 boxes
   MCP 转发模式（只服务上游那个租户，工具错误与取消透传）。`iris-stack configure`
-  接受 `boxes: {engine, endpoint}` 并渲染到 `boxes.env`；非本地 podman 端点时不启动
-  发行版里的 `podman system service`。
-- `iris-app` 设置「沙盒后端（boxes）」分别配置五种后端：podman（irisOS 原生）、docker、
-  wsl2（最新 AlmaLinux + podman）、SSH、另一个 boxes MCP HTTP 服务（URL + token 文件
-  + 租户，直接覆盖 boxes 端点与 `iris.mcp` 里的 boxes）。
+  接受 `boxes: {engine, endpoint, image}` 并渲染到 `boxes.env`（含 `IRIS_BOXES__IMAGE`、
+  `HTTP__ALLOW_ALL_TENANTS=true`）；非本地 podman 端点时不启动发行版里的 `podman system service`。
+- `iris-app` 设置是多层菜单，boxes 后端四种分别配置：podman（irisOS 原生）、docker、
+  wsl2（AlmaLinux 镜像里的 podman）、ssh；多沙箱管理走 boxes 管理接口；WSL2 一键部署
+  向导（`src/wsl_deploy.rs`）联网部署 WSL2 + AlmaLinux 10 + podman + 后端套件 +
+  AlmaLinux 沙箱镜像 + boxes + 初始沙箱容器。
 - `scripts/build-wsl-rootfs.sh` 在 Linux nix devShell 里构建后端二进制、导出沙箱
   镜像归档、`podman build` 并 `podman export` 出 `iris-wsl-rootfs.tar`。
 
@@ -180,7 +193,7 @@ HTTP）。
 
 1. 后端传输与 core 助手（已落地）：khala/boxes TCP + Bearer + `core` 跨平台与
    `resolve_card`/`call_tool` → root 工作区测试全绿。
-2. `iris-app` 库/界面/WSL 控制与脚本（已落地）：Linux 编译 + 18 项库测试 + 6 项
+- `iris-app` 库/界面/WSL 控制与脚本（已落地）：Linux 编译 + 26 项库测试 + 1 界面 + 7 项
    Python 部署测试全绿；`scripts/verify.sh` 已接入。
 3. 构建 rootfs（Linux）：`bash iris-app/scripts/build-wsl-rootfs.sh` →
    `iris-app/dist/iris-wsl-rootfs.tar`。

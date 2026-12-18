@@ -1,9 +1,10 @@
 //! 应用设置（不含任何密钥）：保存到用户配置目录的 `settings.json`。
 //!
 //! 设置分四部分：主后端配置（本地 WSL2 或远端 irisOS 对外 HTTP）、boxes 沙盒
-//! 后端（podman / docker / wsl2 / SSH / 另一个 boxes MCP 服务，分别配置）、模型
-//! 提供方的非敏感字段（模型名/地址；密钥只以 write-only 形式送入后端，不写盘），
-//! 以及界面偏好。token 文件路径只是路径，不是秘密；密钥与 token 的值不进本文件。
+//! 后端（podman / docker / wsl2（AlmaLinux 镜像里的 podman）/ SSH，四种分别配置）、
+//! 模型提供方的非敏感字段（模型名/地址；密钥只以 write-only 形式送入后端，不写盘），
+//! 以及界面偏好与 WSL2 一键部署选项。token 文件路径只是路径，不是秘密；密钥与
+//! token 的值不进本文件。
 
 use std::path::{Path, PathBuf};
 
@@ -79,16 +80,17 @@ impl Profile {
     }
 }
 
-/// boxes 沙盒后端：五种任选一，各自独立配置。
+/// boxes 沙盒后端：四种任选一，各自独立配置。
 ///
-/// 前四种把选项交给主后端的 stack（本地 WSL2 发行版里的 `boxes` 进程）：
-/// `podman` / `docker` / `ssh` 决定引擎种类与端点，`wsl2` 决定在哪台发行版里跑；
-/// `mcp_http` 则直接指向另一个 boxes 的 MCP HTTP 服务（不经本地 stack 的 boxes）。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// 四种都把选项交给主后端的 stack（本地 WSL2 发行版里的 `boxes` 进程）：
+/// `podman` / `docker` / `ssh` 决定引擎种类与端点，`wsl2` 决定在哪条 AlmaLinux
+/// 发行版里跑 podman。多沙箱（新建/切换/删除）在沙箱面板里完成，不再单独配置。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BoxesBackend {
     /// podman（irisOS 原生）：跟主后端（WSL2 发行版里的 rootless podman 或远端
     /// irisOS 的原生 boxes）。
+    #[default]
     Podman,
     /// docker：把 Docker 引擎地址交给本地 WSL2 stack 的 boxes 进程。
     Docker {
@@ -105,20 +107,27 @@ pub enum BoxesBackend {
         /// 引擎端点（`ssh://user@host[:port]`）。
         endpoint: String,
     },
-    /// 另一个 boxes 的 MCP HTTP 服务（直接连 URL + Bearer 凭据）。
-    McpHttp {
-        /// boxes MCP 端点（`http://.../tenants/<tenant>/mcp`）。
-        url: String,
-        /// 端点 Bearer 凭据文件路径（本地）。
-        token_file: String,
-        /// 端点上的租户 id。
-        tenant: String,
-    },
 }
 
-impl Default for BoxesBackend {
+/// WSL2 一键部署向导选项（不含密钥）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WslDeployConfig {
+    /// 部署到哪条 WSL 发行版（默认 `iris-app`）。
+    pub distro: String,
+    /// 后端套件地址：URL（联网下载 `iris-wsl-backend.tar.gz`）或本地文件路径；
+    /// 空时先用随应用分发的 `iris-wsl-backend.tar.gz`。
+    pub backend_bundle_url: String,
+}
+
+impl Default for WslDeployConfig {
     fn default() -> Self {
-        Self::Podman
+        Self {
+            distro: "iris-app".to_string(),
+            backend_bundle_url:
+                "https://github.com/RuofengX/the-iris/releases/latest/download/iris-wsl-backend.tar.gz"
+                    .to_string(),
+        }
     }
 }
 
@@ -151,6 +160,8 @@ pub struct Settings {
     pub last_agent: Option<String>,
     /// 是否向 infer 暴露本机 shell MCP 工具（默认关闭；高风险）。
     pub local_shell: bool,
+    /// WSL2 一键部署向导选项。
+    pub wsl_deploy: WslDeployConfig,
 }
 
 impl Default for Settings {
@@ -162,6 +173,7 @@ impl Default for Settings {
             theme: ThemeChoice::System,
             last_agent: None,
             local_shell: false,
+            wsl_deploy: WslDeployConfig::default(),
         }
     }
 }
@@ -303,7 +315,7 @@ mod tests {
     }
 
     #[test]
-    fn 五种_boxes_后端都能往返且不含密钥值() {
+    fn 四种_boxes_后端都能往返且不含密钥值() {
         let dir = temp_dir("boxes-backend");
         let store = SettingsStore::new(dir.join("settings.json"));
         let backends = [
@@ -316,11 +328,6 @@ mod tests {
             },
             BoxesBackend::Ssh {
                 endpoint: "ssh://ops@build-1:2222".to_string(),
-            },
-            BoxesBackend::McpHttp {
-                url: "http://host:4723/tenants/iris/mcp".to_string(),
-                token_file: "/home/me/boxes.token".to_string(),
-                tenant: "iris".to_string(),
             },
         ];
         for boxes in backends {

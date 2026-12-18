@@ -9,12 +9,13 @@ use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, TitleBar, h_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, ElementId, FontWeight, IntoElement, Render, Subscription, Window, div, px,
+    AnyElement, Context, ElementId, Entity, FontWeight, IntoElement, Render, Subscription, Window,
+    div, px,
 };
 
 use crate::format::truncate;
 use crate::model::CardSpec;
-use crate::settings::{Settings, SettingsStore, data_dir};
+use crate::settings::{Profile, Settings, SettingsStore, data_dir};
 use crate::ui::{agents, boxes, chat, khala, settings as settings_ui, widgets};
 use crate::worker::{Command, ConnectionState, Event, NoticeLevel, WorkerHandle};
 
@@ -125,8 +126,8 @@ pub struct AppView {
     pub khala: khala::KhalaState,
     /// 沙盒视图状态。
     pub boxes: boxes::BoxesState,
-    /// 设置视图状态。
-    pub settings_ui: settings_ui::SettingsState,
+    /// 设置视图模型。
+    pub settings_ui: Entity<settings_ui::SettingsModel>,
     /// 输入框订阅。
     _subscriptions: Vec<Subscription>,
     /// 上次检查健康的时间。
@@ -149,13 +150,30 @@ impl AppView {
         let agents_state = agents::AgentsState::new(window, cx);
         let khala_state = khala::KhalaState::new(window, cx);
         let boxes_state = boxes::BoxesState::new(window, cx);
-        let settings_state = settings_ui::SettingsState::new(window, cx, &settings);
+        let settings_path = settings_store.path().to_path_buf();
+        let settings_model = cx.new(|cx| {
+            settings_ui::SettingsModel::new(
+                window,
+                cx,
+                &settings,
+                &data_dir,
+                &settings_path,
+                ConnectionState::Connecting,
+            )
+        });
         let worker = WorkerHandle::spawn(data_dir.clone());
         let subscription = cx.subscribe_in(
             &chat.input,
             window,
             |view: &mut AppView, _state, event, window, cx| {
                 chat::submit_from_enter(view, window, cx, event);
+            },
+        );
+        let settings_subscription = cx.subscribe_in(
+            &settings_model,
+            window,
+            |view: &mut AppView, _model, event: &settings_ui::SettingsEvent, window, cx| {
+                view.on_settings_event(event.clone(), window, cx)
             },
         );
         let mut view = Self {
@@ -172,8 +190,8 @@ impl AppView {
             agents: agents_state,
             khala: khala_state,
             boxes: boxes_state,
-            settings_ui: settings_state,
-            _subscriptions: vec![subscription],
+            settings_ui: settings_model,
+            _subscriptions: vec![subscription, settings_subscription],
             last_health: None,
         };
         view.worker.send(Command::Connect {
@@ -217,6 +235,53 @@ impl AppView {
         .detach();
     }
 
+    /// 处理设置模型发出的事件：保存、切换主题、开始部署。
+    fn on_settings_event(
+        &mut self,
+        event: settings_ui::SettingsEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            settings_ui::SettingsEvent::SaveAndConnect { settings, api_key } => {
+                self.settings = settings.clone();
+                if let Err(error) = self.settings_store.save(&self.settings) {
+                    self.notice = Some(Notice {
+                        level: NoticeLevel::Error,
+                        text: format!("保存设置失败：{error}"),
+                    });
+                }
+                crate::theme::apply_theme(self.settings.theme, Some(window), cx);
+                self.connection = ConnectionState::Connecting;
+                self.health = HealthState::default();
+                self.last_health = None;
+                self.settings_ui.update(cx, |model, cx| {
+                    model.set_connection(ConnectionState::Connecting, cx)
+                });
+                self.worker.send(Command::Connect { settings, api_key });
+            }
+            settings_ui::SettingsEvent::StopBackend { settings } => {
+                self.worker.send(Command::StopBackend { settings });
+            }
+            settings_ui::SettingsEvent::ThemeChanged(choice) => {
+                self.settings.theme = choice;
+                let _ = self.settings_store.save(&self.settings);
+                crate::theme::apply_theme(choice, Some(window), cx);
+            }
+            settings_ui::SettingsEvent::StartDeploy { settings } => {
+                self.settings = settings.clone();
+                if let Err(error) = self.settings_store.save(&self.settings) {
+                    self.notice = Some(Notice {
+                        level: NoticeLevel::Error,
+                        text: format!("保存设置失败：{error}"),
+                    });
+                }
+                self.worker.send(Command::DeployWsl2 { settings });
+            }
+        }
+        cx.notify();
+    }
+
     /// 处理一条 worker 事件。
     fn on_event(&mut self, event: Event, cx: &mut Context<Self>) {
         match event {
@@ -227,6 +292,8 @@ impl AppView {
                         text: message.clone(),
                     });
                 }
+                self.settings_ui
+                    .update(cx, |model, cx| model.set_connection(state.clone(), cx));
                 self.connection = state;
                 if self.connection == ConnectionState::Ready {
                     self.last_health = None;
@@ -368,19 +435,88 @@ impl AppView {
                     self.khala.method_error = Some(error);
                 }
             },
-            Event::BoxesList { path, result } => match result {
-                Ok(entries) => {
-                    if self.boxes.path != path && path != "." {
-                        self.boxes.selected_entry = None;
+            Event::BoxesSandboxes { result } => {
+                self.boxes.sandboxes_busy = false;
+                match result {
+                    Ok(sandboxes) => {
+                        self.boxes.sandboxes = sandboxes;
+                        self.boxes.sandboxes_error = None;
                     }
-                    self.boxes.path = path;
-                    self.boxes.entries = entries;
-                    self.boxes.entries_error = None;
+                    Err(error) => {
+                        self.boxes.sandboxes_error = Some(error);
+                    }
                 }
-                Err(error) => {
-                    self.boxes.entries_error = Some(error);
+            }
+            Event::BoxesSelected { tenant } => {
+                self.boxes.current_tenant = tenant;
+                self.boxes.path = ".".to_string();
+                self.boxes.selected_entry = None;
+                self.boxes.editor_path = None;
+                self.boxes.pending_editor_content = None;
+                self.boxes.file_error = None;
+                self.boxes.shell_output = None;
+            }
+            Event::DeployProgress {
+                step,
+                status,
+                message,
+            } => {
+                self.settings_ui.update(cx, |model, cx| {
+                    model.on_deploy_progress(step, status, message, cx)
+                });
+            }
+            Event::DeployDone { result } => {
+                let updated = result.as_ref().ok().cloned();
+                let failed = result.as_ref().err().cloned();
+                self.settings_ui
+                    .update(cx, |model, cx| model.on_deploy_finished(result, cx));
+                match (updated, failed) {
+                    (Some(updated), _) => {
+                        self.settings.profile = updated.profile.clone();
+                        self.settings.boxes = updated.boxes.clone();
+                        self.settings.wsl_deploy = updated.wsl_deploy.clone();
+                        if let Err(error) = self.settings_store.save(&self.settings) {
+                            self.notice = Some(Notice {
+                                level: NoticeLevel::Error,
+                                text: format!("保存设置失败：{error}"),
+                            });
+                        }
+                        let distro = match &updated.profile {
+                            Profile::LocalWsl { distro, .. } => distro.clone(),
+                            Profile::Remote { .. } => String::new(),
+                        };
+                        self.notice = Some(Notice {
+                            level: NoticeLevel::Info,
+                            text: format!(
+                                "WSL2 后端已部署（{distro} + AlmaLinux + podman）。填好模型与 API key 后点「保存并连接」。"
+                            ),
+                        });
+                    }
+                    (None, Some(error)) => {
+                        self.notice = Some(Notice {
+                            level: NoticeLevel::Error,
+                            text: format!("WSL2 部署失败：{error}"),
+                        });
+                    }
+                    _ => {}
                 }
-            },
+            }
+            Event::BoxesList { path, result } => {
+                self.boxes.sandboxes_busy = false;
+                match result {
+                    Ok(entries) => {
+                        if self.boxes.path != path && path != "." {
+                            self.boxes.selected_entry = None;
+                        }
+                        self.boxes.path = path;
+                        self.boxes.entries = entries;
+                        self.boxes.entries_error = None;
+                    }
+                    Err(error) => {
+                        self.boxes.entries_error = Some(error);
+                    }
+                }
+            }
             Event::BoxesFile { path, result } => match result {
                 Ok(file) => {
                     self.boxes.editor_path = Some(path);
@@ -391,25 +527,30 @@ impl AppView {
                     self.boxes.file_error = Some(error);
                 }
             },
-            Event::BoxesDone { label, result } => match result {
-                Ok(()) => {
-                    self.boxes.file_error = None;
-                    self.notice = Some(Notice {
-                        level: NoticeLevel::Info,
-                        text: format!("{label} 成功"),
-                    });
-                    self.worker.send(Command::BoxesList {
-                        path: self.boxes.path.clone(),
-                    });
+            Event::BoxesDone { label, result } => {
+                if label.starts_with("新建沙箱") || label.starts_with("删除沙箱") {
+                    self.boxes.sandboxes_busy = false;
                 }
-                Err(error) => {
-                    self.boxes.file_error = Some(error.clone());
-                    self.notice = Some(Notice {
-                        level: NoticeLevel::Error,
-                        text: format!("{label} 失败：{error}"),
-                    });
+                match result {
+                    Ok(()) => {
+                        self.boxes.file_error = None;
+                        self.notice = Some(Notice {
+                            level: NoticeLevel::Info,
+                            text: format!("{label} 成功"),
+                        });
+                        self.worker.send(Command::BoxesList {
+                            path: self.boxes.path.clone(),
+                        });
+                    }
+                    Err(error) => {
+                        self.boxes.file_error = Some(error.clone());
+                        self.notice = Some(Notice {
+                            level: NoticeLevel::Error,
+                            text: format!("{label} 失败：{error}"),
+                        });
+                    }
                 }
-            },
+            }
             Event::BoxesShell { command: _, result } => {
                 self.boxes.shell_running = false;
                 self.boxes.shell_output = Some(result);

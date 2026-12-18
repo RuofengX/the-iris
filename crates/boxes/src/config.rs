@@ -122,16 +122,23 @@ pub struct UpstreamConfig {
 
 /// 对外 HTTP 访问配置（环境变量 `IRIS_BOXES__HTTP__*`）。
 ///
-/// 这是另一种传输方式，不是新的租户授权模型：TCP 端点只服务一个固定租户，
-/// 每个请求都要求 `Authorization: Bearer <凭据>`（凭据从 0600/0400 普通文件读）。
-/// Unix 域套接字端点仍按 `SO_PEERCRED` 的 uid 校验租户。
+/// 这是另一种传输方式，不是新的租户授权模型：TCP 端点上的每个请求都要求
+/// `Authorization: Bearer <凭据>`（凭据从 0600/0400 普通文件读）。默认只允许
+/// 列出的租户（`HTTP__TENANT` / `HTTP__TENANTS`）；`HTTP__ALLOW_ALL_TENANTS=true`
+/// 时还允许对任意合法租户做沙箱管理（listing/new/delete），适合本机回环、
+/// 由 Bearer 凭据全权管理的桌面端。Unix 域套接字端点仍按 `SO_PEERCRED` 的 uid 校验租户。
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct HttpConfig {
     /// TCP 监听地址（例如 `127.0.0.1:4723`）；空表示不开。
     pub listen: String,
-    /// 对外 HTTP 端点服务的租户 id；开了 `listen` 时必须填写。
+    /// 固定主租户 id（旧配置与单租户兼容；与 `tenants` 取并集）。
     pub tenant: String,
+    /// 额外允许访问的租户 id 列表（环境变量 `IRIS_BOXES__HTTP__TENANTS` 的 JSON）。
+    #[serde(skip)]
+    pub tenants: Vec<String>,
+    /// 是否允许访问任意合法租户（多沙箱管理）。默认关闭。
+    pub allow_all_tenants: bool,
     /// 对外 HTTP 端点的 Bearer 凭据文件；开了 `listen` 时必须配置。
     pub token_file: String,
 }
@@ -187,6 +194,11 @@ impl Config {
             core::config::env_json::<HashMap<String, TenantConfig>>(&format!("{PREFIX}TENANTS"))?
         {
             config.tenants = tenants;
+        }
+        if let Some(tenants) =
+            core::config::env_json::<Vec<String>>(&format!("{PREFIX}HTTP__TENANTS"))?
+        {
+            config.http.tenants = tenants;
         }
         config.validate()?;
         Ok(config)
@@ -276,14 +288,19 @@ impl Config {
             if listen.chars().any(|c| c.is_whitespace() || c.is_control()) {
                 return invalid("http.listen 不能包含空白或控制字符".to_string());
             }
-            let Some(tenant) = self.http_tenant() else {
+            let allowed = self.http_tenants();
+            if allowed.is_empty() && !self.http.allow_all_tenants {
                 return invalid(
-                    "配置了 IRIS_BOXES__HTTP__LISTEN 但没有配置 IRIS_BOXES__HTTP__TENANT"
+                    "配置了 IRIS_BOXES__HTTP__LISTEN 但没有配置任何租户（HTTP__TENANT / HTTP__TENANTS / HTTP__ALLOW_ALL_TENANTS）"
                         .to_string(),
                 );
-            };
-            if let Err(error) = crate::tenant::validate_tenant(&tenant) {
-                return invalid(format!("IRIS_BOXES__HTTP__TENANT 不合法：{error}"));
+            }
+            for tenant in &allowed {
+                if let Err(error) = crate::tenant::validate_tenant(tenant) {
+                    return invalid(format!(
+                        "IRIS_BOXES__HTTP__TENANT/TENANTS 里的租户 id 不合法：{error}"
+                    ));
+                }
             }
             if self.http_token_path().is_none() {
                 return invalid(
@@ -291,9 +308,14 @@ impl Config {
                         .to_string(),
                 );
             }
-        } else if self.http_tenant().is_some() || self.http_token_path().is_some() {
+            self.validate_http_upstream(allowed)?;
+        } else if self.http_tenant().is_some()
+            || !self.http.tenants.is_empty()
+            || self.http.allow_all_tenants
+            || self.http_token_path().is_some()
+        {
             return invalid(
-                "配置了 IRIS_BOXES__HTTP__TENANT 或 IRIS_BOXES__HTTP__TOKEN_FILE 但没有配置 IRIS_BOXES__HTTP__LISTEN"
+                "配置了 IRIS_BOXES__HTTP__TENANT/TENANTS/ALLOW_ALL_TENANTS/TOKEN_FILE 但没有配置 IRIS_BOXES__HTTP__LISTEN"
                     .to_string(),
             );
         }
@@ -343,6 +365,45 @@ impl Config {
         }
 
         Ok(())
+    }
+
+    /// 上游转发只服务一个租户：对外 HTTP 配置不得放开其他租户。
+    fn validate_http_upstream(&self, allowed: Vec<String>) -> Result<(), ConfigError> {
+        let Some(upstream) = self.upstream_tenant() else {
+            return Ok(());
+        };
+        if self.http.allow_all_tenants {
+            return Err(ConfigError::Invalid(
+                "上游转发模式（IRIS_BOXES__UPSTREAM__URL）不支持 IRIS_BOXES__HTTP__ALLOW_ALL_TENANTS：转发只服务上游那一个租户"
+                    .to_string(),
+            ));
+        }
+        if allowed.iter().any(|tenant| tenant != &upstream) {
+            return Err(ConfigError::Invalid(format!(
+                "上游转发模式（租户 {upstream}）下 IRIS_BOXES__HTTP__TENANT/TENANTS 只能列出这个租户"
+            )));
+        }
+        Ok(())
+    }
+
+    /// 对外 HTTP 允许访问的租户列表（`HTTP__TENANT` + `HTTP__TENANTS`，去重）。
+    pub fn http_tenants(&self) -> Vec<String> {
+        let mut tenants = Vec::new();
+        if let Some(tenant) = self.http_tenant() {
+            tenants.push(tenant);
+        }
+        for tenant in &self.http.tenants {
+            let tenant = tenant.trim();
+            if !tenant.is_empty() && !tenants.iter().any(|existing| existing == tenant) {
+                tenants.push(tenant.to_string());
+            }
+        }
+        tenants
+    }
+
+    /// 对外 HTTP 是否允许访问指定租户（`ALLOW_ALL_TENANTS` 时任意合法租户都行）。
+    pub fn http_allows_tenant(&self, tenant: &str) -> bool {
+        self.http.allow_all_tenants || self.http_tenants().iter().any(|item| item == tenant)
     }
 
     /// 生效的容器引擎端点字符串。
@@ -494,6 +555,8 @@ mod tests {
         "IRIS_BOXES__TENANTS",
         "IRIS_BOXES__HTTP__LISTEN",
         "IRIS_BOXES__HTTP__TENANT",
+        "IRIS_BOXES__HTTP__TENANTS",
+        "IRIS_BOXES__HTTP__ALLOW_ALL_TENANTS",
         "IRIS_BOXES__HTTP__TOKEN_FILE",
         "IRIS_BOXES__UPSTREAM__URL",
         "IRIS_BOXES__UPSTREAM__TOKEN_FILE",
@@ -768,6 +831,44 @@ mod tests {
         let error = Config::load().expect_err("非法租户应报错");
         clear();
         assert!(error.to_string().contains("TENANT"), "实际: {error}");
+
+        // 多租户 + 任意合法租户：HTTP__TENANTS 列表与 ALLOW_ALL_TENANTS。
+        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+        unsafe {
+            std::env::set_var("IRIS_BOXES__HTTP__LISTEN", "127.0.0.1:4723");
+            std::env::set_var("IRIS_BOXES__HTTP__TENANT", "iris");
+            std::env::set_var("IRIS_BOXES__HTTP__TENANTS", r#"["work","lab"]"#);
+            std::env::set_var("IRIS_BOXES__HTTP__TOKEN_FILE", "~/boxes.token");
+        }
+        let config = Config::load().unwrap();
+        clear();
+        assert_eq!(
+            config.http_tenants(),
+            vec!["iris".to_string(), "work".to_string(), "lab".to_string()]
+        );
+        assert!(config.http_allows_tenant("work"));
+        assert!(!config.http_allows_tenant("other"));
+
+        // 只有 ALLOW_ALL_TENANTS，无固定租户也合法。
+        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+        unsafe {
+            std::env::set_var("IRIS_BOXES__HTTP__LISTEN", "127.0.0.1:4723");
+            std::env::set_var("IRIS_BOXES__HTTP__ALLOW_ALL_TENANTS", "true");
+            std::env::set_var("IRIS_BOXES__HTTP__TOKEN_FILE", "~/boxes.token");
+        }
+        let config = Config::load().unwrap();
+        clear();
+        assert!(config.http_allows_tenant("any-tenant"));
+
+        // 既没租户也没 ALLOW_ALL_TENANTS：报错。
+        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+        unsafe {
+            std::env::set_var("IRIS_BOXES__HTTP__LISTEN", "127.0.0.1:4723");
+            std::env::set_var("IRIS_BOXES__HTTP__TOKEN_FILE", "~/boxes.token");
+        }
+        let error = Config::load().expect_err("没有租户应报错");
+        clear();
+        assert!(error.to_string().contains("租户"), "实际: {error}");
     }
 
     #[test]
@@ -841,7 +942,10 @@ mod tests {
         }
         let error = Config::load().expect_err("租户不一致应报错");
         clear();
-        assert!(error.to_string().contains("一致"), "实际: {error}");
+        assert!(
+            error.to_string().contains("只能列出") || error.to_string().contains("一致"),
+            "实际: {error}"
+        );
         let _ = std::fs::remove_file(&token);
     }
 }

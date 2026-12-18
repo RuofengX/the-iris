@@ -188,6 +188,30 @@ class StackTest(unittest.TestCase):
         boxes_env = (self.state / "env" / "boxes.env").read_text(encoding="utf-8")
         self.assertIn("IRIS_BOXES__ENGINE='docker'", boxes_env)
         self.assertIn("IRIS_BOXES__ENGINE_ENDPOINT='unix:///var/run/docker.sock'", boxes_env)
+        # 桌面端要管理多个沙箱：对外 HTTP 允许任意合法租户（仍由 Bearer 凭据保护）。
+        self.assertIn("IRIS_BOXES__HTTP__ALLOW_ALL_TENANTS='true'", boxes_env)
+        # 沙箱镜像默认与 rootfs 里的归档一致。
+        self.assertIn("IRIS_BOXES__IMAGE='quay.io/fedora/fedora-minimal:42'", boxes_env)
+
+        # boxes.image 可单独配置（WSL2 一键部署向导用 AlmaLinux 沙箱镜像）。
+        result = self.configure(
+            {
+                "provider": {"model": "gpt-test", "base_url": ""},
+                "tenant": "iris",
+                "boxes": {
+                    "engine": "podman",
+                    "endpoint": "",
+                    "image": "docker.io/library/almalinux:10-minimal",
+                },
+            }
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.render_env()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        boxes_env = (self.state / "env" / "boxes.env").read_text(encoding="utf-8")
+        self.assertIn(
+            "IRIS_BOXES__IMAGE='docker.io/library/almalinux:10-minimal'", boxes_env
+        )
 
         # SSH 引擎端点同样原样传给 boxes。
         result = self.configure(
@@ -249,6 +273,8 @@ class DeployFilesTest(unittest.TestCase):
         self.assertIn("cargo build --release --locked --bin infer --bin boxes --bin khala", build)
         self.assertIn("podman export", build)
         self.assertIn("iris-wsl-rootfs.tar", build)
+        self.assertIn("iris-wsl-backend.tar.gz", build)
+        self.assertIn("iris-wsl-backend.tar.gz", BUILD_WINDOWS.read_text(encoding="utf-8"))
         self.assertIn("build-wsl-rootfs", Path(__file__).read_text(encoding="utf-8"))
         windows = BUILD_WINDOWS.read_text(encoding="utf-8")
         self.assertIn("cargo build --release --locked", windows)

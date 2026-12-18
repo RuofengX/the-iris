@@ -1,6 +1,9 @@
-//! 沙盒视图：工作目录浏览/文件编辑与 shell 命令（经 boxes 对外 HTTP MCP）。
+//! 沙盒视图：多沙箱管理（新建/切换/删除）、工作目录浏览/文件编辑与 shell 命令
+//! （经 boxes 对外 HTTP MCP 与管理接口）。
 
 use gpui_kit::base::Disableable as _;
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::list::ListItem;
@@ -18,7 +21,7 @@ use gpui_kit::{
 
 use crate::app::AppView;
 use crate::format::truncate;
-use crate::model::BoxEntry;
+use crate::model::{BoxEntry, SandboxInfo};
 use crate::ui::widgets;
 use crate::worker::Command;
 
@@ -56,6 +59,18 @@ pub struct BoxesState {
     pub new_dir_input: Entity<InputState>,
     /// 删除目录时是否递归。
     pub recursive_remove: bool,
+    /// 沙箱列表。
+    pub sandboxes: Vec<SandboxInfo>,
+    /// 沙箱列表错误。
+    pub sandboxes_error: Option<String>,
+    /// 当前沙箱名（租户 id）。
+    pub current_tenant: String,
+    /// 沙箱列表滚动区。
+    pub sandboxes_scroll: ScrollHandle,
+    /// 新建沙箱名称输入。
+    pub new_sandbox_input: Entity<InputState>,
+    /// 沙箱管理（新建/切换/删除）是否在等待结果。
+    pub sandboxes_busy: bool,
 }
 
 impl BoxesState {
@@ -83,11 +98,91 @@ impl BoxesState {
             shell_running: false,
             new_dir_input: widgets::new_input(window, cx, "新目录名", ""),
             recursive_remove: false,
+            sandboxes: Vec::new(),
+            sandboxes_error: None,
+            current_tenant: String::new(),
+            sandboxes_scroll: ScrollHandle::new(),
+            new_sandbox_input: widgets::new_input(window, cx, "新沙箱名称（如 research）", ""),
+            sandboxes_busy: false,
         }
     }
 }
 
 impl AppView {
+    /// 刷新沙箱列表。
+    pub(crate) fn boxes_refresh_sandboxes(&mut self, cx: &mut Context<Self>) {
+        self.boxes.sandboxes_busy = true;
+        self.worker.send(Command::BoxesListSandboxes);
+        cx.notify();
+    }
+
+    /// 切换当前沙箱（清空文件区，由 worker 返回新沙箱目录）。
+    pub(crate) fn boxes_select_sandbox(&mut self, tenant: String, cx: &mut Context<Self>) {
+        if tenant == self.boxes.current_tenant || tenant.trim().is_empty() {
+            return;
+        }
+        self.boxes.current_tenant = tenant.clone();
+        self.boxes.sandboxes_busy = true;
+        self.boxes.path = ".".to_string();
+        self.boxes.entries.clear();
+        self.boxes.entries_error = None;
+        self.boxes.selected_entry = None;
+        self.boxes.editor_path = None;
+        self.boxes.file_error = None;
+        self.boxes.pending_editor_content = None;
+        self.boxes.shell_output = None;
+        self.worker.send(Command::BoxesSelectSandbox { tenant });
+        cx.notify();
+    }
+
+    /// 新建沙箱。
+    pub(crate) fn boxes_create_sandbox(&mut self, cx: &mut Context<Self>) {
+        let tenant = widgets::input_value(&self.boxes.new_sandbox_input, cx)
+            .trim()
+            .to_string();
+        if tenant.is_empty() || self.boxes.sandboxes_busy {
+            return;
+        }
+        self.boxes.sandboxes_busy = true;
+        self.boxes.sandboxes_error = None;
+        self.worker.send(Command::BoxesCreateSandbox { tenant });
+        cx.notify();
+    }
+
+    /// 弹确认框后删除沙箱（容器 + 工作目录，不可恢复）。
+    pub(crate) fn boxes_confirm_delete_sandbox(
+        &mut self,
+        tenant: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if tenant.is_empty() || self.boxes.sandboxes_busy {
+            return;
+        }
+        let view = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let view = view.clone();
+            let tenant = tenant.clone();
+            alert
+                .title(format!("删除沙箱 “{tenant}”？"))
+                .description(
+                    "会停止并删除这个沙箱的容器，并删除它的工作目录 /workspace；此操作不可撤销。",
+                )
+                .confirm()
+                .ok_text("删除")
+                .ok_variant(ButtonVariant::Danger)
+                .on_ok(move |_, _, cx| {
+                    let tenant = tenant.clone();
+                    let _ = view.update(cx, |view, cx| {
+                        view.boxes.sandboxes_busy = true;
+                        view.worker.send(Command::BoxesDeleteSandbox { tenant });
+                        cx.notify();
+                    });
+                    true
+                })
+        });
+    }
+
     /// 刷新当前目录。
     pub(crate) fn boxes_refresh(&mut self, cx: &mut Context<Self>) {
         self.worker.send(Command::BoxesList {
@@ -258,6 +353,163 @@ pub(crate) fn render(
     } else {
         format!("/workspace/{}", view.boxes.path.trim().trim_matches('/'))
     };
+
+    // 最左：沙箱列表（新建 / 切换 / 删除）
+    let mut sandbox_rows = Vec::new();
+    for sandbox in &view.boxes.sandboxes {
+        let tenant = sandbox.tenant.clone();
+        let selected = view.boxes.current_tenant == sandbox.tenant;
+        let running = sandbox.running;
+        let status_color = if running {
+            colors.success
+        } else {
+            colors.muted_foreground
+        };
+        let status_text = if running { "运行中" } else { "未启动" };
+        sandbox_rows.push(
+            ListItem::new(ElementId::Name(
+                format!("sandbox-{}", sandbox.tenant).into(),
+            ))
+            .selected(selected)
+            .on_click(cx.listener(move |view, _, _, cx| {
+                view.boxes_select_sandbox(tenant.clone(), cx);
+            }))
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(div().size(px(6.0)).rounded_full().bg(status_color))
+                            .child(
+                                Label::new(sandbox.tenant.clone())
+                                    .text_size(px(13.0))
+                                    .text_color(colors.foreground),
+                            ),
+                    )
+                    .child(
+                        Label::new(status_text)
+                            .text_size(px(11.0))
+                            .text_color(colors.muted_foreground),
+                    ),
+            )
+            .into_any_element(),
+        );
+    }
+    if sandbox_rows.is_empty() {
+        sandbox_rows.push(
+            div()
+                .p(px(10.0))
+                .child(widgets::hint(
+                    if view.boxes.sandboxes_error.is_some() {
+                        "沙箱列表不可用"
+                    } else {
+                        "还没有沙箱，新建一个开始。"
+                    },
+                    cx,
+                ))
+                .into_any_element(),
+        );
+    }
+    let current_label = if view.boxes.current_tenant.trim().is_empty() {
+        "—".to_string()
+    } else {
+        view.boxes.current_tenant.clone()
+    };
+    let sandboxes_column = v_flex()
+        .w(px(208.0))
+        .flex_shrink_0()
+        .h_full()
+        .min_h(px(0.0))
+        .border_r(px(1.0))
+        .border_color(colors.border)
+        .bg(colors.sidebar)
+        .child(
+            v_flex()
+                .gap(px(6.0))
+                .p(px(10.0))
+                .border_b(px(1.0))
+                .border_color(colors.border)
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            Label::new("沙箱")
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(colors.foreground),
+                        )
+                        .child(
+                            Button::new("boxes-sandboxes-refresh")
+                                .small()
+                                .ghost()
+                                .icon(Icon::new(IconName::RefreshCw))
+                                .tooltip("刷新沙箱列表")
+                                .disabled(view.boxes.sandboxes_busy)
+                                .on_click(
+                                    cx.listener(|view, _, _, cx| view.boxes_refresh_sandboxes(cx)),
+                                ),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(Input::new(&view.boxes.new_sandbox_input)),
+                        )
+                        .child(
+                            Button::new("boxes-create-sandbox")
+                                .small()
+                                .icon(Icon::new(IconName::Plus))
+                                .label("新建")
+                                .disabled(view.boxes.sandboxes_busy)
+                                .on_click(
+                                    cx.listener(|view, _, _, cx| view.boxes_create_sandbox(cx)),
+                                ),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            Label::new(format!("当前：{current_label}"))
+                                .text_size(px(12.0))
+                                .text_color(colors.muted_foreground),
+                        )
+                        .child(
+                            Button::new("boxes-delete-sandbox")
+                                .small()
+                                .ghost()
+                                .icon(Icon::new(IconName::Delete))
+                                .tooltip("删除当前沙箱")
+                                .disabled(
+                                    view.boxes.current_tenant.trim().is_empty()
+                                        || view.boxes.sandboxes_busy,
+                                )
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    let tenant = view.boxes.current_tenant.clone();
+                                    view.boxes_confirm_delete_sandbox(tenant, window, cx);
+                                })),
+                        ),
+                )
+                .when_some(view.boxes.sandboxes_error.clone(), |this, error| {
+                    this.child(widgets::error_text(error, cx))
+                }),
+        )
+        .child(div().flex_1().min_h(px(0.0)).child(widgets::scroll_area(
+            "boxes-sandboxes-scroll",
+            &view.boxes.sandboxes_scroll,
+            v_flex().w_full().py(px(4.0)).children(sandbox_rows),
+        )));
 
     let left = v_flex()
         .w(px(296.0))
@@ -485,6 +737,7 @@ pub(crate) fn render(
         .flex_row()
         .size_full()
         .min_h(px(0.0))
+        .child(sandboxes_column)
         .child(left)
         .child(right)
         .into_any_element()

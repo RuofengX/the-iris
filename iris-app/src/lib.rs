@@ -16,6 +16,7 @@ pub mod settings;
 pub mod theme;
 pub mod ui;
 pub mod worker;
+pub mod wsl_deploy;
 
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")

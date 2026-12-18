@@ -1,15 +1,17 @@
-//! boxes 沙盒客户端：工作目录文件浏览/读写与 shell 命令。
+//! boxes 沙盒客户端：多沙箱管理（REST）、工作目录文件浏览/读写与 shell 命令。
 //!
-//! 桌面端经 boxes 的对外 HTTP（回环 TCP + Bearer + 固定租户）连接；工具参数
+//! 桌面端经 boxes 的对外 HTTP（回环 TCP + Bearer）连接：管理接口 `/sandboxes`
+//! 与每个沙箱的 `/tenants/<tenant>/mcp` 共用同一份 Bearer 凭据；工具参数
 //! 与 `crates/boxes/src/mcp.rs` 的 schema 一致。
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::json;
 
 use crate::client::mcp;
-use crate::connection::Endpoint;
-use crate::model::{BoxEntry, BoxFile};
+use crate::connection::{Connection, Endpoint};
+use crate::model::{BoxEntry, BoxFile, SandboxInfo};
 
 /// 连接好的 boxes 租户端点。
 #[derive(Clone)]
@@ -88,5 +90,118 @@ impl BoxesClient {
             json!({"action": "run", "command": command, "mode": "foreground"}),
         )
         .await
+    }
+}
+
+/// boxes 多沙箱管理客户端：列表/新建/删除沙箱，并按租户派生 MCP 客户端端点。
+///
+/// 管理接口与 MCP 端点共用连接里的 Bearer 凭据；基础地址由 connection 里的
+/// boxes 端点去掉 `/tenants/<tenant>/mcp` 后缀得到。
+#[derive(Clone)]
+pub struct BoxesApi {
+    base_url: String,
+    token: Option<String>,
+    default_tenant: String,
+    http: reqwest::Client,
+}
+
+impl BoxesApi {
+    /// 从当前连接构造；未配置 boxes 端点时报错。
+    pub fn new(connection: &Connection) -> Result<Self, String> {
+        let base_url = connection
+            .boxes_base()
+            .ok_or_else(|| "尚未配置 boxes 端点".to_string())?;
+        let token = connection.boxes.as_ref().and_then(|e| e.token.clone());
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(120))
+            .build()
+            .map_err(|error| format!("创建 boxes 管理客户端失败：{error}"))?;
+        Ok(Self {
+            base_url,
+            token,
+            default_tenant: connection.boxes_tenant.clone(),
+            http,
+        })
+    }
+
+    /// 连接里的初始/默认沙箱租户。
+    pub fn default_tenant(&self) -> &str {
+        &self.default_tenant
+    }
+
+    /// 某个租户的 MCP 端点。
+    pub fn endpoint_for(&self, tenant: &str) -> Endpoint {
+        Endpoint {
+            url: format!("{}/tenants/{tenant}/mcp", self.base_url),
+            token: self.token.clone(),
+        }
+    }
+
+    /// 连接某个租户的 MCP 客户端。
+    pub async fn client_for(&self, tenant: &str) -> Result<BoxesClient, String> {
+        BoxesClient::connect(&self.endpoint_for(tenant), tenant).await
+    }
+
+    fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+        let mut builder = self
+            .http
+            .request(method, format!("{}{}", self.base_url, path));
+        if let Some(token) = &self.token {
+            builder = builder.bearer_auth(token);
+        }
+        builder
+    }
+
+    async fn send_json<T: serde::de::DeserializeOwned>(
+        response: reqwest::Response,
+    ) -> Result<T, String> {
+        let status = response.status();
+        let text = response
+            .text()
+            .await
+            .map_err(|error| format!("读取 boxes 响应失败：{error}"))?;
+        if !status.is_success() {
+            return Err(format!("boxes 返回 {status}：{}", text.trim()));
+        }
+        serde_json::from_str(&text).map_err(|error| format!("解析 boxes 响应失败：{error}"))
+    }
+
+    /// 列出当前 boxes 服务的沙箱。
+    pub async fn list_sandboxes(&self) -> Result<Vec<SandboxInfo>, String> {
+        let response = self
+            .request(reqwest::Method::GET, "/sandboxes")
+            .send()
+            .await
+            .map_err(|error| format!("请求 boxes 沙箱列表失败：{error}"))?;
+        Self::send_json(response).await
+    }
+
+    /// 新建沙箱（同时建工作目录与容器）。
+    pub async fn create_sandbox(&self, tenant: &str) -> Result<SandboxInfo, String> {
+        let response = self
+            .request(reqwest::Method::POST, "/sandboxes")
+            .json(&json!({"tenant": tenant}))
+            .send()
+            .await
+            .map_err(|error| format!("请求新建沙箱失败：{error}"))?;
+        Self::send_json(response).await
+    }
+
+    /// 删除沙箱（容器与工作目录都删掉）。
+    pub async fn delete_sandbox(&self, tenant: &str) -> Result<(), String> {
+        let response = self
+            .request(reqwest::Method::DELETE, &format!("/sandboxes/{tenant}"))
+            .send()
+            .await
+            .map_err(|error| format!("请求删除沙箱失败：{error}"))?;
+        let status = response.status();
+        let text = response
+            .text()
+            .await
+            .map_err(|error| format!("读取 boxes 响应失败：{error}"))?;
+        if !status.is_success() {
+            return Err(format!("boxes 返回 {status}：{}", text.trim()));
+        }
+        Ok(())
     }
 }

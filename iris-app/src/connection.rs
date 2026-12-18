@@ -6,7 +6,7 @@
 
 use serde::Deserialize;
 
-use crate::settings::{BoxesBackend, RemoteProfile};
+use crate::settings::RemoteProfile;
 
 /// 一个带可选 Bearer token 的 HTTP MCP 端点。
 #[derive(Clone, PartialEq, Eq)]
@@ -78,7 +78,7 @@ impl std::fmt::Debug for Connection {
 impl Connection {
     /// 从 stack 脚本输出的 JSON 构造（WSL 后端）。
     pub fn from_wire(json: &str) -> Result<Self, String> {
-        #[derive(Deserialize)]
+        #[derive(Deserialize, Default)]
         #[serde(default)]
         struct Wire {
             infer_url: String,
@@ -90,21 +90,6 @@ impl Connection {
             boxes_url: String,
             boxes_token: Option<String>,
             boxes_tenant: String,
-        }
-        impl Default for Wire {
-            fn default() -> Self {
-                Self {
-                    infer_url: String::new(),
-                    infer_token: None,
-                    khala_read_url: String::new(),
-                    khala_read_token: None,
-                    khala_write_url: String::new(),
-                    khala_write_token: None,
-                    boxes_url: String::new(),
-                    boxes_token: None,
-                    boxes_tenant: String::new(),
-                }
-            }
         }
         let wire: Wire = serde_json::from_str(json.trim())
             .map_err(|error| format!("解析后端连接信息失败：{error}"))?;
@@ -142,31 +127,27 @@ impl Connection {
         self.boxes_tenant = tenant_or_default(tenant);
     }
 
-    /// 按 `boxes` 后端设置解析 boxes 端点。
+    /// boxes 管理 API 的基础地址：从 boxes MCP 端点去掉 `/tenants/<tenant>/mcp`。
     ///
-    /// 只处理能在这里定下来的形式：`mcp_http` 直接改端点；`podman` / `docker` /
-    /// `ssh` 用主后端给的 endpoints（引擎选项由 stack 决定）；`wsl2` 在 worker 里
-    /// 需要时单独启动发行版后再覆写。
-    pub fn apply_boxes(&mut self, boxes: &BoxesBackend) -> Result<(), String> {
-        match boxes {
-            BoxesBackend::McpHttp {
-                url,
-                token_file,
-                tenant,
-            } => {
-                let url = normalize_url(url)?;
-                let token = read_token_file(token_file)?.ok_or_else(|| {
-                    "boxes 后端（另一个 boxes MCP 服务）需要配置 token 文件".to_string()
-                })?;
-                let endpoint = Endpoint::new(&url, Some(token))?;
-                self.set_boxes(Some(endpoint), tenant);
-                Ok(())
-            }
-            BoxesBackend::Podman
-            | BoxesBackend::Docker { .. }
-            | BoxesBackend::Wsl2 { .. }
-            | BoxesBackend::Ssh { .. } => Ok(()),
+    /// 例如 `http://127.0.0.1:4723/tenants/iris/mcp` → `http://127.0.0.1:4723`；
+    /// 若路径不是租户 MCP 形态，则退回源地址（scheme://host[:port]）。
+    pub fn boxes_base(&self) -> Option<String> {
+        let endpoint = self.boxes.as_ref()?;
+        let parsed = url::Url::parse(&endpoint.url).ok()?;
+        let host = parsed.host_str()?;
+        let mut base = format!("{}://{host}", parsed.scheme());
+        if let Some(port) = parsed.port() {
+            base.push(':');
+            base.push_str(&port.to_string());
         }
+        let suffix = format!("/tenants/{}/mcp", self.boxes_tenant);
+        let path = parsed.path().trim_end_matches('/');
+        if let Some(prefix) = path.strip_suffix(&suffix)
+            && !prefix.is_empty()
+        {
+            base.push_str(prefix);
+        }
+        Some(base)
     }
 
     /// 从远端配置与本地 token 文件构造。
@@ -353,64 +334,26 @@ mod tests {
     }
 
     #[test]
-    fn boxes_后端_mcp_http_覆盖端点并校验_token_文件() {
-        use crate::settings::BoxesBackend;
-
-        let dir = temp_dir("boxes-mcp");
-        let token_file = dir.join("boxes.token");
-        std::fs::write(&token_file, "boxes-secret\n").unwrap();
-        let mut connection = Connection::from_wire(
+    fn boxes_基础地址从_mcp_端点推导() {
+        let connection = Connection::from_wire(
             r#"{"infer_url":"http://127.0.0.1:4720","boxes_url":"http://127.0.0.1:4723/tenants/iris/mcp","boxes_token":"local","boxes_tenant":"iris"}"#,
         )
         .unwrap();
-        let backend = BoxesBackend::McpHttp {
-            url: "http://other:4723/tenants/team/mcp".to_string(),
-            token_file: token_file.display().to_string(),
-            tenant: "team".to_string(),
-        };
-        connection.apply_boxes(&backend).unwrap();
-        let debug = format!("{connection:?}");
-        assert!(
-            !debug.contains("boxes-secret"),
-            "Debug 不应带出 token：{debug}"
-        );
-        let boxes = connection.boxes.clone().expect("应换成远端 boxes 端点");
-        assert_eq!(boxes.url, "http://other:4723/tenants/team/mcp");
         assert_eq!(
-            boxes.authorization().as_deref(),
-            Some("Bearer boxes-secret")
+            connection.boxes_base().as_deref(),
+            Some("http://127.0.0.1:4723")
         );
-        assert_eq!(connection.boxes_tenant, "team");
-
-        // 缺少 token 文件时明确报错。
-        let missing = BoxesBackend::McpHttp {
-            url: "http://other:4723/tenants/team/mcp".to_string(),
-            token_file: dir.join("missing.token").display().to_string(),
-            tenant: "team".to_string(),
-        };
-        assert!(connection.apply_boxes(&missing).is_err());
-
-        // 其余四种后端不改端点（由 stack / worker 决定）。
-        for backend in [
-            BoxesBackend::Podman,
-            BoxesBackend::Docker {
-                endpoint: "unix:///var/run/docker.sock".to_string(),
-            },
-            BoxesBackend::Wsl2 {
-                distro: "iris-app".to_string(),
-            },
-            BoxesBackend::Ssh {
-                endpoint: "ssh://user@host".to_string(),
-            },
-        ] {
-            let mut untouched = Connection::from_wire(
-                r#"{"infer_url":"http://127.0.0.1:4720","boxes_tenant":"iris"}"#,
-            )
-            .unwrap();
-            untouched.apply_boxes(&backend).unwrap();
-            assert!(untouched.boxes.is_none());
-            assert_eq!(untouched.boxes_tenant, "iris");
-        }
-        let _ = std::fs::remove_dir_all(&dir);
+        // 带路径前缀的部署也能正确去掉租户后缀。
+        let prefixed = Connection::from_wire(
+            r#"{"infer_url":"http://127.0.0.1:4720","boxes_url":"https://iris.local/backend/tenants/team/mcp","boxes_tenant":"team"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            prefixed.boxes_base().as_deref(),
+            Some("https://iris.local/backend")
+        );
+        // 无 boxes 端点时没有基础地址。
+        let none = Connection::from_wire(r#"{"infer_url":"http://127.0.0.1:4720"}"#).unwrap();
+        assert_eq!(none.boxes_base(), None);
     }
 }

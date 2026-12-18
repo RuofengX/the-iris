@@ -104,15 +104,30 @@ boxes）还要在 `IRIS_BOXES__TENANTS` 里写出对端 uid，否则连接会被
 | `IRIS_BOXES__SHELL__DEFAULT_TIMEOUT_SECS` | 前台默认超时（秒，`0` 表示不限），调用方可用 `timeout_secs` 覆盖 | `0` |
 | `IRIS_BOXES__TENANTS` | 租户授权，JSON 映射（见下） | `{}` |
 | `IRIS_BOXES__HTTP__LISTEN` | 可选的对外 HTTP（回环 TCP）监听地址（如 `127.0.0.1:4723`）；空不开 | 空 |
-| `IRIS_BOXES__HTTP__TENANT` | 对外 HTTP 端点服务的固定租户 id；开了 `HTTP__LISTEN` 时必须配置 | 空 |
+| `IRIS_BOXES__HTTP__TENANT` | 对外 HTTP 端点的固定/主租户 id（与 `HTTP__TENANTS` 取并集） | 空 |
+| `IRIS_BOXES__HTTP__TENANTS` | 额外允许访问的租户 id 列表（JSON 数组） | `[]` |
+| `IRIS_BOXES__HTTP__ALLOW_ALL_TENANTS` | 允许访问任意合法租户（多沙箱管理用；上游转发模式不能开） | `false` |
 | `IRIS_BOXES__HTTP__TOKEN_FILE` | 对外 HTTP 端点 Bearer 凭据文件（0600/0400 普通文件）；开了 `HTTP__LISTEN` 时必须配置 | 空 |
 | `IRIS_BOXES__UPSTREAM__URL` | 上游 boxes MCP 端点；配置后进入转发模式（不连引擎、只服务上游那个租户） | 空 |
 | `IRIS_BOXES__UPSTREAM__TOKEN_FILE` | 上游端点 Bearer 凭据文件（0600/0400 普通文件） | 空 |
 | `IRIS_BOXES__UPSTREAM__TENANT` | 上游端点上的租户 id；与 `HTTP__TENANT` 同设时必须一致 | 空 |
 
-对外 HTTP 端点（给 `iris-app` 的沙盒面板经 WSL2 本机端口转发访问）只服务配置的
-`HTTP__TENANT`，每个请求都要求 `Authorization: Bearer <凭据>`，不按 `SO_PEERCRED`
-校验；UDS 端点仍按 `TENANTS` 的 uid 规则工作。
+对外 HTTP 端点（给 `iris-app` 的沙盒面板经 WSL2 本机端口转发访问）每个请求都要求
+`Authorization: Bearer <凭据>`，不按 `SO_PEERCRED` 校验；租户边界由允许列表
+（`HTTP__TENANT` + `HTTP__TENANTS`）或 `HTTP__ALLOW_ALL_TENANTS` 决定；UDS 端点仍按
+`TENANTS` 的 uid 规则工作。
+
+同一对外 HTTP 端点还提供多沙箱管理接口（同一份 Bearer 凭据）：
+
+- `GET /sandboxes` → `[{tenant, container, running}]`（工作目录里已有的合法租户 +
+  带管理标签容器的租户，按租户名排序；列表按允许范围过滤）
+- `POST /sandboxes` body `{"tenant":"name"}` → 建工作目录并立即创建（或接管）容器，
+  返回 `SandboxInfo`
+- `DELETE /sandboxes/{tenant}` → 还有活跃命令时拒绝；否则停删容器、移除路由与会话、
+  删除工作目录（不可恢复）
+
+上游转发模式（`UPSTREAM__URL`）不提供这三个管理接口（返回 501）：转发只服务上游那个
+租户，管理应在真正的 boxes 服务上做。
 
 租户授权默认不需要配置（只有守护进程自身的 uid 能用任何租户）；跨 UID 接入时用
 `IRIS_BOXES__TENANTS`：
@@ -179,8 +194,9 @@ boxes serve
 - **SSH**：`ENGINE_ENDPOINT=ssh://user@host[:port]`，经本机 `ssh` 连远端 Docker 引擎
   （bollard 的 `ssh` 特性，对端跑 `docker dial-stdio`，需要远端有 `docker` 命令与
   可访问的引擎套接字）。只支持 Unix 上的 `ssh-engine` 特性（默认开启）。
-- **另一个 boxes 的 MCP HTTP 服务**：`IRIS_BOXES__UPSTREAM__URL` + `TOKEN_FILE` +
-  `TENANT`。这是转发模式：本进程不连引擎、不做启动对账与空闲回收，只服务上游那个
+- **另一个 boxes 的 MCP HTTP 服务**（`irisOS` 侧可选转发层，`iris-app` 设置界面不再
+  单独列出，桌面端四种后端都是容器引擎语义）：`IRIS_BOXES__UPSTREAM__URL` +
+  `TOKEN_FILE` + `TENANT`。这是转发模式：本进程不连引擎、不做启动对账与空闲回收，只服务上游那个
   租户，把 `tools/list` 与 `tools/call` 原样转发给上游 boxes（复用 `core::McpServer`），
   工具错误与取消都透传。适合把多台机器串成一层代理，或让 irisOS / WSL2 里的 infer
   只看到本机 boxes 入口。

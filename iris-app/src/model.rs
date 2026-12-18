@@ -325,6 +325,18 @@ pub struct MethodSummary {
     pub success_rate: f64,
 }
 
+/// boxes 沙箱概要（`GET /sandboxes`）。
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SandboxInfo {
+    /// 租户 id（沙箱名）。
+    pub tenant: String,
+    /// 容器名。
+    pub container: String,
+    /// 容器是否在运行。
+    pub running: bool,
+}
+
 /// boxes 工作目录条目（`fs_list`）。
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
@@ -622,7 +634,7 @@ mod tests {
         assert_eq!(args["needs"], json!(["goal", "spec"]));
         assert!(args.get("payload").is_none(), "空的可选字段不发送");
 
-        let error = KhalaOp::create_graph("  ", "").err().expect("缺目标应报错");
+        let error = KhalaOp::create_graph("  ", "").expect_err("缺目标应报错");
         assert!(error.contains("目标"));
 
         let (tool, args) = KhalaOp::write_entry("g", 2, "e1", "goal", "hello", "")

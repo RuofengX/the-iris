@@ -21,6 +21,8 @@ DIST="$APP_DIR/dist"
 CONTEXT="$DIST/wsl-context"
 TAG="${IRIS_APP_ROOTFS_TAG:-localhost/iris-wsl-rootfs:dev}"
 TARBALL="$DIST/iris-wsl-rootfs.tar"
+# 后端套件（只含 /usr/libexec/iris 下的二进制与脚本，供 WSL2 一键部署向导使用）。
+BACKEND_TAR="$DIST/iris-wsl-backend.tar.gz"
 
 # 沙箱镜像归档：与 irisOS 同一份固定 digest 的 fedora-minimal。
 # 源引用写成仓库@digest（skopeo 不接受 tag 与 digest 同时出现），目标归档的
@@ -81,6 +83,21 @@ install -Dm0755 "$APP_DIR/wsl/iris-stack.sh" "$CONTEXT/wsl/iris-stack.sh"
 prepare_sandbox_image
 cp "$SANDBOX_ARCHIVE" "$CONTEXT/boxes-image.tar"
 
+# 后端套件：联网一键部署向导用（只装进 AlmaLinux WSL 镜像的二进制与脚本，
+# 不含发行版 rootfs 与沙箱镜像；镜像由向导在发行版里联网拉取）。
+log "打包后端套件 $BACKEND_TAR"
+BACKEND_ROOT="$DIST/backend-root"
+rm -rf "$BACKEND_ROOT"
+mkdir -p "$BACKEND_ROOT/usr/libexec/iris"
+cp "$CONTEXT/binaries/infer" "$CONTEXT/binaries/boxes" "$CONTEXT/binaries/khala" \
+    "$BACKEND_ROOT/usr/libexec/iris/"
+cp "$APP_DIR/wsl/iris-stack.sh" "$BACKEND_ROOT/usr/libexec/iris/iris-stack"
+chmod 0755 "$BACKEND_ROOT/usr/libexec/iris/"*
+tar -C "$BACKEND_ROOT" -czf "$BACKEND_TAR.tmp" usr
+mv -f "$BACKEND_TAR.tmp" "$BACKEND_TAR"
+rm -rf "$BACKEND_ROOT"
+log "完成：$BACKEND_TAR（$(du -h "$BACKEND_TAR" | cut -f1)）"
+
 if [ "${IRIS_APP_SKIP_PODMAN:-0}" = "1" ]; then
     log "IRIS_APP_SKIP_PODMAN=1，跳过 podman build/export"
     exit 0
@@ -98,4 +115,4 @@ podman export iris-wsl-export > "$TARBALL.tmp"
 mv -f "$TARBALL.tmp" "$TARBALL"
 podman rm -f iris-wsl-export >/dev/null 2>&1 || true
 log "完成：$TARBALL（$(du -h "$TARBALL" | cut -f1)）"
-log "Windows 分发时把 iris-app.exe 与 iris-wsl-rootfs.tar 放在同一目录（或设 IRIS_APP_ROOTFS）"
+log "Windows 分发时把 iris-app.exe、iris-wsl-rootfs.tar 与 iris-wsl-backend.tar.gz 放在同一目录（或设 IRIS_APP_ROOTFS / IRIS_APP_BACKEND_BUNDLE）"

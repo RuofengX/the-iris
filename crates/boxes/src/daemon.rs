@@ -28,6 +28,7 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, Mutex};
 
+use axum::Json;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::connect_info::Connected;
@@ -35,7 +36,7 @@ use axum::extract::{ConnectInfo, Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::any;
+use axum::routing::{any, delete, get};
 use core::config::EndpointToken;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
@@ -200,29 +201,75 @@ pub fn router(backend: Arc<DaemonBackend>, access: Arc<TenantAccess>) -> Router 
         .with_state(state)
 }
 
-/// 对外 HTTP（loopback TCP）端点的状态：固定租户与其租户服务路由表。
+/// 对外 HTTP（loopback TCP）端点允许的租户范围。
+///
+/// `allow_all` 为真时任意合法租户都可访问（多沙箱管理，仍由 Bearer 凭据保护）；
+/// 否则只允许 `tenants` 列出的租户。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpTenants {
+    /// 允许访问的租户 id。
+    pub tenants: Vec<String>,
+    /// 是否允许任意合法租户。
+    pub allow_all: bool,
+}
+
+impl HttpTenants {
+    /// 构造租户范围。
+    pub fn new(tenants: impl IntoIterator<Item = impl Into<String>>, allow_all: bool) -> Self {
+        Self {
+            tenants: tenants.into_iter().map(Into::into).collect(),
+            allow_all,
+        }
+    }
+
+    /// 从配置取对外 HTTP 允许的租户范围。
+    pub fn from_config(config: &crate::config::Config) -> Self {
+        Self {
+            tenants: config.http_tenants(),
+            allow_all: config.http.allow_all_tenants,
+        }
+    }
+
+    /// 是否允许访问指定租户。
+    pub fn allows(&self, tenant: &str) -> bool {
+        self.allow_all || self.tenants.iter().any(|item| item == tenant)
+    }
+}
+
+/// 对外 HTTP（loopback TCP）端点的状态：允许的租户范围与租户服务路由表。
 struct HttpState {
     state: Arc<AppState>,
+    tenants: HttpTenants,
+}
+
+/// 新建沙箱请求体。
+#[derive(Debug, serde::Deserialize)]
+struct CreateSandboxRequest {
     tenant: String,
 }
 
-/// 建好对外 HTTP 路由：只服务固定租户的 `/tenants/{tenant}/mcp`，并要求 Bearer 凭据。
+/// 建好对外 HTTP 路由：租户 MCP 与沙箱管理接口，每个请求都要求 Bearer 凭据。
 pub fn http_router(
     backend: Arc<DaemonBackend>,
-    tenant: String,
+    tenants: HttpTenants,
     token: Arc<EndpointToken>,
 ) -> Router {
-    // 对外 HTTP 不做 uid 校验；租户边界由「固定租户 + Bearer 凭据」保证。
+    // 对外 HTTP 不做 uid 校验；租户边界由「允许的租户列表/ALLOW_ALL_TENANTS + Bearer 凭据」保证。
     let access = Arc::new(TenantAccess::new(
         crate::config::current_uid_gid().0,
         &HashMap::new(),
     ));
     let state = Arc::new(HttpState {
         state: Arc::new(AppState::new(backend, access)),
-        tenant,
+        tenants,
     });
     Router::new()
         .route("/tenants/{tenant}/mcp", any(handle_http_mcp))
+        .route(
+            "/sandboxes",
+            get(list_http_sandboxes).post(create_http_sandbox),
+        )
+        .route("/sandboxes/{tenant}", delete(delete_http_sandbox))
         .with_state(state)
         .layer(middleware::from_fn_with_state(token, guard_http_token))
 }
@@ -261,10 +308,19 @@ async fn handle_http_mcp(
     if let Err(message) = validate_tenant(&tenant) {
         return (StatusCode::BAD_REQUEST, message).into_response();
     }
-    if tenant != state.tenant {
+    if !state.tenants.allows(&tenant) {
         return (
             StatusCode::FORBIDDEN,
-            format!("无权访问：对外 HTTP 端点只服务租户 {}", state.tenant),
+            format!("无权访问：对外 HTTP 端点不允许租户 {tenant}"),
+        )
+            .into_response();
+    }
+    if let Some(upstream) = state.state.backend.upstream_tenant()
+        && tenant != upstream
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            format!("无权访问：上游转发模式只服务租户 {upstream}"),
         )
             .into_response();
     }
@@ -275,19 +331,97 @@ async fn handle_http_mcp(
     service.handle(request).await.map(Body::new)
 }
 
-/// 在 TCP 监听上提供按固定租户隔离的 Streamable HTTP MCP 服务。
+/// 沙箱管理：列出允许范围内的沙箱。
+async fn list_http_sandboxes(State(state): State<Arc<HttpState>>) -> Response {
+    let DaemonBackend::Local(service) = &*state.state.backend else {
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            "上游转发模式不提供沙箱管理：请在真正的 boxes 服务上管理",
+        )
+            .into_response();
+    };
+    match service.list_sandboxes().await {
+        Ok(sandboxes) => Json(
+            sandboxes
+                .into_iter()
+                .filter(|sandbox| state.tenants.allows(&sandbox.tenant))
+                .collect::<Vec<_>>(),
+        )
+        .into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error).into_response(),
+    }
+}
+
+/// 沙箱管理：新建沙箱（工作目录 + 容器）。
+async fn create_http_sandbox(
+    State(state): State<Arc<HttpState>>,
+    Json(request): Json<CreateSandboxRequest>,
+) -> Response {
+    let tenant = request.tenant;
+    if let Err(message) = validate_tenant(&tenant) {
+        return (StatusCode::BAD_REQUEST, message).into_response();
+    }
+    if !state.tenants.allows(&tenant) {
+        return (
+            StatusCode::FORBIDDEN,
+            format!("无权访问：对外 HTTP 端点不允许租户 {tenant}"),
+        )
+            .into_response();
+    }
+    let DaemonBackend::Local(service) = &*state.state.backend else {
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            "上游转发模式不提供沙箱管理：请在真正的 boxes 服务上管理",
+        )
+            .into_response();
+    };
+    match service.create_sandbox(&tenant).await {
+        Ok(info) => Json(info).into_response(),
+        Err(error) => (StatusCode::BAD_REQUEST, error).into_response(),
+    }
+}
+
+/// 沙箱管理：删除沙箱（容器 + 工作目录）。
+async fn delete_http_sandbox(
+    State(state): State<Arc<HttpState>>,
+    Path(tenant): Path<String>,
+) -> Response {
+    if let Err(message) = validate_tenant(&tenant) {
+        return (StatusCode::BAD_REQUEST, message).into_response();
+    }
+    if !state.tenants.allows(&tenant) {
+        return (
+            StatusCode::FORBIDDEN,
+            format!("无权访问：对外 HTTP 端点不允许租户 {tenant}"),
+        )
+            .into_response();
+    }
+    let DaemonBackend::Local(service) = &*state.state.backend else {
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            "上游转发模式不提供沙箱管理：请在真正的 boxes 服务上管理",
+        )
+            .into_response();
+    };
+    match service.delete_sandbox(&tenant).await {
+        Ok(()) => Json(serde_json::json!({ "tenant": tenant, "deleted": true })).into_response(),
+        Err(error) => (StatusCode::BAD_REQUEST, error).into_response(),
+    }
+}
+
+/// 在 TCP 监听上提供按租户隔离的 Streamable HTTP MCP 服务与沙箱管理接口。
 ///
 /// 仅供 Windows 桌面端经 WSL2 本机端口转发访问；每个请求都要求 Bearer 凭据，
-/// 且 URL 里的租户必须等于配置的固定租户。
+/// URL 里的租户必须在 `tenants` 允许范围内（或 `allow_all`）。
 pub async fn serve_tcp(
     listener: TcpListener,
     backend: Arc<DaemonBackend>,
-    tenant: String,
+    tenants: HttpTenants,
     token: Arc<EndpointToken>,
 ) -> std::io::Result<()> {
     axum::serve(
         listener,
-        http_router(backend, tenant, token).into_make_service(),
+        http_router(backend, tenants, token).into_make_service(),
     )
     .await
 }
@@ -621,7 +755,7 @@ mod tests {
         let server = tokio::spawn(serve_tcp(
             listener,
             DaemonBackend::local(Arc::clone(&service)),
-            "alice".to_string(),
+            HttpTenants::new(["alice"], false),
             Arc::new(token),
         ));
         let base = format!("http://{addr}");
@@ -688,7 +822,7 @@ mod tests {
         let primary = tokio::spawn(serve_tcp(
             listener,
             DaemonBackend::local(Arc::clone(&service)),
-            "alice".to_string(),
+            HttpTenants::new(["alice"], false),
             Arc::new(token),
         ));
 
@@ -764,5 +898,199 @@ mod tests {
         client.shutdown().await;
         proxy.abort();
         primary.abort();
+    }
+
+    #[tokio::test]
+    async fn 沙箱管理接口列出新建删除并支持多租户_mcp() {
+        use crate::service::SandboxInfo;
+
+        let dir = TempDir::new("daemon-sandboxes");
+        let token_path = dir.0.join("token");
+        std::fs::write(&token_path, "box-secret\n").unwrap();
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let token = core::config::EndpointToken::load(&token_path).unwrap();
+
+        let backend = Arc::new(MockBackend::new());
+        let service = Arc::new(Service::new(test_config(&dir), backend.clone()).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_tcp(
+            listener,
+            DaemonBackend::local(Arc::clone(&service)),
+            HttpTenants::new(Vec::<String>::new(), true),
+            Arc::new(token),
+        ));
+        let base = format!("http://{addr}");
+        let http = reqwest::Client::new();
+
+        // 管理接口同样要 Bearer 凭据。
+        assert_eq!(
+            http.get(format!("{base}/sandboxes"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+        let sandboxes: Vec<SandboxInfo> = http
+            .get(format!("{base}/sandboxes"))
+            .bearer_auth("box-secret")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(sandboxes.is_empty(), "初始没有沙箱：{sandboxes:?}");
+
+        // 新建两个沙箱。
+        for tenant in ["alice", "bob"] {
+            let response = http
+                .post(format!("{base}/sandboxes"))
+                .bearer_auth("box-secret")
+                .json(&json!({"tenant": tenant}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            let info: SandboxInfo = response.json().await.unwrap();
+            assert_eq!(info.tenant, tenant);
+            assert_eq!(info.container, format!("boxes-{tenant}"));
+            assert!(info.running);
+        }
+        assert_eq!(backend.container_names(), vec!["boxes-alice", "boxes-bob"]);
+        let response = http
+            .post(format!("{base}/sandboxes"))
+            .bearer_auth("box-secret")
+            .json(&json!({"tenant": "../bad"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400, "非法租户名应拒绝");
+
+        let sandboxes: Vec<SandboxInfo> = http
+            .get(format!("{base}/sandboxes"))
+            .bearer_auth("box-secret")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            sandboxes
+                .iter()
+                .map(|s| s.tenant.as_str())
+                .collect::<Vec<_>>(),
+            vec!["alice", "bob"]
+        );
+
+        // 同一 Bearer 凭据可访问两个租户的 MCP，且两个沙箱互不可见。
+        let alice = core::McpServer::connect(core::McpConfig {
+            name: "boxes-tcp".to_string(),
+            url: Some(format!("{base}/tenants/alice/mcp")),
+            authorization: Some("Bearer box-secret".to_string()),
+            ..core::McpConfig::default()
+        })
+        .await
+        .expect("alice 应能握手");
+        let bob = core::McpServer::connect(core::McpConfig {
+            name: "boxes-tcp".to_string(),
+            url: Some(format!("{base}/tenants/bob/mcp")),
+            authorization: Some("Bearer box-secret".to_string()),
+            ..core::McpConfig::default()
+        })
+        .await
+        .expect("bob 应能握手");
+        let written = call_tool(
+            &alice,
+            "fs_write",
+            json!({"path": "only-alice.txt", "content": "alice"}),
+        )
+        .await;
+        assert!(written.is_ok(), "alice 写文件失败：{written:?}");
+        let error = call_tool(&bob, "fs_read", json!({"path": "only-alice.txt"}))
+            .await
+            .expect_err("bob 不应读到 alice 的文件");
+        assert!(error.contains("路径不存在"), "实际: {error}");
+
+        // 删除沙箱：容器与工作目录都清掉，列表里消失。
+        let response = http
+            .delete(format!("{base}/sandboxes/alice"))
+            .bearer_auth("box-secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert!(backend.removes().contains(&"boxes-alice".to_string()));
+        assert!(!service.workspace_for("alice").exists());
+        let sandboxes: Vec<SandboxInfo> = http
+            .get(format!("{base}/sandboxes"))
+            .bearer_auth("box-secret")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            sandboxes
+                .iter()
+                .map(|s| s.tenant.as_str())
+                .collect::<Vec<_>>(),
+            vec!["bob"]
+        );
+
+        alice.shutdown().await;
+        bob.shutdown().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn 受限租户列表拒绝未授权的_mcp_与管理请求() {
+        let dir = TempDir::new("daemon-http-limited");
+        let token_path = dir.0.join("token");
+        std::fs::write(&token_path, "box-secret\n").unwrap();
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let token = core::config::EndpointToken::load(&token_path).unwrap();
+        let backend = Arc::new(MockBackend::new());
+        let service = Arc::new(Service::new(test_config(&dir), backend.clone()).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_tcp(
+            listener,
+            DaemonBackend::local(Arc::clone(&service)),
+            HttpTenants::new(["alice"], false),
+            Arc::new(token),
+        ));
+        let base = format!("http://{addr}");
+        let http = reqwest::Client::new();
+        // bob 不在允许列表：MCP 握手失败、新建也被拒。
+        let bob = core::McpServer::connect(core::McpConfig {
+            name: "boxes-tcp".to_string(),
+            url: Some(format!("{base}/tenants/bob/mcp")),
+            authorization: Some("Bearer box-secret".to_string()),
+            ..core::McpConfig::default()
+        })
+        .await;
+        assert!(bob.is_err(), "未授权租户不应完成握手");
+        let response = http
+            .post(format!("{base}/sandboxes"))
+            .bearer_auth("box-secret")
+            .json(&json!({"tenant": "bob"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 403);
+        // 允许列表里的 alice 可以正常新建。
+        let response = http
+            .post(format!("{base}/sandboxes"))
+            .bearer_auth("box-secret")
+            .json(&json!({"tenant": "alice"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        server.abort();
     }
 }

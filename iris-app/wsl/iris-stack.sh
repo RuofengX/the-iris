@@ -28,6 +28,7 @@ LOG_DIR="${IRIS_APP_LOG_DIR:-$HOME/.local/state/iris/logs}"
 PODMAN_SOCK="$RUNTIME_DIR/podman/podman.sock"
 BIN_DIR="${IRIS_APP_BIN_DIR:-/usr/libexec/iris}"
 SANDBOX_ARCHIVE="${IRIS_APP_SANDBOX_ARCHIVE:-/usr/share/iris/boxes/sandbox-image.tar}"
+DEFAULT_SANDBOX_IMAGE="quay.io/fedora/fedora-minimal:42"
 INFER_PORT="${IRIS_APP_INFER_PORT:-4720}"
 KHALA_READ_PORT="${IRIS_APP_KHALA_READ_PORT:-4721}"
 KHALA_WRITE_PORT="${IRIS_APP_KHALA_WRITE_PORT:-4722}"
@@ -52,13 +53,14 @@ ensure_token() { # name file
     fi
 }
 
-# 从 config.json 读 MODEL / BASE_URL / TENANT / BOXES_ENGINE / BOXES_ENGINE_ENDPOINT。
+# 从 config.json 读 MODEL / BASE_URL / TENANT / BOXES_ENGINE / BOXES_ENGINE_ENDPOINT / BOXES_IMAGE。
 load_config() {
     MODEL=""
     BASE_URL=""
     TENANT="iris"
     BOXES_ENGINE="auto"
     BOXES_ENGINE_ENDPOINT=""
+    BOXES_IMAGE=""
     local config="$STATE_DIR/config.json"
     if [ -f "$config" ]; then
         local values=()
@@ -76,6 +78,7 @@ print(provider.get('base_url') or '')
 print(cfg.get('tenant') or 'iris')
 print(boxes.get('engine') or 'auto')
 print(boxes.get('endpoint') or '')
+print(boxes.get('image') or '')
 PY
         )
         MODEL="${values[0]:-}"
@@ -83,9 +86,11 @@ PY
         TENANT="${values[2]:-iris}"
         BOXES_ENGINE="${values[3]:-auto}"
         BOXES_ENGINE_ENDPOINT="${values[4]:-}"
+        BOXES_IMAGE="${values[5]:-}"
     fi
     if [ -z "$TENANT" ]; then TENANT="iris"; fi
     if [ -z "$BOXES_ENGINE" ]; then BOXES_ENGINE="auto"; fi
+    if [ -z "$BOXES_IMAGE" ]; then BOXES_IMAGE="$DEFAULT_SANDBOX_IMAGE"; fi
 }
 
 # 本地默认引擎端点：发行版里的 rootless podman.socket。
@@ -158,8 +163,11 @@ render_env() {
     env_line "$file" IRIS_BOXES__SOCKET_PATH "$STATE_DIR/boxes.sock"
     env_line "$file" IRIS_BOXES__ENGINE "$BOXES_ENGINE"
     env_line "$file" IRIS_BOXES__ENGINE_ENDPOINT "$(boxes_engine_endpoint)"
+    env_line "$file" IRIS_BOXES__IMAGE "$BOXES_IMAGE"
     env_line "$file" IRIS_BOXES__IMAGE_ARCHIVE "$SANDBOX_ARCHIVE"
     env_line "$file" IRIS_BOXES__WORKSPACE_ROOT "$STATE_DIR/workspaces"
+    # Windows 桌面端经回环 HTTP 管理多个沙箱：Bearer 凭据 + 任意合法租户。
+    env_line "$file" IRIS_BOXES__HTTP__ALLOW_ALL_TENANTS "true"
     env_line "$file" IRIS_BOXES__HTTP__LISTEN "127.0.0.1:$BOXES_PORT"
     env_line "$file" IRIS_BOXES__HTTP__TENANT "$TENANT"
     env_line "$file" IRIS_BOXES__HTTP__TOKEN_FILE "$STATE_DIR/boxes.token"
@@ -203,6 +211,7 @@ if not isinstance(boxes_in, dict):
     sys.exit(1)
 boxes_engine = str(boxes_in.get('engine') or 'auto').strip() or 'auto'
 boxes_endpoint = str(boxes_in.get('endpoint') or '').strip()
+boxes_image = str(boxes_in.get('image') or '').strip()
 config_path = os.path.join(state, 'config.json')
 old = {}
 if os.path.exists(config_path):
@@ -219,11 +228,12 @@ changed = (
     or old.get('tenant') != tenant
     or old_boxes.get('engine', 'auto') != boxes_engine
     or old_boxes.get('endpoint', '') != boxes_endpoint
+    or old_boxes.get('image', '') != boxes_image
 )
 new = {
     'provider': {'model': model, 'base_url': base_url},
     'tenant': tenant,
-    'boxes': {'engine': boxes_engine, 'endpoint': boxes_endpoint},
+    'boxes': {'engine': boxes_engine, 'endpoint': boxes_endpoint, 'image': boxes_image},
 }
 temp = config_path + '.tmp'
 with open(temp, 'w', encoding='utf-8') as handle:

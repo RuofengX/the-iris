@@ -10,7 +10,8 @@
 #   powershell -ExecutionPolicy Bypass -File iris-app/scripts/build-windows.ps1
 # 产物：
 #   iris-app/dist/windows/iris-app.exe
-#   iris-app/dist/windows/iris-wsl-rootfs.tar（若已用 build-wsl-rootfs.sh 生成）
+#   iris-app/dist/windows/iris-wsl-rootfs.tar（可选；已用 build-wsl-rootfs.sh 生成）
+#   iris-app/dist/windows/iris-wsl-backend.tar.gz（可选；WSL2 一键部署向导用）
 $ErrorActionPreference = 'Stop'
 
 $appDir = Split-Path -Parent $PSScriptRoot
@@ -39,6 +40,13 @@ try {
         Write-Host "已复制 WSL rootfs：$(Join-Path $out 'iris-wsl-rootfs.tar')"
     } else {
         Write-Host "没有找到 $rootfs；先在 Linux/WSL 里用 iris-app/scripts/build-wsl-rootfs.sh 生成，再手动放到 exe 同目录"
+    }
+    $backend = Join-Path $appDir 'dist\iris-wsl-backend.tar.gz'
+    if (Test-Path $backend) {
+        Copy-Item -Force $backend (Join-Path $out 'iris-wsl-backend.tar.gz')
+        Write-Host "已复制后端套件：$(Join-Path $out 'iris-wsl-backend.tar.gz')"
+    } else {
+        Write-Host "没有找到 $backend；WSL2 一键部署向导会改为联网下载（见设置里的后端套件地址）"
     }
     Write-Host "产物：$out"
     Get-ChildItem $out | Select-Object FullName, Length, LastWriteTime

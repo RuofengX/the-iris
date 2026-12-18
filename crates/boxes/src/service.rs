@@ -4,7 +4,7 @@
 //! 持久数据。租户容器通过标签 `iris.boxes.*` 标识，daemon 重启后按标签
 //! 对账：合法且规格一致的容器被接管，其余带管理标签的孤儿容器被删除。
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -22,6 +22,17 @@ use crate::tenant::{
 
 /// 容器保活命令。
 const KEEPALIVE_CMD: [&str; 2] = ["sleep", "infinity"];
+
+/// 一个沙箱（租户）的概要：对外 HTTP 管理接口与 iris-app 沙箱面板使用。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SandboxInfo {
+    /// 租户 id（沙箱名）。
+    pub tenant: String,
+    /// 容器名 `boxes-<tenant>`。
+    pub container: String,
+    /// 容器是否在运行。
+    pub running: bool,
+}
 
 /// 启动对账结果。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -221,6 +232,131 @@ impl Service {
     /// 租户工作目录。
     pub fn workspace_for(&self, tenant: &str) -> PathBuf {
         self.config.workspace_root().join(tenant)
+    }
+
+    /// 列出全部沙箱：工作目录里已有的合法租户与已有管理标签容器的租户，
+    /// 合并容器的运行状态。
+    ///
+    /// 工作目录是持久数据，容器是易失资源：只有目录没有容器的沙箱也会列出
+    /// （`running = false`），下次使用时由 `ensure_ready` 懒创建。
+    pub async fn list_sandboxes(&self) -> Result<Vec<SandboxInfo>, String> {
+        let mut tenants = BTreeSet::new();
+        let root = self.config.workspace_root();
+        match tokio::fs::read_dir(&root).await {
+            Ok(mut entries) => {
+                while let Ok(Some(entry)) = entries.next_entry().await {
+                    if !entry
+                        .file_type()
+                        .await
+                        .map(|kind| kind.is_dir())
+                        .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                        continue;
+                    };
+                    if validate_tenant(&name).is_ok() {
+                        tenants.insert(name);
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!("读取工作目录根 {} 失败: {error}", root.display()));
+            }
+        }
+        let managed = self
+            .backend
+            .list_managed_containers()
+            .await
+            .map_err(|error| error.to_string())?;
+        let mut live: HashMap<String, bool> = HashMap::new();
+        for info in managed {
+            let Some(tenant) = info.labels.get(LABEL_TENANT).cloned() else {
+                continue;
+            };
+            if validate_tenant(&tenant).is_err() {
+                continue;
+            }
+            live.insert(tenant.clone(), info.running);
+            tenants.insert(tenant);
+        }
+        Ok(tenants
+            .into_iter()
+            .map(|tenant| SandboxInfo {
+                container: container_name(&tenant),
+                running: live.get(&tenant).copied().unwrap_or(false),
+                tenant,
+            })
+            .collect())
+    }
+
+    /// 新建沙箱：准备工作目录并立即创建（或接管）租户容器。
+    pub async fn create_sandbox(&self, tenant: &str) -> Result<SandboxInfo, String> {
+        validate_tenant(tenant)?;
+        let state = self.ensure_ready(tenant).await?;
+        let running = state
+            .container_info()
+            .map(|info| info.running)
+            .unwrap_or(false);
+        Ok(SandboxInfo {
+            tenant: tenant.to_string(),
+            container: container_name(tenant),
+            running,
+        })
+    }
+
+    /// 删除沙箱：停掉并删除容器、移除路由与会话表，再删掉工作目录。
+    ///
+    /// 还有运行中命令（活跃 exec）的沙箱拒绝删除；工作目录是持久数据，
+    /// 删除后无法恢复。
+    pub async fn delete_sandbox(&self, tenant: &str) -> Result<(), String> {
+        validate_tenant(tenant)?;
+        let state = self.tenant_state(tenant)?;
+        if state.active_execs() > 0 {
+            return Err("沙箱里还有运行中的命令，先结束或等待它结束再删除".to_string());
+        }
+        {
+            let _guard = state.lifecycle.lock().await;
+            if state.active_execs() > 0 {
+                return Err("沙箱里还有运行中的命令，先结束或等待它结束再删除".to_string());
+            }
+            state.clear_sessions();
+            state.set_container(None);
+            let mut map = self
+                .tenants
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if map
+                .get(tenant)
+                .is_some_and(|current| Arc::ptr_eq(current, &state))
+            {
+                map.remove(tenant);
+            }
+        }
+        let name = container_name(tenant);
+        self.backend
+            .stop_container(&name)
+            .await
+            .map_err(|error| error.to_string())?;
+        self.backend
+            .remove_container(&name)
+            .await
+            .map_err(|error| error.to_string())?;
+        let workspace = self.workspace_for(tenant);
+        match tokio::fs::remove_dir_all(&workspace).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "删除工作目录 {} 失败: {error}",
+                    workspace.display()
+                ));
+            }
+        }
+        self.notify_tenant_reaped(tenant);
+        Ok(())
     }
 
     /// 按配置构造租户容器规格（含标签与规格指纹）。

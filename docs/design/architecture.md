@@ -317,7 +317,7 @@ flowchart TB
     subgraph wsl["WSL2 发行版 iris-app（AlmaLinux 10 minimal + podman 自包含 rootfs）"]
         stack["iris-stack：配置/token/env/进程管理"]
         infer["iris-infer（HTTP 回环 + 内部 UDS）"]
-        boxes["iris-boxes（UDS + HTTP 回环固定租户 + Bearer）"]
+        boxes["iris-boxes（UDS + HTTP 回环多租户/沙箱管理 + Bearer）"]
         khala["iris-khala（UDS 读/写 + HTTP 回环读/写 + Bearer）"]
         podman["podman system service（rootless，vfs）"]
         infer -->|"UDS A2A"| khala
@@ -333,10 +333,14 @@ flowchart TB
 ```
 
 - 入口仍然只有回环 TCP + Bearer：`khala` 的读/写监听（`IRIS_KHALA__HTTP__LISTEN` /
-  `HTTP__WRITE_LISTEN` + 各自 token 文件）与 `boxes` 的固定租户监听
-  （`IRIS_BOXES__HTTP__LISTEN` / `HTTP__TENANT` / `HTTP__TOKEN_FILE`）是新增的可选
-  变量；irisOS 默认只开 UDS 时不受影响。WSL 内的 `infer` 仍通过 UDS 连 `boxes`
-  （同 UID `iris`，租户授权按默认规则放行）。
+  `HTTP__WRITE_LISTEN` + 各自 token 文件）与 `boxes` 的对外 HTTP 监听
+  （`IRIS_BOXES__HTTP__LISTEN` / `HTTP__TENANT` / `HTTP__TENANTS` /
+  `HTTP__ALLOW_ALL_TENANTS` / `HTTP__TOKEN_FILE`）是新增的可选变量；irisOS 默认只开 UDS 时
+  不受影响。WSL 内的 `infer` 仍通过 UDS 连 `boxes`（同 UID `iris`，租户授权按默认规则放行）。
+- 多沙箱：`iris-stack` 默认给 `boxes` 开 `HTTP__ALLOW_ALL_TENANTS=true`（仍由 Bearer
+  凭据保护），`boxes` 对外 HTTP 新增 `GET/POST /sandboxes` 与 `DELETE /sandboxes/{tenant}`；
+  `iris-app` 沙盒面板左侧列出沙箱（运行状态）、可新建/切换/删除（删除弹确认框），
+  每个沙箱对应一个租户工作目录与一个容器；`iris.mcp` 里的 boxes 端点指向当前沙箱。
 - 密钥边界：模型 API key 由桌面端经 `wsl.exe` 的 stdin 写进发行版内 0600 的
   `provider.key`；四个 token 由 `iris-stack` 在发行版内生成（0600）并以 JSON 输出到
   stdout，桌面端只存在内存。`settings.json` 只保存非敏感配置与远端 token 文件路径；
@@ -347,9 +351,12 @@ flowchart TB
   `IRIS_BOXES__ENGINE_ENDPOINT`（`unix://` / `npipe://` / `ssh://`）决定，Docker 引擎
   自动省掉 Podman 专属的 `keep-id` 与 SELinux `:Z`；`IRIS_BOXES__UPSTREAM__URL` +
   `TOKEN_FILE` + `TENANT` 进入上游 boxes MCP 转发模式（只服务上游那个租户）。
-  `iris-app` 设置里「沙盒后端（boxes）」分别配置五种：podman（irisOS 原生）、docker、
-  wsl2（最新 AlmaLinux + podman，`iris-stack up-boxes` 可按需只拉起 boxes）、SSH、
-  另一个 boxes MCP HTTP 服务（URL + token 文件 + 租户）。
+  `iris-app` 设置是多层菜单（GPUI Kit `Settings`：分组 -> 页面 -> 设置组），
+  「沙盒后端（boxes）」四种分别配置：podman（irisOS 原生）、docker、wsl2（最新
+  AlmaLinux + podman，`iris-stack up-boxes` 可按需只拉起 boxes）、SSH；另有
+  「WSL2 一键部署」向导页：在全新 Windows 上联网部署 WSL2 + AlmaLinux 10 官方 WSL
+  镜像（校验 SHA-256）+ podman + Iris 后端套件 + AlmaLinux 沙箱镜像 + boxes +
+  初始沙箱容器。
 - 详细构建（Windows MSVC + Rust 1.100；Linux nix devShell 构建 WSL rootfs）与测试
   见 [`iris-app/README.md`](../../iris-app/README.md)、
   [`docs/guide/iris-app.md`](../guide/iris-app.md)、

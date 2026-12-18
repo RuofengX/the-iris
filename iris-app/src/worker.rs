@@ -14,14 +14,16 @@ use serde_json::Value;
 use tokio::sync::{RwLock, mpsc as tokio_mpsc};
 
 use crate::backend::{BoxesEngine, CommandRunner, RealRunner, WslBackend};
+use crate::client::boxes::{BoxesApi, BoxesClient};
 use crate::client::chat::{self, TurnResult, Update};
-use crate::client::{boxes::BoxesClient, infer::InferClient, khala::KhalaClient};
+use crate::client::{infer::InferClient, khala::KhalaClient};
 use crate::connection::Connection;
 use crate::local_shell::{LocalShellConfig, LocalShellServer};
 use crate::model::{
-    BoxEntry, BoxFile, CardSpec, GraphDetail, GraphSummary, KhalaOp, MethodSummary,
+    BoxEntry, BoxFile, CardSpec, GraphDetail, GraphSummary, KhalaOp, MethodSummary, SandboxInfo,
 };
 use crate::settings::{BoxesBackend, Profile, Settings};
+use crate::wsl_deploy::{self, StepStatus};
 
 /// 界面发给 worker 的命令。
 #[derive(Clone, Debug)]
@@ -33,9 +35,14 @@ pub enum Command {
         /// 用户新输入的 API key（可选，只进 stdin；为空保留已有密钥）。
         api_key: Option<String>,
     },
-    /// 断开并停止本地后端（远端模式只断开）。
+    /// 停止并断开后端。
     StopBackend {
         /// 当前设置（用来找到要停止的 WSL 发行版）。
+        settings: Settings,
+    },
+    /// WSL2 一键部署（联网部署 wsl2 + AlmaLinux + podman + 沙箱容器）。
+    DeployWsl2 {
+        /// 当前设置（含部署向导选项）。
         settings: Settings,
     },
     /// 重新拉卡片列表。
@@ -75,6 +82,23 @@ pub enum Command {
     LoadMethod {
         /// 方法 id。
         id: String,
+    },
+    /// 列出当前 boxes 服务上的全部沙箱。
+    BoxesListSandboxes,
+    /// 切换当前沙箱。
+    BoxesSelectSandbox {
+        /// 目标沙箱租户 id。
+        tenant: String,
+    },
+    /// 新建沙箱（工作目录 + 容器）并切换过去。
+    BoxesCreateSandbox {
+        /// 新沙箱租户 id。
+        tenant: String,
+    },
+    /// 删除沙箱（容器与工作目录）。
+    BoxesDeleteSandbox {
+        /// 要删的沙箱租户 id。
+        tenant: String,
     },
     /// 列沙盒目录。
     BoxesList {
@@ -257,6 +281,30 @@ pub enum Event {
         result: Result<Value, String>,
     },
     /// 沙盒目录列表。
+    BoxesSandboxes {
+        /// 结果。
+        result: Result<Vec<SandboxInfo>, String>,
+    },
+    /// 当前选中的沙箱。
+    BoxesSelected {
+        /// 租户 id。
+        tenant: String,
+    },
+    /// WSL2 一键部署的步骤进度。
+    DeployProgress {
+        /// 步骤下标（对应 wsl_deploy::STEPS）。
+        step: usize,
+        /// 状态。
+        status: StepStatus,
+        /// 说明。
+        message: String,
+    },
+    /// WSL2 一键部署结束；成功时返回改好后端字段的设置。
+    DeployDone {
+        /// 结果。
+        result: Result<Settings, String>,
+    },
+    /// 沙盒目录列表。
     BoxesList {
         /// 路径。
         path: String,
@@ -369,10 +417,66 @@ impl WorkerHandle {
 struct Clients {
     infer: InferClient,
     khala: Option<KhalaClient>,
-    boxes: Option<BoxesClient>,
+    boxes: Option<Arc<BoxesSessions>>,
     /// 本机 shell MCP（仅在本地 WSL2 后端且设置开启时启动）。
     local_shell: Option<Arc<LocalShell>>,
     connection: Connection,
+}
+
+/// 多沙箱会话：boxes 管理 API、当前沙箱名与各沙箱已握手的 MCP 客户端缓存。
+struct BoxesSessions {
+    api: BoxesApi,
+    current: std::sync::RwLock<String>,
+    clients: RwLock<HashMap<String, Arc<BoxesClient>>>,
+}
+
+impl BoxesSessions {
+    fn new(api: BoxesApi) -> Self {
+        let current = std::sync::RwLock::new(api.default_tenant().to_string());
+        Self {
+            api,
+            current,
+            clients: RwLock::new(HashMap::new()),
+        }
+    }
+
+    fn current(&self) -> String {
+        self.current
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    fn set_current(&self, tenant: &str) {
+        *self
+            .current
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = tenant.to_string();
+    }
+
+    fn current_endpoint(&self) -> crate::connection::Endpoint {
+        self.api.endpoint_for(&self.current())
+    }
+
+    async fn client_for(&self, tenant: &str) -> Result<Arc<BoxesClient>, String> {
+        if let Some(client) = self.clients.read().await.get(tenant) {
+            return Ok(Arc::clone(client));
+        }
+        let connected = Arc::new(self.api.client_for(tenant).await?);
+        let mut guard = self.clients.write().await;
+        Ok(Arc::clone(
+            guard.entry(tenant.to_string()).or_insert_with(|| connected),
+        ))
+    }
+
+    async fn current_client(&self) -> Result<Arc<BoxesClient>, String> {
+        let tenant = self.current();
+        self.client_for(&tenant).await
+    }
+
+    async fn drop_client(&self, tenant: &str) {
+        self.clients.write().await.remove(tenant);
+    }
 }
 
 /// 已启动的本机 shell MCP：服务句柄 + 写给 infer 的 `McpConfig`。
@@ -421,6 +525,7 @@ async fn dispatch(command: Command, shared: Arc<Shared>) {
     match command {
         Command::Connect { settings, api_key } => connect(settings, api_key, shared).await,
         Command::StopBackend { settings } => stop_backend(settings, shared).await,
+        Command::DeployWsl2 { settings } => deploy_wsl2(settings, shared).await,
         Command::ReloadCards => {
             let Some(clients) = shared.clients().await else {
                 shared.emit(Event::Cards {
@@ -546,6 +651,126 @@ async fn dispatch(command: Command, shared: Arc<Shared>) {
                 None => Err("尚未连接后端".to_string()),
             };
             shared.emit(Event::MethodDetail { id, result });
+        }
+        Command::BoxesListSandboxes => {
+            let result = match boxes_sessions_of(&shared).await {
+                Ok(sessions) => sessions.api.list_sandboxes().await,
+                Err(error) => Err(error),
+            };
+            shared.emit(Event::BoxesSandboxes { result });
+        }
+        Command::BoxesSelectSandbox { tenant } => {
+            let sessions = match boxes_sessions_of(&shared).await {
+                Ok(sessions) => sessions,
+                Err(error) => {
+                    shared.notice(NoticeLevel::Error, format!("切换沙箱失败：{error}"));
+                    return;
+                }
+            };
+            match sessions.client_for(&tenant).await {
+                Ok(client) => {
+                    sessions.set_current(&tenant);
+                    shared.emit(Event::BoxesSelected {
+                        tenant: tenant.clone(),
+                    });
+                    let path = ".".to_string();
+                    let result = client.list(&path).await;
+                    shared.emit(Event::BoxesList { path, result });
+                }
+                Err(error) => {
+                    shared.notice(NoticeLevel::Error, format!("切换沙箱失败：{error}"));
+                }
+            }
+        }
+        Command::BoxesCreateSandbox { tenant } => {
+            let label = format!("新建沙箱 {tenant}");
+            let sessions = match boxes_sessions_of(&shared).await {
+                Ok(sessions) => sessions,
+                Err(error) => {
+                    shared.emit(Event::BoxesDone {
+                        label,
+                        result: Err(error),
+                    });
+                    return;
+                }
+            };
+            match sessions.api.create_sandbox(&tenant).await {
+                Ok(_) => {
+                    sessions.set_current(&tenant);
+                    shared.emit(Event::BoxesDone {
+                        label,
+                        result: Ok(()),
+                    });
+                    let list = sessions.api.list_sandboxes().await;
+                    shared.emit(Event::BoxesSandboxes { result: list });
+                    shared.emit(Event::BoxesSelected {
+                        tenant: tenant.clone(),
+                    });
+                    let path = ".".to_string();
+                    let result = match sessions.client_for(&tenant).await {
+                        Ok(client) => client.list(&path).await,
+                        Err(error) => Err(error),
+                    };
+                    shared.emit(Event::BoxesList { path, result });
+                }
+                Err(error) => {
+                    shared.emit(Event::BoxesDone {
+                        label,
+                        result: Err(error),
+                    });
+                }
+            }
+        }
+        Command::BoxesDeleteSandbox { tenant } => {
+            let label = format!("删除沙箱 {tenant}");
+            let sessions = match boxes_sessions_of(&shared).await {
+                Ok(sessions) => sessions,
+                Err(error) => {
+                    shared.emit(Event::BoxesDone {
+                        label,
+                        result: Err(error),
+                    });
+                    return;
+                }
+            };
+            match sessions.api.delete_sandbox(&tenant).await {
+                Ok(()) => {
+                    sessions.drop_client(&tenant).await;
+                    let list = sessions.api.list_sandboxes().await;
+                    let was_current = sessions.current() == tenant;
+                    if was_current {
+                        let next = list
+                            .as_ref()
+                            .ok()
+                            .and_then(|items| items.first().map(|item| item.tenant.clone()))
+                            .unwrap_or_else(|| sessions.api.default_tenant().to_string());
+                        sessions.set_current(&next);
+                    }
+                    shared.emit(Event::BoxesSandboxes { result: list });
+                    if was_current {
+                        let current = sessions.current();
+                        shared.emit(Event::BoxesSelected {
+                            tenant: current.clone(),
+                        });
+                        let path = ".".to_string();
+                        let result = match sessions.client_for(&current).await {
+                            Ok(client) => client.list(&path).await,
+                            Err(error) => Err(error),
+                        };
+                        shared.emit(Event::BoxesList { path, result });
+                    }
+                    shared.emit(Event::BoxesDone {
+                        label,
+                        result: Ok(()),
+                    });
+                }
+                Err(error) => {
+                    shared.emit(Event::BoxesDone {
+                        label,
+                        result: Err(error),
+                    });
+                }
+            }
         }
         Command::BoxesList { path } => {
             let result = match boxes_of(&shared).await {
@@ -704,6 +929,7 @@ async fn connect(settings: Settings, api_key: Option<String>, shared: Arc<Shared
         }
     };
     let mut warnings = Vec::new();
+    let mut boxes_sandboxes: Option<Result<Vec<SandboxInfo>, String>> = None;
     if let Err(error) = resolve_boxes(&settings, &mut connection, &shared, &mut warnings).await {
         shared.notice(NoticeLevel::Error, error.clone());
         shared.emit(Event::Connection {
@@ -733,10 +959,20 @@ async fn connect(settings: Settings, api_key: Option<String>, shared: Arc<Shared
         }
     };
     let boxes = match &connection.boxes {
-        Some(endpoint) => match BoxesClient::connect(endpoint, &connection.boxes_tenant).await {
-            Ok(boxes) => Some(boxes),
+        Some(_) => match BoxesApi::new(&connection) {
+            Ok(api) => {
+                let sessions = Arc::new(BoxesSessions::new(api));
+                match sessions.api.list_sandboxes().await {
+                    Ok(list) => boxes_sandboxes = Some(Ok(list)),
+                    Err(error) => {
+                        warnings.push(format!("读取沙箱列表失败：{error}"));
+                        boxes_sandboxes = Some(Err(error));
+                    }
+                }
+                Some(sessions)
+            }
             Err(error) => {
-                warnings.push(format!("boxes 连接失败：{error}"));
+                warnings.push(format!("boxes 管理客户端不可用：{error}"));
                 None
             }
         },
@@ -792,15 +1028,120 @@ async fn connect(settings: Settings, api_key: Option<String>, shared: Arc<Shared
     });
 
     reload_graphs(&shared, &clients).await;
+    if let Some(result) = boxes_sandboxes {
+        shared.emit(Event::BoxesSandboxes { result });
+    }
     if let Some(boxes) = &clients.boxes {
+        shared.emit(Event::BoxesSelected {
+            tenant: boxes.current(),
+        });
         let path = ".".to_string();
-        let result = boxes.list(&path).await;
+        let result = match boxes.current_client().await {
+            Ok(client) => client.list(&path).await,
+            Err(error) => Err(error),
+        };
         shared.emit(Event::BoxesList { path, result });
     }
     shared.notice(
         NoticeLevel::Info,
         format!("已连接后端：{}", clients.connection.infer_url),
     );
+}
+
+/// WSL2 一键部署：步骤 0..7 在 wsl_deploy 里跑，步骤 8 在这里用 boxes 管理接口
+/// 创建初始沙箱容器。成功时把设置改成指向新部署的 WSL2 后端。
+async fn deploy_wsl2(settings: Settings, shared: Arc<Shared>) {
+    const TENANT: &str = "iris";
+    let data_dir = shared.data_dir.clone();
+    let config = settings.wsl_deploy.clone();
+    let runner = Arc::clone(&shared.runner);
+    let events = shared.events.clone();
+    let result = wsl_deploy::deploy(
+        runner,
+        data_dir,
+        TENANT.to_string(),
+        config,
+        move |progress| {
+            let _ = events.send(Event::DeployProgress {
+                step: progress.step,
+                status: progress.status,
+                message: progress.message,
+            });
+        },
+    )
+    .await;
+    let outcome = match result {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            shared.emit(Event::DeployDone { result: Err(error) });
+            return;
+        }
+    };
+
+    shared.emit(Event::DeployProgress {
+        step: 8,
+        status: StepStatus::Running,
+        message: format!("创建初始沙箱容器 {}…", outcome.tenant),
+    });
+    let runner = Arc::clone(&shared.runner);
+    let data_dir = shared.data_dir.clone();
+    let distro = outcome.distro.clone();
+    let tenant = outcome.tenant.clone();
+    let connection = match tokio::task::spawn_blocking(move || {
+        let backend = WslBackend::new(runner, distro, tenant, data_dir.join("wsl"), None);
+        backend.ensure_boxes_ready()
+    })
+    .await
+    .unwrap_or_else(|error| Err(format!("部署线程失败：{error}")))
+    {
+        Ok(connection) => connection,
+        Err(error) => {
+            shared.emit(Event::DeployProgress {
+                step: 8,
+                status: StepStatus::Failed,
+                message: error.clone(),
+            });
+            shared.emit(Event::DeployDone { result: Err(error) });
+            return;
+        }
+    };
+    let sandbox = async {
+        let api = BoxesApi::new(&connection)?;
+        let _ = api.create_sandbox(&outcome.tenant).await?;
+        Ok::<(), String>(())
+    }
+    .await;
+    match sandbox {
+        Ok(()) => {
+            shared.emit(Event::DeployProgress {
+                step: 8,
+                status: StepStatus::Ok,
+                message: format!(
+                    "初始沙箱 {} 已就绪（boxes 正运行在 AlmaLinux WSL2 里）",
+                    outcome.tenant
+                ),
+            });
+            let mut updated = settings.clone();
+            updated.profile = Profile::LocalWsl {
+                distro: outcome.distro.clone(),
+                tenant: outcome.tenant.clone(),
+            };
+            updated.boxes = BoxesBackend::Wsl2 {
+                distro: outcome.distro.clone(),
+            };
+            shared.emit(Event::DeployDone {
+                result: Ok(updated),
+            });
+        }
+        Err(error) => {
+            shared.emit(Event::DeployProgress {
+                step: 8,
+                status: StepStatus::Failed,
+                message: error.clone(),
+            });
+            shared.emit(Event::DeployDone { result: Err(error) });
+        }
+    }
 }
 
 async fn stop_backend(settings: Settings, shared: Arc<Shared>) {
@@ -856,11 +1197,13 @@ fn boxes_engine_for(settings: &Settings) -> Option<BoxesEngine> {
         BoxesBackend::Docker { endpoint } => Some(BoxesEngine {
             engine: "docker".to_string(),
             endpoint: endpoint.trim().to_string(),
+            image: String::new(),
         }),
         BoxesBackend::Ssh { endpoint } => Some(BoxesEngine {
             // SSH 端点后面的引擎由 /version 探测（可能是 Docker 或 Podman）。
             engine: "auto".to_string(),
             endpoint: endpoint.trim().to_string(),
+            image: String::new(),
         }),
         _ => None,
     }
@@ -869,18 +1212,15 @@ fn boxes_engine_for(settings: &Settings) -> Option<BoxesEngine> {
 /// 按 boxes 后端设置解析 connection 里的 boxes 端点。
 ///
 /// `podman` / `docker` / `ssh` 用主后端给的端点（引擎选项已随 configure 下发）；
-/// `mcp_http` 直接改端点；`wsl2` 需要时单独启动（或复用同一条）发行版。
+/// `wsl2` 需要时单独启动（或复用同一条）发行版。多沙箱切换在沙箱面板里完成。
 async fn resolve_boxes(
     settings: &Settings,
     connection: &mut Connection,
     shared: &Arc<Shared>,
     warnings: &mut Vec<String>,
 ) -> Result<(), String> {
-    if let Err(error) = connection.apply_boxes(&settings.boxes) {
-        return Err(format!("boxes 后端配置无效：{error}"));
-    }
     match &settings.boxes {
-        BoxesBackend::Podman | BoxesBackend::McpHttp { .. } => Ok(()),
+        BoxesBackend::Podman => Ok(()),
         BoxesBackend::Docker { .. } | BoxesBackend::Ssh { .. } => {
             if !matches!(settings.profile, Profile::LocalWsl { .. }) {
                 warnings.push(
@@ -928,7 +1268,18 @@ async fn reload_graphs(shared: &Shared, clients: &Clients) {
     shared.emit(Event::Graphs { result });
 }
 
-async fn boxes_of(shared: &Shared) -> Result<BoxesClient, String> {
+async fn boxes_of(shared: &Shared) -> Result<Arc<BoxesClient>, String> {
+    let Some(clients) = shared.clients().await else {
+        return Err("尚未连接后端".to_string());
+    };
+    let sessions = clients
+        .boxes
+        .as_ref()
+        .ok_or_else(|| "尚未连接 boxes（需要对外 HTTP 端点与凭据）".to_string())?;
+    sessions.current_client().await
+}
+
+async fn boxes_sessions_of(shared: &Shared) -> Result<Arc<BoxesSessions>, String> {
     let Some(clients) = shared.clients().await else {
         return Err("尚未连接后端".to_string());
     };
@@ -1008,7 +1359,7 @@ async fn send_chat(
             mcp.push(local_shell.config.clone());
             // infer 对外 HTTP 入口只在请求没有 `iris.mcp` 时才自动注入 boxes；
             // 自带本机 shell MCP 时必须把 boxes 一起带上。
-            if let Some(boxes) = boxes_mcp_config(&clients.connection) {
+            if let Some(boxes) = boxes_mcp_config(clients.boxes.as_deref()) {
                 mcp.push(boxes);
             }
         }
@@ -1062,9 +1413,9 @@ async fn send_chat(
     });
 }
 
-/// 连接信息里的 boxes 端点转成 infer 的 `McpConfig`（带 Bearer）。
-fn boxes_mcp_config(connection: &Connection) -> Option<core::McpConfig> {
-    let endpoint = connection.boxes.as_ref()?;
+/// 当前沙箱的端点转成 infer 的 `McpConfig`（带 Bearer）。
+fn boxes_mcp_config(boxes: Option<&BoxesSessions>) -> Option<core::McpConfig> {
+    let endpoint = boxes?.current_endpoint();
     Some(core::McpConfig {
         name: "boxes".to_string(),
         url: Some(endpoint.url.clone()),

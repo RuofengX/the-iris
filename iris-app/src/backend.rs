@@ -17,22 +17,26 @@ use serde_json::json;
 use crate::connection::Connection;
 use crate::settings::ProviderConfig;
 
-/// 传给后端 stack 的 boxes 引擎配置（Docker / SSH 端点）。
+/// 传给后端 stack 的 boxes 引擎配置（Docker / SSH 端点、沙箱镜像）。
 ///
 /// 由 `iris-stack configure` 写进 `config.json`，再渲染到 `boxes.env` 的
-/// `IRIS_BOXES__ENGINE` / `IRIS_BOXES__ENGINE_ENDPOINT`。
+/// `IRIS_BOXES__ENGINE` / `IRIS_BOXES__ENGINE_ENDPOINT` / `IRIS_BOXES__IMAGE`。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BoxesEngine {
     /// 引擎种类：`auto` / `podman` / `docker`。
     pub engine: String,
     /// 引擎端点：`unix://...`、`npipe://...`、`ssh://...`。
     pub endpoint: String,
+    /// 沙箱镜像名（空用 stack 默认）。
+    pub image: String,
 }
 
 /// 发行版内 stack 脚本的位置（由 rootfs 构建脚本安装）。
 pub const STACK_PATH: &str = "/usr/libexec/iris/iris-stack";
 /// 随应用分发的 WSL rootfs 文件名。
 pub const ROOTFS_NAME: &str = "iris-wsl-rootfs.tar";
+/// 随应用分发的后端套件文件名（WSL2 一键部署向导用）。
+pub const BACKEND_BUNDLE_NAME: &str = "iris-wsl-backend.tar.gz";
 
 /// 一次外部命令的结果。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,7 +59,8 @@ impl CommandOutput {
         }
     }
 
-    fn summary(&self) -> String {
+    /// 给用户看的简短错误文本（优先 stderr，其次 stdout）。
+    pub fn summary(&self) -> String {
         let stderr = self.stderr.trim();
         let stdout = self.stdout.trim();
         if !stderr.is_empty() {
@@ -77,6 +82,25 @@ pub trait CommandRunner: Send + Sync {
         args: &[String],
         stdin: Option<&str>,
     ) -> Result<CommandOutput, String>;
+
+    /// 运行一个命令，`stdin` 可以是任意字节（上传二进制/压缩包）。
+    ///
+    /// 默认实现只能处理 UTF-8 文本；真实执行器覆盖它直接写字节。
+    fn run_bytes(
+        &self,
+        program: &str,
+        args: &[String],
+        stdin: Option<&[u8]>,
+    ) -> Result<CommandOutput, String> {
+        let stdin = match stdin {
+            Some(bytes) => Some(
+                std::str::from_utf8(bytes)
+                    .map_err(|_| "该命令执行器不支持二进制标准输入".to_string())?,
+            ),
+            None => None,
+        };
+        self.run(program, args, stdin)
+    }
 }
 
 /// 真实命令执行器：不弹控制台窗口（Windows）。
@@ -88,6 +112,15 @@ impl CommandRunner for RealRunner {
         program: &str,
         args: &[String],
         stdin: Option<&str>,
+    ) -> Result<CommandOutput, String> {
+        self.run_bytes(program, args, stdin.map(str::as_bytes))
+    }
+
+    fn run_bytes(
+        &self,
+        program: &str,
+        args: &[String],
+        stdin: Option<&[u8]>,
     ) -> Result<CommandOutput, String> {
         let mut command = std::process::Command::new(program);
         command
@@ -111,7 +144,7 @@ impl CommandRunner for RealRunner {
         if let Some(input) = stdin
             && let Some(mut pipe) = child.stdin.take()
         {
-            pipe.write_all(input.as_bytes())
+            pipe.write_all(input)
                 .map_err(|error| format!("写入 {program} 标准输入失败：{error}"))?;
         }
         let output = child
@@ -292,6 +325,8 @@ impl WslBackend {
             self.distro.clone(),
             self.install_dir.display().to_string(),
             rootfs.display().to_string(),
+            "--version".to_string(),
+            "2".to_string(),
         ];
         let output = self.run_wsl(&args, None)?;
         if output.status != 0 {
@@ -323,6 +358,7 @@ impl WslBackend {
             payload["boxes"] = json!({
                 "engine": boxes.engine,
                 "endpoint": boxes.endpoint,
+                "image": boxes.image,
             });
         }
         self.stack_ok("configure", &[], Some(&payload.to_string()))?;
@@ -399,6 +435,123 @@ impl WslBackend {
         self.stack_ok("up-boxes", &[], None)?;
         let json = self.connection_json()?;
         Connection::from_wire(&json)
+    }
+
+    // ---- WSL2 一键部署向导用到的原语 ----
+
+    /// 运行 `wsl.exe` 原始子命令（供向导探测/安装/导入用）。
+    pub fn wsl_raw(&self, args: &[String], stdin: Option<&str>) -> Result<CommandOutput, String> {
+        self.run_wsl(args, stdin)
+    }
+
+    /// `wsl --status`：能跑通说明 WSL 已启用；失败时返回错误文本。
+    pub fn wsl_status(&self) -> Result<String, String> {
+        let output = self.wsl_raw(&["--status".to_string()], None)?;
+        let text = format!("{}\n{}", output.stdout, output.stderr);
+        let text = text.replace('\0', "");
+        if output.status != 0 {
+            let trimmed = text.trim();
+            return Err(if trimmed.is_empty() {
+                format!("wsl --status 退出码 {}", output.status)
+            } else {
+                trimmed.to_string()
+            });
+        }
+        Ok(text.trim().to_string())
+    }
+
+    /// `wsl --version`（旧版 WSL 不支持时返回错误文本，不影响调用方降级）。
+    pub fn wsl_version(&self) -> Result<String, String> {
+        let output = self.wsl_raw(&["--version".to_string()], None)?;
+        let text = format!("{}\n{}", output.stdout, output.stderr).replace('\0', "");
+        if output.status != 0 {
+            return Err(text.trim().to_string());
+        }
+        Ok(text.trim().to_string())
+    }
+
+    /// 尝试以非交互方式启用 WSL2（`wsl --install --no-distribution`）。
+    ///
+    /// 需要管理员权限；调用方根据结果提示用户以管理员 PowerShell 重试并重启。
+    pub fn install_wsl(&self) -> Result<CommandOutput, String> {
+        self.wsl_raw(
+            &["--install".to_string(), "--no-distribution".to_string()],
+            None,
+        )
+    }
+
+    /// 从 rootfs tar 导入发行版，并确认导入后可执行命令。
+    pub fn import_rootfs(&self, tar: &Path) -> Result<(), String> {
+        std::fs::create_dir_all(&self.install_dir).map_err(|error| {
+            format!(
+                "创建 WSL 安装目录 {} 失败：{error}",
+                self.install_dir.display()
+            )
+        })?;
+        let args = vec![
+            "--import".to_string(),
+            self.distro.clone(),
+            self.install_dir.display().to_string(),
+            tar.display().to_string(),
+            "--version".to_string(),
+            "2".to_string(),
+        ];
+        let output = self.run_wsl(&args, None)?;
+        if output.status != 0 {
+            return Err(format!(
+                "导入 WSL 发行版 {} 失败：{}（需要 Windows 10 2004+ 与已启用的 WSL2）",
+                self.distro,
+                output.summary()
+            ));
+        }
+        // 导入后以 root 跑一条命令，确认发行版真的能启动。
+        let probe = self.run_in_distro("root", "true")?;
+        if probe.status != 0 {
+            return Err(format!(
+                "导入后的发行版 {} 无法启动：{}",
+                self.distro,
+                probe.summary()
+            ));
+        }
+        Ok(())
+    }
+
+    /// 在发行版里以指定用户执行 `sh -c <script>`。
+    pub fn run_in_distro(&self, user: &str, script: &str) -> Result<CommandOutput, String> {
+        let args = vec![
+            "-d".to_string(),
+            self.distro.clone(),
+            "-u".to_string(),
+            user.to_string(),
+            "--".to_string(),
+            "sh".to_string(),
+            "-c".to_string(),
+            script.to_string(),
+        ];
+        self.run_wsl(&args, None)
+    }
+
+    /// 在发行版里以指定用户执行 `sh -c <script>`，并把二进制/文本写入其 stdin。
+    pub fn run_in_distro_bytes(
+        &self,
+        user: &str,
+        script: &str,
+        stdin: &[u8],
+    ) -> Result<CommandOutput, String> {
+        let args = vec![
+            "-d".to_string(),
+            self.distro.clone(),
+            "-u".to_string(),
+            user.to_string(),
+            "--".to_string(),
+            "sh".to_string(),
+            "-c".to_string(),
+            script.to_string(),
+        ];
+        let exe = Self::wsl_exe();
+        self.runner
+            .run_bytes(&exe, &args, Some(stdin))
+            .map_err(|error| wsl_hint(&error))
     }
 }
 
@@ -488,10 +641,10 @@ mod tests {
         connection_json: &'static str,
     ) -> impl Fn(&str, &[String], Option<&str>) -> Result<CommandOutput, String> + Send + Sync {
         move |_program, args, _stdin| {
-            if args.contains(&"-l".to_string()) {
+            if args.iter().any(|arg| arg == "-l") {
                 return Ok(CommandOutput::ok(distros));
             }
-            if args.contains(&"--import".to_string()) {
+            if args.iter().any(|arg| arg == "--import") {
                 return Ok(CommandOutput::ok(""));
             }
             if args.iter().any(|arg| arg == "connection") {
@@ -558,7 +711,7 @@ mod tests {
         assert!(
             !calls
                 .iter()
-                .any(|call| call.args.contains(&"--import".to_string()))
+                .any(|call| call.args.iter().any(|arg| arg == "--import"))
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -585,7 +738,7 @@ mod tests {
         let calls = runner.calls();
         let import = calls
             .iter()
-            .find(|call| call.args.contains(&"--import".to_string()))
+            .find(|call| call.args.iter().any(|arg| arg == "--import"))
             .expect("应调用 wsl --import");
         assert_eq!(import.args[1], "iris-app");
         assert_eq!(import.args[2], dir.join("wsl").display().to_string());
@@ -656,6 +809,7 @@ mod tests {
         let boxes = BoxesEngine {
             engine: "docker".to_string(),
             endpoint: "unix:///var/run/docker.sock".to_string(),
+            image: "docker.io/library/almalinux:10-minimal".to_string(),
         };
         backend
             .ensure_ready(&ProviderConfig::default(), None, Some(&boxes))
@@ -669,6 +823,10 @@ mod tests {
             serde_json::from_str(configure.stdin.as_deref().expect("configure 走 stdin")).unwrap();
         assert_eq!(payload["boxes"]["engine"], "docker");
         assert_eq!(payload["boxes"]["endpoint"], "unix:///var/run/docker.sock");
+        assert_eq!(
+            payload["boxes"]["image"],
+            "docker.io/library/almalinux:10-minimal"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
