@@ -1,8 +1,11 @@
 //! boxes 命令行入口。
 //!
-//! - `boxes serve`：监听 Unix 域套接字，按租户管理 rootless Podman 容器，
-//!   在 `/tenants/{tenant}/mcp` 上提供 Streamable HTTP MCP 工具。启动时对账
-//!   孤儿容器，后台定期回收空闲容器。
+//! - `boxes serve`：监听 Unix 域套接字，按租户管理沙盒容器，在
+//!   `/tenants/{tenant}/mcp` 上提供 Streamable HTTP MCP 工具。启动时对账孤儿容器，
+//!   后台定期回收空闲容器。容器引擎由 `IRIS_BOXES__ENGINE`（auto/podman/docker）
+//!   与 `IRIS_BOXES__ENGINE_ENDPOINT`（unix://、npipe://、ssh://）决定。
+//! - 配置了 `IRIS_BOXES__UPSTREAM__*` 时进入转发模式：不连引擎，只服务上游那个
+//!   租户，把 MCP 工具调用转给上游 boxes。
 //!
 //! 配置只从 `IRIS_BOXES__*` 环境变量读（变量表见 `docs/design/config.md`）：
 //! 标量按 `__` 分层，`IRIS_BOXES__TENANTS` 是装 JSON 的租户授权。没有配置文件、
@@ -11,9 +14,9 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use boxes::backend::podman::PodmanBackend;
+use boxes::backend::engine::EngineBackend;
 use boxes::config::Config;
-use boxes::daemon;
+use boxes::daemon::{self, DaemonBackend};
 use boxes::service::Service;
 use clap::{Parser, Subcommand};
 
@@ -22,7 +25,7 @@ use clap::{Parser, Subcommand};
 #[command(
     name = "boxes",
     version,
-    about = "the-iris rootless Podman 沙盒 MCP 服务"
+    about = "the-iris 沙盒 MCP 服务（Podman / Docker / SSH / 上游 boxes 转发）"
 )]
 struct Args {
     #[command(subcommand)]
@@ -67,10 +70,44 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     );
                 }
             };
-            let backend = Arc::new(
-                PodmanBackend::connect(config.podman_socket(), config.podman_timeout_secs).await?,
-            );
-            let service = Arc::new(Service::new(config.clone(), backend)?);
+            // 上游转发模式（IRIS_BOXES__UPSTREAM__*）：不连容器引擎，只服务上游
+            // 的那个租户，把 MCP 请求转给上游 boxes。
+            let (backend, service): (Arc<DaemonBackend>, Option<Arc<Service>>) = match (
+                config.upstream_url(),
+                config.upstream_tenant(),
+            ) {
+                (Some(url), Some(tenant)) => {
+                    let token = config.upstream_token()?.ok_or(
+                            "配置了 IRIS_BOXES__UPSTREAM__URL 但没有可用的 IRIS_BOXES__UPSTREAM__TOKEN_FILE",
+                        )?;
+                    let server = core::McpServer::connect(core::McpConfig {
+                        name: "boxes-upstream".to_string(),
+                        url: Some(url.clone()),
+                        authorization: Some(token.authorization()),
+                        ..core::McpConfig::default()
+                    })
+                    .await?;
+                    eprintln!("boxes 进入上游转发模式：{url}（租户 {tenant}）");
+                    (DaemonBackend::upstream(Arc::new(server), url, tenant), None)
+                }
+                _ => {
+                    let engine = Arc::new(
+                        EngineBackend::connect(
+                            config.engine_endpoint(),
+                            config.engine_timeout_secs,
+                            config.engine_choice()?,
+                        )
+                        .await?,
+                    );
+                    eprintln!(
+                        "boxes 使用 {} 引擎：{}",
+                        engine.kind().label(),
+                        engine.endpoint()
+                    );
+                    let service = Arc::new(Service::new(config.clone(), engine)?);
+                    (DaemonBackend::local(Arc::clone(&service)), Some(service))
+                }
+            };
 
             // 先绑定 Unix 套接字（活着的监听会报 AlreadyRunning，天然就是单实例锁），
             // 再做启动对账；否则第二个实例会先把正在运行实例的容器当孤儿删掉，
@@ -90,28 +127,33 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 None => None,
             };
 
-            let report = service.reconcile().await?;
-            eprintln!(
-                "boxes 启动对账完成：接管 {} 个容器，清理 {} 个孤儿容器，{} 个清理失败（保留待下次）",
-                report.adopted, report.removed, report.failed
-            );
+            if let Some(service) = &service {
+                let report = service.reconcile().await?;
+                eprintln!(
+                    "boxes 启动对账完成：接管 {} 个容器，清理 {} 个孤儿容器，{} 个清理失败（保留待下次）",
+                    report.adopted, report.removed, report.failed
+                );
+            }
 
-            let reaper = tokio::spawn({
-                let service = Arc::clone(&service);
-                let interval = config.reaper_interval();
-                async move {
-                    let mut ticker = tokio::time::interval(interval);
-                    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                    ticker.tick().await;
-                    loop {
+            let reaper = match &service {
+                Some(service) => tokio::spawn({
+                    let service = Arc::clone(service);
+                    let interval = config.reaper_interval();
+                    async move {
+                        let mut ticker = tokio::time::interval(interval);
+                        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                         ticker.tick().await;
-                        let removed = service.reap_idle(Instant::now()).await;
-                        if !removed.is_empty() {
-                            eprintln!("boxes：空闲回收租户容器: {}", removed.join(", "));
+                        loop {
+                            ticker.tick().await;
+                            let removed = service.reap_idle(Instant::now()).await;
+                            if !removed.is_empty() {
+                                eprintln!("boxes：空闲回收租户容器: {}", removed.join(", "));
+                            }
                         }
                     }
-                }
-            });
+                }),
+                None => tokio::spawn(std::future::pending::<()>()),
+            };
 
             eprintln!("boxes 正在监听 {}", socket.display());
             if let Some((listen, tenant, _)) = &http {
@@ -123,12 +165,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 boxes::config::current_uid_gid().0,
                 &config.tenants,
             ));
-            let uds_serve = daemon::serve_unix(listener, Arc::clone(&service), access);
-            let tcp_service = Arc::clone(&service);
+            let uds_serve = daemon::serve_unix(listener, Arc::clone(&backend), access);
+            let tcp_backend = Arc::clone(&backend);
             let tcp_serve = async move {
                 match (tcp, http) {
                     (Some(listener), Some((_, tenant, token))) => {
-                        daemon::serve_tcp(listener, tcp_service, tenant, token).await
+                        daemon::serve_tcp(listener, tcp_backend, tenant, token).await
                     }
                     _ => std::future::pending().await,
                 }
@@ -148,7 +190,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             reaper.abort();
-            service.shutdown().await;
+            if let Some(service) = &service {
+                service.shutdown().await;
+            }
             match tokio::fs::remove_file(&socket).await {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

@@ -1,7 +1,19 @@
-//! bollard 实现的 rootless Podman 后端。
+//! bollard 实现的容器引擎后端：Podman（irisOS 原生）或 Docker。
 //!
 //! 仅暴露白名单操作；容器规格全部由服务端按配置构造，不接受模型传入的镜像、
 //! 挂载、特权参数。
+//!
+//! 端点（`IRIS_BOXES__ENGINE_ENDPOINT`）支持：
+//! - `unix://<path>` 或绝对路径：Podman / Docker 的 Unix 套接字（irisOS、
+//!   Docker Engine、WSL2 里的 Docker / Podman）；
+//! - `npipe://<pipe>`：Windows 命名管道（Docker Desktop / Podman Desktop）；
+//! - `ssh://[user@]host[:port]`：经本机 `ssh` 连远端 Docker 引擎（bollard 的
+//!   `ssh` 特性，对端跑 `docker dial-stdio`，需要远端装 docker CLI）。
+//!
+//! 引擎种类（`IRIS_BOXES__ENGINE`）：`auto` 按 `/version` 的组件名探测
+//! （Podman 报 `Podman Engine`）；`podman` 与 `docker` 强制指定。
+//! 两种引擎的容器规格差异：Podman 用 `userns_mode=keep-id` 与 SELinux `:Z`，
+//! Docker 不用这两项。
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -20,8 +32,9 @@ use bollard::query_parameters::{
 use futures::StreamExt;
 
 use super::{
-    BackendError, ContainerBackend, ContainerInfo, ContainerSpec, ExecHandle, ImageAction,
-    WORKSPACE_MOUNT, archive_exists, decide_image_action,
+    BackendError, ContainerBackend, ContainerInfo, ContainerSpec, EngineChoice, EngineEndpoint,
+    EngineKind, ExecHandle, ImageAction, WORKSPACE_MOUNT, archive_exists, decide_image_action,
+    parse_engine_endpoint,
 };
 use crate::tenant::{LABEL_MANAGED, LABEL_SPEC, LABEL_TENANT, MANAGED_VALUE};
 
@@ -67,46 +80,123 @@ kill -KILL "-$p" 2>/dev/null || kill -KILL "$p" 2>/dev/null || true
 exit 0
 "#;
 
-/// 用 bollard 连接 rootless Podman。
-pub struct PodmanBackend {
+/// 用 bollard 连接容器引擎（Podman / Docker）。
+pub struct EngineBackend {
     docker: Docker,
-    socket: String,
+    endpoint: String,
+    kind: EngineKind,
 }
 
-impl PodmanBackend {
-    /// 连接配置指定的 Unix 域套接字，并协商 API 版本。
+impl EngineBackend {
+    /// 连接配置指定的引擎端点，协商 API 版本并确定引擎种类。
     ///
     /// `timeout_secs` 为 0 表示不设请求超时。
-    pub async fn connect(socket: &str, timeout_secs: u64) -> Result<Self, BackendError> {
-        let socket = socket.trim().to_string();
-        let docker = Docker::connect_with_unix(
-            &socket,
-            bollard_timeout(timeout_secs),
-            bollard::API_DEFAULT_VERSION,
-        )
+    pub async fn connect(
+        endpoint: &str,
+        timeout_secs: u64,
+        choice: EngineChoice,
+    ) -> Result<Self, BackendError> {
+        let endpoint = endpoint.trim().to_string();
+        let parsed = parse_engine_endpoint(&endpoint).map_err(|message| BackendError::Connect {
+            socket: endpoint.clone(),
+            message,
+        })?;
+        let timeout = bollard_timeout(timeout_secs);
+        let connect_error = |message: String| BackendError::Connect {
+            socket: endpoint.clone(),
+            message,
+        };
+        let docker = match &parsed {
+            EngineEndpoint::Unix(path) => Docker::connect_with_unix(
+                path,
+                timeout,
+                bollard::API_DEFAULT_VERSION,
+            ),
+            EngineEndpoint::NamedPipe(_) => {
+                #[cfg(windows)]
+                {
+                    Docker::connect_with_named_pipe(
+                        &endpoint,
+                        timeout,
+                        bollard::API_DEFAULT_VERSION,
+                    )
+                }
+                #[cfg(not(windows))]
+                {
+                    return Err(connect_error(
+                        "npipe:// 端点只在 Windows 上可用；Linux 请用 unix:// 或 ssh://".to_string(),
+                    ));
+                }
+            }
+            EngineEndpoint::Ssh(_) => {
+                #[cfg(all(unix, feature = "ssh-engine"))]
+                {
+                    Docker::connect_with_ssh(
+                        &endpoint,
+                        timeout,
+                        bollard::API_DEFAULT_VERSION,
+                        None,
+                    )
+                }
+                #[cfg(not(all(unix, feature = "ssh-engine")))]
+                {
+                    return Err(connect_error(
+                        "ssh:// 端点需要 Unix 上以 ssh-engine 特性构建的 boxes（bollard 的 ssh 特性）"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
         .map_err(|error| match &error {
-            bollard::errors::Error::SocketNotFoundError(path) => BackendError::Connect {
-                socket: socket.clone(),
-                message: format!("套接字文件不存在: {path}"),
-            },
-            other => BackendError::Connect {
-                socket: socket.clone(),
-                message: other.to_string(),
-            },
+            bollard::errors::Error::SocketNotFoundError(path) => {
+                connect_error(format!("套接字文件不存在: {path}"))
+            }
+            other => connect_error(other.to_string()),
         })?;
         let docker = docker
             .negotiate_version()
             .await
-            .map_err(|error| BackendError::Connect {
-                socket: socket.clone(),
-                message: format!("协商 API 版本失败: {error}"),
-            })?;
-        Ok(Self { docker, socket })
+            .map_err(|error| connect_error(format!("协商 API 版本失败: {error}")))?;
+        let components = docker
+            .version()
+            .await
+            .map(|version| {
+                version
+                    .components
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|component| component.name)
+                    .collect::<Vec<_>>()
+            })
+            .map_err(|error| connect_error(format!("读取引擎版本失败: {error}")))?;
+        let detected = detect_engine_kind(&components);
+        let kind = match choice {
+            EngineChoice::Auto => detected,
+            EngineChoice::Podman => EngineKind::Podman,
+            EngineChoice::Docker => EngineKind::Docker,
+        };
+        if choice != EngineChoice::Auto && kind != detected {
+            return Err(connect_error(format!(
+                "端点报告的引擎是 {}，与 IRIS_BOXES__ENGINE={} 不一致；请改成 auto 或修正配置",
+                detected.label(),
+                choice.as_str()
+            )));
+        }
+        Ok(Self {
+            docker,
+            endpoint,
+            kind,
+        })
     }
 
-    /// 已连接的套接字字符串。
-    pub fn socket(&self) -> &str {
-        &self.socket
+    /// 已连接的引擎端点字符串。
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    /// 实际使用的引擎种类。
+    pub fn kind(&self) -> EngineKind {
+        self.kind
     }
 
     async fn start_container(&self, name: &str) -> Result<(), BackendError> {
@@ -218,9 +308,30 @@ fn is_already_stopped(error: &bollard::errors::Error) -> bool {
     )
 }
 
-/// 按规格构造容器创建参数（纯函数，便于单测安全默认）。
-pub fn build_create_body(spec: &ContainerSpec) -> ContainerCreateBody {
-    let mount_options = if spec.selinux_relabel { "rw,Z" } else { "rw" };
+/// 按 `/version` 的组件名判断引擎种类：Podman 报 `Podman Engine`。
+///
+/// 纯函数，方便单测；空列表（拿不到组件）按 Docker 处理（Docker 兼容 API
+/// 的基准行为）。
+pub fn detect_engine_kind(components: &[String]) -> EngineKind {
+    let podman = components
+        .iter()
+        .any(|name| name.to_ascii_lowercase().contains("podman"));
+    if podman {
+        EngineKind::Podman
+    } else {
+        EngineKind::Docker
+    }
+}
+
+/// 按规格与引擎种类构造容器创建参数（纯函数，便于单测安全默认）。
+///
+/// Podman 专属：`userns_mode=keep-id` 与挂载的 SELinux `:Z` 重标记；Docker
+/// 不支持这两项，省略。
+pub fn build_create_body(spec: &ContainerSpec, kind: EngineKind) -> ContainerCreateBody {
+    let mount_options = match kind {
+        EngineKind::Podman if spec.selinux_relabel => "rw,Z",
+        _ => "rw",
+    };
     let bind = format!(
         "{}:{WORKSPACE_MOUNT}:{mount_options}",
         spec.workspace_host.display()
@@ -235,7 +346,10 @@ pub fn build_create_body(spec: &ContainerSpec) -> ContainerCreateBody {
         cap_drop: Some(vec!["ALL".to_string()]),
         security_opt: Some(vec!["no-new-privileges".to_string()]),
         privileged: Some(false),
-        userns_mode: Some("keep-id".to_string()),
+        userns_mode: match kind {
+            EngineKind::Podman => Some("keep-id".to_string()),
+            EngineKind::Docker => None,
+        },
         binds: Some(vec![bind]),
         tmpfs: Some(tmpfs),
         ..Default::default()
@@ -253,7 +367,7 @@ pub fn build_create_body(spec: &ContainerSpec) -> ContainerCreateBody {
 }
 
 #[async_trait]
-impl ContainerBackend for PodmanBackend {
+impl ContainerBackend for EngineBackend {
     async fn ensure_container(&self, spec: &ContainerSpec) -> Result<ContainerInfo, BackendError> {
         let mut replace_existing = false;
         if let Some(existing) = self.inspect_container(&spec.name).await? {
@@ -286,7 +400,7 @@ impl ContainerBackend for PodmanBackend {
         if replace_existing {
             self.remove_container(&spec.name).await?;
         }
-        let body = build_create_body(spec);
+        let body = build_create_body(spec, self.kind);
         let options = CreateContainerOptionsBuilder::default()
             .name(&spec.name)
             .build();
@@ -541,7 +655,7 @@ mod tests {
 
     #[test]
     fn 容器规格默认安全() {
-        let body = build_create_body(&sample_spec());
+        let body = build_create_body(&sample_spec(), EngineKind::Podman);
         assert_eq!(
             body.image.as_deref(),
             Some("docker.io/library/debian:12-slim")
@@ -596,7 +710,7 @@ mod tests {
         spec.read_only_root = false;
         spec.selinux_relabel = false;
         spec.network_mode = "boxes-net".to_string();
-        let body = build_create_body(&spec);
+        let body = build_create_body(&spec, EngineKind::Podman);
         let host = body.host_config.unwrap();
         assert_eq!(host.readonly_rootfs, Some(false));
         assert_eq!(host.network_mode.as_deref(), Some("boxes-net"));
@@ -611,6 +725,32 @@ mod tests {
             host.security_opt,
             Some(vec!["no-new-privileges".to_string()])
         );
+    }
+
+    #[test]
+    fn docker_引擎不用_podman_专属参数() {
+        let body = build_create_body(&sample_spec(), EngineKind::Docker);
+        let host = body.host_config.unwrap();
+        // Docker 不支持 userns keep-id，也不认 SELinux :Z；其余安全限制不变。
+        assert_eq!(host.userns_mode, None);
+        let binds = host.binds.unwrap();
+        assert_eq!(
+            binds[0],
+            "/home/u/.agents/boxes/workspaces/alice:/workspace:rw"
+        );
+        assert_eq!(host.readonly_rootfs, Some(true));
+        assert_eq!(host.privileged, Some(false));
+        assert_eq!(host.cap_drop, Some(vec!["ALL".to_string()]));
+        assert_eq!(host.network_mode.as_deref(), Some("none"));
+    }
+
+    #[test]
+    fn 引擎种类按组件名探测() {
+        let podman = ["Podman Engine".to_string(), "Conmon".to_string()];
+        assert_eq!(detect_engine_kind(&podman), EngineKind::Podman);
+        let docker = ["Engine".to_string(), "containerd".to_string()];
+        assert_eq!(detect_engine_kind(&docker), EngineKind::Docker);
+        assert_eq!(detect_engine_kind(&[]), EngineKind::Docker);
     }
 
     /// 杀掉进程组脚本：pid 文件晚于 kill 调用出现时会有限重试，不会立刻静默
@@ -650,7 +790,7 @@ mod tests {
         use std::sync::Arc;
 
         use crate::backend::ContainerBackend;
-        use crate::config::{Config, default_podman_socket};
+        use crate::config::{Config, default_engine_endpoint};
         use crate::fs::{self, ReadArgs, ReadEncoding, WriteArgs, WriteEncoding};
         use crate::service::Service;
         use crate::shell::{self, ShellAction, ShellArgs, ShellMode};
@@ -659,14 +799,14 @@ mod tests {
 
         let dir = TempDir::new("podman-it");
         let socket = std::env::var("IRIS_BOXES_TEST_PODMAN_SOCKET")
-            .or_else(|_| std::env::var("IRIS_BOXES__PODMAN_SOCKET"))
-            .unwrap_or_else(|_| default_podman_socket());
+            .or_else(|_| std::env::var("IRIS_BOXES__ENGINE_ENDPOINT"))
+            .unwrap_or_else(|_| default_engine_endpoint());
         let image = std::env::var("IRIS_BOXES_TEST_IMAGE")
             .unwrap_or_else(|_| "docker.io/library/debian:12-slim".to_string());
         let allow_image_pull =
             std::env::var("IRIS_BOXES_TEST_ALLOW_PULL").ok().as_deref() == Some("1");
         let config = Config {
-            podman_socket: socket,
+            engine_endpoint: socket,
             image,
             allow_image_pull,
             workspace_root: dir.0.join("workspaces").to_string_lossy().into_owned(),
@@ -676,9 +816,13 @@ mod tests {
         };
         config.validate().unwrap();
         let backend = Arc::new(
-            PodmanBackend::connect(config.podman_socket(), config.podman_timeout_secs)
-                .await
-                .expect("连接 rootless Podman 失败：请先启用 podman.socket 并预载镜像"),
+            EngineBackend::connect(
+                config.engine_endpoint(),
+                config.engine_timeout_secs,
+                config.engine_choice().unwrap(),
+            )
+            .await
+            .expect("连接容器引擎失败：请先启用 podman.socket 并预载镜像"),
         );
         let service = Service::new(config, backend.clone()).unwrap();
         let tenant = format!("it-{}", std::process::id());

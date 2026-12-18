@@ -20,6 +20,7 @@ pub mod mcp;
 pub mod service;
 pub mod shell;
 pub mod tenant;
+pub mod upstream;
 
 #[cfg(test)]
 mod test_util;

@@ -17,6 +17,18 @@ use serde_json::json;
 use crate::connection::Connection;
 use crate::settings::ProviderConfig;
 
+/// 传给后端 stack 的 boxes 引擎配置（Docker / SSH 端点）。
+///
+/// 由 `iris-stack configure` 写进 `config.json`，再渲染到 `boxes.env` 的
+/// `IRIS_BOXES__ENGINE` / `IRIS_BOXES__ENGINE_ENDPOINT`。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoxesEngine {
+    /// 引擎种类：`auto` / `podman` / `docker`。
+    pub engine: String,
+    /// 引擎端点：`unix://...`、`npipe://...`、`ssh://...`。
+    pub endpoint: String,
+}
+
 /// 发行版内 stack 脚本的位置（由 rootfs 构建脚本安装）。
 pub const STACK_PATH: &str = "/usr/libexec/iris/iris-stack";
 /// 随应用分发的 WSL rootfs 文件名。
@@ -295,16 +307,24 @@ impl WslBackend {
     /// 写入模型配置与非敏感的 provider 设置；`api_key` 只走 stdin。
     ///
     /// `api_key` 为 `None` 时保留发行版里已有的密钥文件（只改模型/地址）。
+    /// `boxes` 非空时同时下发 boxes 引擎配置（Docker / SSH 端点）。
     pub fn configure(
         &self,
         provider: &ProviderConfig,
         api_key: Option<&str>,
+        boxes: Option<&BoxesEngine>,
     ) -> Result<(), String> {
-        let payload = json!({
+        let mut payload = json!({
             "provider": { "model": provider.model, "base_url": provider.base_url },
             "api_key": api_key.filter(|key| !key.trim().is_empty()),
             "tenant": self.tenant,
         });
+        if let Some(boxes) = boxes {
+            payload["boxes"] = json!({
+                "engine": boxes.engine,
+                "endpoint": boxes.endpoint,
+            });
+        }
         self.stack_ok("configure", &[], Some(&payload.to_string()))?;
         Ok(())
     }
@@ -361,10 +381,22 @@ impl WslBackend {
         &self,
         provider: &ProviderConfig,
         api_key: Option<&str>,
+        boxes: Option<&BoxesEngine>,
     ) -> Result<Connection, String> {
         self.ensure_distro()?;
-        self.configure(provider, api_key)?;
+        self.configure(provider, api_key, boxes)?;
         self.up()?;
+        let json = self.connection_json()?;
+        Connection::from_wire(&json)
+    }
+
+    /// 只把发行版里的 boxes 拉起来（`iris-stack up-boxes`）并返回连接信息。
+    ///
+    /// 供 boxes 后端选 WSL2 而主后端不是同一条发行版时使用：不要求配置模型，
+    /// 只启动 podman（需要时）与 boxes，connection 里只有 boxes 字段有意义。
+    pub fn ensure_boxes_ready(&self) -> Result<Connection, String> {
+        self.ensure_distro()?;
+        self.stack_ok("up-boxes", &[], None)?;
         let json = self.connection_json()?;
         Connection::from_wire(&json)
     }
@@ -486,7 +518,7 @@ mod tests {
             base_url: "https://api.example.com/v1".to_string(),
         };
         let connection = backend
-            .ensure_ready(&provider, Some("sk-super-secret"))
+            .ensure_ready(&provider, Some("sk-super-secret"), None)
             .unwrap();
         assert_eq!(connection.infer_url, "http://127.0.0.1:4720");
         assert_eq!(connection.infer_token.as_deref(), Some("it"));
@@ -548,7 +580,7 @@ mod tests {
             Some(rootfs.clone()),
         );
         backend
-            .ensure_ready(&ProviderConfig::default(), None)
+            .ensure_ready(&ProviderConfig::default(), None, None)
             .unwrap();
         let calls = runner.calls();
         let import = calls
@@ -576,7 +608,7 @@ mod tests {
             Some(dir.join("not-there.tar")),
         );
         let error = backend
-            .ensure_ready(&ProviderConfig::default(), None)
+            .ensure_ready(&ProviderConfig::default(), None, None)
             .unwrap_err();
         assert!(error.contains("rootfs"), "错误应提到 rootfs：{error}");
         assert!(
@@ -611,5 +643,59 @@ mod tests {
             parse_distro_list("Ubuntu\0\r\n* iris-app\0\r\n"),
             vec!["Ubuntu".to_string(), "iris-app".to_string()]
         );
+    }
+
+    #[test]
+    fn 配置载荷带上_boxes_引擎选项() {
+        let dir = temp_dir("boxes-engine");
+        let runner = Arc::new(FakeRunner::new(default_handler(
+            "iris-app\n",
+            connection_json(),
+        )));
+        let backend = WslBackend::new(runner.clone(), "iris-app", "iris", dir.join("wsl"), None);
+        let boxes = BoxesEngine {
+            engine: "docker".to_string(),
+            endpoint: "unix:///var/run/docker.sock".to_string(),
+        };
+        backend
+            .ensure_ready(&ProviderConfig::default(), None, Some(&boxes))
+            .unwrap();
+        let calls = runner.calls();
+        let configure = calls
+            .iter()
+            .find(|call| call.args.iter().any(|arg| arg == "configure"))
+            .expect("应有 configure 调用");
+        let payload: serde_json::Value =
+            serde_json::from_str(configure.stdin.as_deref().expect("configure 走 stdin")).unwrap();
+        assert_eq!(payload["boxes"]["engine"], "docker");
+        assert_eq!(payload["boxes"]["endpoint"], "unix:///var/run/docker.sock");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 只要_boxes_时只跑_up_boxes() {
+        let dir = temp_dir("boxes-only");
+        let runner = Arc::new(FakeRunner::new(default_handler(
+            "iris-app\n",
+            connection_json(),
+        )));
+        let backend = WslBackend::new(runner.clone(), "iris-app", "iris", dir.join("wsl"), None);
+        let connection = backend.ensure_boxes_ready().unwrap();
+        assert!(connection.boxes.is_some());
+        assert_eq!(connection.boxes_tenant, "iris");
+        let calls = runner.calls();
+        assert!(
+            calls
+                .iter()
+                .any(|call| call.args.iter().any(|arg| arg == "up-boxes")),
+            "应调用 iris-stack up-boxes"
+        );
+        assert!(
+            calls
+                .iter()
+                .all(|call| !call.args.iter().any(|arg| arg == "configure")),
+            "up-boxes 不应要求模型配置"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -124,6 +124,9 @@ class StackTest(unittest.TestCase):
         self.assertIn("IRIS_BOXES__HTTP__TENANT='iris'", boxes_env)
         self.assertIn("IRIS_BOXES__HTTP__TOKEN_FILE=", boxes_env)
         self.assertIn("IRIS_BOXES__IMAGE_ARCHIVE='/usr/share/iris/boxes/sandbox-image.tar'", boxes_env)
+        # 默认 boxes 引擎：auto + 发行版里的 rootless podman.socket。
+        self.assertIn("IRIS_BOXES__ENGINE='auto'", boxes_env)
+        self.assertIn("IRIS_BOXES__ENGINE_ENDPOINT='unix://", boxes_env)
         self.assertIn("IRIS_KHALA__HTTP__LISTEN='127.0.0.1:4721'", khala_env)
         self.assertIn("IRIS_KHALA__HTTP__WRITE_LISTEN='127.0.0.1:4722'", khala_env)
         self.assertIn("IRIS_KHALA__HTTP__READ_TOKEN_FILE=", khala_env)
@@ -167,14 +170,63 @@ class StackTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("JSON", result.stderr)
 
+    def test_boxes_引擎配置渲染到_env(self) -> None:
+        result = self.configure(
+            {
+                "provider": {"model": "gpt-test", "base_url": ""},
+                "tenant": "iris",
+                "boxes": {"engine": "docker", "endpoint": "unix:///var/run/docker.sock"},
+            }
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        config = json.loads((self.state / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual(config["boxes"]["engine"], "docker")
+        self.assertEqual(config["boxes"]["endpoint"], "unix:///var/run/docker.sock")
+
+        result = self.render_env()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        boxes_env = (self.state / "env" / "boxes.env").read_text(encoding="utf-8")
+        self.assertIn("IRIS_BOXES__ENGINE='docker'", boxes_env)
+        self.assertIn("IRIS_BOXES__ENGINE_ENDPOINT='unix:///var/run/docker.sock'", boxes_env)
+
+        # SSH 引擎端点同样原样传给 boxes。
+        result = self.configure(
+            {
+                "provider": {"model": "gpt-test", "base_url": ""},
+                "tenant": "iris",
+                "boxes": {"engine": "auto", "endpoint": "ssh://ops@build-1"},
+            }
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.render_env()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        boxes_env = (self.state / "env" / "boxes.env").read_text(encoding="utf-8")
+        self.assertIn("IRIS_BOXES__ENGINE_ENDPOINT='ssh://ops@build-1'", boxes_env)
+
+        # 改回默认（空 boxes）：恢复本地 podman 端点。
+        result = self.configure(
+            {"provider": {"model": "gpt-test", "base_url": ""}, "tenant": "iris"}
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.render_env()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        boxes_env = (self.state / "env" / "boxes.env").read_text(encoding="utf-8")
+        self.assertIn("IRIS_BOXES__ENGINE='auto'", boxes_env)
+        self.assertIn("IRIS_BOXES__ENGINE_ENDPOINT='unix://", boxes_env)
+        self.assertNotIn("docker.sock", boxes_env)
+
 
 class DeployFilesTest(unittest.TestCase):
     def test_containerfile_static(self) -> None:
         text = CONTAINERFILE.read_text(encoding="utf-8")
+        # 最新 AlmaLinux + podman 的 WSL2 rootfs。
+        self.assertIn("almalinux:10-minimal", text)
         self.assertRegex(text, r"ARG BASE_IMAGE=.*@sha256:[0-9a-f]{64}")
-        self.assertIn("dnf install", text)
-        for package in ("podman", "shadow-utils", "python3"):
+        self.assertIn("microdnf install", text)
+        self.assertIn("install_weak_deps=0", text)
+        for package in ("podman", "shadow-utils", "python3", "diffutils", "iproute"):
             self.assertIn(package, text)
+        self.assertNotIn("coreutils \\", text, "AlmaLinux minimal 只有 coreutils-single，不能再装 coreutils")
         self.assertRegex(text, r"useradd .*--uid 1000.*iris")
         self.assertIn("/etc/subuid", text)
         self.assertIn("/etc/subgid", text)
@@ -189,6 +241,10 @@ class DeployFilesTest(unittest.TestCase):
             ["bash", "-n", str(BUILD_WSL)], capture_output=True, text=True, timeout=30
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+        stack = STACK.read_text(encoding="utf-8")
+        self.assertIn("up-boxes)", stack)
+        self.assertIn("cmd_up_boxes()", stack)
+        self.assertIn("if uses_local_podman; then", stack)
         build = BUILD_WSL.read_text(encoding="utf-8")
         self.assertIn("cargo build --release --locked --bin infer --bin boxes --bin khala", build)
         self.assertIn("podman export", build)

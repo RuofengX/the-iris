@@ -15,7 +15,7 @@
 | `irish` | `crates/irish` | 人机对话：以 `brush-core` 为内核的交互 shell，普通命令本地执行，AI 聊天走 A2A 调 `infer` | 进程（登录 shell） |
 | `khala` | `crates/khala` | 图推理框架：SQLite 三库（图/经验/方法），秘密图 id，读/写/节点三套 MCP 端点，节点推理经 A2A 交 `infer` | 进程 `khala serve` |
 | `skill` | `crates/skill` | 技能库 MCP 服务端：多根聚合 `SKILL.md`、SQLite 索引、读/写/dangerous 三端点 | 进程 `skill serve` |
-| `boxes` | `crates/boxes` | rootless Podman 沙盒 MCP 服务（原 agentbox）：每租户一容器 + 宿主持久工作目录，`shell` 与 `fs_*` 工具 | 进程 `boxes serve` |
+| `boxes` | `crates/boxes` | 多后端沙盒 MCP 服务（原 agentbox）：Podman（irisOS 原生）/ Docker / SSH 引擎与上游 boxes MCP 转发，每租户一容器 + 宿主持久工作目录，`shell` 与 `fs_*` 工具 | 进程 `boxes serve` |
 | `e2e` | `crates/e2e` | 跨服务端到端测试：起真实 UDS/TCP 服务，推理模型用 rig 的 `MockCompletionModel` 脚本；不进入运行镜像 | 测试 crate |
 | `iris-app` | `iris-app/` | Windows 10+ 桌面智能体（独立 Cargo 工作区）：GPUI Kit 1.0 界面，集成 infer / boxes / khala；本地 WSL2 后端或远端 irisOS 对外 HTTP | 应用 `iris-app.exe` |
 | irisOS | `irisos/` | Fedora bootc 45 镜像、四个 systemd 单元、sysusers/tmpfiles、`provision.sh` 与 `render-config.py`、纯 qemu 验证机 `vm-verify/`（云镜像）与 `bootc-verify/`（真 bootc 镜像） | 部署 |
@@ -314,7 +314,7 @@ flowchart TB
         worker["worker 线程：tokio 运行时 + 客户端"]
         app --- worker
     end
-    subgraph wsl["WSL2 发行版 iris-app（自包含 rootfs）"]
+    subgraph wsl["WSL2 发行版 iris-app（AlmaLinux 10 minimal + podman 自包含 rootfs）"]
         stack["iris-stack：配置/token/env/进程管理"]
         infer["iris-infer（HTTP 回环 + 内部 UDS）"]
         boxes["iris-boxes（UDS + HTTP 回环固定租户 + Bearer）"]
@@ -343,6 +343,13 @@ flowchart TB
   `Connection`/`Endpoint` 的 `Debug` 脱敏。
 - 远端模式：不走 WSL，直接用 `Connection::from_remote` 读本地 token 文件并连远端
   irisOS 的同一组 HTTP 入口；填了 URL 而 token 文件缺失/为空直接报错。
+- boxes 多后端：`boxes` 的引擎由 `IRIS_BOXES__ENGINE`（auto/podman/docker）与
+  `IRIS_BOXES__ENGINE_ENDPOINT`（`unix://` / `npipe://` / `ssh://`）决定，Docker 引擎
+  自动省掉 Podman 专属的 `keep-id` 与 SELinux `:Z`；`IRIS_BOXES__UPSTREAM__URL` +
+  `TOKEN_FILE` + `TENANT` 进入上游 boxes MCP 转发模式（只服务上游那个租户）。
+  `iris-app` 设置里「沙盒后端（boxes）」分别配置五种：podman（irisOS 原生）、docker、
+  wsl2（最新 AlmaLinux + podman，`iris-stack up-boxes` 可按需只拉起 boxes）、SSH、
+  另一个 boxes MCP HTTP 服务（URL + token 文件 + 租户）。
 - 详细构建（Windows MSVC + Rust 1.100；Linux nix devShell 构建 WSL rootfs）与测试
   见 [`iris-app/README.md`](../../iris-app/README.md)、
   [`docs/guide/iris-app.md`](../guide/iris-app.md)、

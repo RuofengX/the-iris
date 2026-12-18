@@ -43,9 +43,10 @@ use tokio::net::{TcpListener, UnixListener};
 
 pub use core::daemon::{SocketOptions, bind_unix_with};
 
-use crate::mcp::BoxesHandler;
+use crate::mcp::Handler;
 use crate::service::Service;
 use crate::tenant::{TenantAccess, validate_tenant};
+use crate::upstream::UpstreamHandler;
 
 /// 连接方进程的 Unix 用户 id（来自 `SO_PEERCRED`）。
 ///
@@ -72,17 +73,63 @@ fn server_config() -> StreamableHttpServerConfig {
         .with_allowed_hosts(["localhost", "127.0.0.1", "::1"])
 }
 
-type TenantMcpService = StreamableHttpService<BoxesHandler, LocalSessionManager>;
+/// 守护进程的处理器来源：本地容器引擎，或转发上游 boxes MCP。
+///
+/// 上游模式不建 `Service`（不连容器引擎、不做对账与回收），只服务
+/// 配置里的那个租户，把工具调用转给上游 boxes。
+pub enum DaemonBackend {
+    /// 本地容器引擎（Podman / Docker / SSH）。
+    Local(Arc<Service>),
+    /// 转发给上游 boxes MCP；只服务 `tenant` 这一个租户。
+    Upstream {
+        /// 已握手的上游连接。
+        server: Arc<core::McpServer>,
+        /// 上游端点 URL（写进服务端 instructions）。
+        url: String,
+        /// 上游端点上的租户 id。
+        tenant: String,
+    },
+}
+
+impl DaemonBackend {
+    /// 本地容器后端的守护后端。
+    pub fn local(service: Arc<Service>) -> Arc<Self> {
+        Arc::new(Self::Local(service))
+    }
+
+    /// 转发上游的守护后端。
+    pub fn upstream(
+        server: Arc<core::McpServer>,
+        url: impl Into<String>,
+        tenant: impl Into<String>,
+    ) -> Arc<Self> {
+        Arc::new(Self::Upstream {
+            server,
+            url: url.into(),
+            tenant: tenant.into(),
+        })
+    }
+
+    /// 上游模式下的固定租户（本地模式为 `None`）。
+    pub fn upstream_tenant(&self) -> Option<&str> {
+        match self {
+            Self::Local(_) => None,
+            Self::Upstream { tenant, .. } => Some(tenant),
+        }
+    }
+}
+
+type TenantMcpService = StreamableHttpService<Handler, LocalSessionManager>;
 
 struct AppState {
-    service: Arc<Service>,
+    backend: Arc<DaemonBackend>,
     access: Arc<TenantAccess>,
     /// 每个租户一套 MCP 服务与会话表；第一次访问时创建，租户被空闲回收时移除。
     routes: Arc<Mutex<HashMap<String, TenantMcpService>>>,
 }
 
 impl AppState {
-    fn new(service: Arc<Service>, access: Arc<TenantAccess>) -> Self {
+    fn new(backend: Arc<DaemonBackend>, access: Arc<TenantAccess>) -> Self {
         let routes: Arc<Mutex<HashMap<String, TenantMcpService>>> =
             Arc::new(Mutex::new(HashMap::new()));
         // 用 Weak 避免「Service -> 回调 -> 路由表 -> MCP 服务闭包 -> Service」的
@@ -95,15 +142,17 @@ impl AppState {
         // 克隆出 `TenantMcpService`（内部是 Arc），所以正在处理的请求继续归属
         // 旧实例直到结束，不会被打断；移除只是让之后的新请求重建路由。回调不
         // 跨 await 持锁，也不影响正在服务请求的实例。
-        service.on_tenant_reaped(move |tenant| {
-            let Some(routes) = hook_routes.upgrade() else {
-                return;
-            };
-            let mut routes = routes.lock().unwrap_or_else(|error| error.into_inner());
-            routes.remove(tenant);
-        });
+        if let DaemonBackend::Local(service) = &*backend {
+            service.on_tenant_reaped(move |tenant| {
+                let Some(routes) = hook_routes.upgrade() else {
+                    return;
+                };
+                let mut routes = routes.lock().unwrap_or_else(|error| error.into_inner());
+                routes.remove(tenant);
+            });
+        }
         Self {
-            service,
+            backend,
             access,
             routes,
         }
@@ -117,12 +166,23 @@ impl AppState {
         if let Some(service) = routes.get(tenant) {
             return Ok(service.clone());
         }
-        let service = Arc::clone(&self.service);
+        let backend = Arc::clone(&self.backend);
         let bound_tenant = tenant.to_string();
         let mcp = StreamableHttpService::new(
-            move || {
-                BoxesHandler::new(Arc::clone(&service), bound_tenant.clone())
-                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
+            move || -> Result<Handler, io::Error> {
+                match &*backend {
+                    DaemonBackend::Local(service) => {
+                        let handler = crate::mcp::BoxesHandler::new(
+                            Arc::clone(service),
+                            bound_tenant.clone(),
+                        )
+                        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+                        Ok(Handler::Local(handler))
+                    }
+                    DaemonBackend::Upstream { server, url, .. } => Ok(Handler::Upstream(Arc::new(
+                        UpstreamHandler::new(Arc::clone(server), url.clone()),
+                    ))),
+                }
             },
             Arc::new(LocalSessionManager::default()),
             server_config(),
@@ -133,8 +193,8 @@ impl AppState {
 }
 
 /// 建好 `/tenants/{tenant}/mcp` 路由的 axum 应用。
-pub fn router(service: Arc<Service>, access: Arc<TenantAccess>) -> Router {
-    let state = Arc::new(AppState::new(service, access));
+pub fn router(backend: Arc<DaemonBackend>, access: Arc<TenantAccess>) -> Router {
+    let state = Arc::new(AppState::new(backend, access));
     Router::new()
         .route("/tenants/{tenant}/mcp", any(handle_mcp))
         .with_state(state)
@@ -147,14 +207,18 @@ struct HttpState {
 }
 
 /// 建好对外 HTTP 路由：只服务固定租户的 `/tenants/{tenant}/mcp`，并要求 Bearer 凭据。
-pub fn http_router(service: Arc<Service>, tenant: String, token: Arc<EndpointToken>) -> Router {
+pub fn http_router(
+    backend: Arc<DaemonBackend>,
+    tenant: String,
+    token: Arc<EndpointToken>,
+) -> Router {
     // 对外 HTTP 不做 uid 校验；租户边界由「固定租户 + Bearer 凭据」保证。
     let access = Arc::new(TenantAccess::new(
         crate::config::current_uid_gid().0,
         &HashMap::new(),
     ));
     let state = Arc::new(HttpState {
-        state: Arc::new(AppState::new(service, access)),
+        state: Arc::new(AppState::new(backend, access)),
         tenant,
     });
     Router::new()
@@ -217,13 +281,13 @@ async fn handle_http_mcp(
 /// 且 URL 里的租户必须等于配置的固定租户。
 pub async fn serve_tcp(
     listener: TcpListener,
-    service: Arc<Service>,
+    backend: Arc<DaemonBackend>,
     tenant: String,
     token: Arc<EndpointToken>,
 ) -> std::io::Result<()> {
     axum::serve(
         listener,
-        http_router(service, tenant, token).into_make_service(),
+        http_router(backend, tenant, token).into_make_service(),
     )
     .await
 }
@@ -248,6 +312,15 @@ async fn handle_mcp(
         )
             .into_response();
     }
+    if let Some(upstream) = state.backend.upstream_tenant()
+        && tenant != upstream
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            format!("无权访问：上游转发模式只服务租户 {upstream}"),
+        )
+            .into_response();
+    }
     let service = match state.mcp_service(&tenant) {
         Ok(service) => service,
         Err(message) => return (StatusCode::INTERNAL_SERVER_ERROR, message).into_response(),
@@ -258,10 +331,10 @@ async fn handle_mcp(
 /// 在 Unix 监听套接字上提供 Streamable HTTP MCP 服务，直到监听出错。
 pub async fn serve_unix(
     listener: UnixListener,
-    service: Arc<Service>,
+    backend: Arc<DaemonBackend>,
     access: Arc<TenantAccess>,
 ) -> Result<(), core::DaemonError> {
-    let app = router(service, access);
+    let app = router(backend, access);
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<PeerUid>(),
@@ -437,7 +510,7 @@ mod tests {
         let backend = Arc::new(MockBackend::new());
         let service = Arc::new(Service::new(test_config(&dir), backend.clone()).unwrap());
         let access = Arc::new(TenantAccess::new(my_uid(), &HashMap::new()));
-        let app = AppState::new(Arc::clone(&service), access);
+        let app = AppState::new(DaemonBackend::local(Arc::clone(&service)), access);
 
         let tenant_state = service.ensure_ready("alice").await.unwrap();
         let _route = app.mcp_service("alice").unwrap();
@@ -547,7 +620,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(serve_tcp(
             listener,
-            Arc::clone(&service),
+            DaemonBackend::local(Arc::clone(&service)),
             "alice".to_string(),
             Arc::new(token),
         ));
@@ -595,5 +668,101 @@ mod tests {
 
         alice.shutdown().await;
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn 上游转发模式把_mcp_请求转给另一个_boxes() {
+        let dir = TempDir::new("daemon-upstream");
+        let token_path = dir.0.join("token");
+        std::fs::write(&token_path, "box-secret\n").unwrap();
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let token = core::config::EndpointToken::load(&token_path).unwrap();
+
+        // 上游：本地模拟后端的对外 HTTP boxes（固定租户 alice）。
+        let backend = Arc::new(MockBackend::new());
+        backend.add_plan("echo", MockPlan::stdout("ok\n", 0));
+        let service = Arc::new(Service::new(test_config(&dir), backend.clone()).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let upstream_url = format!("http://{addr}/tenants/alice/mcp");
+        let primary = tokio::spawn(serve_tcp(
+            listener,
+            DaemonBackend::local(Arc::clone(&service)),
+            "alice".to_string(),
+            Arc::new(token),
+        ));
+
+        let server = Arc::new(
+            core::McpServer::connect(core::McpConfig {
+                name: "boxes-upstream".to_string(),
+                url: Some(upstream_url.clone()),
+                authorization: Some("Bearer box-secret".to_string()),
+                ..core::McpConfig::default()
+            })
+            .await
+            .expect("应能连上上游 boxes"),
+        );
+
+        // 下游：转发模式只在 UDS 上服务上游的租户 alice。
+        let proxy_socket = dir.0.join("proxy.sock");
+        let proxy_listener = bind_unix_with(
+            &proxy_socket,
+            SocketOptions {
+                mode: 0o660,
+                group: None,
+            },
+        )
+        .await
+        .unwrap();
+        let access = Arc::new(TenantAccess::new(my_uid(), &HashMap::new()));
+        let proxy = tokio::spawn(serve_unix(
+            proxy_listener,
+            DaemonBackend::upstream(server, upstream_url, "alice"),
+            access,
+        ));
+
+        let client = connect_mcp(&proxy_socket, "alice").await;
+        let names = tool_names(&client).await;
+        assert_eq!(
+            names,
+            vec![
+                "fs_edit",
+                "fs_list",
+                "fs_mkdir",
+                "fs_read",
+                "fs_remove",
+                "fs_stat",
+                "fs_write",
+                "shell",
+            ]
+        );
+        // 工具调用真的落在上游的租户容器上。
+        let result = call_tool(
+            &client,
+            "fs_write",
+            json!({"path": "note.txt", "content": "via upstream"}),
+        )
+        .await
+        .expect("fs_write 应转发成功");
+        assert!(result.contains("bytes_written"), "实际: {result}");
+        assert_eq!(backend.container_names(), vec!["boxes-alice"]);
+        let result = call_tool(&client, "fs_read", json!({"path": "note.txt"}))
+            .await
+            .expect("fs_read 应转发成功");
+        assert!(result.contains("via upstream"), "实际: {result}");
+
+        // 上游答案里的工具执行错误同样透传（不变成协议错误）。
+        let error = call_tool(&client, "fs_read", json!({"path": "missing.txt"}))
+            .await
+            .expect_err("不存在的文件应由上游返回工具错误");
+        assert!(error.contains("路径不存在"), "实际: {error}");
+
+        // 转发模式只服务上游那个租户，其他租户直接 403。
+        let status = post_status(&proxy_socket, "/tenants/bob/mcp", None).await;
+        assert_eq!(status, 403, "转发模式应拒绝其他租户");
+
+        client.shutdown().await;
+        proxy.abort();
+        primary.abort();
     }
 }

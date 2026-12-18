@@ -112,15 +112,19 @@ tenant = "iris"
 socket_dir = "/run/iris/sockets"
 
 # ============================================================================
-# boxes（IRIS_BOXES__*）：rootless Podman 沙盒 MCP 服务（主用户 systemd --user）
+# boxes（IRIS_BOXES__*）：沙盒 MCP 服务（主用户 systemd --user）
 # ============================================================================
 [boxes]
 socket_path = "~/.agents/boxes.sock"
 socket_dir = "/run/iris/sockets"
 # ${primary_uid} 在渲染时替换成主用户实际 uid。
-# PODMAN_SOCKET 只接受 unix://... 或绝对路径，不能含空白或控制字符。
-podman_socket = "unix:///run/user/${primary_uid}/podman/podman.sock"
-podman_timeout_secs = 0
+# ENGINE：auto / podman / docker（auto 按引擎 /version 的组件名探测）。
+engine = "auto"
+# ENGINE_ENDPOINT 支持 unix://...（或绝对路径）、npipe://...（Windows 命名管道）、
+# ssh://[user@]host[:port]（远端 Docker 引擎）；明文 tcp:// 一律拒绝。
+# irisOS 原生（rootless podman）用 unix:///run/user/<uid>/podman/podman.sock。
+engine_endpoint = "unix:///run/user/${primary_uid}/podman/podman.sock"
+engine_timeout_secs = 0
 image = "quay.io/fedora/fedora-minimal:42"
 # IRIS_BOXES__IMAGE_ARCHIVE：本地 docker-archive 镜像归档路径。镜像不在本地时
 # 先导入这份归档，不访问网络（默认镜像就是镜像里烘焙的

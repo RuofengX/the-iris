@@ -9,8 +9,13 @@
 
 use std::sync::Arc;
 
+use rmcp::ErrorData as McpError;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{Implementation, ServerCapabilities, ServerConfig, Tool};
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, Implementation, ListToolsResult,
+    PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+};
+use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{ServerHandler, tool, tool_handler, tool_router};
 
 use crate::fs;
@@ -178,6 +183,57 @@ impl ServerHandler for BoxesHandler {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("boxes", env!("CARGO_PKG_VERSION")))
+    }
+}
+
+/// 对外 MCP 处理器：本地容器后端（`shell` / `fs_*`），或转发给上游 boxes。
+///
+/// 两种来源共享同一套租户路由与 Streamable HTTP 会话；本地路径的分派仍由
+/// rmcp 的 `#[tool_handler]` 宏生成的 `BoxesHandler` 实现完成，这里只做转发
+/// 与上游代理。
+#[derive(Clone)]
+pub enum Handler {
+    /// 本地租户容器后端。
+    Local(BoxesHandler),
+    /// 上游 boxes MCP 转发。
+    Upstream(Arc<crate::upstream::UpstreamHandler>),
+}
+
+impl ServerHandler for Handler {
+    fn get_info(&self) -> ServerConfig {
+        match self {
+            Handler::Local(handler) => handler.get_info(),
+            Handler::Upstream(handler) => handler.get_info(),
+        }
+    }
+
+    async fn list_tools(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, McpError> {
+        match self {
+            Handler::Local(handler) => ServerHandler::list_tools(handler, request, context).await,
+            Handler::Upstream(handler) => handler.fetch_tools().await,
+        }
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        match self {
+            Handler::Local(handler) => ServerHandler::call_tool(handler, request, context).await,
+            Handler::Upstream(handler) => handler.forward_call_tool(request, &context).await,
+        }
+    }
+
+    fn get_tool(&self, name: &str) -> Option<Tool> {
+        match self {
+            Handler::Local(handler) => handler.get_tool(name),
+            Handler::Upstream(handler) => handler.get_tool(name),
+        }
     }
 }
 
@@ -425,22 +481,22 @@ mod tests {
         use std::collections::HashMap;
 
         use crate::backend::ContainerBackend;
-        use crate::backend::podman::PodmanBackend;
-        use crate::config::{Config, current_uid_gid, default_podman_socket};
-        use crate::daemon::{self, SocketOptions};
+        use crate::backend::engine::EngineBackend;
+        use crate::config::{Config, current_uid_gid, default_engine_endpoint};
+        use crate::daemon::{self, DaemonBackend, SocketOptions};
         use crate::tenant::{TenantAccess, container_name};
         use crate::test_util::{TempDir, connect_mcp, tool_names};
 
         let dir = TempDir::new("podman-mcp-it");
         let socket = std::env::var("IRIS_BOXES_TEST_PODMAN_SOCKET")
-            .or_else(|_| std::env::var("IRIS_BOXES__PODMAN_SOCKET"))
-            .unwrap_or_else(|_| default_podman_socket());
+            .or_else(|_| std::env::var("IRIS_BOXES__ENGINE_ENDPOINT"))
+            .unwrap_or_else(|_| default_engine_endpoint());
         let image = std::env::var("IRIS_BOXES_TEST_IMAGE")
             .unwrap_or_else(|_| "docker.io/library/debian:12-slim".to_string());
         let allow_image_pull =
             std::env::var("IRIS_BOXES_TEST_ALLOW_PULL").ok().as_deref() == Some("1");
         let config = Config {
-            podman_socket: socket,
+            engine_endpoint: socket,
             image,
             allow_image_pull,
             workspace_root: dir.0.join("workspaces").to_string_lossy().into_owned(),
@@ -450,9 +506,13 @@ mod tests {
         };
         config.validate().unwrap();
         let backend = Arc::new(
-            PodmanBackend::connect(config.podman_socket(), config.podman_timeout_secs)
-                .await
-                .expect("连接 rootless Podman 失败：请先启用 podman.socket 并预载镜像"),
+            EngineBackend::connect(
+                config.engine_endpoint(),
+                config.engine_timeout_secs,
+                config.engine_choice().unwrap(),
+            )
+            .await
+            .expect("连接容器引擎失败：请先启用 podman.socket 并预载镜像"),
         );
         let service = Arc::new(Service::new(config, backend.clone()).unwrap());
         let access = Arc::new(TenantAccess::new(current_uid_gid().0, &HashMap::new()));
@@ -466,7 +526,11 @@ mod tests {
         )
         .await
         .expect("绑定套接字失败");
-        let server = tokio::spawn(daemon::serve_unix(listener, Arc::clone(&service), access));
+        let server = tokio::spawn(daemon::serve_unix(
+            listener,
+            DaemonBackend::local(Arc::clone(&service)),
+            access,
+        ));
         let tenant = format!("it-{}", std::process::id());
         let client = connect_mcp(&socket_path, &tenant).await;
         assert_eq!(tool_names(&client).await.len(), 8);

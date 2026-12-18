@@ -272,24 +272,28 @@ impl McpServer {
         }
     }
 
-    /// 把服务器上的工具全部取回来，包成 rig 的工具。
-    ///
-    /// `prefix` 为真时工具名加上 `<服务器名>__` 前缀。前缀只改模型看到的
-    /// 名字，调用时仍发给服务器它自己的工具名。
+    /// 服务器声明的原始工具定义（转发的 MCP 服务端直接复用它们）。
     ///
     /// 列工具不继承 `rig-rmcp` 的 30 秒默认刷新超时：配置了 `timeout_secs`
     /// 就跟随它，否则传一个实际无上限的时长（上游只接受 `Duration`，不能
     /// 表达无穷）。
-    pub async fn tools(&self, prefix: bool) -> Result<Vec<DynamicTool>, McpError> {
+    pub async fn tool_definitions(&self) -> Result<Vec<rmcp::model::Tool>, McpError> {
         let timeout = self.timeout.unwrap_or(LIST_TOOLS_UNBOUNDED);
-        let tools =
-            self.connection
-                .list_tools(timeout)
-                .await
-                .map_err(|error| McpError::ListTools {
-                    server: self.name.clone(),
-                    message: error.to_string(),
-                })?;
+        self.connection
+            .list_tools(timeout)
+            .await
+            .map_err(|error| McpError::ListTools {
+                server: self.name.clone(),
+                message: error.to_string(),
+            })
+    }
+
+    /// 把服务器上的工具全部取回来，包成 rig 的工具。
+    ///
+    /// `prefix` 为真时工具名加上 `<服务器名>__` 前缀。前缀只改模型看到的
+    /// 名字，调用时仍发给服务器它自己的工具名。
+    pub async fn tools(&self, prefix: bool) -> Result<Vec<DynamicTool>, McpError> {
+        let tools = self.tool_definitions().await?;
         let connection = self.connection.clone();
 
         tools

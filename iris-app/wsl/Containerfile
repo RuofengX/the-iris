@@ -1,23 +1,26 @@
-# iris-app 的 WSL2 后端 rootfs。
+# iris-app 的 WSL2 后端 rootfs（最新 AlmaLinux + podman）。
 #
 # 由 iris-app/scripts/build-wsl-rootfs.sh 构建并导出成 iris-wsl-rootfs.tar，
 # 桌面端用 `wsl --import <发行版> <安装目录> <tar>` 导入。
 # 发行版里只有后端服务（infer / boxes / khala）与 rootless Podman；没有桌面组件，
 # 也没有任何密钥（token 在首次 up 时生成，API key 由配置写入 0600 文件）。
 #
-# 基础镜像固定 digest（与 irisOS 沙箱镜像同源），构建期需要网络拉包。
-ARG BASE_IMAGE=quay.io/fedora/fedora-minimal@sha256:09a2061e2cfb85ac8e7fa7f2234d0ace6ad4f2b7dfdf0f257c90405e4f07577d
+# 基础镜像固定 digest（AlmaLinux 10 minimal，构建期需要网络拉包）；
+# minimal 镜像预装的是 coreutils-single，不能换成 coreutils（两者冲突），
+# iris-stack 用到的 cmp 与 ip 分别在 diffutils 与 iproute 包里。
+ARG BASE_IMAGE=docker.io/library/almalinux:10-minimal@sha256:61a5d87b6ef31f1db8ac1a6f24fe99bc90e93ecc1234c56a61fc5caf980d8a3b
 FROM ${BASE_IMAGE}
 
 # podman: boxes 的 rootless 容器后端；python3: iris-stack 的 JSON 配置/连接信息渲染。
-RUN dnf install -y --setopt=install_weak_deps=False \
+RUN microdnf install -y --setopt=install_weak_deps=0 \
         podman \
         shadow-utils \
         util-linux \
         python3 \
-        coreutils \
         findutils \
-    && dnf clean all
+        diffutils \
+        iproute \
+    && microdnf clean all
 
 # 后端以普通用户 iris（uid 1000）运行；rootless podman 需要 subuid/subgid。
 RUN useradd --create-home --uid 1000 --shell /bin/bash iris \

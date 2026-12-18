@@ -1,7 +1,11 @@
 //! 配置：只从 `IRIS_BOXES__*` 环境变量读。
 //!
 //! 环境变量前缀 `IRIS_BOXES__`，层级用双下划线，例如：
-//! - `IRIS_BOXES__PODMAN_SOCKET=unix:///tmp/podman.sock`
+//! - `IRIS_BOXES__ENGINE=auto|podman|docker`
+//! - `IRIS_BOXES__ENGINE_ENDPOINT=unix:///tmp/podman.sock`（也接受
+//!   `npipe://...` 与 `ssh://user@host[:port]`）
+//! - `IRIS_BOXES__UPSTREAM__URL` / `UPSTREAM__TOKEN_FILE` / `UPSTREAM__TENANT`
+//!   （把工具转发给另一个 boxes MCP 服务，不在本地起容器）
 //! - `IRIS_BOXES__IMAGE=docker.io/library/debian:12-slim`
 //! - `IRIS_BOXES__IMAGE_ARCHIVE=~/.agents/boxes-image.tar`（docker-archive tar，空 = 不用归档）
 //! - `IRIS_BOXES__NETWORK_MODE=none`
@@ -52,10 +56,13 @@ impl From<core::ConfigError> for ConfigError {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    /// rootless Podman API 的 Unix 域套接字。
-    pub podman_socket: String,
+    /// 容器引擎种类：`auto`（按 `/version` 探测）、`podman`、`docker`。
+    pub engine: String,
+    /// 容器引擎端点：`unix://...` 或绝对路径、`npipe://...`（Windows 命名管道）、
+    /// `ssh://[user@]host[:port]`（远端 Docker 引擎）。
+    pub engine_endpoint: String,
     /// bollard 请求（含连接）超时，秒；0 表示不限。
-    pub podman_timeout_secs: u64,
+    pub engine_timeout_secs: u64,
     /// 租户容器使用的镜像。
     pub image: String,
     /// 是否允许本地缺少镜像时自动拉取。默认关闭。
@@ -90,9 +97,27 @@ pub struct Config {
     /// 写进对应租户的 `uids`。
     #[serde(default)]
     pub tenants: HashMap<String, TenantConfig>,
-    /// 对外 HTTP（loopback TCP）监听：给 Windows 桌面端经 WSL2 本机端口转发直连沙盒
+    /// 对外 HTTP（回环 TCP）监听：给 Windows 桌面端经 WSL2 本机端口转发直连沙盒
     /// 面板。留空时只开 Unix 域套接字（irisOS 默认）。
     pub http: HttpConfig,
+    /// 上游 boxes MCP 端点：配置后 boxes 不自建容器，把 MCP 请求转发给另一个
+    /// boxes 服务（多台机器串成一层代理）。
+    pub upstream: UpstreamConfig,
+}
+
+/// 上游 boxes MCP 端点配置（环境变量 `IRIS_BOXES__UPSTREAM__*`）。
+///
+/// 配了 `url` 就启用转发模式：本进程不再连容器引擎，只服务
+/// `tenant` 这一个租户，把 `tools/list` 与 `tools/call` 原样转给上游。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct UpstreamConfig {
+    /// 上游 boxes 的 MCP 端点（`http://.../tenants/<tenant>/mcp`）；空表示不用上游。
+    pub url: String,
+    /// 上游端点的 Bearer 凭据文件（0600/0400）。
+    pub token_file: String,
+    /// 上游端点上的租户 id。
+    pub tenant: String,
 }
 
 /// 对外 HTTP 访问配置（环境变量 `IRIS_BOXES__HTTP__*`）。
@@ -124,8 +149,9 @@ pub struct TenantConfig {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            podman_socket: default_podman_socket(),
-            podman_timeout_secs: 0,
+            engine: "auto".to_string(),
+            engine_endpoint: default_engine_endpoint(),
+            engine_timeout_secs: 0,
             image: "docker.io/library/debian:12-slim".to_string(),
             allow_image_pull: false,
             image_archive: String::new(),
@@ -140,6 +166,7 @@ impl Default for Config {
             shell: ShellConfig::default(),
             tenants: HashMap::new(),
             http: HttpConfig::default(),
+            upstream: UpstreamConfig::default(),
         }
     }
 }
@@ -180,18 +207,14 @@ impl Config {
             return invalid(format!("image 含非法字符: {:?}", self.image));
         }
 
-        let socket = self.podman_socket.trim();
-        if socket.is_empty() {
-            return invalid("podman_socket 不能为空".to_string());
+        if self.engine_choice().is_err() {
+            return invalid(format!(
+                "IRIS_BOXES__ENGINE 只能是 auto、podman 或 docker，实际是 {:?}",
+                self.engine
+            ));
         }
-        if !(socket.starts_with("unix://") || socket.starts_with('/')) {
-            return invalid(
-                "podman_socket 只支持 rootless Podman 的 Unix 域套接字（unix://... 或绝对路径）"
-                    .to_string(),
-            );
-        }
-        if socket.chars().any(|c| c.is_control() || c.is_whitespace()) {
-            return invalid("podman_socket 不能包含空白或控制字符".to_string());
+        if let Err(message) = crate::backend::parse_engine_endpoint(&self.engine_endpoint) {
+            return invalid(message);
         }
 
         if let Some(archive) = self.image_archive_path() {
@@ -275,12 +298,95 @@ impl Config {
             );
         }
 
+        // 上游 MCP 转发：要么全不配，要么 url + token 文件 + 合法租户齐全。
+        match (self.upstream_url(), self.upstream_tenant()) {
+            (None, _) => {
+                if !self.upstream.token_file.trim().is_empty() || self.upstream_tenant().is_some() {
+                    return invalid(
+                        "配置了 IRIS_BOXES__UPSTREAM__TOKEN_FILE 或 UPSTREAM__TENANT 但没有配置 IRIS_BOXES__UPSTREAM__URL"
+                            .to_string(),
+                    );
+                }
+            }
+            (Some(url), tenant) => {
+                if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                    return invalid("IRIS_BOXES__UPSTREAM__URL 不能包含空白或控制字符".to_string());
+                }
+                if !(url.starts_with("http://") || url.starts_with("https://")) {
+                    return invalid(
+                        "IRIS_BOXES__UPSTREAM__URL 必须是 http:// 或 https:// 开头".to_string(),
+                    );
+                }
+                let Some(tenant) = tenant else {
+                    return invalid(
+                        "配置了 IRIS_BOXES__UPSTREAM__URL 但缺少 IRIS_BOXES__UPSTREAM__TENANT"
+                            .to_string(),
+                    );
+                };
+                if let Err(error) = crate::tenant::validate_tenant(&tenant) {
+                    return invalid(format!("IRIS_BOXES__UPSTREAM__TENANT 不合法：{error}"));
+                }
+                if self.upstream_token().ok().flatten().is_none() {
+                    return invalid(
+                        "配置了 IRIS_BOXES__UPSTREAM__URL 但缺少可读的 IRIS_BOXES__UPSTREAM__TOKEN_FILE"
+                            .to_string(),
+                    );
+                }
+                if let Some(http_tenant) = self.http_tenant()
+                    && http_tenant != tenant
+                {
+                    return invalid(format!(
+                        "IRIS_BOXES__HTTP__TENANT（{http_tenant}）必须与 IRIS_BOXES__UPSTREAM__TENANT（{tenant}）一致：上游转发只服务一个租户"
+                    ));
+                }
+            }
+        }
+
         Ok(())
     }
 
-    /// 生效的 Podman 套接字字符串。
-    pub fn podman_socket(&self) -> &str {
-        self.podman_socket.trim()
+    /// 生效的容器引擎端点字符串。
+    pub fn engine_endpoint(&self) -> &str {
+        self.engine_endpoint.trim()
+    }
+
+    /// 请求的引擎种类（`auto` 时由后端按 `/version` 探测）。
+    pub fn engine_choice(&self) -> Result<crate::backend::EngineChoice, ConfigError> {
+        crate::backend::EngineChoice::parse(self.engine.trim()).ok_or_else(|| {
+            ConfigError::Invalid(format!(
+                "IRIS_BOXES__ENGINE 只能是 auto、podman 或 docker，实际是 {:?}",
+                self.engine
+            ))
+        })
+    }
+
+    /// 上游 boxes MCP 端点（未配置时返回 `None`）。
+    pub fn upstream_url(&self) -> Option<String> {
+        let url = self.upstream.url.trim();
+        (!url.is_empty()).then(|| url.to_string())
+    }
+
+    /// 上游端点的租户 id（未配置时返回 `None`）。
+    pub fn upstream_tenant(&self) -> Option<String> {
+        let tenant = self.upstream.tenant.trim();
+        (!tenant.is_empty()).then(|| tenant.to_string())
+    }
+
+    /// 上游端点的 Bearer 凭据（未配置上游时返回 `None`）。
+    pub fn upstream_token(&self) -> Result<Option<core::config::EndpointToken>, ConfigError> {
+        if self.upstream_token_path().is_none() {
+            return Ok(None);
+        }
+        let path = self.upstream_token_path().expect("已经确认过路径非空");
+        core::config::EndpointToken::load(&path)
+            .map(Some)
+            .map_err(|error| ConfigError::Invalid(error.to_string()))
+    }
+
+    /// 上游端点凭据文件路径；未配置返回 `None`。
+    pub fn upstream_token_path(&self) -> Option<PathBuf> {
+        let raw = self.upstream.token_file.trim();
+        (!raw.is_empty()).then(|| expand_home(raw))
     }
 
     /// 生效的套接字路径：`socket_dir` 非空时替换目录，保留 `socket_path` 的文件名；展开 `~`。
@@ -343,9 +449,9 @@ impl Config {
 }
 
 ///
-/// 优先 `$XDG_RUNTIME_DIR/podman/podman.sock`，否则
+/// 默认容器引擎端点：优先 `$XDG_RUNTIME_DIR/podman/podman.sock`，否则
 /// `unix:///run/user/<uid>/podman/podman.sock`。
-pub fn default_podman_socket() -> String {
+pub fn default_engine_endpoint() -> String {
     if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR")
         && !dir.is_empty()
     {
@@ -370,8 +476,9 @@ mod tests {
 
     /// 每个测试可能设置的变量；测试开始与结束都清掉。
     const KEYS: &[&str] = &[
-        "IRIS_BOXES__PODMAN_SOCKET",
-        "IRIS_BOXES__PODMAN_TIMEOUT_SECS",
+        "IRIS_BOXES__ENGINE",
+        "IRIS_BOXES__ENGINE_ENDPOINT",
+        "IRIS_BOXES__ENGINE_TIMEOUT_SECS",
         "IRIS_BOXES__IMAGE",
         "IRIS_BOXES__ALLOW_IMAGE_PULL",
         "IRIS_BOXES__IMAGE_ARCHIVE",
@@ -388,6 +495,9 @@ mod tests {
         "IRIS_BOXES__HTTP__LISTEN",
         "IRIS_BOXES__HTTP__TENANT",
         "IRIS_BOXES__HTTP__TOKEN_FILE",
+        "IRIS_BOXES__UPSTREAM__URL",
+        "IRIS_BOXES__UPSTREAM__TOKEN_FILE",
+        "IRIS_BOXES__UPSTREAM__TENANT",
     ];
 
     fn clear() {
@@ -413,8 +523,14 @@ mod tests {
         assert!(config.selinux_relabel);
         assert_eq!(config.idle_ttl_secs, 1800);
         assert_eq!(config.shell.default_timeout_secs, 0);
-        assert_eq!(config.podman_timeout_secs, 0);
-        assert!(config.podman_socket.starts_with("unix://"));
+        assert_eq!(config.engine_timeout_secs, 0);
+        assert_eq!(config.engine, "auto");
+        assert_eq!(
+            config.engine_choice().unwrap(),
+            crate::backend::EngineChoice::Auto
+        );
+        assert!(config.engine_endpoint.starts_with("unix://"));
+        assert_eq!(config.upstream_url(), None);
     }
 
     #[test]
@@ -428,7 +544,9 @@ mod tests {
                 "docker.io/library/almalinux:10-minimal",
             );
             std::env::set_var("IRIS_BOXES__SHELL__DEFAULT_TIMEOUT_SECS", "300");
-            std::env::set_var("IRIS_BOXES__PODMAN_TIMEOUT_SECS", "45");
+            std::env::set_var("IRIS_BOXES__ENGINE_TIMEOUT_SECS", "45");
+            std::env::set_var("IRIS_BOXES__ENGINE", "docker");
+            std::env::set_var("IRIS_BOXES__ENGINE_ENDPOINT", "unix:///var/run/docker.sock");
             std::env::set_var("IRIS_BOXES__IMAGE_ARCHIVE", "~/.agents/image.tar");
             std::env::set_var("IRIS_BOXES__NETWORK_MODE", "boxes-net");
             std::env::set_var("IRIS_BOXES__IDLE_TTL_SECS", "42");
@@ -439,7 +557,9 @@ mod tests {
 
         assert_eq!(config.image, "docker.io/library/almalinux:10-minimal");
         assert_eq!(config.shell.default_timeout_secs, 300);
-        assert_eq!(config.podman_timeout_secs, 45);
+        assert_eq!(config.engine_timeout_secs, 45);
+        assert_eq!(config.engine, "docker");
+        assert_eq!(config.engine_endpoint, "unix:///var/run/docker.sock");
         assert_eq!(config.network_mode, "boxes-net");
         assert_eq!(config.idle_ttl_secs, 42);
         assert!(config.read_only_root);
@@ -466,7 +586,15 @@ mod tests {
             ..Config::default()
         });
         bad(Config {
-            podman_socket: "tcp://127.0.0.1:2375".to_string(),
+            engine_endpoint: "tcp://127.0.0.1:2375".to_string(),
+            ..Config::default()
+        });
+        bad(Config {
+            engine: "lxc".to_string(),
+            ..Config::default()
+        });
+        bad(Config {
+            engine_endpoint: "ssh://".to_string(),
             ..Config::default()
         });
         bad(Config {
@@ -506,7 +634,7 @@ mod tests {
     }
 
     #[test]
-    fn 默认_podman_socket_优先_xdg_runtime_dir() {
+    fn 默认引擎端点_优先_xdg_runtime_dir() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let saved = std::env::var_os("XDG_RUNTIME_DIR");
         // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
@@ -514,7 +642,7 @@ mod tests {
             std::env::set_var("XDG_RUNTIME_DIR", "/run/user/1234");
         }
         assert_eq!(
-            default_podman_socket(),
+            default_engine_endpoint(),
             "unix:///run/user/1234/podman/podman.sock"
         );
         // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
@@ -640,5 +768,80 @@ mod tests {
         let error = Config::load().expect_err("非法租户应报错");
         clear();
         assert!(error.to_string().contains("TENANT"), "实际: {error}");
+    }
+
+    #[test]
+    fn 上游_boxes_mcp_配置解析与校验() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        clear();
+        let token =
+            std::env::temp_dir().join(format!("boxes-upstream-{}.token", std::process::id()));
+        std::fs::write(&token, "upstream-secret\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+        unsafe {
+            std::env::set_var(
+                "IRIS_BOXES__UPSTREAM__URL",
+                "http://127.0.0.1:4723/tenants/iris/mcp",
+            );
+            std::env::set_var(
+                "IRIS_BOXES__UPSTREAM__TOKEN_FILE",
+                token.display().to_string(),
+            );
+            std::env::set_var("IRIS_BOXES__UPSTREAM__TENANT", "iris");
+        }
+        let config = Config::load().unwrap();
+        clear();
+        assert_eq!(
+            config.upstream_url().as_deref(),
+            Some("http://127.0.0.1:4723/tenants/iris/mcp")
+        );
+        assert_eq!(config.upstream_tenant().as_deref(), Some("iris"));
+        assert_eq!(
+            config.upstream_token().unwrap().unwrap().authorization(),
+            "Bearer upstream-secret"
+        );
+
+        // 缺租户：报错。
+        unsafe {
+            std::env::set_var(
+                "IRIS_BOXES__UPSTREAM__URL",
+                "http://127.0.0.1:4723/tenants/iris/mcp",
+            );
+            std::env::set_var(
+                "IRIS_BOXES__UPSTREAM__TOKEN_FILE",
+                token.display().to_string(),
+            );
+        }
+        let error = Config::load().expect_err("缺上游租户应报错");
+        clear();
+        assert!(
+            error.to_string().contains("UPSTREAM__TENANT"),
+            "实际: {error}"
+        );
+
+        // 上游转发只服务一个租户：与对外 HTTP 租户不一致时拒绝。
+        unsafe {
+            std::env::set_var(
+                "IRIS_BOXES__UPSTREAM__URL",
+                "http://127.0.0.1:4723/tenants/iris/mcp",
+            );
+            std::env::set_var(
+                "IRIS_BOXES__UPSTREAM__TOKEN_FILE",
+                token.display().to_string(),
+            );
+            std::env::set_var("IRIS_BOXES__UPSTREAM__TENANT", "iris");
+            std::env::set_var("IRIS_BOXES__HTTP__LISTEN", "127.0.0.1:4724");
+            std::env::set_var("IRIS_BOXES__HTTP__TENANT", "other");
+            std::env::set_var("IRIS_BOXES__HTTP__TOKEN_FILE", token.display().to_string());
+        }
+        let error = Config::load().expect_err("租户不一致应报错");
+        clear();
+        assert!(error.to_string().contains("一致"), "实际: {error}");
+        let _ = std::fs::remove_file(&token);
     }
 }

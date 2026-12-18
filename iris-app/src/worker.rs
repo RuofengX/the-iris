@@ -13,7 +13,7 @@ use std::time::Duration;
 use serde_json::Value;
 use tokio::sync::{RwLock, mpsc as tokio_mpsc};
 
-use crate::backend::{CommandRunner, RealRunner, WslBackend};
+use crate::backend::{BoxesEngine, CommandRunner, RealRunner, WslBackend};
 use crate::client::chat::{self, TurnResult, Update};
 use crate::client::{boxes::BoxesClient, infer::InferClient, khala::KhalaClient};
 use crate::connection::Connection;
@@ -21,7 +21,7 @@ use crate::local_shell::{LocalShellConfig, LocalShellServer};
 use crate::model::{
     BoxEntry, BoxFile, CardSpec, GraphDetail, GraphSummary, KhalaOp, MethodSummary,
 };
-use crate::settings::{Profile, Settings};
+use crate::settings::{BoxesBackend, Profile, Settings};
 
 /// 界面发给 worker 的命令。
 #[derive(Clone, Debug)]
@@ -661,9 +661,10 @@ async fn connect(settings: Settings, api_key: Option<String>, shared: Arc<Shared
             let tenant = tenant.clone();
             let provider = settings.provider.clone();
             let api_key = api_key.clone();
+            let boxes_engine = boxes_engine_for(&settings);
             tokio::task::spawn_blocking(move || {
                 let backend = WslBackend::new(runner, distro, tenant, install_dir, None);
-                backend.ensure_ready(&provider, api_key.as_deref())
+                backend.ensure_ready(&provider, api_key.as_deref(), boxes_engine.as_ref())
             })
             .await
             .unwrap_or_else(|error| Err(format!("启动后端线程失败：{error}")))
@@ -692,7 +693,7 @@ async fn connect(settings: Settings, api_key: Option<String>, shared: Arc<Shared
         }
         _ => Ok(String::new()),
     };
-    let connection = match connection_result {
+    let mut connection = match connection_result {
         Ok(connection) => connection,
         Err(error) => {
             shared.notice(NoticeLevel::Error, error.clone());
@@ -702,6 +703,14 @@ async fn connect(settings: Settings, api_key: Option<String>, shared: Arc<Shared
             return;
         }
     };
+    let mut warnings = Vec::new();
+    if let Err(error) = resolve_boxes(&settings, &mut connection, &shared, &mut warnings).await {
+        shared.notice(NoticeLevel::Error, error.clone());
+        shared.emit(Event::Connection {
+            state: ConnectionState::Error(error),
+        });
+        return;
+    }
 
     let infer = InferClient::new(&connection.infer_url, connection.infer_token.clone());
     let cards = match infer.list_cards().await {
@@ -716,7 +725,6 @@ async fn connect(settings: Settings, api_key: Option<String>, shared: Arc<Shared
         }
     };
 
-    let mut warnings = Vec::new();
     let khala = match KhalaClient::connect(&connection).await {
         Ok(khala) => khala,
         Err(error) => {
@@ -803,25 +811,108 @@ async fn stop_backend(settings: Settings, shared: Arc<Shared>) {
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .clear();
-    if let Profile::LocalWsl { distro, tenant } = &settings.profile {
-        let runner = Arc::clone(&shared.runner);
-        let install_dir = shared.data_dir.join("wsl");
-        let distro = distro.clone();
-        let tenant = tenant.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            let backend = WslBackend::new(runner, distro, tenant, install_dir, None);
-            backend.down()
-        })
-        .await
-        .unwrap_or_else(|error| Err(format!("停止后端线程失败：{error}")));
-        match result {
-            Ok(()) => shared.notice(NoticeLevel::Info, "本地后端已停止"),
-            Err(error) => shared.notice(NoticeLevel::Warn, format!("停止本地后端失败：{error}")),
-        }
+    let main_distro = match &settings.profile {
+        Profile::LocalWsl { distro, .. } => Some(distro.clone()),
+        Profile::Remote { .. } => None,
+    };
+    if let Some(distro) = &main_distro {
+        stop_wsl_distro(distro, &shared).await;
+        shared.notice(NoticeLevel::Info, "本地后端已停止");
+    }
+    // boxes 后端单独用了另一条 WSL2 发行版时也一并停掉。
+    if let BoxesBackend::Wsl2 { distro } = &settings.boxes
+        && Some(distro.clone()) != main_distro
+    {
+        stop_wsl_distro(distro, &shared).await;
+        shared.notice(
+            NoticeLevel::Info,
+            format!("WSL2 沙盒发行版 {distro} 已停止"),
+        );
     }
     shared.emit(Event::Connection {
         state: ConnectionState::Disconnected,
     });
+}
+
+/// 停掉一条 WSL2 发行版里的后端进程（失败只记警告）。
+async fn stop_wsl_distro(distro: &str, shared: &Arc<Shared>) {
+    let runner = Arc::clone(&shared.runner);
+    let install_dir = shared.data_dir.join("wsl");
+    let distro = distro.to_string();
+    let result = tokio::task::spawn_blocking(move || {
+        let backend = WslBackend::new(runner, distro, "iris", install_dir, None);
+        backend.down()
+    })
+    .await
+    .unwrap_or_else(|error| Err(format!("停止后端线程失败：{error}")));
+    if let Err(error) = result {
+        shared.notice(NoticeLevel::Warn, format!("停止本地后端失败：{error}"));
+    }
+}
+
+/// boxes 后端里需要下发给后端 stack 的引擎选项（Docker / SSH）。
+fn boxes_engine_for(settings: &Settings) -> Option<BoxesEngine> {
+    match &settings.boxes {
+        BoxesBackend::Docker { endpoint } => Some(BoxesEngine {
+            engine: "docker".to_string(),
+            endpoint: endpoint.trim().to_string(),
+        }),
+        BoxesBackend::Ssh { endpoint } => Some(BoxesEngine {
+            // SSH 端点后面的引擎由 /version 探测（可能是 Docker 或 Podman）。
+            engine: "auto".to_string(),
+            endpoint: endpoint.trim().to_string(),
+        }),
+        _ => None,
+    }
+}
+
+/// 按 boxes 后端设置解析 connection 里的 boxes 端点。
+///
+/// `podman` / `docker` / `ssh` 用主后端给的端点（引擎选项已随 configure 下发）；
+/// `mcp_http` 直接改端点；`wsl2` 需要时单独启动（或复用同一条）发行版。
+async fn resolve_boxes(
+    settings: &Settings,
+    connection: &mut Connection,
+    shared: &Arc<Shared>,
+    warnings: &mut Vec<String>,
+) -> Result<(), String> {
+    if let Err(error) = connection.apply_boxes(&settings.boxes) {
+        return Err(format!("boxes 后端配置无效：{error}"));
+    }
+    match &settings.boxes {
+        BoxesBackend::Podman | BoxesBackend::McpHttp { .. } => Ok(()),
+        BoxesBackend::Docker { .. } | BoxesBackend::Ssh { .. } => {
+            if !matches!(settings.profile, Profile::LocalWsl { .. }) {
+                warnings.push(
+                    "boxes 的 Docker/SSH 引擎选项只会下发给本地 WSL2 stack；当前主后端是远端，请在 irisos.toml 配置 boxes.engine / boxes.engine_endpoint"
+                        .to_string(),
+                );
+            }
+            Ok(())
+        }
+        BoxesBackend::Wsl2 { distro } => {
+            if let Profile::LocalWsl { distro: main, .. } = &settings.profile
+                && main == distro
+            {
+                return Ok(());
+            }
+            let runner = Arc::clone(&shared.runner);
+            let install_dir = shared.data_dir.join("wsl");
+            let distro = distro.clone();
+            let boxes_only = tokio::task::spawn_blocking(move || {
+                let backend = WslBackend::new(runner, distro, "iris", install_dir, None);
+                backend.ensure_boxes_ready()
+            })
+            .await
+            .map_err(|error| format!("启动 WSL2 沙盒后端线程失败：{error}"))?
+            .map_err(|error| format!("WSL2 沙盒后端启动失败：{error}"))?;
+            let Some(boxes) = boxes_only.boxes else {
+                return Err("WSL2 沙盒后端没有返回 boxes 端点".to_string());
+            };
+            connection.set_boxes(Some(boxes), &boxes_only.boxes_tenant);
+            Ok(())
+        }
+    }
 }
 
 async fn reload_cards(shared: &Shared, clients: &Clients) {

@@ -46,7 +46,7 @@ pub fn test_config(dir: &TempDir) -> Config {
     Config {
         workspace_root: dir.0.join("workspaces").to_string_lossy().into_owned(),
         socket_path: dir.0.join("boxes.sock").to_string_lossy().into_owned(),
-        podman_socket: "unix:///run/user/0/podman/podman.sock".to_string(),
+        engine_endpoint: "unix:///run/user/0/podman/podman.sock".to_string(),
         ..Config::default()
     }
 }
@@ -92,7 +92,8 @@ impl TestEnv {
             let service = Arc::clone(&service);
             let access = Arc::clone(&access);
             async move {
-                let _ = daemon::serve_unix(listener, service, access).await;
+                let backend = daemon::DaemonBackend::local(service);
+                let _ = daemon::serve_unix(listener, backend, access).await;
             }
         });
         Self {

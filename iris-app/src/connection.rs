@@ -6,7 +6,7 @@
 
 use serde::Deserialize;
 
-use crate::settings::RemoteProfile;
+use crate::settings::{BoxesBackend, RemoteProfile};
 
 /// 一个带可选 Bearer token 的 HTTP MCP 端点。
 #[derive(Clone, PartialEq, Eq)]
@@ -134,6 +134,39 @@ impl Connection {
             boxes,
             boxes_tenant: tenant_or_default(&wire.boxes_tenant),
         })
+    }
+
+    /// 接管一个已经握手完成的连接。
+    pub fn set_boxes(&mut self, boxes: Option<Endpoint>, tenant: &str) {
+        self.boxes = boxes;
+        self.boxes_tenant = tenant_or_default(tenant);
+    }
+
+    /// 按 `boxes` 后端设置解析 boxes 端点。
+    ///
+    /// 只处理能在这里定下来的形式：`mcp_http` 直接改端点；`podman` / `docker` /
+    /// `ssh` 用主后端给的 endpoints（引擎选项由 stack 决定）；`wsl2` 在 worker 里
+    /// 需要时单独启动发行版后再覆写。
+    pub fn apply_boxes(&mut self, boxes: &BoxesBackend) -> Result<(), String> {
+        match boxes {
+            BoxesBackend::McpHttp {
+                url,
+                token_file,
+                tenant,
+            } => {
+                let url = normalize_url(url)?;
+                let token = read_token_file(token_file)?.ok_or_else(|| {
+                    "boxes 后端（另一个 boxes MCP 服务）需要配置 token 文件".to_string()
+                })?;
+                let endpoint = Endpoint::new(&url, Some(token))?;
+                self.set_boxes(Some(endpoint), tenant);
+                Ok(())
+            }
+            BoxesBackend::Podman
+            | BoxesBackend::Docker { .. }
+            | BoxesBackend::Wsl2 { .. }
+            | BoxesBackend::Ssh { .. } => Ok(()),
+        }
     }
 
     /// 从远端配置与本地 token 文件构造。
@@ -316,6 +349,68 @@ mod tests {
             ..RemoteProfile::default()
         };
         assert!(Connection::from_remote(&no_token).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn boxes_后端_mcp_http_覆盖端点并校验_token_文件() {
+        use crate::settings::BoxesBackend;
+
+        let dir = temp_dir("boxes-mcp");
+        let token_file = dir.join("boxes.token");
+        std::fs::write(&token_file, "boxes-secret\n").unwrap();
+        let mut connection = Connection::from_wire(
+            r#"{"infer_url":"http://127.0.0.1:4720","boxes_url":"http://127.0.0.1:4723/tenants/iris/mcp","boxes_token":"local","boxes_tenant":"iris"}"#,
+        )
+        .unwrap();
+        let backend = BoxesBackend::McpHttp {
+            url: "http://other:4723/tenants/team/mcp".to_string(),
+            token_file: token_file.display().to_string(),
+            tenant: "team".to_string(),
+        };
+        connection.apply_boxes(&backend).unwrap();
+        let debug = format!("{connection:?}");
+        assert!(
+            !debug.contains("boxes-secret"),
+            "Debug 不应带出 token：{debug}"
+        );
+        let boxes = connection.boxes.clone().expect("应换成远端 boxes 端点");
+        assert_eq!(boxes.url, "http://other:4723/tenants/team/mcp");
+        assert_eq!(
+            boxes.authorization().as_deref(),
+            Some("Bearer boxes-secret")
+        );
+        assert_eq!(connection.boxes_tenant, "team");
+
+        // 缺少 token 文件时明确报错。
+        let missing = BoxesBackend::McpHttp {
+            url: "http://other:4723/tenants/team/mcp".to_string(),
+            token_file: dir.join("missing.token").display().to_string(),
+            tenant: "team".to_string(),
+        };
+        assert!(connection.apply_boxes(&missing).is_err());
+
+        // 其余四种后端不改端点（由 stack / worker 决定）。
+        for backend in [
+            BoxesBackend::Podman,
+            BoxesBackend::Docker {
+                endpoint: "unix:///var/run/docker.sock".to_string(),
+            },
+            BoxesBackend::Wsl2 {
+                distro: "iris-app".to_string(),
+            },
+            BoxesBackend::Ssh {
+                endpoint: "ssh://user@host".to_string(),
+            },
+        ] {
+            let mut untouched = Connection::from_wire(
+                r#"{"infer_url":"http://127.0.0.1:4720","boxes_tenant":"iris"}"#,
+            )
+            .unwrap();
+            untouched.apply_boxes(&backend).unwrap();
+            assert!(untouched.boxes.is_none());
+            assert_eq!(untouched.boxes_tenant, "iris");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

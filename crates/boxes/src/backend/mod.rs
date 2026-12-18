@@ -1,7 +1,10 @@
 //! 容器后端抽象：只负责容器与 exec。
 //!
-//! 生产实现是 [`podman::PodmanBackend`]（bollard 连接 rootless Podman 的
-//! Docker 兼容 API）；单测用内存 mock。
+//! 生产实现是 [`engine::EngineBackend`]（bollard 连接容器引擎的 Docker 兼容
+//! API）；单测用内存 mock。引擎端点支持 Unix 套接字（Podman / Docker）、
+//! Windows 命名管道（Docker Desktop / Podman Desktop）与 SSH（`ssh://`，由
+//! bollard 调本机 `ssh` 并对端 `docker dial-stdio`）；引擎种类可以是 rootless
+//! Podman（irisOS 原生）或 Docker，`auto` 时按 `/version` 探测。
 //!
 //! 文件操作不走后端：它直接作用于宿主上每租户的持久工作目录（该目录以 bind
 //! 方式挂到容器 `/workspace`），容器与宿主看到同一份文件；路径安全由
@@ -27,13 +30,156 @@ use bollard::exec::{CreateExecOptions, StartExecResults};
 use bollard::models::ExecInspectResponse;
 use thiserror::Error;
 
-pub mod podman;
+pub mod engine;
 
 #[cfg(test)]
 pub mod mock;
 
 /// 容器内工作目录挂载点。
 pub const WORKSPACE_MOUNT: &str = "/workspace";
+
+/// 请求的容器引擎种类。
+///
+/// `Auto` 由后端探测（`/version` 的组件名）：Podman 报 `Podman Engine`，
+/// Docker 报 `Engine` / `Docker Engine`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineChoice {
+    /// 按引擎的 `/version` 自动探测。
+    Auto,
+    /// rootless Podman（irisOS 原生）。
+    Podman,
+    /// Docker 引擎。
+    Docker,
+}
+
+impl EngineChoice {
+    /// 从配置字符串解析（`auto` / `podman` / `docker`）。
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "podman" => Some(Self::Podman),
+            "docker" => Some(Self::Docker),
+            _ => None,
+        }
+    }
+
+    /// 配置字符串。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Podman => "podman",
+            Self::Docker => "docker",
+        }
+    }
+}
+
+/// 实际生效的容器引擎种类（决定容器规格里的 Podman 专属参数）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineKind {
+    /// rootless Podman：`userns_mode=keep-id`、SELinux `:Z`。
+    Podman,
+    /// Docker：不用 `keep-id`，也不给挂载加 `:Z`。
+    Docker,
+}
+
+impl EngineKind {
+    /// 中文名。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Podman => "podman",
+            Self::Docker => "docker",
+        }
+    }
+}
+
+/// 解析后的引擎端点。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EngineEndpoint {
+    /// Unix 域套接字路径（`unix://...` 或绝对路径）。
+    Unix(String),
+    /// Windows 命名管道（`npipe://...`）。
+    NamedPipe(String),
+    /// 经 SSH 连远端 Docker 引擎（`ssh://[user@]host[:port]`）。
+    Ssh(String),
+}
+
+/// 解析并校验引擎端点字符串。
+///
+/// 只接受三类端点：`unix://...`（或绝对路径）、`npipe://...`、
+/// `ssh://...`；明文 `tcp://` 等一律拒绝。空白、控制字符、空值与非法
+/// `ssh://` 地址也是配置错。
+pub fn parse_engine_endpoint(raw: &str) -> Result<EngineEndpoint, String> {
+    let endpoint = raw.trim();
+    if endpoint.is_empty() {
+        return Err("engine_endpoint 不能为空".to_string());
+    }
+    if endpoint
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Err("engine_endpoint 不能包含空白或控制字符".to_string());
+    }
+    if let Some(path) = endpoint.strip_prefix("unix://") {
+        if !path.starts_with('/') {
+            return Err(
+                "unix:// 端点必须是绝对路径（如 unix:///run/user/1000/podman/podman.sock）"
+                    .to_string(),
+            );
+        }
+        return Ok(EngineEndpoint::Unix(path.to_string()));
+    }
+    if endpoint.starts_with('/') {
+        return Ok(EngineEndpoint::Unix(endpoint.to_string()));
+    }
+    if let Some(pipe) = endpoint.strip_prefix("npipe://") {
+        if pipe.is_empty() {
+            return Err("npipe:// 端点不能为空（如 npipe:////./pipe/docker_engine）".to_string());
+        }
+        return Ok(EngineEndpoint::NamedPipe(endpoint.to_string()));
+    }
+    if let Some(rest) = endpoint.strip_prefix("ssh://") {
+        validate_ssh_address(rest)?;
+        return Ok(EngineEndpoint::Ssh(endpoint.to_string()));
+    }
+    Err(
+        "engine_endpoint 只支持 unix://...（或绝对路径）、npipe://... 与 ssh://user@host[:port]"
+            .to_string(),
+    )
+}
+
+/// 校验 `ssh://` 之后的地址：`[user@]host[:port]`，可选方括号 IPv6。
+fn validate_ssh_address(rest: &str) -> Result<(), String> {
+    let authority = rest.split('/').next().unwrap_or_default();
+    if authority.is_empty() {
+        return Err("ssh:// 端点必须带主机名（ssh://user@host[:port]）".to_string());
+    }
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(authority);
+    if host_port.is_empty() {
+        return Err("ssh:// 端点缺少主机名（ssh://user@host[:port]）".to_string());
+    }
+    let (host, port) = if let Some(rest) = host_port.strip_prefix('[') {
+        let Some((host, tail)) = rest.split_once(']') else {
+            return Err("ssh:// 端点的 IPv6 地址缺少 `]`".to_string());
+        };
+        let port = tail.strip_prefix(':').unwrap_or("");
+        (host, port)
+    } else {
+        match host_port.rsplit_once(':') {
+            Some((host, port)) => (host, port),
+            None => (host_port, ""),
+        }
+    };
+    if host.is_empty() {
+        return Err("ssh:// 端点缺少主机名（ssh://user@host[:port]）".to_string());
+    }
+    if !port.is_empty() && port.parse::<u16>().is_err() {
+        return Err(format!("ssh:// 端点端口不合法：{port}"));
+    }
+    Ok(())
+}
 
 /// 容器后端错误。
 #[derive(Debug, Error)]
@@ -240,6 +386,62 @@ pub async fn archive_exists(archive: Option<&Path>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 引擎端点解析支持_unix_npipe_ssh() {
+        assert_eq!(
+            parse_engine_endpoint("unix:///run/user/1000/podman/podman.sock").unwrap(),
+            EngineEndpoint::Unix("/run/user/1000/podman/podman.sock".to_string())
+        );
+        assert_eq!(
+            parse_engine_endpoint("/var/run/docker.sock").unwrap(),
+            EngineEndpoint::Unix("/var/run/docker.sock".to_string())
+        );
+        assert_eq!(
+            parse_engine_endpoint("npipe:////./pipe/docker_engine").unwrap(),
+            EngineEndpoint::NamedPipe("npipe:////./pipe/docker_engine".to_string())
+        );
+        assert_eq!(
+            parse_engine_endpoint("ssh://ops@build-1:2222").unwrap(),
+            EngineEndpoint::Ssh("ssh://ops@build-1:2222".to_string())
+        );
+        assert!(matches!(
+            parse_engine_endpoint("ssh://host").unwrap(),
+            EngineEndpoint::Ssh(_)
+        ));
+        assert!(matches!(
+            parse_engine_endpoint("ssh://[::1]:22").unwrap(),
+            EngineEndpoint::Ssh(_)
+        ));
+    }
+
+    #[test]
+    fn 引擎端点拒绝明文_tcp_与缺主机() {
+        for bad in [
+            "",
+            "tcp://127.0.0.1:2375",
+            "http://127.0.0.1:2375",
+            "unix://relative/podman.sock",
+            "npipe://",
+            "ssh://",
+            "ssh://user@",
+            "ssh://host:notaport",
+            "unix:///tmp/a b.sock",
+        ] {
+            assert!(
+                parse_engine_endpoint(bad).is_err(),
+                "应拒绝引擎端点 {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn 引擎种类配置解析() {
+        assert_eq!(EngineChoice::parse("auto"), Some(EngineChoice::Auto));
+        assert_eq!(EngineChoice::parse("Podman"), Some(EngineChoice::Podman));
+        assert_eq!(EngineChoice::parse("docker"), Some(EngineChoice::Docker));
+        assert_eq!(EngineChoice::parse("lxc"), None);
+    }
 
     #[test]
     fn 镜像决策顺序_本地_归档_拉取_报错() {

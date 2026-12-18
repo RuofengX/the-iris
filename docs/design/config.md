@@ -209,8 +209,9 @@ infer 默认只提供本机 Unix 域套接字入口（`http://localhost` 卡片�
 | --- | --- | --- |
 | `IRIS_BOXES__SOCKET_PATH` | 套接字路径（`~` 展开） | `~/.agents/boxes.sock` |
 | `IRIS_BOXES__SOCKET_DIR` | 非空时只替换套接字所在目录、保留原文件名 | 空 |
-| `IRIS_BOXES__PODMAN_SOCKET` | Podman 的 Docker 兼容 API 地址（只接受 `unix://...` 或绝对路径，不能含空白或控制字符） | `unix://$XDG_RUNTIME_DIR/podman/podman.sock`，否则 `unix:///run/user/<uid>/podman/podman.sock` |
-| `IRIS_BOXES__PODMAN_TIMEOUT_SECS` | bollard 请求（含连接）超时，秒；0 表示不限 | `0` |
+| `IRIS_BOXES__ENGINE` | 容器引擎种类：`auto`（按引擎 `/version` 组件名探测，Podman 报 `Podman Engine`）、`podman`、`docker`；显式值与探测结果不一致时启动报错 | `auto` |
+| `IRIS_BOXES__ENGINE_ENDPOINT` | 容器引擎端点：`unix://...` 或绝对路径（Podman / Docker 套接字，irisOS 原生为 rootless podman）、`npipe://...`（Windows 命名管道）、`ssh://[user@]host[:port]`（远端 Docker 引擎，需 `ssh-engine` 特性）；不能含空白或控制字符，明文 `tcp://` 拒绝 | `unix://$XDG_RUNTIME_DIR/podman/podman.sock`，否则 `unix:///run/user/<uid>/podman/podman.sock` |
+| `IRIS_BOXES__ENGINE_TIMEOUT_SECS` | bollard 请求（含连接）超时，秒；0 表示不限 | `0` |
 | `IRIS_BOXES__IMAGE` | 租户容器镜像（非空且不能含空白/控制字符）；crate 默认 `docker.io/library/debian:12-slim`，`iris-boxes.service` 默认 `quay.io/fedora/fedora-minimal:42` | `docker.io/library/debian:12-slim` |
 | `IRIS_BOXES__IMAGE_ARCHIVE` | 本地 docker-archive 镜像归档路径；镜像不在本地时先导入，不访问网络 | 空（`iris-boxes.service` 默认 `/usr/share/iris/boxes/sandbox-image.tar`） |
 | `IRIS_BOXES__ALLOW_IMAGE_PULL` | 本地缺镜像时是否自动拉取 | `false` |
@@ -223,8 +224,13 @@ infer 默认只提供本机 Unix 域套接字入口（`http://localhost` 卡片�
 | `IRIS_BOXES__HTTP__LISTEN` | 对外 HTTP（回环 TCP）监听地址（如 `127.0.0.1:4723`）；空不开。供 `iris-app` 的沙盒面板直连 | 空 |
 | `IRIS_BOXES__HTTP__TENANT` | 对外 HTTP 端点服务的固定租户 id；开了 `HTTP__LISTEN` 时必须配置 | 空 |
 | `IRIS_BOXES__HTTP__TOKEN_FILE` | 对外 HTTP 端点 Bearer 凭据文件（0600/0400 普通文件）；开了 `HTTP__LISTEN` 时必须配置 | 空 |
+| `IRIS_BOXES__UPSTREAM__URL` | 上游 boxes MCP 端点（`http://.../tenants/<tenant>/mcp`）。配置后进入转发模式：不连容器引擎、不做启动对账与空闲回收，把 `tools/list` 与 `tools/call` 转给上游 boxes | 空 |
+| `IRIS_BOXES__UPSTREAM__TOKEN_FILE` | 上游端点 Bearer 凭据文件（0600/0400 普通文件）；配置 `UPSTREAM__URL` 时必须可读 | 空 |
+| `IRIS_BOXES__UPSTREAM__TENANT` | 上游端点上的租户 id；转发模式只服务这个租户（其他租户请求返回 403），与 `HTTP__TENANT` 同设时必须一致 | 空 |
 
 对外 HTTP 端点不走 `SO_PEERCRED`：它只服务 `HTTP__TENANT` 这一个固定租户，每个请求都要求 `Authorization: Bearer <凭据>`；UDS 端点仍按 `TENANTS` 的 uid 规则校验租户。
+
+Docker 引擎不支持的 Podman 专属参数（`userns_mode=keep-id`、挂载 SELinux `:Z`）在 `IRIS_BOXES__ENGINE=docker`（或探测到 Docker）时自动省掉；其余安全限制不变。
 
 `IRIS_BOXES__TENANTS` 的租户 id 按 `crates/boxes` 的规则校验：非空、最长 64 个字符（与
 `crates/boxes/src/tenant.rs` 的 `MAX_TENANT_LEN` 一致）、首字符是 ASCII 字母或数字、
@@ -261,7 +267,7 @@ infer 默认只提供本机 Unix 域套接字入口（`http://localhost` 卡片�
 | `/etc/profile.d/60-iris-irish.sh` | `[irish]` | 登录 shell / `irish` |
 
 - 单元的 `Environment=` 保留模块默认值；有 `irisos.toml` 时由 `10-config.conf`
-  覆盖。`IRIS_BOXES__TENANTS` 的 `uids` 与 `boxes.podman_socket` 的 `${primary_uid}`
+  覆盖。`IRIS_BOXES__TENANTS` 的 `uids` 与 `boxes.engine_endpoint` 的 `${primary_uid}`
   按本机实际 uid 渲染；`uids` 可写数字（必须是 u32 范围内的非负整数）或符号
   `"root"` / `"primary"` / `"breakglass"` / `"infer"`。
 - 渲染器在校验阶段拒绝：非法租户 id（规则同 boxes，含 64 字符上限）、负数/超 u32 的 uid、命名 provider

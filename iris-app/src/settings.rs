@@ -1,8 +1,9 @@
 //! 应用设置（不含任何密钥）：保存到用户配置目录的 `settings.json`。
 //!
-//! 设置分三部分：后端配置（本地 WSL2 或远端 irisOS 对外 HTTP）、模型提供方的
-//! 非敏感字段（模型名/地址；密钥只以 write-only 形式送入后端，不写盘），以及
-//! 界面偏好。token 文件路径只是路径，不是秘密；密钥与 token 的值不进本文件。
+//! 设置分四部分：主后端配置（本地 WSL2 或远端 irisOS 对外 HTTP）、boxes 沙盒
+//! 后端（podman / docker / wsl2 / SSH / 另一个 boxes MCP 服务，分别配置）、模型
+//! 提供方的非敏感字段（模型名/地址；密钥只以 write-only 形式送入后端，不写盘），
+//! 以及界面偏好。token 文件路径只是路径，不是秘密；密钥与 token 的值不进本文件。
 
 use std::path::{Path, PathBuf};
 
@@ -78,6 +79,49 @@ impl Profile {
     }
 }
 
+/// boxes 沙盒后端：五种任选一，各自独立配置。
+///
+/// 前四种把选项交给主后端的 stack（本地 WSL2 发行版里的 `boxes` 进程）：
+/// `podman` / `docker` / `ssh` 决定引擎种类与端点，`wsl2` 决定在哪台发行版里跑；
+/// `mcp_http` 则直接指向另一个 boxes 的 MCP HTTP 服务（不经本地 stack 的 boxes）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BoxesBackend {
+    /// podman（irisOS 原生）：跟主后端（WSL2 发行版里的 rootless podman 或远端
+    /// irisOS 的原生 boxes）。
+    Podman,
+    /// docker：把 Docker 引擎地址交给本地 WSL2 stack 的 boxes 进程。
+    Docker {
+        /// 引擎端点：`unix:///var/run/docker.sock`、`npipe:////./pipe/docker_engine` 等。
+        endpoint: String,
+    },
+    /// wsl2（最新 AlmaLinux + podman）：在 WSL2 发行版里跑 boxes。
+    Wsl2 {
+        /// 跑 boxes 的 WSL2 发行版名（与主后端同发行版时直接复用）。
+        distro: String,
+    },
+    /// SSH：把 `ssh://user@host[:port]` 引擎端点交给本地 WSL2 stack 的 boxes 进程。
+    Ssh {
+        /// 引擎端点（`ssh://user@host[:port]`）。
+        endpoint: String,
+    },
+    /// 另一个 boxes 的 MCP HTTP 服务（直接连 URL + Bearer 凭据）。
+    McpHttp {
+        /// boxes MCP 端点（`http://.../tenants/<tenant>/mcp`）。
+        url: String,
+        /// 端点 Bearer 凭据文件路径（本地）。
+        token_file: String,
+        /// 端点上的租户 id。
+        tenant: String,
+    },
+}
+
+impl Default for BoxesBackend {
+    fn default() -> Self {
+        Self::Podman
+    }
+}
+
 /// 界面主题选择。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -97,6 +141,8 @@ pub enum ThemeChoice {
 pub struct Settings {
     /// 后端配置。
     pub profile: Profile,
+    /// boxes 沙盒后端配置。
+    pub boxes: BoxesBackend,
     /// infer 的模型提供方（非敏感部分）。
     pub provider: ProviderConfig,
     /// 主题。
@@ -111,6 +157,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             profile: Profile::local_default(),
+            boxes: BoxesBackend::default(),
             provider: ProviderConfig::default(),
             theme: ThemeChoice::System,
             last_agent: None,
@@ -210,6 +257,7 @@ mod tests {
     #[test]
     fn 默认设置不包含任何密钥字段() {
         let settings = Settings::default();
+        assert_eq!(settings.boxes, BoxesBackend::Podman);
         assert!(matches!(
             settings.profile,
             Profile::LocalWsl { ref distro, ref tenant } if distro == "iris-app" && tenant == "iris"
@@ -251,6 +299,49 @@ mod tests {
         std::fs::write(store.path(), "not json").unwrap();
         assert_eq!(store.load(), Settings::default());
         assert_eq!(std::fs::read_to_string(store.path()).unwrap(), "not json");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 五种_boxes_后端都能往返且不含密钥值() {
+        let dir = temp_dir("boxes-backend");
+        let store = SettingsStore::new(dir.join("settings.json"));
+        let backends = [
+            BoxesBackend::Podman,
+            BoxesBackend::Docker {
+                endpoint: "unix:///var/run/docker.sock".to_string(),
+            },
+            BoxesBackend::Wsl2 {
+                distro: "iris-boxes".to_string(),
+            },
+            BoxesBackend::Ssh {
+                endpoint: "ssh://ops@build-1:2222".to_string(),
+            },
+            BoxesBackend::McpHttp {
+                url: "http://host:4723/tenants/iris/mcp".to_string(),
+                token_file: "/home/me/boxes.token".to_string(),
+                tenant: "iris".to_string(),
+            },
+        ];
+        for boxes in backends {
+            let settings = Settings {
+                boxes: boxes.clone(),
+                ..Settings::default()
+            };
+            store.save(&settings).unwrap();
+            let loaded = store.load();
+            assert_eq!(loaded.boxes, boxes);
+            let text = std::fs::read_to_string(store.path()).unwrap();
+            assert!(
+                !text.contains("api_key"),
+                "设置文件不应包含密钥字段：{text}"
+            );
+        }
+        // 旧设置（没有 boxes 字段）仍能读，boxes 用默认的 podman。
+        std::fs::write(store.path(), r#"{"theme":"dark"}"#).unwrap();
+        let loaded = store.load();
+        assert_eq!(loaded.boxes, BoxesBackend::Podman);
+        assert_eq!(loaded.theme, ThemeChoice::Dark);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

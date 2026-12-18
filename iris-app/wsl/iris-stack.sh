@@ -8,10 +8,12 @@
 #   khala（UDS 读/写 + 对外 HTTP 读/写 + Bearer）
 #
 # 用法：
-#   iris-stack configure   # 从 stdin 读 JSON {provider:{model,base_url}, api_key?, tenant}
+#   iris-stack configure   # 从 stdin 读 JSON {provider:{model,base_url}, api_key?, tenant,
+#                          #    boxes?:{engine?,endpoint?}}
 #   iris-stack render-env  # 只生成 env 与凭据（不启动），用于验收与调试
 #   iris-stack up          # 配置→拉起→等健康
 #   iris-stack down        # 停掉全部后端进程
+#   iris-stack up-boxes    # 只启动 podman（需要时）+ boxes（供 boxes 后端选 WSL2）
 #   iris-stack status      # 列出各服务进程状态
 #   iris-stack connection  # 输出连接信息 JSON（含 token，给 Windows 应用读）
 #   iris-stack logs [name] # 看日志（infer/boxes/khala/podman）
@@ -50,11 +52,13 @@ ensure_token() { # name file
     fi
 }
 
-# 从 config.json 读 MODEL / BASE_URL / TENANT。
+# 从 config.json 读 MODEL / BASE_URL / TENANT / BOXES_ENGINE / BOXES_ENGINE_ENDPOINT。
 load_config() {
     MODEL=""
     BASE_URL=""
     TENANT="iris"
+    BOXES_ENGINE="auto"
+    BOXES_ENGINE_ENDPOINT=""
     local config="$STATE_DIR/config.json"
     if [ -f "$config" ]; then
         local values=()
@@ -66,16 +70,43 @@ try:
 except Exception:
     cfg = {}
 provider = cfg.get('provider') or {}
+boxes = cfg.get('boxes') or {}
 print(provider.get('model') or '')
 print(provider.get('base_url') or '')
 print(cfg.get('tenant') or 'iris')
+print(boxes.get('engine') or 'auto')
+print(boxes.get('endpoint') or '')
 PY
         )
         MODEL="${values[0]:-}"
         BASE_URL="${values[1]:-}"
         TENANT="${values[2]:-iris}"
+        BOXES_ENGINE="${values[3]:-auto}"
+        BOXES_ENGINE_ENDPOINT="${values[4]:-}"
     fi
     if [ -z "$TENANT" ]; then TENANT="iris"; fi
+    if [ -z "$BOXES_ENGINE" ]; then BOXES_ENGINE="auto"; fi
+}
+
+# 本地默认引擎端点：发行版里的 rootless podman.socket。
+local_engine_endpoint() {
+    printf 'unix://%s' "$PODMAN_SOCK"
+}
+
+# boxes 的引擎端点：配置了就用配置的（docker / ssh / 其他），否则用本地 podman。
+boxes_engine_endpoint() {
+    if [ -n "$BOXES_ENGINE_ENDPOINT" ]; then
+        printf '%s' "$BOXES_ENGINE_ENDPOINT"
+    else
+        local_engine_endpoint
+    fi
+}
+
+# 是否需要拉起发行版里的 podman.socket 服务：只在使用本地 podman 端点时需要。
+uses_local_podman() {
+    local endpoint
+    endpoint="$(boxes_engine_endpoint)"
+    [ "$endpoint" = "$(local_engine_endpoint)" ]
 }
 
 env_line() { # file key value
@@ -125,7 +156,8 @@ render_env() {
     file="$env_dir/boxes.env.tmp"
     : > "$file"
     env_line "$file" IRIS_BOXES__SOCKET_PATH "$STATE_DIR/boxes.sock"
-    env_line "$file" IRIS_BOXES__PODMAN_SOCKET "unix://$PODMAN_SOCK"
+    env_line "$file" IRIS_BOXES__ENGINE "$BOXES_ENGINE"
+    env_line "$file" IRIS_BOXES__ENGINE_ENDPOINT "$(boxes_engine_endpoint)"
     env_line "$file" IRIS_BOXES__IMAGE_ARCHIVE "$SANDBOX_ARCHIVE"
     env_line "$file" IRIS_BOXES__WORKSPACE_ROOT "$STATE_DIR/workspaces"
     env_line "$file" IRIS_BOXES__HTTP__LISTEN "127.0.0.1:$BOXES_PORT"
@@ -165,6 +197,12 @@ provider = payload.get('provider') or {}
 model = str(provider.get('model') or '').strip()
 base_url = str(provider.get('base_url') or '').strip()
 tenant = str(payload.get('tenant') or 'iris').strip() or 'iris'
+boxes_in = payload.get('boxes') or {}
+if not isinstance(boxes_in, dict):
+    print('iris-stack: boxes 必须是 JSON 对象', file=sys.stderr)
+    sys.exit(1)
+boxes_engine = str(boxes_in.get('engine') or 'auto').strip() or 'auto'
+boxes_endpoint = str(boxes_in.get('endpoint') or '').strip()
 config_path = os.path.join(state, 'config.json')
 old = {}
 if os.path.exists(config_path):
@@ -174,12 +212,19 @@ if os.path.exists(config_path):
     except Exception:
         old = {}
 old_provider = old.get('provider') or {}
+old_boxes = old.get('boxes') or {}
 changed = (
     old_provider.get('model') != model
     or old_provider.get('base_url') != base_url
     or old.get('tenant') != tenant
+    or old_boxes.get('engine', 'auto') != boxes_engine
+    or old_boxes.get('endpoint', '') != boxes_endpoint
 )
-new = {'provider': {'model': model, 'base_url': base_url}, 'tenant': tenant}
+new = {
+    'provider': {'model': model, 'base_url': base_url},
+    'tenant': tenant,
+    'boxes': {'engine': boxes_engine, 'endpoint': boxes_endpoint},
+}
 temp = config_path + '.tmp'
 with open(temp, 'w', encoding='utf-8') as handle:
     json.dump(new, handle, ensure_ascii=False, indent=2)
@@ -326,7 +371,13 @@ cmd_up() {
         stop_all
         rm -f "$STATE_DIR/restart.needed"
     fi
-    start_podman
+    # 只在用本地 rootless podman 端点时拉起发行版里的 podman.socket 服务；
+    # 引擎端点是 Docker（unix:// 其他路径）或 SSH（ssh://...）时由远端提供。
+    if uses_local_podman; then
+        start_podman
+    else
+        log "boxes 引擎端点为 $(boxes_engine_endpoint)（engine=$BOXES_ENGINE），不启动本地 podman"
+    fi
     start_service infer infer
     start_service boxes boxes
     start_service khala khala
@@ -340,6 +391,24 @@ cmd_up() {
 cmd_down() {
     stop_all
     echo "后端已停止"
+}
+
+# 只把发行版里的 boxes 拉起（不要求模型、不动 infer/khala）。
+cmd_up_boxes() {
+    ensure_dirs
+    load_config
+    ensure_token boxes "$STATE_DIR/boxes.token"
+    mkdir -p "$STATE_DIR/workspaces" "$STATE_DIR/khala" "$STATE_DIR/khala-nodes"
+    chmod 700 "$STATE_DIR/workspaces" "$STATE_DIR/khala" "$STATE_DIR/khala-nodes"
+    render_env
+    if uses_local_podman; then
+        start_podman
+    else
+        log "boxes 引擎端点为 $(boxes_engine_endpoint)（engine=$BOXES_ENGINE），不启动本地 podman"
+    fi
+    start_service boxes boxes
+    wait_port boxes "$BOXES_PORT"
+    echo "boxes 已启动：127.0.0.1:$BOXES_PORT 租户=$TENANT"
 }
 
 cmd_status() {
@@ -407,7 +476,7 @@ cmd_logs() {
 
 usage() {
     cat >&2 <<'EOF'
-用法：iris-stack <configure|render-env|up|down|status|connection|logs [name]>
+用法：iris-stack <configure|render-env|up|up-boxes|down|status|connection|logs [name]>
 EOF
 }
 
@@ -415,6 +484,7 @@ case "${1:-}" in
     configure) shift; cmd_configure "$@" ;;
     render-env) shift; cmd_render_env "$@" ;;
     up) shift; cmd_up "$@" ;;
+    up-boxes) shift; cmd_up_boxes "$@" ;;
     down) shift; cmd_down "$@" ;;
     status) shift; cmd_status "$@" ;;
     connection) shift; cmd_connection "$@" ;;

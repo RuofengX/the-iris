@@ -180,8 +180,9 @@ def _clean_mcp_list(items, path):
 BOXES_KEYS = {
     "socket_path": "SOCKET_PATH",
     "socket_dir": "SOCKET_DIR",
-    "podman_socket": "PODMAN_SOCKET",
-    "podman_timeout_secs": "PODMAN_TIMEOUT_SECS",
+    "engine": "ENGINE",
+    "engine_endpoint": "ENGINE_ENDPOINT",
+    "engine_timeout_secs": "ENGINE_TIMEOUT_SECS",
     "image": "IMAGE",
     "image_archive": "IMAGE_ARCHIVE",
     "allow_image_pull": "ALLOW_IMAGE_PULL",
@@ -394,7 +395,7 @@ def render_env(data, uid_map, primary_user):
     for key, env_key in BOXES_KEYS.items():
         if key in boxes:
             value = boxes[key]
-            if key == "podman_socket" and isinstance(value, str):
+            if key == "engine_endpoint" and isinstance(value, str):
                 value = value.replace("${primary_uid}", str(uid_map["primary"]))
             envs["boxes"][f"IRIS_BOXES__{env_key}"] = value
     if "shell" in boxes:

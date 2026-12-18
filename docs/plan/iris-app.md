@@ -7,8 +7,8 @@
 
 Windows 10 及以上的一台桌面智能体：一个基于 GPUI Kit 1.0 的本地桌面应用，
 把 infer（A2A 推理）、boxes（rootless Podman 沙盒）与 khala（图推理框架）集成在
-同一个界面里；默认自包含在自管理的 WSL2 发行版里（同一套 Linux 二进制、rootless
-Podman、内置沙箱镜像），也能连远端 irisOS 的对外 HTTP 入口；模型密钥只写进发行版
+同一个界面里；默认自包含在自管理的 WSL2 发行版里（最新 AlmaLinux 10 minimal + podman、
+同一套 Linux 二进制、内置沙箱镜像），也能连远端 irisOS 的对外 HTTP 入口；模型密钥只写进发行版
 内的 0600 文件，token 只在内存与 0600 文件里，入口全部是回环 TCP + Bearer；没有
 人为的步数、回合或 token 上限，只有取消。
 
@@ -55,7 +55,7 @@ Podman、内置沙箱镜像），也能连远端 irisOS 的对外 HTTP 入口；
   （`KhalaOp` 工具名 + 参数表，不再为每个操作写枚举与 match）。
 - 可注入 `CommandRunner` 的 WSL2 控制层，使 `wsl.exe` 交互可在非 Windows 上单测。
 
-已有：上述全部已实现并通过编译；20 项库测试覆盖设置往返与坏文件回退、连接 wire
+已有：上述全部已实现并通过编译；24 项库测试覆盖设置往返与坏文件回退、连接 wire
 解析与 token 脱敏、远端 token 文件强制、WSL 命令序列/导入/密钥只走 stdin、
 会话存储、卡片 id 与 khala 工具参数映射、图模型解析、状态标签与流式增量规则；
 `tests/ui.rs` 的 1 项 GPUI Kit 无头界面测试打开应用壳并点导航依次切完五个视图。
@@ -67,13 +67,16 @@ GPUI Kit 官方技能存在 `.agents/skills/gpui-kit` 与 `gpui-kit-design-guide
   没有 Windows 与 WSL2）。
 - 更多 `#[gpui_kit::test]` 界面回归用例（输入提交、列表点击、表单同步等）：
   已有导航切页用例，其余待补。
-- 后续需求（调研线程计划，未在本轮实现）：多后端（SSH / docker.socket）、
-  内置浏览器 + CDP 自动化 + 民警数字证书桥、A2A 卡片看板与分布式浏览器调用、
-  跨平台无外部依赖嵌入式数据库（先继续用 `rig-memory` 的 `DirStore`）。
+- 已实现 boxes 多后端（见下文第 3 节）：`boxes` 支持 podman / docker / SSH 引擎与
+  「上游 boxes MCP 转发」，`iris-app` 设置分别配置 podman（irisOS 原生）、docker、
+  wsl2（最新 AlmaLinux + podman）、SSH、另一个 boxes MCP HTTP 服务五种后端。
+- 后续需求（调研线程计划，未在本轮实现）：内置浏览器 + CDP 自动化 + 民警数字
+  证书桥、A2A 卡片看板与分布式浏览器调用、跨平台无外部依赖嵌入式数据库（先继续
+  用 `rig-memory` 的 `DirStore`）。
 - 代码签名、安装器与自动更新；Windows 图标资源。
 - 列表较长时的虚拟化（当前用普通滚动列表；数据量小不影响，但不是终态性能）。
 
-验收：`cargo test --manifest-path iris-app/Cargo.toml`（20 库 + 1 界面）+ 编译
+验收：`cargo test --manifest-path iris-app/Cargo.toml`（24 库 + 1 界面）+ 编译
 `cargo check --lib --bins`；Windows 上 `scripts/build-windows.ps1` 产出 exe；
 真机验收首次导入、连接、对话流与取消、卡片 CRUD、图操作、沙盒读写/shell。
 
@@ -115,15 +118,26 @@ khala 的 TCP 读写端点（Bearer 401/读/写分离/tool 调用）与 boxes �
 
 终态：
 
-- `Containerfile` 产自包含 rootfs（fedora-minimal 固定 digest + podman + Python3 +
-  infer/boxes/khala + 内置沙箱镜像归档），用户 `iris`（uid 1000）带 subuid/subgid。
+- `Containerfile` 产自包含 rootfs（最新 AlmaLinux 10 minimal 固定 digest + podman
+  + Python3 + diffutils/iproute + infer/boxes/khala + 内置沙箱镜像归档），用户 `iris`
+  （uid 1000）带 subuid/subgid。
 - `iris-stack.sh` 管理配置、token、env 渲染与进程（podman system service、infer、
   boxes、khala），配置变化标 `restart.needed` 并在下次 `up` 重启；`connection` 输出
-  连接 JSON；`logs` 看日志。
+  连接 JSON；`logs` 看日志。`up-boxes` 只拉起 boxes（给 boxes 后端选 wsl2 但主后端
+  不是同发行版时用），不要求模型配置。
+- boxes 多后端：`boxes` 的 `IRIS_BOXES__ENGINE`（auto/podman/docker）与
+  `IRIS_BOXES__ENGINE_ENDPOINT`（unix/npipe/ssh）支持 Podman（irisOS 原生）、Docker
+  引擎与 SSH 远端引擎；`IRIS_BOXES__UPSTREAM__URL/TOKEN_FILE/TENANT` 进入上游 boxes
+  MCP 转发模式（只服务上游那个租户，工具错误与取消透传）。`iris-stack configure`
+  接受 `boxes: {engine, endpoint}` 并渲染到 `boxes.env`；非本地 podman 端点时不启动
+  发行版里的 `podman system service`。
+- `iris-app` 设置「沙盒后端（boxes）」分别配置五种后端：podman（irisOS 原生）、docker、
+  wsl2（最新 AlmaLinux + podman）、SSH、另一个 boxes MCP HTTP 服务（URL + token 文件
+  + 租户，直接覆盖 boxes 端点与 `iris.mcp` 里的 boxes）。
 - `scripts/build-wsl-rootfs.sh` 在 Linux nix devShell 里构建后端二进制、导出沙箱
   镜像归档、`podman build` 并 `podman export` 出 `iris-wsl-rootfs.tar`。
 
-已有：脚本、Containerfile、构建脚本与 6 项 Python 测试（本地跑 `configure` /
+已有：脚本、Containerfile、构建脚本与 7 项 Python 测试（本地跑 `configure` /
 `render-env` / `connection`、权限位、API key 不入配置/env、无模型 `up` 报错、
 坏 JSON 拒绝、静态检查 Containerfile 与构建脚本）全部通过；`bash -n` 通过。
 
@@ -159,7 +173,7 @@ HTTP）。
 - Windows 10 2004+，已启用 WSL2；Rust 稳定版 1.100+（MSVC）与 VS 2022 Build Tools
   （Desktop development with C++）；CMake。
 - 构建 WSL rootfs：Linux nix devShell（root 工作区已有 rustc/cargo/gcc/python3）、
-  `podman`（或 `skopeo` 导出沙箱镜像）与网络（拉 fedora-minimal 包）。
+  `podman`（或 `skopeo` 导出沙箱镜像）与网络（拉 AlmaLinux 包）。
 - 真实模型 API key（写在文件里，不入库）用于真实推理验收。
 
 ### 顺序（按依赖，不稀释）

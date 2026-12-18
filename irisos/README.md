@@ -393,8 +393,8 @@ sudo systemctl restart iris-infer.service
 ### `boxes`
 
 - CLI：`boxes serve` 常驻，在 UDS 上提供按租户路径 `/tenants/<tenant>/mcp` 的 Streamable HTTP MCP。
-- 配置变量：`IRIS_BOXES__SOCKET_PATH`、`SOCKET_DIR`、`PODMAN_SOCKET`、`IMAGE`、`IMAGE_ARCHIVE`、`SHELL__DEFAULT_TIMEOUT_SECS`、`TENANTS` 等；容器不设资源配额。`TENANTS` 是 JSON（`{"iris":{"uids":[1000,999]}}`），有 `irisos.toml` 时由渲染器写进 `10-config.conf`，无配置时 provision 兜底写 `10-tenants.conf`；省略 `[boxes.tenants]` 时渲染器注入默认租户 `{<primary_user>:{"uids":[primary,infer]}}`（boxes 自身默认 `{}`），显式写空表则渲染成 `{}`。
-- 套接字权限固定 `0660`；跨 UID 配 `IRIS_BOXES__SOCKET_DIR=/run/iris/sockets`（文件名仍取 `SOCKET_PATH` 的文件名）；`PODMAN_SOCKET` 缺省由 `XDG_RUNTIME_DIR`/uid 推导。
+- 配置变量：`IRIS_BOXES__SOCKET_PATH`、`SOCKET_DIR`、`ENGINE`、`ENGINE_ENDPOINT`、`IMAGE`、`IMAGE_ARCHIVE`、`SHELL__DEFAULT_TIMEOUT_SECS`、`TENANTS` 等；容器不设资源配额。`TENANTS` 是 JSON（`{"iris":{"uids":[1000,999]}}`），有 `irisos.toml` 时由渲染器写进 `10-config.conf`，无配置时 provision 兜底写 `10-tenants.conf`；省略 `[boxes.tenants]` 时渲染器注入默认租户 `{<primary_user>:{"uids":[primary,infer]}}`（boxes 自身默认 `{}`），显式写空表则渲染成 `{}`。
+- 套接字权限固定 `0660`；跨 UID 配 `IRIS_BOXES__SOCKET_DIR=/run/iris/sockets`（文件名仍取 `SOCKET_PATH` 的文件名）；`ENGINE_ENDPOINT` 缺省由 `XDG_RUNTIME_DIR`/uid 推导（`ENGINE_ENDPOINT` 也支持 `npipe://` 与 `ssh://`，见 `crates/boxes/README.md`）。
 - 租户授权：`boxes serve` 按连接方的 `SO_PEERCRED` uid 判定能不能访问 URL 路径里的租户，默认只允许运行它的 `iris` 用户；系统级 `infer`（`iris-infer` uid）要访问 `/tenants/iris/mcp`，要把 `iris-infer` 的 uid 写进 `IRIS_BOXES__TENANTS`（列表非空时完全按列表校验，`iris` 自己要显式写上）。
 - 依赖用户级 rootless `podman.socket`（`$XDG_RUNTIME_DIR/podman/podman.sock`）；`iris-boxes.service` 用 `Wants=podman.socket`、`After=podman.socket` 声明依赖（没有单独 drop-in），provisioning 另外 `systemctl --user enable --now podman.socket`。
 - 需要 user namespace、`newuidmap/newgidmap` 与 subuid/subgid；不要给它加会阻断 rootless Podman 的加固（`NoNewPrivileges=yes`、严格 `ProtectSystem=` 等）。

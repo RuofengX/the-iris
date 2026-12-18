@@ -21,8 +21,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use boxes::backend::ContainerBackend;
-use boxes::backend::podman::PodmanBackend;
-use boxes::config::{Config, default_podman_socket};
+use boxes::backend::engine::EngineBackend;
+use boxes::config::{Config, default_engine_endpoint};
 use boxes::fs::{ReadArgs, ReadEncoding, WriteArgs, WriteEncoding};
 use boxes::service::Service;
 use boxes::shell::{ShellAction, ShellArgs, ShellMode};
@@ -61,12 +61,12 @@ async fn 真实_podman_的_shell_与文件读写() {
 
     let dir = TempWorkspace::new("e2e");
     let socket = std::env::var("IRIS_BOXES_TEST_PODMAN_SOCKET")
-        .or_else(|_| std::env::var("IRIS_BOXES__PODMAN_SOCKET"))
-        .unwrap_or_else(|_| default_podman_socket());
+        .or_else(|_| std::env::var("IRIS_BOXES__ENGINE_ENDPOINT"))
+        .unwrap_or_else(|_| default_engine_endpoint());
     let image = std::env::var("IRIS_BOXES_TEST_IMAGE").unwrap_or_else(|_| Config::default().image);
     let allow_image_pull = std::env::var("IRIS_BOXES_TEST_ALLOW_PULL").ok().as_deref() == Some("1");
     let config = Config {
-        podman_socket: socket,
+        engine_endpoint: socket,
         image,
         allow_image_pull,
         workspace_root: dir.0.join("workspaces").to_string_lossy().into_owned(),
@@ -76,14 +76,19 @@ async fn 真实_podman_的_shell_与文件读写() {
         selinux_relabel: true,
         ..Config::default()
     };
-    let backend: Arc<dyn ContainerBackend> =
-        match PodmanBackend::connect(&config.podman_socket, config.podman_timeout_secs).await {
-            Ok(backend) => Arc::new(backend),
-            Err(error) => panic!(
-                "真实 Podman 测试需要可连接的 rootless Podman 套接字（{}）：{error}",
-                config.podman_socket
-            ),
-        };
+    let backend: Arc<dyn ContainerBackend> = match EngineBackend::connect(
+        config.engine_endpoint(),
+        config.engine_timeout_secs,
+        config.engine_choice().unwrap(),
+    )
+    .await
+    {
+        Ok(backend) => Arc::new(backend),
+        Err(error) => panic!(
+            "真实引擎测试需要可连接的容器引擎（{}）：{error}",
+            config.engine_endpoint
+        ),
+    };
     let service = Service::new(config, backend.clone()).expect("构造 boxes 服务失败");
     let tenant = format!("podman-test-{}", std::process::id());
     let state = service.ensure_ready(&tenant).await.unwrap_or_else(|error| {

@@ -24,29 +24,35 @@ infer、boxes 与 khala。本文说明首次启动、各视图用法、本地 WS
 
 ## 2. 设置
 
-「设置」页分五块：
+「设置」页分六块：
 
 1. **连接方式**：本地 WSL2 后端（默认）或远端 irisOS。
 2. **外观**：跟随系统 / 亮色 / 暗色，切换即时生效并写入设置。
-3. **本地 WSL2 后端**（仅本地模式）：
+3. **沙盒后端（boxes）**：五种任选一，字段分别保存：
+   - `podman（irisOS 原生）`：跟随主后端（WSL2 发行版里的 rootless podman / 远端 irisOS 原生 boxes），无需额外配置。
+   - `docker`：Docker 引擎端点（如 `unix:///var/run/docker.sock`、`npipe:////./pipe/docker_engine`），下发给本地 WSL2 stack 的 boxes；Docker 不支持的 `keep-id` 与 SELinux `:Z` 自动省掉。
+   - `wsl2（AlmaLinux + podman）`：WSL2 发行版名（默认 `iris-app`）；与主后端同发行版时复用，否则按需只拉起 boxes（`iris-stack up-boxes`）。
+   - `SSH`：`ssh://user@host[:port]`，下发给本地 WSL2 stack 的 boxes（远端跑 `docker dial-stdio`，引擎种类自动探测）。
+   - `另一个 boxes MCP HTTP 服务`：URL + token 文件 + 租户；直接连远端 boxes 的对外 HTTP 端点，`iris.mcp` 里的 boxes 也换成这个端点。
+4. **本地 WSL2 后端**（仅本地模式）：
    - WSL 发行版名：默认 `iris-app`。
    - boxes 租户 id：默认 `iris`；沙盒面板与 infer 自动注入共用。
    - 模型提供方：模型名与接口地址（OpenAI 兼容，接口地址填到 `/v1`）；
      **API key 是 write-only**：只通过 `wsl` 标准输入写进发行版内 0600 的
      `provider.key`，不写 Windows 设置、不进日志；留空就是保留已有密钥。
-4. **远端 irisOS**（仅远端模式）：
+5. **远端 irisOS**（仅远端模式）：
    - infer URL + token 文件
    - khala 读端点 URL + token 文件；khala 写端点 URL + token 文件（可空 = 只读）
    - boxes 端点 URL + token 文件 + 租户（可空 = 不接沙盒面板）
    - token 文件是本地路径（`~` 可展开）；**填了 URL 就必须给可读的 token 文件**，
      不会静默降级成匿名访问。
-5. **本机工具（工具管理）**：默认关闭。打开后，桌面端在随机端口上以 Bearer 鉴权的
+6. **本机工具（工具管理）**：默认关闭。打开后，桌面端在随机端口上以 Bearer 鉴权的
    MCP 端点（随机路径 + 随机令牌）暴露本机 `shell` 工具，并在聊天请求的
    `iris.mcp` 里连同 boxes 一起交给 infer，推理就能直接在本机执行命令。
    **高风险**：等价于把当前 Windows 账户交给模型；只在本地 WSL2 后端可用（远端模式
    没有反向隧道）。本地模式下桌面端还会通过 WSL 自动查出 Windows 宿主地址，
    把该地址写进给 infer 的 URL。
-6. **状态**：连接状态、健康点、数据目录、设置文件路径、版本号。
+7. **状态**：连接状态、健康点、数据目录、设置文件路径、版本号。
 
 「保存并连接」会写设置、应用主题，并把（如有）新 API key 交给后端；「停止本地
 后端」会停掉 WSL 里的四个进程；远端模式则是断开连接。

@@ -494,6 +494,14 @@ impl EndpointToken {
     pub fn matches_authorization(&self, header: Option<&str>) -> bool {
         header.is_some_and(|value| bearer_matches(Some(value), &self.token))
     }
+
+    /// 作为客户端发往对端时的 `Authorization` 头值（`Bearer <token>`）。
+    ///
+    /// 给转发型进程（例如 boxes 代理上游 boxes 端点）使用；token 本身只能
+    /// 经这个头送出，调用方不要把它写进日志或错误文本。
+    pub fn authorization(&self) -> String {
+        format!("Bearer {}", String::from_utf8_lossy(&self.token))
+    }
 }
 
 /// `Authorization` 头的值是否携带与 `token` 一致的 Bearer 凭据。

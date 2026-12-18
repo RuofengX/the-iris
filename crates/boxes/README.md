@@ -89,8 +89,9 @@ boxes）还要在 `IRIS_BOXES__TENANTS` 里写出对端 uid，否则连接会被
 | --- | --- | --- |
 | `IRIS_BOXES__SOCKET_PATH` | 套接字路径（`~` 展开） | `~/.agents/boxes.sock` |
 | `IRIS_BOXES__SOCKET_DIR` | 非空时只替换套接字目录、保留原文件名 | 空 |
-| `IRIS_BOXES__PODMAN_SOCKET` | Podman 的 Docker 兼容 API 地址（`unix://...` 或绝对路径） | 由 `XDG_RUNTIME_DIR` / uid 推导 |
-| `IRIS_BOXES__PODMAN_TIMEOUT_SECS` | bollard 请求（含连接）超时，秒；`0` 表示不限 | `0` |
+| `IRIS_BOXES__ENGINE` | 容器引擎种类：`auto`（按 `/version` 探测）、`podman`、`docker` | `auto` |
+| `IRIS_BOXES__ENGINE_ENDPOINT` | 引擎端点：`unix://...` 或绝对路径、`npipe://...`、`ssh://[user@]host[:port]` | 由 `XDG_RUNTIME_DIR` / uid 推导 |
+| `IRIS_BOXES__ENGINE_TIMEOUT_SECS` | bollard 请求（含连接）超时，秒；`0` 表示不限 | `0` |
 | `IRIS_BOXES__IMAGE` | 租户容器镜像 | `docker.io/library/debian:12-slim` |
 | `IRIS_BOXES__ALLOW_IMAGE_PULL` | 本地缺镜像时是否自动拉取 | `false` |
 | `IRIS_BOXES__IMAGE_ARCHIVE` | 自带镜像归档（docker-archive tar，如 `podman save` 产出）路径，`~` 展开；空表示不用归档 | 空 |
@@ -105,6 +106,9 @@ boxes）还要在 `IRIS_BOXES__TENANTS` 里写出对端 uid，否则连接会被
 | `IRIS_BOXES__HTTP__LISTEN` | 可选的对外 HTTP（回环 TCP）监听地址（如 `127.0.0.1:4723`）；空不开 | 空 |
 | `IRIS_BOXES__HTTP__TENANT` | 对外 HTTP 端点服务的固定租户 id；开了 `HTTP__LISTEN` 时必须配置 | 空 |
 | `IRIS_BOXES__HTTP__TOKEN_FILE` | 对外 HTTP 端点 Bearer 凭据文件（0600/0400 普通文件）；开了 `HTTP__LISTEN` 时必须配置 | 空 |
+| `IRIS_BOXES__UPSTREAM__URL` | 上游 boxes MCP 端点；配置后进入转发模式（不连引擎、只服务上游那个租户） | 空 |
+| `IRIS_BOXES__UPSTREAM__TOKEN_FILE` | 上游端点 Bearer 凭据文件（0600/0400 普通文件） | 空 |
+| `IRIS_BOXES__UPSTREAM__TENANT` | 上游端点上的租户 id；与 `HTTP__TENANT` 同设时必须一致 | 空 |
 
 对外 HTTP 端点（给 `iris-app` 的沙盒面板经 WSL2 本机端口转发访问）只服务配置的
 `HTTP__TENANT`，每个请求都要求 `Authorization: Bearer <凭据>`，不按 `SO_PEERCRED`
@@ -121,7 +125,8 @@ IRIS_BOXES__TENANTS='{"iris":{"uids":[1000,999]}}'
 其它变量举例：
 
 ```sh
-IRIS_BOXES__PODMAN_SOCKET=unix:///run/user/1000/podman/podman.sock \
+IRIS_BOXES__ENGINE=auto \
+IRIS_BOXES__ENGINE_ENDPOINT=unix:///run/user/1000/podman/podman.sock \
 IRIS_BOXES__IMAGE=docker.io/library/almalinux:10-minimal \
 IRIS_BOXES__NETWORK_MODE=none \
 IRIS_BOXES__SHELL__DEFAULT_TIMEOUT_SECS=300 \
@@ -158,8 +163,27 @@ boxes serve
 归档存在但导入失败（文件损坏、不是 tar、归档里没有目标镜像）直接报错，
 **不静默回退拉取**（即使 `allow_image_pull = true`）：配了归档就是明确要求
 不访问网络，导入失败应暴露出来。默认 `image_archive` 为空时行为与之前完全
-一致。导入请求的超时与取消沿用 `podman_timeout_secs` 的 client 超时与任务
+一致。导入请求的超时与取消沿用 `engine_timeout_secs` 的 client 超时与任务
 取消（与其它 Podman 请求一致）。
+
+## 多后端：容器引擎与上游 boxes
+
+容器引擎由 `IRIS_BOXES__ENGINE` 与 `IRIS_BOXES__ENGINE_ENDPOINT` 决定：
+
+- **podman（irisOS 原生）**：`ENGINE=auto`（或 `podman`）+ `unix://<rootless podman.sock>`；
+  容器规格用 `userns_mode=keep-id` 与 SELinux `:Z`。
+- **docker**：`ENGINE=docker`（或 `auto` 探测）+ `unix:///var/run/docker.sock`
+  （Linux / WSL2 / Docker Desktop 集成）或 `npipe:////./pipe/docker_engine`
+  （Windows 命名管道）。Docker 不支持 `keep-id` 与 `:Z`，`boxes` 自动省掉这两项；
+  若显式设的 `ENGINE` 与 `/version` 探测结果不一致，启动报错而不是带错语义跑。
+- **SSH**：`ENGINE_ENDPOINT=ssh://user@host[:port]`，经本机 `ssh` 连远端 Docker 引擎
+  （bollard 的 `ssh` 特性，对端跑 `docker dial-stdio`，需要远端有 `docker` 命令与
+  可访问的引擎套接字）。只支持 Unix 上的 `ssh-engine` 特性（默认开启）。
+- **另一个 boxes 的 MCP HTTP 服务**：`IRIS_BOXES__UPSTREAM__URL` + `TOKEN_FILE` +
+  `TENANT`。这是转发模式：本进程不连引擎、不做启动对账与空闲回收，只服务上游那个
+  租户，把 `tools/list` 与 `tools/call` 原样转发给上游 boxes（复用 `core::McpServer`），
+  工具错误与取消都透传。适合把多台机器串成一层代理，或让 irisOS / WSL2 里的 infer
+  只看到本机 boxes 入口。
 
 ## 容器规格与安全默认
 
@@ -342,11 +366,11 @@ shell 参数校验与前后台会话管理（mock exec 输出/输入/kill、超�
 请求按 SO_PEERCRED 校验 uid（默认只允许守护进程自身 uid、允许列表校验、无权请求
 返回 403）、超大请求体返回 413。
 
-真实 Podman 测试共三处（`crates/boxes/tests/podman.rs`、`backend/podman.rs` 与
+真实 Podman 测试共三处（`crates/boxes/tests/podman.rs`、`backend/engine.rs` 与
 `mcp.rs` 内的端到端测试），默认跳过（没设环境变量时直接返回 ok，`cargo test` 不会
 失败），统一由 `IRIS_BOXES_TEST_PODMAN=1` 门控，变量名统一为 `IRIS_BOXES_TEST_*`：
 `IRIS_BOXES_TEST_PODMAN`、`IRIS_BOXES_TEST_PODMAN_SOCKET`（也兼容
-`IRIS_BOXES__PODMAN_SOCKET`）、`IRIS_BOXES_TEST_IMAGE`、
+`IRIS_BOXES__ENGINE_ENDPOINT`）、`IRIS_BOXES_TEST_IMAGE`、
 `IRIS_BOXES_TEST_ALLOW_PULL`。需要本机 rootless Podman 套接字与本地镜像（默认不拉取）；
 先确保 `podman.socket` 可用并预载镜像，再运行：
 
