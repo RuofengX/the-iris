@@ -118,11 +118,14 @@ socket_dir = "/run/iris/sockets"
 socket_path = "~/.agents/boxes.sock"
 socket_dir = "/run/iris/sockets"
 # ${primary_uid} 在渲染时替换成主用户实际 uid。
-# ENGINE：auto / podman / docker（auto 按引擎 /version 的组件名探测）。
+# ENGINE：auto / podman / docker（套接字模式按引擎 /version 的组件名探测，
+# 命令行模式按命令名推断）。
 engine = "auto"
 # ENGINE_ENDPOINT 支持 unix://...（或绝对路径）、npipe://...（Windows 命名管道）、
 # ssh://[user@]host[:port]（远端 Docker 引擎）；明文 tcp:// 一律拒绝。
 # irisOS 原生（rootless podman）用 unix:///run/user/<uid>/podman/podman.sock。
+# 与 engine_cli 二选一：engine_cli 是命令行形式的引擎接线（如 "wsl -d iris-app -u iris podman"），
+# 由 boxes 调 CLI 驱动容器；两个都写会被 boxes 拒绝。
 engine_endpoint = "unix:///run/user/${primary_uid}/podman/podman.sock"
 engine_timeout_secs = 0
 image = "quay.io/fedora/fedora-minimal:42"

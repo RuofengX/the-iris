@@ -3,7 +3,9 @@
 //! - `boxes serve`：监听 Unix 域套接字，按租户管理沙盒容器，在
 //!   `/tenants/{tenant}/mcp` 上提供 Streamable HTTP MCP 工具。启动时对账孤儿容器，
 //!   后台定期回收空闲容器。容器引擎由 `IRIS_BOXES__ENGINE`（auto/podman/docker）
-//!   与 `IRIS_BOXES__ENGINE_ENDPOINT`（unix://、npipe://、ssh://）决定。
+//!   与两种接线之一决定：`IRIS_BOXES__ENGINE_ENDPOINT`（套接字：unix://、npipe://、
+//!   ssh://）或 `IRIS_BOXES__ENGINE_CLI`（命令行：podman、docker、
+//!   `wsl -d <发行版> -u iris podman`）。
 //! - 配置了 `IRIS_BOXES__UPSTREAM__*` 时进入转发模式：不连引擎，只服务上游那个
 //!   租户，把 MCP 工具调用转给上游 boxes。
 //!
@@ -14,7 +16,9 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use boxes::backend::cli::CliBackend;
 use boxes::backend::engine::EngineBackend;
+use boxes::backend::{ContainerBackend, EngineTarget};
 use boxes::config::Config;
 use boxes::daemon::{self, DaemonBackend};
 use boxes::service::Service;
@@ -89,20 +93,36 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     (DaemonBackend::upstream(Arc::new(server), url, tenant), None)
                 }
                 _ => {
-                    let engine = Arc::new(
-                        EngineBackend::connect(
-                            config.engine_endpoint(),
-                            config.engine_timeout_secs,
-                            config.engine_choice()?,
-                        )
-                        .await?,
-                    );
-                    eprintln!(
-                        "boxes 使用 {} 引擎：{}",
-                        engine.kind().label(),
-                        engine.endpoint()
-                    );
-                    let service = Arc::new(Service::new(config.clone(), engine)?);
+                    let choice = config.engine_choice()?;
+                    let backend: Arc<dyn ContainerBackend> = match config.engine_target()? {
+                        EngineTarget::Endpoint(_) => {
+                            let endpoint = config.engine_endpoint();
+                            let engine = EngineBackend::connect(
+                                &endpoint,
+                                config.engine_timeout_secs,
+                                choice,
+                            )
+                            .await?;
+                            eprintln!(
+                                "boxes 使用 {} 引擎：{}",
+                                engine.kind().label(),
+                                engine.endpoint()
+                            );
+                            Arc::new(engine)
+                        }
+                        EngineTarget::Cli(command) => {
+                            let cli =
+                                CliBackend::connect(command, config.engine_timeout_secs, choice)
+                                    .await?;
+                            eprintln!(
+                                "boxes 使用 {} CLI：{}",
+                                cli.kind().label(),
+                                cli.command_line()
+                            );
+                            Arc::new(cli)
+                        }
+                    };
+                    let service = Arc::new(Service::new(config.clone(), backend)?);
                     (DaemonBackend::local(Arc::clone(&service)), Some(service))
                 }
             };

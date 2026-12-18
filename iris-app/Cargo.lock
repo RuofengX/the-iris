@@ -4215,6 +4215,7 @@ dependencies = [
  "hex",
  "reqwest 0.13.5",
  "rmcp",
+ "rustix",
  "schemars",
  "serde",
  "serde_json",

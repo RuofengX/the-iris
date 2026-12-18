@@ -14,7 +14,8 @@ crates/
   skill/   技能库 MCP 服务端：聚合常见 skills 目录，底层 SQLite 索引；读/写/dangerous 三端点按配置绑定
   boxes/   rootless Podman 沙盒 MCP 服务（原 toolbox）
   e2e/     跨服务端到端测试：起真实 UDS/TCP 服务，推理模型用 rig 脚本化 mock
-iris-app/  Windows 10+ 桌面智能体（独立 Cargo 工作区，lib iris_app + bin iris-app）：GPUI Kit 1.0 界面，对话/智能体/图谱/沙盒/设置；本地 WSL2 后端或远端 irisOS 对外 HTTP；见 iris-app/README.md
+iris-app/  Windows 10+ 桌面智能体（独立 Cargo 工作区，lib iris_app + bin iris-app）：GPUI Kit 1.0 界面，对话/智能体/图谱/沙盒/设置；
+          infer/boxes/khala 走本机原生进程由应用拉起，boxes 引擎用套接字或命令行接线；见 iris-app/README.md
 ```
 
 - 各服务都依赖 `core`（公用配置解析、安全文件、MCP 客户端与模型构造）；提供本机 MCP
@@ -59,7 +60,8 @@ iris-app/  Windows 10+ 桌面智能体（独立 Cargo 工作区，lib iris_app +
 | `boxes` | `IRIS_BOXES__` | `IRIS_BOXES__SOCKET_PATH`、`IRIS_BOXES__TENANTS` |
 
 - Windows 桌面端 `iris-app` 的设置存在 `settings.json`（不含密钥），不是 `IRIS_*` 环境变量；
-  它管理的 WSL2 后端仍用同一套 `IRIS_*` 变量（由 `iris-stack render-env` 生成）。
+  它拉起的本机 infer/boxes/khala 仍用同一套 `IRIS_*` 变量（由 `iris-app/src/backend.rs` 组装后
+  传进子进程；boxes 引擎接线走 `IRIS_BOXES__ENGINE_ENDPOINT` 或 `IRIS_BOXES__ENGINE_CLI`）。
 - Windows 侧可选的回环 TCP 入口：khala 的 `IRIS_KHALA__HTTP__LISTEN` /
   `IRIS_KHALA__HTTP__WRITE_LISTEN` / `IRIS_KHALA__HTTP__READ_TOKEN_FILE`（写端点复用
   `IRIS_KHALA__WRITE_TOKEN_FILE`），boxes 的 `IRIS_BOXES__HTTP__LISTEN` /
@@ -107,8 +109,8 @@ cargo run -p boxes --bin boxes -- serve
 
 ## 文档
 
-- [`docs/guide/iris-app.md`](docs/guide/iris-app.md)：iris-app 用户指南（Windows 10+ 桌面智能体：设置、五个视图、本地 WSL2 / 远端模式、排错）。
-- [`iris-app/README.md`](iris-app/README.md)：iris-app 架构、目录、构建（Windows MSVC + 1.100 / WSL rootfs）、安全边界与测试。
+- [`docs/guide/iris-app.md`](docs/guide/iris-app.md)：iris-app 用户指南（Windows 10+ 桌面智能体：设置、五个视图、boxes 引擎接线、WSL2 工具、排错）。
+- [`iris-app/README.md`](iris-app/README.md)：iris-app 架构、目录、构建（Windows MSVC + 1.100，含三个原生后端）、安全边界与测试。
 - [`docs/plan/iris-app.md`](docs/plan/iris-app.md)：iris-app 终态目标、已有与还差的能力、直接构建它需要的东西。
 - [`.agents/skills/gpui-kit/SKILL.md`](.agents/skills/gpui-kit/SKILL.md) 与 [`.agents/skills/gpui-kit-design-guides/SKILL.md`](.agents/skills/gpui-kit-design-guides/SKILL.md)：GPUI Kit 官方技能（编码与设计指南）。
 - [`docs/guide/infer.md`](docs/guide/infer.md)：infer 用户指南（路由与两个绑定、卡片 CRUD 与 `mcp`、会话与任务隔离、工具合并、boxes 注入、客户端接入、已知边界）。

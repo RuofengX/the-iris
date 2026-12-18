@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bollard::container::LogOutput;
-use bollard::exec::{CreateExecOptions, StartExecResults};
+use bollard::exec::CreateExecOptions;
 use futures::StreamExt;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -445,9 +445,13 @@ async fn run_background(
         }
         result = start_exec_with_retry(service, state, request) => result?,
     };
-    let ExecHandle { exec_id, results } = handle;
-    let StartExecResults::Attached { mut output, input } = results else {
-        return Err("exec 意外地以 detach 模式启动".to_string());
+    let ExecHandle {
+        exec_id,
+        mut output,
+        input,
+    } = handle;
+    let Some(input) = input else {
+        return Err("后台 exec 意外地没有标准输入流".to_string());
     };
 
     let active: ActiveExecGuard = state.begin_exec();
@@ -622,11 +626,11 @@ async fn run_foreground(
             }
         },
     };
-    let ExecHandle { exec_id, results } = handle;
-    let StartExecResults::Attached { mut output, input } = results else {
-        kill_guard.disarm();
-        return Err("exec 意外地以 detach 模式启动".to_string());
-    };
+    let ExecHandle {
+        exec_id,
+        mut output,
+        input,
+    } = handle;
     drop(input);
 
     let mut stdout_buf = BoundedOutput::new();

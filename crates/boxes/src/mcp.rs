@@ -507,7 +507,7 @@ mod tests {
         config.validate().unwrap();
         let backend = Arc::new(
             EngineBackend::connect(
-                config.engine_endpoint(),
+                &config.engine_endpoint(),
                 config.engine_timeout_secs,
                 config.engine_choice().unwrap(),
             )

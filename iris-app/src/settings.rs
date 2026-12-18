@@ -1,10 +1,13 @@
 //! 应用设置（不含任何密钥）：保存到用户配置目录的 `settings.json`。
 //!
-//! 设置分四部分：主后端配置（本地 WSL2 或远端 irisOS 对外 HTTP）、boxes 沙盒
-//! 后端（podman / docker / wsl2（AlmaLinux 镜像里的 podman）/ SSH，四种分别配置）、
-//! 模型提供方的非敏感字段（模型名/地址；密钥只以 write-only 形式送入后端，不写盘），
-//! 以及界面偏好与 WSL2 一键部署选项。token 文件路径只是路径，不是秘密；密钥与
-//! token 的值不进本文件。
+//! 设置分四部分：boxes 沙盒引擎的接线方式（容器引擎套接字，或命令行——
+//! 例如 `podman`、`docker`、`wsl -d iris -u iris podman`）、沙盒默认租户、模型
+//! 提供方的非敏感字段（模型名/地址；密钥只以 write-only 形式送给后端，不写盘），
+//! 以及界面偏好与 WSL2 工具（部署 AlmaLinux + podman）的选项。
+//!
+//! infer / boxes / khala 都是本机原生进程（见 `backend` 模块），由应用自己拉起，
+//! 配置里没有「连接方式」这一项；跨发行版或跨平台的差别只体现在 boxes 的引擎
+//! 接线上。
 
 use std::path::{Path, PathBuf};
 
@@ -21,112 +24,52 @@ pub struct ProviderConfig {
     pub base_url: String,
 }
 
-/// 远端 irisOS 的对外 HTTP 入口与 token 文件路径。
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct RemoteProfile {
-    /// infer 对外 HTTP 入口（如 `http://iris.local:8080`）。
-    pub infer_url: String,
-    /// infer Bearer token 文件（本地路径）。
-    pub infer_token_file: String,
-    /// khala 对外 HTTP 读端点（`.../mcp`）；空表示不接 khala。
-    pub khala_read_url: String,
-    /// khala 读端点 token 文件。
-    pub khala_read_token_file: String,
-    /// khala 对外 HTTP 写端点；空表示只读（不能改图）。
-    pub khala_write_url: String,
-    /// khala 写端点 token 文件。
-    pub khala_write_token_file: String,
-    /// boxes 对外 HTTP 端点（`.../tenants/<tenant>/mcp`）；空表示不接沙盒面板。
-    pub boxes_url: String,
-    /// boxes 端点 token 文件。
-    pub boxes_token_file: String,
-    /// boxes 租户 id。
-    pub boxes_tenant: String,
-}
-
-/// 后端连接方式。
+/// boxes 沙盒引擎的接线方式：套接字端点，或命令行。
+///
+/// 两者二选一：引擎套接字直接说容器引擎的 API（`unix://`、`npipe://`）；命令行
+/// 则调 `podman` / `docker` 或带前缀的命令（`wsl -d iris -u iris podman`），
+/// 由 boxes 自己解析每个子命令的输出，因此不需要预先配任何 WSL 细节。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Profile {
-    /// 本机 WSL2 发行版（自包含后端：infer + boxes + khala）。
-    LocalWsl {
-        /// WSL 发行版名（`wsl -d <name>`）。
-        distro: String,
-        /// boxes 租户 id。
-        tenant: String,
+pub enum BoxesEngine {
+    /// 容器引擎套接字：`unix:///var/run/docker.sock`、
+    /// `npipe:////./pipe/docker_engine` 等。
+    Socket {
+        /// 引擎端点。
+        endpoint: String,
     },
-    /// 远端 irisOS / 已部署的 HTTP 入口。
-    Remote {
-        /// 远端入口配置。
-        #[serde(flatten)]
-        remote: RemoteProfile,
+    /// 容器引擎命令行：`podman`、`docker`、`wsl -d iris -u iris podman`。
+    Cli {
+        /// 命令（按空白切成程序与固定参数）。
+        command: String,
     },
 }
 
-impl Default for Profile {
+impl Default for BoxesEngine {
     fn default() -> Self {
-        Self::local_default()
-    }
-}
-
-impl Profile {
-    /// 默认本地 WSL 配置。
-    pub fn local_default() -> Self {
-        Self::LocalWsl {
-            distro: "iris-app".to_string(),
-            tenant: "iris".to_string(),
+        // Windows 上最常见的是 Docker Desktop；Linux/macOS 上 podman 与 docker
+        // 都行，设置里改一次即可。
+        Self::Cli {
+            command: "docker".to_string(),
         }
     }
 }
 
-/// boxes 沙盒后端：四种任选一，各自独立配置。
+/// WSL2 工具选项（不含密钥）。
 ///
-/// 四种都把选项交给主后端的 stack（本地 WSL2 发行版里的 `boxes` 进程）：
-/// `podman` / `docker` / `ssh` 决定引擎种类与端点，`wsl2` 决定在哪条 AlmaLinux
-/// 发行版里跑 podman。多沙箱（新建/切换/删除）在沙箱面板里完成，不再单独配置。
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum BoxesBackend {
-    /// podman（irisOS 原生）：跟主后端（WSL2 发行版里的 rootless podman 或远端
-    /// irisOS 的原生 boxes）。
-    #[default]
-    Podman,
-    /// docker：把 Docker 引擎地址交给本地 WSL2 stack 的 boxes 进程。
-    Docker {
-        /// 引擎端点：`unix:///var/run/docker.sock`、`npipe:////./pipe/docker_engine` 等。
-        endpoint: String,
-    },
-    /// wsl2（最新 AlmaLinux + podman）：在 WSL2 发行版里跑 boxes。
-    Wsl2 {
-        /// 跑 boxes 的 WSL2 发行版名（与主后端同发行版时直接复用）。
-        distro: String,
-    },
-    /// SSH：把 `ssh://user@host[:port]` 引擎端点交给本地 WSL2 stack 的 boxes 进程。
-    Ssh {
-        /// 引擎端点（`ssh://user@host[:port]`）。
-        endpoint: String,
-    },
-}
-
-/// WSL2 一键部署向导选项（不含密钥）。
+/// 这是与 boxes 无关的独立小工具：在新系统里联网部署 WSL2 + AlmaLinux 10 +
+/// podman，装好后可以把 boxes 引擎命令行填成 `wsl -d <发行版> -u iris podman`。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WslDeployConfig {
     /// 部署到哪条 WSL 发行版（默认 `iris-app`）。
     pub distro: String,
-    /// 后端套件地址：URL（联网下载 `iris-wsl-backend.tar.gz`）或本地文件路径；
-    /// 空时先用随应用分发的 `iris-wsl-backend.tar.gz`。
-    pub backend_bundle_url: String,
 }
 
 impl Default for WslDeployConfig {
     fn default() -> Self {
         Self {
             distro: "iris-app".to_string(),
-            backend_bundle_url:
-                "https://github.com/RuofengX/the-iris/releases/latest/download/iris-wsl-backend.tar.gz"
-                    .to_string(),
         }
     }
 }
@@ -148,10 +91,10 @@ pub enum ThemeChoice {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    /// 后端配置。
-    pub profile: Profile,
-    /// boxes 沙盒后端配置。
-    pub boxes: BoxesBackend,
+    /// boxes 沙盒引擎接线方式。
+    pub boxes: BoxesEngine,
+    /// 默认沙盒租户 id（初始沙箱；其余沙箱在沙盒面板里新建、切换、删除）。
+    pub tenant: String,
     /// infer 的模型提供方（非敏感部分）。
     pub provider: ProviderConfig,
     /// 主题。
@@ -160,15 +103,15 @@ pub struct Settings {
     pub last_agent: Option<String>,
     /// 是否向 infer 暴露本机 shell MCP 工具（默认关闭；高风险）。
     pub local_shell: bool,
-    /// WSL2 一键部署向导选项。
+    /// WSL2 工具选项（部署 WSL2 + AlmaLinux + podman，与 boxes 无关）。
     pub wsl_deploy: WslDeployConfig,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            profile: Profile::local_default(),
-            boxes: BoxesBackend::default(),
+            boxes: BoxesEngine::default(),
+            tenant: "iris".to_string(),
             provider: ProviderConfig::default(),
             theme: ThemeChoice::System,
             last_agent: None,
@@ -269,11 +212,9 @@ mod tests {
     #[test]
     fn 默认设置不包含任何密钥字段() {
         let settings = Settings::default();
-        assert_eq!(settings.boxes, BoxesBackend::Podman);
-        assert!(matches!(
-            settings.profile,
-            Profile::LocalWsl { ref distro, ref tenant } if distro == "iris-app" && tenant == "iris"
-        ));
+        assert!(matches!(settings.boxes, BoxesEngine::Cli { .. }));
+        assert_eq!(settings.tenant, "iris");
+        assert_eq!(settings.wsl_deploy.distro, "iris-app");
         let text = serde_json::to_string(&settings).unwrap();
         assert!(!text.contains("api_key"));
         assert!(!text.contains("token\""));
@@ -286,21 +227,18 @@ mod tests {
         let mut settings = Settings::default();
         settings.provider.model = "gpt-4o-mini".to_string();
         settings.theme = ThemeChoice::Dark;
-        settings.profile = Profile::Remote {
-            remote: RemoteProfile {
-                infer_url: "http://iris.local:8080".to_string(),
-                infer_token_file: "/home/me/iris.token".to_string(),
-                boxes_tenant: "iris".to_string(),
-                ..RemoteProfile::default()
-            },
+        settings.boxes = BoxesEngine::Socket {
+            endpoint: "npipe:////./pipe/docker_engine".to_string(),
         };
+        settings.tenant = "team".to_string();
         store.save(&settings).unwrap();
         assert_eq!(store.load(), settings);
 
         std::fs::write(store.path(), r#"{"theme":"light","unknown_field":123}"#).unwrap();
         let loaded = store.load();
         assert_eq!(loaded.theme, ThemeChoice::Light);
-        assert!(matches!(loaded.profile, Profile::LocalWsl { .. }));
+        assert_eq!(loaded.tenant, "iris");
+        assert!(matches!(loaded.boxes, BoxesEngine::Cli { .. }));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -315,39 +253,36 @@ mod tests {
     }
 
     #[test]
-    fn 四种_boxes_后端都能往返且不含密钥值() {
-        let dir = temp_dir("boxes-backend");
+    fn 两种_boxes_引擎接线都能往返且不含密钥值() {
+        let dir = temp_dir("boxes-engine");
         let store = SettingsStore::new(dir.join("settings.json"));
-        let backends = [
-            BoxesBackend::Podman,
-            BoxesBackend::Docker {
+        let engines = [
+            BoxesEngine::Socket {
                 endpoint: "unix:///var/run/docker.sock".to_string(),
             },
-            BoxesBackend::Wsl2 {
-                distro: "iris-boxes".to_string(),
-            },
-            BoxesBackend::Ssh {
-                endpoint: "ssh://ops@build-1:2222".to_string(),
+            BoxesEngine::Cli {
+                command: "wsl -d iris-app -u iris podman".to_string(),
             },
         ];
-        for boxes in backends {
+        for engine in engines {
             let settings = Settings {
-                boxes: boxes.clone(),
+                boxes: engine.clone(),
                 ..Settings::default()
             };
             store.save(&settings).unwrap();
             let loaded = store.load();
-            assert_eq!(loaded.boxes, boxes);
+            assert_eq!(loaded.boxes, engine);
             let text = std::fs::read_to_string(store.path()).unwrap();
             assert!(
                 !text.contains("api_key"),
                 "设置文件不应包含密钥字段：{text}"
             );
         }
-        // 旧设置（没有 boxes 字段）仍能读，boxes 用默认的 podman。
+        // 没有 boxes/tenant 字段的旧设置仍能读，用默认值。
         std::fs::write(store.path(), r#"{"theme":"dark"}"#).unwrap();
         let loaded = store.load();
-        assert_eq!(loaded.boxes, BoxesBackend::Podman);
+        assert!(matches!(loaded.boxes, BoxesEngine::Cli { .. }));
+        assert_eq!(loaded.tenant, "iris");
         assert_eq!(loaded.theme, ThemeChoice::Dark);
         let _ = std::fs::remove_dir_all(&dir);
     }

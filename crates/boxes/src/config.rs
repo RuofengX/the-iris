@@ -3,7 +3,9 @@
 //! 环境变量前缀 `IRIS_BOXES__`，层级用双下划线，例如：
 //! - `IRIS_BOXES__ENGINE=auto|podman|docker`
 //! - `IRIS_BOXES__ENGINE_ENDPOINT=unix:///tmp/podman.sock`（也接受
-//!   `npipe://...` 与 `ssh://user@host[:port]`）
+//!   `npipe://...` 与 `ssh://user@host[:port]`）与 `IRIS_BOXES__ENGINE_CLI`
+//!   （命令行形式的引擎接线，如 `podman`、`docker`、
+//!   `wsl -d iris -u iris podman`）二选一
 //! - `IRIS_BOXES__UPSTREAM__URL` / `UPSTREAM__TOKEN_FILE` / `UPSTREAM__TENANT`
 //!   （把工具转发给另一个 boxes MCP 服务，不在本地起容器）
 //! - `IRIS_BOXES__IMAGE=docker.io/library/debian:12-slim`
@@ -56,11 +58,18 @@ impl From<core::ConfigError> for ConfigError {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    /// 容器引擎种类：`auto`（按 `/version` 探测）、`podman`、`docker`。
+    /// 容器引擎种类：`auto`（按 `/version` 探测；命令行模式按命令名推断）、`podman`、`docker`。
     pub engine: String,
-    /// 容器引擎端点：`unix://...` 或绝对路径、`npipe://...`（Windows 命名管道）、
+    /// 容器引擎套接字端点：`unix://...` 或绝对路径、`npipe://...`（Windows 命名管道）、
     /// `ssh://[user@]host[:port]`（远端 Docker 引擎）。
+    ///
+    /// 与 `engine_cli` 二选一；都为空时回落到默认本地 rootless podman 套接字。
     pub engine_endpoint: String,
+    /// 容器引擎命令行（按 ASCII 空白切分）：`podman`、`docker`、
+    /// `wsl -d iris -u iris podman`。
+    ///
+    /// 与 `engine_endpoint` 二选一；都非空报错。
+    pub engine_cli: String,
     /// bollard 请求（含连接）超时，秒；0 表示不限。
     pub engine_timeout_secs: u64,
     /// 租户容器使用的镜像。
@@ -157,7 +166,10 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             engine: "auto".to_string(),
-            engine_endpoint: default_engine_endpoint(),
+            // 留空：由 engine_target() 按 engine_endpoint / engine_cli 二选一决定，
+            // 都空时回落到默认本地 rootless podman 套接字。
+            engine_endpoint: String::new(),
+            engine_cli: String::new(),
             engine_timeout_secs: 0,
             image: "docker.io/library/debian:12-slim".to_string(),
             allow_image_pull: false,
@@ -225,9 +237,7 @@ impl Config {
                 self.engine
             ));
         }
-        if let Err(message) = crate::backend::parse_engine_endpoint(&self.engine_endpoint) {
-            return invalid(message);
-        }
+        self.engine_target()?;
 
         if let Some(archive) = self.image_archive_path() {
             if archive.to_string_lossy().contains('\0') {
@@ -406,12 +416,54 @@ impl Config {
         self.http.allow_all_tenants || self.http_tenants().iter().any(|item| item == tenant)
     }
 
-    /// 生效的容器引擎端点字符串。
-    pub fn engine_endpoint(&self) -> &str {
-        self.engine_endpoint.trim()
+    /// 生效的容器引擎套接字端点：显式配置了就用它，否则回落默认本地 rootless podman 套接字。
+    ///
+    /// 命令行模式下这个值没有意义（不会用于连接，`engine_target()` 会返回 `Cli`）。
+    pub fn engine_endpoint(&self) -> String {
+        let trimmed = self.engine_endpoint.trim();
+        if trimmed.is_empty() {
+            default_engine_endpoint()
+        } else {
+            trimmed.to_string()
+        }
     }
 
-    /// 请求的引擎种类（`auto` 时由后端按 `/version` 探测）。
+    /// 命令行形式的引擎接线（`IRIS_BOXES__ENGINE_CLI` 切分后）；未配置返回 `None`。
+    ///
+    /// 设为非空但切不出 token（全空白或含控制字符）是配置错，会返回错误。
+    pub fn engine_cli_tokens(&self) -> Result<Option<Vec<String>>, ConfigError> {
+        if self.engine_cli.is_empty() {
+            return Ok(None);
+        }
+        crate::backend::parse_engine_cli(&self.engine_cli)
+            .map(Some)
+            .map_err(ConfigError::Invalid)
+    }
+
+    /// 解析后的引擎接线方式：套接字端点与命令行二选一，都空回落默认 podman 套接字。
+    pub fn engine_target(&self) -> Result<crate::backend::EngineTarget, ConfigError> {
+        use crate::backend::{EngineTarget, parse_engine_cli, parse_engine_endpoint};
+        let endpoint = self.engine_endpoint.trim();
+        let cli = if self.engine_cli.is_empty() {
+            None
+        } else {
+            Some(parse_engine_cli(&self.engine_cli).map_err(ConfigError::Invalid)?)
+        };
+        match (endpoint.is_empty(), cli) {
+            (false, Some(_)) => Err(ConfigError::Invalid(
+                "IRIS_BOXES__ENGINE_ENDPOINT 与 IRIS_BOXES__ENGINE_CLI 只能配置一个".to_string(),
+            )),
+            (false, None) => parse_engine_endpoint(endpoint)
+                .map(EngineTarget::Endpoint)
+                .map_err(ConfigError::Invalid),
+            (true, Some(tokens)) => Ok(EngineTarget::Cli(tokens)),
+            (true, None) => parse_engine_endpoint(&default_engine_endpoint())
+                .map(EngineTarget::Endpoint)
+                .map_err(ConfigError::Invalid),
+        }
+    }
+
+    /// 请求的引擎种类（`auto` 时由后端探测或按命令名推断）。
     pub fn engine_choice(&self) -> Result<crate::backend::EngineChoice, ConfigError> {
         crate::backend::EngineChoice::parse(self.engine.trim()).ok_or_else(|| {
             ConfigError::Invalid(format!(
@@ -539,6 +591,7 @@ mod tests {
     const KEYS: &[&str] = &[
         "IRIS_BOXES__ENGINE",
         "IRIS_BOXES__ENGINE_ENDPOINT",
+        "IRIS_BOXES__ENGINE_CLI",
         "IRIS_BOXES__ENGINE_TIMEOUT_SECS",
         "IRIS_BOXES__IMAGE",
         "IRIS_BOXES__ALLOW_IMAGE_PULL",
@@ -592,7 +645,13 @@ mod tests {
             config.engine_choice().unwrap(),
             crate::backend::EngineChoice::Auto
         );
-        assert!(config.engine_endpoint.starts_with("unix://"));
+        assert!(config.engine_endpoint().starts_with("unix://"));
+        assert_eq!(config.engine_endpoint, "");
+        assert_eq!(config.engine_cli, "");
+        assert!(matches!(
+            config.engine_target().unwrap(),
+            crate::backend::EngineTarget::Endpoint(crate::backend::EngineEndpoint::Unix(_))
+        ));
         assert_eq!(config.upstream_url(), None);
     }
 
@@ -629,6 +688,74 @@ mod tests {
         let archive = config.image_archive_path().expect("应读到归档路径");
         if let Some(home) = std::env::var_os("HOME") {
             assert_eq!(archive, PathBuf::from(home).join(".agents/image.tar"));
+        }
+    }
+
+    #[test]
+    fn 引擎接线在套接字与命令行之间二选一() {
+        use crate::backend::EngineTarget;
+
+        // 环境变量：只配命令行。
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear();
+        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+        unsafe {
+            std::env::set_var("IRIS_BOXES__ENGINE_CLI", "wsl -d iris-app -u iris podman");
+        }
+        let config = Config::load().unwrap();
+        clear();
+        match config.engine_target().unwrap() {
+            EngineTarget::Cli(tokens) => assert_eq!(
+                tokens,
+                vec!["wsl", "-d", "iris-app", "-u", "iris", "podman"]
+            ),
+            other => panic!("应是命令行接线：{other:?}"),
+        }
+        assert_eq!(
+            config.engine_cli_tokens().unwrap(),
+            Some(vec![
+                "wsl".to_string(),
+                "-d".to_string(),
+                "iris-app".to_string(),
+                "-u".to_string(),
+                "iris".to_string(),
+                "podman".to_string(),
+            ])
+        );
+
+        // 两个都配：报错，文案点明两个变量。
+        let both = Config {
+            engine_endpoint: "unix:///var/run/docker.sock".to_string(),
+            engine_cli: "docker".to_string(),
+            ..Config::default()
+        };
+        let error = both.validate().unwrap_err().to_string();
+        assert!(
+            error.contains("ENGINE_ENDPOINT") && error.contains("ENGINE_CLI"),
+            "实际：{error}"
+        );
+
+        // 都不配：回落默认本地 rootless podman 套接字。
+        let fallback = Config {
+            engine_endpoint: String::new(),
+            engine_cli: String::new(),
+            ..Config::default()
+        };
+        assert!(fallback.validate().is_ok());
+        assert_eq!(fallback.engine_endpoint(), default_engine_endpoint());
+        assert!(matches!(
+            fallback.engine_target().unwrap(),
+            EngineTarget::Endpoint(_)
+        ));
+
+        // 命令行含控制字符或为空：拒绝。
+        for bad in ["podman\n", "  ", "wsl\t-d x"] {
+            let broken = Config {
+                engine_endpoint: String::new(),
+                engine_cli: bad.to_string(),
+                ..Config::default()
+            };
+            assert!(broken.validate().is_err(), "应拒绝 engine_cli {bad:?}");
         }
     }
 

@@ -1,6 +1,7 @@
 //! GPUI Kit 无头窗口下的界面冒烟测试：开应用壳并点导航切完五个视图。
 //!
-//! 不连真实后端：用空的远端配置，连接会在本地校验处失败，不影响界面渲染。
+//! 不连真实后端：测试环境里没有 infer / boxes / khala 二进制，连接会以「找不到
+//! 原生后端程序」失败，不影响界面渲染。
 
 use std::path::PathBuf;
 
@@ -16,7 +17,7 @@ fn nav_id(key: &str) -> ElementId {
     )
 }
 use iris_app::app::{AppView, Section};
-use iris_app::settings::{Profile, RemoteProfile, Settings, SettingsStore};
+use iris_app::settings::{Settings, SettingsStore};
 
 fn temp_dir() -> PathBuf {
     let dir = std::env::temp_dir().join(format!("iris-app-ui-test-{}", std::process::id()));
@@ -34,11 +35,7 @@ fn 应用壳可以打开并切换五个视图(cx: &mut TestAppContext) {
         std::env::set_var("IRIS_APP_DATA_DIR", &dir);
     }
     let store = SettingsStore::new(dir.join("settings.json"));
-    let mut settings = Settings::default();
-    // 空的远端配置：不触 WSL 命令，连接立即在本地校验处报错。
-    settings.profile = Profile::Remote {
-        remote: RemoteProfile::default(),
-    };
+    let settings = Settings::default();
 
     let mut content = None;
     let window = cx.open_window(size(px(1280.0), px(800.0)), |window, cx| {

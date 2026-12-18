@@ -1,67 +1,65 @@
 # iris-app 用户指南（Windows 10+ 桌面智能体）
 
 `iris-app` 是运行在 Windows 10 及以上的 Iris 桌面应用（GPUI Kit 1.0），集成
-infer、boxes 与 khala。本文说明首次启动、各视图用法、本地 WSL2 与远端两种模式、
-配置与常见问题；架构与模块见 [`iris-app/README.md`](../../iris-app/README.md)。
+infer、boxes 与 khala。infer / boxes / khala 与桌面端同样走本机原生编译（不在 WSL
+里跑），由应用自己拉起并连接；沙盒用哪种容器引擎只由 boxes 的引擎接线决定（套接字
+或命令行）。本文说明首次启动、各视图用法、配置与常见问题；架构与模块见
+[`iris-app/README.md`](../../iris-app/README.md)。
 
 ## 1. 安装与启动
 
-1. 确认 Windows 已启用 WSL2：管理员 PowerShell 运行 `wsl --install`（若已有
-   WSL2 可跳过）。首次启动需要这个，之后完全由应用管理发行版。
-2. 构建或取得 `iris-app.exe` 与 `iris-wsl-rootfs.tar`，放在同一目录。
+1. 准备四个可执行文件放在同一目录：`iris-app.exe` 与原生后端 `infer.exe`、`boxes.exe`、
+   `khala.exe`（用 `iris-app/scripts/build-windows.ps1` 构建）。应用按「exe 同目录 →
+   `PATH` → `IRIS_APP_BIN_DIR`」的顺序找这三个后端程序。
+2. 准备一个容器引擎：Windows 原生 Docker Desktop（套接字
+   `npipe:////./pipe/docker_engine`）、或在某条 WSL 发行版里装好的 podman（命令行
+   `wsl -d <发行版> -u iris podman`）。没有发行版时用「设置 → WSL2 工具」一键部署。
 3. 双击 `iris-app.exe`。默认进入「对话」页；底部状态栏显示连接状态与
    infer / khala / boxes 三个健康点。
-4. 首次连接会自动导入 WSL 发行版（默认名 `iris-app`）并拉起后端；若还没配
-   模型，启动会停在“未配置模型”——到「设置 → 模型」填好模型与 API key，保存并连接。
-
-全新 Windows 没有 WSL2 或没有随应用分发的 rootfs 时，直接打开
-「设置 → 部署 → WSL2 一键部署」点「开始部署」：它会联网装好 WSL2 + AlmaLinux 10
-+ podman + Iris 后端 + 沙箱镜像 + 初始沙箱容器。
+4. 打开「设置 → 沙盒引擎」填好引擎接线与模型，点「保存并连接」：应用会拉起
+   infer / boxes / khala 并连上它们。
 
 数据保存位置：
 
 - 设置：应用数据目录下的 `settings.json`（不含任何密钥）
 - 对话历史：应用数据目录下的 `sessions/<id>.json`
-- WSL 发行版：应用数据目录下的 `wsl/<发行版名>`
-- 可用环境变量 `IRIS_APP_DATA_DIR` 改整个数据目录；`IRIS_APP_ROOTFS` 指定
-  rootfs tar；`IRIS_APP_WSL_EXE` 指定 wsl 可执行文件（测试用）。
+- 后端状态：应用数据目录下的 `backend/`（`logs/<服务>.log`、`run/*.pid`、
+  四个 `*.token` 与 `provider.key`（0600）、`state.json`、沙盒工作目录 `workspaces/`）
+- 可用环境变量 `IRIS_APP_DATA_DIR` 改整个数据目录；`IRIS_APP_BIN_DIR` 指定后端
+  二进制目录；`IRIS_APP_WSL_EXE` 指定 wsl 可执行文件（WSL2 工具用，测试用）。
 
 ## 2. 设置（多层菜单）
 
 「设置」页是 GPUI Kit `Settings` 的多层菜单：左侧按分组列出页面，页内有多个设置的组
 可展开为子菜单（也可搜索）。一共六个页面：
 
-1. **连接与后端**
-   - 主后端：本地 WSL2 后端（默认）或远端 irisOS；本地模式填 WSL 发行版名与初始
-     boxes 租户 id；远端模式出现「远端 irisOS 入口」组：infer URL + token 文件、
-     khala 读/写 URL + token 文件、boxes URL + token 文件 + 租户。
-   - 沙盒后端（boxes）四种任选一，分别配置：
-     - `podman（irisOS 原生）`：跟随主后端（WSL2 发行版里的 rootless podman / 远端 irisOS 原生 boxes），无需额外配置。
-     - `docker`：Docker 引擎端点（`unix://`、`npipe://` 或 `ssh://`），下发给本地 WSL2 stack 的 boxes；Docker 不支持的 `keep-id` 与 SELinux `:Z` 自动省掉。
-     - `wsl2（AlmaLinux 镜像中的 podman）`：WSL2 发行版名（默认 `iris-app`）；与主后端同发行版时复用，否则按需只拉起 boxes（`iris-stack up-boxes`）。
-     - `ssh`：`ssh://user@host[:port]`，下发给本地 WSL2 stack 的 boxes（远端跑 `docker dial-stdio`，引擎种类自动探测）。
-   - 「保存并生效」：当前连接状态、保存并连接、停止本地后端；错误就地显示。
+1. **沙盒引擎**（boxes）
+   - 引擎接线方式二选一：
+     - `容器引擎套接字`：直接连容器引擎的 API，填 `unix:///var/run/docker.sock`、
+       `npipe:////./pipe/docker_engine`（Docker Desktop）或 `ssh://user@host[:port]`。
+     - `容器引擎命令行`：调命令行驱动引擎，填 `podman`、`docker` 或带前缀的命令
+       `wsl -d iris-app -u iris podman`；命令按空白切成程序与固定参数，由 boxes
+       自己解析输出。
+   - 默认沙盒租户：初始沙箱的租户 id（默认 `iris`），其余沙箱在沙盒面板里新建、
+     切换、删除。
+   - 「本机后端」：连接状态、保存并连接、停止本机后端；错误就地显示。
 2. **模型**：模型名、接口地址（OpenAI 兼容，填到 `/v1`）；**API key 是 write-only**，
-   只通过 `wsl` 标准输入写进发行版内 0600 的 `provider.key`，不写 Windows 设置、不进日志；
-   留空就是保留已有密钥。页尾也有「保存并生效」。
-3. **WSL2 一键部署**（向导）：目标发行版、后端套件地址，以及 9 步进度：
-   检查 WSL2 → 必要时启用（需管理员，可能需重启后重试）→ 联网下载并校验 AlmaLinux 10
-   官方 WSL 镜像 → 解压导入发行版 → 在 AlmaLinux 里安装 podman 与依赖 → 上传 Iris 后端
-   套件（先在应用同目录找 `iris-wsl-backend.tar.gz`，找不到再联网下载）并建 `iris` 用户 →
-   联网拉取 AlmaLinux 沙箱镜像并保存归档 → 配置并启动 boxes → 创建初始沙箱容器。
-   成功后自动把设置改成新部署的 WSL2 后端；填好模型与 API key 再点「保存并连接」。
+   写进数据目录下 0600 的 `provider.key`（不进 `settings.json`、不进日志）；留空就是
+   保留已有密钥。页尾也有「保存并连接」。
+3. **WSL2 工具**：目标发行版与 7 步进度：检查 WSL2 → 必要时启用（需管理员，可能需
+   重启后重试）→ 联网下载并校验 AlmaLinux 10 官方 WSL 镜像 → 解压导入发行版 →
+   在 AlmaLinux 里安装 podman 与依赖 → 创建 `iris` 用户并配 subuid/subgid（rootless
+   podman 需要）→ 验证 podman。这是**和 boxes 无关的独立小工具**：它不改动任何设置、
+   不启动 boxes、也不建沙箱容器；完成后把结果里的命令（`wsl -d <发行版> -u iris podman`）
+   填到「沙盒引擎 → 容器引擎命令行」即可。
 4. **外观**：跟随系统 / 亮色 / 暗色，切换即时生效并写入设置。
 5. **本机工具**：默认关闭。打开后，桌面端在随机端口上以 Bearer 鉴权的 MCP 端点
    （随机路径 + 随机令牌）暴露本机 `shell` 工具，并在聊天请求的 `iris.mcp` 里连同
-   boxes 一起交给 infer；只在本地 WSL2 后端可用（远端模式没有反向隧道）。
-   **高风险**：等价于把当前 Windows 账户交给模型。
+   boxes 一起交给 infer。**高风险**：等价于把当前系统账户交给模型。
 6. **关于**：连接状态、版本号、数据目录、设置文件路径。
 
-「保存并连接」会写设置、应用主题，并把（如有）新 API key 交给后端；「停止本地
-后端」会停掉 WSL 里的四个进程；远端模式则是断开连接。
-
-远端模式的 token 文件是本地路径（`~` 可展开）；**填了 URL 就必须给可读的 token 文件**，
-不会静默降级成匿名访问。
+「保存并连接」会写设置、应用主题、把（如有）新 API key 交给后端，然后拉起（或复用）
+本机后端的三个进程并重连；「停止本机后端」会停掉这三个进程。
 
 ## 3. 五个视图
 
@@ -95,7 +93,7 @@ infer、boxes 与 khala。本文说明首次启动、各视图用法、本地 WS
   连边（needs/joins）、写上下文条目；写操作需要 rev，界面自动取当前图的 rev。
 - 经验：输入问题（可空）搜索；结果以 JSON 展示。
 - 方法：左侧方法列表，右侧详情 JSON。
-- 只读模式（没配写端点）下写操作会报错，不会静默失败。
+- 读写端点都由应用自己拉起的 khala 提供，写端点带着独立凭据。
 
 ### 沙盒（boxes，多沙箱）
 
@@ -105,40 +103,36 @@ infer、boxes 与 khala。本文说明首次启动、各视图用法、本地 WS
 - 中间列是当前沙箱工作目录 `/workspace` 的文件树：点目录进入，点文件打开；
   「上级」「刷新」「新建目录」「删除选中」（可开递归）。
 - 右侧是文件编辑区与底部 shell：前台执行命令，结束后显示输出。
-- 切换沙箱时文件区与 `iris.mcp` 里的 boxes 端点跟着切到新沙箱；沙盒面板需要 boxes
-  对外 HTTP 端点（本地 WSL 自动配好；远端模式看设置）。
+- 切换沙箱时文件区与 `iris.mcp` 里的 boxes 端点跟着切到新沙箱；沙盒面板用的是
+  应用自己拉起的 boxes 的对外 HTTP 端点。
 - 多个沙箱由 boxes 对外 HTTP 管理接口支撑（`GET/POST /sandboxes`、`DELETE /sandboxes/{tenant}`），
   与 MCP 端点共用同一份 Bearer 凭据。
 
-## 4. 本地 WSL2 后端
+## 4. 本机后端
 
-发行版里的 `/usr/libexec/iris/iris-stack` 管理后端：
+应用自己拉起 infer / boxes / khala 三个子进程（`<bin> serve`），配置只走
+`IRIS_*` 环境变量，状态目录是 `<数据目录>/backend/`：
 
-| 命令 | 作用 |
-| --- | --- |
-| `configure` | 从 stdin 读 JSON（provider、api_key、tenant），写 0600 的 `config.json` / `provider.key` |
-| `render-env` | 生成/更新三个服务的环境变量文件与随机 token（不启动） |
-| `up` | 配置校验 → 生成 token/env → 必要时重启 → 起 podman 服务与 infer/boxes/khala → 等端口就绪 |
-| `down` | 停掉四个进程 |
-| `status` | 看进程状态 |
-| `connection` | 输出连接信息 JSON（含 token） |
-| `logs [name]` | 看日志（infer/boxes/khala/podman） |
+- 四个入口各有自己的随机 Bearer 凭据（`*.token`，0600）；端口在启动时申请空闲端口。
+- `state.json` 记着端口与「配置指纹」（模型、接口地址、引擎接线、租户、密钥摘要）；
+  配置没变且端口都在就直接复用，不重启。换了配置会先停旧进程再起重启。
+- 子进程 stdout/stderr 追写到 `logs/<服务>.log`；启动失败或就绪超时会带上日志尾巴。
 
-排查时可直接进发行版：`wsl -d iris-app -u iris -- /usr/libexec/iris/iris-stack status`
-或 `logs infer`。
+排查：看 `<数据目录>/backend/logs/infer.log`、`boxes.log`、`khala.log`；停不干净的
+残留进程 pid 在 `backend/run/*.pid`，点一次「停止本机后端」会按 pid 文件清理。
 
 ## 5. 常见问题
 
-- **提示“没找到 wsl.exe”**：确认已安装 WSL2（Windows 10 2004+），或直接运行
-  「设置 → WSL2 一键部署」（需管理员权限，必要时重启 Windows 后重试）。
-- **提示找不到后端套件**：把 `iris-wsl-backend.tar.gz` 放到 exe 同目录，或在向导里
-  填它的下载地址/本地路径；旧方式仍可用 `iris-wsl-rootfs.tar` + `IRIS_APP_ROOTFS`。
-- **提示未配置模型**：到「设置 → 模型提供方」填模型名并保存；API key 可同时填或
-  保持已有。
-- **远端模式报“需要 infer token 文件 / 配置了 URL 但没有 token 文件”**：填上对应
-  的本地 token 文件路径；文件必须可读且非空。
-- **khala / boxes 健康点是红的**：看状态栏提示与设置里的连接状态；本地模式看
-  `iris-stack logs boxes` / `logs khala`；远端模式确认服务器端已开启对应的 HTTP
-  环境变量并且只绑回环地址。
-- **改了模型/接口地址不生效**：保存并连接会写配置并触发后端重启；如果只改了
-  Windows 侧设置而未连接，重启应用或点「保存并连接」。
+- **连接失败提示“找不到原生后端程序 infer/boxes/khala”**：把三个后端可执行文件放到
+  `iris-app.exe` 同目录、放进 `PATH`，或用 `IRIS_APP_BIN_DIR` 指定目录。
+- **boxes 报“引擎连接失败”**：套接字模式检查路径（Docker Desktop 是
+  `npipe:////./pipe/docker_engine`）；命令行模式在终端里先跑一遍同样的命令
+  （例如 `wsl -d iris-app -u iris podman --version`）确认可用。
+- **沙盒首次启动很慢**：镜像是首次使用时从注册表拉取的（默认
+  `docker.io/library/debian:12-slim`），之后本地有缓存。
+- **提示未配置模型**：到「设置 → 模型」填模型名并保存；API key 可同时填或保持已有。
+- **WSL2 工具里“启用 WSL2 成功，请重启”**：按提示重启 Windows，再点一次「开始部署」。
+- **khala / boxes 健康点是红的**：看状态栏提示与设置里的连接状态；再看
+  `backend/logs/` 对应服务的日志。
+- **改了模型/接口地址不生效**：保存并连接会写密钥文件并触发后端重启；如果只改了
+  设置而未连接，重启应用或点「保存并连接」。

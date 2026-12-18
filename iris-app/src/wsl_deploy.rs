@@ -1,13 +1,16 @@
-//! WSL2 一键部署向导：在全新的 Windows 10+ 上联网部署
-//! WSL2 + AlmaLinux 10 + podman + 沙箱容器。
+//! WSL2 工具：在新系统里联网部署 WSL2 + AlmaLinux 10 + podman。
 //!
-//! 流程：检查/启用 WSL2 → 下载官方 AlmaLinux 10 WSL 镜像（校验 SHA-256）→ 解压成
-//! rootfs tar 并 `wsl --import` → 在 AlmaLinux 里装 podman 与依赖 → 上传 Iris 后端
-//! 套件并创建 `iris` 用户 → 联网拉取 AlmaLinux 沙箱镜像并保存归档 → 配置并启动
-//! boxes（`iris-stack up-boxes`）。随后由 worker 创建初始沙箱容器（步骤 8）。
+//! 这是与 boxes 无关的独立小工具：它不配置 boxes、不创建沙箱容器，也不改动任何
+//! 后端设置；只把一条能跑 rootless podman 的 AlmaLinux 发行版准备好。装好后把
+//! boxes 的引擎命令行填成 `wsl -d <发行版> -u iris podman`（部署结束时会把这条
+//! 命令作为结果给出来）。
 //!
-//! 所有外部命令都经 [`CommandRunner`] 注入，便于在非 Windows 环境测试；镜像与
-//! 后端套件可缓存到数据目录 `wsl/` 下，重复部署不重新下载。
+//! 流程：检查/启用 WSL2 → 下载官方 AlmaLinux 10 WSL 镜像（校验 SHA-256）→
+//! 解压成 rootfs tar 并 `wsl --import` → 安装 podman 与依赖 → 创建 `iris` 用户
+//! 与 subuid/subgid（rootless podman 需要）→ 验证 podman。
+//!
+//! 所有外部命令都经 [`CommandRunner`] 注入，便于在非 Windows 环境用假 runner
+//! 单测；镜像可缓存到数据目录 `wsl/` 下，重复部署不重新下载。
 
 use std::io::{BufReader, Write as _};
 use std::path::{Path, PathBuf};
@@ -17,26 +20,23 @@ use std::time::Duration;
 use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
 
-use crate::backend::{BACKEND_BUNDLE_NAME, CommandRunner, STACK_PATH, WslBackend};
+use crate::command::CommandRunner;
 use crate::settings::WslDeployConfig;
+use crate::wsl::Wsl;
 
 /// 向导步骤标题（下标与进度事件的 `step` 一致）。
-///
-/// 最后一步由 worker 在部署结束后用 boxes 管理接口创建初始沙箱容器。
-pub const STEPS: [&str; 9] = [
+pub const STEPS: [&str; 7] = [
     "检查 WSL2",
     "启用 WSL2（必要时）",
     "下载并校验 AlmaLinux 10 镜像",
     "解压并导入发行版",
     "安装 podman 与依赖",
-    "部署 Iris 后端套件",
-    "准备 AlmaLinux 沙箱镜像",
-    "配置并启动 boxes",
-    "创建初始沙箱容器",
+    "准备 iris 用户（rootless podman）",
+    "验证 podman 可用",
 ];
 
-/// 沙箱镜像（AlmaLinux 10 minimal）。
-pub const SANDBOX_IMAGE: &str = "docker.io/library/almalinux:10-minimal";
+/// 发行版里跑 rootless podman 的用户。
+pub const DISTRO_USER: &str = "iris";
 const RELEASES_API: &str = "https://api.github.com/repos/AlmaLinux/wsl-images/releases?per_page=10";
 
 /// 一步的进度状态。
@@ -62,11 +62,21 @@ pub struct Progress {
 }
 
 /// 部署成功的结果。
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeployOutcome {
     /// 部署到的 WSL 发行版名。
     pub distro: String,
-    /// 初始沙箱租户 id。
-    pub tenant: String,
+    /// 发行版里装好的 podman 版本文本（可能为空）。
+    pub podman_version: String,
+    /// 可以填进 boxes 引擎命令行的命令。
+    pub boxes_cli: String,
+}
+
+impl DeployOutcome {
+    /// 某条发行版里 rootless podman 的命令行（`wsl -d <发行版> -u iris podman`）。
+    pub fn cli_for(distro: &str) -> String {
+        format!("wsl -d {distro} -u {DISTRO_USER} podman")
+    }
 }
 
 /// 读取并解析最新 AlmaLinux 10 x64 WSL 镜像资产（URL + 校验文件 URL）。
@@ -211,96 +221,14 @@ fn decompress_wsl(wsl: &Path, tar: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// 找到后端套件（`iris-wsl-backend.tar.gz`）的字节与来源描述。
-///
-/// 优先级：环境变量 `IRIS_APP_BACKEND_BUNDLE` → 数据目录缓存 → 随应用分发的位置
-/// （exe 同目录、share/、当前目录）→ 用户填写的 URL 或本地路径（联网下载并缓存）。
-async fn resolve_backend_bundle(
-    data_dir: &Path,
-    url_or_path: &str,
-) -> Result<(Vec<u8>, String), String> {
-    let cached = data_dir.join("wsl").join(BACKEND_BUNDLE_NAME);
-    let mut local_candidates: Vec<PathBuf> = Vec::new();
-    if let Some(path) = std::env::var_os("IRIS_APP_BACKEND_BUNDLE") {
-        local_candidates.push(PathBuf::from(path));
-    }
-    local_candidates.push(cached.clone());
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        local_candidates.push(dir.join(BACKEND_BUNDLE_NAME));
-        local_candidates.push(dir.join("share").join(BACKEND_BUNDLE_NAME));
-    }
-    if let Ok(dir) = std::env::current_dir() {
-        local_candidates.push(dir.join(BACKEND_BUNDLE_NAME));
-        local_candidates.push(dir.join("iris-app").join("dist").join(BACKEND_BUNDLE_NAME));
-    }
-    let trimmed = url_or_path.trim();
-    if !trimmed.is_empty() && !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
-        local_candidates.insert(0, PathBuf::from(trimmed));
-    }
-    for candidate in &local_candidates {
-        if candidate.is_file() {
-            let bytes = std::fs::read(candidate)
-                .map_err(|error| format!("读后端套件 {} 失败：{error}", candidate.display()))?;
-            if !bytes.is_empty() {
-                return Ok((bytes, format!("本地套件 {}", candidate.display())));
-            }
-        }
-    }
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        let http = http_client(1800)?;
-        let response = http
-            .get(trimmed)
-            .send()
-            .await
-            .map_err(|error| format!("下载后端套件失败：{error}（地址 {trimmed}）"))?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(format!(
-                "下载后端套件失败：{status}（{trimmed}）。可在向导里换成本地 iris-wsl-backend.tar.gz 路径，或先把套件放到应用同目录"
-            ));
-        }
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|error| format!("读取后端套件下载内容失败：{error}"))?
-            .to_vec();
-        let cache = cached.clone();
-        let copy = bytes.clone();
-        let _ = blocking(move || {
-            if let Some(parent) = cache.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let _ = std::fs::write(&cache, &copy);
-            Ok(())
-        })
-        .await;
-        if bytes.is_empty() {
-            return Err("下载到的后端套件是空的".to_string());
-        }
-        return Ok((bytes, format!("联网下载 {trimmed}")));
-    }
-    Err(format!(
-        "找不到后端套件 {BACKEND_BUNDLE_NAME}：请把它放到应用同目录，或在向导里填写下载地址/本地路径（当前：{}）",
-        if trimmed.is_empty() { "空" } else { trimmed }
-    ))
-}
-
-/// 执行一键部署（步骤 0..7；步骤 8 由 worker 用 boxes 管理接口创建初始沙箱）。
+/// 执行 WSL2 + AlmaLinux + podman 部署。
 pub async fn deploy(
     runner: Arc<dyn CommandRunner>,
     data_dir: PathBuf,
-    tenant: String,
     config: WslDeployConfig,
     mut progress: impl FnMut(Progress) + Send,
 ) -> Result<DeployOutcome, String> {
     let distro = config.distro.trim().to_string();
-    let tenant = if tenant.trim().is_empty() {
-        "iris".to_string()
-    } else {
-        tenant.trim().to_string()
-    };
     if distro.is_empty() {
         return Err("部署目标发行版名不能为空".to_string());
     }
@@ -312,13 +240,7 @@ pub async fn deploy(
     }
     let wsl_dir = data_dir.join("wsl");
     let install_dir = wsl_dir.join(&distro);
-    let backend = WslBackend::new(
-        Arc::clone(&runner),
-        distro.clone(),
-        tenant.clone(),
-        install_dir,
-        None,
-    );
+    let wsl = Wsl::new(Arc::clone(&runner), distro.clone(), install_dir);
 
     // 步骤 0：检查 WSL2。
     progress(Progress {
@@ -327,8 +249,8 @@ pub async fn deploy(
         message: "检查 wsl.exe 与 WSL2 状态…".to_string(),
     });
     let status = {
-        let backend = backend.clone();
-        blocking(move || backend.wsl_status()).await
+        let wsl = wsl.clone();
+        blocking(move || wsl.wsl_status()).await
     };
     let wsl_ready = match &status {
         Ok(text) => {
@@ -368,8 +290,8 @@ pub async fn deploy(
             message: "尝试启用 WSL2（需要管理员权限）…".to_string(),
         });
         let input = {
-            let backend = backend.clone();
-            blocking(move || backend.install_wsl()).await
+            let wsl = wsl.clone();
+            blocking(move || wsl.install_wsl()).await
         };
         match input {
             Ok(output) if output.status == 0 => {
@@ -493,13 +415,13 @@ pub async fn deploy(
         });
     })?;
     let import = {
-        let backend = backend.clone();
+        let wsl = wsl.clone();
         let tar_file = tar_file.clone();
         blocking(move || {
-            if backend.distro_exists().unwrap_or(false) {
+            if wsl.distro_exists().unwrap_or(false) {
                 return Ok(true);
             }
-            backend.import_rootfs(&tar_file)?;
+            wsl.import_rootfs(&tar_file)?;
             Ok(false)
         })
         .await
@@ -528,9 +450,9 @@ pub async fn deploy(
         message: "在 AlmaLinux 里联网安装 podman 与依赖（dnf）…".to_string(),
     });
     let install = {
-        let backend = backend.clone();
+        let wsl = wsl.clone();
         blocking(move || {
-            let output = backend.run_in_distro(
+            let output = wsl.run_in_distro(
                 "root",
                 "dnf install -y --setopt=install_weak_deps=0 podman diffutils && podman --version",
             )?;
@@ -561,40 +483,29 @@ pub async fn deploy(
         },
     });
 
-    // 步骤 5：部署后端套件并创建 iris 用户。
+    // 步骤 5：创建 iris 用户与 subuid/subgid（rootless podman 需要）。
     progress(Progress {
         step: 5,
         status: StepStatus::Running,
-        message: "准备后端套件并上传到发行版…".to_string(),
+        message: format!("创建 {DISTRO_USER} 用户并配置 rootless podman 需要的 subuid/subgid…"),
     });
-    let (bundle, source) = resolve_backend_bundle(&data_dir, &config.backend_bundle_url)
-        .await
-        .inspect_err(|error| {
-            progress(Progress {
-                step: 5,
-                status: StepStatus::Failed,
-                message: error.clone(),
-            });
-        })?;
-    let upload = {
-        let backend = backend.clone();
-        let source = source.clone();
+    let prepare = {
+        let wsl = wsl.clone();
         blocking(move || {
             let script = format!(
                 concat!(
                     "set -e\n",
-                    "id -u iris >/dev/null 2>&1 || useradd --create-home --uid 1000 --shell /bin/bash iris\n",
-                    "grep -q '^iris:' /etc/subuid 2>/dev/null || echo 'iris:100000:65536' >> /etc/subuid\n",
-                    "grep -q '^iris:' /etc/subgid 2>/dev/null || echo 'iris:100000:65536' >> /etc/subgid\n",
-                    "tar -xzf - -C /\n",
-                    "chmod 0755 {} /usr/libexec/iris/infer /usr/libexec/iris/boxes /usr/libexec/iris/khala\n",
+                    "id -u {user} >/dev/null 2>&1 || useradd --create-home --uid 1000 --shell /bin/bash {user}\n",
+                    "grep -q '^{user}:' /etc/subuid 2>/dev/null || echo '{user}:100000:65536' >> /etc/subuid\n",
+                    "grep -q '^{user}:' /etc/subgid 2>/dev/null || echo '{user}:100000:65536' >> /etc/subgid\n",
+                    "id -u {user}\n",
                 ),
-                STACK_PATH
+                user = DISTRO_USER
             );
-            let output = backend.run_in_distro_bytes("root", &script, &bundle)?;
+            let output = wsl.run_in_distro("root", &script)?;
             if output.status != 0 {
                 return Err(format!(
-                    "上传后端套件失败（{source}）：{}",
+                    "准备 {DISTRO_USER} 用户失败：{}",
                     tail(&output.summary(), 600)
                 ));
             }
@@ -602,7 +513,7 @@ pub async fn deploy(
         })
         .await
     };
-    upload.inspect_err(|error| {
+    prepare.inspect_err(|error| {
         progress(Progress {
             step: 5,
             status: StepStatus::Failed,
@@ -612,55 +523,30 @@ pub async fn deploy(
     progress(Progress {
         step: 5,
         status: StepStatus::Ok,
-        message: format!("已部署后端套件（{source}）并准备 iris 用户"),
+        message: format!("用户 {DISTRO_USER} 与 subuid/subgid 已就绪"),
     });
 
-    // 步骤 6：联网拉取 AlmaLinux 沙箱镜像并保存归档。
+    // 步骤 6：以 iris 身份验证 podman。
     progress(Progress {
         step: 6,
         status: StepStatus::Running,
-        message: format!("在 AlmaLinux 里联网拉取沙箱镜像 {SANDBOX_IMAGE}…"),
+        message: format!("以 {DISTRO_USER} 身份验证 podman…"),
     });
-    let sandbox_image = {
-        let backend = backend.clone();
+    let verify = {
+        let wsl = wsl.clone();
         blocking(move || {
-            let script = format!(
-                concat!(
-                    "set -e\n",
-                    "mkdir -p \"$HOME/.local/share/iris\" \"$HOME/.run\"\n",
-                    "chmod 700 \"$HOME/.run\"\n",
-                    "export XDG_RUNTIME_DIR=\"$HOME/.run\" STORAGE_DRIVER=vfs\n",
-                    "if [ -s \"$HOME/.local/share/iris/sandbox-image.tar\" ]; then\n",
-                    "  echo 复用已有沙箱镜像归档\n",
-                    "else\n",
-                    "  podman pull {image}\n",
-                    "  podman save --format docker-archive -o \"$HOME/.local/share/iris/sandbox-image.tar\" {image}\n",
-                    "fi\n",
-                ),
-                image = SANDBOX_IMAGE,
-            );
-            let output = backend.run_in_distro("iris", &script)?;
+            let output = wsl.run_in_distro(DISTRO_USER, "podman --version")?;
             if output.status != 0 {
                 return Err(format!(
-                    "拉取沙箱镜像失败：{}",
+                    "验证 podman 失败：{}",
                     tail(&output.summary(), 600)
                 ));
             }
-            let install = backend.run_in_distro(
-                "root",
-                "set -e; install -d -m 0755 /usr/share/iris/boxes; install -m 0644 /home/iris/.local/share/iris/sandbox-image.tar /usr/share/iris/boxes/sandbox-image.tar",
-            )?;
-            if install.status != 0 {
-                return Err(format!(
-                    "安装沙箱镜像归档失败：{}",
-                    tail(&install.summary(), 600)
-                ));
-            }
-            Ok(())
+            Ok(output.stdout.trim().to_string())
         })
         .await
     };
-    sandbox_image.inspect_err(|error| {
+    let podman_version = verify.inspect_err(|error| {
         progress(Progress {
             step: 6,
             status: StepStatus::Failed,
@@ -670,62 +556,21 @@ pub async fn deploy(
     progress(Progress {
         step: 6,
         status: StepStatus::Ok,
-        message: format!("沙箱镜像归档就绪：{SANDBOX_IMAGE}"),
-    });
-
-    // 步骤 7：配置并启动 boxes。
-    progress(Progress {
-        step: 7,
-        status: StepStatus::Running,
-        message: "配置并启动 boxes（rootless podman）…".to_string(),
-    });
-    let payload = serde_json::json!({
-        "provider": { "model": "", "base_url": "" },
-        "tenant": tenant,
-        "boxes": {
-            "engine": "podman",
-            "endpoint": "",
-            "image": SANDBOX_IMAGE,
+        message: if podman_version.is_empty() {
+            "podman 可用".to_string()
+        } else {
+            format!(
+                "podman 可用：{}",
+                podman_version.lines().last().unwrap_or("")
+            )
         },
-    })
-    .to_string();
-    let started = {
-        let backend = backend.clone();
-        let payload = payload.clone();
-        blocking(move || {
-            let configure = backend.run_in_distro_bytes(
-                "iris",
-                &format!("set -e; {STACK_PATH} configure"),
-                payload.as_bytes(),
-            )?;
-            if configure.status != 0 {
-                return Err(format!(
-                    "写入后端配置失败：{}",
-                    tail(&configure.summary(), 600)
-                ));
-            }
-            let up = backend.run_in_distro("iris", &format!("set -e; {STACK_PATH} up-boxes"))?;
-            if up.status != 0 {
-                return Err(format!("启动 boxes 失败：{}", tail(&up.summary(), 600)));
-            }
-            Ok(())
-        })
-        .await
-    };
-    started.inspect_err(|error| {
-        progress(Progress {
-            step: 7,
-            status: StepStatus::Failed,
-            message: error.clone(),
-        });
-    })?;
-    progress(Progress {
-        step: 7,
-        status: StepStatus::Ok,
-        message: "boxes 已启动（podman + AlmaLinux 沙箱镜像）".to_string(),
     });
 
-    Ok(DeployOutcome { distro, tenant })
+    Ok(DeployOutcome {
+        boxes_cli: DeployOutcome::cli_for(&distro),
+        distro,
+        podman_version,
+    })
 }
 
 #[cfg(test)]
@@ -733,9 +578,10 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
+    use crate::command::CommandOutput;
+
     struct FakeRunner {
         calls: Mutex<Vec<Vec<String>>>,
-        bump: Mutex<usize>,
     }
 
     impl CommandRunner for FakeRunner {
@@ -744,26 +590,23 @@ mod tests {
             _program: &str,
             args: &[String],
             _stdin: Option<&str>,
-        ) -> Result<crate::backend::CommandOutput, String> {
-            let mut calls = self.calls.lock().unwrap();
-            calls.push(args.to_vec());
-            let mut bump = self.bump.lock().unwrap();
-            *bump += 1;
+        ) -> Result<CommandOutput, String> {
+            self.calls.lock().unwrap().push(args.to_vec());
             if args.iter().any(|arg| arg == "--status") {
-                return Ok(crate::backend::CommandOutput {
+                return Ok(CommandOutput {
                     status: 0,
                     stdout: "Default Distribution: AlmaLinux-10\n".to_string(),
                     stderr: String::new(),
                 });
             }
             if args.iter().any(|arg| arg == "-l") {
-                return Ok(crate::backend::CommandOutput {
+                return Ok(CommandOutput {
                     status: 0,
                     stdout: "Ubuntu\n".to_string(), // 不含 iris-app：走导入
                     stderr: String::new(),
                 });
             }
-            Ok(crate::backend::CommandOutput {
+            Ok(CommandOutput {
                 status: 0,
                 stdout: if args.iter().any(|arg| arg.contains("podman --version")) {
                     "podman version 6.1.4\n".to_string()
@@ -816,40 +659,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn 引擎命令行按发行版生成() {
+        assert_eq!(
+            DeployOutcome::cli_for("iris-app"),
+            "wsl -d iris-app -u iris podman"
+        );
+    }
+
     #[tokio::test]
-    async fn 部署在缓存齐全时走完八步并调用_wsl() {
+    async fn 部署在缓存齐全时走完七步并调用_wsl() {
         let dir = temp_dir("deploy");
         let wsl_dir = dir.join("wsl");
         std::fs::create_dir_all(&wsl_dir).unwrap();
         // 缓存 Alma 镜像与 tar，跳过联网下载。
         std::fs::write(wsl_dir.join("almalinux-10-x64.wsl"), b"fake-wsl").unwrap();
         std::fs::write(wsl_dir.join("almalinux-10-x64.tar"), b"fake-tar").unwrap();
-        // 本地后端套件放在缓存路径。
-        std::fs::write(wsl_dir.join(BACKEND_BUNDLE_NAME), b"fake-bundle").unwrap();
 
         let runner = Arc::new(FakeRunner {
             calls: Mutex::new(Vec::new()),
-            bump: Mutex::new(0),
         });
         let mut events: Vec<Progress> = Vec::new();
         let outcome = deploy(
             runner.clone(),
             dir.clone(),
-            "iris".to_string(),
             WslDeployConfig {
                 distro: "iris-app".to_string(),
-                backend_bundle_url: String::new(),
             },
             |progress| events.push(progress),
         )
         .await
         .expect("缓存齐全时应部署成功");
         assert_eq!(outcome.distro, "iris-app");
-        assert_eq!(outcome.tenant, "iris");
+        assert_eq!(outcome.boxes_cli, "wsl -d iris-app -u iris podman");
+        assert!(outcome.podman_version.contains("6.1.4"));
 
-        // 每一步都有 Ok；需要实际执行的步骤（0、2..7）都有 Running。步骤 1
-        // 在 WSL2 已就绪时只标记“无需启用”。
-        for step in 0..8 {
+        // 每一步都有 Ok；需要实际执行的步骤都有 Running（步骤 1 在 WSL2 已就绪时
+        // 只标记“无需启用”）。
+        for step in 0..STEPS.len() {
             if step != 1 {
                 assert!(
                     events
@@ -879,12 +726,14 @@ mod tests {
         assert!(
             calls
                 .iter()
-                .any(|args| args.iter().any(|arg| arg.contains("podman pull")))
+                .any(|args| args.iter().any(|arg| arg.contains("useradd")))
         );
+        // 与 boxes 无关：不应再出现 boxes 的配置或启动命令。
         assert!(
-            calls
+            !calls
                 .iter()
-                .any(|args| args.iter().any(|arg| arg.contains("up-boxes")))
+                .any(|args| args.iter().any(|arg| arg.contains("iris-stack"))),
+            "WSL 工具不应启动 boxes"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

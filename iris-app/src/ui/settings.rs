@@ -1,6 +1,7 @@
 //! 设置视图：多层菜单（GPUI Kit `Settings`：分组 -> 页面 -> 设置组）。
 //!
-//! 页面：后端（主后端 + 四种 boxes 后端 + 远端入口）、模型、WSL2 一键部署、外观、
+//! 页面：沙盒引擎（boxes 的套接字或命令行 + 默认租户 + 保存并连接）、模型、
+//! WSL2 工具（部署 WSL2 + AlmaLinux + podman，与 boxes 无关的独立小工具）、外观、
 //! 本机工具、关于。字段写入 `SettingsModel`（Entity），保存时组装成 [`Settings`]
 //! 发出事件由 `AppView` 落盘并重连；API key 只以 write-only 输入框传入后端，
 //! 不写进 settings.json。
@@ -28,75 +29,35 @@ use gpui_kit::{
 };
 
 use crate::app::AppView;
-use crate::settings::{
-    BoxesBackend, Profile, ProviderConfig, RemoteProfile, Settings, ThemeChoice, WslDeployConfig,
-};
+use crate::settings::{BoxesEngine, ProviderConfig, Settings, ThemeChoice, WslDeployConfig};
 use crate::ui::widgets;
-use crate::worker::ConnectionState;
+use crate::worker::{ConnectionState, DeployReport};
 use crate::wsl_deploy::{self, StepStatus};
 
-/// 主后端类型。
+/// boxes 引擎的接线方式（界面单选项）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProfileKind {
-    /// 本地 WSL2 发行版（自包含后端）。
-    LocalWsl,
-    /// 远端 irisOS / 已部署的 HTTP 入口。
-    Remote,
+pub enum EngineKind {
+    /// 容器引擎套接字（unix:// / npipe:// / ssh://）。
+    Socket,
+    /// 容器引擎命令行（podman / docker / `wsl -d <发行版> -u iris podman`）。
+    Cli,
 }
 
-impl ProfileKind {
-    fn index(self) -> usize {
-        match self {
-            Self::LocalWsl => 0,
-            Self::Remote => 1,
-        }
-    }
-
-    fn from_index(index: usize) -> Self {
-        match index {
-            1 => Self::Remote,
-            _ => Self::LocalWsl,
-        }
-    }
-}
-
-/// boxes 沙盒后端类型（四种）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BoxesKind {
-    /// podman（irisOS 原生）。
-    Podman,
-    /// Docker 引擎。
-    Docker,
-    /// WSL2（AlmaLinux 镜像中的 podman）。
-    Wsl2,
-    /// SSH 远端引擎。
-    Ssh,
-}
-
-impl BoxesKind {
+impl EngineKind {
     /// 单选项标签（顺序与 index 一致）。
-    pub const LABELS: [&'static str; 4] = [
-        "podman（irisOS 原生）",
-        "docker",
-        "wsl2（AlmaLinux 镜像中的 podman）",
-        "ssh",
-    ];
+    pub const LABELS: [&'static str; 2] = ["容器引擎套接字", "容器引擎命令行"];
 
     fn index(self) -> usize {
         match self {
-            Self::Podman => 0,
-            Self::Docker => 1,
-            Self::Wsl2 => 2,
-            Self::Ssh => 3,
+            Self::Socket => 0,
+            Self::Cli => 1,
         }
     }
 
     fn from_index(index: usize) -> Self {
         match index {
-            1 => Self::Docker,
-            2 => Self::Wsl2,
-            3 => Self::Ssh,
-            _ => Self::Podman,
+            0 => Self::Socket,
+            _ => Self::Cli,
         }
     }
 }
@@ -108,19 +69,16 @@ pub enum SettingsEvent {
     SaveAndConnect {
         /// 新设置。
         settings: Settings,
-        /// 新的 API key（空为保留后端已有密钥）。
+        /// 新的 API key（空为保留已有密钥）。
         api_key: Option<String>,
     },
-    /// 停止并断开本地后端。
-    StopBackend {
-        /// 当前设置。
-        settings: Settings,
-    },
+    /// 停止并断开本机后端。
+    StopBackend,
     /// 主题切换即时生效并保存。
     ThemeChanged(ThemeChoice),
-    /// 开始 WSL2 一键部署。
+    /// 开始部署 WSL2 + AlmaLinux + podman。
     StartDeploy {
-        /// 含向导选项的设置。
+        /// 含工具选项的设置。
         settings: Settings,
     },
 }
@@ -166,38 +124,14 @@ pub struct SettingsModel {
     pub settings: Settings,
     /// GPUI Kit `Settings` 的选中页/搜索状态。
     pub panel: Entity<SettingsPanelState>,
-    /// 主后端类型。
-    pub profile_kind: ProfileKind,
-    /// 本地 WSL2 发行版名。
-    pub distro: Entity<InputState>,
-    /// 本地/远端 boxes 租户。
+    /// 引擎接线方式。
+    pub engine_kind: EngineKind,
+    /// 引擎套接字端点。
+    pub endpoint: Entity<InputState>,
+    /// 引擎命令行。
+    pub command: Entity<InputState>,
+    /// 默认沙盒租户。
     pub tenant: Entity<InputState>,
-    /// 远端 infer URL。
-    pub infer_url: Entity<InputState>,
-    /// 远端 infer token 文件。
-    pub infer_token_file: Entity<InputState>,
-    /// 远端 khala 读端点。
-    pub khala_read_url: Entity<InputState>,
-    /// 远端 khala 读 token 文件。
-    pub khala_read_token_file: Entity<InputState>,
-    /// 远端 khala 写端点。
-    pub khala_write_url: Entity<InputState>,
-    /// 远端 khala 写 token 文件。
-    pub khala_write_token_file: Entity<InputState>,
-    /// 远端 boxes 端点。
-    pub boxes_url: Entity<InputState>,
-    /// 远端 boxes token 文件。
-    pub boxes_token_file: Entity<InputState>,
-    /// 远端 boxes 租户。
-    pub boxes_tenant: Entity<InputState>,
-    /// boxes 后端类型。
-    pub boxes_kind: BoxesKind,
-    /// Docker 引擎端点。
-    pub docker_endpoint: Entity<InputState>,
-    /// WSL2 boxes 发行版名。
-    pub boxes_wsl_distro: Entity<InputState>,
-    /// SSH 引擎端点。
-    pub ssh_endpoint: Entity<InputState>,
     /// 模型名。
     pub model: Entity<InputState>,
     /// 接口地址。
@@ -208,14 +142,14 @@ pub struct SettingsModel {
     pub theme: ThemeChoice,
     /// 是否启用本机 shell MCP。
     pub local_shell: bool,
-    /// 部署向导目标发行版。
+    /// WSL2 工具目标发行版。
     pub deploy_distro: Entity<InputState>,
-    /// 后端套件地址/路径。
-    pub deploy_bundle_url: Entity<InputState>,
     /// 是否正在部署。
     pub deploying: bool,
     /// 向导步骤状态。
     pub deploy_steps: Vec<DeployStepView>,
+    /// 部署结果（装好的发行版与建议填进 boxes 的命令行）。
+    pub deploy_result: Option<DeployReport>,
     /// 部署错误。
     pub deploy_error: Option<String>,
     /// 保存/连接错误。
@@ -228,8 +162,6 @@ pub struct SettingsModel {
     pub settings_path: String,
     /// 应用版本。
     pub version: String,
-    /// 部署完成后待回填到输入框的设置。
-    pending_sync: Option<Settings>,
 }
 
 impl EventEmitter<SettingsEvent> for SettingsModel {}
@@ -245,89 +177,33 @@ impl SettingsModel {
         connection: ConnectionState,
     ) -> Self {
         let panel = cx.new(|cx| SettingsPanelState::new(window, cx));
-        let (profile_kind, distro, tenant, remote) = match &settings.profile {
-            Profile::LocalWsl { distro, tenant } => (
-                ProfileKind::LocalWsl,
-                distro.clone(),
-                tenant.clone(),
-                RemoteProfile::default(),
-            ),
-            Profile::Remote { remote } => (
-                ProfileKind::Remote,
-                settings.wsl_deploy.distro.clone(),
-                "iris".to_string(),
-                remote.clone(),
-            ),
-        };
-        let (boxes_kind, docker_endpoint, boxes_wsl_distro, ssh_endpoint) = match &settings.boxes {
-            BoxesBackend::Podman => (
-                BoxesKind::Podman,
+        let (engine_kind, endpoint, command) = match &settings.boxes {
+            BoxesEngine::Socket { endpoint } => {
+                (EngineKind::Socket, endpoint.clone(), "docker".to_string())
+            }
+            BoxesEngine::Cli { command } => (
+                EngineKind::Cli,
                 "unix:///var/run/docker.sock".to_string(),
-                "iris-app".to_string(),
-                "ssh://user@host:22".to_string(),
-            ),
-            BoxesBackend::Docker { endpoint } => (
-                BoxesKind::Docker,
-                endpoint.clone(),
-                "iris-app".to_string(),
-                "ssh://user@host:22".to_string(),
-            ),
-            BoxesBackend::Wsl2 { distro } => (
-                BoxesKind::Wsl2,
-                "unix:///var/run/docker.sock".to_string(),
-                distro.clone(),
-                "ssh://user@host:22".to_string(),
-            ),
-            BoxesBackend::Ssh { endpoint } => (
-                BoxesKind::Ssh,
-                "unix:///var/run/docker.sock".to_string(),
-                "iris-app".to_string(),
-                endpoint.clone(),
+                command.clone(),
             ),
         };
         let input =
             |window: &mut Window, cx: &mut Context<Self>, placeholder: &str, value: &str| {
                 widgets::new_input(window, cx, placeholder, value)
             };
-        let distro_input = input(window, cx, "WSL 发行版名（如 iris-app）", &distro);
-        let tenant_input = input(window, cx, "boxes 租户 id（如 iris）", &tenant);
-        let infer_url = input(window, cx, "http://iris.local:8080", &remote.infer_url);
-        let infer_token_file = input(window, cx, "infer token 文件路径", &remote.infer_token_file);
-        let khala_read_url = input(
+        let endpoint = input(
             window,
             cx,
-            "khala 读端点 URL（可空）",
-            &remote.khala_read_url,
+            "unix:///var/run/docker.sock 或 npipe:////./pipe/docker_engine",
+            &endpoint,
         );
-        let khala_read_token_file = input(
+        let command = input(
             window,
             cx,
-            "khala 读 token 文件",
-            &remote.khala_read_token_file,
+            "podman、docker 或 wsl -d iris-app -u iris podman",
+            &command,
         );
-        let khala_write_url = input(
-            window,
-            cx,
-            "khala 写端点 URL（可空）",
-            &remote.khala_write_url,
-        );
-        let khala_write_token_file = input(
-            window,
-            cx,
-            "khala 写 token 文件",
-            &remote.khala_write_token_file,
-        );
-        let boxes_url_input = input(window, cx, "boxes 端点 URL（可空）", &remote.boxes_url);
-        let boxes_token_file = input(window, cx, "boxes token 文件", &remote.boxes_token_file);
-        let boxes_tenant_input = input(window, cx, "boxes 租户", &remote.boxes_tenant);
-        let docker_endpoint = input(window, cx, "unix:///var/run/docker.sock", &docker_endpoint);
-        let boxes_wsl_distro = input(
-            window,
-            cx,
-            "WSL2 发行版名（如 iris-app）",
-            &boxes_wsl_distro,
-        );
-        let ssh_endpoint = input(window, cx, "ssh://user@host[:port]", &ssh_endpoint);
+        let tenant = input(window, cx, "默认沙盒租户（如 iris）", &settings.tenant);
         let model_input = input(
             window,
             cx,
@@ -347,47 +223,28 @@ impl SettingsModel {
             "部署到哪条 WSL 发行版（如 iris-app）",
             &settings.wsl_deploy.distro,
         );
-        let deploy_bundle_url = input(
-            window,
-            cx,
-            "iris-wsl-backend.tar.gz 下载地址或本地路径",
-            &settings.wsl_deploy.backend_bundle_url,
-        );
         Self {
             settings: settings.clone(),
             panel,
-            profile_kind,
-            distro: distro_input,
-            tenant: tenant_input,
-            infer_url,
-            infer_token_file,
-            khala_read_url,
-            khala_read_token_file,
-            khala_write_url,
-            khala_write_token_file,
-            boxes_url: boxes_url_input,
-            boxes_token_file,
-            boxes_tenant: boxes_tenant_input,
-            boxes_kind,
-            docker_endpoint,
-            boxes_wsl_distro,
-            ssh_endpoint,
+            engine_kind,
+            endpoint,
+            command,
+            tenant,
             model: model_input,
             base_url,
             api_key,
             theme: settings.theme,
             local_shell: settings.local_shell,
             deploy_distro,
-            deploy_bundle_url,
             deploying: false,
             deploy_steps: new_deploy_steps(),
+            deploy_result: None,
             deploy_error: None,
             save_error: None,
             connection,
             data_dir: data_dir.display().to_string(),
             settings_path: settings_path.display().to_string(),
             version: crate::version().to_string(),
-            pending_sync: None,
         }
     }
 
@@ -399,187 +256,63 @@ impl SettingsModel {
         }
     }
 
-    fn apply_pending_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(settings) = self.pending_sync.take() else {
-            return;
-        };
-        self.settings = settings.clone();
-        self.theme = settings.theme;
-        self.local_shell = settings.local_shell;
-        match &settings.profile {
-            Profile::LocalWsl { distro, tenant } => {
-                self.profile_kind = ProfileKind::LocalWsl;
-                widgets::set_input_value(&self.distro, distro, window, cx);
-                widgets::set_input_value(&self.tenant, tenant, window, cx);
-            }
-            Profile::Remote { remote } => {
-                self.profile_kind = ProfileKind::Remote;
-                widgets::set_input_value(&self.infer_url, &remote.infer_url, window, cx);
-                widgets::set_input_value(
-                    &self.infer_token_file,
-                    &remote.infer_token_file,
-                    window,
-                    cx,
-                );
-                widgets::set_input_value(&self.boxes_url, &remote.boxes_url, window, cx);
-                widgets::set_input_value(
-                    &self.boxes_token_file,
-                    &remote.boxes_token_file,
-                    window,
-                    cx,
-                );
-                widgets::set_input_value(&self.boxes_tenant, &remote.boxes_tenant, window, cx);
-            }
-        }
-        match &settings.boxes {
-            BoxesBackend::Wsl2 { distro } => {
-                self.boxes_kind = BoxesKind::Wsl2;
-                widgets::set_input_value(&self.boxes_wsl_distro, distro, window, cx);
-            }
-            BoxesBackend::Docker { endpoint } => {
-                self.boxes_kind = BoxesKind::Docker;
-                widgets::set_input_value(&self.docker_endpoint, endpoint, window, cx);
-            }
-            BoxesBackend::Ssh { endpoint } => {
-                self.boxes_kind = BoxesKind::Ssh;
-                widgets::set_input_value(&self.ssh_endpoint, endpoint, window, cx);
-            }
-            BoxesBackend::Podman => self.boxes_kind = BoxesKind::Podman,
-        }
-        widgets::set_input_value(&self.deploy_distro, &settings.wsl_deploy.distro, window, cx);
-        widgets::set_input_value(
-            &self.deploy_bundle_url,
-            &settings.wsl_deploy.backend_bundle_url,
-            window,
-            cx,
-        );
-    }
-
     fn collect(&self, cx: &App) -> Result<(Settings, Option<String>), String> {
-        let profile = match self.profile_kind {
-            ProfileKind::LocalWsl => {
-                let distro = widgets::input_value(&self.distro, cx).trim().to_string();
-                let tenant = widgets::input_value(&self.tenant, cx).trim().to_string();
-                if distro.is_empty() {
-                    return Err("本地 WSL2 需要填写发行版名".to_string());
-                }
-                if tenant.is_empty() {
-                    return Err("boxes 租户 id 不能为空".to_string());
-                }
-                Profile::LocalWsl { distro, tenant }
-            }
-            ProfileKind::Remote => {
-                let infer_url = widgets::input_value(&self.infer_url, cx).trim().to_string();
-                let infer_token_file = widgets::input_value(&self.infer_token_file, cx)
-                    .trim()
-                    .to_string();
-                if infer_url.is_empty() {
-                    return Err("远端模式需要填写 infer URL".to_string());
-                }
-                if infer_token_file.is_empty() {
-                    return Err("远端模式需要填写 infer token 文件".to_string());
-                }
-                let boxes_tenant = widgets::input_value(&self.boxes_tenant, cx)
-                    .trim()
-                    .to_string();
-                Profile::Remote {
-                    remote: RemoteProfile {
-                        infer_url,
-                        infer_token_file,
-                        khala_read_url: widgets::input_value(&self.khala_read_url, cx)
-                            .trim()
-                            .to_string(),
-                        khala_read_token_file: widgets::input_value(
-                            &self.khala_read_token_file,
-                            cx,
-                        )
-                        .trim()
-                        .to_string(),
-                        khala_write_url: widgets::input_value(&self.khala_write_url, cx)
-                            .trim()
-                            .to_string(),
-                        khala_write_token_file: widgets::input_value(
-                            &self.khala_write_token_file,
-                            cx,
-                        )
-                        .trim()
-                        .to_string(),
-                        boxes_url: widgets::input_value(&self.boxes_url, cx).trim().to_string(),
-                        boxes_token_file: widgets::input_value(&self.boxes_token_file, cx)
-                            .trim()
-                            .to_string(),
-                        boxes_tenant: if boxes_tenant.is_empty() {
-                            "iris".to_string()
-                        } else {
-                            boxes_tenant
-                        },
-                    },
-                }
-            }
-        };
-        let boxes = match self.boxes_kind {
-            BoxesKind::Podman => BoxesBackend::Podman,
-            BoxesKind::Docker => {
-                let endpoint = widgets::input_value(&self.docker_endpoint, cx)
-                    .trim()
-                    .to_string();
+        let mut settings = self.settings.clone();
+        let boxes = match self.engine_kind {
+            EngineKind::Socket => {
+                let endpoint = widgets::input_value(&self.endpoint, cx).trim().to_string();
                 if endpoint.is_empty() {
-                    return Err("Docker 引擎端点不能为空".to_string());
+                    return Err(
+                        "引擎套接字不能为空（如 unix:///var/run/docker.sock 或 npipe:////./pipe/docker_engine）"
+                            .to_string(),
+                    );
                 }
                 if !(endpoint.starts_with("unix://")
                     || endpoint.starts_with("npipe://")
-                    || endpoint.starts_with("ssh://"))
+                    || endpoint.starts_with("ssh://")
+                    || endpoint.starts_with('/'))
                 {
                     return Err(
-                        "Docker 引擎端点必须是 unix://、npipe:// 或 ssh:// 开头".to_string()
+                        "引擎套接字必须是 unix://、npipe://、ssh:// 开头或绝对路径".to_string()
                     );
                 }
-                BoxesBackend::Docker { endpoint }
+                BoxesEngine::Socket { endpoint }
             }
-            BoxesKind::Wsl2 => {
-                let distro = widgets::input_value(&self.boxes_wsl_distro, cx)
-                    .trim()
-                    .to_string();
-                if distro.is_empty() {
-                    return Err("WSL2 沙盒后端需要填写发行版名".to_string());
+            EngineKind::Cli => {
+                let command = widgets::input_value(&self.command, cx).trim().to_string();
+                if command.is_empty() {
+                    return Err(
+                        "引擎命令行不能为空（如 podman、docker 或 wsl -d iris-app -u iris podman）"
+                            .to_string(),
+                    );
                 }
-                BoxesBackend::Wsl2 { distro }
-            }
-            BoxesKind::Ssh => {
-                let endpoint = widgets::input_value(&self.ssh_endpoint, cx)
-                    .trim()
-                    .to_string();
-                if endpoint.is_empty() {
-                    return Err("SSH 引擎端点不能为空".to_string());
-                }
-                if !endpoint.starts_with("ssh://") {
-                    return Err("SSH 引擎端点必须以 ssh:// 开头".to_string());
-                }
-                BoxesBackend::Ssh { endpoint }
+                BoxesEngine::Cli { command }
             }
         };
-        let deploy_distro = widgets::input_value(&self.deploy_distro, cx)
-            .trim()
-            .to_string();
-        let deploy_distro = if deploy_distro.is_empty() {
-            "iris-app".to_string()
-        } else {
-            deploy_distro
-        };
-        let mut settings = self.settings.clone();
+        let tenant = widgets::input_value(&self.tenant, cx).trim().to_string();
+        if tenant.is_empty() {
+            return Err("默认沙盒租户不能为空（如 iris）".to_string());
+        }
         settings.provider = ProviderConfig {
             model: widgets::input_value(&self.model, cx).trim().to_string(),
             base_url: widgets::input_value(&self.base_url, cx).trim().to_string(),
         };
-        settings.profile = profile;
         settings.boxes = boxes;
+        settings.tenant = tenant;
         settings.theme = self.theme;
         settings.local_shell = self.local_shell;
+        let deploy_distro = {
+            let raw = widgets::input_value(&self.deploy_distro, cx)
+                .trim()
+                .to_string();
+            if raw.is_empty() {
+                "iris-app".to_string()
+            } else {
+                raw
+            }
+        };
         settings.wsl_deploy = WslDeployConfig {
             distro: deploy_distro,
-            backend_bundle_url: widgets::input_value(&self.deploy_bundle_url, cx)
-                .trim()
-                .to_string(),
         };
         let api_key = widgets::input_value(&self.api_key, cx).trim().to_string();
         let api_key = (!api_key.is_empty()).then_some(api_key);
@@ -605,16 +338,7 @@ impl SettingsModel {
     }
 
     fn stop_backend(&mut self, cx: &mut Context<Self>) {
-        let settings = match self.collect(cx) {
-            Ok((settings, _)) => settings,
-            Err(error) => {
-                self.save_error = Some(error);
-                cx.notify();
-                return;
-            }
-        };
-        self.save_error = None;
-        cx.emit(SettingsEvent::StopBackend { settings });
+        cx.emit(SettingsEvent::StopBackend);
         cx.notify();
     }
 
@@ -622,8 +346,8 @@ impl SettingsModel {
         if self.deploying {
             return;
         }
-        // 部署向导只依赖向导自己的两个字段；不要求当前主后端已经填完整
-        // （新系统里用户可能还在默认/未配置状态）。
+        // WSL2 工具只看自己的一个字段：不要求沙盒引擎已经填对（它跟 boxes 无关，
+        // 部署期间用户可以继续改 boxes 的设置）。
         let distro = widgets::input_value(&self.deploy_distro, cx)
             .trim()
             .to_string();
@@ -633,17 +357,12 @@ impl SettingsModel {
             distro
         };
         let mut settings = self.settings.clone();
-        settings.wsl_deploy = WslDeployConfig {
-            distro,
-            backend_bundle_url: widgets::input_value(&self.deploy_bundle_url, cx)
-                .trim()
-                .to_string(),
-        };
+        settings.wsl_deploy = WslDeployConfig { distro };
         self.save_error = None;
         self.deploy_error = None;
+        self.deploy_result = None;
         self.deploying = true;
         self.deploy_steps = new_deploy_steps();
-        self.settings = settings.clone();
         cx.emit(SettingsEvent::StartDeploy { settings });
         cx.notify();
     }
@@ -667,14 +386,17 @@ impl SettingsModel {
         cx.notify();
     }
 
-    /// 部署结束：成功时保存新设置并等待下一帧回填输入框。
-    pub fn on_deploy_finished(&mut self, result: Result<Settings, String>, cx: &mut Context<Self>) {
+    /// 部署结束：成功时记下可用的引擎命令行，失败时记下错误。
+    pub fn on_deploy_finished(
+        &mut self,
+        result: Result<DeployReport, String>,
+        cx: &mut Context<Self>,
+    ) {
         self.deploying = false;
         match result {
-            Ok(settings) => {
+            Ok(report) => {
                 self.deploy_error = None;
-                self.settings = settings.clone();
-                self.pending_sync = Some(settings);
+                self.deploy_result = Some(report);
             }
             Err(error) => {
                 self.deploy_error = Some(error);
@@ -720,164 +442,54 @@ fn input_item(
     }
 }
 
-fn profile_group(model: Entity<SettingsModel>, kind: ProfileKind) -> SettingGroup {
+fn engine_group(model: Entity<SettingsModel>, kind: EngineKind) -> SettingGroup {
     let radio_model = model.clone();
-    let group = SettingGroup::new().title("主后端").item(
-        SettingItem::new(
-            "连接方式",
-            SettingField::<SharedString>::render(move |_, _, cx| {
-                let current = radio_model.read(cx).profile_kind.index();
-                let entity = radio_model.clone();
-                RadioGroup::horizontal("settings-profile-radio")
-                    .children(["本地 WSL2 后端", "远端 irisOS"])
-                    .selected_index(Some(current))
-                    .on_change(move |index, _, cx| {
-                        let kind = ProfileKind::from_index(*index);
-                        entity.update(cx, |model, cx| {
-                            model.profile_kind = kind;
-                            cx.notify();
-                        });
-                    })
-            }),
+    let group = SettingGroup::new()
+        .title("沙盒引擎（boxes）")
+        .item(
+            SettingItem::new(
+                "引擎接线方式",
+                SettingField::<SharedString>::render(move |_, _, cx| {
+                    let current = radio_model.read(cx).engine_kind.index();
+                    let entity = radio_model.clone();
+                    RadioGroup::horizontal("settings-engine-radio")
+                        .children(EngineKind::LABELS)
+                        .selected_index(Some(current))
+                        .on_change(move |index, _, cx| {
+                            let kind = EngineKind::from_index(*index);
+                            entity.update(cx, |model, cx| {
+                                model.engine_kind = kind;
+                                cx.notify();
+                            });
+                        })
+                }),
+            )
+            .id("engine-kind")
+            .description(
+                "套接字：直接连容器引擎的 API（Docker Desktop 的命名管道或 Linux 的 unix://）；命令行：调 podman / docker，可以是带前缀的命令（如 wsl -d iris-app -u iris podman）。",
+            ),
         )
-        .id("profile-kind")
-        .description("本地 WSL2 在后端发行版里自包含 infer + boxes + khala；远端模式连接已部署的 irisOS 对外 HTTP 入口。"),
-    );
+        .item(input_item(
+            model.clone(),
+            "field-tenant",
+            "默认沙盒租户",
+            Some("初始沙箱的租户 id；其余沙箱在沙盒面板里新建、切换、删除"),
+            |model| model.tenant.clone(),
+        ));
     match kind {
-        ProfileKind::LocalWsl => group
-            .item(input_item(
-                model.clone(),
-                "field-distro",
-                "WSL 发行版名",
-                Some("只允许字母、数字、连字符与下划线；首次连接按需导入 rootfs 或使用 WSL2 一键部署"),
-                |model| model.distro.clone(),
-            ))
-            .item(input_item(
-                model,
-                "field-tenant",
-                "boxes 租户 id",
-                Some("初始/默认沙箱；其余沙箱在沙盒面板里新建、切换、删除"),
-                |model| model.tenant.clone(),
-            )),
-        ProfileKind::Remote => group,
-    }
-}
-
-fn remote_group(model: Entity<SettingsModel>) -> SettingGroup {
-    SettingGroup::new()
-        .title("远端 irisOS 入口")
-        .item(input_item(
-            model.clone(),
-            "field-infer-url",
-            "infer URL",
-            None,
-            |model| model.infer_url.clone(),
-        ))
-        .item(input_item(
-            model.clone(),
-            "field-infer-token-file",
-            "infer token 文件",
-            Some("本地路径，~ 可展开"),
-            |model| model.infer_token_file.clone(),
-        ))
-        .item(input_item(
-            model.clone(),
-            "field-khala-read-url",
-            "khala 读端点 URL",
-            Some("空表示不接 khala"),
-            |model| model.khala_read_url.clone(),
-        ))
-        .item(input_item(
-            model.clone(),
-            "field-khala-read-token",
-            "khala 读 token 文件",
-            None,
-            |model| model.khala_read_token_file.clone(),
-        ))
-        .item(input_item(
-            model.clone(),
-            "field-khala-write-url",
-            "khala 写端点 URL",
-            Some("空表示只读（不能改图）"),
-            |model| model.khala_write_url.clone(),
-        ))
-        .item(input_item(
-            model.clone(),
-            "field-khala-write-token",
-            "khala 写 token 文件",
-            None,
-            |model| model.khala_write_token_file.clone(),
-        ))
-        .item(input_item(
-            model.clone(),
-            "field-boxes-url",
-            "boxes 端点 URL",
-            Some("形如 http://host:4723/tenants/<tenant>/mcp；空表示不接沙盒面板"),
-            |model| model.boxes_url.clone(),
-        ))
-        .item(input_item(
-            model.clone(),
-            "field-boxes-token-file",
-            "boxes token 文件",
-            None,
-            |model| model.boxes_token_file.clone(),
-        ))
-        .item(input_item(
+        EngineKind::Socket => group.item(input_item(
             model,
-            "field-boxes-tenant",
-            "boxes 租户",
-            Some("默认初始沙箱名，如 iris"),
-            |model| model.boxes_tenant.clone(),
-        ))
-}
-
-fn boxes_group(model: Entity<SettingsModel>, kind: BoxesKind) -> SettingGroup {
-    let radio_model = model.clone();
-    let group = SettingGroup::new().title("沙盒后端（boxes）").item(
-        SettingItem::new(
-            "沙盒容器跑在哪里",
-            SettingField::<SharedString>::render(move |_, _, cx| {
-                let current = radio_model.read(cx).boxes_kind.index();
-                let entity = radio_model.clone();
-                RadioGroup::vertical("settings-boxes-radio")
-                    .children(BoxesKind::LABELS)
-                    .selected_index(Some(current))
-                    .on_change(move |index, _, cx| {
-                        let kind = BoxesKind::from_index(*index);
-                        entity.update(cx, |model, cx| {
-                            model.boxes_kind = kind;
-                            cx.notify();
-                        });
-                    })
-            }),
-        )
-        .id("boxes-kind")
-        .description(
-            "四种后端分别配置；多沙箱（新建/切换/删除）在沙盒面板里完成，与后端类型无关。",
-        ),
-    );
-    match kind {
-        BoxesKind::Podman => group,
-        BoxesKind::Docker => group.item(input_item(
-            model,
-            "field-docker-endpoint",
-            "Docker 引擎端点",
+            "field-engine-endpoint",
+            "引擎套接字",
             Some("unix:///var/run/docker.sock、npipe:////./pipe/docker_engine 或 ssh://user@host[:port]"),
-            |model| model.docker_endpoint.clone(),
+            |model| model.endpoint.clone(),
         )),
-        BoxesKind::Wsl2 => group.item(input_item(
-            model.clone(),
-            "field-boxes-wsl-distro",
-            "WSL2 发行版名",
-            Some("默认 iris-app；与主后端同发行版时直接复用，否则按需导入并只拉起 boxes。AlmaLinux 10 镜像里的 rootless podman 跑沙箱。"),
-            |model| model.boxes_wsl_distro.clone(),
-        )),
-        BoxesKind::Ssh => group.item(input_item(
+        EngineKind::Cli => group.item(input_item(
             model,
-            "field-ssh-endpoint",
-            "SSH 引擎端点",
-            Some("ssh://user@host[:port]；远端需能跑 docker dial-stdio，引擎种类按 /version 自动探测"),
-            |model| model.ssh_endpoint.clone(),
+            "field-engine-command",
+            "引擎命令行",
+            Some("podman、docker 或 wsl -d iris-app -u iris podman；命令按空白切成程序与固定参数"),
+            |model| model.command.clone(),
         )),
     }
 }
@@ -893,7 +505,7 @@ fn connection_label(state: &ConnectionState) -> &'static str {
 
 fn save_group(model: Entity<SettingsModel>) -> SettingGroup {
     SettingGroup::new()
-        .title("保存并生效")
+        .title("本机后端")
         .item(SettingItem::render(move |_, _, cx| {
             let state = model.read(cx).connection.clone();
             let error = model.read(cx).save_error.clone();
@@ -926,14 +538,14 @@ fn save_group(model: Entity<SettingsModel>) -> SettingGroup {
                         .child(
                             Button::new("settings-stop-backend")
                                 .outline()
-                                .label("停止本地后端")
+                                .label("停止本机后端")
                                 .on_click(move |_, _, cx| {
                                     stop_entity.update(cx, |model, cx| model.stop_backend(cx));
                                 }),
                         ),
                 )
                 .child(widgets::hint(
-                    "保存后立即应用并重连；API key 只通过标准输入传给后端，不写进 settings.json。",
+                    "保存后立即拉起本机 infer / boxes / khala 并重连；API key 只写进数据目录下权限 0600 的密钥文件，不进 settings.json。",
                     cx,
                 ))
         }))
@@ -960,28 +572,19 @@ fn model_group(model: Entity<SettingsModel>) -> SettingGroup {
             model,
             "field-api-key",
             "API key（write-only）",
-            Some("只通过 wsl 标准输入传给后端，不落 Windows 磁盘；留空保留已有密钥"),
+            Some("写进本机密钥文件，不落 settings.json；留空保留已有密钥"),
             |model| model.api_key.clone(),
         ))
 }
 
 fn deploy_group(model: Entity<SettingsModel>) -> SettingGroup {
-    SettingGroup::new()
-        .title("部署目标")
-        .item(input_item(
-            model.clone(),
-            "field-deploy-distro",
-            "部署到哪条 WSL 发行版",
-            Some("默认 iris-app；已存在则复用，缺失则从 AlmaLinux 镜像导入"),
-            |model| model.deploy_distro.clone(),
-        ))
-        .item(input_item(
-            model,
-            "field-deploy-bundle",
-            "后端套件地址",
-            Some("iris-wsl-backend.tar.gz 的下载地址或本地路径；空时用应用同目录的套件"),
-            |model| model.deploy_bundle_url.clone(),
-        ))
+    SettingGroup::new().title("工具选项").item(input_item(
+        model,
+        "field-deploy-distro",
+        "部署到哪条 WSL 发行版",
+        Some("默认 iris-app；已存在则复用，缺失则从 AlmaLinux 官方镜像导入"),
+        |model| model.deploy_distro.clone(),
+    ))
 }
 
 fn deploy_steps_group(model: Entity<SettingsModel>) -> SettingGroup {
@@ -992,6 +595,7 @@ fn deploy_steps_group(model: Entity<SettingsModel>) -> SettingGroup {
             let deploying = model_ref.deploying;
             let steps = model_ref.deploy_steps.clone();
             let error = model_ref.deploy_error.clone();
+            let result = model_ref.deploy_result.clone();
             let current = steps
                 .iter()
                 .position(|step| step.state == StepState::Running)
@@ -1034,6 +638,16 @@ fn deploy_steps_group(model: Entity<SettingsModel>) -> SettingGroup {
                         .items(items),
                 )
                 .when_some(error, |this, error| this.child(widgets::error_text(error, cx)))
+                .when_some(result, |this, report| {
+                    this.child(
+                        Label::new(format!(
+                            "{} 已就绪。把 boxes 引擎设为「容器引擎命令行」并填 `{}`，再保存并连接。",
+                            report.distro, report.boxes_cli
+                        ))
+                        .text_size(px(13.0))
+                        .text_color(colors.foreground),
+                    )
+                })
                 .child(
                     Button::new("deploy-wsl2")
                         .primary()
@@ -1046,7 +660,7 @@ fn deploy_steps_group(model: Entity<SettingsModel>) -> SettingGroup {
                         }),
                 )
                 .child(widgets::hint(
-                    "联网部署：下载并校验 AlmaLinux 10 官方 WSL 镜像 → 导入发行版 → 安装 podman → 上传 Iris 后端 → 拉取 AlmaLinux 沙箱镜像 → 配置并启动 boxes → 创建初始沙箱容器。启用 WSL2 需要管理员权限，必要时重启 Windows 后重试。",
+                    "联网部署：下载并校验 AlmaLinux 10 官方 WSL 镜像 → 导入发行版 → 安装 podman → 创建 iris 用户（rootless podman 需要 subuid/subgid）→ 验证 podman。这是和 boxes 无关的独立工具，不改动当前设置；启用 WSL2 需要管理员权限，必要时重启 Windows 后重试。",
                     cx,
                 ))
         }))
@@ -1078,30 +692,30 @@ fn appearance_group(model: Entity<SettingsModel>) -> SettingGroup {
 }
 
 fn tools_group(model: Entity<SettingsModel>) -> SettingGroup {
-    SettingGroup::new()
-        .title("本机工具")
-        .item(
-            SettingItem::new(
-                "本机 shell MCP",
-                SettingField::switch(
-                    {
-                        let model = model.clone();
-                        move |cx: &App| model.read(cx).local_shell
-                    },
-                    {
-                        let model = model.clone();
-                        move |checked: bool, cx: &mut App| {
-                            model.update(cx, |model, cx| {
-                                model.local_shell = checked;
-                                cx.notify();
-                            });
-                        }
-                    },
-                ),
-            )
-            .id("local-shell")
-            .description("向 infer 暴露本机 shell 工具（随机端口 + 随机 Bearer 凭据，仅本地 WSL2 后端可用；高风险，默认关闭）"),
+    SettingGroup::new().title("本机工具").item(
+        SettingItem::new(
+            "本机 shell MCP",
+            SettingField::switch(
+                {
+                    let model = model.clone();
+                    move |cx: &App| model.read(cx).local_shell
+                },
+                {
+                    let model = model.clone();
+                    move |checked: bool, cx: &mut App| {
+                        model.update(cx, |model, cx| {
+                            model.local_shell = checked;
+                            cx.notify();
+                        });
+                    }
+                },
+            ),
         )
+        .id("local-shell")
+        .description(
+            "向 infer 暴露本机 shell 工具（随机端口 + 随机 Bearer 凭据；高风险，默认关闭）",
+        ),
+    )
 }
 
 fn about_group(model: Entity<SettingsModel>) -> SettingGroup {
@@ -1142,30 +756,18 @@ fn about_group(model: Entity<SettingsModel>) -> SettingGroup {
 /// 渲染设置视图：从 GPUI Kit `Settings` 左侧多层菜单进入各个页面与设置组。
 pub(crate) fn render(
     view: &mut AppView,
-    window: &mut Window,
+    _window: &mut Window,
     cx: &mut Context<AppView>,
 ) -> AnyElement {
     let model = view.settings_ui.clone();
-    model.update(cx, |model, cx| model.apply_pending_sync(window, cx));
-    let (profile_kind, boxes_kind, panel) = {
+    let (engine_kind, panel) = {
         let model_ref = model.read(cx);
-        (
-            model_ref.profile_kind,
-            model_ref.boxes_kind,
-            model_ref.panel.clone(),
-        )
+        (model_ref.engine_kind, model_ref.panel.clone())
     };
-    let mut backend_page = SettingPage::new("连接与后端")
+    let backend_page = SettingPage::new("沙盒引擎")
         .icon(Icon::new(IconName::Settings))
-        .description(
-            "主后端（本地 WSL2 / 远端 irisOS）与沙盒后端（podman / docker / wsl2 / ssh）分别配置。",
-        )
-        .group(profile_group(model.clone(), profile_kind));
-    if profile_kind == ProfileKind::Remote {
-        backend_page = backend_page.group(remote_group(model.clone()));
-    }
-    backend_page = backend_page
-        .group(boxes_group(model.clone(), boxes_kind))
+        .description("boxes 用套接字还是命令行接容器引擎；infer / boxes / khala 都是本机原生进程，由应用自己拉起。")
+        .group(engine_group(model.clone(), engine_kind))
         .group(save_group(model.clone()));
 
     let model_page = SettingPage::new("模型")
@@ -1174,9 +776,9 @@ pub(crate) fn render(
         .group(model_group(model.clone()))
         .group(save_group(model.clone()));
 
-    let deploy_page = SettingPage::new("WSL2 一键部署")
+    let deploy_page = SettingPage::new("WSL2 工具")
         .icon(Icon::new(IconName::Play))
-        .description("新系统联网部署 WSL2 + AlmaLinux 10 + podman + 沙箱容器。")
+        .description("在新系统里联网部署 WSL2 + AlmaLinux 10 + podman；与 boxes 无关，装好后把引擎命令行指向它即可。")
         .group(deploy_group(model.clone()))
         .group(deploy_steps_group(model.clone()));
 
@@ -1205,11 +807,11 @@ pub(crate) fn render(
                 .sidebar_width(px(230.0))
                 .with_group_variant(GroupBoxVariant::Outline)
                 .section(
-                    SettingSection::new("连接")
+                    SettingSection::new("后端")
                         .page(backend_page)
                         .page(model_page),
                 )
-                .section(SettingSection::new("部署").page(deploy_page))
+                .section(SettingSection::new("工具").page(deploy_page))
                 .section(
                     SettingSection::new("应用")
                         .page(appearance_page)

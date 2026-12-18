@@ -15,7 +15,7 @@ use gpui_kit::{
 
 use crate::format::truncate;
 use crate::model::CardSpec;
-use crate::settings::{Profile, Settings, SettingsStore, data_dir};
+use crate::settings::{Settings, SettingsStore, data_dir};
 use crate::ui::{agents, boxes, chat, khala, settings as settings_ui, widgets};
 use crate::worker::{Command, ConnectionState, Event, NoticeLevel, WorkerHandle};
 
@@ -260,8 +260,8 @@ impl AppView {
                 });
                 self.worker.send(Command::Connect { settings, api_key });
             }
-            settings_ui::SettingsEvent::StopBackend { settings } => {
-                self.worker.send(Command::StopBackend { settings });
+            settings_ui::SettingsEvent::StopBackend => {
+                self.worker.send(Command::StopBackend);
             }
             settings_ui::SettingsEvent::ThemeChanged(choice) => {
                 self.settings.theme = choice;
@@ -466,36 +466,24 @@ impl AppView {
                 });
             }
             Event::DeployDone { result } => {
-                let updated = result.as_ref().ok().cloned();
+                let report = result.as_ref().ok().cloned();
                 let failed = result.as_ref().err().cloned();
                 self.settings_ui
                     .update(cx, |model, cx| model.on_deploy_finished(result, cx));
-                match (updated, failed) {
-                    (Some(updated), _) => {
-                        self.settings.profile = updated.profile.clone();
-                        self.settings.boxes = updated.boxes.clone();
-                        self.settings.wsl_deploy = updated.wsl_deploy.clone();
-                        if let Err(error) = self.settings_store.save(&self.settings) {
-                            self.notice = Some(Notice {
-                                level: NoticeLevel::Error,
-                                text: format!("保存设置失败：{error}"),
-                            });
-                        }
-                        let distro = match &updated.profile {
-                            Profile::LocalWsl { distro, .. } => distro.clone(),
-                            Profile::Remote { .. } => String::new(),
-                        };
+                match (report, failed) {
+                    (Some(report), _) => {
                         self.notice = Some(Notice {
                             level: NoticeLevel::Info,
                             text: format!(
-                                "WSL2 后端已部署（{distro} + AlmaLinux + podman）。填好模型与 API key 后点「保存并连接」。"
+                                "WSL2 工具完成：{} 已装好 podman。把 boxes 引擎命令行填为 `{}` 后保存并连接。",
+                                report.distro, report.boxes_cli
                             ),
                         });
                     }
                     (None, Some(error)) => {
                         self.notice = Some(Notice {
                             level: NoticeLevel::Error,
-                            text: format!("WSL2 部署失败：{error}"),
+                            text: format!("WSL2 工具失败：{error}"),
                         });
                     }
                     _ => {}

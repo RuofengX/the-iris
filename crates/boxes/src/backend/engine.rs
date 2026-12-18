@@ -34,7 +34,7 @@ use futures::StreamExt;
 use super::{
     BackendError, ContainerBackend, ContainerInfo, ContainerSpec, EngineChoice, EngineEndpoint,
     EngineKind, ExecHandle, ImageAction, WORKSPACE_MOUNT, archive_exists, decide_image_action,
-    parse_engine_endpoint,
+    kill_process_group_options, parse_engine_endpoint,
 };
 use crate::tenant::{LABEL_MANAGED, LABEL_SPEC, LABEL_TENANT, MANAGED_VALUE};
 
@@ -50,35 +50,6 @@ fn bollard_timeout(timeout_secs: u64) -> u64 {
         timeout_secs
     }
 }
-
-/// 容器内杀掉进程组的脚本。
-///
-/// `$1` 是 wrapper 记录的 pid 文件（shell 进程是 setsid 的会话首进程，pid 即
-/// pgid）；先 TERM 整组，等待片刻后 KILL，失败不影响调用方。
-///
-/// wrapper 刚启动时可能还没写 pid 文件（特别是取消正好落在 start_exec 里），
-/// 所以读 pid 文件做有限重试：短间隔、有限次，最多等约 1 秒；仍读不到就放弃，
-/// 不无限循环，也不让 kill 调用永久挂起。
-const KILL_SCRIPT: &str = r#"p=
-i=0
-while [ "$i" -lt 20 ]; do
-  p=$(cat "$1" 2>/dev/null) || p=
-  case "$p" in *[!0-9]*|'') p=;; esac
-  if [ -n "$p" ]; then break; fi
-  sleep 0.05
-  i=$((i+1))
-done
-if [ -z "$p" ]; then exit 0; fi
-kill -TERM "-$p" 2>/dev/null || kill -TERM "$p" 2>/dev/null || true
-i=0
-while [ "$i" -lt 10 ]; do
-  if ! kill -0 "-$p" 2>/dev/null && ! kill -0 "$p" 2>/dev/null; then exit 0; fi
-  sleep 0.1
-  i=$((i+1))
-done
-kill -KILL "-$p" 2>/dev/null || kill -KILL "$p" 2>/dev/null || true
-exit 0
-"#;
 
 /// 用 bollard 连接容器引擎（Podman / Docker）。
 pub struct EngineBackend {
@@ -558,9 +529,15 @@ impl ContainerBackend for EngineBackend {
                 "exec 意外地以 detach 模式启动".to_string(),
             ));
         }
+        let StartExecResults::Attached { output, input } = started else {
+            unreachable!("上面刚检查过不是 Detached");
+        };
         Ok(ExecHandle {
             exec_id: exec.id,
-            results: started,
+            output: Box::pin(
+                output.map(|item| item.map_err(|error| BackendError::runtime("读取输出", error))),
+            ),
+            input: Some(input),
         })
     }
 
@@ -577,34 +554,15 @@ impl ContainerBackend for EngineBackend {
         container: &str,
         pid_file: &str,
     ) -> Result<(), BackendError> {
-        let options = CreateExecOptions::<String> {
-            attach_stdin: Some(false),
-            attach_stdout: Some(true),
-            attach_stderr: Some(true),
-            tty: Some(false),
-            detach_keys: None,
-            env: None,
-            cmd: Some(vec![
-                "/bin/sh".to_string(),
-                "-c".to_string(),
-                KILL_SCRIPT.to_string(),
-                "boxes".to_string(),
-                pid_file.to_string(),
-            ]),
-            privileged: Some(false),
-            user: None,
-            working_dir: Some(WORKSPACE_MOUNT.to_string()),
-        };
-        let ExecHandle { results, .. } = match self.start_exec(container, options).await {
+        let options = kill_process_group_options(pid_file);
+        let handle = match self.start_exec(container, options).await {
             Ok(handle) => handle,
             Err(BackendError::ContainerNotFound(_)) => return Ok(()),
             Err(error) => return Err(error),
         };
-        let StartExecResults::Attached { mut output, .. } = results else {
-            return Ok(());
-        };
+        let mut output = handle.output;
         while let Some(item) = output.next().await {
-            item.map_err(|error| BackendError::runtime("读取 kill 输出", error))?;
+            item?;
         }
         Ok(())
     }
@@ -767,7 +725,7 @@ mod tests {
         let start = std::time::Instant::now();
         let status = std::process::Command::new("/bin/sh")
             .arg("-c")
-            .arg(KILL_SCRIPT)
+            .arg(crate::backend::KILL_SCRIPT)
             .arg("boxes")
             .arg(&pid_file)
             .status()
@@ -817,7 +775,7 @@ mod tests {
         config.validate().unwrap();
         let backend = Arc::new(
             EngineBackend::connect(
-                config.engine_endpoint(),
+                &config.engine_endpoint(),
                 config.engine_timeout_secs,
                 config.engine_choice().unwrap(),
             )

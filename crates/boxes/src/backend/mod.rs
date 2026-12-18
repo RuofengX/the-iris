@@ -1,10 +1,14 @@
 //! 容器后端抽象：只负责容器与 exec。
 //!
-//! 生产实现是 [`engine::EngineBackend`]（bollard 连接容器引擎的 Docker 兼容
-//! API）；单测用内存 mock。引擎端点支持 Unix 套接字（Podman / Docker）、
-//! Windows 命名管道（Docker Desktop / Podman Desktop）与 SSH（`ssh://`，由
-//! bollard 调本机 `ssh` 并对端 `docker dial-stdio`）；引擎种类可以是 rootless
-//! Podman（irisOS 原生）或 Docker，`auto` 时按 `/version` 探测。
+//! 两种接线方式，二选一（由 `IRIS_BOXES__ENGINE_ENDPOINT` 或 `IRIS_BOXES__ENGINE_CLI`
+//! 决定）：
+//! - [`engine::EngineBackend`]：套接字端点（Unix 套接字 / Windows 命名管道 /
+//!   `ssh://` 远端引擎），用 bollard 直接连容器引擎的 Docker 兼容 API；
+//! - [`cli::CliBackend`]：调命令行驱动容器引擎（`podman`、`docker`，或带前缀的
+//!   `wsl -d iris -u iris podman`），自己解析输出。
+//!
+//! 引擎种类可以是 rootless Podman（irisOS 原生）或 Docker，`auto` 时套接字模式按
+//! `/version` 探测、命令行模式按命令名推断。
 //!
 //! 文件操作不走后端：它直接作用于宿主上每租户的持久工作目录（该目录以 bind
 //! 方式挂到容器 `/workspace`），容器与宿主看到同一份文件；路径安全由
@@ -19,17 +23,22 @@
 //! 才报错。归档存在但导入失败直接报错，不静默回退到拉取。
 //!
 //! exec 相关的数据形状直接用 bollard 的上游类型（`CreateExecOptions`、
-//! `LogOutput`、`ExecInspectResponse`），不在本地另造同名概念；mock 后端也按
-//! 同一套上游类型构造，保证单测覆盖的是生产同款接口。
+//! `LogOutput`、`ExecInspectResponse`），不在本地另造同名概念；两种后端与 mock
+//! 后端都按同一套上游类型构造，保证单测覆盖的是生产同款接口。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 
 use async_trait::async_trait;
-use bollard::exec::{CreateExecOptions, StartExecResults};
+use bollard::container::LogOutput;
+use bollard::exec::CreateExecOptions;
 use bollard::models::ExecInspectResponse;
+use futures::Stream;
 use thiserror::Error;
+use tokio::io::AsyncWrite;
 
+pub mod cli;
 pub mod engine;
 
 #[cfg(test)]
@@ -145,6 +154,30 @@ pub fn parse_engine_endpoint(raw: &str) -> Result<EngineEndpoint, String> {
         "engine_endpoint 只支持 unix://...（或绝对路径）、npipe://... 与 ssh://user@host[:port]"
             .to_string(),
     )
+}
+
+/// 解析 `IRIS_BOXES__ENGINE_CLI`：按 ASCII 空白切成程序与固定参数。
+///
+/// 例：`podman`、`docker`、`wsl -d iris-app -u iris podman`。
+/// 整串不能含控制字符（换行、制表符、NUL 等），切分后不能为空。
+pub fn parse_engine_cli(raw: &str) -> Result<Vec<String>, String> {
+    if raw.chars().any(char::is_control) {
+        return Err("engine_cli 不能包含控制字符（换行、制表符、NUL 等）".to_string());
+    }
+    let tokens: Vec<String> = raw.split_ascii_whitespace().map(str::to_string).collect();
+    if tokens.is_empty() {
+        return Err("engine_cli 不能为空".to_string());
+    }
+    Ok(tokens)
+}
+
+/// 引擎接线方式：套接字端点（bollard）或命令行（如 `wsl -d iris -u iris podman`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EngineTarget {
+    /// 套接字端点（Unix 套接字 / 命名管道 / SSH）。
+    Endpoint(EngineEndpoint),
+    /// 命令行：按空白切开的程序与固定参数。
+    Cli(Vec<String>),
 }
 
 /// 校验 `ssh://` 之后的地址：`[user@]host[:port]`，可选方括号 IPv6。
@@ -284,13 +317,16 @@ pub struct ContainerInfo {
 ///
 /// 为什么要保留这一层而不是直接返回 bollard 的 [`StartExecResults`]：
 /// `StartExecResults` 本身只带输出流与输入流，不带 exec id，而之后查退出码
-/// 必须用 exec id 调 `inspect_exec`；这里只给它配一个 id，流与输入仍直接用
-/// bollard 上游类型，不自造 chunk/状态枚举。
+/// 必须用 exec id 调 `inspect_exec`；另外命令行后端没有 `StartExecResults`。这里
+/// 给它配一个 id，流与输入仍直接用上游类型（分块是 bollard 的 [`LogOutput`]），
+/// 不自造 chunk/状态枚举。
 pub struct ExecHandle {
     /// exec id。
     pub exec_id: String,
-    /// bollard 的 attach 结果（合并的 `LogOutput` 流与标准输入）。
-    pub results: StartExecResults,
+    /// 合并的输出流；沿用 bollard 的 [`LogOutput`] 分块类型。
+    pub output: Pin<Box<dyn Stream<Item = Result<LogOutput, BackendError>> + Send>>,
+    /// 标准输入；未请求 stdin 时可以是 `None`。
+    pub input: Option<Pin<Box<dyn AsyncWrite + Send>>>,
 }
 
 impl std::fmt::Debug for ExecHandle {
@@ -298,8 +334,59 @@ impl std::fmt::Debug for ExecHandle {
         formatter
             .debug_struct("ExecHandle")
             .field("exec_id", &self.exec_id)
-            .field("results", &self.results)
+            .field("has_input", &self.input.is_some())
             .finish()
+    }
+}
+
+/// 容器内杀掉进程组的脚本（两个后端共用）。
+///
+/// `$1` 是 wrapper 记录的 pid 文件（shell 进程是 setsid 的会话首进程，pid 即
+/// pgid）；先 TERM 整组，等待片刻后 KILL，失败不影响调用方。
+///
+/// wrapper 刚启动时可能还没写 pid 文件（特别是取消正好落在 start_exec 里），
+/// 所以读 pid 文件做有限重试：短间隔、有限次，最多等约 1 秒；仍读不到就放弃，
+/// 不无限循环，也不让 kill 调用永久挂起。
+pub(crate) const KILL_SCRIPT: &str = r#"p=
+i=0
+while [ "$i" -lt 20 ]; do
+  p=$(cat "$1" 2>/dev/null) || p=
+  case "$p" in *[!0-9]*|'') p=;; esac
+  if [ -n "$p" ]; then break; fi
+  sleep 0.05
+  i=$((i+1))
+done
+if [ -z "$p" ]; then exit 0; fi
+kill -TERM "-$p" 2>/dev/null || kill -TERM "$p" 2>/dev/null || true
+i=0
+while [ "$i" -lt 10 ]; do
+  if ! kill -0 "-$p" 2>/dev/null && ! kill -0 "$p" 2>/dev/null; then exit 0; fi
+  sleep 0.1
+  i=$((i+1))
+done
+kill -KILL "-$p" 2>/dev/null || kill -KILL "$p" 2>/dev/null || true
+exit 0
+"#;
+
+/// 杀进程组的 exec 参数（两个后端共用同一个脚本与命令行形状）。
+pub(crate) fn kill_process_group_options(pid_file: &str) -> CreateExecOptions<String> {
+    CreateExecOptions::<String> {
+        attach_stdin: Some(false),
+        attach_stdout: Some(true),
+        attach_stderr: Some(true),
+        tty: Some(false),
+        detach_keys: None,
+        env: None,
+        cmd: Some(vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            KILL_SCRIPT.to_string(),
+            "boxes".to_string(),
+            pid_file.to_string(),
+        ]),
+        privileged: Some(false),
+        user: None,
+        working_dir: Some(WORKSPACE_MOUNT.to_string()),
     }
 }
 
@@ -433,6 +520,39 @@ mod tests {
                 "应拒绝引擎端点 {bad:?}"
             );
         }
+    }
+
+    /// 测试 `IRIS_BOXES__ENGINE_CLI` 的解析与校验。
+    #[test]
+    fn 命令行引擎解析与拒绝控制字符() {
+        assert_eq!(
+            parse_engine_cli("wsl -d iris -u iris podman").unwrap(),
+            vec![
+                "wsl".to_string(),
+                "-d".to_string(),
+                "iris".to_string(),
+                "-u".to_string(),
+                "iris".to_string(),
+                "podman".to_string(),
+            ]
+        );
+        assert_eq!(parse_engine_cli("  docker  ").unwrap(), vec!["docker"]);
+        for bad in ["", "   ", "podman\n", "podman\0", "wsl\t-d iris"] {
+            assert!(parse_engine_cli(bad).is_err(), "应拒绝 engine_cli {bad:?}");
+        }
+    }
+
+    #[test]
+    fn 引擎接线只有套接字与命令行两类() {
+        let endpoint = EngineTarget::Endpoint(
+            parse_engine_endpoint("unix:///run/user/1000/podman/podman.sock").unwrap(),
+        );
+        assert!(matches!(
+            endpoint,
+            EngineTarget::Endpoint(EngineEndpoint::Unix(_))
+        ));
+        let cli = EngineTarget::Cli(parse_engine_cli("podman").unwrap());
+        assert_eq!(cli, EngineTarget::Cli(vec!["podman".to_string()]));
     }
 
     #[test]

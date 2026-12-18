@@ -182,6 +182,7 @@ BOXES_KEYS = {
     "socket_dir": "SOCKET_DIR",
     "engine": "ENGINE",
     "engine_endpoint": "ENGINE_ENDPOINT",
+    "engine_cli": "ENGINE_CLI",
     "engine_timeout_secs": "ENGINE_TIMEOUT_SECS",
     "image": "IMAGE",
     "image_archive": "IMAGE_ARCHIVE",

@@ -17,7 +17,7 @@
 | `skill` | `crates/skill` | 技能库 MCP 服务端：多根聚合 `SKILL.md`、SQLite 索引、读/写/dangerous 三端点 | 进程 `skill serve` |
 | `boxes` | `crates/boxes` | 多后端沙盒 MCP 服务（原 agentbox）：Podman（irisOS 原生）/ Docker / SSH 引擎与上游 boxes MCP 转发，每租户一容器 + 宿主持久工作目录，`shell` 与 `fs_*` 工具 | 进程 `boxes serve` |
 | `e2e` | `crates/e2e` | 跨服务端到端测试：起真实 UDS/TCP 服务，推理模型用 rig 的 `MockCompletionModel` 脚本；不进入运行镜像 | 测试 crate |
-| `iris-app` | `iris-app/` | Windows 10+ 桌面智能体（独立 Cargo 工作区）：GPUI Kit 1.0 界面，集成 infer / boxes / khala；本地 WSL2 后端或远端 irisOS 对外 HTTP | 应用 `iris-app.exe` |
+| `iris-app` | `iris-app/` | Windows 10+ 桌面智能体（独立 Cargo 工作区）：GPUI Kit 1.0 界面，集成 infer / boxes / khala；三个服务同样走本机原生编译，由应用自己拉起并连接 | 应用 `iris-app.exe` + 原生 `infer`/`boxes`/`khala` |
 | irisOS | `irisos/` | Fedora bootc 45 镜像、四个 systemd 单元、sysusers/tmpfiles、`provision.sh` 与 `render-config.py`、纯 qemu 验证机 `vm-verify/`（云镜像）与 `bootc-verify/`（真 bootc 镜像） | 部署 |
 
 ### 1.2 依赖方向
@@ -301,64 +301,65 @@ flowchart TD
 8. **答案先发，落库后置**。落库失败只在 stderr 告警，不抹掉已经算出来的答案。
 9. **配置只从环境变量读，套接字权限不配置**。每个 crate 自己定义并读 `IRIS_<CRATE>__*`；套接字固定 `0660`、属组继承父目录 setgid。
 
-## 8. Windows 桌面端（iris-app）与 WSL2 后端
+## 8. Windows 桌面端（iris-app）与本机原生后端
 
 `iris-app/` 是独立的 Cargo 工作区（lib `iris_app` + bin `iris-app`），基于 GPUI Kit 1.0 的
 Windows 10+ 桌面应用；它复用 `core` 的 A2A/MCP 客户端（`core` 以 `default-features = false`
 关闭 `store`，并用 `cfg(unix)` 排除 daemon/safe_fs/shell），不另写一套客户端。
 
+infer / boxes / khala 与桌面端同样走本机原生编译，不在 WSL 里运行：应用启动时把三个
+二进制当普通子进程拉起（`<bin> serve`，配置只走 `IRIS_*` 环境变量），通过回环 TCP +
+Bearer 凭据连接；配置指纹没变且服务已在跑时直接复用，不重启。跨发行版或跨平台的差别
+只落在 boxes 的引擎接线上（套接字或命令行）。
+
 ```mermaid
 flowchart TB
-    subgraph win["Windows 10+"]
+    subgraph host["本机（Windows 10+ / Linux）"]
         app["iris-app.exe：GPUI Kit 界面（对话/智能体/图谱/沙盒/设置）"]
         worker["worker 线程：tokio 运行时 + 客户端"]
         app --- worker
-    end
-    subgraph wsl["WSL2 发行版 iris-app（AlmaLinux 10 minimal + podman 自包含 rootfs）"]
-        stack["iris-stack：配置/token/env/进程管理"]
-        infer["iris-infer（HTTP 回环 + 内部 UDS）"]
-        boxes["iris-boxes（UDS + HTTP 回环多租户/沙箱管理 + Bearer）"]
-        khala["iris-khala（UDS 读/写 + HTTP 回环读/写 + Bearer）"]
-        podman["podman system service（rootless，vfs）"]
+        infer["infer（回环 HTTP + 内部 UDS）"]
+        boxes["boxes（UDS + HTTP 回环多租户/沙箱管理 + Bearer）"]
+        khala["khala（UDS 读/写 + HTTP 回环读/写 + Bearer）"]
+        worker -->|"回环端口 infer A2A + /cards"| infer
+        worker -->|"khala MCP + Bearer"| khala
+        worker -->|"boxes MCP + Bearer"| boxes
         infer -->|"UDS A2A"| khala
         infer -->|"注入 boxes 工具（UDS MCP）"| boxes
-        boxes --> podman
     end
-    worker -->|"127.0.0.1:4720 infer A2A + /cards"| infer
-    worker -->|"127.0.0.1:4721/4722 khala MCP + Bearer"| khala
-    worker -->|"127.0.0.1:4723 boxes MCP + Bearer"| boxes
-    stack -.->|"configure/up/connection（wsl.exe）"| infer
-    stack -.-> boxes
-    stack -.-> khala
+    engine["容器引擎：套接字（unix:// / npipe://）或命令行（podman / docker / wsl -d <发行版> -u iris podman）"]
+    boxes --> engine
 ```
 
 - 入口仍然只有回环 TCP + Bearer：`khala` 的读/写监听（`IRIS_KHALA__HTTP__LISTEN` /
   `HTTP__WRITE_LISTEN` + 各自 token 文件）与 `boxes` 的对外 HTTP 监听
   （`IRIS_BOXES__HTTP__LISTEN` / `HTTP__TENANT` / `HTTP__TENANTS` /
-  `HTTP__ALLOW_ALL_TENANTS` / `HTTP__TOKEN_FILE`）是新增的可选变量；irisOS 默认只开 UDS 时
-  不受影响。WSL 内的 `infer` 仍通过 UDS 连 `boxes`（同 UID `iris`，租户授权按默认规则放行）。
-- 多沙箱：`iris-stack` 默认给 `boxes` 开 `HTTP__ALLOW_ALL_TENANTS=true`（仍由 Bearer
-  凭据保护），`boxes` 对外 HTTP 新增 `GET/POST /sandboxes` 与 `DELETE /sandboxes/{tenant}`；
+  `HTTP__ALLOW_ALL_TENANTS` / `HTTP__TOKEN_FILE`）是可选变量；irisOS 默认只开 UDS 时
+  不受影响。本机的 `infer` 仍通过 UDS 连 `boxes`（同 UID，租户授权按默认规则放行）。
+- 多沙箱：桌面端给 `boxes` 开 `HTTP__ALLOW_ALL_TENANTS=true`（仍由 Bearer 凭据保护），
+  `boxes` 对外 HTTP 有 `GET/POST /sandboxes` 与 `DELETE /sandboxes/{tenant}`；
   `iris-app` 沙盒面板左侧列出沙箱（运行状态）、可新建/切换/删除（删除弹确认框），
   每个沙箱对应一个租户工作目录与一个容器；`iris.mcp` 里的 boxes 端点指向当前沙箱。
-- 密钥边界：模型 API key 由桌面端经 `wsl.exe` 的 stdin 写进发行版内 0600 的
-  `provider.key`；四个 token 由 `iris-stack` 在发行版内生成（0600）并以 JSON 输出到
-  stdout，桌面端只存在内存。`settings.json` 只保存非敏感配置与远端 token 文件路径；
-  `Connection`/`Endpoint` 的 `Debug` 脱敏。
-- 远端模式：不走 WSL，直接用 `Connection::from_remote` 读本地 token 文件并连远端
-  irisOS 的同一组 HTTP 入口；填了 URL 而 token 文件缺失/为空直接报错。
-- boxes 多后端：`boxes` 的引擎由 `IRIS_BOXES__ENGINE`（auto/podman/docker）与
-  `IRIS_BOXES__ENGINE_ENDPOINT`（`unix://` / `npipe://` / `ssh://`）决定，Docker 引擎
-  自动省掉 Podman 专属的 `keep-id` 与 SELinux `:Z`；`IRIS_BOXES__UPSTREAM__URL` +
-  `TOKEN_FILE` + `TENANT` 进入上游 boxes MCP 转发模式（只服务上游那个租户）。
-  `iris-app` 设置是多层菜单（GPUI Kit `Settings`：分组 -> 页面 -> 设置组），
-  「沙盒后端（boxes）」四种分别配置：podman（irisOS 原生）、docker、wsl2（最新
-  AlmaLinux + podman，`iris-stack up-boxes` 可按需只拉起 boxes）、SSH；另有
-  「WSL2 一键部署」向导页：在全新 Windows 上联网部署 WSL2 + AlmaLinux 10 官方 WSL
-  镜像（校验 SHA-256）+ podman + Iris 后端套件 + AlmaLinux 沙箱镜像 + boxes +
-  初始沙箱容器。
-- 详细构建（Windows MSVC + Rust 1.100；Linux nix devShell 构建 WSL rootfs）与测试
-  见 [`iris-app/README.md`](../../iris-app/README.md)、
+- 密钥边界：模型 API key 写进状态目录（`<数据目录>/backend/`）下 0600 的
+  `provider.key`；四个 token 由桌面端生成（0600）并只把路径写进环境变量，进程内只存在
+  内存。`settings.json` 只保存非敏感配置，`Connection`/`Endpoint` 的 `Debug` 脱敏。
+- boxes 引擎接线二选一：`IRIS_BOXES__ENGINE_ENDPOINT`（套接字 `unix://` / `npipe://` /
+  `ssh://`，走 bollard）或 `IRIS_BOXES__ENGINE_CLI`（命令行，如 `podman`、`docker`、
+  `wsl -d iris-app -u iris podman`，由 boxes 自己调 CLI 并解析输出）；`IRIS_BOXES__ENGINE`
+  决定是否探测引擎种类，Docker 引擎自动省掉 Podman 专属的 `keep-id` 与 SELinux `:Z`。
+  `IRIS_BOXES__UPSTREAM__URL` + `TOKEN_FILE` + `TENANT` 是上游 boxes MCP 转发模式
+  （只服务上游那个租户，irisOS 侧用）。
+- 设置是多层菜单（GPUI Kit `Settings`：分组 -> 页面 -> 设置组）：沙盒引擎（套接字或
+  命令行 + 默认租户 + 保存并连接/停止本机后端）、模型、WSL2 工具、外观、本机工具、关于。
+  WSL2 工具是与 boxes 无关的独立小工具：联网部署 WSL2 + AlmaLinux 10 官方 WSL 镜像
+  （校验 SHA-256）+ podman + `iris` 用户（rootless podman 需要 subuid/subgid）；装好后
+  把 boxes 引擎命令行填成 `wsl -d <发行版> -u iris podman` 即可。
+- 本机 shell MCP（设置里默认关闭）：桌面端在随机端口 + 随机令牌上暴露 `shell` 工具，
+  在聊天请求的 `iris.mcp` 里连同 boxes 一起交给 infer（同机，直接绑 127.0.0.1）。
+- 还差的一步：`crates/infer`、`crates/khala`、`crates/boxes` 目前依赖 Unix 域套接字、
+  uid 授权与 `openat2` 安全文件操作，尚未移植到 Windows；桌面端已按「同机原生进程」
+  的形态拉起并连接，等三个 crate 走原生 Windows 构建后即整条链路可用。
+- 详细构建与测试见 [`iris-app/README.md`](../../iris-app/README.md)、
   [`docs/guide/iris-app.md`](../guide/iris-app.md)、
   [`docs/plan/iris-app.md`](../plan/iris-app.md)。
 
@@ -384,7 +385,7 @@ flowchart TB
 | [`crates/skill/README.md`](../../crates/skill/README.md) | skill 的配置与接口 |
 | [`crates/e2e/README.md`](../../crates/e2e/README.md) | 跨服务端到端测试场景与夹具 |
 | [`.agents/skills/irisos-build/SKILL.md`](../../.agents/skills/irisos-build/SKILL.md) | 用 `irisos.toml` 构建 irisOS 镜像的 skill |
-| [`iris-app/README.md`](../../iris-app/README.md) | Windows 桌面智能体 `iris-app` 的架构、构建（Windows/WSL rootfs）、安全边界与测试 |
-| [`docs/guide/iris-app.md`](../guide/iris-app.md) | iris-app 用户指南：设置、五个视图、本地 WSL2 / 远端模式、排错 |
+| [`iris-app/README.md`](../../iris-app/README.md) | Windows 桌面智能体 `iris-app` 的架构、构建（本机原生后端）、安全边界与测试 |
+| [`docs/guide/iris-app.md`](../guide/iris-app.md) | iris-app 用户指南：设置、五个视图、boxes 引擎接线、WSL2 工具、排错 |
 | [`docs/plan/iris-app.md`](../plan/iris-app.md) | iris-app 终态目标、已有与还差、构建所需条件 |
 | [`.agents/skills/gpui-kit/SKILL.md`](../../.agents/skills/gpui-kit/SKILL.md) | GPUI Kit 编码指南（组件、状态、测试）与设计指南技能入口 |

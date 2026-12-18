@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bollard::container::LogOutput;
-use bollard::exec::{CreateExecOptions, StartExecResults};
+use bollard::exec::CreateExecOptions;
 use bollard::models::ExecInspectResponse;
 use futures::StreamExt;
 use futures::channel::mpsc;
@@ -541,14 +541,12 @@ impl ContainerBackend for MockBackend {
         state.exec_order.push(exec_id.clone());
         drop(state);
 
-        let stream = receiver.map(Ok::<LogOutput, bollard::errors::Error>);
+        let stream = receiver.map(Ok::<LogOutput, BackendError>);
         let input: Pin<Box<dyn AsyncWrite + Send>> = Box::pin(MockInput { buffer: stdin });
         Ok(ExecHandle {
             exec_id,
-            results: StartExecResults::Attached {
-                output: Box::pin(stream),
-                input,
-            },
+            output: Box::pin(stream),
+            input: Some(input),
         })
     }
 

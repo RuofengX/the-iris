@@ -55,3 +55,7 @@ sha2 = "0.10"
 
 [dev-dependencies]
 gpui-kit = { version = "=1.0.0", features = ["test-support"] }
+
+[target.'cfg(unix)'.dependencies]
+# 停掉后端子进程用 kill / 存活探测（rustix 的安全封装，不写 unsafe）。
+rustix = { version = "1", features = ["process"] }

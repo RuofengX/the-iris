@@ -1,12 +1,8 @@
 //! 后端连接信息：infer、khala 读/写、boxes 的 HTTP 地址与 Bearer 凭据。
 //!
-//! 本地 WSL2 模式下，凭据由发行版内的 stack 脚本生成并以 JSON 输出到 stdout，
-//! 只保存在进程内存；远端模式下只从用户给出的 token 文件读。`Debug` 不打印
-//! token，避免把凭据带进日志或错误文本。
-
-use serde::Deserialize;
-
-use crate::settings::RemoteProfile;
+//! 连接指向本机回环端口上的 infer / boxes / khala（由 `backend` 模块以本机
+//! 原生进程拉起）；凭据由 `backend` 生成并保存在状态目录，只在进程内存里。
+//! `Debug` 不打印 token，避免把凭据带进日志或错误文本。
 
 /// 一个带可选 Bearer token 的 HTTP MCP 端点。
 #[derive(Clone, PartialEq, Eq)]
@@ -76,51 +72,6 @@ impl std::fmt::Debug for Connection {
 }
 
 impl Connection {
-    /// 从 stack 脚本输出的 JSON 构造（WSL 后端）。
-    pub fn from_wire(json: &str) -> Result<Self, String> {
-        #[derive(Deserialize, Default)]
-        #[serde(default)]
-        struct Wire {
-            infer_url: String,
-            infer_token: Option<String>,
-            khala_read_url: String,
-            khala_read_token: Option<String>,
-            khala_write_url: String,
-            khala_write_token: Option<String>,
-            boxes_url: String,
-            boxes_token: Option<String>,
-            boxes_tenant: String,
-        }
-        let wire: Wire = serde_json::from_str(json.trim())
-            .map_err(|error| format!("解析后端连接信息失败：{error}"))?;
-        let khala_read = if wire.khala_read_url.trim().is_empty() {
-            None
-        } else {
-            Some(Endpoint::new(&wire.khala_read_url, wire.khala_read_token)?)
-        };
-        let khala_write = if wire.khala_write_url.trim().is_empty() {
-            None
-        } else {
-            Some(Endpoint::new(
-                &wire.khala_write_url,
-                wire.khala_write_token,
-            )?)
-        };
-        let boxes = if wire.boxes_url.trim().is_empty() {
-            None
-        } else {
-            Some(Endpoint::new(&wire.boxes_url, wire.boxes_token)?)
-        };
-        Ok(Self {
-            infer_url: normalize_url(&wire.infer_url)?,
-            infer_token: clean_token(wire.infer_token),
-            khala_read,
-            khala_write,
-            boxes,
-            boxes_tenant: tenant_or_default(&wire.boxes_tenant),
-        })
-    }
-
     /// 接管一个已经握手完成的连接。
     pub fn set_boxes(&mut self, boxes: Option<Endpoint>, tenant: &str) {
         self.boxes = boxes;
@@ -149,52 +100,6 @@ impl Connection {
         }
         Some(base)
     }
-
-    /// 从远端配置与本地 token 文件构造。
-    ///
-    /// 没填 URL 的能力（khala/boxes）为 `None`；填了 URL 就必须给出可读的
-    /// token 文件，不静默降级成“没配”或匿名访问。
-    pub fn from_remote(remote: &RemoteProfile) -> Result<Self, String> {
-        let infer_url = normalize_url(&remote.infer_url)?;
-        let infer_token = read_token_file(&remote.infer_token_file)?.ok_or_else(|| {
-            "远端模式需要配置 infer token 文件（外部 HTTP 入口要 Bearer 鉴权）".to_string()
-        })?;
-        let khala_read = remote_endpoint(
-            &remote.khala_read_url,
-            &remote.khala_read_token_file,
-            " khala 读端点",
-        )?;
-        let khala_write = remote_endpoint(
-            &remote.khala_write_url,
-            &remote.khala_write_token_file,
-            " khala 写端点",
-        )?;
-        let boxes = remote_endpoint(&remote.boxes_url, &remote.boxes_token_file, " boxes 端点")?;
-        Ok(Self {
-            infer_url,
-            infer_token: Some(infer_token),
-            khala_read,
-            khala_write,
-            boxes,
-            boxes_tenant: tenant_or_default(&remote.boxes_tenant),
-        })
-    }
-}
-
-fn remote_endpoint(url: &str, token_file: &str, label: &str) -> Result<Option<Endpoint>, String> {
-    let url = url.trim();
-    if url.is_empty() {
-        return Ok(None);
-    }
-    let token = read_token_file(token_file)?
-        .ok_or_else(|| format!("配置了{label} URL 但没有配置 token 文件"))?;
-    Ok(Some(Endpoint::new(url, Some(token))?))
-}
-
-fn clean_token(token: Option<String>) -> Option<String> {
-    token
-        .map(|token| token.trim().to_string())
-        .filter(|token| !token.is_empty())
 }
 
 fn tenant_or_default(raw: &str) -> String {
@@ -220,65 +125,31 @@ fn normalize_url(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-/// 展开 `~/`；其余原样。
-fn expand_path(raw: &str) -> String {
-    if let Some(rest) = raw.strip_prefix("~/") {
-        let home = std::env::var("HOME")
-            .or_else(|_| std::env::var("USERPROFILE"))
-            .unwrap_or_default();
-        if !home.is_empty() {
-            return std::path::Path::new(&home)
-                .join(rest)
-                .to_string_lossy()
-                .into_owned();
-        }
-    }
-    raw.to_string()
-}
-
-/// 读 token 文件：路径为空返回 `None`；读不到或为空报错。
-fn read_token_file(path: &str) -> Result<Option<String>, String> {
-    let raw = path.trim();
-    if raw.is_empty() {
-        return Ok(None);
-    }
-    let path = expand_path(raw);
-    let text = std::fs::read_to_string(&path)
-        .map_err(|error| format!("读 token 文件 {path} 失败：{error}"))?;
-    let token = text.trim();
-    if token.is_empty() {
-        return Err(format!("token 文件 {path} 是空的"));
-    }
-    Ok(Some(token.to_string()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn temp_dir(label: &str) -> std::path::PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("iris-app-conn-{}-{label}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+
+    fn endpoint(url: &str, token: &str) -> Endpoint {
+        Endpoint::new(url, Some(token.to_string())).unwrap()
+    }
+
+    fn sample() -> Connection {
+        Connection {
+            infer_url: "http://127.0.0.1:4720".to_string(),
+            infer_token: Some("infer-secret".to_string()),
+            khala_read: Some(endpoint("http://127.0.0.1:4721/mcp", "read-secret")),
+            khala_write: Some(endpoint("http://127.0.0.1:4722/mcp", "write-secret")),
+            boxes: Some(endpoint(
+                "http://127.0.0.1:4723/tenants/iris/mcp",
+                "box-secret",
+            )),
+            boxes_tenant: "iris".to_string(),
+        }
     }
 
     #[test]
-    fn wire_解析与_dbg_脱敏() {
-        let json = r#"{
-            "infer_url": "http://127.0.0.1:4720/",
-            "infer_token": "infer-secret",
-            "khala_read_url": "http://127.0.0.1:4721/mcp",
-            "khala_read_token": "read-secret",
-            "khala_write_url": "http://127.0.0.1:4722/mcp",
-            "khala_write_token": "write-secret",
-            "boxes_url": "http://127.0.0.1:4723/tenants/iris/mcp",
-            "boxes_token": "box-secret",
-            "boxes_tenant": "iris"
-        }"#;
-        let connection = Connection::from_wire(json).unwrap();
-        assert_eq!(connection.infer_url, "http://127.0.0.1:4720");
-        assert_eq!(connection.infer_token.as_deref(), Some("infer-secret"));
+    fn 连接解析与_dbg_脱敏() {
+        let connection = sample();
         assert_eq!(
             connection
                 .khala_read
@@ -294,66 +165,40 @@ mod tests {
     }
 
     #[test]
-    fn 缺少_url_报错而可选能力可为空() {
-        assert!(Connection::from_wire(r#"{"infer_url":""}"#).is_err());
-        let connection = Connection::from_wire(r#"{"infer_url":"http://127.0.0.1:4720"}"#).unwrap();
+    fn 可选能力允许为空且租户有默认值() {
+        let connection = Connection {
+            infer_url: "http://127.0.0.1:4720".to_string(),
+            infer_token: None,
+            khala_read: None,
+            khala_write: None,
+            boxes: None,
+            boxes_tenant: String::new(),
+        };
         assert!(connection.khala_read.is_none());
         assert!(connection.khala_write.is_none());
         assert!(connection.boxes.is_none());
-        assert_eq!(connection.boxes_tenant, "iris");
-    }
-
-    #[test]
-    fn remote_从_token_文件读凭据() {
-        let dir = temp_dir("remote");
-        let infer_file = dir.join("infer.token");
-        std::fs::write(&infer_file, "remote-infer\n").unwrap();
-        let remote = RemoteProfile {
-            infer_url: "http://iris.local:8080".to_string(),
-            infer_token_file: infer_file.display().to_string(),
-            ..RemoteProfile::default()
-        };
-        let connection = Connection::from_remote(&remote).unwrap();
-        assert_eq!(connection.infer_token.as_deref(), Some("remote-infer"));
-        assert!(connection.khala_read.is_none());
-
-        let missing = RemoteProfile {
-            infer_url: "http://iris.local:8080".to_string(),
-            infer_token_file: dir.join("missing.token").display().to_string(),
-            ..RemoteProfile::default()
-        };
-        assert!(Connection::from_remote(&missing).is_err());
-        // 填了 boxes URL 却没给 token 文件：报错，不静默降级。
-        let no_token = RemoteProfile {
-            infer_url: "http://iris.local:8080".to_string(),
-            boxes_url: "http://iris.local:4723/tenants/iris/mcp".to_string(),
-            ..RemoteProfile::default()
-        };
-        assert!(Connection::from_remote(&no_token).is_err());
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(tenant_or_default(&connection.boxes_tenant), "iris");
+        assert!(Endpoint::new("ftp://x", None).is_err());
     }
 
     #[test]
     fn boxes_基础地址从_mcp_端点推导() {
-        let connection = Connection::from_wire(
-            r#"{"infer_url":"http://127.0.0.1:4720","boxes_url":"http://127.0.0.1:4723/tenants/iris/mcp","boxes_token":"local","boxes_tenant":"iris"}"#,
-        )
-        .unwrap();
+        let connection = sample();
         assert_eq!(
             connection.boxes_base().as_deref(),
             Some("http://127.0.0.1:4723")
         );
         // 带路径前缀的部署也能正确去掉租户后缀。
-        let prefixed = Connection::from_wire(
-            r#"{"infer_url":"http://127.0.0.1:4720","boxes_url":"https://iris.local/backend/tenants/team/mcp","boxes_tenant":"team"}"#,
-        )
-        .unwrap();
+        let mut prefixed = sample();
+        prefixed.boxes_tenant = "team".to_string();
+        prefixed.boxes = Some(endpoint("https://iris.local/backend/tenants/team/mcp", "t"));
         assert_eq!(
             prefixed.boxes_base().as_deref(),
             Some("https://iris.local/backend")
         );
         // 无 boxes 端点时没有基础地址。
-        let none = Connection::from_wire(r#"{"infer_url":"http://127.0.0.1:4720"}"#).unwrap();
+        let mut none = sample();
+        none.boxes = None;
         assert_eq!(none.boxes_base(), None);
     }
 }

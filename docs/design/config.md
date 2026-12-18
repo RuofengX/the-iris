@@ -209,8 +209,9 @@ infer 默认只提供本机 Unix 域套接字入口（`http://localhost` 卡片�
 | --- | --- | --- |
 | `IRIS_BOXES__SOCKET_PATH` | 套接字路径（`~` 展开） | `~/.agents/boxes.sock` |
 | `IRIS_BOXES__SOCKET_DIR` | 非空时只替换套接字所在目录、保留原文件名 | 空 |
-| `IRIS_BOXES__ENGINE` | 容器引擎种类：`auto`（按引擎 `/version` 组件名探测，Podman 报 `Podman Engine`）、`podman`、`docker`；显式值与探测结果不一致时启动报错 | `auto` |
-| `IRIS_BOXES__ENGINE_ENDPOINT` | 容器引擎端点：`unix://...` 或绝对路径（Podman / Docker 套接字，irisOS 原生为 rootless podman）、`npipe://...`（Windows 命名管道）、`ssh://[user@]host[:port]`（远端 Docker 引擎，需 `ssh-engine` 特性）；不能含空白或控制字符，明文 `tcp://` 拒绝 | `unix://$XDG_RUNTIME_DIR/podman/podman.sock`，否则 `unix:///run/user/<uid>/podman/podman.sock` |
+| `IRIS_BOXES__ENGINE` | 容器引擎种类：`auto`（按引擎 `/version` 组件名探测，Podman 报 `Podman Engine`）、`podman`、`docker`；套接字模式下显式值与探测结果不一致时启动报错；命令行模式下 `auto` 按命令名推断（含 `podman` 即 podman，否则 docker） | `auto` |
+| `IRIS_BOXES__ENGINE_ENDPOINT` | 容器引擎套接字端点：`unix://...` 或绝对路径（Podman / Docker 套接字，irisOS 原生为 rootless podman）、`npipe://...`（Windows 命名管道）、`ssh://[user@]host[:port]`（远端 Docker 引擎，需 `ssh-engine` 特性）；不能含空白或控制字符，明文 `tcp://` 拒绝。与 `IRIS_BOXES__ENGINE_CLI` 二选一（都配报错；都不配回落到默认本地 podman 套接字） | 空（回落 `unix://$XDG_RUNTIME_DIR/podman/podman.sock`，否则 `unix:///run/user/<uid>/podman/podman.sock`） |
+| `IRIS_BOXES__ENGINE_CLI` | 容器引擎命令行（按 ASCII 空白切成程序与固定参数），例如 `podman`、`docker`、`wsl -d iris-app -u iris podman`；由 boxes 调它驱动容器与 exec。与 `IRIS_BOXES__ENGINE_ENDPOINT` 二选一；不能为空或含控制字符 | 空 |
 | `IRIS_BOXES__ENGINE_TIMEOUT_SECS` | bollard 请求（含连接）超时，秒；0 表示不限 | `0` |
 | `IRIS_BOXES__IMAGE` | 租户容器镜像（非空且不能含空白/控制字符）；crate 默认 `docker.io/library/debian:12-slim`，`iris-boxes.service` 默认 `quay.io/fedora/fedora-minimal:42` | `docker.io/library/debian:12-slim` |
 | `IRIS_BOXES__IMAGE_ARCHIVE` | 本地 docker-archive 镜像归档路径；镜像不在本地时先导入，不访问网络 | 空（`iris-boxes.service` 默认 `/usr/share/iris/boxes/sandbox-image.tar`） |

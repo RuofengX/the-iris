@@ -77,7 +77,7 @@ async fn 真实_podman_的_shell_与文件读写() {
         ..Config::default()
     };
     let backend: Arc<dyn ContainerBackend> = match EngineBackend::connect(
-        config.engine_endpoint(),
+        &config.engine_endpoint(),
         config.engine_timeout_secs,
         config.engine_choice().unwrap(),
     )
