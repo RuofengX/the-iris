@@ -37,7 +37,9 @@
 
 ## 其他约定
 
-- 工作区分三个 crate：`crates/core`（公用抽象）、`crates/irish`（人机对话）、`crates/khala`（图推理框架，MCP 服务端）；irish 与 khala 互不依赖。
+- 工作区分 crate 在 `crates/`：`core`（公用抽象）、`infer`、`irish`、`khala`、`skill`、`boxes`、`e2e`；
+  irish 与 khala 互不依赖。Windows 桌面端在 `iris-app/`（独立 Cargo 工作区，基于 GPUI Kit 1.0；
+  其官方技能在 `.agents/skills/gpui-kit*`，构建需要 Rust 1.100+）。
 - 中文注释与文档，禁用 emoji。
 - 一切接口异步（tokio）。
 - 上下文是对话的唯一状态来源，推理只读写它。

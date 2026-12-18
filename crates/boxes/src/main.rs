@@ -50,6 +50,23 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     match args.command {
         Command::Serve => {
+            // 对外 HTTP 端点的配置先取完并校验；缺凭据/租户时启动即失败。
+            let http = match (
+                config.http_listen(),
+                config.http_tenant(),
+                config.http_token()?,
+            ) {
+                (Some(listen), Some(tenant), Some(token)) => {
+                    Some((listen, tenant, Arc::new(token)))
+                }
+                (None, _, _) => None,
+                _ => {
+                    return Err(
+                        "配置了对外 HTTP 监听但租户或 Bearer 凭据不完整（IRIS_BOXES__HTTP__TENANT / TOKEN_FILE）"
+                            .into(),
+                    );
+                }
+            };
             let backend = Arc::new(
                 PodmanBackend::connect(config.podman_socket(), config.podman_timeout_secs).await?,
             );
@@ -64,6 +81,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 group: None,
             };
             let listener = daemon::bind_unix_with(&socket, options).await?;
+            let tcp = match &http {
+                Some((listen, _, _)) => Some(tokio::net::TcpListener::bind(listen).await.map_err(
+                    |error| {
+                        std::io::Error::new(error.kind(), format!("监听 {listen} 失败: {error}"))
+                    },
+                )?),
+                None => None,
+            };
 
             let report = service.reconcile().await?;
             eprintln!(
@@ -89,13 +114,33 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             });
 
             eprintln!("boxes 正在监听 {}", socket.display());
+            if let Some((listen, tenant, _)) = &http {
+                eprintln!(
+                    "boxes 正在监听 http://{listen}/tenants/{tenant}/mcp（对外 HTTP，需 Bearer 凭据）"
+                );
+            }
             let access = Arc::new(boxes::tenant::TenantAccess::new(
                 boxes::config::current_uid_gid().0,
                 &config.tenants,
             ));
+            let uds_serve = daemon::serve_unix(listener, Arc::clone(&service), access);
+            let tcp_service = Arc::clone(&service);
+            let tcp_serve = async move {
+                match (tcp, http) {
+                    (Some(listener), Some((_, tenant, token))) => {
+                        daemon::serve_tcp(listener, tcp_service, tenant, token).await
+                    }
+                    _ => std::future::pending().await,
+                }
+            };
+            tokio::pin!(uds_serve);
+            tokio::pin!(tcp_serve);
             let mut result: Result<(), Box<dyn std::error::Error>> = Ok(());
             tokio::select! {
-                served = daemon::serve_unix(listener, Arc::clone(&service), access) => {
+                served = &mut uds_serve => {
+                    result = served.map_err(Into::into);
+                }
+                served = &mut tcp_serve => {
                     result = served.map_err(Into::into);
                 }
                 _ = core::daemon::shutdown_signal("boxes") => {

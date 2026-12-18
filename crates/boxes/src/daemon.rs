@@ -32,12 +32,14 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::connect_info::Connected;
 use axum::extract::{ConnectInfo, Path, Request, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
+use core::config::EndpointToken;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
-use tokio::net::UnixListener;
+use tokio::net::{TcpListener, UnixListener};
 
 pub use core::daemon::{SocketOptions, bind_unix_with};
 
@@ -136,6 +138,96 @@ pub fn router(service: Arc<Service>, access: Arc<TenantAccess>) -> Router {
     Router::new()
         .route("/tenants/{tenant}/mcp", any(handle_mcp))
         .with_state(state)
+}
+
+/// 对外 HTTP（loopback TCP）端点的状态：固定租户与其租户服务路由表。
+struct HttpState {
+    state: Arc<AppState>,
+    tenant: String,
+}
+
+/// 建好对外 HTTP 路由：只服务固定租户的 `/tenants/{tenant}/mcp`，并要求 Bearer 凭据。
+pub fn http_router(service: Arc<Service>, tenant: String, token: Arc<EndpointToken>) -> Router {
+    // 对外 HTTP 不做 uid 校验；租户边界由「固定租户 + Bearer 凭据」保证。
+    let access = Arc::new(TenantAccess::new(
+        crate::config::current_uid_gid().0,
+        &HashMap::new(),
+    ));
+    let state = Arc::new(HttpState {
+        state: Arc::new(AppState::new(service, access)),
+        tenant,
+    });
+    Router::new()
+        .route("/tenants/{tenant}/mcp", any(handle_http_mcp))
+        .with_state(state)
+        .layer(middleware::from_fn_with_state(token, guard_http_token))
+}
+
+/// 对外 HTTP 端点鉴权中间件：缺凭据或凭据不对返回 401，不进入 MCP 会话。
+async fn guard_http_token(
+    State(token): State<Arc<EndpointToken>>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    let authorized = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split_once(' '))
+        .is_some_and(|(scheme, credential)| {
+            scheme.eq_ignore_ascii_case("bearer") && token.matches(credential.trim())
+        });
+    if !authorized {
+        let mut response = (
+            StatusCode::UNAUTHORIZED,
+            "对外 HTTP 端点需要 Authorization: Bearer <凭据>",
+        )
+            .into_response();
+        response
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        return response;
+    }
+    next.run(request).await
+}
+
+async fn handle_http_mcp(
+    State(state): State<Arc<HttpState>>,
+    Path(tenant): Path<String>,
+    request: Request<Body>,
+) -> Response {
+    if let Err(message) = validate_tenant(&tenant) {
+        return (StatusCode::BAD_REQUEST, message).into_response();
+    }
+    if tenant != state.tenant {
+        return (
+            StatusCode::FORBIDDEN,
+            format!("无权访问：对外 HTTP 端点只服务租户 {}", state.tenant),
+        )
+            .into_response();
+    }
+    let service = match state.state.mcp_service(&tenant) {
+        Ok(service) => service,
+        Err(message) => return (StatusCode::INTERNAL_SERVER_ERROR, message).into_response(),
+    };
+    service.handle(request).await.map(Body::new)
+}
+
+/// 在 TCP 监听上提供按固定租户隔离的 Streamable HTTP MCP 服务。
+///
+/// 仅供 Windows 桌面端经 WSL2 本机端口转发访问；每个请求都要求 Bearer 凭据，
+/// 且 URL 里的租户必须等于配置的固定租户。
+pub async fn serve_tcp(
+    listener: TcpListener,
+    service: Arc<Service>,
+    tenant: String,
+    token: Arc<EndpointToken>,
+) -> std::io::Result<()> {
+    axum::serve(
+        listener,
+        http_router(service, tenant, token).into_make_service(),
+    )
+    .await
 }
 
 async fn handle_mcp(
@@ -440,5 +532,70 @@ mod tests {
         .await;
         assert!(result.is_ok(), "实际: {result:?}");
         assert_eq!(env.backend.container_names(), vec!["boxes-alice"]);
+    }
+
+    #[tokio::test]
+    async fn 对外_http_端点只服务固定租户并要求_bearer_凭据() {
+        let dir = TempDir::new("daemon-http-tcp");
+        let token_path = dir.0.join("token");
+        std::fs::write(&token_path, "box-secret\n").unwrap();
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let token = core::config::EndpointToken::load(&token_path).unwrap();
+
+        let backend = Arc::new(MockBackend::new());
+        backend.add_plan("echo", MockPlan::stdout("ok\n", 0));
+        let service = Arc::new(Service::new(test_config(&dir), backend.clone()).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_tcp(
+            listener,
+            Arc::clone(&service),
+            "alice".to_string(),
+            Arc::new(token),
+        ));
+        let base = format!("http://{addr}");
+
+        let denied = core::McpServer::connect(core::McpConfig {
+            name: "boxes-tcp".to_string(),
+            url: Some(format!("{base}/tenants/alice/mcp")),
+            ..core::McpConfig::default()
+        })
+        .await;
+        assert!(denied.is_err(), "没有凭据不应完成握手");
+
+        let wrong_tenant = core::McpServer::connect(core::McpConfig {
+            name: "boxes-tcp".to_string(),
+            url: Some(format!("{base}/tenants/bob/mcp")),
+            authorization: Some("Bearer box-secret".to_string()),
+            ..core::McpConfig::default()
+        })
+        .await;
+        assert!(wrong_tenant.is_err(), "固定租户以外的路径应被拒绝");
+
+        let alice = core::McpServer::connect(core::McpConfig {
+            name: "boxes-tcp".to_string(),
+            url: Some(format!("{base}/tenants/alice/mcp")),
+            authorization: Some("Bearer box-secret".to_string()),
+            ..core::McpConfig::default()
+        })
+        .await
+        .expect("带正确凭据应完成握手");
+        let names: Vec<String> = alice
+            .tools(false)
+            .await
+            .expect("列工具失败")
+            .iter()
+            .map(|tool| tool.name().as_str().to_string())
+            .collect();
+        assert!(names.iter().any(|name| name == "shell"), "实际: {names:?}");
+        let result = alice
+            .call_tool("fs_write", json!({"path": "note.txt", "content": "hello"}))
+            .await
+            .expect("fs_write 调用不应抛协议错误");
+        assert_ne!(result.is_error, Some(true), "fs_write 不应失败");
+        assert_eq!(backend.container_names(), vec!["boxes-alice"]);
+
+        alice.shutdown().await;
+        server.abort();
     }
 }

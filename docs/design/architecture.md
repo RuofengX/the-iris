@@ -1,6 +1,6 @@
 # 架构总览
 
-这份文档把 the-iris 的整体结构放在一张图上：六个服务/库 crate（另有一个 e2e 测试 crate）各自做什么、进程与权限怎么摆、有哪几个入口、一次对话怎么走、卡片怎么来怎么改、irisOS 首次启动做什么、以及哪些边界是设计上就不能越过的。细节以各专题文档为准（末尾有索引）。
+这份文档把 the-iris 的整体结构放在一张图上：六个服务/库 crate（另有一个 e2e 测试 crate）与独立的 Windows 桌面端 `iris-app/` 各自做什么、进程与权限怎么摆、有哪几个入口、一次对话怎么走、卡片怎么来怎么改、irisOS 首次启动做什么、以及哪些边界是设计上就不能越过的。细节以各专题文档为准（末尾有索引）。
 
 一句话：一台带 rootless Podman 沙盒的 Fedora bootc appliance，登录即 `irish`；行首 `:` 在沙盒里问智能体，`::` 在本机问；所有推理经 A2A 交给独占模型密钥的 `infer`；智能体（卡片）可运行时增删改并落盘；沙盒、技能、图谱、推理都是同一套本机 UDS 上的标准服务。
 
@@ -17,6 +17,7 @@
 | `skill` | `crates/skill` | 技能库 MCP 服务端：多根聚合 `SKILL.md`、SQLite 索引、读/写/dangerous 三端点 | 进程 `skill serve` |
 | `boxes` | `crates/boxes` | rootless Podman 沙盒 MCP 服务（原 agentbox）：每租户一容器 + 宿主持久工作目录，`shell` 与 `fs_*` 工具 | 进程 `boxes serve` |
 | `e2e` | `crates/e2e` | 跨服务端到端测试：起真实 UDS/TCP 服务，推理模型用 rig 的 `MockCompletionModel` 脚本；不进入运行镜像 | 测试 crate |
+| `iris-app` | `iris-app/` | Windows 10+ 桌面智能体（独立 Cargo 工作区）：GPUI Kit 1.0 界面，集成 infer / boxes / khala；本地 WSL2 后端或远端 irisOS 对外 HTTP | 应用 `iris-app.exe` |
 | irisOS | `irisos/` | Fedora bootc 45 镜像、四个 systemd 单元、sysusers/tmpfiles、`provision.sh` 与 `render-config.py`、纯 qemu 验证机 `vm-verify/`（云镜像）与 `bootc-verify/`（真 bootc 镜像） | 部署 |
 
 ### 1.2 依赖方向
@@ -300,7 +301,54 @@ flowchart TD
 8. **答案先发，落库后置**。落库失败只在 stderr 告警，不抹掉已经算出来的答案。
 9. **配置只从环境变量读，套接字权限不配置**。每个 crate 自己定义并读 `IRIS_<CRATE>__*`；套接字固定 `0660`、属组继承父目录 setgid。
 
-## 8. 相关文档
+## 8. Windows 桌面端（iris-app）与 WSL2 后端
+
+`iris-app/` 是独立的 Cargo 工作区（lib `iris_app` + bin `iris-app`），基于 GPUI Kit 1.0 的
+Windows 10+ 桌面应用；它复用 `core` 的 A2A/MCP 客户端（`core` 以 `default-features = false`
+关闭 `store`，并用 `cfg(unix)` 排除 daemon/safe_fs/shell），不另写一套客户端。
+
+```mermaid
+flowchart TB
+    subgraph win["Windows 10+"]
+        app["iris-app.exe：GPUI Kit 界面（对话/智能体/图谱/沙盒/设置）"]
+        worker["worker 线程：tokio 运行时 + 客户端"]
+        app --- worker
+    end
+    subgraph wsl["WSL2 发行版 iris-app（自包含 rootfs）"]
+        stack["iris-stack：配置/token/env/进程管理"]
+        infer["iris-infer（HTTP 回环 + 内部 UDS）"]
+        boxes["iris-boxes（UDS + HTTP 回环固定租户 + Bearer）"]
+        khala["iris-khala（UDS 读/写 + HTTP 回环读/写 + Bearer）"]
+        podman["podman system service（rootless，vfs）"]
+        infer -->|"UDS A2A"| khala
+        infer -->|"注入 boxes 工具（UDS MCP）"| boxes
+        boxes --> podman
+    end
+    worker -->|"127.0.0.1:4720 infer A2A + /cards"| infer
+    worker -->|"127.0.0.1:4721/4722 khala MCP + Bearer"| khala
+    worker -->|"127.0.0.1:4723 boxes MCP + Bearer"| boxes
+    stack -.->|"configure/up/connection（wsl.exe）"| infer
+    stack -.-> boxes
+    stack -.-> khala
+```
+
+- 入口仍然只有回环 TCP + Bearer：`khala` 的读/写监听（`IRIS_KHALA__HTTP__LISTEN` /
+  `HTTP__WRITE_LISTEN` + 各自 token 文件）与 `boxes` 的固定租户监听
+  （`IRIS_BOXES__HTTP__LISTEN` / `HTTP__TENANT` / `HTTP__TOKEN_FILE`）是新增的可选
+  变量；irisOS 默认只开 UDS 时不受影响。WSL 内的 `infer` 仍通过 UDS 连 `boxes`
+  （同 UID `iris`，租户授权按默认规则放行）。
+- 密钥边界：模型 API key 由桌面端经 `wsl.exe` 的 stdin 写进发行版内 0600 的
+  `provider.key`；四个 token 由 `iris-stack` 在发行版内生成（0600）并以 JSON 输出到
+  stdout，桌面端只存在内存。`settings.json` 只保存非敏感配置与远端 token 文件路径；
+  `Connection`/`Endpoint` 的 `Debug` 脱敏。
+- 远端模式：不走 WSL，直接用 `Connection::from_remote` 读本地 token 文件并连远端
+  irisOS 的同一组 HTTP 入口；填了 URL 而 token 文件缺失/为空直接报错。
+- 详细构建（Windows MSVC + Rust 1.100；Linux nix devShell 构建 WSL rootfs）与测试
+  见 [`iris-app/README.md`](../../iris-app/README.md)、
+  [`docs/guide/iris-app.md`](../guide/iris-app.md)、
+  [`docs/plan/iris-app.md`](../plan/iris-app.md)。
+
+## 9. 相关文档
 
 | 文档 | 内容 |
 | --- | --- |
@@ -323,3 +371,7 @@ flowchart TD
 | [`crates/skill/README.md`](../../crates/skill/README.md) | skill 的配置与接口 |
 | [`crates/e2e/README.md`](../../crates/e2e/README.md) | 跨服务端到端测试场景与夹具 |
 | [`.agents/skills/irisos-build/SKILL.md`](../../.agents/skills/irisos-build/SKILL.md) | 用 `irisos.toml` 构建 irisOS 镜像的 skill |
+| [`iris-app/README.md`](../../iris-app/README.md) | Windows 桌面智能体 `iris-app` 的架构、构建（Windows/WSL rootfs）、安全边界与测试 |
+| [`docs/guide/iris-app.md`](../guide/iris-app.md) | iris-app 用户指南：设置、五个视图、本地 WSL2 / 远端模式、排错 |
+| [`docs/plan/iris-app.md`](../plan/iris-app.md) | iris-app 终态目标、已有与还差、构建所需条件 |
+| [`.agents/skills/gpui-kit/SKILL.md`](../../.agents/skills/gpui-kit/SKILL.md) | GPUI Kit 编码指南（组件、状态、测试）与设计指南技能入口 |

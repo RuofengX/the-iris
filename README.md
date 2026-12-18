@@ -1,6 +1,7 @@
 # the-iris
 
 the-iris 项目的 Rust 工作区：以上下文为中心的 agent 基础件，分成七个 crate（六个服务/库 crate 加一个端到端测试 crate）。
+另有一个面向 Windows 10+ 的桌面智能体 `iris-app/`（GPUI Kit 1.0，集成 infer / boxes / khala），是独立的 Cargo 工作区，不进入 root 工作区构建。
 
 ## 工作区结构
 
@@ -13,13 +14,15 @@ crates/
   skill/   技能库 MCP 服务端：聚合常见 skills 目录，底层 SQLite 索引；读/写/dangerous 三端点按配置绑定
   boxes/   rootless Podman 沙盒 MCP 服务（原 toolbox）
   e2e/     跨服务端到端测试：起真实 UDS/TCP 服务，推理模型用 rig 脚本化 mock
+iris-app/  Windows 10+ 桌面智能体（独立 Cargo 工作区，lib iris_app + bin iris-app）：GPUI Kit 1.0 界面，对话/智能体/图谱/沙盒/设置；本地 WSL2 后端或远端 irisOS 对外 HTTP；见 iris-app/README.md
 ```
 
 - 各服务都依赖 `core`（公用配置解析、安全文件、MCP 客户端与模型构造）；提供本机 MCP
   服务的 `skill`、`boxes`、`khala` 与 `irish` 本机 shell 都直接基于 `rmcp` 的
   Streamable HTTP 服务端。`irish` 与 `khala` 互不依赖。
 - `irish` 是交互 shell，AI 聊天经 A2A 调 `infer`，不持有模型密钥；节点推理也由
-  `khala` 经 A2A 交给 `infer`。`infer` 是纯推理服务：全局 `IRIS_INFER__DEFAULT_MCP` 与每张
+  `khala` 经 A2A 交给 `infer`。
+  （其他服务与协议的完整说明见下文与 `docs/design/architecture.md`。）`infer` 是纯推理服务：全局 `IRIS_INFER__DEFAULT_MCP` 与每张
   卡片自带的 `mcp` 在建卡时加载（卡片 `mcp` 连接失败使建卡失败、`/cards` 返回 400），
   工具也由调用者在 A2A 请求 metadata 的 `iris.mcp`（`McpConfig` JSON 数组）里按
   请求追加 HTTP MCP 服务（例如 `{"name":"boxes","url":"http://localhost/tenants/iris/mcp","socket":"/run/iris/sockets/boxes.sock"}`）；
@@ -55,6 +58,14 @@ crates/
 | `skill` | `IRIS_SKILL__` | `IRIS_SKILL__SOCKET`、`IRIS_SKILL__ROOTS` |
 | `boxes` | `IRIS_BOXES__` | `IRIS_BOXES__SOCKET_PATH`、`IRIS_BOXES__TENANTS` |
 
+- Windows 桌面端 `iris-app` 的设置存在 `settings.json`（不含密钥），不是 `IRIS_*` 环境变量；
+  它管理的 WSL2 后端仍用同一套 `IRIS_*` 变量（由 `iris-stack render-env` 生成）。
+- Windows 侧可选的回环 TCP 入口：khala 的 `IRIS_KHALA__HTTP__LISTEN` /
+  `IRIS_KHALA__HTTP__WRITE_LISTEN` / `IRIS_KHALA__HTTP__READ_TOKEN_FILE`（写端点复用
+  `IRIS_KHALA__WRITE_TOKEN_FILE`），boxes 的 `IRIS_BOXES__HTTP__LISTEN` /
+  `IRIS_BOXES__HTTP__TENANT` / `IRIS_BOXES__HTTP__TOKEN_FILE`；开了监听必须有对应
+  凭据文件，详见 [`docs/design/config.md`](docs/design/config.md)。
+
 - 层级用双下划线连接；列表/映射用一个环境变量装 JSON 文本。
 - 密钥不是配置：环境变量里只放 `api_key_env` / `api_key_file` 之类变量名或凭证名；
   `infer.default_mcp` 里的 `authorization` / `headers` 由渲染器直接拒绝。
@@ -71,6 +82,10 @@ cargo test --locked
 
 # irisOS 的配置渲染器、部署文件与验证机脚本静态测试（不需要 VM；当前 48 项）
 python3 -m unittest discover -s irisos/tests -v
+# iris-app 的 WSL 后端脚本与部署文件测试（不需要 Windows/WSL/podman；当前 6 项）
+python3 -m unittest discover -s iris-app/tests -v
+# iris-app 的库/界面单测（18 + 1 项；需要 Rust 1.100+ 的独立环境，见 iris-app/README.md）
+cargo test --manifest-path iris-app/Cargo.toml
 ```
 
 - `irisos/tests` 当前 48 项：`test_render_config.py` 26 项 + `test_deploy_files.py` 8 项 + `test_vm_verify.py` 10 项 + `test_bootc_verify.py` 4 项。
@@ -92,6 +107,10 @@ cargo run -p boxes --bin boxes -- serve
 
 ## 文档
 
+- [`docs/guide/iris-app.md`](docs/guide/iris-app.md)：iris-app 用户指南（Windows 10+ 桌面智能体：设置、五个视图、本地 WSL2 / 远端模式、排错）。
+- [`iris-app/README.md`](iris-app/README.md)：iris-app 架构、目录、构建（Windows MSVC + 1.100 / WSL rootfs）、安全边界与测试。
+- [`docs/plan/iris-app.md`](docs/plan/iris-app.md)：iris-app 终态目标、已有与还差的能力、直接构建它需要的东西。
+- [`.agents/skills/gpui-kit/SKILL.md`](.agents/skills/gpui-kit/SKILL.md) 与 [`.agents/skills/gpui-kit-design-guides/SKILL.md`](.agents/skills/gpui-kit-design-guides/SKILL.md)：GPUI Kit 官方技能（编码与设计指南）。
 - [`docs/guide/infer.md`](docs/guide/infer.md)：infer 用户指南（路由与两个绑定、卡片 CRUD 与 `mcp`、会话与任务隔离、工具合并、boxes 注入、客户端接入、已知边界）。
 - [`docs/guide/khala.md`](docs/guide/khala.md)：khala 用户指南（配置、MCP 端点与工具、节点 A2A、存储恢复、示例）。
 - [`docs/guide/irish.md`](docs/guide/irish.md)：irish 用户指南（命令行参数、输入路由、AI 对话行为、`::` 本机 shell MCP、配置与登录 shell 集成）。

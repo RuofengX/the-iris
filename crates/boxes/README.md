@@ -102,6 +102,13 @@ boxes）还要在 `IRIS_BOXES__TENANTS` 里写出对端 uid，否则连接会被
 | `IRIS_BOXES__SELINUX_RELABEL` | 挂载工作目录时加 SELinux `:Z` | `true` |
 | `IRIS_BOXES__SHELL__DEFAULT_TIMEOUT_SECS` | 前台默认超时（秒，`0` 表示不限），调用方可用 `timeout_secs` 覆盖 | `0` |
 | `IRIS_BOXES__TENANTS` | 租户授权，JSON 映射（见下） | `{}` |
+| `IRIS_BOXES__HTTP__LISTEN` | 可选的对外 HTTP（回环 TCP）监听地址（如 `127.0.0.1:4723`）；空不开 | 空 |
+| `IRIS_BOXES__HTTP__TENANT` | 对外 HTTP 端点服务的固定租户 id；开了 `HTTP__LISTEN` 时必须配置 | 空 |
+| `IRIS_BOXES__HTTP__TOKEN_FILE` | 对外 HTTP 端点 Bearer 凭据文件（0600/0400 普通文件）；开了 `HTTP__LISTEN` 时必须配置 | 空 |
+
+对外 HTTP 端点（给 `iris-app` 的沙盒面板经 WSL2 本机端口转发访问）只服务配置的
+`HTTP__TENANT`，每个请求都要求 `Authorization: Bearer <凭据>`，不按 `SO_PEERCRED`
+校验；UDS 端点仍按 `TENANTS` 的 uid 规则工作。
 
 租户授权默认不需要配置（只有守护进程自身的 uid 能用任何租户）；跨 UID 接入时用
 `IRIS_BOXES__TENANTS`：

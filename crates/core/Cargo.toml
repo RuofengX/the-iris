@@ -9,8 +9,8 @@ tokio.workspace = true
 tokio-util.workspace = true
 rig-core.workspace = true
 rig-reqwest.workspace = true
-rig-memory.workspace = true
-rig-sqlite.workspace = true
+rig-memory = { workspace = true, optional = true }
+rig-sqlite = { workspace = true, optional = true }
 rig-rmcp.workspace = true
 rmcp = { workspace = true, features = ["server", "transport-async-rw", "transport-io", "transport-streamable-http-server"] }
 http.workspace = true
@@ -22,17 +22,26 @@ thiserror.workspace = true
 futures.workspace = true
 figment.workspace = true
 shellexpand.workspace = true
-tokio-rusqlite.workspace = true
+tokio-rusqlite = { workspace = true, optional = true }
 a2a-lf.workspace = true
 a2a-client-lf.workspace = true
 reqwest.workspace = true
 base64.workspace = true
 sha2.workspace = true
 hex.workspace = true
-# 安全文件操作用 openat2/RESOLVE_BENEATH，进程组与文件属主/权限用 process 扩展。
-rustix = { workspace = true, features = ["process"] }
 # A2A 自调用判定按 URL 语义比较（origin、默认端口、大小写）。
 url.workspace = true
+
+[features]
+# 会话存储（rig-memory + rig-sqlite + tokio-rusqlite）。服务端与 irish 用默认特征；
+# Windows 桌面端只复用 A2A/MCP 客户端，可关掉以免引入不相关的 SQLite/C 依赖。
+default = ["store"]
+store = ["dep:rig-memory", "dep:rig-sqlite", "dep:tokio-rusqlite"]
+
+[target.'cfg(unix)'.dependencies]
+# 安全文件操作用 openat2/RESOLVE_BENEATH，进程组与文件属主/权限用 process 扩展。
+# Windows 客户端只复用 core 的 A2A/MCP/会话能力，不包含这些 Unix 模块。
+rustix = { workspace = true, features = ["process"] }
 
 [dev-dependencies]
 rig-core = { workspace = true, features = ["test-utils"] }

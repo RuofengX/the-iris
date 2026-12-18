@@ -36,7 +36,7 @@ use rig_core::completion::ToolAnnotations;
 use rig_core::completion::message::ToolName;
 use rig_core::tool::{DynamicTool, ToolContext, ToolExecutionError, ToolOutput};
 use rig_rmcp::{McpCallToolResult, McpConnection, McpMeta, mcp_result_output};
-use rmcp::model::{CallToolRequestParams, CallToolResponse};
+use rmcp::model::{CallToolRequestParams, CallToolResponse, CallToolResult};
 use rmcp::service::{RunningService, Service};
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
@@ -197,6 +197,17 @@ pub enum McpError {
     /// HTTP 客户端建不起来。
     #[error("构造 HTTP MCP 客户端失败: {0}")]
     HttpClient(String),
+
+    /// 直接调用 MCP 工具失败（握手后的调用或响应形状不对）。
+    #[error("MCP 服务器 {server} 的工具 {tool} 调用失败: {message}")]
+    Call {
+        /// 服务器名。
+        server: String,
+        /// 工具名。
+        tool: String,
+        /// 原因。
+        message: String,
+    },
 }
 
 /// 连上的一个 MCP 服务器。
@@ -392,6 +403,56 @@ impl McpServer {
     pub async fn shutdown(self) {
         self.connection.close().await;
     }
+
+    /// 直接调用服务器上的一个 MCP 工具，返回原始 `CallToolResult`。
+    ///
+    /// 与 [`tools`](Self::tools) 生成的 rig 工具共用同一个连接与超时。
+    /// `arguments` 必须是 JSON 对象或 `null`；工具报告 `is_error` 时仍返回结果，
+    /// 由调用方决定如何展示（桌面端的图/沙盒面板直接展示错误文本）。
+    pub async fn call_tool(
+        &self,
+        name: &str,
+        arguments: Value,
+    ) -> Result<CallToolResult, McpError> {
+        let arguments = match arguments {
+            Value::Null => None,
+            Value::Object(arguments) => Some(arguments),
+            other => {
+                return Err(McpError::Config(format!(
+                    "MCP 工具 '{name}' 的参数必须是 JSON 对象或 null，实得 {other}"
+                )));
+            }
+        };
+        let mut params = CallToolRequestParams::new(name.to_string());
+        params.arguments = arguments;
+        let peer = self.connection.peer();
+        let response = match self.timeout {
+            Some(limit) => match tokio::time::timeout(limit, peer.call_tool_once(params)).await {
+                Ok(response) => response,
+                Err(_) => {
+                    return Err(McpError::Call {
+                        server: self.name.clone(),
+                        tool: name.to_string(),
+                        message: format!("超过 {limit:?} 未返回"),
+                    });
+                }
+            },
+            None => peer.call_tool_once(params).await,
+        };
+        match response {
+            Ok(CallToolResponse::Complete(result)) => Ok(result),
+            Ok(other) => Err(McpError::Call {
+                server: self.name.clone(),
+                tool: name.to_string(),
+                message: format!("返回了未支持的响应：{other:?}"),
+            }),
+            Err(error) => Err(McpError::Call {
+                server: self.name.clone(),
+                tool: name.to_string(),
+                message: error.to_string(),
+            }),
+        }
+    }
 }
 
 /// 未配置 `timeout_secs` 时列工具用的时长：上游 `McpConnection::list_tools`
@@ -433,8 +494,18 @@ fn http_client(config: &McpConfig) -> Result<reqwest::Client, McpError> {
         .map(str::trim)
         .filter(|socket| !socket.is_empty())
     {
-        let socket = crate::config::expand_home(socket);
-        builder = builder.unix_socket(socket);
+        #[cfg(unix)]
+        {
+            let socket = crate::config::expand_home(socket);
+            builder = builder.unix_socket(socket);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = socket;
+            return Err(McpError::Config(
+                "MCP 配置里的 socket 只在 Unix 上可用；Windows 客户端请用 http(s) URL".to_string(),
+            ));
+        }
     }
     builder
         .build()

@@ -157,6 +157,9 @@ infer 默认只提供本机 Unix 域套接字入口（`http://localhost` 卡片�
 | `IRIS_KHALA__A2A__SOCKET` | infer 的 Unix 套接字路径（只走 UDS） | `/run/iris/sockets/infer.sock` |
 | `IRIS_KHALA__RETRIES` | 节点失败重试次数（总尝试 `retries + 1`） | `0` |
 | `IRIS_KHALA__WRITE_TOKEN_FILE` | 写端点凭据文件路径（0600/0400 普通文件，`~` 展开）；配置后写端点要求 `Authorization: Bearer <token>`，配置了但读不到/为空/权限过宽使 `khala serve` 启动失败；留空保持不鉴权旧行为并在 stderr 打印警告 | 空 |
+| `IRIS_KHALA__HTTP__LISTEN` | 对外 HTTP（回环 TCP）读端点监听地址（如 `127.0.0.1:4721`）；空不开。供 `iris-app` 经 WSL2 本机端口转发直连 | 空 |
+| `IRIS_KHALA__HTTP__WRITE_LISTEN` | 对外 HTTP（回环 TCP）写端点监听地址（如 `127.0.0.1:4722`）；空不开 | 空 |
+| `IRIS_KHALA__HTTP__READ_TOKEN_FILE` | 读端点 Bearer 凭据文件（0600/0400 普通文件）；开了 `HTTP__LISTEN` 时必须配置，否则 `khala serve` 启动失败 | 空 |
 
 注：当前 `irisos/render-config.py` 的 `[khala]` 字段表还没有 `write_token_file`（写入 `irisos.toml` 会被当作未知字段拒绝）；在同步渲染器之前，irisOS 部署用 systemd drop-in 直接设置 `IRIS_KHALA__WRITE_TOKEN_FILE`。
 
@@ -217,6 +220,11 @@ infer 默认只提供本机 Unix 域套接字入口（`http://localhost` 卡片�
 | `IRIS_BOXES__READ_ONLY_ROOT` / `__SELINUX_RELABEL` | 容器根文件系统只读 / 挂载工作目录时加 SELinux `:Z`（容器不设内存/CPU/pids 配额） | `true` / `true` |
 | `IRIS_BOXES__SHELL__DEFAULT_TIMEOUT_SECS` | 前台默认超时（秒，子表 `[shell]`，0 表示不限） | `0` |
 | `IRIS_BOXES__TENANTS` | 租户授权，JSON：`{"iris":{"uids":[1000,999]}}`（租户 id 规则见下） | `{}` |
+| `IRIS_BOXES__HTTP__LISTEN` | 对外 HTTP（回环 TCP）监听地址（如 `127.0.0.1:4723`）；空不开。供 `iris-app` 的沙盒面板直连 | 空 |
+| `IRIS_BOXES__HTTP__TENANT` | 对外 HTTP 端点服务的固定租户 id；开了 `HTTP__LISTEN` 时必须配置 | 空 |
+| `IRIS_BOXES__HTTP__TOKEN_FILE` | 对外 HTTP 端点 Bearer 凭据文件（0600/0400 普通文件）；开了 `HTTP__LISTEN` 时必须配置 | 空 |
+
+对外 HTTP 端点不走 `SO_PEERCRED`：它只服务 `HTTP__TENANT` 这一个固定租户，每个请求都要求 `Authorization: Bearer <凭据>`；UDS 端点仍按 `TENANTS` 的 uid 规则校验租户。
 
 `IRIS_BOXES__TENANTS` 的租户 id 按 `crates/boxes` 的规则校验：非空、最长 64 个字符（与
 `crates/boxes/src/tenant.rs` 的 `MAX_TENANT_LEN` 一致）、首字符是 ASCII 字母或数字、

@@ -18,21 +18,30 @@ pub use ::core::*;
 pub mod a2a;
 pub mod config;
 pub mod context;
+/// Unix 域套接字守护进程脚手架与安全文件操作只在 Unix 上提供。
+/// 其余模块（A2A、MCP、会话存储、配置）在 Windows 客户端里同样可用。
+#[cfg(unix)]
 pub mod daemon;
 pub mod infer;
 pub mod protocol;
+#[cfg(unix)]
 pub mod safe_fs;
+#[cfg(feature = "store")]
 pub mod store;
 pub mod tool;
 
 pub use config::ConfigError;
 pub use context::{Context, ContextError};
+#[cfg(unix)]
 pub use daemon::{DaemonError, SocketOptions};
 pub use infer::{Cancel, End, InferError, Inference, Run, Step, TaskScope};
 pub use rig_core::streaming::{Item, PartKind, StreamEvent};
+#[cfg(unix)]
 pub use safe_fs::SafeError;
+#[cfg(feature = "store")]
 pub use store::{SessionStore, StoreError};
 pub use tool::{
-    A2aCardBuilder, A2aToolError, McpConfig, McpError, McpServer, Shell, ShellTool, Toolbox,
-    ToolboxError,
+    A2aCardBuilder, A2aToolError, McpConfig, McpError, McpServer, Toolbox, ToolboxError,
 };
+#[cfg(unix)]
+pub use tool::{Shell, ShellTool};

@@ -442,7 +442,10 @@ async fn 写凭据文件权限过宽时_serve_启动失败() {
         .expect("运行 khala serve 失败");
     assert!(!output.status.success(), "配置错误时 serve 不应启动成功");
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("写凭据文件"), "实际：{stderr}");
+    assert!(
+        stderr.contains("凭据文件") && stderr.contains("不安全"),
+        "实际：{stderr}"
+    );
     assert!(!socket.exists(), "配置错误时不应绑定套接字");
 }
 
@@ -753,4 +756,123 @@ async fn 远端不回应_cancel_task_时_sigterm_仍能退出() {
     read.cancel().await.ok();
     write.cancel().await.ok();
     fake_infer.abort();
+}
+
+/// 对外 HTTP（loopback TCP）读写端点：必须带对应 Bearer 凭据，复用同一套 MCP 路由。
+/// Windows 桌面端经 WSL2 本机端口转发直连的就是这两个端点。
+#[tokio::test]
+async fn 对外_http_读写端点要求_bearer_凭据并复用同一套_mcp_路由() {
+    let dir = TempDir::new("http");
+    let socket = dir.0.join("khala.sock");
+    let read_token_path = dir.0.join("read.token");
+    let write_token_path = dir.0.join("write.token");
+    std::fs::write(&read_token_path, "read-secret\n").unwrap();
+    std::fs::set_permissions(&read_token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(&write_token_path, "write-secret\n").unwrap();
+    std::fs::set_permissions(&write_token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    fn free_port() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    }
+    let read_port = free_port();
+    let write_port = free_port();
+
+    let mut env = khala_env(&dir.0, &socket);
+    env.push((
+        "IRIS_KHALA__HTTP__LISTEN".to_string(),
+        format!("127.0.0.1:{read_port}"),
+    ));
+    env.push((
+        "IRIS_KHALA__HTTP__WRITE_LISTEN".to_string(),
+        format!("127.0.0.1:{write_port}"),
+    ));
+    env.push((
+        "IRIS_KHALA__HTTP__READ_TOKEN_FILE".to_string(),
+        read_token_path.display().to_string(),
+    ));
+    env.push((
+        "IRIS_KHALA__WRITE_TOKEN_FILE".to_string(),
+        write_token_path.display().to_string(),
+    ));
+    let serve = start_serve(&env, &socket).await;
+
+    let read_url = format!("http://127.0.0.1:{read_port}/mcp");
+    let write_url = format!("http://127.0.0.1:{write_port}/mcp");
+
+    let refused = core::McpServer::connect(core::McpConfig {
+        name: "khala-read".to_string(),
+        url: Some(read_url.clone()),
+        ..core::McpConfig::default()
+    })
+    .await;
+    assert!(refused.is_err(), "没有凭据不应完成握手");
+
+    let read = core::McpServer::connect(core::McpConfig {
+        name: "khala-read".to_string(),
+        url: Some(read_url.clone()),
+        authorization: Some("Bearer read-secret".to_string()),
+        ..core::McpConfig::default()
+    })
+    .await
+    .expect("带读凭据应完成握手");
+    let tools = read.tools(false).await.expect("读端点应能列工具");
+    let names: Vec<String> = tools
+        .iter()
+        .map(|tool| tool.name().as_str().to_string())
+        .collect();
+    assert!(
+        names.iter().any(|name| name == "list_graphs"),
+        "实际: {names:?}"
+    );
+    assert!(
+        !names.iter().any(|name| name == "create_graph"),
+        "读端点不应有写工具: {names:?}"
+    );
+
+    let wrong = core::McpServer::connect(core::McpConfig {
+        name: "khala-write".to_string(),
+        url: Some(write_url.clone()),
+        authorization: Some("Bearer read-secret".to_string()),
+        ..core::McpConfig::default()
+    })
+    .await;
+    assert!(wrong.is_err(), "读凭据不应打开写端点");
+
+    let write = core::McpServer::connect(core::McpConfig {
+        name: "khala-write".to_string(),
+        url: Some(write_url.clone()),
+        authorization: Some("Bearer write-secret".to_string()),
+        ..core::McpConfig::default()
+    })
+    .await
+    .expect("带写凭据应完成握手");
+    let created = write
+        .call_tool(
+            "create_graph",
+            serde_json::json!({"goal": "对外 HTTP 建的图"}),
+        )
+        .await
+        .expect("建图调用不应抛协议错误");
+    assert_ne!(
+        created.is_error,
+        Some(true),
+        "建图不应失败：{:?}",
+        created.content
+    );
+
+    let listed = read
+        .call_tool("list_graphs", serde_json::json!({}))
+        .await
+        .expect("列图调用不应抛协议错误");
+    let value = result_json(&listed);
+    assert_eq!(
+        value["graphs"].as_array().map(Vec::len),
+        Some(1),
+        "读端点应能看到刚通过 HTTP 建出的图：{value}"
+    );
+
+    read.shutdown().await;
+    write.shutdown().await;
+    stop_serve(serve).await;
 }

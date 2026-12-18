@@ -11,6 +11,9 @@
 服务，外部客户端通过 Bearer 鉴权的对外 HTTP 接入同一套 A2A 路由；没有人为的步数、
 回合、上下文窗口或 token 预算上限，只有取消。
 
+Windows 侧有平行的桌面智能体 `iris-app`（Windows 10+、GPUI Kit 1.0、集成
+infer/boxes/khala）；它的终态与直接构建需求见 [`docs/plan/iris-app.md`](iris-app.md)。
+
 ## 二、不变量（所有子系统都得满足）
 
 1. **不造轮子**：事件/协议/类型直接用 rig-core 0.47.2、rmcp 3.13、a2a-lf 0.4.3、

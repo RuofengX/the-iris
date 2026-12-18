@@ -90,6 +90,25 @@ pub struct Config {
     /// 写进对应租户的 `uids`。
     #[serde(default)]
     pub tenants: HashMap<String, TenantConfig>,
+    /// 对外 HTTP（loopback TCP）监听：给 Windows 桌面端经 WSL2 本机端口转发直连沙盒
+    /// 面板。留空时只开 Unix 域套接字（irisOS 默认）。
+    pub http: HttpConfig,
+}
+
+/// 对外 HTTP 访问配置（环境变量 `IRIS_BOXES__HTTP__*`）。
+///
+/// 这是另一种传输方式，不是新的租户授权模型：TCP 端点只服务一个固定租户，
+/// 每个请求都要求 `Authorization: Bearer <凭据>`（凭据从 0600/0400 普通文件读）。
+/// Unix 域套接字端点仍按 `SO_PEERCRED` 的 uid 校验租户。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct HttpConfig {
+    /// TCP 监听地址（例如 `127.0.0.1:4723`）；空表示不开。
+    pub listen: String,
+    /// 对外 HTTP 端点服务的租户 id；开了 `listen` 时必须填写。
+    pub tenant: String,
+    /// 对外 HTTP 端点的 Bearer 凭据文件；开了 `listen` 时必须配置。
+    pub token_file: String,
 }
 
 /// 一个租户的授权配置。
@@ -120,6 +139,7 @@ impl Default for Config {
             selinux_relabel: true,
             shell: ShellConfig::default(),
             tenants: HashMap::new(),
+            http: HttpConfig::default(),
         }
     }
 }
@@ -229,6 +249,32 @@ impl Config {
             }
         }
 
+        if let Some(listen) = self.http_listen() {
+            if listen.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return invalid("http.listen 不能包含空白或控制字符".to_string());
+            }
+            let Some(tenant) = self.http_tenant() else {
+                return invalid(
+                    "配置了 IRIS_BOXES__HTTP__LISTEN 但没有配置 IRIS_BOXES__HTTP__TENANT"
+                        .to_string(),
+                );
+            };
+            if let Err(error) = crate::tenant::validate_tenant(&tenant) {
+                return invalid(format!("IRIS_BOXES__HTTP__TENANT 不合法：{error}"));
+            }
+            if self.http_token_path().is_none() {
+                return invalid(
+                    "配置了 IRIS_BOXES__HTTP__LISTEN 但缺少 IRIS_BOXES__HTTP__TOKEN_FILE：对外 HTTP 端点必须有 Bearer 凭据"
+                        .to_string(),
+                );
+            }
+        } else if self.http_tenant().is_some() || self.http_token_path().is_some() {
+            return invalid(
+                "配置了 IRIS_BOXES__HTTP__TENANT 或 IRIS_BOXES__HTTP__TOKEN_FILE 但没有配置 IRIS_BOXES__HTTP__LISTEN"
+                    .to_string(),
+            );
+        }
+
         Ok(())
     }
 
@@ -265,6 +311,34 @@ impl Config {
     /// 清理任务间隔。
     pub fn reaper_interval(&self) -> Duration {
         Duration::from_secs(self.reaper_interval_secs)
+    }
+
+    /// 对外 HTTP 监听地址；没配置或空白返回 `None`。
+    pub fn http_listen(&self) -> Option<String> {
+        let value = self.http.listen.trim();
+        (!value.is_empty()).then(|| value.to_string())
+    }
+
+    /// 对外 HTTP 端点服务的固定租户；没配置或空白返回 `None`。
+    pub fn http_tenant(&self) -> Option<String> {
+        let value = self.http.tenant.trim();
+        (!value.is_empty()).then(|| value.to_string())
+    }
+
+    /// 对外 HTTP 端点凭据文件路径；没配置返回 `None`。
+    pub fn http_token_path(&self) -> Option<PathBuf> {
+        let raw = self.http.token_file.trim();
+        (!raw.is_empty()).then(|| expand_home(raw))
+    }
+
+    /// 读出生效的对外 HTTP 端点凭据；没配置返回 `None`。
+    pub fn http_token(&self) -> Result<Option<core::config::EndpointToken>, ConfigError> {
+        match self.http_token_path() {
+            Some(path) => core::config::EndpointToken::load(&path)
+                .map(Some)
+                .map_err(|error| ConfigError::Invalid(error.to_string())),
+            None => Ok(None),
+        }
     }
 }
 
@@ -311,6 +385,9 @@ mod tests {
         "IRIS_BOXES__SELINUX_RELABEL",
         "IRIS_BOXES__SHELL__DEFAULT_TIMEOUT_SECS",
         "IRIS_BOXES__TENANTS",
+        "IRIS_BOXES__HTTP__LISTEN",
+        "IRIS_BOXES__HTTP__TENANT",
+        "IRIS_BOXES__HTTP__TOKEN_FILE",
     ];
 
     fn clear() {
@@ -516,5 +593,52 @@ mod tests {
                 .socket_path()
                 .ends_with("/run/iris/sockets/boxes.sock")
         );
+    }
+
+    #[test]
+    fn 对外_http_配置解析与校验() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        clear();
+        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+        unsafe {
+            std::env::set_var("IRIS_BOXES__HTTP__LISTEN", "127.0.0.1:4723");
+            std::env::set_var("IRIS_BOXES__HTTP__TENANT", "iris");
+            std::env::set_var("IRIS_BOXES__HTTP__TOKEN_FILE", "~/boxes.token");
+        }
+        let config = Config::load().unwrap();
+        clear();
+        assert_eq!(config.http_listen().as_deref(), Some("127.0.0.1:4723"));
+        assert_eq!(config.http_tenant().as_deref(), Some("iris"));
+        assert!(config.http_token_path().unwrap().ends_with("boxes.token"));
+
+        // 开了监听却缺 token 文件：报错。
+        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+        unsafe {
+            std::env::set_var("IRIS_BOXES__HTTP__LISTEN", "127.0.0.1:4723");
+            std::env::set_var("IRIS_BOXES__HTTP__TENANT", "iris");
+        }
+        let error = Config::load().expect_err("缺 token 文件应报错");
+        clear();
+        assert!(error.to_string().contains("TOKEN_FILE"), "实际: {error}");
+
+        // 没有监听地址却配了租户/token：报错。
+        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+        unsafe {
+            std::env::set_var("IRIS_BOXES__HTTP__TENANT", "iris");
+        }
+        let error = Config::load().expect_err("缺监听地址应报错");
+        clear();
+        assert!(error.to_string().contains("LISTEN"), "实际: {error}");
+
+        // 非法租户：报错。
+        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+        unsafe {
+            std::env::set_var("IRIS_BOXES__HTTP__LISTEN", "127.0.0.1:4723");
+            std::env::set_var("IRIS_BOXES__HTTP__TENANT", "bad tenant");
+            std::env::set_var("IRIS_BOXES__HTTP__TOKEN_FILE", "~/boxes.token");
+        }
+        let error = Config::load().expect_err("非法租户应报错");
+        clear();
+        assert!(error.to_string().contains("TENANT"), "实际: {error}");
     }
 }

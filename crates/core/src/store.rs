@@ -15,6 +15,7 @@
 //! umask 才不过宽；会话历史不对外共享。
 
 use std::io;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
 
@@ -65,9 +66,16 @@ impl SessionStore {
         {
             let parent = parent.to_path_buf();
             tokio::task::spawn_blocking(move || {
-                let mut builder = std::fs::DirBuilder::new();
-                builder.recursive(true).mode(0o700);
-                builder.create(&parent).map_err(StoreError::Open)
+                #[cfg(unix)]
+                {
+                    let mut builder = std::fs::DirBuilder::new();
+                    builder.recursive(true).mode(0o700);
+                    builder.create(&parent).map_err(StoreError::Open)
+                }
+                #[cfg(not(unix))]
+                {
+                    std::fs::create_dir_all(&parent).map_err(StoreError::Open)
+                }
             })
             .await
             .map_err(|error| StoreError::Open(io::Error::other(error)))??;
@@ -77,6 +85,9 @@ impl SessionStore {
             .await
             .map_err(|error| StoreError::Open(io::Error::other(error.to_string())))?;
         if !existed {
+            // Windows 没有 POSIX 权限位，文件权限由用户目录的 ACL 决定；
+            // Unix 上新建的库文件收紧到 0600。
+            #[cfg(unix)]
             tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
                 .await
                 .map_err(StoreError::Open)?;
@@ -184,6 +195,7 @@ mod tests {
         ))
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn 新建目录与库文件权限收紧() {
         use std::os::unix::fs::PermissionsExt;

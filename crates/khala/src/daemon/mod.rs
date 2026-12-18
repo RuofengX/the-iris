@@ -15,7 +15,8 @@
 //! - `args`：工具参数解析。
 //! - [`serve_mcp`]：把任意 [`ServerHandler`] 挂在 Unix 域套接字的 `/mcp` 上，
 //!   用 rmcp 的 Streamable HTTP 服务端与本地会话管理；套接字命名由
-//!   [`write_socket_path`] 补齐。
+//!   [`write_socket_path`] 补齐。`serve_mcp_tcp` 是同一套路由的 TCP 监听版本，
+//!   供 Windows 桌面端经 WSL2 本机端口转发直连（必须配 Bearer 凭据）。
 //!
 //! 日志与错误只写 stderr；MCP 协议只走 `/mcp` 的 HTTP 端点。
 
@@ -30,9 +31,9 @@ use axum::response::{IntoResponse, Response};
 use rmcp::ServerHandler;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
-use tokio::net::UnixListener;
+use tokio::net::{TcpListener, UnixListener};
 
-use crate::config::WriteToken;
+use crate::config::EndpointToken;
 
 pub mod a2a;
 mod args;
@@ -62,9 +63,9 @@ pub fn write_socket_path(read_socket: &Path) -> PathBuf {
 
 /// 把处理器挂到 `/mcp` 路由，提供 Streamable HTTP MCP。
 ///
-/// `auth` 非空时整个端点要求 `Authorization: Bearer <写凭据>`；读端点与节点
-/// 作用域端点传 `None`（节点端点靠套接字路径 token 定作用域）。
-fn mcp_router<H>(handler: H, auth: Option<Arc<WriteToken>>) -> Router
+/// `auth` 非空时整个端点要求 `Authorization: Bearer <凭据>`；未配置凭据的
+/// UDS 读端点与节点作用域端点传 `None`（节点端点靠套接字路径 token 定作用域）。
+fn mcp_router<H>(handler: H, auth: Option<Arc<EndpointToken>>) -> Router
 where
     H: ServerHandler + Clone + Send + Sync + 'static,
 {
@@ -75,21 +76,21 @@ where
     );
     let router = Router::new().route_service("/mcp", service);
     match auth {
-        Some(auth) => router.layer(middleware::from_fn_with_state(auth, guard_write)),
+        Some(auth) => router.layer(middleware::from_fn_with_state(auth, guard_bearer)),
         None => router,
     }
 }
 
-/// 写端点鉴权中间件：缺凭据或凭据不对都返回 401，不进入 MCP 会话。
-async fn guard_write(
-    State(token): State<Arc<WriteToken>>,
+/// 端点鉴权中间件：缺凭据或凭据不对都返回 401，不进入 MCP 会话。
+async fn guard_bearer(
+    State(token): State<Arc<EndpointToken>>,
     request: Request,
     next: Next,
 ) -> Response {
     if !authorized(request.headers(), &token) {
         let mut response = (
             StatusCode::UNAUTHORIZED,
-            "写端点需要 Authorization: Bearer <写凭据>",
+            "端点需要 Authorization: Bearer <凭据>",
         )
             .into_response();
         response
@@ -100,8 +101,8 @@ async fn guard_write(
     next.run(request).await
 }
 
-/// 验 `Authorization: Bearer <token>`；与写凭据常量时间比较。
-fn authorized(headers: &HeaderMap, token: &WriteToken) -> bool {
+/// 验 `Authorization: Bearer <token>`；与配置的凭据常量时间比较。
+fn authorized(headers: &HeaderMap, token: &EndpointToken) -> bool {
     let Some(value) = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
@@ -122,11 +123,25 @@ where
     serve_mcp_with_auth(listener, handler, None).await
 }
 
-/// 带可选写凭据的 Streamable HTTP MCP 监听；写端点用 `Some(token)`。
+/// 带可选凭据的 Streamable HTTP MCP 监听；写端点与对外 HTTP 端点用 `Some(token)`。
 pub async fn serve_mcp_with_auth<H>(
     listener: UnixListener,
     handler: H,
-    auth: Option<Arc<WriteToken>>,
+    auth: Option<Arc<EndpointToken>>,
+) -> std::io::Result<()>
+where
+    H: ServerHandler + Clone + Send + Sync + 'static,
+{
+    axum::serve(listener, mcp_router(handler, auth).into_make_service()).await
+}
+
+/// 在 TCP 监听上提供同一套 Streamable HTTP MCP（路径固定 `/mcp`）。
+///
+/// 供 Windows 桌面端经 WSL2 本机端口转发直连；对外 HTTP 端点必须传 `Some(token)`。
+pub async fn serve_mcp_tcp<H>(
+    listener: TcpListener,
+    handler: H,
+    auth: Option<Arc<EndpointToken>>,
 ) -> std::io::Result<()>
 where
     H: ServerHandler + Clone + Send + Sync + 'static,
@@ -174,7 +189,7 @@ mod tests {
         let path = dir.0.join("token");
         std::fs::write(&path, "write-secret\n").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let token = WriteToken::load(&path).unwrap();
+        let token = EndpointToken::load(&path).unwrap();
         let mut headers = HeaderMap::new();
         assert!(!authorized(&headers, &token), "没头应拒");
         headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer"));

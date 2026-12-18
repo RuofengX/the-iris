@@ -45,10 +45,30 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     match args.command {
         Command::Serve => {
-            // 写凭据先读完并校验：配置不完整时不要等套接字绑好了才发现。
+            // 凭据先读完并校验：配置不完整时不要等套接字绑好了才发现。
+            let read_listen = khala_config.http_read_listen();
+            let write_listen = khala_config.http_write_listen();
+            let read_auth = match khala_config.read_token()? {
+                Some(token) => Some(Arc::new(token)),
+                None => {
+                    if read_listen.is_some() {
+                        return Err(
+                            "配置了 IRIS_KHALA__HTTP__LISTEN 但没有 IRIS_KHALA__HTTP__READ_TOKEN_FILE：对外 HTTP 读端点必须有 Bearer 凭据"
+                                .into(),
+                        );
+                    }
+                    None
+                }
+            };
             let write_auth = match khala_config.write_token()? {
                 Some(token) => Some(Arc::new(token)),
                 None => {
+                    if write_listen.is_some() {
+                        return Err(
+                            "配置了 IRIS_KHALA__HTTP__WRITE_LISTEN 但没有 IRIS_KHALA__WRITE_TOKEN_FILE：对外 HTTP 写端点必须有 Bearer 凭据"
+                                .into(),
+                        );
+                    }
                     eprintln!(
                         "khala：警告：未配置 IRIS_KHALA__WRITE_TOKEN_FILE，写端点不要求凭据；任何能访问写端点套接字的进程都能写图"
                     );
@@ -63,27 +83,80 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             };
             let read_listener = bind_unix_with(&read_socket, options).await?;
             let write_listener = bind_unix_with(&write_socket, options).await?;
+            let read_tcp = match &read_listen {
+                Some(addr) => Some(bind_tcp(addr).await?),
+                None => None,
+            };
+            let write_tcp = match &write_listen {
+                Some(addr) => Some(bind_tcp(addr).await?),
+                None => None,
+            };
             let app = Arc::new(App::from_config(khala_config).await?);
             eprintln!(
                 "khala 正在监听 {}（读）与 {}（写）",
                 read_socket.display(),
                 write_socket.display()
             );
-            let read_serve =
-                daemon::serve_mcp(read_listener, Handler::new(app.clone(), Surface::Read));
+            if let Some(addr) = &read_listen {
+                eprintln!("khala 正在监听 http://{addr}/mcp（对外 HTTP 读端点）");
+            }
+            if let Some(addr) = &write_listen {
+                eprintln!("khala 正在监听 http://{addr}/mcp（对外 HTTP 写端点）");
+            }
+            let read_serve = daemon::serve_mcp_with_auth(
+                read_listener,
+                Handler::new(app.clone(), Surface::Read),
+                read_auth.clone(),
+            );
             let write_serve = daemon::serve_mcp_with_auth(
                 write_listener,
                 Handler::new(app.clone(), Surface::Write),
-                write_auth,
+                write_auth.clone(),
             );
+            let read_tcp_app = app.clone();
+            let read_tcp_serve = async move {
+                match read_tcp {
+                    Some(listener) => {
+                        daemon::serve_mcp_tcp(
+                            listener,
+                            Handler::new(read_tcp_app, Surface::Read),
+                            read_auth,
+                        )
+                        .await
+                    }
+                    None => std::future::pending().await,
+                }
+            };
+            let write_tcp_app = app.clone();
+            let write_tcp_serve = async move {
+                match write_tcp {
+                    Some(listener) => {
+                        daemon::serve_mcp_tcp(
+                            listener,
+                            Handler::new(write_tcp_app, Surface::Write),
+                            write_auth,
+                        )
+                        .await
+                    }
+                    None => std::future::pending().await,
+                }
+            };
             tokio::pin!(read_serve);
             tokio::pin!(write_serve);
+            tokio::pin!(read_tcp_serve);
+            tokio::pin!(write_tcp_serve);
             let mut result: Result<(), Box<dyn std::error::Error>> = Ok(());
             tokio::select! {
                 served = &mut read_serve => {
                     result = served.map_err(Into::into);
                 }
                 served = &mut write_serve => {
+                    result = served.map_err(Into::into);
+                }
+                served = &mut read_tcp_serve => {
+                    result = served.map_err(Into::into);
+                }
+                served = &mut write_tcp_serve => {
                     result = served.map_err(Into::into);
                 }
                 _ = shutdown_signal("khala") => {
@@ -104,4 +177,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+/// 绑定一个对外 HTTP 监听地址；失败时把地址一起报出来。
+async fn bind_tcp(addr: &str) -> std::io::Result<tokio::net::TcpListener> {
+    tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|error| std::io::Error::new(error.kind(), format!("监听 {addr} 失败: {error}")))
 }

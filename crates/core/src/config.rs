@@ -19,6 +19,7 @@
 //! `api_key_env` 指名的环境变量。
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -419,6 +420,87 @@ pub fn socket_path(base: &str, directory: &str, fallback: &str) -> PathBuf {
     }
     .unwrap_or_else(|| std::ffi::OsString::from(fallback));
     expand_home(directory).join(file_name)
+}
+
+/// 读取端点凭据失败。
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct TokenError(pub String);
+
+/// 端点 Bearer 凭据：从 0600/0400 的普通文件读取，比较用常量时间。
+///
+/// `Debug` 不打印 token 内容，避免被日志带出去。khala 的写/读端点与 boxes
+/// 的对外 HTTP 端点共用这一份校验规则（权限、普通文件、非空、无空白）。
+#[derive(Clone)]
+pub struct EndpointToken {
+    token: Vec<u8>,
+}
+
+impl fmt::Debug for EndpointToken {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("EndpointToken(***)")
+    }
+}
+
+impl EndpointToken {
+    /// 从文件读取端点凭据并校验权限与内容。
+    pub fn load(path: &Path) -> Result<Self, TokenError> {
+        let meta = std::fs::symlink_metadata(path)
+            .map_err(|error| TokenError(format!("读凭据文件 {} 失败：{error}", path.display())))?;
+        if !meta.file_type().is_file() {
+            return Err(TokenError(format!(
+                "凭据文件 {} 必须是普通文件（不能是符号链接、目录或套接字）",
+                path.display()
+            )));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = meta.permissions().mode() & 0o777;
+            // 只接受 0600/0400：不能有组/其他权限，也不能有执行位。
+            if mode & !0o600 != 0 || mode & 0o400 == 0 {
+                return Err(TokenError(format!(
+                    "凭据文件 {} 权限 {mode:04o} 不安全：要求仅属主可读（0600 或 0400）",
+                    path.display()
+                )));
+            }
+        }
+        let text = std::fs::read_to_string(path)
+            .map_err(|error| TokenError(format!("读凭据文件 {} 失败：{error}", path.display())))?;
+        let token = text.trim();
+        if token.is_empty() {
+            return Err(TokenError(format!("凭据文件 {} 是空的", path.display())));
+        }
+        if token
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+        {
+            return Err(TokenError(format!(
+                "凭据文件 {} 含空白或控制字符，不能作为 Authorization Bearer token",
+                path.display()
+            )));
+        }
+        Ok(Self {
+            token: token.as_bytes().to_vec(),
+        })
+    }
+
+    /// 候选 token 是否与配置的凭据一致（逐字节比较，不提前退出）。
+    pub fn matches(&self, candidate: &str) -> bool {
+        constant_time_eq(candidate.as_bytes(), &self.token)
+    }
+}
+
+/// 不提前退出的字节比较，避免用响应时间试探 token。
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (a, b) in left.iter().zip(right.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
 }
 
 #[cfg(test)]

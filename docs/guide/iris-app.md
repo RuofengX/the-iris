@@ -1,0 +1,120 @@
+# iris-app 用户指南（Windows 10+ 桌面智能体）
+
+`iris-app` 是运行在 Windows 10 及以上的 Iris 桌面应用（GPUI Kit 1.0），集成
+infer、boxes 与 khala。本文说明首次启动、各视图用法、本地 WSL2 与远端两种模式、
+配置与常见问题；架构与模块见 [`iris-app/README.md`](../../iris-app/README.md)。
+
+## 1. 安装与启动
+
+1. 确认 Windows 已启用 WSL2：管理员 PowerShell 运行 `wsl --install`（若已有
+   WSL2 可跳过）。首次启动需要这个，之后完全由应用管理发行版。
+2. 构建或取得 `iris-app.exe` 与 `iris-wsl-rootfs.tar`，放在同一目录。
+3. 双击 `iris-app.exe`。默认进入「对话」页；底部状态栏显示连接状态与
+   infer / khala / boxes 三个健康点。
+4. 首次连接会自动导入 WSL 发行版（默认名 `iris-app`）并拉起后端；若还没配
+   模型，启动会停在“未配置模型”——到「设置」填好模型与 API key，保存并连接。
+
+数据保存位置：
+
+- 设置：应用数据目录下的 `settings.json`（不含任何密钥）
+- 对话历史：应用数据目录下的 `sessions/<id>.json`
+- WSL 发行版：应用数据目录下的 `wsl/<发行版名>`
+- 可用环境变量 `IRIS_APP_DATA_DIR` 改整个数据目录；`IRIS_APP_ROOTFS` 指定
+  rootfs tar；`IRIS_APP_WSL_EXE` 指定 wsl 可执行文件（测试用）。
+
+## 2. 设置
+
+「设置」页分五块：
+
+1. **连接方式**：本地 WSL2 后端（默认）或远端 irisOS。
+2. **外观**：跟随系统 / 亮色 / 暗色，切换即时生效并写入设置。
+3. **本地 WSL2 后端**（仅本地模式）：
+   - WSL 发行版名：默认 `iris-app`。
+   - boxes 租户 id：默认 `iris`；沙盒面板与 infer 自动注入共用。
+   - 模型提供方：模型名与接口地址（OpenAI 兼容，接口地址填到 `/v1`）；
+     **API key 是 write-only**：只通过 `wsl` 标准输入写进发行版内 0600 的
+     `provider.key`，不写 Windows 设置、不进日志；留空就是保留已有密钥。
+4. **远端 irisOS**（仅远端模式）：
+   - infer URL + token 文件
+   - khala 读端点 URL + token 文件；khala 写端点 URL + token 文件（可空 = 只读）
+   - boxes 端点 URL + token 文件 + 租户（可空 = 不接沙盒面板）
+   - token 文件是本地路径（`~` 可展开）；**填了 URL 就必须给可读的 token 文件**，
+     不会静默降级成匿名访问。
+5. **状态**：连接状态、健康点、数据目录、设置文件路径、版本号。
+
+「保存并连接」会写设置、应用主题，并把（如有）新 API key 交给后端；「停止本地
+后端」会停掉 WSL 里的四个进程；远端模式则是断开连接。
+
+## 3. 五个视图
+
+### 对话
+
+- 左侧是本地会话列表：「新建」开会话，「垃圾桶」删当前会话。
+- 顶部显示当前会话标题与智能体按钮；切换智能体会清空该会话的 `contextId`
+ （新会话继续用新选的智能体）。
+- 回答用 Markdown 渲染；思考内容单独灰框，工具/工作态进度按行显示；失败或取消
+  会显示错误并用红色提示。
+- 输入框：Enter 发送，Shift+Enter 换行；有一轮在跑时显示「取消」按钮。
+- 没有步数、回合、上下文窗口或 token 预算上限，只有取消。
+
+### 智能体
+
+- 左侧卡片列表（默认卡片带「默认」标签）；右侧编辑器。
+- 字段：卡片 id（编辑时不可改名）、名称、描述、版本、模型、系统提示词、
+  温度（留空不传）、允许自调用、设为默认卡片、自带 MCP（McpConfig JSON 数组，
+  只接受 HTTP MCP）。
+- 「保存」经 infer 对外 HTTP `/cards` 新建或覆盖，落库并即时生效；保存后卡片
+  列表会自动刷新。
+
+### 图谱（khala）
+
+- 三个子页签：图谱 / 经验 / 方法。
+- 图谱：左侧新建图与图列表；右侧详情。运行控制：「自动推进」「单步」「暂停」
+  「验收通过」「结束图」「删除图」。
+- 节点列表：点一个节点看指令/结果/备注，并可「领取」「提交结果」「失败」「取消」
+  「重试」「取代」（提交结果用「节点备注 / 提交结果」输入框的值）。
+- 图编辑：加智能体（planner/scout/worker/deliverer）、加节点（逗号分隔依赖）、
+  连边（needs/joins）、写上下文条目；写操作需要 rev，界面自动取当前图的 rev。
+- 经验：输入问题（可空）搜索；结果以 JSON 展示。
+- 方法：左侧方法列表，右侧详情 JSON。
+- 只读模式（没配写端点）下写操作会报错，不会静默失败。
+
+### 沙盒（boxes）
+
+- 左侧是工作目录 `/workspace` 的文件树：点目录进入，点文件打开；「上级」「刷新」
+  「新建目录」「删除选中」（可开递归）。
+- 右侧是文件编辑区：加载后修改，点「保存」写回工作目录。
+- 底部是 shell：前台执行命令，结束后显示输出（工作目录 `/workspace`）。
+- 沙盒面板需要 boxes 对外 HTTP 端点（本地 WSL 自动配好；远端模式看设置）。
+
+## 4. 本地 WSL2 后端
+
+发行版里的 `/usr/libexec/iris/iris-stack` 管理后端：
+
+| 命令 | 作用 |
+| --- | --- |
+| `configure` | 从 stdin 读 JSON（provider、api_key、tenant），写 0600 的 `config.json` / `provider.key` |
+| `render-env` | 生成/更新三个服务的环境变量文件与随机 token（不启动） |
+| `up` | 配置校验 → 生成 token/env → 必要时重启 → 起 podman 服务与 infer/boxes/khala → 等端口就绪 |
+| `down` | 停掉四个进程 |
+| `status` | 看进程状态 |
+| `connection` | 输出连接信息 JSON（含 token） |
+| `logs [name]` | 看日志（infer/boxes/khala/podman） |
+
+排查时可直接进发行版：`wsl -d iris-app -u iris -- /usr/libexec/iris/iris-stack status`
+或 `logs infer`。
+
+## 5. 常见问题
+
+- **提示“没找到 wsl.exe”**：确认已安装 WSL2（Windows 10 2004+）。
+- **提示找不到 rootfs**：把 `iris-wsl-rootfs.tar` 放在 exe 同目录，或设
+  `IRIS_APP_ROOTFS`。
+- **提示未配置模型**：到「设置 → 模型提供方」填模型名并保存；API key 可同时填或
+  保持已有。
+- **远端模式报“需要 infer token 文件 / 配置了 URL 但没有 token 文件”**：填上对应
+  的本地 token 文件路径；文件必须可读且非空。
+- **khala / boxes 健康点是红的**：看状态栏提示与设置里的连接状态；本地模式看
+  `iris-stack logs boxes` / `logs khala`；远端模式确认服务器端已开启对应的 HTTP
+  环境变量并且只绑回环地址。
+- **改了模型/接口地址不生效**：保存并连接会写配置并触发后端重启；如果只改了
+  Windows 侧设置而未连接，重启应用或点「保存并连接」。

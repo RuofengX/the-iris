@@ -11,10 +11,12 @@
 pub mod a2a;
 pub mod mcp;
 pub mod mcp_result;
+#[cfg(unix)]
 mod shell;
 
 pub use a2a::{A2aCardBuilder, A2aToolError, AgentCard, DEFAULT_PREFIX};
 pub use mcp::{McpConfig, McpError, McpServer};
+#[cfg(unix)]
 pub use shell::{Action, Mode, Shell, ShellTool};
 
 use std::collections::HashSet;

@@ -70,7 +70,9 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use url::Url;
 
-use crate::a2a::{self, Call, Reply, client_from_card, client_from_card_over_socket, state_name};
+#[cfg(unix)]
+use crate::a2a::client_from_card_over_socket;
+use crate::a2a::{self, Call, Reply, client_from_card, state_name};
 use crate::infer::{Cancel, TaskScope};
 use crate::protocol::META_PARENT_TASK_ID;
 
@@ -156,6 +158,7 @@ impl A2aCardBuilder {
     }
 
     /// 通过本机 Unix 套接字调用卡片指向的服务（infer 只提供 UDS）。
+    #[cfg(unix)]
     pub fn unix_socket(mut self, path: impl Into<PathBuf>) -> Self {
         self.socket = Some(path.into());
         self
@@ -220,10 +223,14 @@ impl A2aCardBuilder {
 
         let name = ToolName::new(self.tool_name())
             .map_err(|_| A2aToolError::Client(A2AError::internal("empty tool name")))?;
+        #[cfg(unix)]
         let client: Arc<A2AClient<Box<dyn Transport>>> = Arc::new(match &self.socket {
             Some(socket) => client_from_card_over_socket(&self.card, socket).await?,
             None => client_from_card(&self.card, self.bearer.as_deref()).await?,
         });
+        #[cfg(not(unix))]
+        let client: Arc<A2AClient<Box<dyn Transport>>> =
+            Arc::new(client_from_card(&self.card, self.bearer.as_deref()).await?);
         let streams = self.card.capabilities.streaming == Some(true);
         let description = tool_description(&self.card, is_self);
         let parameters = args_schema::<Args>();

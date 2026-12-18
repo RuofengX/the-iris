@@ -39,6 +39,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+#[cfg(unix)]
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -184,11 +185,32 @@ pub async fn client_from_card(
     factory.build().create_from_card(card).await
 }
 
+/// 按 HTTP 地址取 AgentCard；`bearer` 非空时带 `Authorization: Bearer`。
+///
+/// `base` 可以是不带路径根的卡片（`http://127.0.0.1:4720`）或带智能体路径的
+/// 卡片（`http://127.0.0.1:4720/agents/<id>`）。请求不跟随重定向，避免把鉴权头
+/// 带到别的主机；`/healthz` 以外的入口在 infer 对外 HTTP 上都要这个头。
+pub async fn resolve_card(base: &str, bearer: Option<&str>) -> Result<AgentCard, A2AError> {
+    let mut headers = reqwest::header::HeaderMap::new();
+    if let Some(token) = bearer {
+        let value = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|error| A2AError::internal(format!("Bearer token 不能用作请求头：{error}")))?;
+        headers.insert(reqwest::header::AUTHORIZATION, value);
+    }
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .default_headers(headers)
+        .build()
+        .map_err(|error| A2AError::internal(format!("构造 HTTP 客户端失败：{error}")))?;
+    AgentCardResolver::new(Some(client)).resolve(base).await
+}
+
 /// 构造走 Unix 域套接字的 reqwest 客户端。
 ///
 /// 请求 URL 的 host 与端口被忽略，只按路径在套接字上发 HTTP。和 MCP 的 HTTP
 /// 客户端一样**不跟随重定向**：直接拿 3xx 响应，不把请求（连同鉴权头）转到别的
 /// 路径或主机去重试。
+#[cfg(unix)]
 pub fn unix_socket_client(socket: impl AsRef<Path>) -> Result<reqwest::Client, A2AError> {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -199,6 +221,7 @@ pub fn unix_socket_client(socket: impl AsRef<Path>) -> Result<reqwest::Client, A
 
 /// 走 Unix 域套接字取 AgentCard。`base` 可以是 `http://localhost` 或带智能体路径的
 /// `http://localhost/agents/<id>`，host 被忽略。
+#[cfg(unix)]
 pub async fn resolve_card_over_socket(
     base: &str,
     socket: impl AsRef<Path>,
@@ -211,6 +234,7 @@ pub async fn resolve_card_over_socket(
 ///
 /// JSON-RPC 与 REST 传输工厂都换成走这个套接字的 reqwest 客户端；接口协商仍由
 /// `a2a-client-lf` 的工厂完成。
+#[cfg(unix)]
 pub async fn client_from_card_over_socket(
     card: &AgentCard,
     socket: impl AsRef<Path>,
@@ -1197,6 +1221,7 @@ mod tests {
     }
 
     /// UDS HTTP 客户端不跟随重定向：拿回 302 原响应，不向跳转目标发第二次请求。
+    #[cfg(unix)]
     #[tokio::test]
     async fn uds_客户端不跟随重定向() {
         use std::os::unix::net::UnixListener as StdUnixListener;

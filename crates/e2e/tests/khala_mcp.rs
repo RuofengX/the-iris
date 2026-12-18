@@ -27,6 +27,7 @@ async fn infer_经_uds_mcp_调用_khala_的读工具并拿到真实图_id() {
         // 写端点凭据：测试不启用（空 = 向前兼容的不鉴权）。
         write_token_file: String::new(),
         a2a: khala::config::A2aConfig::default(),
+        http: khala::config::HttpConfig::default(),
         retries: 0,
     };
     let app = Arc::new(
