@@ -244,6 +244,7 @@ export 为 `/usr/share/iris/boxes/sandbox-image.tar`，`iris-boxes.service` 默�
 - TPM2 密封凭证；多用户；出厂镜像的自动化冒烟 CI 化（现有的 48 项单测、`verify.sh`、
   flake check、`irisos/vm-verify` 与 `irisos/bootc-verify` 已入仓，可接 CI）。
 - 真实模型 key 下的端到端推理（占位 key 在提供方鉴权处失败）。
+- 下一 milestone（TODO）：视觉效果提升、`::` 本机智能体的用户态 systemd 运维技能、A2A 自签 TLS、防火墙配置，见 [`docs/plan/irisos-todo.md`](irisos-todo.md)。
 
 验收：`python3 -m unittest discover -s irisos/tests`（当前 48 项）+ `bash -n
 irisos/provision.sh` + `render-config.py --check` + `bash scripts/verify.sh` +

@@ -100,6 +100,7 @@ cargo run -p boxes --bin boxes -- serve
 - [`docs/design/threat-model.md`](docs/design/threat-model.md)：威胁模型（资产、主体与信任边界、已接受风险与残余风险、验证方式）。
 - [`docs/plan/final-state.md`](docs/plan/final-state.md)：终态目标（不拆简化版 v1）、已
 有与还差的能力、直接构建它需要的东西与验收方式。
+- [`docs/plan/irisos-todo.md`](docs/plan/irisos-todo.md)：irisOS 下一 TODO milestone（视觉效果提升、`::` 的 systemd 运维技能、A2A 自签 TLS、防火墙配置）。
 - [`docs/plan/khala.md`](docs/plan/khala.md)：多图守护进程与 MCP 接口计划（早期草案，文首有现状说明）。
 - [`docs/audit/current-version.md`](docs/audit/current-version.md)：当前版本审计（基线 35dd6ec）、两批修复记录与本机 qemu VM 冒烟结果。
 - [`docs/design/khala-concepts.md`](docs/design/khala-concepts.md)：从同名 khala 项目合并的概念（共享经验库）。
