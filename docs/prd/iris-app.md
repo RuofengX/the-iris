@@ -223,20 +223,25 @@ Rust 宿主进程，把 `infer`（推理）、`khala`（图谱）、`boxes`（�
   `minimize`、`toggle-maximize`、`is-maximized`、`close`），权限写在工作区的
   `crates/desktop/capabilities/default.json`，`remote.urls` 只放行
   `http://127.0.0.1:*`（页面来自宿主回环地址，不是 tauri:// 协议）。
-- **自绘标题栏**：`decorations(false)`，顶栏顶替原生标题栏——空白处
-  `mousedown` 拖窗口（`startDragging`），右端三个窗口按钮（最小化 / 最大化 /
-  关闭）。浏览器里打开同一页面时不画按钮、不拦截拖拽（`lib/desktop.ts` 用
-  `isTauri()` 判断）。
+- **自绘标题栏**：Linux / Windows 上 `decorations(false)`，顶栏顶替原生标题栏——
+  空白处 `mousedown` 拖窗口（`startDragging`），右端三个窗口按钮（最小化 / 最大化
+  / 关闭）。macOS 保留系统红绿灯（`TitleBarStyle::Overlay` + `hidden_title`），
+  顶栏左侧留出 76px、不画自绘按钮。浏览器里打开同一页面时不画按钮、不拦截拖拽
+  （`lib/desktop.ts` 用 `isTauri()` 判断）。
 - **X11 后端**：WebKitGTK 2.54 在 GNOME Wayland 的 1.5 倍分数缩放下会把视口
   算成非法值（实测 `innerWidth=-108288`、`devicePixelRatio=-0.0208`），页面被挤
   成窄列。`main` 开头在 GTK 初始化之前把 `GDK_BACKEND` 默认设成 `x11`（走
   XWayland；用户显式设了或会话没有 `DISPLAY` 就不改）。前提是系统有 XWayland。
-- **打包**：`cargo tauri build`（`crates/desktop/tauri.conf.json`），前端产物
-  以资源形式打进包（`../../iris-app/dist` → `dist`）。产出 `deb` 与 `rpm`
-  （约 30 MB，含二进制、`/usr/lib/Iris/dist`、图标与 `libwebkit2gtk-4.1-0` /
-  `libgtk-3-0` 依赖）。AppImage 在 NixOS 里 linuxdeploy 的 gtk 插件会因
-  `schemasdir` 指向不存在的路径而失败，且 nix 库路径下 AppImage 缺系统库，
-  未纳入默认目标。
+- **打包目标**（按平台，Tauri 的平台配置文件与主配置合并）：
+  - Linux：`tauri.conf.json` 的 `targets` 是 `["appimage"]`（唯一目标），
+    用 `bash scripts/package-appimage.sh` 构建 —— 它把 FHS 环境、pkg-config
+    改写、gschema 收集、漏收集库补齐都封在里面（见该脚本头部注释），产物
+    `$CARGO_TARGET_DIR/release/bundle/appimage/Iris_*_amd64.AppImage`（约 130 MB）。
+  - macOS：`tauri.macos.conf.json` 的 `targets` 是 `["app", "dmg"]`，
+    `minimumSystemVersion` 11.0。
+  - Windows：`tauri.windows.conf.json` 的 `targets` 是 `["nsis", "msi"]`。
+  - 前端产物以资源形式打进包（`../../iris-app/dist` → `dist`）；图标含
+    `icon.icns`（macOS）与 `icon.ico`（Windows），由 `cargo tauri icon` 生成。
 - **构建依赖**：`flake.nix` 的 devShell 补了 `pkg-config`、`gtk3(.dev)`、
   `libsoup_3(.dev)`、`webkitgtk_4_1(.dev)`、`librsvg`、`cargo-tauri`；Linux 上
   链接 Tauri 需要 WebKitGTK 4.1 的 pkg-config 文件。

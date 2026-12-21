@@ -125,13 +125,20 @@ fn main() {
     let url = tauri::Url::parse(&base_url).expect("宿主地址无法解析为 URL");
     let app = tauri::Builder::default()
         .setup(move |app| {
-            WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url.clone()))
-                .title("Iris")
-                .inner_size(1180.0, 820.0)
-                .min_inner_size(720.0, 520.0)
-                // 自绘标题栏（前端 top-bar 里的拖拽区与最小化 / 最大化 / 关闭按钮）。
-                .decorations(false)
-                .build()?;
+            let builder =
+                WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url.clone()))
+                    .title("Iris")
+                    .inner_size(1180.0, 820.0)
+                    .min_inner_size(720.0, 520.0);
+            // macOS 保留系统红绿灯（透明标题栏叠在内容上），顶栏左侧留出位置；
+            // Linux / Windows 去掉原生标题栏，顶栏自己画拖拽区与窗口按钮。
+            #[cfg(target_os = "macos")]
+            let builder = builder
+                .title_bar_style(tauri::TitleBarStyle::Overlay)
+                .hidden_title(true);
+            #[cfg(not(target_os = "macos"))]
+            let builder = builder.decorations(false);
+            builder.build()?;
             Ok(())
         })
         .build(tauri::generate_context!())

@@ -18,7 +18,9 @@ import {
 } from "@/components/ui/tooltip"
 import {
   closeWindow,
+  drawsWindowControls,
   inDesktop,
+  isMac,
   minimizeWindow,
   startWindowDrag,
   toggleMaximizeWindow,
@@ -96,10 +98,16 @@ export function TopBar({
   const liveTools = state ? countOpen(state, state.tools) : 0
 
   const desktop = inDesktop()
+  const customControls = drawsWindowControls()
+  // macOS 的系统红绿灯叠在顶栏左侧，要留出位置。
+  const macLeftPadding = desktop && isMac()
 
   return (
     <header
-      className="flex h-14 shrink-0 items-center justify-between gap-3 border-b pr-1 pl-4 select-none"
+      className={cn(
+        "flex h-14 shrink-0 items-center justify-between gap-3 border-b pr-1 select-none",
+        macLeftPadding ? "pl-[76px]" : "pl-4"
+      )}
       // 桌面壳没有原生标题栏：顶栏空白处按下即拖窗口。
       onMouseDown={(event) => {
         if (desktop && event.button === 0 && event.target === event.currentTarget) {
@@ -153,7 +161,7 @@ export function TopBar({
           </IconAction>
         </div>
 
-        {desktop && (
+        {customControls && (
           <div className="ml-1 flex items-center">
             <WindowButton label="最小化" onClick={minimizeWindow}>
               <MinusIcon className="size-4" />

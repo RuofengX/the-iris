@@ -9,6 +9,16 @@ export function inDesktop(): boolean {
   return isTauri()
 }
 
+/** 是否 macOS：保留系统红绿灯，不自绘窗口按钮。 */
+export function isMac(): boolean {
+  return typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform)
+}
+
+/** 桌面壳里需要自绘窗口按钮（Linux / Windows 去掉原生标题栏）。 */
+export function drawsWindowControls(): boolean {
+  return inDesktop() && !isMac()
+}
+
 /** 把鼠标按下当作「拖窗口」。 */
 export function startWindowDrag(): void {
   if (!inDesktop()) {

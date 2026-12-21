@@ -1,7 +1,7 @@
 # the-iris
 
 the-iris 项目的 Rust 工作区：以上下文为中心的 agent 基础件，分成七个 crate（六个服务/库 crate 加一个端到端测试 crate）。
-桌面端 `iris-app/` 正在按 React 重构（只有一个会话的极简前端，接入 infer / khala / boxes / skill），PRD 见 [`docs/prd/iris-app.md`](docs/prd/iris-app.md)。
+桌面端 `iris-app/` 正在按 React 重构（只有一个会话的极简前端，接入 infer / khala / boxes / skill），PRD 见 [`docs/prd/iris-app.md`](docs/prd/iris-app.md)。桌面壳在 `crates/desktop`（Tauri 2）：Linux 打 AppImage（`bash scripts/package-appimage.sh`），macOS 打 app/dmg，Windows 打 nsis/msi。
 
 ## 工作区结构
 

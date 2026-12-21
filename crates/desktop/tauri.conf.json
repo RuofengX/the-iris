@@ -17,11 +17,16 @@
     "category": "DeveloperTool",
     "shortDescription": "Iris 桌面智能体",
     "longDescription": "Iris：单会话本地桌面智能体（infer / khala / boxes / skill 编进同一个进程）",
-    "targets": ["deb", "rpm", "appimage"],
+    "targets": [
+      "appimage"
+    ],
     "icon": [
       "icons/32x32.png",
+      "icons/64x64.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico",
       "icons/icon.png"
     ],
     "resources": {
