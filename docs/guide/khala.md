@@ -84,7 +84,7 @@ JSON 文本）。没有配置文件，没有 `--config`，也不读内核命令�
 | `IRIS_KHALA__SOCKET` | 控制端点（读）套接字路径，`~` 展开成家目录；写端点是它加 `.write`。 |
 | `IRIS_KHALA__DB_DIR` | 三个独立 SQLite 库所在目录：`graphs.db`、`experiences.db`、`methods.db`。 |
 | `IRIS_KHALA__WRITE_TOKEN_FILE` | 可选：写凭据文件路径（普通文件，仅属主可读 0600 或 0400，`~` 展开）。配置后写端点要求 `Authorization: Bearer <写凭据>`；token 不进环境变量、日志或镜像，配置了但读不到/为空/权限过宽会让 `khala serve` 启动失败；留空保持旧行为并在 stderr 打印警告。 |
-| `IRIS_KHALA__HTTP__LISTEN` | 可选：对外 HTTP（回环 TCP）读端点监听地址（如 `127.0.0.1:4721`）；空不开。供 `iris-app` 经 WSL2 本机端口转发直连。 |
+| `IRIS_KHALA__HTTP__LISTEN` | 可选：对外 HTTP（回环 TCP）读端点监听地址（如 `127.0.0.1:4721`）；空不开。供桌面端经本机端口转发直连。 |
 | `IRIS_KHALA__HTTP__WRITE_LISTEN` | 可选：对外 HTTP（回环 TCP）写端点监听地址（如 `127.0.0.1:4722`）；空不开。 |
 | `IRIS_KHALA__HTTP__READ_TOKEN_FILE` | 可选：读端点 Bearer 凭据文件（0600/0400 普通文件）；开了 `HTTP__LISTEN` 时必须配置。 |
 | `IRIS_KHALA__SOCKET_DIR` | 可选；非空时替换控制端点套接字目录，文件名仍取 `SOCKET` 的文件名。 |

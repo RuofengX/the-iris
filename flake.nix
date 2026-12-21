@@ -109,7 +109,7 @@
             VERIFY_SKIP_CARGO=1 bash scripts/verify.sh
             # 等价于 cargo fmt --check：按工作区 edition 逐个文件检查排版，
             # 避开 cargo fmt 在沙箱里解析依赖时要联网的问题。
-            find crates iris-app -name '*.rs' -not -path 'iris-app/target/*' -print0 | xargs -0 rustfmt --edition 2024 --check
+            find crates -name '*.rs' -not -path '*/target/*' -print0 | xargs -0 rustfmt --edition 2024 --check
             touch $out
           '';
         }

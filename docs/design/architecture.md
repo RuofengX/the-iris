@@ -1,6 +1,6 @@
 # 架构总览
 
-这份文档把 the-iris 的整体结构放在一张图上：六个服务/库 crate（另有一个 e2e 测试 crate）与独立的 Windows 桌面端 `iris-app/` 各自做什么、进程与权限怎么摆、有哪几个入口、一次对话怎么走、卡片怎么来怎么改、irisOS 首次启动做什么、以及哪些边界是设计上就不能越过的。细节以各专题文档为准（末尾有索引）。
+这份文档把 the-iris 的整体结构放在一张图上：六个服务/库 crate（另有一个 e2e 测试 crate）各自做什么、进程与权限怎么摆、有哪几个入口、一次对话怎么走、卡片怎么来怎么改、irisOS 首次启动做什么、以及哪些边界是设计上就不能越过的。细节以各专题文档为准（末尾有索引）。
 
 一句话：一台带 rootless Podman 沙盒的 Fedora bootc appliance，登录即 `irish`；行首 `:` 在沙盒里问智能体，`::` 在本机问；所有推理经 A2A 交给独占模型密钥的 `infer`；智能体（卡片）可运行时增删改并落盘；沙盒、技能、图谱、推理都是同一套本机 UDS 上的标准服务。
 
@@ -17,7 +17,6 @@
 | `skill` | `crates/skill` | 技能库 MCP 服务端：多根聚合 `SKILL.md`、SQLite 索引、读/写/dangerous 三端点 | 进程 `skill serve` |
 | `boxes` | `crates/boxes` | 多后端沙盒 MCP 服务（原 agentbox）：Podman（irisOS 原生）/ Docker / SSH 引擎与上游 boxes MCP 转发，每租户一容器 + 宿主持久工作目录，`shell` 与 `fs_*` 工具 | 进程 `boxes serve` |
 | `e2e` | `crates/e2e` | 跨服务端到端测试：起真实 UDS/TCP 服务，推理模型用 rig 的 `MockCompletionModel` 脚本；不进入运行镜像 | 测试 crate |
-| `iris-app` | `iris-app/` | Windows 10+ 桌面智能体（独立 Cargo 工作区）：GPUI Kit 1.0 界面 + 进程内嵌 infer / boxes / khala（一个可执行文件、一个进程） | 应用 `iris-app.exe` |
 | irisOS | `irisos/` | Fedora bootc 45 镜像、四个 systemd 单元、sysusers/tmpfiles、`provision.sh` 与 `render-config.py`、纯 qemu 验证机 `vm-verify/`（云镜像）与 `bootc-verify/`（真 bootc 镜像） | 部署 |
 
 ### 1.2 依赖方向
@@ -301,63 +300,7 @@ flowchart TD
 8. **答案先发，落库后置**。落库失败只在 stderr 告警，不抹掉已经算出来的答案。
 9. **配置只从环境变量读，套接字权限不配置**。每个 crate 自己定义并读 `IRIS_<CRATE>__*`；套接字固定 `0660`、属组继承父目录 setgid。
 
-## 8. 桌面端（iris-app）：单进程内嵌 infer / boxes / khala
-
-`iris-app/` 是独立的 Cargo 工作区（lib `iris_app` + bin `iris-app`），基于 GPUI Kit 1.0 的
-Windows 10+ 桌面应用；它直接依赖 `infer`、`boxes`、`khala` 三个 crate，**把三个服务当库
-编进同一个可执行文件**，在应用自己的 tokio 运行时里跑（不起子进程、不在 WSL 里跑）。
-
-```mermaid
-flowchart TB
-    subgraph proc["iris-app.exe（一个进程、一个可执行文件）"]
-        app["GPUI Kit 界面（对话/智能体/图谱/沙盒/设置）"]
-        worker["worker 线程：tokio 运行时 + 客户端"]
-        app --- worker
-        infer["infer 库（InferServer::run_on）"]
-        boxes["boxes 库（serve_tcp_embedded）"]
-        khala["khala 库（serve_embedded）"]
-        worker -->|"回环端口 A2A + /cards"| infer
-        worker -->|"回环端口 khala 读/写 MCP"| khala
-        worker -->|"回环端口 boxes MCP + /sandboxes"| boxes
-        khala -->|"本机 UDS：A2A 节点派发"| infer
-        infer -->|"注入 boxes MCP（回环 + Bearer）"| boxes
-    end
-    engine["容器引擎：命令（docker / podman / wsl -d ... podman）或引擎地址（unix:// / npipe://）"]
-    boxes --> engine
-```
-
-- 三个服务都只绑回环 TCP，凭据是启动时随机生成、只存在进程内存里的 Bearer token；
-  本机 Unix 域套接字只作内部通路（infer 的 A2A 入口给 khala 节点派发、khala 的每尝试
-  节点作用域端点），不对外暴露。数据与数据库都在 `<数据目录>/backend/` 下。
-- 三个 crate 的嵌入入口：`infer::InferServer::run_on` / `run_with_shutdown`（内存 token
-  与内存 boxes `McpConfig` 经 `Config::into_embedded` 注入，不读 token 文件）、
-  `boxes::embed::serve_tcp_embedded`（宿主给监听器与内存凭据，`HttpToken::Memory` 用
-  `core::config::bearer_matches` 做常量时间比较）、`khala::daemon::serve_embedded`
-  （读/写两个 TCP 监听 + 内存 token）。三个入口都不装信号处理，生命周期由宿主的
-  shutdown future 控制；`cargo build -p infer`/`-p boxes`/`-p khala` 的 `serve` 子命令与
-  irisOS 行为不变。
-- 密钥边界：模型 API key 写进 `<数据目录>/backend/provider.key`（0600）；Bearer 凭据只在
-  进程内存里，不落盘。`settings.json` 只有容器引擎、模型名、接口地址等非敏感字段；
-  `Connection`/`Endpoint` 的 `Debug` 脱敏。
-- 容器引擎：设置里只有一个字段。填命令（`docker`、`podman`、`wsl -d iris-app -u iris
-  podman`）时由 boxes 调 CLI 并解析输出；填引擎地址（`unix://…`、`npipe://…`、`ssh://…`）
-  时走 bollard；留空自动找 `docker` / `podman`。Docker 引擎自动省掉 Podman 专属的
-  `keep-id` 与 SELinux `:Z`。
-- 多沙箱：boxes 的回环管理接口 `GET/POST /sandboxes`、`DELETE /sandboxes/{tenant}` 与
-  租户 MCP 共用同一份 Bearer 凭据；沙盒面板列出沙箱（运行状态）、可新建/切换/删除，
-  每个沙箱是一个租户工作目录 + 一个容器。
-- 设置是多层菜单（GPUI Kit `Settings`）：开始使用（模型、API key、容器引擎、运行状态）、
-  WSL2 工具（联网装 WSL2 + AlmaLinux 10 + podman + `iris` 用户）、外观、本机工具、关于。
-- 本机 shell MCP（设置里默认关闭）：在回环随机端口 + 随机令牌上暴露 `shell` 工具，在
-  聊天请求的 `iris.mcp` 里连同 boxes 一起交给 infer。
-- 还差的一步：`crates/infer`、`crates/khala`、`crates/boxes` 仍依赖 Unix 域套接字、
-  uid 授权与 `openat2` 安全文件操作，尚未按 Windows 语义重做；在 Linux 上单进程内嵌
-  已经整条跑通，等这三个 crate 的 Windows 平台层完成后 `iris-app.exe` 即可原生运行。
-- 详细构建与测试见 [`iris-app/README.md`](../../iris-app/README.md)、
-  [`docs/guide/iris-app.md`](../guide/iris-app.md)、
-  [`docs/plan/iris-app.md`](../plan/iris-app.md)。
-
-## 9. 相关文档
+## 8. 相关文档
 
 | 文档 | 内容 |
 | --- | --- |
@@ -379,7 +322,5 @@ flowchart TB
 | [`crates/skill/README.md`](../../crates/skill/README.md) | skill 的配置与接口 |
 | [`crates/e2e/README.md`](../../crates/e2e/README.md) | 跨服务端到端测试场景与夹具 |
 | [`.agents/skills/irisos-build/SKILL.md`](../../.agents/skills/irisos-build/SKILL.md) | 用 `irisos.toml` 构建 irisOS 镜像的 skill |
-| [`iris-app/README.md`](../../iris-app/README.md) | 桌面端 `iris-app` 的架构（单进程内嵌）、构建、安全边界与测试 |
-| [`docs/guide/iris-app.md`](../guide/iris-app.md) | iris-app 用户指南：设置、五个视图、容器引擎、WSL2 工具、排错 |
-| [`docs/plan/iris-app.md`](../plan/iris-app.md) | iris-app 终态目标、已有与还差、构建所需条件 |
-| [`.agents/skills/gpui-kit/SKILL.md`](../../.agents/skills/gpui-kit/SKILL.md) | GPUI Kit 编码指南（组件、状态、测试）与设计指南技能入口 |
+| [`design/README.md`](../../design/README.md) | 桌面端设计工作区：OpenPencil 设计稿与渲染脚本 |
+| [`.agents/skills/open-pencil/SKILL.md`](../../.agents/skills/open-pencil/SKILL.md) | OpenPencil 设计工具技能（CLI、MCP 与设计 JSX） |

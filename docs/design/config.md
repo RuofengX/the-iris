@@ -157,7 +157,7 @@ infer 默认只提供本机 Unix 域套接字入口（`http://localhost` 卡片�
 | `IRIS_KHALA__A2A__SOCKET` | infer 的 Unix 套接字路径（只走 UDS） | `/run/iris/sockets/infer.sock` |
 | `IRIS_KHALA__RETRIES` | 节点失败重试次数（总尝试 `retries + 1`） | `0` |
 | `IRIS_KHALA__WRITE_TOKEN_FILE` | 写端点凭据文件路径（0600/0400 普通文件，`~` 展开）；配置后写端点要求 `Authorization: Bearer <token>`，配置了但读不到/为空/权限过宽使 `khala serve` 启动失败；留空保持不鉴权旧行为并在 stderr 打印警告 | 空 |
-| `IRIS_KHALA__HTTP__LISTEN` | 对外 HTTP（回环 TCP）读端点监听地址（如 `127.0.0.1:4721`）；空不开。供 `iris-app` 经 WSL2 本机端口转发直连 | 空 |
+| `IRIS_KHALA__HTTP__LISTEN` | 对外 HTTP（回环 TCP）读端点监听地址（如 `127.0.0.1:4721`）；空不开。供桌面端经本机端口转发直连 | 空 |
 | `IRIS_KHALA__HTTP__WRITE_LISTEN` | 对外 HTTP（回环 TCP）写端点监听地址（如 `127.0.0.1:4722`）；空不开 | 空 |
 | `IRIS_KHALA__HTTP__READ_TOKEN_FILE` | 读端点 Bearer 凭据文件（0600/0400 普通文件）；开了 `HTTP__LISTEN` 时必须配置，否则 `khala serve` 启动失败 | 空 |
 
@@ -222,7 +222,7 @@ infer 默认只提供本机 Unix 域套接字入口（`http://localhost` 卡片�
 | `IRIS_BOXES__READ_ONLY_ROOT` / `__SELINUX_RELABEL` | 容器根文件系统只读 / 挂载工作目录时加 SELinux `:Z`（容器不设内存/CPU/pids 配额） | `true` / `true` |
 | `IRIS_BOXES__SHELL__DEFAULT_TIMEOUT_SECS` | 前台默认超时（秒，子表 `[shell]`，0 表示不限） | `0` |
 | `IRIS_BOXES__TENANTS` | 租户授权，JSON：`{"iris":{"uids":[1000,999]}}`（租户 id 规则见下） | `{}` |
-| `IRIS_BOXES__HTTP__LISTEN` | 对外 HTTP（回环 TCP）监听地址（如 `127.0.0.1:4723`）；空不开。供 `iris-app` 的沙盒面板直连 | 空 |
+| `IRIS_BOXES__HTTP__LISTEN` | 对外 HTTP（回环 TCP）监听地址（如 `127.0.0.1:4723`）；空不开。供桌面端的沙盒面板直连 | 空 |
 | `IRIS_BOXES__HTTP__TENANT` | 对外 HTTP 端点的固定/主租户 id（与 `HTTP__TENANTS` 取并集）；开了 `HTTP__LISTEN` 时至少要有一个租户（`HTTP__TENANT` / `HTTP__TENANTS`）或 `HTTP__ALLOW_ALL_TENANTS=true` | 空 |
 | `IRIS_BOXES__HTTP__TENANTS` | 额外允许访问的租户 id 列表（JSON 数组，如 `["work","lab"]`） | `[]` |
 | `IRIS_BOXES__HTTP__ALLOW_ALL_TENANTS` | 允许访问任意合法租户（多沙箱管理用；仍由 Bearer 凭据全权保护）；上游转发模式不能开 | `false` |
@@ -233,7 +233,7 @@ infer 默认只提供本机 Unix 域套接字入口（`http://localhost` 卡片�
 
 对外 HTTP 端点不走 `SO_PEERCRED`：每个请求都要求 `Authorization: Bearer <凭据>`；租户边界由“允许的租户列表（`HTTP__TENANT` + `HTTP__TENANTS`）或 `HTTP__ALLOW_ALL_TENANTS`”决定。UDS 端点仍按 `TENANTS` 的 uid 规则校验租户。
 
-对外 HTTP 端点还提供沙箱管理接口（同一 Bearer 凭据）：`GET /sandboxes` 列沙箱（`{tenant, container, running}`）、`POST /sandboxes`（body `{"tenant":"name"}`，建工作目录与容器）、`DELETE /sandboxes/{tenant}`（停删容器并删工作目录）。`iris-app` 的沙盒面板用它管理多个沙箱；上游转发模式（`UPSTREAM__URL`）不提供这三个接口（返回 501）。
+对外 HTTP 端点还提供沙箱管理接口（同一 Bearer 凭据）：`GET /sandboxes` 列沙箱（`{tenant, container, running}`）、`POST /sandboxes`（body `{"tenant":"name"}`，建工作目录与容器）、`DELETE /sandboxes/{tenant}`（停删容器并删工作目录）。桌面的沙盒面板用它管理多个沙箱；上游转发模式（`UPSTREAM__URL`）不提供这三个接口（返回 501）。
 
 Docker 引擎不支持的 Podman 专属参数（`userns_mode=keep-id`、挂载 SELinux `:Z`）在 `IRIS_BOXES__ENGINE=docker`（或探测到 Docker）时自动省掉；其余安全限制不变。
 

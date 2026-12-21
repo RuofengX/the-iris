@@ -113,7 +113,7 @@ boxes）还要在 `IRIS_BOXES__TENANTS` 里写出对端 uid，否则连接会被
 | `IRIS_BOXES__UPSTREAM__TOKEN_FILE` | 上游端点 Bearer 凭据文件（0600/0400 普通文件） | 空 |
 | `IRIS_BOXES__UPSTREAM__TENANT` | 上游端点上的租户 id；与 `HTTP__TENANT` 同设时必须一致 | 空 |
 
-对外 HTTP 端点（给 `iris-app` 的沙盒面板经回环端口访问）每个请求都要求
+对外 HTTP 端点（给桌面端沙盒面板经回环端口访问）每个请求都要求
 `Authorization: Bearer <凭据>`，不按 `SO_PEERCRED` 校验；租户边界由允许列表
 （`HTTP__TENANT` + `HTTP__TENANTS`）或 `HTTP__ALLOW_ALL_TENANTS` 决定；UDS 端点仍按
 `TENANTS` 的 uid 规则工作。
@@ -190,7 +190,7 @@ boxes serve
 
 ## 嵌入模式（宿主进程内跑）
 
-`iris-app` 是单进程的桌面端，不把 `boxes` 当子进程拉起来，而是直接调用
+桌面端（`iris-app`）是单进程的，不把 `boxes` 当子进程拉起来，而是直接调用
 `boxes::embed` 在自己的 tokio 运行时里跑同一套服务：
 
 ```rust
@@ -251,7 +251,7 @@ serve_tcp_embedded(
 bollard 的 `LogOutput` 与 `ExecInspectResponse` 类型；命令行后端自己起子进程并读
 `podman exec` / `docker exec` 的输出。
 
-- **另一个 boxes 的 MCP HTTP 服务**（irisOS 侧可选转发层；`iris-app` 设置界面不暴露它）：
+- **另一个 boxes 的 MCP HTTP 服务**（irisOS 侧可选转发层；桌面端设置界面不暴露它）：
   `IRIS_BOXES__UPSTREAM__URL` + `TOKEN_FILE` + `TENANT`。这是转发模式：本进程不连引擎、
   不做启动对账与空闲回收，只服务上游那个租户，把 `tools/list` 与 `tools/call` 原样
   转发给上游 boxes（复用 `core::McpServer`），工具错误与取消都透传。适合把多台机器

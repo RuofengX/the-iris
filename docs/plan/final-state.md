@@ -11,8 +11,8 @@
 服务，外部客户端通过 Bearer 鉴权的对外 HTTP 接入同一套 A2A 路由；没有人为的步数、
 回合、上下文窗口或 token 预算上限，只有取消。
 
-Windows 侧有平行的桌面智能体 `iris-app`（Windows 10+、GPUI Kit 1.0、集成
-infer/boxes/khala）；它的终态与直接构建需求见 [`docs/plan/iris-app.md`](iris-app.md)。
+Windows 侧有平行的桌面端 `iris-app`，正在按 React 重构（旧 GPUI 实现已删除）；
+界面设计稿在 `design/` 的 OpenPencil 工作区。
 
 ## 二、不变量（所有子系统都得满足）
 
