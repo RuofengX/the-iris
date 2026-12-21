@@ -69,6 +69,10 @@ export function putTools(tools: Record<string, boolean>): Promise<{ ok: true }> 
   return request("/api/tools", { method: "PUT", body: JSON.stringify({ tools }) })
 }
 
+export function putPrefs(prefs: { show_reasoning?: boolean }): Promise<{ ok: true }> {
+  return request("/api/prefs", { method: "PUT", body: JSON.stringify(prefs) })
+}
+
 export function putPolicyActive(name: string): Promise<{ ok: true }> {
   return request("/api/policy/active", {
     method: "PUT",

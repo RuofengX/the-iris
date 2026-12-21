@@ -13,6 +13,7 @@ export type AppState = {
   }
   tools: Record<string, boolean>
   groups: Record<string, string[]>
+  prefs: { show_reasoning: boolean }
   runtime: { running: boolean; error?: string }
   session: { contextId: string | null; messages: ChatMessage[] }
 }

@@ -35,6 +35,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/tools", put(put_tools))
         .route("/api/policy/active", put(put_policy_active))
         .route("/api/policy/sets/{name}", put(put_policy_set))
+        .route("/api/prefs", put(put_prefs))
         .route("/api/archive", post(post_archive))
         .route("/api/mcp", any(handle_mcp))
         .with_state(state)
@@ -71,6 +72,7 @@ async fn get_state(State(state): State<Shared>) -> axum::Json<Value> {
         },
         "tools": enabled_tools(&config.tools),
         "groups": groups,
+        "prefs": {"show_reasoning": config.show_reasoning},
         "runtime": {"running": running, "error": error},
         "session": {
             "contextId": session.context_id,
@@ -352,7 +354,19 @@ async fn put_policy_set(
     }
 }
 
-/// `POST /api/archive`：手动归档当前话题（把最近的消息写进 `memory/`，换新 contextId）。
+/// `PUT /api/prefs`：改界面偏好（目前只有是否显示思考过程）。
+async fn put_prefs(State(state): State<Shared>, axum::Json(body): axum::Json<Value>) -> Response {
+    let mut config = state.config_snapshot();
+    if let Some(flag) = body.get("show_reasoning").and_then(Value::as_bool) {
+        config.show_reasoning = flag;
+    }
+    match state.save_config(config) {
+        Ok(()) => axum::Json(json!({"ok": true})).into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": error}))).into_response(),
+    }
+}
+
+/// `POST /api/archive`：手动归档当前话题（把消息写进 `memory/`，然后清空会话并换新 contextId）。
 async fn post_archive(State(state): State<Shared>) -> axum::Json<Value> {
     let session = state.session_snapshot();
     let mut transcript = String::new();
@@ -374,9 +388,8 @@ async fn post_archive(State(state): State<Shared>) -> axum::Json<Value> {
     let topic = format!("topic-{}", chrono_stamp());
     match state.memory.write(&topic, "归档的话题", &transcript) {
         Ok(file) => {
-            let mut next = session;
-            next.context_id = None;
-            let _ = state.save_session(next);
+            // 归档后会话清空：消息与上下文都重开（归档文件留在 memory/）。
+            let _ = state.save_session(crate::session::SessionFile::default());
             axum::Json(json!({"ok": true, "file": file}))
         }
         Err(error) => axum::Json(json!({"error": error})),

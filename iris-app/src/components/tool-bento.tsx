@@ -1,13 +1,7 @@
 // 工具开关便当盒：按组分格，每格是工具小方块（开 = 实心，关 = 空心）。
-// 整个卡片是一个可折叠紧凑条：叠起时只显示汇总，展开后是 bento 网格。
+// 放在「工具」弹窗里，不再自带折叠条。
 
-import { useState } from "react"
-import { BlocksIcon, ChevronDownIcon, ShieldIcon } from "lucide-react"
-import {
-  Collapsible,
-  CollapsibleContent,
-  CollapsibleTrigger,
-} from "@/components/ui/collapsible"
+import { ShieldIcon } from "lucide-react"
 import {
   Tooltip,
   TooltipContent,
@@ -53,8 +47,13 @@ function orderedGroups(state: AppState): [string, string[]][] {
   return [...known, ...rest]
 }
 
+const POLICY_LABELS: Record<PolicyValue, string> = {
+  allow: "直接允许",
+  ask: "需审批",
+  deny: "策略拒绝",
+}
+
 export function ToolBento({ state, onChange }: ToolBentoProps) {
-  const [open, setOpen] = useState(false)
   const groups = orderedGroups(state)
   const allTools = groups.flatMap(([, tools]) => tools)
   const enabledCount = allTools.filter((name) => state.tools[name]).length
@@ -72,92 +71,65 @@ export function ToolBento({ state, onChange }: ToolBentoProps) {
   }
 
   return (
-    <Collapsible
-      className="rounded-lg border bg-card/50"
-      onOpenChange={setOpen}
-      open={open}
-    >
-      <CollapsibleTrigger asChild>
-        <button
-          className="flex h-8 w-full cursor-pointer items-center gap-2 px-3 text-muted-foreground text-xs transition-colors hover:text-foreground"
-          type="button"
-        >
-          <BlocksIcon className="size-3.5" />
-          <span>工具</span>
-          <span className="text-muted-foreground/70">
-            {enabledCount} / {allTools.length} 已启用
-          </span>
-          <ChevronDownIcon
-            className={cn(
-              "ml-auto size-3.5 transition-transform",
-              open && "rotate-180"
-            )}
-          />
-        </button>
-      </CollapsibleTrigger>
-
-      <CollapsibleContent>
-        <div className="grid grid-cols-2 gap-2 border-t p-2 sm:grid-cols-3">
-          {groups.map(([group, groupTools]) => {
-            const enabled = groupTools.filter((name) => state.tools[name])
-            const allOn = enabled.length === groupTools.length
-            const label = GROUP_LABELS[group] ?? group
-            return (
-              <div
-                className="flex flex-col gap-2 rounded-md border bg-background/60 p-2"
-                key={group}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-medium text-xs">{label}</span>
-                  <button
-                    className="cursor-pointer rounded px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-                    onClick={() => setGroup(groupTools, !allOn)}
-                    type="button"
-                  >
-                    {allOn ? "全关" : "全开"}
-                  </button>
-                </div>
-                <div className="flex flex-wrap gap-1.5">
-                  {groupTools.map((name) => {
-                    const on = Boolean(state.tools[name])
-                    const policy = policyOf(state, name)
-                    return (
-                      <Tooltip key={name}>
-                        <TooltipTrigger asChild>
-                          <button
-                            aria-label={`${name}（${policy}）`}
-                            aria-pressed={on}
-                            className={cn(
-                              "flex size-4 cursor-pointer items-center justify-center rounded-[4px] transition-colors",
-                              on
-                                ? "bg-primary text-primary-foreground"
-                                : "border border-muted-foreground/40 bg-transparent text-muted-foreground"
-                            )}
-                            onClick={() => toggleTool(name)}
-                            type="button"
-                          >
-                            {policy === "ask" && (
-                              <ShieldIcon className="size-2.5" />
-                            )}
-                          </button>
-                        </TooltipTrigger>
-                        <TooltipContent>
-                          {name} ·{" "}
-                          {policy === "ask"
-                            ? "需审批"
-                            : policy === "deny"
-                              ? "策略拒绝"
-                              : "直接允许"}
-                        </TooltipContent>
-                      </Tooltip>
-                    )
-                  })}
-                </div>
+    <div className="flex flex-col gap-3">
+      <p className="text-muted-foreground text-xs">
+        {enabledCount} / {allTools.length} 已启用
+      </p>
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+        {groups.map(([group, groupTools]) => {
+          const enabled = groupTools.filter((name) => state.tools[name])
+          const allOn = enabled.length === groupTools.length
+          const label = GROUP_LABELS[group] ?? group
+          return (
+            <div
+              className="flex flex-col gap-2 rounded-md border bg-card/60 p-3"
+              key={group}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium text-xs">{label}</span>
+                <button
+                  className="cursor-pointer rounded px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                  onClick={() => setGroup(groupTools, !allOn)}
+                  type="button"
+                >
+                  {allOn ? "全关" : "全开"}
+                </button>
               </div>
-            )
-          })}
-        </div>
-      </CollapsibleContent>
-    </Collapsible>
+              <div className="flex flex-wrap gap-1.5">
+                {groupTools.map((name) => {
+                  const on = Boolean(state.tools[name])
+                  const policy = policyOf(state, name)
+                  return (
+                    <Tooltip key={name}>
+                      <TooltipTrigger asChild>
+                        <button
+                          aria-label={`${name}（${POLICY_LABELS[policy]}）`}
+                          aria-pressed={on}
+                          className={cn(
+                            "flex size-4 cursor-pointer items-center justify-center rounded-[4px] transition-colors",
+                            on
+                              ? "bg-primary text-primary-foreground"
+                              : "border border-muted-foreground/40 bg-transparent text-muted-foreground"
+                          )}
+                          onClick={() => toggleTool(name)}
+                          type="button"
+                        >
+                          {policy === "ask" && (
+                            <ShieldIcon className="size-2.5" />
+                          )}
+                        </button>
+                      </TooltipTrigger>
+                      <TooltipContent>
+                        {name} · {POLICY_LABELS[policy]}
+                      </TooltipContent>
+                    </Tooltip>
+                  )
+                })}
+              </div>
+            </div>
+          )
+        })}
+      </div>
+    </div>
   )
 }

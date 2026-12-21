@@ -1,4 +1,4 @@
-// 底部输入区：工具便当盒 + 输入框 + 状态小字。
+// 底部输入区：输入框 + 状态小字。
 
 import {
   PromptInput,
@@ -10,24 +10,14 @@ import {
   type PromptInputMessage,
 } from "@/components/ai-elements/prompt-input"
 import { Spinner } from "@/components/ui/spinner"
-import { ToolBento } from "@/components/tool-bento"
-import type { AppState } from "@/lib/types"
 
 export type ComposerProps = {
-  state: AppState | null
   streaming: boolean
   onSubmit: (text: string) => void
   onStop: () => void
-  onToolsChange: (tools: Record<string, boolean>) => void
 }
 
-export function Composer({
-  state,
-  streaming,
-  onSubmit,
-  onStop,
-  onToolsChange,
-}: ComposerProps) {
+export function Composer({ streaming, onSubmit, onStop }: ComposerProps) {
   function handleSubmit(message: PromptInputMessage) {
     const text = message.text.trim()
     if (!text || streaming) {
@@ -39,8 +29,6 @@ export function Composer({
   return (
     <div className="mx-auto w-full max-w-[760px] shrink-0 px-4 pb-3">
       <div className="flex flex-col gap-2">
-        {state && <ToolBento onChange={onToolsChange} state={state} />}
-
         <PromptInput onSubmit={handleSubmit}>
           <PromptInputBody>
             <PromptInputTextarea

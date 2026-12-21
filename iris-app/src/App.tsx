@@ -4,6 +4,8 @@ import { useCallback, useEffect, useRef, useState } from "react"
 import { ChatConversation } from "@/components/conversation"
 import { Composer } from "@/components/composer"
 import { ModelDialog } from "@/components/model-dialog"
+import { PolicyDialog } from "@/components/policy-dialog"
+import { ToolDialog } from "@/components/tool-dialog"
 import { TopBar } from "@/components/top-bar"
 import {
   archiveTopic,
@@ -12,6 +14,7 @@ import {
   postApproval,
   putPolicyActive,
   putPolicySet,
+  putPrefs,
   putTools,
   resetSession,
   streamChat,
@@ -21,13 +24,21 @@ import {
   setApprovalDecision,
 } from "@/lib/stream"
 import { TooltipProvider } from "@/components/ui/tooltip"
-import type { AppState, Decision, ToolPart, UiMessage } from "@/lib/types"
+import type {
+  AppState,
+  Decision,
+  PolicyValue,
+  ToolPart,
+  UiMessage,
+} from "@/lib/types"
 
 export default function App() {
   const [state, setState] = useState<AppState | null>(null)
   const [messages, setMessages] = useState<UiMessage[]>([])
   const [streaming, setStreaming] = useState(false)
   const [dialogOpen, setDialogOpen] = useState(false)
+  const [toolsOpen, setToolsOpen] = useState(false)
+  const [policyOpen, setPolicyOpen] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
   const abortRef = useRef<AbortController | null>(null)
   const initialised = useRef(false)
@@ -187,12 +198,27 @@ export default function App() {
   const handleArchive = useCallback(async () => {
     try {
       await archiveTopic()
-      flash("当前话题已归档。")
+      // 归档后会话清空：后端重置了会话，这里也清掉屏上的消息。
+      setMessages([])
+      flash("当前话题已归档，会话已清空。")
       await reload()
     } catch (err) {
       flash(err instanceof Error ? err.message : "归档失败。")
     }
   }, [flash, reload])
+
+  const handleToggleReasoning = useCallback(async () => {
+    const next = !(state?.prefs.show_reasoning ?? true)
+    setState((prev) =>
+      prev ? { ...prev, prefs: { ...prev.prefs, show_reasoning: next } } : prev
+    )
+    try {
+      await putPrefs({ show_reasoning: next })
+    } catch (err) {
+      flash(err instanceof Error ? err.message : "偏好保存失败。")
+      void reload()
+    }
+  }, [flash, reload, state])
 
   const handleToolsChange = useCallback(
     async (tools: Record<string, boolean>) => {
@@ -219,33 +245,29 @@ export default function App() {
     [flash, reload]
   )
 
-  const handleSavePolicy = useCallback(async () => {
-    if (!state) {
-      return
-    }
-    const name = window.prompt("新策略集名称", `${state.policy.active}-custom`)
-    if (!name || !name.trim()) {
-      return
-    }
-    const current = state.policy.sets[state.policy.active] ?? {}
-    try {
-      await putPolicySet(name.trim(), current)
-      flash(`已保存策略集：${name.trim()}`)
-      await reload()
-    } catch (err) {
-      flash(err instanceof Error ? err.message : "策略集保存失败。")
-    }
-  }, [flash, reload, state])
+  const handleSavePolicy = useCallback(
+    async (name: string, tools: Record<string, PolicyValue>) => {
+      try {
+        await putPolicySet(name.trim(), tools)
+        flash(`已保存策略集：${name.trim()}`)
+        await reload()
+      } catch (err) {
+        flash(err instanceof Error ? err.message : "策略集保存失败。")
+      }
+    },
+    [flash, reload]
+  )
 
   return (
     <TooltipProvider>
       <div className="flex h-dvh w-full flex-col bg-background text-foreground">
         <TopBar
           onArchive={handleArchive}
+          onOpenPolicy={() => setPolicyOpen(true)}
           onOpenSettings={() => setDialogOpen(true)}
-          onPolicyChange={handlePolicyChange}
+          onOpenTools={() => setToolsOpen(true)}
           onResetSession={handleReset}
-          onSavePolicy={handleSavePolicy}
+          onToggleReasoning={() => void handleToggleReasoning()}
           state={state}
         />
 
@@ -253,13 +275,12 @@ export default function App() {
           messages={messages}
           onApproval={handleApproval}
           onSuggestion={(text) => void sendMessage(text)}
+          showReasoning={state?.prefs.show_reasoning ?? true}
         />
 
         <Composer
           onStop={() => void stopStreaming()}
           onSubmit={(text) => void sendMessage(text)}
-          onToolsChange={handleToolsChange}
-          state={state}
           streaming={streaming}
         />
 
@@ -268,6 +289,21 @@ export default function App() {
           onOpenChange={setDialogOpen}
           onSaved={reload}
           open={dialogOpen}
+          state={state}
+        />
+
+        <ToolDialog
+          onChange={handleToolsChange}
+          onOpenChange={setToolsOpen}
+          open={toolsOpen}
+          state={state}
+        />
+
+        <PolicyDialog
+          onOpenChange={setPolicyOpen}
+          onSave={(name, tools) => void handleSavePolicy(name, tools)}
+          onSelect={handlePolicyChange}
+          open={policyOpen}
           state={state}
         />
 

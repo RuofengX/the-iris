@@ -1,22 +1,14 @@
-// 顶栏：品牌与状态点、当前模型、策略集下拉、设置 / 清空会话 / 归档。
+// 顶栏：品牌与状态点、当前模型，右上角一排按钮——工具 / 策略 / 设置 / 归档 / 清空。
 
 import {
   ArchiveIcon,
-  ChevronDownIcon,
-  SettingsIcon,
+  BlocksIcon,
+  BrainIcon,
+  ShieldCheckIcon,
+  SlidersHorizontalIcon,
   Trash2Icon,
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuLabel,
-  DropdownMenuRadioGroup,
-  DropdownMenuRadioItem,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu"
 import {
   Tooltip,
   TooltipContent,
@@ -27,11 +19,12 @@ import type { AppState } from "@/lib/types"
 
 export type TopBarProps = {
   state: AppState | null
+  onOpenTools: () => void
+  onOpenPolicy: () => void
   onOpenSettings: () => void
+  onToggleReasoning: () => void
   onResetSession: () => void
   onArchive: () => void
-  onPolicyChange: (name: string) => void
-  onSavePolicy: () => void
 }
 
 type Status = { label: string; dot: string; title?: string }
@@ -57,10 +50,11 @@ type IconActionProps = {
   label: string
   onClick: () => void
   danger?: boolean
+  active?: boolean
   children: React.ReactNode
 }
 
-function IconAction({ label, onClick, danger, children }: IconActionProps) {
+function IconAction({ label, onClick, danger, active, children }: IconActionProps) {
   return (
     <Tooltip>
       <TooltipTrigger asChild>
@@ -68,7 +62,8 @@ function IconAction({ label, onClick, danger, children }: IconActionProps) {
           aria-label={label}
           className={cn(
             "size-8 text-muted-foreground hover:text-foreground",
-            danger && "hover:text-destructive"
+            danger && "hover:text-destructive",
+            active && "bg-accent text-foreground"
           )}
           onClick={onClick}
           size="icon"
@@ -85,14 +80,19 @@ function IconAction({ label, onClick, danger, children }: IconActionProps) {
 
 export function TopBar({
   state,
+  onOpenTools,
+  onOpenPolicy,
   onOpenSettings,
+  onToggleReasoning,
   onResetSession,
   onArchive,
-  onPolicyChange,
-  onSavePolicy,
 }: TopBarProps) {
   const status = statusOf(state)
-  const sets = state ? Object.keys(state.policy.sets) : []
+  const enabledTools = state
+    ? Object.values(state.tools).filter(Boolean).length
+    : 0
+  const totalTools = state ? Object.keys(state.tools).length : 0
+  const reasoningOn = state?.prefs.show_reasoning ?? true
 
   return (
     <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b px-4">
@@ -117,45 +117,36 @@ export function TopBar({
           </span>
         )}
 
-        {state ? (
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button className="gap-1" size="sm" type="button" variant="outline">
-                <span className="max-w-40 truncate">
-                  策略：{state.policy.active || "未选"}
-                </span>
-                <ChevronDownIcon className="size-3.5 opacity-60" />
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end">
-              <DropdownMenuLabel>策略集</DropdownMenuLabel>
-              <DropdownMenuRadioGroup
-                onValueChange={onPolicyChange}
-                value={state.policy.active}
-              >
-                {sets.map((name) => (
-                  <DropdownMenuRadioItem key={name} value={name}>
-                    {name}
-                  </DropdownMenuRadioItem>
-                ))}
-              </DropdownMenuRadioGroup>
-              <DropdownMenuSeparator />
-              <DropdownMenuItem onSelect={onSavePolicy}>
-                另存为新的策略集…
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
-        ) : null}
-
-        <IconAction label="模型配置" onClick={onOpenSettings}>
-          <SettingsIcon />
-        </IconAction>
-        <IconAction label="清空会话" onClick={onResetSession} danger>
-          <Trash2Icon />
-        </IconAction>
-        <IconAction label="归档当前话题" onClick={onArchive}>
-          <ArchiveIcon />
-        </IconAction>
+        <div className="flex items-center gap-1">
+          <IconAction
+            label={`工具（${enabledTools}/${totalTools} 已启用）`}
+            onClick={onOpenTools}
+          >
+            <BlocksIcon />
+          </IconAction>
+          <IconAction
+            label={`策略：${state?.policy.active ?? "未选"}`}
+            onClick={onOpenPolicy}
+          >
+            <ShieldCheckIcon />
+          </IconAction>
+          <IconAction
+            label={reasoningOn ? "隐藏思考过程" : "显示思考过程"}
+            active={reasoningOn}
+            onClick={onToggleReasoning}
+          >
+            <BrainIcon />
+          </IconAction>
+          <IconAction label="模型配置" onClick={onOpenSettings}>
+            <SlidersHorizontalIcon />
+          </IconAction>
+          <IconAction label="归档当前话题" onClick={onArchive}>
+            <ArchiveIcon />
+          </IconAction>
+          <IconAction label="清空会话" onClick={onResetSession} danger>
+            <Trash2Icon />
+          </IconAction>
+        </div>
       </div>
     </header>
   )

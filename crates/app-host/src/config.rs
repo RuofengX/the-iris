@@ -22,6 +22,8 @@ pub struct AppConfig {
     pub workspace_root: String,
     /// 自动归档阈值（模型窗口的百分比，1-99）。
     pub archive_threshold: u8,
+    /// 是否在会话里显示模型的思考过程（`reasoning` 片段）。
+    pub show_reasoning: bool,
 }
 
 impl Default for AppConfig {
@@ -31,6 +33,7 @@ impl Default for AppConfig {
             tools: BTreeMap::new(),
             workspace_root: String::new(),
             archive_threshold: 80,
+            show_reasoning: true,
         }
     }
 }
