@@ -4,6 +4,8 @@
 # iris-app/ 是 React 前端：npm 依赖与构建产物不入库（package-lock.json 入库）
 /iris-app/node_modules/
 /iris-app/dist/
+# Tauri 构建脚本生成的权限 schema（每次 cargo build 重新生成）
+/crates/desktop/gen/
 # 本地构建/VM 测试用配置（可能含 provider key），不入库
 /irisos.toml
 

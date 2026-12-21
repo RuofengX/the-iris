@@ -210,6 +210,37 @@ Rust 宿主进程，把 `infer`（推理）、`khala`（图谱）、`boxes`（�
 与执行（以及 `local_fs_*` 本就按 `core::safe_fs` 限定在 `workspace/` 根下）。内核不
 支持 Landlock 时 `local_shell` 直接不可用并提示，不静默降级。
 
+## 六点五、桌面壳与打包
+
+`crates/desktop` 是桌面壳（Tauri 2，二进制 `iris-desktop`），把宿主与窗口装进
+一个进程：
+
+- **同一个宿主**：直接调用 `iris_app_host::host::run`，监听 `127.0.0.1:0`（随
+  机空闲端口，避免与已运行的实例冲突），`on_ready` 拿到 `base_url` 后窗口指向
+  它。CLI 入口 `crates/app-host/src/main.rs` 只是同一个函数的薄包装。
+- **没有 Tauri 命令与插件**：前端就是普通 web 应用，与浏览器里打开同一个页面
+  一致。唯一的 Tauri 依赖是自绘标题栏的 5 条窗口命令（`start-dragging`、
+  `minimize`、`toggle-maximize`、`is-maximized`、`close`），权限写在工作区的
+  `crates/desktop/capabilities/default.json`，`remote.urls` 只放行
+  `http://127.0.0.1:*`（页面来自宿主回环地址，不是 tauri:// 协议）。
+- **自绘标题栏**：`decorations(false)`，顶栏顶替原生标题栏——空白处
+  `mousedown` 拖窗口（`startDragging`），右端三个窗口按钮（最小化 / 最大化 /
+  关闭）。浏览器里打开同一页面时不画按钮、不拦截拖拽（`lib/desktop.ts` 用
+  `isTauri()` 判断）。
+- **X11 后端**：WebKitGTK 2.54 在 GNOME Wayland 的 1.5 倍分数缩放下会把视口
+  算成非法值（实测 `innerWidth=-108288`、`devicePixelRatio=-0.0208`），页面被挤
+  成窄列。`main` 开头在 GTK 初始化之前把 `GDK_BACKEND` 默认设成 `x11`（走
+  XWayland；用户显式设了或会话没有 `DISPLAY` 就不改）。前提是系统有 XWayland。
+- **打包**：`cargo tauri build`（`crates/desktop/tauri.conf.json`），前端产物
+  以资源形式打进包（`../../iris-app/dist` → `dist`）。产出 `deb` 与 `rpm`
+  （约 30 MB，含二进制、`/usr/lib/Iris/dist`、图标与 `libwebkit2gtk-4.1-0` /
+  `libgtk-3-0` 依赖）。AppImage 在 NixOS 里 linuxdeploy 的 gtk 插件会因
+  `schemasdir` 指向不存在的路径而失败，且 nix 库路径下 AppImage 缺系统库，
+  未纳入默认目标。
+- **构建依赖**：`flake.nix` 的 devShell 补了 `pkg-config`、`gtk3(.dev)`、
+  `libsoup_3(.dev)`、`webkitgtk_4_1(.dev)`、`librsvg`、`cargo-tauri`；Linux 上
+  链接 Tauri 需要 WebKitGTK 4.1 的 pkg-config 文件。
+
 ## 七、服务装配（宿主进程）
 
 新 crate：`crates/app-host`，包名 `iris-app-host`，二进制 `iris-app`，加入根 workspace；
@@ -327,7 +358,8 @@ iris-app/
 5. 手动验收（Linux，podman 可用，配置真实模型 key）：
    - `npm install` 于 `iris-app/`，`npm run build`；`cargo run -p iris-app-host` 后打开
      `http://127.0.0.1:4173`：只有一个会话，无侧边栏；
-   - 首次配置表单保存 → 顶栏显示模型名与运行状态；
+   - 首次配置表单保存 → 顶栏显示模型名与运行状态；桌面壳里顶栏同时是可拖动
+     的标题栏，右端是窗口按钮；
    - 发「帮我看看沙盒里 podman 的状态」→ 出现思考块、`shell` 工具卡片（不弹审批，因为
      是沙箱）、正文回答；点工具卡片能展开参数与结果；
    - 让模型 `sandbox_create` 一个语义化名字的沙箱，再在其中 `shell`；`sandbox_delete`

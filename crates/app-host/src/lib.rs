@@ -4,6 +4,7 @@
 pub mod agent_mcp;
 pub mod api;
 pub mod config;
+pub mod host;
 pub mod landlock;
 pub mod local_tools;
 pub mod memory;

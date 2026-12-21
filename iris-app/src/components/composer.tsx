@@ -32,7 +32,7 @@ export function Composer({ streaming, onSubmit, onStop }: ComposerProps) {
         <PromptInput onSubmit={handleSubmit}>
           <PromptInputBody>
             <PromptInputTextarea
-              className="max-h-48 min-h-[72px]"
+              className="max-h-48 min-h-[72px] resize-none overflow-x-hidden"
               disabled={streaming}
               placeholder="输入消息，Enter 发送，Shift+Enter 换行"
             />

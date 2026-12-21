@@ -1,0 +1,19 @@
+[package]
+name = "iris-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "iris-app 的桌面壳：Tauri 窗口 + 内嵌宿主"
+
+[[bin]]
+name = "iris-desktop"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+iris-app-host = { path = "../app-host" }
+tauri = { version = "2", features = [] }
+tokio.workspace = true
+core = { path = "../core" }

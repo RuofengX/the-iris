@@ -62,6 +62,18 @@
 
               # rustc-wrapper，与 ~/.cargo/config.toml 一致。
               toolsPkgs.kache
+
+              # 桌面壳（Tauri 2）的 Linux 链接与打包依赖：WebKitGTK 4.1、
+              # GTK 3、libsoup 3 的 pkg-config 文件，以及 Tauri CLI。
+              pkgs.pkg-config
+              pkgs.gtk3
+              pkgs.gtk3.dev
+              pkgs.libsoup_3
+              pkgs.libsoup_3.dev
+              pkgs.webkitgtk_4_1
+              pkgs.webkitgtk_4_1.dev
+              pkgs.librsvg
+              pkgs.cargo-tauri
             ];
 
             shellHook = ''
