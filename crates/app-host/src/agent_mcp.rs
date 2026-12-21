@@ -1,10 +1,9 @@
 //! 宿主对模型暴露的聚合 MCP 端点：一个 `/mcp`，把本机层、沙箱层、记忆层、
 //! 设置层与上游（skill / khala / boxes）的工具统一成一套 `iris.mcp`。
 //!
-//! infer 按请求的 `iris.mcp` 连这个端点取工具；每次工具调用先按当前策略集
-//! 判 `allow / ask / deny`，`ask` 时推一条 `approval` 事件给前端并等
-//! `POST /api/approval/{id}` 的决定，再决定执行与否。被关掉的工具不出现在
-//! `tools/list` 里，模型看不到也调不到。
+//! infer 按请求的 `iris.mcp` 连这个端点取工具；每个工具的三元状态就是策略值：
+//! `allow` 开（直接执行）、`ask` 审查（推 `approval` 事件等用户决定）、
+//! `off` 关（不出现在 `tools/list` 里，模型看不到也调不到）。
 
 use std::sync::Arc;
 
@@ -20,7 +19,7 @@ use serde_json::{Value, json};
 use crate::policy::PolicyValue;
 use crate::session::{Approval, ToolState};
 use crate::state::{HostState, ToolUpdate, UpstreamTool};
-use crate::tools::{call_local, call_memory, call_settings};
+use crate::tools::{builtin_specs, call_local, call_memory, call_settings};
 
 /// 聚合 MCP 处理器。
 #[derive(Clone)]
@@ -33,13 +32,13 @@ impl HostHandler {
         Self { state }
     }
 
-    /// 当前所有可用工具定义（本机/记忆/设置 + 上游），已按工具开关过滤。
+    /// 当前可用工具定义（本机 / 记忆 / 设置 / 沙箱管理 + 上游），
+    /// 已按策略过滤：`off` 的工具不在这里。
     pub fn available_tools(&self) -> Vec<Tool> {
         let config = self.state.config_snapshot();
-        let enabled = crate::tools::enabled_tools(&config.tools);
         let mut tools = Vec::new();
         for (name, description, schema) in builtin_specs() {
-            if enabled.get(name).copied().unwrap_or(false) {
+            if config.policy.value_for(name) != PolicyValue::Off {
                 tools.push(make_tool(name, description, schema));
             }
         }
@@ -51,7 +50,7 @@ impl HostHandler {
             .clone();
         for (_, list) in upstream {
             for tool in list {
-                if enabled.get(&tool.name).copied().unwrap_or(false) {
+                if config.policy.value_for(&tool.name) != PolicyValue::Off {
                     tools.push(make_tool(&tool.name, &tool.description, tool.schema.clone()));
                 }
             }
@@ -70,92 +69,6 @@ fn make_tool(name: &str, description: &str, schema: Value) -> Tool {
         description.to_string(),
         schema_object(schema),
     )
-}
-
-/// 本机 / 记忆 / 设置的参数 schema（与 `tools.rs` 的调用分支一致）。
-fn builtin_specs() -> Vec<(&'static str, &'static str, Value)> {
-    vec![
-        (
-            "local_shell",
-            "在本机执行 shell 命令（受 Landlock 限制，只能写本机工作目录与 /tmp）",
-            json!({"type": "object", "properties": {"command": {"type": "string"}, "timeout_secs": {"type": "number"}}, "required": ["command"]}),
-        ),
-        (
-            "local_fs_read",
-            "读本机工作目录内的文件",
-            json!({"type": "object", "properties": {"path": {"type": "string"}, "offset": {"type": "number"}, "limit": {"type": "number"}}, "required": ["path"]}),
-        ),
-        (
-            "local_fs_write",
-            "写本机工作目录内的文件",
-            json!({"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}),
-        ),
-        (
-            "local_fs_edit",
-            "编辑本机工作目录内的文本文件（把 old_string 换成 new_string）",
-            json!({"type": "object", "properties": {"path": {"type": "string"}, "old_string": {"type": "string"}, "new_string": {"type": "string"}, "replace_all": {"type": "boolean"}}, "required": ["path", "old_string", "new_string"]}),
-        ),
-        (
-            "local_fs_list",
-            "列出本机工作目录",
-            json!({"type": "object", "properties": {"path": {"type": "string"}, "recursive": {"type": "boolean"}, "max_depth": {"type": "number"}}}),
-        ),
-        (
-            "local_fs_stat",
-            "查看本机路径元数据",
-            json!({"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}),
-        ),
-        (
-            "local_fs_mkdir",
-            "在本机工作目录建目录",
-            json!({"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}),
-        ),
-        (
-            "local_fs_remove",
-            "删除本机工作目录内的文件或目录",
-            json!({"type": "object", "properties": {"path": {"type": "string"}, "recursive": {"type": "boolean"}}, "required": ["path"]}),
-        ),
-        (
-            "memory_write",
-            "把一段内容归档到 memory/ 目录（按话题写或追加 Markdown）",
-            json!({"type": "object", "properties": {"topic": {"type": "string"}, "title": {"type": "string"}, "content": {"type": "string"}}, "required": ["topic", "content"]}),
-        ),
-        (
-            "memory_search",
-            "在 memory/ 归档里按关键词检索",
-            json!({"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "number"}}, "required": ["query"]}),
-        ),
-        (
-            "memory_read",
-            "读 memory/ 归档里的一个话题文件",
-            json!({"type": "object", "properties": {"topic": {"type": "string"}, "offset": {"type": "number"}, "limit": {"type": "number"}}, "required": ["topic"]}),
-        ),
-        (
-            "settings_get",
-            "读当前应用设置（工具开关、归档阈值、当前策略集）",
-            json!({"type": "object", "properties": {}}),
-        ),
-        (
-            "settings_set",
-            "改应用设置（工具开关、归档阈值）",
-            json!({"type": "object", "properties": {"tools": {"type": "object"}, "archive_threshold": {"type": "number"}}}),
-        ),
-        (
-            "policy_list",
-            "列出全部策略集与当前生效的名字",
-            json!({"type": "object", "properties": {}}),
-        ),
-        (
-            "policy_get",
-            "查看某个策略集的内容",
-            json!({"type": "object", "properties": {"name": {"type": "string"}}}),
-        ),
-        (
-            "policy_create",
-            "新建一个策略集（存进 config.json，需用户在顶栏下拉里切换才会生效）",
-            json!({"type": "object", "properties": {"name": {"type": "string"}, "from": {"type": "string"}, "tools": {"type": "object"}}, "required": ["name"]}),
-        ),
-    ]
 }
 
 /// 把上游工具定义装进状态（启动时或刷新时调用）。
@@ -268,7 +181,7 @@ impl ServerHandler for HostHandler {
     }
 }
 
-/// 按策略执行一次工具调用：`allow` 直接执行，`ask` 弹审批等决定，`deny` 直接拒绝。
+/// 按策略执行一次工具调用：`allow` 直接执行，`ask` 弹审批等决定，`off` 直接拒绝。
 async fn execute_tool(
     state: &Arc<HostState>,
     call_id: &str,
@@ -277,7 +190,7 @@ async fn execute_tool(
 ) -> Result<String, String> {
     let policy = state.policy_for(name);
     match policy {
-        PolicyValue::Deny => return Err("策略拒绝".to_string()),
+        PolicyValue::Off => return Err("工具已关闭".to_string()),
         PolicyValue::Allow => {}
         PolicyValue::Ask => {
             if !state.is_session_allowed(name) {

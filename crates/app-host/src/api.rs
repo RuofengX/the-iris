@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::state::{HostState, TurnEvent};
-use crate::tools::{enabled_tools, groups};
+use crate::tools::catalog;
 
 /// 路由类型别名。
 type Shared = Arc<HostState>;
@@ -32,10 +32,8 @@ pub fn router(state: Shared) -> Router {
         .route("/api/chat/cancel", post(post_cancel))
         .route("/api/approval/{id}", post(post_approval))
         .route("/api/session/reset", post(post_reset))
-        .route("/api/tools", put(put_tools))
         .route("/api/policy/active", put(put_policy_active))
         .route("/api/policy/sets/{name}", put(put_policy_set))
-        .route("/api/prefs", put(put_prefs))
         .route("/api/archive", post(post_archive))
         .route("/api/mcp", any(handle_mcp))
         .with_state(state)
@@ -60,7 +58,13 @@ async fn get_state(State(state): State<Shared>) -> axum::Json<Value> {
         .and_then(|value| value.get("has_key").and_then(Value::as_bool))
         .unwrap_or(false);
     let configured = model.as_deref().is_some_and(|text| !text.trim().is_empty()) && has_key;
-    let groups: BTreeMap<String, Vec<String>> = groups();
+    // 工具目录（带分组与说明）——界面上的长列表就按这个渲染。
+    let tools: Vec<Value> = catalog(&state)
+        .into_iter()
+        .map(|entry| {
+            json!({"name": entry.name, "group": entry.group, "description": entry.description})
+        })
+        .collect();
     axum::Json(json!({
         "configured": configured,
         "model": model,
@@ -70,9 +74,7 @@ async fn get_state(State(state): State<Shared>) -> axum::Json<Value> {
             "active": config.policy.active,
             "sets": config.policy.sets,
         },
-        "tools": enabled_tools(&config.tools),
-        "groups": groups,
-        "prefs": {"show_reasoning": config.show_reasoning},
+        "tools": tools,
         "runtime": {"running": running, "error": error},
         "session": {
             "contextId": session.context_id,
@@ -290,24 +292,6 @@ async fn post_reset(State(state): State<Shared>) -> axum::Json<Value> {
     axum::Json(json!({"ok": true}))
 }
 
-/// `PUT /api/tools`：整体覆盖启用的工具映射。
-async fn put_tools(State(state): State<Shared>, axum::Json(body): axum::Json<Value>) -> Response {
-    let Some(tools) = body.get("tools").and_then(Value::as_object) else {
-        return (StatusCode::BAD_REQUEST, axum::Json(json!({"error": "缺少 tools"}))).into_response();
-    };
-    let mut config = state.config_snapshot();
-    config.tools.clear();
-    for (name, value) in tools {
-        if let Some(flag) = value.as_bool() {
-            config.tools.insert(name.clone(), flag);
-        }
-    }
-    match state.save_config(config) {
-        Ok(()) => axum::Json(json!({"ok": true})).into_response(),
-        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": error}))).into_response(),
-    }
-}
-
 /// `PUT /api/policy/active`：切换当前策略集。
 async fn put_policy_active(State(state): State<Shared>, axum::Json(body): axum::Json<Value>) -> Response {
     let name = body.get("name").and_then(Value::as_str).unwrap_or("").trim();
@@ -348,18 +332,6 @@ async fn put_policy_set(
     }
     let mut config = state.config_snapshot();
     config.policy.sets.insert(name.clone(), set);
-    match state.save_config(config) {
-        Ok(()) => axum::Json(json!({"ok": true})).into_response(),
-        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": error}))).into_response(),
-    }
-}
-
-/// `PUT /api/prefs`：改界面偏好（目前只有是否显示思考过程）。
-async fn put_prefs(State(state): State<Shared>, axum::Json(body): axum::Json<Value>) -> Response {
-    let mut config = state.config_snapshot();
-    if let Some(flag) = body.get("show_reasoning").and_then(Value::as_bool) {
-        config.show_reasoning = flag;
-    }
     match state.save_config(config) {
         Ok(()) => axum::Json(json!({"ok": true})).into_response(),
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": error}))).into_response(),

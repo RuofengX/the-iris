@@ -54,14 +54,12 @@ const SUGGESTIONS = [
 
 export type ChatConversationProps = {
   messages: UiMessage[]
-  showReasoning: boolean
   onSuggestion: (text: string) => void
   onApproval: (tool: ToolPart, decision: Decision) => void
 }
 
 export function ChatConversation({
   messages,
-  showReasoning,
   onSuggestion,
   onApproval,
 }: ChatConversationProps) {
@@ -95,7 +93,6 @@ export function ChatConversation({
               key={message.id}
               message={message}
               onApproval={onApproval}
-              showReasoning={showReasoning}
             />
           ))
         )}
@@ -108,11 +105,9 @@ export function ChatConversation({
 function MessageView({
   message,
   onApproval,
-  showReasoning,
 }: {
   message: UiMessage
   onApproval: (tool: ToolPart, decision: Decision) => void
-  showReasoning: boolean
 }) {
   const from = message.role
   const streaming = Boolean(message.streaming)
@@ -141,7 +136,6 @@ function MessageView({
             key={partKey(part, index)}
             onApproval={onApproval}
             part={part}
-            showReasoning={showReasoning}
             streaming={streaming}
           />
         ))}
@@ -174,21 +168,17 @@ function partKey(part: MessagePart, index: number): string {
 function PartView({
   part,
   streaming,
-  showReasoning,
   onApproval,
 }: {
   part: MessagePart
   streaming: boolean
-  showReasoning: boolean
   onApproval: (tool: ToolPart, decision: Decision) => void
 }) {
   if (part.type === "reasoning") {
-    // 思考过程可选展示：关掉后整块不渲染（顶栏的脑子按钮切换）。
-    if (!showReasoning) {
-      return null
-    }
+    // 思考过程是对话流里的下拉抽屉：默认收起（defaultOpen={false}
+    // 关掉 AI Elements 的流式自动展开与自动收起），用户点开才看内容。
     return (
-      <Reasoning className="mb-2" isStreaming={streaming}>
+      <Reasoning className="mb-2" defaultOpen={false} isStreaming={streaming}>
         <ReasoningTrigger />
         <ReasoningContent>{part.text}</ReasoningContent>
       </Reasoning>

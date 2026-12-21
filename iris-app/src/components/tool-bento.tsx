@@ -1,135 +1,113 @@
-// 工具开关便当盒：按组分格，每格是工具小方块（开 = 实心，关 = 空心）。
-// 放在「工具」弹窗里，不再自带折叠条。
+// 工具长列表：每类工具一个大标题，下面一行一个工具（名字 + 说明 + 三元切换）。
+// 弹窗里可滚动；三元状态是开 / 审查 / 关，就是当前策略集里的策略值。
 
-import { ShieldIcon } from "lucide-react"
+import { Button } from "@/components/ui/button"
 import {
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
-} from "@/components/ui/tooltip"
+  GROUP_LABELS,
+  POLICY_HINTS,
+  POLICY_LABELS,
+  countOpen,
+  policyFor,
+  toolGroups,
+} from "@/lib/policy"
 import { cn } from "@/lib/utils"
 import type { AppState, PolicyValue } from "@/lib/types"
 
-const GROUP_LABELS: Record<string, string> = {
-  local: "本机",
-  sandbox: "沙箱",
-  memory: "记忆",
-  skill: "技能",
-  graph: "图谱",
-  settings: "设置",
-}
-
-const GROUP_ORDER = [
-  "local",
-  "sandbox",
-  "memory",
-  "skill",
-  "graph",
-  "settings",
-]
+const OPTIONS: PolicyValue[] = ["allow", "ask", "off"]
 
 export type ToolBentoProps = {
   state: AppState
-  onChange: (tools: Record<string, boolean>) => void
+  onChangeTool: (tool: string, value: PolicyValue) => void
+  onChangeGroup: (tools: string[], value: PolicyValue) => void
 }
 
-function policyOf(state: AppState, tool: string): PolicyValue {
-  const set = state.policy.sets[state.policy.active]
-  return set?.[tool] ?? set?.["*"] ?? "allow"
-}
-
-function orderedGroups(state: AppState): [string, string[]][] {
-  const entries = Object.entries(state.groups)
-  const known = GROUP_ORDER.filter((name) =>
-    entries.some(([group]) => group === name)
-  ).map((name) => [name, state.groups[name]] as [string, string[]])
-  const rest = entries.filter(([group]) => !GROUP_ORDER.includes(group))
-  return [...known, ...rest]
-}
-
-const POLICY_LABELS: Record<PolicyValue, string> = {
-  allow: "直接允许",
-  ask: "需审批",
-  deny: "策略拒绝",
-}
-
-export function ToolBento({ state, onChange }: ToolBentoProps) {
-  const groups = orderedGroups(state)
-  const allTools = groups.flatMap(([, tools]) => tools)
-  const enabledCount = allTools.filter((name) => state.tools[name]).length
-
-  function setGroup(groupTools: string[], value: boolean) {
-    const next = { ...state.tools }
-    for (const name of groupTools) {
-      next[name] = value
-    }
-    onChange(next)
-  }
-
-  function toggleTool(name: string) {
-    onChange({ ...state.tools, [name]: !state.tools[name] })
-  }
+export function ToolBento({
+  state,
+  onChangeTool,
+  onChangeGroup,
+}: ToolBentoProps) {
+  const groups = toolGroups(state)
+  const all = state.tools
+  const open = countOpen(state, all)
 
   return (
-    <div className="flex flex-col gap-3">
+    <div className="flex flex-col gap-5">
       <p className="text-muted-foreground text-xs">
-        {enabledCount} / {allTools.length} 已启用
+        {open} / {all.length} 个工具不是「关」
       </p>
-      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-        {groups.map(([group, groupTools]) => {
-          const enabled = groupTools.filter((name) => state.tools[name])
-          const allOn = enabled.length === groupTools.length
-          const label = GROUP_LABELS[group] ?? group
-          return (
-            <div
-              className="flex flex-col gap-2 rounded-md border bg-card/60 p-3"
-              key={group}
-            >
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-medium text-xs">{label}</span>
-                <button
-                  className="cursor-pointer rounded px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-                  onClick={() => setGroup(groupTools, !allOn)}
+      {groups.map(([group, tools]) => (
+        <section className="flex flex-col gap-1" key={group}>
+          <div className="flex items-center justify-between gap-2 border-b pb-1.5">
+            <h3 className="font-medium text-sm">
+              {GROUP_LABELS[group] ?? group}
+            </h3>
+            <div className="flex items-center gap-1">
+              {OPTIONS.map((value) => (
+                <Button
+                  className="h-6 px-2 text-[11px] text-muted-foreground"
+                  key={value}
+                  onClick={() =>
+                    onChangeGroup(
+                      tools.map((tool) => tool.name),
+                      value
+                    )
+                  }
+                  size="xs"
                   type="button"
+                  variant="ghost"
                 >
-                  {allOn ? "全关" : "全开"}
-                </button>
-              </div>
-              <div className="flex flex-wrap gap-1.5">
-                {groupTools.map((name) => {
-                  const on = Boolean(state.tools[name])
-                  const policy = policyOf(state, name)
-                  return (
-                    <Tooltip key={name}>
-                      <TooltipTrigger asChild>
-                        <button
-                          aria-label={`${name}（${POLICY_LABELS[policy]}）`}
-                          aria-pressed={on}
-                          className={cn(
-                            "flex size-4 cursor-pointer items-center justify-center rounded-[4px] transition-colors",
-                            on
-                              ? "bg-primary text-primary-foreground"
-                              : "border border-muted-foreground/40 bg-transparent text-muted-foreground"
-                          )}
-                          onClick={() => toggleTool(name)}
-                          type="button"
-                        >
-                          {policy === "ask" && (
-                            <ShieldIcon className="size-2.5" />
-                          )}
-                        </button>
-                      </TooltipTrigger>
-                      <TooltipContent>
-                        {name} · {POLICY_LABELS[policy]}
-                      </TooltipContent>
-                    </Tooltip>
-                  )
-                })}
-              </div>
+                  全设「{POLICY_LABELS[value]}」
+                </Button>
+              ))}
             </div>
-          )
-        })}
-      </div>
+          </div>
+          <ul className="flex flex-col">
+            {tools.map((tool) => {
+              const current = policyFor(state, tool.name)
+              return (
+                <li
+                  className="flex items-start justify-between gap-4 border-b border-border/50 py-2 last:border-b-0"
+                  key={tool.name}
+                >
+                  <div className="min-w-0">
+                    <p className="font-mono text-xs">{tool.name}</p>
+                    <p className="mt-0.5 text-muted-foreground text-xs">
+                      {tool.description || "（无说明）"}
+                    </p>
+                  </div>
+                  <div
+                    aria-label={`${tool.name} 状态`}
+                    className="flex shrink-0 overflow-hidden rounded-md border"
+                    role="group"
+                  >
+                    {OPTIONS.map((value) => (
+                      <button
+                        aria-pressed={current === value}
+                        className={cn(
+                          "cursor-pointer px-2 py-0.5 text-[11px] transition-colors",
+                          current === value
+                            ? value === "allow"
+                              ? "bg-emerald-600 text-white"
+                              : value === "ask"
+                                ? "bg-amber-500 text-white"
+                                : "bg-muted-foreground text-background"
+                            : "text-muted-foreground hover:bg-accent"
+                        )}
+                        key={value}
+                        onClick={() => onChangeTool(tool.name, value)}
+                        title={POLICY_HINTS[value]}
+                        type="button"
+                      >
+                        {POLICY_LABELS[value]}
+                      </button>
+                    ))}
+                  </div>
+                </li>
+              )
+            })}
+          </ul>
+        </section>
+      ))}
     </div>
   )
 }

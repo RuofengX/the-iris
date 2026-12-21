@@ -1,6 +1,14 @@
 // 与 Rust 宿主 /api/state 对齐的类型。
 
-export type PolicyValue = "allow" | "ask" | "deny"
+/** 工具的三元状态：开 / 审查 / 关（旧配置的 "deny" 读成 "off"）。 */
+export type PolicyValue = "allow" | "ask" | "off"
+
+/** 工具目录里的一条（`/api/state` 的 `tools`）。 */
+export type ToolInfo = {
+  name: string
+  group: string
+  description: string
+}
 
 export type AppState = {
   configured: boolean
@@ -11,9 +19,7 @@ export type AppState = {
     active: string
     sets: Record<string, Record<string, PolicyValue>>
   }
-  tools: Record<string, boolean>
-  groups: Record<string, string[]>
-  prefs: { show_reasoning: boolean }
+  tools: ToolInfo[]
   runtime: { running: boolean; error?: string }
   session: { contextId: string | null; messages: ChatMessage[] }
 }

@@ -1,9 +1,10 @@
-//! 工具聚合：宿主自己实现的本机 / 沙箱管理 / 记忆 / 设置工具，加上从
+//! 工具目录：宿主自己实现的本机 / 沙箱管理 / 记忆 / 设置工具，加上从
 //! boxes、khala、skill 三个 MCP 端点取回的工具（`iris.mcp`）。
 //!
 //! 模型只看到一套工具：沙箱的 `shell` / `fs_*` 用参数里的沙箱名路由到对应
-//! boxes 租户端点；本机层加 `local_` 前缀以免与沙箱层撞名。策略集按最终工具名
-//! 逐条配；被关掉的工具不进 `iris.mcp`，模型看不到也调不到。
+//! boxes 租户端点；本机层加 `local_` 前缀以免与沙箱层撞名。每个工具的三元
+//! 状态（`allow` 开 / `ask` 审查 / `off` 关）就是策略值——`off` 的工具不进
+//! `iris.mcp`，模型看不到也调不到。
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -12,102 +13,188 @@ use serde_json::{Value, json};
 
 use crate::state::HostState;
 
-/// 一组工具的名字（用于 `/api/state` 的 `groups`）。
-pub fn groups() -> BTreeMap<String, Vec<String>> {
-    let mut map = BTreeMap::new();
-    map.insert(
-        "local".to_string(),
-        vec![
-            "local_shell", "local_fs_read", "local_fs_write", "local_fs_edit", "local_fs_list",
-            "local_fs_stat", "local_fs_mkdir", "local_fs_remove",
-        ]
-        .into_iter()
-        .map(String::from)
-        .collect(),
-    );
-    map.insert(
-        "sandbox".to_string(),
-        vec![
-            "shell", "fs_read", "fs_write", "fs_edit", "fs_list", "fs_stat", "fs_mkdir",
-            "fs_remove", "sandbox_list", "sandbox_create", "sandbox_info", "sandbox_delete",
-        ]
-        .into_iter()
-        .map(String::from)
-        .collect(),
-    );
-    map.insert(
-        "memory".to_string(),
-        vec!["memory_write", "memory_search", "memory_read"]
-            .into_iter()
-            .map(String::from)
-            .collect(),
-    );
-    map.insert(
-        "skill".to_string(),
-        vec![
-            "skills_list",
-            "skill_load",
-            "skill_read",
-            "skill_validate",
-            "skill_create",
-            "skill_write",
-            "skill_write_file",
-            "skill_delete",
-        ]
-        .into_iter()
-        .map(String::from)
-        .collect(),
-    );
-    map.insert(
-        "graph".to_string(),
-        vec![
-            "list_graphs",
-            "get_graph",
-            "create_graph",
-            "add_node",
-            "run_graph",
-            "graph_tree",
-            "graph_stats",
-        ]
-        .into_iter()
-        .map(String::from)
-        .collect(),
-    );
-    map.insert(
-        "settings".to_string(),
-        vec![
-            "settings_get",
-            "settings_set",
-            "policy_list",
-            "policy_get",
-            "policy_create",
-        ]
-        .into_iter()
-        .map(String::from)
-        .collect(),
-    );
-    map
+/// 工具目录里的一条：分组、名字、给模型看的说明。
+#[derive(Debug, Clone)]
+pub struct ToolEntry {
+    /// 分组（界面上的大标题）：`local` / `sandbox` / `memory` / `skill` / `graph` / `settings`。
+    pub group: &'static str,
+    /// 工具名（模型看到的最终名字）。
+    pub name: String,
+    /// 工具说明。
+    pub description: String,
 }
 
-/// 默认启用的工具：沙箱、记忆、技能、图谱、设置开，本机关。
-pub fn default_tools() -> BTreeMap<String, bool> {
-    let mut map = BTreeMap::new();
-    for (group, names) in groups() {
-        let enabled = group != "local";
-        for name in names {
-            map.insert(name, enabled);
+/// 本机 / 记忆 / 设置的参数 schema 与说明（与 `tools.rs` 的调用分支一致）。
+pub fn builtin_specs() -> Vec<(&'static str, &'static str, Value)> {
+    vec![
+        (
+            "local_shell",
+            "在本机执行 shell 命令（受 Landlock 限制，只能写本机工作目录与 /tmp）",
+            json!({"type": "object", "properties": {"command": {"type": "string"}, "timeout_secs": {"type": "number"}}, "required": ["command"]}),
+        ),
+        (
+            "local_fs_read",
+            "读本机工作目录内的文件",
+            json!({"type": "object", "properties": {"path": {"type": "string"}, "offset": {"type": "number"}, "limit": {"type": "number"}}, "required": ["path"]}),
+        ),
+        (
+            "local_fs_write",
+            "写本机工作目录内的文件",
+            json!({"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}),
+        ),
+        (
+            "local_fs_edit",
+            "编辑本机工作目录内的文本文件（把 old_string 换成 new_string）",
+            json!({"type": "object", "properties": {"path": {"type": "string"}, "old_string": {"type": "string"}, "new_string": {"type": "string"}, "replace_all": {"type": "boolean"}}, "required": ["path", "old_string", "new_string"]}),
+        ),
+        (
+            "local_fs_list",
+            "列出本机工作目录",
+            json!({"type": "object", "properties": {"path": {"type": "string"}, "recursive": {"type": "boolean"}, "max_depth": {"type": "number"}}}),
+        ),
+        (
+            "local_fs_stat",
+            "查看本机路径元数据",
+            json!({"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}),
+        ),
+        (
+            "local_fs_mkdir",
+            "在本机工作目录建目录",
+            json!({"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}),
+        ),
+        (
+            "local_fs_remove",
+            "删除本机工作目录内的文件或目录",
+            json!({"type": "object", "properties": {"path": {"type": "string"}, "recursive": {"type": "boolean"}}, "required": ["path"]}),
+        ),
+        (
+            "memory_write",
+            "把一段内容归档到 memory/ 目录（按话题写或追加 Markdown）",
+            json!({"type": "object", "properties": {"topic": {"type": "string"}, "title": {"type": "string"}, "content": {"type": "string"}}, "required": ["topic", "content"]}),
+        ),
+        (
+            "memory_search",
+            "在 memory/ 归档里按关键词检索",
+            json!({"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "number"}}, "required": ["query"]}),
+        ),
+        (
+            "memory_read",
+            "读 memory/ 归档里的一个话题文件",
+            json!({"type": "object", "properties": {"topic": {"type": "string"}, "offset": {"type": "number"}, "limit": {"type": "number"}}, "required": ["topic"]}),
+        ),
+        (
+            "settings_get",
+            "读当前应用设置（归档阈值、当前策略集）",
+            json!({"type": "object", "properties": {}}),
+        ),
+        (
+            "settings_set",
+            "改应用设置（归档阈值）",
+            json!({"type": "object", "properties": {"archive_threshold": {"type": "number"}}}),
+        ),
+        (
+            "policy_list",
+            "列出全部策略集与当前生效的名字",
+            json!({"type": "object", "properties": {}}),
+        ),
+        (
+            "policy_get",
+            "查看某个策略集的内容",
+            json!({"type": "object", "properties": {"name": {"type": "string"}}}),
+        ),
+        (
+            "policy_create",
+            "新建一个策略集（存进 config.json，需用户在工具弹窗里切换才会生效）",
+            json!({"type": "object", "properties": {"name": {"type": "string"}, "from": {"type": "string"}, "tools": {"type": "object"}}, "required": ["name"]}),
+        ),
+        (
+            "sandbox_list",
+            "列出所有沙箱及状态",
+            json!({"type": "object", "properties": {}}),
+        ),
+        (
+            "sandbox_create",
+            "新建一个沙箱（给语义化的名字）",
+            json!({"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}),
+        ),
+        (
+            "sandbox_info",
+            "查看某个沙箱的信息",
+            json!({"type": "object", "properties": {"name": {"type": "string"}}}),
+        ),
+        (
+            "sandbox_delete",
+            "删除一个沙箱（default 不能删）",
+            json!({"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}),
+        ),
+    ]
+}
+
+/// 工具所属分组（界面大标题）。
+fn group_of(name: &str, server: Option<&str>) -> &'static str {
+    if name.starts_with("local_") {
+        return "local";
+    }
+    if name.starts_with("memory_") {
+        return "memory";
+    }
+    if name.starts_with("settings_") || name.starts_with("policy_") {
+        return "settings";
+    }
+    if name.starts_with("sandbox_") {
+        return "sandbox";
+    }
+    match server {
+        Some("skill") => "skill",
+        Some("boxes") => "sandbox",
+        Some("khala-read") | Some("khala-write") => "graph",
+        _ => "other",
+    }
+}
+
+/// 完整工具目录：内置工具 + 从上游 MCP 取回的工具（带分组与说明）。
+///
+/// `state.upstream_defs` 在启动时由 `refresh_upstream` 填好；还没连上时
+/// 只有内置工具。
+pub fn catalog(state: &HostState) -> Vec<ToolEntry> {
+    let mut entries: Vec<ToolEntry> = builtin_specs()
+        .into_iter()
+        .map(|(name, description, _)| ToolEntry {
+            group: group_of(name, None),
+            name: name.to_string(),
+            description: description.to_string(),
+        })
+        .collect();
+    let upstream = state
+        .upstream_defs
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    for (server, tools) in upstream {
+        for tool in tools {
+            entries.push(ToolEntry {
+                group: group_of(&tool.name, Some(&server)),
+                name: tool.name.clone(),
+                description: tool.description.clone(),
+            });
         }
     }
-    map
+    entries.sort_by(|a, b| {
+        (group_rank(a.group), &a.name).cmp(&(group_rank(b.group), &b.name))
+    });
+    entries
 }
 
-/// 当前每个工具是否启用（配置里的覆盖默认值）。
-pub fn enabled_tools(config: &BTreeMap<String, bool>) -> BTreeMap<String, bool> {
-    let mut map = default_tools();
-    for (name, value) in config {
-        map.insert(name.clone(), *value);
+fn group_rank(group: &str) -> u8 {
+    match group {
+        "local" => 0,
+        "sandbox" => 1,
+        "memory" => 2,
+        "skill" => 3,
+        "graph" => 4,
+        "settings" => 5,
+        _ => 6,
     }
-    map
 }
 
 /// 本轮实际交给模型的本机工具调用入口：宿主内置实现。
@@ -199,24 +286,15 @@ pub fn call_settings(state: &Arc<HostState>, name: &str, input: &Value) -> Resul
     match name {
         "settings_get" => {
             let config = state.config_snapshot();
-            let tools = enabled_tools(&config.tools);
             Ok(json!({
                 "workspace_root": state.workspace_root.display().to_string(),
                 "archive_threshold": config.archive_threshold,
-                "tools": tools,
                 "policy_active": config.policy.active,
             })
             .to_string())
         }
         "settings_set" => {
             let mut config = state.config_snapshot();
-            if let Some(tools) = input.get("tools").and_then(Value::as_object) {
-                for (key, value) in tools {
-                    if let Some(flag) = value.as_bool() {
-                        config.tools.insert(key.clone(), flag);
-                    }
-                }
-            }
             if let Some(threshold) = input.get("archive_threshold").and_then(Value::as_u64) {
                 config.archive_threshold = threshold.clamp(1, 99) as u8;
             }
@@ -269,7 +347,7 @@ pub fn call_settings(state: &Arc<HostState>, name: &str, input: &Value) -> Resul
             config.policy.sets.insert(name.to_string(), set);
             // 模型只能新建策略集，不能自己应用：`active` 保持原样。
             state.save_config(config)?;
-            Ok(json!({"created": name, "note": "已保存，需用户在顶栏下拉里切换到它才生效"}).to_string())
+            Ok(json!({"created": name, "note": "已保存，需用户在工具弹窗里切换到它才生效"}).to_string())
         }
         other => Err(format!("未知的设置工具：{other}")),
     }

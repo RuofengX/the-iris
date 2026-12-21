@@ -1,10 +1,8 @@
-// 顶栏：品牌与状态点、当前模型，右上角一排按钮——工具 / 策略 / 设置 / 归档 / 清空。
+// 顶栏：品牌与状态点、当前模型，右上角一排按钮——工具与策略 / 设置 / 归档 / 清空。
 
 import {
   ArchiveIcon,
   BlocksIcon,
-  BrainIcon,
-  ShieldCheckIcon,
   SlidersHorizontalIcon,
   Trash2Icon,
 } from "lucide-react"
@@ -14,15 +12,14 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip"
+import { countOpen } from "@/lib/policy"
 import { cn } from "@/lib/utils"
 import type { AppState } from "@/lib/types"
 
 export type TopBarProps = {
   state: AppState | null
   onOpenTools: () => void
-  onOpenPolicy: () => void
   onOpenSettings: () => void
-  onToggleReasoning: () => void
   onResetSession: () => void
   onArchive: () => void
 }
@@ -50,11 +47,10 @@ type IconActionProps = {
   label: string
   onClick: () => void
   danger?: boolean
-  active?: boolean
   children: React.ReactNode
 }
 
-function IconAction({ label, onClick, danger, active, children }: IconActionProps) {
+function IconAction({ label, onClick, danger, children }: IconActionProps) {
   return (
     <Tooltip>
       <TooltipTrigger asChild>
@@ -62,8 +58,7 @@ function IconAction({ label, onClick, danger, active, children }: IconActionProp
           aria-label={label}
           className={cn(
             "size-8 text-muted-foreground hover:text-foreground",
-            danger && "hover:text-destructive",
-            active && "bg-accent text-foreground"
+            danger && "hover:text-destructive"
           )}
           onClick={onClick}
           size="icon"
@@ -81,18 +76,13 @@ function IconAction({ label, onClick, danger, active, children }: IconActionProp
 export function TopBar({
   state,
   onOpenTools,
-  onOpenPolicy,
   onOpenSettings,
-  onToggleReasoning,
   onResetSession,
   onArchive,
 }: TopBarProps) {
   const status = statusOf(state)
-  const enabledTools = state
-    ? Object.values(state.tools).filter(Boolean).length
-    : 0
-  const totalTools = state ? Object.keys(state.tools).length : 0
-  const reasoningOn = state?.prefs.show_reasoning ?? true
+  const totalTools = state ? state.tools.length : 0
+  const liveTools = state ? countOpen(state, state.tools) : 0
 
   return (
     <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b px-4">
@@ -119,23 +109,10 @@ export function TopBar({
 
         <div className="flex items-center gap-1">
           <IconAction
-            label={`工具（${enabledTools}/${totalTools} 已启用）`}
+            label={`工具与策略（${liveTools}/${totalTools} 个不是「关」· 策略集 ${state?.policy.active ?? "未选"}）`}
             onClick={onOpenTools}
           >
             <BlocksIcon />
-          </IconAction>
-          <IconAction
-            label={`策略：${state?.policy.active ?? "未选"}`}
-            onClick={onOpenPolicy}
-          >
-            <ShieldCheckIcon />
-          </IconAction>
-          <IconAction
-            label={reasoningOn ? "隐藏思考过程" : "显示思考过程"}
-            active={reasoningOn}
-            onClick={onToggleReasoning}
-          >
-            <BrainIcon />
           </IconAction>
           <IconAction label="模型配置" onClick={onOpenSettings}>
             <SlidersHorizontalIcon />

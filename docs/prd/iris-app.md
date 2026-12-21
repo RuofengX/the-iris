@@ -9,7 +9,7 @@
 前端是 React 19 + Vite + Tailwind 4 + shadcn/ui + AI Elements；后端是同一个仓库里的
 Rust 宿主进程，把 `infer`（推理）、`khala`（图谱）、`boxes`（沙箱）、`skill`（技能）
 四个 crate 作为模块挂在**同一个回环端口、不同路径前缀**下。所有能力都接进会话，由
-模型调工具完成；模型能做什么由用户选的**策略集**决定，`allow / ask / deny` 逐工具配置，
+模型调工具完成；模型能做什么由用户选的**策略集**决定，`allow / ask / off`（开 / 审查 / 关）逐工具配置，
 `ask` 的工具在会话里弹审批卡片。上下文放不下时归档进本地的 `memory/` 目录，模型可以
 按需检索。
 
@@ -25,8 +25,8 @@ Rust 宿主进程，把 `infer`（推理）、`khala`（图谱）、`boxes`（�
 4. **推理归 infer，界面状态归 app**。智能体卡片（提示词、模型、温度、工具开关、MCP）、
    会话上下文、任务、模型 provider 配置都归 `infer` 存；app 只存界面消息流、
    contextId / taskId、当前策略与工具开关、策略集定义。
-5. **策略只能由人应用**。模型可以新建策略集，但只能落进待选列表，是否生效由用户在下拉里
-   选；模型不能改自己正在用的策略，也不能改 `settings` 的工具开关。
+5. **策略只能由人应用**。模型可以新建策略集，但只能落进待选列表，是否生效由用户在工具
+   弹窗里选；模型不能改自己正在用的策略。
 6. **策略文件不经终端改写**。本机 `shell` 与文件工具所在的环境**不能写**数据目录里的
    `config.json`、策略与密钥；只有带权限前置审计的工具调用（`settings` / `policy_*`，
    受策略管、可要求审批）才能改。
@@ -52,13 +52,13 @@ Rust 宿主进程，把 `infer`（推理）、`khala`（图谱）、`boxes`（�
 没有侧边栏、没有左栏、没有导航条、没有会话列表。宽度上限约 760px 居中，超宽屏留白。
 
 - **顶栏**：应用名「Iris」、连接状态点（后端运行中 / 模型未配置）、当前模型名、
-  当前策略集下拉、设置按钮（打开模型配置表单）、清空会话按钮。
+  工具与策略按钮（打开工具弹窗：策略集切换 + 工具长列表，每个工具三态：开 /
+  审查 / 关）、设置按钮（打开模型配置表单）、归档按钮、清空会话按钮。
 - **会话流**：用户消息右对齐气泡，助手消息左对齐，含思考块、工具调用卡片、正文
   Markdown、消息动作（复制 / 重试 / 赞 / 踩 / 更多）。流式输出时自动吸底，离底时
   出现「回到底部」按钮。
-- **输入框**：textarea + 附件按钮 + 「本轮可用工具」便当盒卡片 + 策略集下拉 + 发送
-  （流式中变停止）。Enter 发送、Shift+Enter 换行。输入框为空且会话为空时，上方显示
-  四枚建议胶囊。
+- **输入框**：textarea + 发送（流式中变停止）。Enter 发送、Shift+Enter 换行。输入框
+  为空且会话为空时，上方显示四枚建议胶囊。
 
 ### 3.2 组件映射（全部走 shadcn/ui + AI Elements）
 
@@ -76,7 +76,7 @@ Rust 宿主进程，把 `infer`（推理）、`khala`（图谱）、`boxes`（�
 | 消息动作 | `MessageActions`、`MessageAction` |
 | 输入框 | `PromptInput`（`PromptInputTextarea`、`PromptInputFooter`、`PromptInputTools`、`PromptInputSubmit`） |
 | 建议胶囊 | `Suggestions`、`Suggestion` |
-| 工具与策略开关卡片 | `DropdownMenu` + `ToggleGroup` / `Switch` 组合的便当盒（bento）面板 |
+| 工具与策略弹窗 | `Dialog` + 可滚动长列表（按类分组，每行：工具名、说明、三态切换 开/审查/关） |
 | 上下文用量 | `Context`（token 用量与归档阈值） |
 | 模型配置表单 | `Dialog` + `Field` + `Input` |
 
@@ -118,17 +118,19 @@ Rust 宿主进程，把 `infer`（推理）、`khala`（图谱）、`boxes`（�
 （`local_shell`、`local_fs_read` …），沙箱层保留裸名（`shell`、`fs_read` …），因为
 沙箱是默认安全层、本机是危险层。策略集按这些最终工具名逐条配。
 
-### 4.2 工具开关（便当盒卡片）
+### 4.2 工具与策略（顶栏弹窗）
 
-输入框上方或输入框内有一个图形化的便当盒卡片，按组显示本轮可用工具：
+右上角「工具与策略」按钮打开弹窗，工具开关与安全策略合成一个窗口：
 
-- 组：本机（local_*）、沙箱（shell/fs_* + sandbox_*）、记忆（memory_*）、技能（skill_*）、
-  图谱（khala_*）、设置（settings_* / policy_*）。
-- 卡片形态：每组一格，格内是该组工具的小方块开关（开 = 实心，关 = 空心），右上角
-  是组的整组开关；展开后能看到单个工具。`ask` 状态的工具带一个小盾牌标记。
-- 默认：沙箱、记忆、技能、图谱开；本机默认关（严格档）；设置开但 `settings_set`
-  为 `ask`。开关存 `<数据目录>/config.json`，重启保留。
-- 关掉的工具不进入 `iris.mcp`，模型看不到也调不到。
+- 顶部：策略集切换（`strict` / `standard` / `relaxed` / `open` + 自定义）与「另存为
+  策略集」。
+- 主体：可滚动的工具长列表。每类工具一个大标题（本机 / 沙箱 / 记忆 / 技能 / 图谱 /
+  设置），下面一行一个工具：工具名、说明文字、右侧三态切换。
+- 三态：**开**（`allow`，直接执行）、**审查**（`ask`，调用前弹审批）、**关**（`off`，
+  不交给模型）。三态就是策略值：工具的状态来自当前策略集，改它就改当前策略集。
+- 每个分组标题右侧有「全设开 / 全设审查 / 全设关」批量按钮。
+- 状态存 `<数据目录>/config.json` 的 `policy.sets`，重启保留。`off` 的工具不进入
+  `iris.mcp`，模型看不到也调不到。
 
 ### 4.3 沙箱命名空间
 
@@ -174,22 +176,23 @@ Rust 宿主进程，把 `infer`（推理）、`khala`（图谱）、`boxes`（�
 }
 ```
 
-- 每条策略 = `工具名 → allow | ask | deny`。`allow` 直接执行；`ask` 弹审批卡片；
-  `deny` 直接返回 `{"error":"策略拒绝"}` 给模型。
+- 每条策略 = `工具名 → allow | ask | off`（开 / 审查 / 关）。`allow` 直接执行；
+  `ask` 弹审批卡片；`off` 不出现在 `tools/list` 里，直接调用时返回
+  `{"error":"工具已关闭"}` 给模型。（旧配置的 `deny` 读成 `off`。）
 - 未列出的工具按策略集里的 `"*"` 默认值处理（预设里用 `"*"` 写默认值）。
 
 ### 6.2 预设（四套，默认 `standard`）
 
 | 策略集 | 本机 `local_*` | `memory_*`、`skill_*`、`khala_*`、`sandbox_*` | `shell`/`fs_*`（沙箱） | `settings_*` / `policy_*` |
 | --- | --- | --- | --- | --- |
-| `strict` | `deny`（`local_fs_read` / `local_fs_list` 为 `ask`） | `allow` | `allow` | `settings_get` allow，`settings_set` deny，`policy_list`/`policy_get` allow，`policy_create` deny |
+| `strict` | `off`（`local_fs_read` / `local_fs_list` 为 `ask`） | `allow` | `allow` | `settings_get` allow，`settings_set` off，`policy_list`/`policy_get` allow，`policy_create` off |
 | `standard` | `ask`（`local_fs_read` / `local_fs_list` 为 `ask`，其余 `ask`） | `allow` | `allow` | `settings_get` allow，`settings_set` ask，`policy_create` allow |
 | `relaxed` | `allow` | `allow` | `allow` | `settings_get` allow，`settings_set` ask，`policy_create` allow |
 | `open` | `allow` | `allow` | `allow` | 全部 allow |
 
 - 用户可以在任一预设上改单条并「另存为」自己的策略集。
 - 模型可以 `policy_create` 新建策略集（写进 `config.json` 的 `policy.sets`），但**不能
-  把 `policy.active` 改成它**；新的策略集出现在顶栏下拉里等用户选。
+  把 `policy.active` 改成它**；新的策略集出现在工具弹窗的策略集列表里等用户选。
 - 审批卡片「本会话始终允许」只记在内存（一个会话级集合），重启失效。
 
 ### 6.3 审批交互
@@ -288,15 +291,16 @@ iris-app/
     main.tsx
     index.css         Tailwind 4 + 主题变量（亮/暗）
     App.tsx           单会话布局：TopBar + Conversation + Composer
-    components/ui/            shadcn/ui 基础组件（button、dialog、field、input、switch、
-                              toggle-group、dropdown-menu、tooltip、scroll-area 等）
+    components/ui/            shadcn/ui 基础组件（button、dialog、field、input、
+                              dropdown-menu、tooltip、scroll-area 等）
     components/ai-elements/   AI Elements（conversation、message、reasoning、tool、
                               confirmation、prompt-input、suggestion、context）
     components/
-      top-bar.tsx         顶栏（状态点、模型名、策略下拉、设置、清空）
-      conversation.tsx    会话流（消息、思考块、工具卡片、审批）
-      composer.tsx        输入框 + 便当盒工具开关 + 建议胶囊
-      tool-bento.tsx      图形化工具开关卡片
+      top-bar.tsx         顶栏（状态点、模型名、工具与策略、设置、归档、清空）
+      conversation.tsx    会话流（消息、思考块的抽屉、工具卡片、审批）
+      composer.tsx        输入框
+      tool-dialog.tsx     工具与策略弹窗（策略集切换 + 可滚动工具长列表）
+      tool-bento.tsx      工具长列表（分组大标题 + 每行工具与三态切换）
       model-dialog.tsx    模型配置表单
     lib/
       api.ts              /api 客户端（SSE 流解析）

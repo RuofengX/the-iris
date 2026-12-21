@@ -3,7 +3,6 @@
 //! 存 `<数据目录>/config.json`（不含任何密钥）；数据目录默认
 //! `<XDG_DATA_HOME>/iris-app/`，可用 `IRIS_APP_DATA_DIR` 覆盖。
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -14,26 +13,20 @@ use crate::policy::PolicyConfig;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
-    /// 策略配置。
+    /// 策略配置：工具的三元状态（开 / 审查 / 关）也在 `policy` 里。
     pub policy: PolicyConfig,
-    /// 工具开关：工具名 → 是否在本轮启用。缺省按分组默认值。
-    pub tools: BTreeMap<String, bool>,
     /// 本机层工作目录的根（默认 `<数据目录>/workspace/`）。
     pub workspace_root: String,
     /// 自动归档阈值（模型窗口的百分比，1-99）。
     pub archive_threshold: u8,
-    /// 是否在会话里显示模型的思考过程（`reasoning` 片段）。
-    pub show_reasoning: bool,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
             policy: PolicyConfig::default(),
-            tools: BTreeMap::new(),
             workspace_root: String::new(),
             archive_threshold: 80,
-            show_reasoning: true,
         }
     }
 }

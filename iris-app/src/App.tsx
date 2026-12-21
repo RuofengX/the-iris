@@ -4,7 +4,6 @@ import { useCallback, useEffect, useRef, useState } from "react"
 import { ChatConversation } from "@/components/conversation"
 import { Composer } from "@/components/composer"
 import { ModelDialog } from "@/components/model-dialog"
-import { PolicyDialog } from "@/components/policy-dialog"
 import { ToolDialog } from "@/components/tool-dialog"
 import { TopBar } from "@/components/top-bar"
 import {
@@ -14,8 +13,6 @@ import {
   postApproval,
   putPolicyActive,
   putPolicySet,
-  putPrefs,
-  putTools,
   resetSession,
   streamChat,
 } from "@/lib/api"
@@ -38,7 +35,6 @@ export default function App() {
   const [streaming, setStreaming] = useState(false)
   const [dialogOpen, setDialogOpen] = useState(false)
   const [toolsOpen, setToolsOpen] = useState(false)
-  const [policyOpen, setPolicyOpen] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
   const abortRef = useRef<AbortController | null>(null)
   const initialised = useRef(false)
@@ -207,32 +203,6 @@ export default function App() {
     }
   }, [flash, reload])
 
-  const handleToggleReasoning = useCallback(async () => {
-    const next = !(state?.prefs.show_reasoning ?? true)
-    setState((prev) =>
-      prev ? { ...prev, prefs: { ...prev.prefs, show_reasoning: next } } : prev
-    )
-    try {
-      await putPrefs({ show_reasoning: next })
-    } catch (err) {
-      flash(err instanceof Error ? err.message : "偏好保存失败。")
-      void reload()
-    }
-  }, [flash, reload, state])
-
-  const handleToolsChange = useCallback(
-    async (tools: Record<string, boolean>) => {
-      setState((prev) => (prev ? { ...prev, tools } : prev))
-      try {
-        await putTools(tools)
-      } catch (err) {
-        flash(err instanceof Error ? err.message : "工具开关保存失败。")
-        void reload()
-      }
-    },
-    [flash, reload]
-  )
-
   const handlePolicyChange = useCallback(
     async (name: string) => {
       try {
@@ -243,6 +213,35 @@ export default function App() {
       }
     },
     [flash, reload]
+  )
+
+  // 改当前策略集里工具的三元状态（开 / 审查 / 关）：改完立刻写回策略集。
+  const handleSetToolsPolicy = useCallback(
+    async (entries: Record<string, PolicyValue>) => {
+      if (!state) {
+        return
+      }
+      const active = state.policy.active
+      const nextSet = { ...(state.policy.sets[active] ?? {}), ...entries }
+      setState((prev) =>
+        prev
+          ? {
+              ...prev,
+              policy: {
+                ...prev.policy,
+                sets: { ...prev.policy.sets, [active]: nextSet },
+              },
+            }
+          : prev
+      )
+      try {
+        await putPolicySet(active, nextSet)
+      } catch (err) {
+        flash(err instanceof Error ? err.message : "工具状态保存失败。")
+        void reload()
+      }
+    },
+    [flash, reload, state]
   )
 
   const handleSavePolicy = useCallback(
@@ -263,11 +262,9 @@ export default function App() {
       <div className="flex h-dvh w-full flex-col bg-background text-foreground">
         <TopBar
           onArchive={handleArchive}
-          onOpenPolicy={() => setPolicyOpen(true)}
           onOpenSettings={() => setDialogOpen(true)}
           onOpenTools={() => setToolsOpen(true)}
           onResetSession={handleReset}
-          onToggleReasoning={() => void handleToggleReasoning()}
           state={state}
         />
 
@@ -275,7 +272,6 @@ export default function App() {
           messages={messages}
           onApproval={handleApproval}
           onSuggestion={(text) => void sendMessage(text)}
-          showReasoning={state?.prefs.show_reasoning ?? true}
         />
 
         <Composer
@@ -293,17 +289,18 @@ export default function App() {
         />
 
         <ToolDialog
-          onChange={handleToolsChange}
           onOpenChange={setToolsOpen}
+          onSavePolicy={(name, tools) => void handleSavePolicy(name, tools)}
+          onSelectPolicy={handlePolicyChange}
+          onSetGroup={(tools, value) =>
+            void handleSetToolsPolicy(
+              Object.fromEntries(tools.map((tool) => [tool, value]))
+            )
+          }
+          onSetTool={(tool, value) =>
+            void handleSetToolsPolicy({ [tool]: value })
+          }
           open={toolsOpen}
-          state={state}
-        />
-
-        <PolicyDialog
-          onOpenChange={setPolicyOpen}
-          onSave={(name, tools) => void handleSavePolicy(name, tools)}
-          onSelect={handlePolicyChange}
-          open={policyOpen}
           state={state}
         />
 
