@@ -23,10 +23,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::Router;
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use rmcp::ServerHandler;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
-use tokio::net::UnixListener;
+use tokio::net::{TcpListener, UnixListener};
 
 pub use core::daemon::{DaemonError, SocketOptions, bind_unix, bind_unix_with};
 
@@ -55,17 +59,78 @@ fn sibling_socket(read_socket: &Path, suffix: &str) -> PathBuf {
     read_socket.with_file_name(format!("{name}.{suffix}"))
 }
 
-/// 在 Unix 监听套接字上提供 `/mcp` 的 Streamable HTTP MCP 服务。
-pub async fn serve_unix<H>(listener: UnixListener, handler: H) -> Result<(), DaemonError>
+/// 构造 `/mcp` 的 Streamable HTTP MCP 路由；`auth` 非空时整条路由要求
+/// `Authorization: Bearer <凭据>`。
+///
+/// 宿主可以把返回的 `Router` 用 `.nest("/skill", ...)` 挂到自己的回环端口上
+/// （与 boxes、khala 的 `http_router` 同形），不必各开端口。
+pub fn mcp_router<H>(handler: H, auth: Option<Arc<core::config::EndpointToken>>) -> Router
 where
-    H: ServerHandler + Clone,
+    H: ServerHandler + Clone + Send + Sync + 'static,
 {
     let service = StreamableHttpService::new(
         move || Ok(handler.clone()),
         Arc::new(LocalSessionManager::default()),
         StreamableHttpServerConfig::default(),
     );
-    let app = Router::new().route_service(MCP_PATH, service);
+    let router = Router::new().route_service(MCP_PATH, service);
+    match auth {
+        Some(auth) => router.layer(middleware::from_fn_with_state(auth, guard_bearer)),
+        None => router,
+    }
+}
+
+/// 端点鉴权中间件：缺凭据或凭据不对都返回 401，不进入 MCP 会话。
+async fn guard_bearer(
+    State(token): State<Arc<core::config::EndpointToken>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if !authorized(request.headers(), &token) {
+        let mut response = (
+            StatusCode::UNAUTHORIZED,
+            "端点需要 Authorization: Bearer <凭据>",
+        )
+            .into_response();
+        response
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        return response;
+    }
+    next.run(request).await
+}
+
+/// 验 `Authorization: Bearer <token>`；与配置的凭据常量时间比较。
+fn authorized(headers: &HeaderMap, token: &core::config::EndpointToken) -> bool {
+    token.matches_authorization(
+        headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok()),
+    )
+}
+
+/// 在 TCP 监听上提供 `/mcp` 的 Streamable HTTP MCP 服务。
+///
+/// `auth` 给定时必须配 Bearer 凭据（宿主嵌入模式与跨进程回环接入都用它）。
+pub async fn serve_mcp_tcp<H>(
+    listener: TcpListener,
+    handler: H,
+    auth: Option<Arc<core::config::EndpointToken>>,
+) -> Result<(), DaemonError>
+where
+    H: ServerHandler + Clone + Send + Sync + 'static,
+{
+    axum::serve(listener, mcp_router(handler, auth).into_make_service())
+        .await
+        .map_err(DaemonError::from)
+}
+
+/// 在 Unix 监听套接字上提供 `/mcp` 的 Streamable HTTP MCP 服务。
+pub async fn serve_unix<H>(listener: UnixListener, handler: H) -> Result<(), DaemonError>
+where
+    H: ServerHandler + Clone,
+{
+    let app = mcp_router(handler, None);
     axum::serve(listener, app).await.map_err(DaemonError::from)
 }
 

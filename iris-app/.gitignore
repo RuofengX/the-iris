@@ -1,0 +1,2 @@
+# tsc -b 写出的增量构建缓存
+*.tsbuildinfo

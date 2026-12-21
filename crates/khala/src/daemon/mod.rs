@@ -69,7 +69,7 @@ pub fn write_socket_path(read_socket: &Path) -> PathBuf {
 ///
 /// `auth` 非空时整个端点要求 `Authorization: Bearer <凭据>`；未配置凭据的
 /// UDS 读端点与节点作用域端点传 `None`（节点端点靠套接字路径 token 定作用域）。
-fn mcp_router<H>(handler: H, auth: Option<Arc<EndpointToken>>) -> Router
+pub fn mcp_router<H>(handler: H, auth: Option<Arc<EndpointToken>>) -> Router
 where
     H: ServerHandler + Clone + Send + Sync + 'static,
 {

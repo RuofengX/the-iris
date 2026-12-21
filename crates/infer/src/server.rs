@@ -385,10 +385,45 @@ pub async fn build(config: &Config) -> Result<InferServer, InferError> {
     let auth = http_auth(config)?;
 
     let model_config = config.clone();
+    // 运行时 provider 槽：`/provider` 写它，模型工厂每次读它。
+    let runtime_provider: Arc<std::sync::RwLock<Option<crate::cards::RuntimeProvider>>> =
+        Arc::new(std::sync::RwLock::new(None));
+    let provider_key_file = config
+        .cards_db_path()
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(|parent| parent.join("provider.key"))
+        .unwrap_or_else(|| PathBuf::from("provider.key"));
+    let model_runtime = Arc::clone(&runtime_provider);
+    let model_key_file = provider_key_file.clone();
     let model: ModelFactory = Arc::new(move |reference: &str| {
-        model_config
-            .build_model(reference)
-            .map_err(|error| error.to_string())
+        // 有运行时配置时优先：模型名与 base_url 来自 `/provider`，密钥来自 provider.key。
+        let runtime = model_runtime
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        match runtime {
+            Some(provider) if !provider.model.trim().is_empty() => {
+                let mut resolved = model_config.provider.clone();
+                resolved.model = provider.model.clone();
+                if !provider.base_url.trim().is_empty() {
+                    resolved.base_url = Some(provider.base_url.clone());
+                }
+                if model_key_file.is_file() {
+                    resolved.api_key_file = Some(model_key_file.display().to_string());
+                }
+                let reference = if reference.trim().is_empty() {
+                    provider.model.clone()
+                } else {
+                    reference.to_string()
+                };
+                core::config::build_model(&resolved, &Default::default(), &reference)
+                    .map_err(|error| error.to_string())
+            }
+            _ => model_config
+                .build_model(reference)
+                .map_err(|error| error.to_string()),
+        }
     });
     let registry = Registry::open_with_tasks(
         RegistryOptions {
@@ -399,6 +434,8 @@ pub async fn build(config: &Config) -> Result<InferServer, InferError> {
             tools,
             model,
             shared,
+            provider_key_file,
+            runtime_provider,
         },
         config.tasks_db_path(),
     )
@@ -505,6 +542,7 @@ pub fn external_router(registry: Arc<Registry>, auth: Arc<ExternalAuth>) -> Rout
             "/cards/{id}",
             get(get_card).put(update_card).delete(delete_card),
         )
+        .route("/provider", get(get_provider).put(put_provider))
         .with_state(Arc::clone(&registry))
         .merge(agents_router(registry))
         .layer(middleware::from_fn_with_state(auth, guard))
@@ -676,6 +714,53 @@ async fn root_card(State(registry): State<Arc<Registry>>) -> Response {
     match registry.default_card().await {
         Some(card) => (StatusCode::OK, Json(card)).into_response(),
         None => (StatusCode::NOT_FOUND, "没有可用卡片").into_response(),
+    }
+}
+
+/// `GET /provider`：当前运行时模型配置（不回传密钥）。
+async fn get_provider(State(registry): State<Arc<Registry>>) -> Json<Value> {
+    let runtime = registry.runtime_provider();
+    let has_key = registry.has_provider_key();
+    match runtime {
+        Some(provider) => Json(json!({
+            "model": provider.model,
+            "base_url": provider.base_url,
+            "has_key": has_key,
+        })),
+        None => Json(json!({
+            "model": Value::Null,
+            "base_url": Value::Null,
+            "has_key": has_key,
+        })),
+    }
+}
+
+/// `PUT /provider`：写运行时模型配置；`api_key` 缺省或空串表示不改密钥。
+async fn put_provider(
+    State(registry): State<Arc<Registry>>,
+    Json(request): Json<Value>,
+) -> Response {
+    let model = request.get("model").and_then(Value::as_str).unwrap_or("");
+    let base_url = request.get("base_url").and_then(Value::as_str).unwrap_or("");
+    let api_key = request.get("api_key").and_then(Value::as_str);
+    let provider = crate::cards::RuntimeProvider {
+        model: model.to_string(),
+        base_url: base_url.to_string(),
+    };
+    match registry.set_runtime_provider(provider, api_key).await {
+        Ok(provider) => Json(json!({
+            "model": provider.model,
+            "base_url": provider.base_url,
+            "has_key": registry.has_provider_key(),
+        }))
+        .into_response(),
+        Err(error) => {
+            let status = match error {
+                CardError::Invalid(_) => StatusCode::BAD_REQUEST,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            (status, Json(json!({"error": error.to_string()}))).into_response()
+        }
     }
 }
 
@@ -969,6 +1054,8 @@ mod tests {
             tools: Vec::new(),
             model: Arc::new(move |_reference: &str| Ok(model.clone())),
             shared: Arc::clone(&shared),
+            provider_key_file: dir.cards_db_path().with_file_name("provider.key"),
+            runtime_provider: Arc::new(std::sync::RwLock::new(None)),
         })
         .await
         .expect("打开卡片注册表");

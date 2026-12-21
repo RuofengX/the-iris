@@ -35,6 +35,7 @@ use axum::Router;
 use rig_core::DynModel;
 use rig_core::operation::Completion;
 use rig_core::tool::DynamicTool;
+use serde::{Deserialize, Serialize};
 use rusqlite::{Connection, params};
 use thiserror::Error;
 use tokio::sync::RwLock;
@@ -85,6 +86,23 @@ pub struct RegistryOptions {
     pub model: ModelFactory,
     /// 各智能体共享的会话状态。
     pub shared: Arc<Shared>,
+    /// 运行时 provider 密钥文件路径（0600）；`/provider` 写入时用。
+    pub provider_key_file: PathBuf,
+    /// 与模型工厂共享的运行时 provider 槽；`/provider` 改它，下一次建模型读到新值。
+    pub runtime_provider: Arc<std::sync::RwLock<Option<RuntimeProvider>>>,
+}
+
+/// 运行时模型配置（`GET/PUT /provider`）：宿主在界面填的模型名、接口地址与密钥。
+///
+/// 与 `IRIS_INFER__PROVIDER*` 环境变量等价，只是可以在运行时改、不用重启；密钥
+/// 写进 `<数据目录>/provider.key`（0600），`cards.db` 的 `settings` 表只存模型名与
+/// 接口地址（不存密钥）。
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct RuntimeProvider {
+    /// 模型名（如 `deepseek-chat`）。
+    pub model: String,
+    /// 接口地址。
+    pub base_url: String,
 }
 
 /// 卡片注册表：内存里的当前卡片集与背后的 SQLite 卡片库。
@@ -98,6 +116,11 @@ pub struct Registry {
     /// 持久化任务记录的任务库。
     tasks: Arc<TaskDatabase>,
     agents: RwLock<HashMap<String, Arc<AgentEntry>>>,
+    /// 运行时 provider 配置（`/provider` 修改后立即生效，下次 `build_model` 用新值）。
+    /// 与模型工厂共享同一个 `Arc`，`/provider` 写入后下一次模型构造立刻读到新值。
+    runtime_provider: Arc<std::sync::RwLock<Option<RuntimeProvider>>>,
+    /// 运行时密钥文件路径（`<数据目录>/provider.key`）。
+    provider_key_file: PathBuf,
 }
 
 /// 一张可用卡片的运行期部件。
@@ -162,7 +185,10 @@ impl Registry {
             store: Mutex::new(conn),
             tasks,
             agents: RwLock::new(HashMap::new()),
+            runtime_provider: options.runtime_provider,
+            provider_key_file: options.provider_key_file,
         });
+        registry.load_runtime_provider()?;
 
         let mut agents = HashMap::new();
         for loaded in registry.load_all()? {
@@ -303,6 +329,89 @@ impl Registry {
         Ok(())
     }
 
+    /// 启动时把 `settings` 表里的运行时 provider 读回内存（没有就用环境变量配置）。
+    fn load_runtime_provider(&self) -> Result<(), CardError> {
+        let conn = self.lock_store()?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS settings (id TEXT PRIMARY KEY, value TEXT NOT NULL)",
+        )
+        .map_err(store_error)?;
+        let row: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE id = 'provider'",
+                [],
+                |row| row.get(0),
+            )
+            .ok();
+        if let Some(text) = row {
+            let provider: RuntimeProvider = serde_json::from_str(&text)
+                .map_err(|error| CardError::Store(format!("settings 里的 provider 解析失败: {error}")))?;
+            *self
+                .runtime_provider
+                .write()
+                .unwrap_or_else(|error| error.into_inner()) = Some(provider);
+        }
+        Ok(())
+    }
+
+    /// 当前运行时 provider（`GET /provider`）。
+    pub fn runtime_provider(&self) -> Option<RuntimeProvider> {
+        self.runtime_provider
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    /// 运行时密钥文件是否有内容（`GET /provider` 的 `has_key`）。
+    pub fn has_provider_key(&self) -> bool {
+        std::fs::read_to_string(&self.provider_key_file)
+            .map(|text| !text.trim().is_empty())
+            .unwrap_or(false)
+    }
+
+    /// 写运行时 provider：内存 → `settings` 表 → 密钥文件（0600）。
+    ///
+    /// 先写密钥文件再更新内存，密钥文件写失败时内存保持原样。
+    pub async fn set_runtime_provider(
+        &self,
+        provider: RuntimeProvider,
+        api_key: Option<&str>,
+    ) -> Result<RuntimeProvider, CardError> {
+        let model = provider.model.trim().to_string();
+        if model.is_empty() {
+            return Err(CardError::Invalid("模型名不能为空".to_string()));
+        }
+        let base_url = provider.base_url.trim().to_string();
+        if !base_url.is_empty() && !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
+            return Err(CardError::Invalid(
+                "接口地址必须以 http:// 或 https:// 开头".to_string(),
+            ));
+        }
+        if let Some(key) = api_key {
+            let key = key.trim();
+            if !key.is_empty() {
+                write_private_file(&self.provider_key_file, key)
+                    .map_err(|error| CardError::Store(format!("写密钥文件失败: {error}")))?;
+            }
+        }
+        let provider = RuntimeProvider { model, base_url };
+        let text = serde_json::to_string(&provider).map_err(|error| CardError::Store(error.to_string()))?;
+        {
+            let conn = self.lock_store()?;
+            conn.execute(
+                "INSERT INTO settings (id, value) VALUES ('provider', ?1) \
+                 ON CONFLICT(id) DO UPDATE SET value = excluded.value",
+                params![text],
+            )
+            .map_err(store_error)?;
+        }
+        *self
+            .runtime_provider
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = Some(provider.clone());
+        Ok(provider)
+    }
+
     fn load_all(&self) -> Result<Vec<LoadedCard>, CardError> {
         let conn = self.lock_store()?;
         let rows: Vec<(String, String, String)> = {
@@ -419,6 +528,21 @@ fn ensure_cards_schema(conn: &Connection) -> Result<(), CardError> {
 /// 生成一个卡片实例 id（SQLite 的随机 128 位十六进制）。
 fn generate_instance(conn: &Connection) -> Result<String, rusqlite::Error> {
     conn.query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))
+}
+
+/// 写一个 0600 的私有文件：父目录 0700，文件 0600（先写临时文件再改名，避免半截内容）。
+fn write_private_file(path: &Path, content: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, content)?;
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    std::fs::rename(&tmp, path)
 }
 
 fn check_spec(mut spec: InferAgent) -> Result<InferAgent, CardError> {
@@ -681,6 +805,8 @@ mod tests {
             tools: Vec::new(),
             model: Arc::new(|_| Err("测试不会建卡片".to_string())),
             shared,
+            provider_key_file: root.join("provider.key"),
+            runtime_provider: Arc::new(std::sync::RwLock::new(None)),
         })
         .await
         .expect("打开卡片注册表");
@@ -743,6 +869,8 @@ mod tests {
             tools: Vec::new(),
             model: Arc::new(move |_reference: &str| Ok(model.clone())),
             shared,
+            provider_key_file: root.join("provider.key"),
+            runtime_provider: Arc::new(std::sync::RwLock::new(None)),
         })
         .await
         .expect("打开卡片注册表");
@@ -829,6 +957,8 @@ mod tests {
                     tools: Vec::new(),
                     model: Arc::new(move |_reference: &str| Ok(model.clone())),
                     shared,
+                    provider_key_file: root.join("provider.key"),
+                    runtime_provider: Arc::new(std::sync::RwLock::new(None)),
                 })
                 .await
                 .expect("打开卡片注册表")

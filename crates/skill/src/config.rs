@@ -101,7 +101,7 @@ fn default_roots() -> Vec<Root> {
         Root {
             alias: "agents".into(),
             path: expand_home("~/.agents/skills"),
-            writable: true,
+            writable: false,
             include_hidden: false,
         },
         Root {

@@ -174,6 +174,8 @@ pub async fn open_registry(
         tools,
         model: factory,
         shared: Arc::clone(&shared),
+        provider_key_file: dir.join("provider.key"),
+        runtime_provider: Arc::new(std::sync::RwLock::new(None)),
     })
     .await
     .expect("打开卡片注册表失败");

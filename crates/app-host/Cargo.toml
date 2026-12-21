@@ -1,0 +1,37 @@
+[package]
+name = "iris-app-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "iris-app"
+path = "src/main.rs"
+
+[dependencies]
+core = { path = "../core" }
+infer = { path = "../infer" }
+khala = { path = "../khala" }
+boxes = { path = "../boxes" }
+skill = { path = "../skill" }
+axum.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tower.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+reqwest.workspace = true
+a2a-lf.workspace = true
+a2a-client-lf.workspace = true
+rmcp = { workspace = true, features = ["macros", "server", "transport-streamable-http-server"] }
+getrandom.workspace = true
+hex.workspace = true
+rustix = { workspace = true, features = ["process"] }
+landlock = "0.4"
+clap = { workspace = true, features = ["env"] }
+
+[dev-dependencies]
+rig-core = { workspace = true, features = ["test-utils"] }
+a2a-server-lf.workspace = true
