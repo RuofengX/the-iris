@@ -12,7 +12,7 @@
 回合、上下文窗口或 token 预算上限，只有取消。
 
 Windows 侧有平行的桌面端 `iris-app`，正在按 React 重构（旧 GPUI 实现已删除）；
-界面设计稿在 `design/` 的 OpenPencil 工作区。
+需求与终态见 [`docs/prd/iris-app.md`](../prd/iris-app.md)。
 
 ## 二、不变量（所有子系统都得满足）
 

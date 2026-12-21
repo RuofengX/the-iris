@@ -1,7 +1,7 @@
 # the-iris
 
 the-iris 项目的 Rust 工作区：以上下文为中心的 agent 基础件，分成七个 crate（六个服务/库 crate 加一个端到端测试 crate）。
-桌面端 `iris-app/` 正在重构（React，界面设计稿在 `design/` 的 OpenPencil 工作区里），现在只留一个空白目录。
+桌面端 `iris-app/` 正在按 React 重构（只有一个会话的极简前端，接入 infer / khala / boxes / skill），PRD 见 [`docs/prd/iris-app.md`](docs/prd/iris-app.md)。
 
 ## 工作区结构
 
@@ -14,8 +14,7 @@ crates/
   skill/   技能库 MCP 服务端：聚合常见 skills 目录，底层 SQLite 索引；读/写/dangerous 三端点按配置绑定
   boxes/   rootless Podman 沙盒 MCP 服务（原 toolbox）
   e2e/     跨服务端到端测试：起真实 UDS/TCP 服务，推理模型用 rig 脚本化 mock
-iris-app/  桌面端（重构中，暂为空白目录；旧 GPUI 实现已删除）
-design/   OpenPencil 设计工作区：界面设计稿与设计工具链（见 design/README.md）
+iris-app/  桌面端（React 前端；旧 GPUI 实现已删除，重构方向见 docs/prd/iris-app.md）
 ```
 
 - 各服务都依赖 `core`（公用配置解析、安全文件、MCP 客户端与模型构造）；提供本机 MCP
@@ -103,8 +102,7 @@ cargo run -p boxes --bin boxes -- serve
 
 ## 文档
 
-- [`design/README.md`](design/README.md)：桌面端设计工作区（OpenPencil 设计稿、渲染脚本与工具链）。
-- [`.agents/skills/open-pencil/SKILL.md`](.agents/skills/open-pencil/SKILL.md)：OpenPencil 设计工具技能（CLI、MCP 与设计 JSX）。
+- [`docs/prd/iris-app.md`](docs/prd/iris-app.md)：桌面端 PRD（单会话极简界面、工具与审批、上下文归档、配置与存储边界）。
 - [`docs/guide/infer.md`](docs/guide/infer.md)：infer 用户指南（路由与两个绑定、卡片 CRUD 与 `mcp`、会话与任务隔离、工具合并、boxes 注入、客户端接入、已知边界）。
 - [`docs/guide/khala.md`](docs/guide/khala.md)：khala 用户指南（配置、MCP 端点与工具、节点 A2A、存储恢复、示例）。
 - [`docs/guide/irish.md`](docs/guide/irish.md)：irish 用户指南（命令行参数、输入路由、AI 对话行为、`::` 本机 shell MCP、配置与登录 shell 集成）。

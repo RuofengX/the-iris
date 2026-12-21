@@ -38,8 +38,8 @@
 ## 其他约定
 
 - 工作区分 crate 在 `crates/`：`core`（公用抽象）、`infer`、`irish`、`khala`、`skill`、`boxes`、`e2e`；
-  irish 与 khala 互不依赖。桌面端在 `iris-app/`，按 React 重构（旧 GPUI 实现已删，目录暂空）；
-  界面设计稿在 `design/` 的 OpenPencil 工作区，相关技能是 `.agents/skills/open-pencil`。
+  irish 与 khala 互不依赖。桌面端在 `iris-app/`，按 React 重构（旧 GPUI 实现已删）；
+  需求与终态见 `docs/prd/iris-app.md`。
 - 中文注释与文档，禁用 emoji。
 - 一切接口异步（tokio）。
 - 上下文是对话的唯一状态来源，推理只读写它。
