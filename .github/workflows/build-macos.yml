@@ -11,7 +11,8 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-15
+    # Intel 池目前比 arm64 池空闲；通用二进制在哪个架构上编译都一样。
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
 
@@ -42,5 +43,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: Iris-macos-universal
-          path: target/release/bundle/dmg/*.dmg
+          path: |
+            target/universal-apple-darwin/release/bundle/dmg/*.dmg
+            crates/desktop/target/universal-apple-darwin/release/bundle/dmg/*.dmg
           if-no-files-found: error
