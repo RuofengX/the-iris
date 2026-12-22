@@ -34,7 +34,7 @@ jobs:
           npm run build --prefix iris-app
 
       - name: 安装 Tauri CLI
-        run: cargo install tauri-cli --version 2 --locked
+        run: cargo install tauri-cli --version '^2' --locked
 
       - name: 构建通用 DMG
         working-directory: crates/desktop
