@@ -176,7 +176,7 @@ export type ToolBodyProps = ComponentProps<"div">
 export const ToolBody = ({ className, ...props }: ToolBodyProps) => (
   <div
     className={cn(
-      "term-body px-3 pb-2.5 pl-[14px] font-mono text-[11.5px] leading-[1.66] text-[var(--term-fg)]",
+      "term-body px-3 pb-2.5 pl-[34px] font-mono text-[11.5px] leading-[1.66] text-[var(--term-fg)]",
       className
     )}
     {...props}

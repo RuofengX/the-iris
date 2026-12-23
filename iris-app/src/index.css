@@ -195,7 +195,7 @@
 
 
 .composer-shell [data-slot="input-group"] {
-  border-radius: 6px;
+  border-radius: 6px !important;
   background: var(--term-bg);
   border-color: var(--border);
   box-shadow: none;
@@ -206,8 +206,8 @@
   box-shadow: none;
 }
 .composer-shell [data-slot="input-group-addon"] {
-  padding-top: 6px;
-  padding-bottom: 8px;
+  padding-top: 6px !important;
+  padding-bottom: 6px !important;
 }
 .composer-shell button[type="submit"] {
   border-radius: 4px;
@@ -362,7 +362,7 @@ button[aria-label="关闭"] {
   justify-content: space-between;
 }
 .term-tool-card[data-compact="true"] .term-body {
-  padding-left: 10px !important;
+  padding-left: 29px !important;
 }
 .tool-tile-grid > * {
   will-change: transform;

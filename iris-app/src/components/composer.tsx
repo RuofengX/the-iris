@@ -41,7 +41,7 @@ export function Composer({ model, streaming, onSubmit, onStop }: ComposerProps) 
           <PromptInputFooter>
             <PromptInputTools>
               {model && (
-                <span className="rounded-none bg-muted/70 px-1.5 py-0.5 font-mono text-[10.5px] text-muted-foreground">
+                <span className="-ml-1.5 rounded-[4px] bg-muted/70 px-1.5 py-0.5 font-mono text-[10.5px] text-muted-foreground">
                   {model}
                 </span>
               )}

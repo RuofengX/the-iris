@@ -193,13 +193,13 @@ export function TopBar({
         {customControls && (
           <div className="ml-1 flex items-center gap-1 border-l border-border/70 pl-2">
             <WindowButton label="最小化" onClick={minimizeWindow}>
-              <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.3"><path d="M2 6h8" /></svg>
+              <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.5"><path d="M2 6h8" /></svg>
             </WindowButton>
             <WindowButton label="最大化" onClick={toggleMaximizeWindow}>
-              <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.2"><rect x="2.5" y="2.5" width="7" height="7" /></svg>
+              <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.5"><rect x="2.5" y="2.5" width="7" height="7" /></svg>
             </WindowButton>
             <WindowButton danger label="关闭" onClick={closeWindow}>
-              <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.3"><path d="m3 3 6 6M9 3 3 9" /></svg>
+              <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.5"><path d="m3 3 6 6M9 3 3 9" /></svg>
             </WindowButton>
           </div>
         )}
