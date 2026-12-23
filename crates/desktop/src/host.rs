@@ -76,10 +76,12 @@ where
     };
 
     // ---- infer：对外 HTTP 路由（/cards、/provider、/agents/*），嵌在 /infer 前缀下 ----
-    let mut infer_cfg = infer::config::Config::default();
-    infer_cfg.db = dir.join("infer/infer.db").display().to_string();
-    infer_cfg.cards_db = dir.join("infer/cards.db").display().to_string();
-    infer_cfg.socket = dir.join("infer/infer.sock").display().to_string();
+    let mut infer_cfg = infer::config::Config {
+        db: dir.join("infer/infer.db").display().to_string(),
+        cards_db: dir.join("infer/cards.db").display().to_string(),
+        socket: dir.join("infer/infer.sock").display().to_string(),
+        ..Default::default()
+    };
     infer_cfg.http.listen = String::new();
     // 卡片里的地址指向宿主的前缀，客户端才能连到我们这里。
     infer_cfg.http.public_url = format!("{base_url}/infer");
@@ -96,10 +98,12 @@ where
     eprintln!("infer 已装配（/infer 前缀）");
 
     // ---- khala：读/写 MCP 路由（/khala/mcp、/khala/write/mcp） ----
-    let mut khala_cfg = khala::config::KhalaConfig::default();
-    khala_cfg.socket = dir.join("khala/khala.sock").display().to_string();
-    khala_cfg.db_dir = dir.join("khala/db").display().to_string();
-    khala_cfg.node_socket_dir = dir.join("khala/node-sockets").display().to_string();
+    let mut khala_cfg = khala::config::KhalaConfig {
+        socket: dir.join("khala/khala.sock").display().to_string(),
+        db_dir: dir.join("khala/db").display().to_string(),
+        node_socket_dir: dir.join("khala/node-sockets").display().to_string(),
+        ..Default::default()
+    };
     khala_cfg.a2a.socket = infer_cfg.socket.clone();
     let khala_app = Arc::new(khala::daemon::App::from_config(khala_cfg).await?);
     let khala_router = {
@@ -108,7 +112,9 @@ where
         let write =
             khala::daemon::Handler::new(Arc::clone(&khala_app), khala::daemon::Surface::Write);
         let read_auth = Arc::new(core::config::EndpointToken::from_token(&tokens.khala_read)?);
-        let write_auth = Arc::new(core::config::EndpointToken::from_token(&tokens.khala_write)?);
+        let write_auth = Arc::new(core::config::EndpointToken::from_token(
+            &tokens.khala_write,
+        )?);
         // khala 的 mcp_router 内部路径就是 `/mcp`：读端点直接 merge（→ /khala/mcp），
         // 写端点 nest 到 `/write`（→ /khala/write/mcp）。
         Router::new()
@@ -117,10 +123,12 @@ where
     };
 
     // ---- skill：MCP 路由（/skill/mcp），默认只读扫描本机常见技能目录 ----
-    let mut skill_cfg = skill::Config::default();
-    skill_cfg.db = dir.join("skill/index.db");
-    skill_cfg.read_only = false;
-    skill_cfg.dangerous = true;
+    let skill_cfg = skill::Config {
+        db: dir.join("skill/index.db"),
+        read_only: false,
+        dangerous: true,
+        ..Default::default()
+    };
     let skill_library = Arc::new(skill::Library::open(skill_cfg).await?);
     let summary = skill_library.scan_all().await?;
     eprintln!("skill：已索引 {} 个技能", summary.skill_count);
@@ -134,16 +142,21 @@ where
     let skill_router = skill::daemon::mcp_router(skill_handler, skill_auth);
 
     // ---- boxes：租户 MCP + 沙箱管理路由（/boxes/tenants/<t>/mcp、/boxes/sandboxes*） ----
-    let mut boxes_cfg = boxes::config::Config::default();
-    boxes_cfg.workspace_root = dir.join("boxes/workspaces").display().to_string();
-    boxes_cfg.image = std::env::var("IRIS_APP__SANDBOX_IMAGE")
-        .unwrap_or_else(|_| "docker.io/library/debian:12-slim".to_string());
+    let mut boxes_cfg = boxes::config::Config {
+        workspace_root: dir.join("boxes/workspaces").display().to_string(),
+        image: std::env::var("IRIS_APP__SANDBOX_IMAGE")
+            .unwrap_or_else(|_| "docker.io/library/debian:12-slim".to_string()),
+        ..Default::default()
+    };
     // 引擎接线：环境变量显式给了就照用；否则套接字在就用套接字，不在就调 `podman` 命令行。
     let explicit_engine = std::env::var("IRIS_BOXES__ENGINE_ENDPOINT").is_ok()
         || std::env::var("IRIS_BOXES__ENGINE_CLI").is_ok()
         || std::env::var("IRIS_APP__SANDBOX_ENGINE").is_ok();
     if let Ok(value) = std::env::var("IRIS_APP__SANDBOX_ENGINE") {
-        if value.starts_with("unix://") || value.starts_with("npipe://") || value.starts_with("ssh://") {
+        if value.starts_with("unix://")
+            || value.starts_with("npipe://")
+            || value.starts_with("ssh://")
+        {
             boxes_cfg.engine_endpoint = value;
         } else {
             boxes_cfg.engine_cli = value;
@@ -192,13 +205,11 @@ where
         Ok(_) => {}
         Err(error) => eprintln!("boxes：准备 default 沙箱失败：{error}"),
     }
-    let reaper = boxes::daemon::spawn_reaper(
-        Arc::clone(&boxes_service),
-        boxes_cfg.reaper_interval(),
-    );
+    let reaper =
+        boxes::daemon::spawn_reaper(Arc::clone(&boxes_service), boxes_cfg.reaper_interval());
     let boxes_tenants = boxes::daemon::HttpTenants::new(Vec::<String>::new(), true);
-    let boxes_token = boxes::daemon::HttpToken::memory(tokens.boxes.clone())
-        .map_err(std::io::Error::other)?;
+    let boxes_token =
+        boxes::daemon::HttpToken::memory(tokens.boxes.clone()).map_err(std::io::Error::other)?;
     let boxes_router = boxes::daemon::http_router(
         boxes::daemon::DaemonBackend::local(Arc::clone(&boxes_service)),
         boxes_tenants,
@@ -286,7 +297,11 @@ fn format_box_endpoint(endpoint: &boxes::backend::EngineEndpoint) -> String {
 /// 启动时从各上游 MCP 列表工具，装进 `state.upstream_defs`。
 async fn refresh_upstream(state: &Arc<HostState>, base_url: &str, tokens: &Tokens) {
     let servers: Vec<(&str, String, String)> = vec![
-        ("skill", format!("{base_url}/skill/mcp"), tokens.skill.clone()),
+        (
+            "skill",
+            format!("{base_url}/skill/mcp"),
+            tokens.skill.clone(),
+        ),
         (
             "khala-read",
             format!("{base_url}/khala/mcp"),

@@ -1,4 +1,4 @@
-//! iris-desktop：iris-app 的桌面壳。
+//! iris-app：iris-app 的桌面壳。
 //!
 //! 宿主（infer / khala / boxes / skill + `/api/*`）在同一个进程的 tokio 运行时
 //! 里起在回环随机端口，Tauri 窗口直接打开这个地址。没有任何 Tauri 命令或
@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use tauri::{RunEvent, WebviewUrl, WebviewWindowBuilder};
 
-use iris_app_host::host::{HostOptions, RunningHost};
+use iris_app::host::{HostOptions, RunningHost};
 
 /// 桌面壳的启动参数（环境变量覆盖，便于调试）。
 struct DesktopOptions {
@@ -44,7 +44,7 @@ fn default_dist() -> std::path::PathBuf {
         for candidate in [
             dir.join("dist"),
             dir.join("../lib/Iris/dist"),
-            dir.join("../lib/iris-desktop/dist"),
+            dir.join("../lib/iris-app/dist"),
             dir.join("../share/Iris/dist"),
         ] {
             if candidate.join("index.html").is_file() {
@@ -92,7 +92,7 @@ fn main() {
     let host = runtime.spawn(async move {
         let mut result = Ok(());
         let ready_slot = Arc::clone(&slot);
-        let outcome = iris_app_host::host::run(
+        let outcome = iris_app::host::run(
             HostOptions {
                 listen: options.listen,
                 dist: options.dist,
@@ -107,7 +107,7 @@ fn main() {
         )
         .await;
         if let Err(error) = outcome {
-            eprintln!("iris-desktop：宿主启动失败：{error}");
+            eprintln!("iris-app：宿主启动失败：{error}");
             result = Err(error.to_string());
         }
         result
@@ -117,7 +117,7 @@ fn main() {
     let base_url = wait_for_base_url(&base_url_slot);
 
     let Some(base_url) = base_url else {
-        eprintln!("iris-desktop：等不到宿主地址，退出");
+        eprintln!("iris-app：等不到宿主地址，退出");
         shutdown.cancel();
         std::process::exit(1);
     };
@@ -153,7 +153,7 @@ fn main() {
 
     // 窗口关了：停掉宿主，等后台任务收尾。
     shutdown.cancel();
-    let _ = runtime.block_on(async {
+    runtime.block_on(async {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(10), host).await;
     });
 }

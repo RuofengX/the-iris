@@ -10,11 +10,18 @@ use serde::{Deserialize, Serialize};
 
 /// 工具调用的界面状态（与前端 `ToolState` 对齐）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum ToolState {
+    #[serde(alias = "InputAvailable")]
     InputAvailable,
+    #[serde(alias = "ApprovalRequested")]
     ApprovalRequested,
+    #[serde(alias = "OutputAvailable")]
     OutputAvailable,
+    #[serde(alias = "OutputError")]
     OutputError,
+    #[serde(alias = "OutputDenied")]
+    OutputDenied,
 }
 
 impl ToolState {
@@ -24,6 +31,7 @@ impl ToolState {
             Self::ApprovalRequested => "approval-requested",
             Self::OutputAvailable => "output-available",
             Self::OutputError => "output-error",
+            Self::OutputDenied => "output-denied",
         }
     }
 }
@@ -169,12 +177,30 @@ impl PendingApprovals {
 
     /// 清空（取消时把所有等待方按拒绝唤醒）。
     pub fn deny_all(&self) {
-        let mut map = self
-            .inner
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut map = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         for (_, entry) in std::mem::take(&mut *map) {
             let _ = entry.sender.send("deny".to_string());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ToolState;
+
+    #[test]
+    fn tool_state_serializes_kebab_case_and_reads_legacy_pascal_case() {
+        assert_eq!(
+            serde_json::to_string(&ToolState::InputAvailable).unwrap(),
+            "\"input-available\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ToolState::OutputDenied).unwrap(),
+            "\"output-denied\""
+        );
+        for raw in ["\"input-available\"", "\"InputAvailable\""] {
+            let parsed: ToolState = serde_json::from_str(raw).unwrap();
+            assert_eq!(parsed, ToolState::InputAvailable);
         }
     }
 }

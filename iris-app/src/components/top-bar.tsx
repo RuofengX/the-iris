@@ -3,12 +3,11 @@
 
 import {
   ArchiveIcon,
-  BlocksIcon,
-  MinusIcon,
+  Grid2X2Icon,
+  MoonIcon,
+  SunIcon,
   SlidersHorizontalIcon,
-  SquareIcon,
   Trash2Icon,
-  XIcon,
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import {
@@ -25,12 +24,15 @@ import {
   startWindowDrag,
   toggleMaximizeWindow,
 } from "@/lib/desktop"
-import { countOpen } from "@/lib/policy"
+import { toggleThemeMode } from "@/lib/theme"
 import { cn } from "@/lib/utils"
+import { useEffect, useState } from "react"
 import type { AppState } from "@/lib/types"
 
 export type TopBarProps = {
   state: AppState | null
+  streaming?: boolean
+  hasMessages?: boolean
   onOpenTools: () => void
   onOpenSettings: () => void
   onResetSession: () => void
@@ -39,7 +41,7 @@ export type TopBarProps = {
 
 type Status = { label: string; dot: string; title?: string }
 
-function statusOf(state: AppState | null): Status {
+function statusOf(state: AppState | null, streaming: boolean): Status {
   if (!state) {
     return { label: "连接中", dot: "bg-muted-foreground" }
   }
@@ -53,28 +55,33 @@ function statusOf(state: AppState | null): Status {
   if (!state.configured) {
     return { label: "模型未配置", dot: "bg-amber-500" }
   }
-  return { label: "运行中", dot: "bg-emerald-500" }
+  if (streaming) {
+    return { label: "执行中", dot: "bg-[var(--glow-a,#6ec6ff)]", title: "模型正在处理当前回合" }
+  }
+  return { label: "就绪", dot: "bg-emerald-500", title: "已连接，可发送消息" }
 }
 
 type IconActionProps = {
   label: string
   onClick: () => void
   danger?: boolean
+  disabled?: boolean
   children: React.ReactNode
 }
 
-function IconAction({ label, onClick, danger, children }: IconActionProps) {
+function IconAction({ label, onClick, danger, disabled, children }: IconActionProps) {
   return (
     <Tooltip>
       <TooltipTrigger asChild>
         <Button
           aria-label={label}
+          disabled={disabled}
           className={cn(
-            "size-8 text-muted-foreground hover:text-foreground",
+            "top-icon-btn size-[26px] border border-transparent p-0 text-muted-foreground hover:border-border hover:bg-muted/60 hover:text-foreground",
             danger && "hover:text-destructive"
           )}
           onClick={onClick}
-          size="icon"
+          size="icon-xs"
           type="button"
           variant="ghost"
         >
@@ -88,14 +95,25 @@ function IconAction({ label, onClick, danger, children }: IconActionProps) {
 
 export function TopBar({
   state,
+  streaming = false,
+  hasMessages = false,
   onOpenTools,
   onOpenSettings,
   onResetSession,
   onArchive,
 }: TopBarProps) {
-  const status = statusOf(state)
-  const totalTools = state ? state.tools.length : 0
-  const liveTools = state ? countOpen(state, state.tools) : 0
+  const status = statusOf(state, streaming)
+  const [dark, setDark] = useState(() =>
+    typeof document !== "undefined" && document.documentElement.classList.contains("dark")
+  )
+  useEffect(() => {
+    const root = document.documentElement
+    const sync = () => setDark(root.classList.contains("dark"))
+    sync()
+    const obs = new MutationObserver(sync)
+    obs.observe(root, { attributes: true, attributeFilter: ["class"] })
+    return () => obs.disconnect()
+  }, [])
 
   const desktop = inDesktop()
   const customControls = drawsWindowControls()
@@ -104,10 +122,7 @@ export function TopBar({
 
   return (
     <header
-      className={cn(
-        "flex h-14 shrink-0 items-center justify-between gap-3 border-b pr-1 select-none",
-        macLeftPadding ? "pl-[76px]" : "pl-4"
-      )}
+      className="relative z-20 h-11 shrink-0 border-b bg-background select-none"
       // 桌面壳没有原生标题栏：顶栏空白处按下即拖窗口。
       onMouseDown={(event) => {
         if (desktop && event.button === 0 && event.target === event.currentTarget) {
@@ -115,6 +130,10 @@ export function TopBar({
         }
       }}
     >
+      <div
+        className={cn("app-column-inner flex h-full items-center justify-between gap-3", macLeftPadding && "!pl-[76px]")}
+        
+      >
       <div
         className="flex min-w-0 items-center gap-2.5"
         onMouseDown={(event) => {
@@ -128,7 +147,7 @@ export function TopBar({
           className="flex items-center gap-1.5 text-muted-foreground text-xs"
           title={status.title}
         >
-          <span className={cn("size-2 rounded-full", status.dot)} />
+          <span className={cn("size-[7px] shrink-0", status.dot)} />
           {status.label}
         </span>
       </div>
@@ -145,15 +164,25 @@ export function TopBar({
 
         <div className="flex items-center gap-1">
           <IconAction
-            label={`工具与策略（${liveTools}/${totalTools} 个不是「关」· 策略集 ${state?.policy.active ?? "未选"}）`}
+            label={dark ? "切换到浅色模式" : "切换到深色模式"}
+            onClick={() => toggleThemeMode()}
+          >
+            {dark ? <SunIcon /> : <MoonIcon />}
+          </IconAction>
+          <IconAction
+            label={`工具与策略（当前策略集：${state?.policy.active ?? "未选择"}）`}
             onClick={onOpenTools}
           >
-            <BlocksIcon />
+            <Grid2X2Icon />
           </IconAction>
           <IconAction label="模型配置" onClick={onOpenSettings}>
             <SlidersHorizontalIcon />
           </IconAction>
-          <IconAction label="归档当前话题" onClick={onArchive}>
+          <IconAction
+            label={streaming ? "正在执行中，回合结束后才能归档" : hasMessages ? "归档当前话题" : "当前会话为空，暂无可归档内容"}
+            onClick={onArchive}
+            disabled={!hasMessages || streaming}
+          >
             <ArchiveIcon />
           </IconAction>
           <IconAction label="清空会话" onClick={onResetSession} danger>
@@ -162,18 +191,19 @@ export function TopBar({
         </div>
 
         {customControls && (
-          <div className="ml-1 flex items-center">
+          <div className="ml-1 flex items-center gap-1 border-l border-border/70 pl-2">
             <WindowButton label="最小化" onClick={minimizeWindow}>
-              <MinusIcon className="size-4" />
+              <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.3"><path d="M2 6h8" /></svg>
             </WindowButton>
             <WindowButton label="最大化" onClick={toggleMaximizeWindow}>
-              <SquareIcon className="size-3.5" />
+              <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.2"><rect x="2.5" y="2.5" width="7" height="7" /></svg>
             </WindowButton>
             <WindowButton danger label="关闭" onClick={closeWindow}>
-              <XIcon className="size-4" />
+              <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.3"><path d="m3 3 6 6M9 3 3 9" /></svg>
             </WindowButton>
           </div>
         )}
+      </div>
       </div>
     </header>
   )
@@ -195,7 +225,7 @@ function WindowButton({
     <button
       aria-label={label}
       className={cn(
-        "flex h-8 w-10 cursor-pointer items-center justify-center text-muted-foreground transition-colors hover:bg-accent hover:text-foreground",
+        "flex size-[26px] cursor-pointer items-center justify-center rounded-[4px] border border-transparent text-muted-foreground transition-colors hover:border-border hover:bg-muted/60 hover:text-foreground",
         danger && "hover:bg-destructive hover:text-destructive-foreground"
       )}
       onClick={onClick}

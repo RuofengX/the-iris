@@ -64,17 +64,20 @@ export function applyToolEvent(
     return [...parts, part]
   }
 
+  const normalizedEvent = event.state === "output-error" && event.errorText === "用户拒绝"
+    ? { ...event, state: "output-denied" as const, errorText: "已拒绝" }
+    : event
   const current = parts[index] as ToolPart
   const updated: ToolPart = {
     ...current,
-    name: event.name ?? current.name,
-    input: event.input !== undefined ? event.input : current.input,
-    state: event.state,
-    output: event.output !== undefined ? event.output : current.output,
+    name: normalizedEvent.name ?? current.name,
+    input: normalizedEvent.input !== undefined ? normalizedEvent.input : current.input,
+    state: normalizedEvent.state,
+    output: normalizedEvent.output !== undefined ? normalizedEvent.output : current.output,
     errorText:
-      event.errorText !== undefined ? event.errorText : current.errorText,
-    approval: event.approval
-      ? { ...current.approval, ...event.approval }
+      normalizedEvent.errorText !== undefined ? normalizedEvent.errorText : current.errorText,
+    approval: normalizedEvent.approval
+      ? { ...current.approval, ...normalizedEvent.approval }
       : current.approval,
   }
   return [...parts.slice(0, index), updated, ...parts.slice(index + 1)]
@@ -136,18 +139,22 @@ export function setApprovalDecision(
     return parts
   }
   const current = parts[index] as ToolPart
-  const updated: ToolPart = {
-    ...current,
-    approval: { id: approvalId, decision },
-  }
+  // 本地立即切到对应执行/拒绝态（不等下一帧闪烁），后端随后补发的 input-available / output-denied 会再对齐。
+  const updated: ToolPart =
+    decision === "deny"
+      ? { ...current, state: "output-denied", errorText: "已拒绝", approval: { id: approvalId, decision } }
+      : { ...current, state: "input-available", approval: { id: approvalId, decision } }
   return [...parts.slice(0, index), updated, ...parts.slice(index + 1)]
 }
 
 const TOOL_STATES: ToolState[] = [
+  "input-streaming",
   "input-available",
   "approval-requested",
+  "approval-responded",
   "output-available",
   "output-error",
+  "output-denied",
 ]
 
 function isApproval(value: unknown): value is Approval {
@@ -216,4 +223,33 @@ export function applyChatEvent(
   }
 
   return message
+}
+
+
+/** 流结束或被中止时，对尚未收尾的工具做诚实收尾：绝不把没收到的输出伪造成 output-available。 */
+export function settleStreamingParts(parts: MessagePart[], aborted: boolean): MessagePart[] {
+  return parts.map((part) => {
+    if (part.type !== "tool") return part
+    if (isRunningPart(part) || part.state === "approval-requested") {
+      return {
+        ...part,
+        state: "output-error",
+        errorText: aborted ? "已取消" : "已中断",
+      }
+    }
+    return part
+  })
+}
+
+function isRunningPart(part: ToolPart): boolean {
+  return part.state === "input-available" || part.state === "input-streaming"
+}
+
+/** 页面重新加载时恢复会话快照：上一页的 SSE 已断开，不可能再有工具结果回来，未完结工具一律静态收为已中断。 */
+export function normalizeRestoredMessages(messages: UiMessage[]): UiMessage[] {
+  return messages.map((message) => ({
+    ...message,
+    streaming: false,
+    parts: settleStreamingParts(message.parts, false),
+  }))
 }

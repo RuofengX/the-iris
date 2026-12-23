@@ -13,6 +13,9 @@ use crate::policy::PolicyConfig;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    /// 配置文件结构版本（当前 2：内置策略补入上游写工具默认审查项）。
+    #[serde(default = "legacy_version")]
+    pub version: u32,
     /// 策略配置：工具的三元状态（开 / 审查 / 关）也在 `policy` 里。
     pub policy: PolicyConfig,
     /// 本机层工作目录的根（默认 `<数据目录>/workspace/`）。
@@ -24,6 +27,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            version: CONFIG_VERSION,
             policy: PolicyConfig::default(),
             workspace_root: String::new(),
             archive_threshold: 80,
@@ -52,10 +56,24 @@ pub fn data_dir() -> PathBuf {
 }
 
 /// 读 `config.json`；不存在或坏文件时退回默认值（并写回一份正常的）。
+const CONFIG_VERSION: u32 = 2;
+
+fn legacy_version() -> u32 {
+    0
+}
+
 pub fn load(dir: &Path) -> AppConfig {
     let path = dir.join("config.json");
     match std::fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
+        Ok(text) => {
+            let mut parsed: AppConfig = serde_json::from_str(&text).unwrap_or_default();
+            if parsed.version < CONFIG_VERSION {
+                parsed.policy.upgrade_builtin_entries();
+                parsed.version = CONFIG_VERSION;
+                let _ = save(dir, &parsed);
+            }
+            parsed
+        }
         Err(_) => AppConfig::default(),
     }
 }
@@ -69,4 +87,20 @@ pub fn save(dir: &Path, config: &AppConfig) -> std::io::Result<()> {
         .map_err(|error| std::io::Error::other(error.to_string()))?;
     std::fs::write(&tmp, text)?;
     std::fs::rename(&tmp, &path)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn legacy_config_migrates_without_overwriting_explicit_choices() {
+        let dir = std::env::temp_dir().join(format!("iris-cfg-mig-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), r#"{"policy":{"active":"standard","sets":{"standard":{"*":"allow","skill_write":"allow"}}},"archive_threshold":70}"#).unwrap();
+        let cfg = super::load(&dir);
+        assert_eq!((cfg.version, cfg.archive_threshold), (2, 70));
+        assert_eq!(cfg.policy.value_for("skill_write"), crate::policy::PolicyValue::Allow);
+        assert_eq!(cfg.policy.value_for("skill_delete"), crate::policy::PolicyValue::Ask);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

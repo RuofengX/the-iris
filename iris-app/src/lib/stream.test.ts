@@ -1,0 +1,59 @@
+import assert from "node:assert/strict"
+import test from "node:test"
+import {
+  applyToolEvent,
+  normalizeRestoredMessages,
+  setApprovalDecision,
+  settleStreamingParts,
+} from "./stream.ts"
+import type { MessagePart, ToolPart, UiMessage } from "./types.ts"
+
+function tool(id: string, state: ToolPart["state"], extra: Partial<ToolPart> = {}): ToolPart {
+  return { type: "tool", id, name: "local_shell", input: { command: "ls" }, state, ...extra }
+}
+
+test("重载恢复：未完成与待审批工具一律收为静态已中断，不发光也不伪造成功", () => {
+  const msgs: UiMessage[] = [{
+    id: "m1",
+    role: "assistant",
+    streaming: true,
+    parts: [
+      tool("t1", "input-available"),
+      tool("t2", "approval-requested", { approval: { id: "a1" } }),
+      tool("t3", "output-available", { output: "ok" }),
+    ],
+  }]
+  const out = normalizeRestoredMessages(msgs)
+  assert.equal(out[0].streaming, false)
+  const p = out[0].parts as ToolPart[]
+  assert.equal(p[0].state, "output-error")
+  assert.equal(p[0].errorText, "已中断")
+  assert.equal(p[1].state, "output-error")
+  assert.equal(p[2].state, "output-available")
+})
+
+test("流提前结束与取消：区分已中断与已取消，拒绝残留运行态", () => {
+  const parts: MessagePart[] = [tool("t1", "input-streaming")]
+  const ended = settleStreamingParts(parts, false) as ToolPart[]
+  const aborted = settleStreamingParts(parts, true) as ToolPart[]
+  assert.equal(ended[0].errorText, "已中断")
+  assert.equal(aborted[0].errorText, "已取消")
+  assert.notEqual(ended[0].state, "output-available")
+})
+
+test("审批决定：允许立即转执行态、拒绝转 output-denied，后续后端 tool 事件继续对齐", () => {
+  const parts: MessagePart[] = [tool("t1", "approval-requested", { approval: { id: "a1" } })]
+  const allow = setApprovalDecision(parts, "a1", "once") as ToolPart[]
+  assert.equal(allow[0].state, "input-available")
+  assert.equal(allow[0].approval?.decision, "once")
+
+  const deny = setApprovalDecision(parts, "a1", "deny") as ToolPart[]
+  assert.equal(deny[0].state, "output-denied")
+  assert.equal(deny[0].errorText, "已拒绝")
+
+  const afterBackend = applyToolEvent(deny, { id: "t1", state: "output-denied", errorText: "用户拒绝" }) as ToolPart[]
+  assert.equal(afterBackend[0].state, "output-denied")
+  const legacy = applyToolEvent([tool("t1", "input-available")], { id: "t1", state: "output-error", errorText: "用户拒绝" }) as ToolPart[]
+  assert.equal(legacy[0].state, "output-denied")
+  assert.equal(legacy[0].errorText, "已拒绝")
+})

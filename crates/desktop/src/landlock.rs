@@ -38,7 +38,11 @@ pub fn restrict(write_roots: &[&Path]) -> Result<(), String> {
         }
     }
     // `/dev/null` 之类设备总是放行写（否则 shell 重定向与 bash 启动脚本会报错）。
-    for dev in [Path::new("/dev/null"), Path::new("/dev/zero"), Path::new("/dev/tty")] {
+    for dev in [
+        Path::new("/dev/null"),
+        Path::new("/dev/zero"),
+        Path::new("/dev/tty"),
+    ] {
         if dev.exists() {
             created = created
                 .add_rules(path_beneath_rules([dev], AccessFs::from_all(abi)))

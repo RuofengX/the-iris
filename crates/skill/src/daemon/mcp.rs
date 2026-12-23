@@ -281,7 +281,7 @@ impl SkillHandler {
 
     #[tool(
         name = "skill_create",
-        description = "在可写根（默认 ~/.agents/skills）创建新技能目录与 SKILL.md。\n需要 name 与 description；body 为 Markdown 正文；其余顶层参数或 frontmatter 对象作为额外 frontmatter 字段保留。name 必须符合规范（小写字母/数字/连字符，1-64 字符）。"
+        description = "在可写根（需通过 roots 显式配置 writable=true，默认全部只读）创建新技能目录与 SKILL.md。\n需要 name 与 description；body 为 Markdown 正文；其余顶层参数或 frontmatter 对象作为额外 frontmatter 字段保留。name 必须符合规范（小写字母/数字/连字符，1-64 字符）。"
     )]
     async fn skill_create(
         &self,

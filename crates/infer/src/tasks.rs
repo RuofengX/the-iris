@@ -418,6 +418,80 @@ impl TaskDatabase {
         Ok(())
     }
 
+    /// 启动时把当前卡片实例名下仍处于非终态（如 working）的任务统一标记为失败：
+    /// 这些任务属于已崩溃/退出的旧进程，不可能再收到结果，若不清掉会永久显示 working。
+    /// 保留 principal/depth 供后续 `restore_shared` 恢复归属鉴权，并纳入终态数量上限回收。
+    /// 返回本次收尾的任务数。
+    pub(crate) fn fail_interrupted(
+        &self,
+        live: &HashMap<String, String>,
+        terminal_task_limit: Option<usize>,
+    ) -> Result<usize, A2AError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(db_error)?;
+        let rows: Vec<(String, String, String, String)> = {
+            let mut statement = tx
+                .prepare(
+                    "SELECT id, agent_id, card_instance, task FROM tasks                      WHERE terminal_seq IS NULL",
+                )
+                .map_err(db_error)?;
+            let mapped = statement
+                .query_map([], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })
+                .map_err(db_error)?;
+            let mut out = Vec::new();
+            for item in mapped {
+                out.push(item.map_err(db_error)?);
+            }
+            out
+        };
+
+        let mut touched_pairs: Vec<(String, String)> = Vec::new();
+        let mut failed_count = 0usize;
+        for (id, agent_id, card_instance, raw_task) in rows {
+            if !live
+                .get(&agent_id)
+                .is_some_and(|current| current == &card_instance)
+            {
+                continue;
+            }
+            let mut task: Task = serde_json::from_str(&raw_task).map_err(deserialize_error)?;
+            if task.status.state.is_terminal() {
+                continue;
+            }
+            task.status.state = TaskState::Failed;
+            task.status.message = Some(a2a::Message::new(
+                a2a::Role::Agent,
+                vec![a2a::Part::text("进程重启，任务中断")],
+            ));
+            let text = serde_json::to_string(&task).map_err(serialize_error)?;
+            let view = View {
+                agent_id: &agent_id,
+                card_instance: &card_instance,
+            };
+            let seq = next_terminal_seq(&tx, &view)?;
+            tx.execute(
+                "UPDATE tasks SET task = ?1, version = version + 1, terminal_seq = ?2                  WHERE agent_id = ?3 AND card_instance = ?4 AND id = ?5 AND terminal_seq IS NULL",
+                params![text, seq, agent_id, card_instance, id],
+            )
+            .map_err(db_error)?;
+            if !touched_pairs.contains(&(agent_id.clone(), card_instance.clone())) {
+                touched_pairs.push((agent_id, card_instance));
+            }
+            failed_count += 1;
+        }
+        for (agent_id, card_instance) in &touched_pairs {
+            let view = View {
+                agent_id: agent_id.as_str(),
+                card_instance: card_instance.as_str(),
+            };
+            purge_terminal(&tx, &view, terminal_task_limit).map_err(db_error)?;
+        }
+        tx.commit().map_err(db_error)?;
+        Ok(failed_count)
+    }
+
     /// 把库里当前卡片实例名下的任务归属与谱系恢复到 `Shared`。
     pub(crate) fn restore_shared(
         &self,
@@ -1139,6 +1213,39 @@ mod tests {
             file_mode, 0o600,
             "新建任务库文件应 0600，实际 {file_mode:o}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn 重启后未完结任务被标记失败且保留归属并幂等() {
+        let dir = temp_dir("interrupt-recovery");
+        let path = dir.join("tasks.db");
+        let live = HashMap::from([("agent-a".to_string(), "inst-1".to_string())]);
+        {
+            let db = Arc::new(TaskDatabase::open(&path).unwrap());
+            let shared = shared_at(&dir, Some(256)).await;
+            let view = view_store(&db, &shared, "agent-a", "inst-1", Some(256));
+            for (id, st) in [("t-work1", TaskState::Working), ("t-work2", TaskState::InputRequired), ("t-done", TaskState::Completed)] {
+                shared.task_owners.lock().unwrap().insert(id.into(), "token:aaa".into());
+                view.create(task(id, "c1", st)).await.unwrap();
+            }
+            view_store(&db, &shared, "agent-b", "inst-old", Some(256)).create(task("t-other", "c2", TaskState::Working)).await.unwrap();
+        }
+        {
+            let db2 = Arc::new(TaskDatabase::open(&path).unwrap());
+            let shared2 = shared_at(&dir, Some(256)).await;
+            assert_eq!((db2.fail_interrupted(&live, Some(256)).unwrap(), db2.fail_interrupted(&live, Some(256)).unwrap()), (2, 0));
+            db2.restore_shared(&live, &shared2).unwrap();
+            let kept = view_store(&db2, &shared2, "agent-a", "inst-1", Some(256));
+            for id in ["t-work1", "t-work2"] {
+                assert_eq!(kept.get(id).await.unwrap().unwrap().status.state, TaskState::Failed);
+                assert_eq!(shared2.task_owner(id).as_deref(), Some("token:aaa"));
+            }
+            assert_eq!(kept.get("t-done").await.unwrap().unwrap().status.state, TaskState::Completed);
+            assert_eq!(kept.terminal_task_ids().unwrap().len(), 3);
+            let other = view_store(&db2, &shared2, "agent-b", "inst-old", Some(256));
+            assert_eq!(other.get("t-other").await.unwrap().unwrap().status.state, TaskState::Working);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

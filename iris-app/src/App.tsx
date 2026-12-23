@@ -1,6 +1,7 @@
 // Iris 单会话界面：顶栏 → 会话流 → 输入框。
 
 import { useCallback, useEffect, useRef, useState } from "react"
+import { AmbientDotField } from "@/components/focus-atmosphere"
 import { ChatConversation } from "@/components/conversation"
 import { Composer } from "@/components/composer"
 import { ModelDialog } from "@/components/model-dialog"
@@ -18,7 +19,9 @@ import {
 } from "@/lib/api"
 import {
   applyChatEvent,
+  normalizeRestoredMessages,
   setApprovalDecision,
+  settleStreamingParts,
 } from "@/lib/stream"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import type {
@@ -37,6 +40,7 @@ export default function App() {
   const [toolsOpen, setToolsOpen] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
   const abortRef = useRef<AbortController | null>(null)
+  const atmosphereRef = useRef<HTMLDivElement>(null)
   const initialised = useRef(false)
 
   const reload = useCallback(async () => {
@@ -45,7 +49,7 @@ export default function App() {
       setState(next)
       if (!initialised.current) {
         initialised.current = true
-        setMessages(next.session.messages)
+        setMessages(normalizeRestoredMessages(next.session.messages))
         if (!next.configured) {
           setDialogOpen(true)
         }
@@ -134,7 +138,9 @@ export default function App() {
             if (aborted && message.parts.length === 0) {
               return []
             }
-            return [{ ...message, streaming: false }]
+            // 流结束或被中止时，尚未返回结果的工具一律收尾为非运行态（不伪造成功输出）。
+            const settledParts = settleStreamingParts(message.parts, aborted)
+            return [{ ...message, parts: settledParts, streaming: false }]
           })
         )
         setStreaming(false)
@@ -161,16 +167,18 @@ export default function App() {
       if (!approvalId) {
         return
       }
-      setMessages((prev) =>
-        prev.map((message) => ({
-          ...message,
-          parts: setApprovalDecision(message.parts, approvalId, decision),
-        }))
-      )
       try {
+        // 先确认后端接受了审批，再改本地状态；失败时不写乐观结论，审批闸口保持可重试。
         await postApproval(approvalId, decision)
+        setMessages((prev) =>
+          prev.map((message) => ({
+            ...message,
+            parts: setApprovalDecision(message.parts, approvalId, decision),
+          }))
+        )
       } catch (err) {
         flash(err instanceof Error ? err.message : "审批提交失败。")
+        throw err
       }
     },
     [flash]
@@ -261,24 +269,36 @@ export default function App() {
     <TooltipProvider>
       <div className="flex h-dvh w-full flex-col bg-background text-foreground">
         <TopBar
+          hasMessages={messages.length > 0}
           onArchive={handleArchive}
           onOpenSettings={() => setDialogOpen(true)}
           onOpenTools={() => setToolsOpen(true)}
           onResetSession={handleReset}
           state={state}
-        />
-
-        <ChatConversation
-          messages={messages}
-          onApproval={handleApproval}
-          onSuggestion={(text) => void sendMessage(text)}
-        />
-
-        <Composer
-          onStop={() => void stopStreaming()}
-          onSubmit={(text) => void sendMessage(text)}
           streaming={streaming}
         />
+
+        {/* 背景波点铺满顶栏以下整个窗口；光与高亮只出现在 running 工具卡上。 */}
+        <div
+          ref={atmosphereRef}
+          className="relative flex min-h-0 flex-1 flex-col overflow-hidden"
+        >
+          <AmbientDotField containerRef={atmosphereRef} />
+          <div className="relative z-10 flex min-h-0 flex-1 flex-col">
+            <ChatConversation
+              messages={messages}
+              onApproval={handleApproval}
+              onSuggestion={(text) => void sendMessage(text)}
+            />
+
+            <Composer
+              model={state?.model}
+              onStop={() => void stopStreaming()}
+              onSubmit={(text) => void sendMessage(text)}
+              streaming={streaming}
+            />
+          </div>
+        </div>
 
         <ModelDialog
           configured={Boolean(state?.configured)}
@@ -305,7 +325,7 @@ export default function App() {
         />
 
         {notice && (
-          <div className="pointer-events-none fixed bottom-24 left-1/2 z-50 -translate-x-1/2 rounded-md border bg-popover px-3 py-1.5 text-popover-foreground text-sm shadow-lg">
+          <div className="pointer-events-none fixed bottom-24 left-1/2 z-50 -translate-x-1/2 border bg-background/95 px-3 py-1.5 text-foreground text-xs">
             {notice}
           </div>
         )}

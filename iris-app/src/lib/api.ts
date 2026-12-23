@@ -13,12 +13,13 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   })
   const text = await res.text()
   const body = text ? safeParse(text) : null
-  if (!res.ok) {
-    const message =
-      (body && typeof body === "object" && "error" in body
-        ? String((body as { error: unknown }).error)
-        : null) ?? `请求失败：${res.status}`
-    throw new Error(message)
+  // 兼容错误 HTTP 状态与 `{ error: string }` 错误信封，绝不把失败当成成功。
+  const envelopeError =
+    body && typeof body === "object" && "error" in body && typeof (body as { error: unknown }).error === "string"
+      ? String((body as { error: unknown }).error)
+      : null
+  if (!res.ok || envelopeError) {
+    throw new Error(envelopeError ?? `请求失败：${res.status}`)
   }
   return body as T
 }
@@ -61,7 +62,7 @@ export function resetSession(): Promise<{ ok: true }> {
   return request("/api/session/reset", { method: "POST" })
 }
 
-export function archiveTopic(): Promise<{ ok: true }> {
+export function archiveTopic(): Promise<{ ok: true; file?: string }> {
   return request("/api/archive", { method: "POST" })
 }
 

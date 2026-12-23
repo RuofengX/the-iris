@@ -71,8 +71,7 @@ impl Memory {
             }
             None => format!("# {title}\n\n{content}\n"),
         };
-        let mut file =
-            safe_fs::open_file_write(&root, &name).map_err(|error| error.to_string())?;
+        let mut file = safe_fs::open_file_write(&root, &name).map_err(|error| error.to_string())?;
         use std::io::Write;
         file.write_all(body.as_bytes())
             .map_err(|error| error.to_string())?;
@@ -110,7 +109,12 @@ impl Memory {
     }
 
     /// 读一个归档文件（`memory_read`）。
-    pub fn read(&self, topic: &str, offset: Option<usize>, limit: Option<usize>) -> Result<String, String> {
+    pub fn read(
+        &self,
+        topic: &str,
+        offset: Option<usize>,
+        limit: Option<usize>,
+    ) -> Result<String, String> {
         let root = self.memory_root().map_err(|error| error.to_string())?;
         let name = if topic.ends_with(".md") {
             topic.to_string()
@@ -180,7 +184,11 @@ impl Memory {
                 .unwrap_or(0);
             let start = index.saturating_sub(1);
             let end = (index + 2).min(lines.len());
-            hits.push(format!("{}: {}", entry.name, lines[start..end].join(" ").trim()));
+            hits.push(format!(
+                "{}: {}",
+                entry.name,
+                lines[start..end].join(" ").trim()
+            ));
             if hits.len() >= limit.max(1) {
                 break;
             }

@@ -192,7 +192,7 @@ infer 默认只提供本机 Unix 域套接字入口（`http://localhost` 卡片�
 | `IRIS_SKILL__SOCKET` | 读端点套接字；写端点是 `.write`，危险端点是 `.dangerous` | `~/.agents/skill.sock` |
 | `IRIS_SKILL__SOCKET_DIR` | 非空时只替换套接字所在目录、保留原文件名 | 空 |
 | `IRIS_SKILL__DB` | 索引库（SQLite） | `~/.agents/skill.db` |
-| `IRIS_SKILL__ROOTS` | 技能根，JSON 数组：`[{"alias":"agents","path":"~/.agents/skills","writable":true}]`；每项 `alias`/`path` 加可选 `writable`/`include_hidden`（都默认 `false`） | 内置常见根（agents/claude/pi/codex，只有 agents 可写、codex 含隐藏目录） |
+| `IRIS_SKILL__ROOTS` | 技能根，JSON 数组：`[{"alias":"agents","path":"~/.agents/skills","writable":true}]`；每项 `alias`/`path` 加可选 `writable`/`include_hidden`（都默认 `false`） | 内置常见根（agents/claude/pi/codex，默认全部只读、codex 含隐藏目录；可写需显式设 writable=true） |
 | `IRIS_SKILL__INCLUDE_NESTED` | 是否列嵌套技能 | `false` |
 | `IRIS_SKILL__CACHE_TTL_MS` | 列表/读取类 MCP 结果里给客户端的缓存提示 TTL（毫秒）；索引是否刷新由根与文件的 mtime 判断 | `5000` |
 | `IRIS_SKILL__PAGE_SIZE` | 每页条数 | `50` |

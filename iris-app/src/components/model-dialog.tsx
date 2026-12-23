@@ -119,36 +119,46 @@ export function ModelDialog({
             <DialogTitle>{configured ? "模型配置" : "配置模型"}</DialogTitle>
             <DialogDescription>
               {configured
-                ? "修改模型名或接口地址。API key 留空表示不变。"
+                ? "修改模型名或接口地址，API key 留空表示不变。"
                 : "填写模型名、接口地址与 API key 后即可开始对话。"}
             </DialogDescription>
           </DialogHeader>
 
+          {/* 表单列：标签与输入框间距 6px（gap-1.5），输入框与提交按钮同高 32px。 */}
           <FieldGroup className="gap-4">
-            <Field>
-              <FieldLabel htmlFor="provider-model">模型名</FieldLabel>
+            <Field className="gap-1.5">
+              <FieldLabel className="text-xs leading-4" htmlFor="provider-model">
+                模型名
+              </FieldLabel>
               <Input
                 autoComplete="off"
+                className="h-8 px-3 text-xs"
                 id="provider-model"
                 onChange={(event) => setModel(event.target.value)}
                 placeholder="deepseek-chat"
                 value={model}
               />
             </Field>
-            <Field>
-              <FieldLabel htmlFor="provider-base-url">接口地址</FieldLabel>
+            <Field className="gap-1.5">
+              <FieldLabel className="text-xs leading-4" htmlFor="provider-base-url">
+                接口地址
+              </FieldLabel>
               <Input
                 autoComplete="off"
+                className="h-8 px-3 text-xs"
                 id="provider-base-url"
                 onChange={(event) => setBaseUrl(event.target.value)}
                 placeholder="https://api.deepseek.com"
                 value={baseUrl}
               />
             </Field>
-            <Field>
-              <FieldLabel htmlFor="provider-api-key">API key</FieldLabel>
+            <Field className="gap-1.5">
+              <FieldLabel className="text-xs leading-4" htmlFor="provider-api-key">
+                API key
+              </FieldLabel>
               <Input
                 autoComplete="off"
+                className="h-8 px-3 text-xs"
                 id="provider-api-key"
                 onChange={(event) => setApiKey(event.target.value)}
                 placeholder={configured ? "留空表示不变" : "sk-..."}
@@ -156,11 +166,12 @@ export function ModelDialog({
                 value={apiKey}
               />
             </Field>
-            {error && <FieldError>{error}</FieldError>}
+            {error && <FieldError className="text-xs leading-4">{error}</FieldError>}
           </FieldGroup>
 
+          {/* 底部右缘与输入框右缘同线（均距弹窗右缘 24px）。 */}
           <DialogFooter>
-            <Button disabled={saving} type="submit">
+            <Button className="h-8" disabled={saving} type="submit">
               {saving ? "保存中…" : "保存"}
             </Button>
           </DialogFooter>

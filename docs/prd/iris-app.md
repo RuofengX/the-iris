@@ -2,13 +2,18 @@
 
 > 本文描述完整终态，不拆简化版 v1。每节给出「要求 / 现状 / 还差什么 / 验收方式」。
 > 参考：Vercel AI Elements（shadcn/ui 的 AI 组件）与 billion-context 的上下文归档思路。
+> 组件对外接口契约已拆出并固化（修改接口须同步更新）：
+> - 总纲：`docs/prd/components.md`
+> - 子契约：`docs/prd/infer.md`、`docs/prd/khala.md`、`docs/prd/skill.md`、`docs/prd/boxes.md`
+> - 当前代码架构现状梳理：`docs/design/app-architecture.md`
 
 ## 一、终态一句话
 
 `iris-app` 是一个超级简约的本地桌面智能体：**一个会话、一个输入框、没有导航**。
-前端是 React 19 + Vite + Tailwind 4 + shadcn/ui + AI Elements；后端是同一个仓库里的
-Rust 宿主进程，把 `infer`（推理）、`khala`（图谱）、`boxes`（沙箱）、`skill`（技能）
-四个 crate 作为模块挂在**同一个回环端口、不同路径前缀**下。所有能力都接进会话，由
+前端是 React 19 + Vite + Tailwind 4 + shadcn/ui + AI Elements；后端就是这一个 Tauri 应用本身：`app` 对应 `crates/desktop`（包名与二进制 `iris-app`），
+宿主 `host` 直接作为它的 Rust 模块内嵌在 Tauri crate 里，把 `infer`（推理）、`khala`（图谱）、
+`boxes`（沙箱）、`skill`（技能）四个 crate 作为库挂在**同一个回环端口、不同路径前缀**下，
+不再单独维护 `app-host` crate 或独立宿主 CLI 二进制。所有能力都接进会话，由
 模型调工具完成；模型能做什么由用户选的**策略集**决定，`allow / ask / off`（开 / 审查 / 关）逐工具配置，
 `ask` 的工具在会话里弹审批卡片。上下文放不下时归档进本地的 `memory/` 目录，模型可以
 按需检索。
@@ -21,7 +26,7 @@ Rust 宿主进程，把 `infer`（推理）、`khala`（图谱）、`boxes`（�
    工具调用完成；界面不出现针对单个能力的页面。交互只有「人 ↔ 模型」这一条。
 3. **四个模块是库，不是进程**。`infer` / `khala` / `boxes` / `skill` 在一个宿主进程的
    tokio 运行时里跑，经回环 TCP + 路径前缀对外（`/infer`、`/khala`、`/boxes`、`/skill`），
-   统一用 `core::config::EndpointToken` 做 Bearer 鉴权；不另起子进程、不各开端口。
+   统一 `Authorization: Bearer`（`infer` 用内存 token 常量时间比较，`khala`/`skill` 用 `EndpointToken`，`boxes` HTTP 用 `HttpToken`）；不另起子进程、不各开端口。
 4. **推理归 infer，界面状态归 app**。智能体卡片（提示词、模型、温度、工具开关、MCP）、
    会话上下文、任务、模型 provider 配置都归 `infer` 存；app 只存界面消息流、
    contextId / taskId、当前策略与工具开关、策略集定义。
@@ -30,9 +35,13 @@ Rust 宿主进程，把 `infer`（推理）、`khala`（图谱）、`boxes`（�
 6. **策略文件不经终端改写**。本机 `shell` 与文件工具所在的环境**不能写**数据目录里的
    `config.json`、策略与密钥；只有带权限前置审计的工具调用（`settings` / `policy_*`，
    受策略管、可要求审批）才能改。
-7. **本机工具默认要审批，沙箱工具永远开放**。本机层（`shell`、`fs_*`、`settings`、
-   `memory_*`）按策略集决定；`boxes` 的沙箱工具（`shell`、`fs_*`、`sandbox_*`）默认放行。
-   沙箱 `default` 永远存在；其他沙箱的生命周期由模型调工具管理，命名鼓励语义化。
+7. **本机与外部写默认要审批，沙箱内执行默认开放**。本机层（`local_*`）与 `settings_set`
+   默认 `ask`；沙箱容器内的 `shell` / `fs_*` 默认放行，并可用可选参数 `sandbox` 指定
+   目标沙箱名（默认 `default`；宿主校验租户名后路由到对应 `/boxes/tenants/<名>/mcp`，
+   转发前剥掉 `sandbox`）。外部组件写操作（skill 的 `skill_create`/`skill_write`/
+   `skill_write_file`/`skill_delete` 与 khala 的 26 个写工具）在 `standard` 与 `strict`
+   默认策略集下均为 `ask`（只读工具如 `skills_list`/`skill_load`/`list_graphs` 仍 `allow`）。
+   沙箱 `default` 永远存在且不可删；其他沙箱由模型用 `sandbox_*` 工具管理。
 8. **密钥不是配置**。API key 写 `<数据目录>/provider.key`（0600），`config.json` 不含
    任何密钥；Bearer 凭据只在进程内存里生成、不落盘，`Debug` 脱敏。
 9. **不设上限，只做取消**。没有步数、回合、上下文窗口、token 预算、单任务超时的硬
@@ -54,9 +63,7 @@ Rust 宿主进程，把 `infer`（推理）、`khala`（图谱）、`boxes`（�
 - **顶栏**：应用名「Iris」、连接状态点（后端运行中 / 模型未配置）、当前模型名、
   工具与策略按钮（打开工具弹窗：策略集切换 + 工具长列表，每个工具三态：开 /
   审查 / 关）、设置按钮（打开模型配置表单）、归档按钮、清空会话按钮。
-- **会话流**：用户消息右对齐气泡，助手消息左对齐，含思考块、工具调用卡片、正文
-  Markdown、消息动作（复制 / 重试 / 赞 / 踩 / 更多）。流式输出时自动吸底，离底时
-  出现「回到底部」按钮。
+- **会话流**：用户消息右对齐方框片段，助手消息左对齐，含思考块、过程分段（Segment）自动折叠与 Delta 式摘要：仅模型直接输出的正文永久展示；连续思考与工具合并为过程分段，只有流式进行中的末尾分段临时展开；折叠态与展开触发器均为无边框无底色纯文本短语行（精简为「调用了 N 次工具，思考了 M 次 ›」，箭头紧跟文字），思考只是纯文本下拉加内容缩进、不套卡片，分段结束（正文出现或回合结束）立刻 A→B 收成一行；运行中的工具横向多列并排体现并行感，完成即自动占满整行（手动点开详情也占整行），位置重排用 motion FLIP 纯 tween 平滑过渡（无 spring 回弹）；偏好折叠可手动展开，未决审批强制可见；小圆角磨砂工具灯箱（卡片 6px、按钮 4px）+ `tail -1`，代码与 JSON 采用单色主题墨色染色（靠字重区分键名，不用多色语法高亮），审批在卡内底边呈现，与正文 Markdown、消息动作（复制等）。流式输出时自动吸底，离底时出现「回到底部」按钮。
 - **输入框**：textarea + 发送（流式中变停止）。Enter 发送、Shift+Enter 换行。输入框
   为空且会话为空时，上方显示四枚建议胶囊。
 
@@ -71,7 +78,7 @@ Rust 宿主进程，把 `infer`（推理）、`khala`（图谱）、`boxes`（�
 | 会话滚动与吸底 | `Conversation`（`ConversationContent`、`ConversationScrollButton`） |
 | 一条消息 | `Message`、`MessageContent`、`MessageResponse`（Streamdown 渲染 Markdown） |
 | 思考块 | `Reasoning`（`ReasoningTrigger`、`ReasoningContent`、`isStreaming`） |
-| 工具调用卡片 | `Tool`、`ToolHeader`、`ToolInput`、`ToolOutput`（含 state：input-streaming / input-available / output-available / output-error） |
+| 工具调用卡片 | `Tool`、`ToolHeader`、`ToolOutput`、`ToolInput`（底层复用 shadcn/Radix `Collapsible` 与 `motion`；统一终端排版） |
 | 工具审批 | `Confirmation`（请求、允许一次 / 本会话始终允许 / 拒绝） |
 | 消息动作 | `MessageActions`、`MessageAction` |
 | 输入框 | `PromptInput`（`PromptInputTextarea`、`PromptInputFooter`、`PromptInputTools`、`PromptInputSubmit`） |
@@ -80,8 +87,8 @@ Rust 宿主进程，把 `infer`（推理）、`khala`（图谱）、`boxes`（�
 | 上下文用量 | `Context`（token 用量与归档阈值） |
 | 模型配置表单 | `Dialog` + `Field` + `Input` |
 
-主题：shadcn/ui 中性色板，CSS 变量写进 `src/index.css` 的 `:root` 与 `.dark`，亮/暗
-跟随系统。中文界面；字体 `Noto Sans SC`（正文）+ `Geist Mono`（代码、工具名）。
+主题：shadcn/ui 中性色板（暗色略偏冷深底），CSS 变量写进 `src/index.css` 的 `:root` 与 `.dark`，亮/暗默认跟随系统，顶栏提供深浅色手动切换按钮（记住用户选择到 localStorage）。全界面采用克制小圆角仪器风（卡片/弹窗 `6px`、按钮与输入控件 `4px`、气泡 `6px`，光效画布圆角同步跟随卡片圆角），按钮整体收小一档（常规按钮 28px 高、图标钮 22–26px、顶栏图标钮 26×26px），图标统一细线矢量风格（stroke 1.5~1.8，工具提示符为矢量 `>_` SVG，不使用字体字符 `➜`）。只有 `input-available` 运行中的工具卡显示灯膜，色温随模式对应：**深色模式用冷色灯膜（默认 `#6ec6ff` 冰蓝青），浅色模式用暖色灯膜（默认 `#ffbe7a` 琥珀暖）**，均为单色明暗、不做互补色渐变（外雾 0.28/32px/blur28、内导光 0.15/13px/blur12、切边线 0.24、呼吸幅度 0.18/速度 0.7、关闭蚀刻微点）。周围常驻波点按当前模式的灯色交叉淡化点亮（强度 0.24、半径 180px，不闪烁）。展开/收起与完成收起均直接 A→B 切换内容高度，无弹簧补间；全部静止后停止后台绘制循环。
+中文界面；字体 `Noto Sans SC`（正文）+ `Geist Mono`（代码、工具名）。
 
 ### 3.3 交互规则
 
@@ -92,8 +99,7 @@ Rust 宿主进程，把 `infer`（推理）、`khala`（图谱）、`boxes`（�
 - 审批：模型调用处于 `ask` 的工具时，该工具的 `Tool` 卡片下出现 `Confirmation`；
   三个按钮分别回 `approve-once` / `approve-session` / `deny`。拒绝时把
   `{"error":"用户拒绝"}` 作为工具结果回给模型继续推理。
-- 工具卡片折叠/展开看参数与结果；`input-streaming` 与 `input-available` 时显示旋转
-  图标，`output-available` 显示绿色对勾，`output-error` 显示红色叉。
+- 工具卡统一为终端格式：第一行是命令（`shell` 直接显示真实命令，参数跟在命令后，空参数 `{}` 不占行），下面是 stdout（JSON 行内着色，洗掉 `标准输出:`/`(空)` 等协议标签）。运行中展开实时输出并发光；完成后自动收成 `tail -1` 一行结果且光效退场，点命令行展开完整输出或格式化 JSON。审批中的工具只显示一行命令，下方挂 `Confirmation`，不加光效。
 - 清空会话：确认后调用宿主 `POST /api/session/reset`，删 `session.json` 与活上下文
   （infer 的 `contextId` 换新），不动 `memory/`。
 
@@ -212,15 +218,17 @@ Rust 宿主进程，把 `infer`（推理）、`khala`（图谱）、`boxes`（�
 
 ## 六点五、桌面壳与打包
 
-`crates/desktop` 是桌面壳（Tauri 2，二进制 `iris-desktop`），把宿主与窗口装进
-一个进程：
+`crates/desktop` 就是唯一的桌面应用 `app`（Tauri 2，包名与二进制 `iris-app`，
+库 `iris_app`），把宿主、四个集成组件与窗口装进同一个进程：
 
-- **同一个宿主**：直接调用 `iris_app_host::host::run`，监听 `127.0.0.1:0`（随
-  机空闲端口，避免与已运行的实例冲突），`on_ready` 拿到 `base_url` 后窗口指向
-  它。CLI 入口 `crates/app-host/src/main.rs` 只是同一个函数的薄包装。
+- **同一个宿主**：宿主源码直接位于 `crates/desktop/src/`（`host.rs`、`api.rs`、
+  `agent_mcp.rs` 等由 `src/lib.rs` 导出），窗口生命周期在 `src/desktop.rs`；`main.rs`
+  只做「设 `GDK_BACKEND` → 调 `iris_app::run_desktop()`」。宿主监听 `127.0.0.1:0`
+  （随机空闲端口，避免与已运行的实例冲突），`on_ready` 拿到 `base_url` 后窗口指向它。
+  浏览器联调可直接在测试或临时脚本里调 `iris_app::host::run` 起 HTTP 服务。
 - **没有 Tauri 命令与插件**：前端就是普通 web 应用，与浏览器里打开同一个页面
   一致。唯一的 Tauri 依赖是自绘标题栏的 5 条窗口命令（`start-dragging`、
-  `minimize`、`toggle-maximize`、`is-maximized`、`close`），权限写在工作区的
+  `minimize`、`toggle-maximize`、`is-maximized`、`close`），权限写在
   `crates/desktop/capabilities/default.json`，`remote.urls` 只放行
   `http://127.0.0.1:*`（页面来自宿主回环地址，不是 tauri:// 协议）。
 - **自绘标题栏**：Linux / Windows 上 `decorations(false)`，顶栏顶替原生标题栏——
@@ -248,8 +256,8 @@ Rust 宿主进程，把 `infer`（推理）、`khala`（图谱）、`boxes`（�
 
 ## 七、服务装配（宿主进程）
 
-新 crate：`crates/app-host`，包名 `iris-app-host`，二进制 `iris-app`，加入根 workspace；
-前端在 `iris-app/`（React）。宿主用 axum 在**一个回环端口**（默认 `127.0.0.1:4173`，
+宿主直接集成在唯一 Tauri crate `crates/desktop`（包名与二进制 `iris-app`，库 `iris_app`）；
+前端源码在 `iris-app/`（React），构建产物 `iris-app/dist` 由该 crate 打包。宿主用 axum 在**一个回环端口**（默认 `127.0.0.1:4173`，
 可配 `IRIS_APP__LISTEN`）上按路径前缀挂四个模块与 app 自己的 API：
 
 ```text
@@ -267,8 +275,8 @@ Rust 宿主进程，把 `infer`（推理）、`khala`（图谱）、`boxes`（�
 
 | 模块 | 现有入口 | 需补 |
 | --- | --- | --- |
-| infer | `InferServer::serve_tcp` + `Config::into_embedded(EmbeddedConfig { token, boxes_mcp })`；`http_router()` | **provider 运行时接口**（见第八节）；`/cards` 已全（`server.rs:503-507`） |
-| khala | `daemon::serve_embedded(EmbeddedServe { read, write, read_token, write_token })` | `mcp_router` 提为 `pub`（现私有 `daemon/mod.rs:72`），便于用 `.nest("/khala", ...)` |
+| infer | `Config::into_embedded` + `http_router()`（宿主 `.nest("/infer", ...)`）；`/cards`、`/provider` 均已实现 | 无（运行时 provider 生效后命名 provider 表为空是已登记边界，见 `docs/prd/infer.md`） |
+| khala | `mcp_router` 已为 `pub`（内部路径 `/mcp`），宿主用 `merge` + `nest("/write", ...)` 挂到 `/khala/mcp` 与 `/khala/write/mcp` | 无 |
 | boxes | `embed::serve_tcp_embedded`、`daemon::http_router`、`HttpToken::memory`、`HttpTenants` | 无；`.nest("/boxes", http_router(...))` |
 | skill | `Library::open` + `scan_all`、`SkillHandler::with_surface`、`daemon::serve_unix` | **`daemon::mcp_router(handler, auth)` 与 `serve_mcp_tcp`**（TCP + 可选 `EndpointToken` Bearer），默认根全部只读 |
 
@@ -281,17 +289,17 @@ Rust 宿主进程，把 `infer`（推理）、`khala`（图谱）、`boxes`（�
   `system_prompt` 为空用 infer 的 `default_prompt`，`mcp: []`，`model: ""` 即默认
   provider）；卡片由前端经 `/api/cards` 代理到 `/infer/cards` 读写（智能体提示词、
   模型、`allow_self`、`mcp` 都在卡片上）。
-- 会话请求路径：前端 `POST /api/chat { text, contextId }` → 宿主用 `core::a2a`
-  （`resolve_card` + `client_from_card` + `Call::streaming`）发 A2A `SendStreamingMessage`
-  给 `/infer/agents/iris/jsonrpc`，metadata 里带本轮 `iris.mcp`（工具）与
-  `iris.contextId`；`Update` / `Emitter` 折叠事件转成 SSE 事件推给前端（`reasoning` /
-  `tool_call` / `tool_result` / `text` / `approval` / `done`）。
+- 会话请求路径：前端 `POST /api/chat { text }` → 宿主（`crates/desktop/src/turn.rs`）读卡片 AgentCard
+  后用 A2A `SendStreamingMessage` 请求 `/infer/agents/iris`；会话与任务续接写 A2A 标准字段
+  `message.context_id` 与 `message.task_id`（**不存在** `iris.contextId` metadata 键），请求 metadata
+  带 `iris.mcp: [McpConfig { url: "<base>/api/mcp", authorization: "Bearer <host_token>", ... }]`。
+  宿主把 A2A 流折叠为前端 SSE（`reasoning` / `text` / `tool` / `approval` / `error` / `done`）。
 - 取消：前端 `POST /api/chat/cancel` → 宿主 `Call::cancel`（`CancelTask`）。
 - 数据目录默认 `<XDG_DATA_HOME>/iris-app/`，可用 `IRIS_APP_DATA_DIR` 覆盖：
 
 ```text
 <数据目录>/
-  config.json        app 配置：策略集、工具开关、界面偏好（不含密钥）
+  config.json        app 配置（version 当前 2，旧版启动只补缺失默认键迁移）：策略集、工具开关（不含密钥）
   session.json       界面消息流、contextId、当前 taskId
   provider.key       模型 API key（0600，实际由 infer 写）
   workspace/         本机层工具默认根（local_shell 的 cwd）
@@ -302,17 +310,15 @@ Rust 宿主进程，把 `infer`（推理）、`khala`（图谱）、`boxes`（�
   skill/             skill 索引库
 ```
 
-## 八、infer 要补的能力
+## 八、infer 契约与剩余缺口
 
-1. **provider 运行时配置**（新接口）：`GET /provider` 与 `PUT /provider` 挂在
-   `external_router`；`PUT` 校验非空、`base_url` 合法、写入内存 provider 表 + 落库 +
-   写 key 文件；卡片 `model` 仍按 `core::config::resolve_model` 规则解析。
-2. `/cards` 已在对外 HTTP 上（`GET/POST /cards`、`GET/PUT/DELETE /cards/{id}`）；
-   需要补 `PATCH /cards/{id}` 局部更新？不需要——宿主读-改-写即可（整条覆盖已知）。
-   但建议 `InferAgent` 加 `deny_unknown_fields` 以免写错字段被静默忽略，此项列出为
-   可选改进，不在验收硬项里。
-3. `system_prompt` 已有（`config.rs:165`，空则 `default_prompt`）；卡片级工具开关与
-   沙箱字段不进 `InferAgent`，由宿主通过 `iris.mcp` 控制。
+`infer` 的完整接口与状态契约已固化在 `docs/prd/infer.md`（`GET/PUT /provider`、`/cards` CRUD、A2A 双绑定、`iris.mcp`、取消语义、存储布局均已实现并写明）。仍需留意的真实缺口（详见该文档第 8 节）：
+
+1. 崩溃/重启后处于 `working` 的非终态任务没有自动续跑或清理，会一直显示 `working`。
+2. 除每卡片 256 条终态任务回收外，会话上下文与任务没有长期 GC。
+3. push notification 与扩展 AgentCard 未配置（上游返回不支持错误）。
+4. `PUT /provider` 设置运行时 provider 后，命名 provider 表传空导致 `fast/chat` 形式引用解析不到。
+5. 卡片 `mcp` 连不上会让 `infer` 启动失败；`iris.mcp` 只接受 `McpConfig` 数组，不支持 `{servers:[...]}` 包装。
 
 ## 九、前端 `iris-app/` 结构
 
@@ -352,7 +358,7 @@ iris-app/
 ## 十、验收
 
 1. `cargo test --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo fmt --check` 全过。
-2. `crates/app-host` 新增测试：装配（四个模块挂同一端口、凭据注入）、`/api/config` 与
+2. `crates/desktop`（库 `iris_app`）测试：装配（四个模块挂同一端口、凭据注入）、`/api/config` 与
    `/api/policy` 往返、`/api/chat` 用 `e2e` 的 `MockCompletionModel` 走通一轮带
    `reasoning` + `tool_call` + `approval` + `text` 的流；本机 `local_shell` 被 Landlock
    挡住写 `config.json`。
@@ -361,8 +367,8 @@ iris-app/
 4. `infer` 新增 `PUT /provider` 测试：写入后 `build_model` 用新配置、`GET` 不回传 key、
    key 文件权限 0600。
 5. 手动验收（Linux，podman 可用，配置真实模型 key）：
-   - `npm install` 于 `iris-app/`，`npm run build`；`cargo run -p iris-app-host` 后打开
-     `http://127.0.0.1:4173`：只有一个会话，无侧边栏；
+   - `npm install` 于 `iris-app/`，`npm run build`；运行 `iris-app`（或调 `iris_app::host::run` 指定 `listen`）后打开
+     对应回环地址：只有一个会话，无侧边栏；
    - 首次配置表单保存 → 顶栏显示模型名与运行状态；桌面壳里顶栏同时是可拖动
      的标题栏，右端是窗口按钮；
    - 发「帮我看看沙盒里 podman 的状态」→ 出现思考块、`shell` 工具卡片（不弹审批，因为
@@ -384,9 +390,9 @@ iris-app/
 | --- | --- | --- |
 | 前端脚手架 | `iris-app/` 已有 Vite + React 19 + TS + Tailwind 4 配置与 `package.json`，`src/` 为空 | 全部界面代码、AI Elements 组件安装、`components.json` |
 | infer | 对外 HTTP `/cards` 全量 CRUD、A2A 双绑定 + SSE、嵌入模式、provider 环境配置 | `GET/PUT /provider` 运行时配置；provider 表需支持运行时更新 |
-| khala | `serve_embedded`、`serve_mcp_tcp`、读 15 / 写 25 工具 | `mcp_router` 提为 `pub` |
+| khala | `serve_embedded`、`serve_mcp_tcp`、读 15 / 写 26 / 节点作用域 3 工具，`mcp_router` 已为 `pub` | 无；契约见 `docs/prd/khala.md` |
 | boxes | `serve_tcp_embedded`、`http_router`（`/tenants/{t}/mcp`、`/sandboxes*`） | 无（宿主直接 `.nest`） |
-| skill | `Library`/`SkillHandler`/`serve_unix`、默认根四个（`~/.agents/skills` 可写） | `mcp_router` + `serve_mcp_tcp`（带 Bearer）；默认根全只读 |
-| 宿主 | 无 | 整个 `crates/app-host`：装配、`/api/*`、A2A 流桥、工具聚合、策略与审批、归档、Landlock 限制 |
+| skill | `Library`/`SkillHandler`/`mcp_router`/`serve_mcp_tcp`/`serve_unix`、默认四个根全部只读 | 无；契约见 `docs/prd/skill.md` |
+| 宿主 | 已集成进 `crates/desktop`（`iris_app` 库）：装配、`/api/*`、A2A 流桥、工具聚合、策略与审批、归档、Landlock 限制 |
 | 文档 | 旧 `docs/guide/iris-app.md`、`docs/plan/iris-app.md` 已删；README/AGENTS/final-state 已指向本文 | — |
 | 旧产物 | `design/`、`.agents/skills/open-pencil` 已删 | — |

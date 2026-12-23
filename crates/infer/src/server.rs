@@ -741,7 +741,10 @@ async fn put_provider(
     Json(request): Json<Value>,
 ) -> Response {
     let model = request.get("model").and_then(Value::as_str).unwrap_or("");
-    let base_url = request.get("base_url").and_then(Value::as_str).unwrap_or("");
+    let base_url = request
+        .get("base_url")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let api_key = request.get("api_key").and_then(Value::as_str);
     let provider = crate::cards::RuntimeProvider {
         model: model.to_string(),

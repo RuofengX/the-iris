@@ -35,8 +35,8 @@ use axum::Router;
 use rig_core::DynModel;
 use rig_core::operation::Completion;
 use rig_core::tool::DynamicTool;
-use serde::{Deserialize, Serialize};
 use rusqlite::{Connection, params};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::RwLock;
 
@@ -217,6 +217,10 @@ impl Registry {
             .map_err(|error| CardError::Store(error.to_string()))?;
         registry
             .tasks
+            .fail_interrupted(&live, registry.shared.terminal_task_limit)
+            .map_err(|error| CardError::Store(error.to_string()))?;
+        registry
+            .tasks
             .restore_shared(&live, &registry.shared)
             .map_err(|error| CardError::Store(error.to_string()))?;
         *registry.agents.write().await = agents;
@@ -344,8 +348,9 @@ impl Registry {
             )
             .ok();
         if let Some(text) = row {
-            let provider: RuntimeProvider = serde_json::from_str(&text)
-                .map_err(|error| CardError::Store(format!("settings 里的 provider 解析失败: {error}")))?;
+            let provider: RuntimeProvider = serde_json::from_str(&text).map_err(|error| {
+                CardError::Store(format!("settings 里的 provider 解析失败: {error}"))
+            })?;
             *self
                 .runtime_provider
                 .write()
@@ -382,7 +387,9 @@ impl Registry {
             return Err(CardError::Invalid("模型名不能为空".to_string()));
         }
         let base_url = provider.base_url.trim().to_string();
-        if !base_url.is_empty() && !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
+        if !base_url.is_empty()
+            && !(base_url.starts_with("http://") || base_url.starts_with("https://"))
+        {
             return Err(CardError::Invalid(
                 "接口地址必须以 http:// 或 https:// 开头".to_string(),
             ));
@@ -395,7 +402,8 @@ impl Registry {
             }
         }
         let provider = RuntimeProvider { model, base_url };
-        let text = serde_json::to_string(&provider).map_err(|error| CardError::Store(error.to_string()))?;
+        let text = serde_json::to_string(&provider)
+            .map_err(|error| CardError::Store(error.to_string()))?;
         {
             let conn = self.lock_store()?;
             conn.execute(
@@ -533,7 +541,10 @@ fn generate_instance(conn: &Connection) -> Result<String, rusqlite::Error> {
 /// 写一个 0600 的私有文件：父目录 0700，文件 0600（先写临时文件再改名，避免半截内容）。
 fn write_private_file(path: &Path, content: &str) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)

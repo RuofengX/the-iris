@@ -10,9 +10,9 @@ export const POLICY_LABELS: Record<PolicyValue, string> = {
 }
 
 export const POLICY_HINTS: Record<PolicyValue, string> = {
-  allow: "直接执行，不打扰用户",
-  ask: "每次调用弹审批卡片等用户决定",
-  off: "不交给模型，模型看不到也调不到",
+  allow: "直接执行，无需确认",
+  ask: "执行前先询问你",
+  off: "停用，不会提供给模型",
 }
 
 export const GROUP_LABELS: Record<string, string> = {
@@ -61,9 +61,4 @@ export function toolGroups(state: AppState): [string, ToolInfo[]][] {
     ordered.push([group, list])
   }
   return ordered
-}
-
-/** 打开（不是「关」）的工具数量。 */
-export function countOpen(state: AppState, tools: ToolInfo[]): number {
-  return tools.filter((tool) => policyFor(state, tool.name) !== "off").length
 }

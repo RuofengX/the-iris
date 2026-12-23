@@ -3026,15 +3026,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 
 [[package]]
-name = "iris-app-host"
+name = "iris-app"
 version = "0.1.0"
 dependencies = [
  "a2a-client-lf",
  "a2a-lf",
- "a2a-server-lf",
  "axum",
  "boxes",
- "clap",
  "core",
  "futures",
  "getrandom 0.3.4",
@@ -3043,27 +3041,17 @@ dependencies = [
  "khala",
  "landlock",
  "reqwest",
- "rig-core",
  "rmcp",
  "rustix",
  "serde",
  "serde_json",
  "skill",
+ "tauri",
+ "tauri-build",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "tower",
-]
-
-[[package]]
-name = "iris-desktop"
-version = "0.1.0"
-dependencies = [
- "core",
- "iris-app-host",
- "tauri",
- "tauri-build",
- "tokio",
 ]
 
 [[package]]

@@ -38,7 +38,7 @@
 ## 其他约定
 
 - 工作区分 crate 在 `crates/`：`core`（公用抽象）、`infer`、`irish`、`khala`、`skill`、`boxes`、`e2e`；
-  irish 与 khala 互不依赖。桌面端在 `iris-app/`，按 React 重构（旧 GPUI 实现已删）；
+  irish 与 khala 互不依赖。桌面端 `app` 是 `crates/desktop` 的单一 Tauri 应用（包名 `iris-app`，宿主装配与各组件集成直接放这里），前端在 `iris-app/`（React，旧 GPUI 实现已删）；
   需求与终态见 `docs/prd/iris-app.md`。
 - 中文注释与文档，禁用 emoji。
 - 一切接口异步（tokio）。

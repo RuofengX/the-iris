@@ -48,10 +48,21 @@ impl HostHandler {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
-        for (_, list) in upstream {
+        for (server_name, list) in upstream {
             for tool in list {
                 if config.policy.value_for(&tool.name) != PolicyValue::Off {
-                    tools.push(make_tool(&tool.name, &tool.description, tool.schema.clone()));
+                    let (desc, schema) = if server_name == "boxes" {
+                        (
+                            format!(
+                                "{}（可用 sandbox 参数指定沙箱名，默认 default）",
+                                tool.description
+                            ),
+                            with_sandbox_param(tool.schema.clone()),
+                        )
+                    } else {
+                        (tool.description.clone(), tool.schema.clone())
+                    };
+                    tools.push(make_tool(&tool.name, &desc, schema));
                 }
             }
         }
@@ -71,6 +82,35 @@ fn make_tool(name: &str, description: &str, schema: Value) -> Tool {
     )
 }
 
+/// 给沙箱工具 schema 注入宿主层的 `sandbox` 路由参数（转发给 boxes 前会剥掉）。
+fn with_sandbox_param(mut schema: Value) -> Value {
+    if let Some(obj) = schema.as_object_mut() {
+        let props = obj
+            .entry("properties".to_string())
+            .or_insert_with(|| json!({}));
+        if let Some(p) = props.as_object_mut() {
+            p.insert(
+                "sandbox".to_string(),
+                json!({"type": "string", "description": "目标沙箱名（默认 default）"}),
+            );
+        }
+    }
+    schema
+}
+
+/// 解析沙箱路由目标并做租户名合法性校验，防路径穿越到非沙箱端点。
+fn sandbox_for_boxes(input: &Value) -> Result<String, String> {
+    let tenant = input
+        .get("sandbox")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default");
+    boxes::tenant::validate_tenant(tenant)
+        .map_err(|error| format!("非法沙箱名 `{tenant}`：{error}"))?;
+    Ok(tenant.to_string())
+}
+
 /// 把上游工具定义装进状态（启动时或刷新时调用）。
 pub fn install_upstream(state: &Arc<HostState>, server: &str, tools: &[Tool]) {
     let list: Vec<UpstreamTool> = tools
@@ -78,11 +118,7 @@ pub fn install_upstream(state: &Arc<HostState>, server: &str, tools: &[Tool]) {
         .map(|tool| UpstreamTool {
             server: server.to_string(),
             name: tool.name.to_string(),
-            description: tool
-                .description
-                .as_deref()
-                .unwrap_or_default()
-                .to_string(),
+            description: tool.description.as_deref().unwrap_or_default().to_string(),
             schema: Value::Object((*tool.input_schema).clone()),
         })
         .collect();
@@ -104,9 +140,7 @@ impl ServerHandler for HostHandler {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> impl std::future::Future<Output = Result<ListToolsResult, ErrorData>> + Send + '_ {
-        std::future::ready(Ok(ListToolsResult::with_all_items(
-            self.available_tools(),
-        )))
+        std::future::ready(Ok(ListToolsResult::with_all_items(self.available_tools())))
     }
 
     fn call_tool(
@@ -120,7 +154,41 @@ impl ServerHandler for HostHandler {
             let input = Value::Object(request.arguments.unwrap_or_default());
             let call_id = state.next_call_id();
 
-            // 推 tool 事件（input-available），前端看到卡片。
+            // `off` 工具直接拒绝，绝不先推运行态卡片。
+            if state.policy_for(&name) == PolicyValue::Off {
+                let msg = format!("工具已关闭：{name}");
+                state.emit(
+                    "tool",
+                    json!({"id": call_id, "name": name, "input": input, "state": "output-error", "errorText": msg}),
+                );
+                state.upsert_tool(
+                    &call_id,
+                    ToolUpdate {
+                        name: Some(name),
+                        input: Some(input),
+                        state: Some(ToolState::OutputError),
+                        error_text: Some(msg.clone()),
+                        ..Default::default()
+                    },
+                );
+                return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
+                    ContentBlock::text(msg),
+                ])));
+            }
+
+            // 需要审批时绝不先推 input-available（否则前端先亮一下运行灯膜再跳审批）；
+            // 只把会话快照落盘为 ApprovalRequested，SSE 由 execute_tool 推 approval-requested。
+            if requires_approval(&state, &name) {
+                state.upsert_tool(
+                    &call_id,
+                    ToolUpdate {
+                        name: Some(name.clone()),
+                        input: Some(input.clone()),
+                        state: Some(ToolState::ApprovalRequested),
+                        ..Default::default()
+                    },
+                );
+            } else {
             state.emit(
                 "tool",
                 json!({
@@ -139,6 +207,7 @@ impl ServerHandler for HostHandler {
                     ..Default::default()
                 },
             );
+            }
 
             let outcome = execute_tool(&state, &call_id, &name, &input).await;
             match outcome {
@@ -160,25 +229,41 @@ impl ServerHandler for HostHandler {
                     ])))
                 }
                 Err(message) => {
+                    let denied = message == "用户拒绝";
+                    let ui_state = if denied {
+                        ToolState::OutputDenied
+                    } else {
+                        ToolState::OutputError
+                    };
+                    let sse_state = if denied {
+                        "output-denied"
+                    } else {
+                        "output-error"
+                    };
                     state.emit(
                         "tool",
-                        json!({"id": call_id, "state": "output-error", "errorText": message}),
+                        json!({"id": call_id, "state": sse_state, "errorText": message}),
                     );
                     state.upsert_tool(
                         &call_id,
                         ToolUpdate {
-                            state: Some(ToolState::OutputError),
+                            state: Some(ui_state),
                             error_text: Some(message.clone()),
                             ..Default::default()
                         },
                     );
-                    Ok(CallToolResponse::Complete(CallToolResult::success(vec![
-                        ContentBlock::text(format!("{{\"error\": {:?}}}", message)),
+                    Ok(CallToolResponse::Complete(CallToolResult::error(vec![
+                        ContentBlock::text(message.clone()),
                     ])))
                 }
             }
         }
     }
+}
+
+/// 当前是否需要弹人工审批（`ask` 且本会话尚未放行）；`call_tool` 与 `execute_tool` 共用同一条规则。
+fn requires_approval(state: &HostState, name: &str) -> bool {
+    state.policy_for(name) == PolicyValue::Ask && !state.is_session_allowed(name)
 }
 
 /// 按策略执行一次工具调用：`allow` 直接执行，`ask` 弹审批等决定，`off` 直接拒绝。
@@ -188,14 +273,12 @@ async fn execute_tool(
     name: &str,
     input: &Value,
 ) -> Result<String, String> {
-    let policy = state.policy_for(name);
-    match policy {
-        PolicyValue::Off => return Err("工具已关闭".to_string()),
-        PolicyValue::Allow => {}
-        PolicyValue::Ask => {
-            if !state.is_session_allowed(name) {
+    if state.policy_for(name) == PolicyValue::Off {
+        return Err("工具已关闭".to_string());
+    }
+    if requires_approval(state, name) {
                 let approval_id = state.next_approval_id();
-                // 先发 tool 事件（approval-requested）再发 approval 事件，前端渲染审批卡片。
+        // 先发 tool 事件（approval-requested）再发 approval 事件。
                 state.emit(
                     "tool",
                     json!({
@@ -227,6 +310,16 @@ async fn execute_tool(
                     Err(_) => "deny".to_string(),
                 };
                 if decision == "deny" {
+            state.upsert_tool(
+                call_id,
+                ToolUpdate {
+                    approval: Some(Approval {
+                        id: approval_id.clone(),
+                        decision: Some("deny".to_string()),
+                    }),
+                    ..Default::default()
+                },
+            );
                     return Err("用户拒绝".to_string());
                 }
                 if decision == "session" {
@@ -237,15 +330,17 @@ async fn execute_tool(
                     call_id,
                     ToolUpdate {
                         state: Some(ToolState::InputAvailable),
+                approval: Some(Approval {
+                    id: approval_id.clone(),
+                    decision: Some(decision.clone()),
+                }),
                         ..Default::default()
                     },
                 );
             }
-        }
-    }
 
     if name.starts_with("local_") {
-        return call_local(state, name, input);
+        return call_local(state, name, input).await;
     }
     if name.starts_with("memory_") {
         return call_memory(state, name, input);
@@ -267,7 +362,11 @@ async fn call_sandbox(state: &Arc<HostState>, name: &str, input: &Value) -> Resu
             Ok(serde_json::to_string(&list).unwrap_or_default())
         }
         "sandbox_create" => {
-            let sandbox = input.get("name").and_then(Value::as_str).unwrap_or("").trim();
+            let sandbox = input
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
             if sandbox.is_empty() {
                 return Err("name 不能为空（请给沙箱起一个语义化的名字）".to_string());
             }
@@ -275,7 +374,10 @@ async fn call_sandbox(state: &Arc<HostState>, name: &str, input: &Value) -> Resu
             Ok(serde_json::to_string(&info).unwrap_or_default())
         }
         "sandbox_info" => {
-            let sandbox = input.get("name").and_then(Value::as_str).unwrap_or("default");
+            let sandbox = input
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("default");
             let list = state.boxes_service.list_sandboxes().await?;
             let found = list.into_iter().find(|item| item.tenant == sandbox);
             match found {
@@ -284,7 +386,11 @@ async fn call_sandbox(state: &Arc<HostState>, name: &str, input: &Value) -> Resu
             }
         }
         "sandbox_delete" => {
-            let sandbox = input.get("name").and_then(Value::as_str).unwrap_or("").trim();
+            let sandbox = input
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
             if sandbox.is_empty() || sandbox == "default" {
                 return Err("default 沙箱不能删除".to_string());
             }
@@ -296,7 +402,11 @@ async fn call_sandbox(state: &Arc<HostState>, name: &str, input: &Value) -> Resu
 }
 
 /// 调上游 MCP（skill / khala / boxes / 宿主自己聚合端点里的远程工具）。
-async fn call_upstream(state: &Arc<HostState>, name: &str, input: &Value) -> Result<String, String> {
+async fn call_upstream(
+    state: &Arc<HostState>,
+    name: &str,
+    input: &Value,
+) -> Result<String, String> {
     let tool = state
         .upstream_defs
         .lock()
@@ -308,13 +418,26 @@ async fn call_upstream(state: &Arc<HostState>, name: &str, input: &Value) -> Res
     let Some(tool) = tool else {
         return Err(format!("未知工具：{name}"));
     };
-    let config = upstream_mcp_config(state, &tool.server)
-        .ok_or_else(|| format!("上游端点不可用：{}", tool.server))?;
+
+    // 沙箱工具先解析目标租户并剥掉宿主层路由参数 `sandbox`，避免上游 schema 报未知字段。
+    let mut call_args = input.clone();
+    let config = if tool.server == "boxes" {
+        let tenant = sandbox_for_boxes(input)?;
+        if let Some(map) = call_args.as_object_mut() {
+            map.remove("sandbox");
+        }
+        upstream_mcp_config_for(state, &tool.server, Some(&tenant))
+            .ok_or_else(|| format!("上游端点不可用：{}", tool.server))?
+    } else {
+        upstream_mcp_config_for(state, &tool.server, None)
+            .ok_or_else(|| format!("上游端点不可用：{}", tool.server))?
+    };
+
     let server = core::McpServer::connect(config)
         .await
         .map_err(|error| error.to_string())?;
     let result = server
-        .call_tool(&tool.name, input.clone())
+        .call_tool(&tool.name, call_args)
         .await
         .map_err(|error| error.to_string())?;
     // 把 MCP 结果的内容块拼成文本。
@@ -326,21 +449,24 @@ async fn call_upstream(state: &Arc<HostState>, name: &str, input: &Value) -> Res
         .join("\n");
     let is_error = result.is_error == Some(true);
     server.shutdown().await;
-    if is_error {
-        Err(text)
-    } else {
-        Ok(text)
-    }
+    if is_error { Err(text) } else { Ok(text) }
 }
 
 /// 各上游服务器的 `McpConfig`（`http://127.0.0.1:<port>/<prefix>/mcp` + Bearer）。
-pub fn upstream_mcp_config(state: &Arc<HostState>, server: &str) -> Option<core::McpConfig> {
+pub fn upstream_mcp_config_for(
+    state: &Arc<HostState>,
+    server: &str,
+    boxes_tenant: Option<&str>,
+) -> Option<core::McpConfig> {
     let (path, token): (String, &str) = match server {
         "skill" => ("/skill/mcp".to_string(), state.skill_token.as_str()),
         "khala-read" => ("/khala/mcp".to_string(), state.khala_read_token.as_str()),
-        "khala-write" => ("/khala/write/mcp".to_string(), state.khala_write_token.as_str()),
+        "khala-write" => (
+            "/khala/write/mcp".to_string(),
+            state.khala_write_token.as_str(),
+        ),
         "boxes" => (
-            format!("/boxes/tenants/{}/mcp", sandbox_for_boxes()),
+            format!("/boxes/tenants/{}/mcp", boxes_tenant.unwrap_or("default")),
             state.boxes_token.as_str(),
         ),
         _ => return None,
@@ -353,6 +479,19 @@ pub fn upstream_mcp_config(state: &Arc<HostState>, server: &str) -> Option<core:
     })
 }
 
-fn sandbox_for_boxes() -> String {
-    "default".to_string()
+#[cfg(test)]
+mod tests {
+    use super::{sandbox_for_boxes, with_sandbox_param};
+    use serde_json::json;
+
+    #[test]
+    fn sandbox_param_validates_and_injects() {
+        assert_eq!(sandbox_for_boxes(&json!({})).unwrap(), "default");
+        assert_eq!(sandbox_for_boxes(&json!({"sandbox": "build-2"})).unwrap(), "build-2");
+        for bad in ["../evil", "a/b", "a b", "..", &"x".repeat(65)] {
+            assert!(sandbox_for_boxes(&json!({"sandbox": bad})).is_err());
+        }
+        let schema = with_sandbox_param(json!({"type": "object", "properties": {"path": {}}, "required": ["path"]}));
+        assert!(schema["properties"]["sandbox"].is_object() && schema["required"] == json!(["path"]));
+    }
 }

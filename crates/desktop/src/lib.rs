@@ -1,5 +1,4 @@
-//! iris-app 宿主：把 infer / khala / boxes / skill 四个 crate 挂在同一个回环
-//! 端口的不同路径前缀下，再提供 `/api/*` 给单会话前端。
+//! iris-app 宿主库：装配四个组件、聚合工具、策略审批与会话接口。
 
 pub mod agent_mcp;
 pub mod api;

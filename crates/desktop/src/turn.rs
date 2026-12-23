@@ -17,6 +17,15 @@ use crate::state::HostState;
 /// 跑一轮对话。SSE 通道与取消令牌由调用方（`POST /api/chat`）先建好并
 /// `state.begin_turn`；这里负责发请求、折事件、落会话、发 `done`。
 pub async fn run_turn(state: Arc<HostState>, text: String) {
+    let epoch = state.current_turn_epoch();
+    // 无论回合正常结束、提前失败还是任务被中止，离开时把残留待审批全部按拒绝唤醒。
+    struct DenyPendingOnDrop(Arc<HostState>);
+    impl Drop for DenyPendingOnDrop {
+        fn drop(&mut self) {
+            self.0.pending.deny_all();
+        }
+    }
+    let _pending_guard = DenyPendingOnDrop(Arc::clone(&state));
     let assistant_id = format!("msg-{}", state.next_call_id());
     state.begin_assistant(assistant_id);
 
@@ -61,20 +70,21 @@ pub async fn run_turn(state: Arc<HostState>, text: String) {
     let call = Call::new(message)
         .streaming(true)
         .metadata(Some(metadata))
-        .cancel(cancel);
+        .cancel(cancel.clone());
 
     let state_for_emit = Arc::clone(&state);
-    let mut on_update = |update: Update| match update {
+    let mut on_update = |update: Update| {
+        if state_for_emit.current_turn_epoch() != epoch {
+            return;
+        }
+        match update {
         Update::Text(delta) => {
             state_for_emit.push_text("text", &delta);
             state_for_emit.emit("text", serde_json::json!({"delta": delta}));
         }
         Update::Replace(text) => {
             state_for_emit.replace_text("text", text.clone());
-            state_for_emit.emit(
-                "replace",
-                serde_json::json!({"kind": "text", "text": text}),
-            );
+                state_for_emit.emit("replace", serde_json::json!({"kind": "text", "text": text}));
         }
         Update::Reasoning(delta) => {
             state_for_emit.push_text("reasoning", &delta);
@@ -88,6 +98,7 @@ pub async fn run_turn(state: Arc<HostState>, text: String) {
             );
         }
         Update::Progress(_) => {}
+        }
     };
     let mut emitter = Emitter::new(true, &mut on_update);
     let reply = core::a2a::call(&client, call, |event| emitter.apply(event)).await;
@@ -96,6 +107,10 @@ pub async fn run_turn(state: Arc<HostState>, text: String) {
     }
     drop(emitter);
 
+    // 若期间执行了清空会话或开启了新回合，旧回合不得再写入 session.json 或清掉新回合句柄。
+    if state.current_turn_epoch() != epoch {
+        return;
+    }
     let mut session = state.session_snapshot();
     session.messages.push(crate::session::ChatMessage {
         id: format!("user-{}", state.next_call_id()),
@@ -116,7 +131,12 @@ pub async fn run_turn(state: Arc<HostState>, text: String) {
         }
         Err(error) => {
             let _ = state.save_session(session);
+            if cancel.is_cancelled() {
+                state.emit("done", serde_json::json!({"cancelled": true}));
+            } else {
             state.emit("error", serde_json::json!({"message": error.to_string()}));
+                state.emit("done", serde_json::json!({}));
+            }
         }
     }
     state.end_turn();

@@ -43,6 +43,8 @@ pub struct HostState {
     turn: Mutex<Option<UnboundedSender<TurnEvent>>>,
     /// 当前回合的取消令牌。
     turn_cancel: Mutex<Option<core::Cancel>>,
+    /// 回合代次：每次新回合开始或清空会话时递增，防止旧回合晚到结果覆盖新会话。
+    turn_epoch: std::sync::atomic::AtomicU64,
     /// 当前回合正在构造的助手消息（文本、思考与工具片段都在这里累积）。
     turn_assistant: Mutex<Option<crate::session::ChatMessage>>,
     /// 本轮会话级「始终允许」的工具集合（重启失效）。
@@ -121,6 +123,7 @@ impl HostState {
             workspace_root,
             turn: Mutex::new(None),
             turn_cancel: Mutex::new(None),
+            turn_epoch: std::sync::atomic::AtomicU64::new(0),
             turn_assistant: Mutex::new(None),
             session_allowed: Mutex::new(Vec::new()),
             next_call: AtomicU64::new(1),
@@ -178,6 +181,8 @@ impl HostState {
 
     /// 设置当前回合的 SSE 发送端与取消令牌。
     pub fn begin_turn(&self, sender: UnboundedSender<TurnEvent>, cancel: core::Cancel) {
+        self.turn_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         *self.turn.lock().unwrap_or_else(|error| error.into_inner()) = Some(sender);
         *self
             .turn_cancel
@@ -213,11 +218,35 @@ impl HostState {
     /// 推一条事件给前端。
     pub fn emit(&self, event: &str, data: Value) {
         if let Some(sender) = self.turn_sender() {
-            let _ = sender.send(TurnEvent {
+            let send_result = sender.send(TurnEvent {
                 event: event.to_string(),
                 data,
             });
+            // 前端关页/刷新导致 SSE 通道关闭：立刻取消后台回合并拒绝所有挂起审批，
+            // 不让模型在无人接收结果的情况下继续空跑。
+            if send_result.is_err() && event != "done" && event != "error" {
+                if let Some(cancel) = self.turn_cancel() {
+                    cancel.cancel();
         }
+                self.pending.deny_all();
+            }
+        }
+    }
+
+    /// 当前回合代次。
+    pub fn current_turn_epoch(&self) -> u64 {
+        self.turn_epoch.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// 清空会话/取消时使旧回合失效并清掉句柄（不动已持久化文件）。
+    pub fn invalidate_turn(&self) {
+        self.turn_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.end_turn();
+        *self
+            .turn_assistant
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
     }
 
     /// 开始一条新的助手消息。
@@ -257,9 +286,7 @@ impl HostState {
             ("text", _) => message.parts.push(crate::session::MessagePart::Text {
                 text: delta.to_string(),
             }),
-            ("reasoning", _) => message
-                .parts
-                .push(crate::session::MessagePart::Reasoning {
+            ("reasoning", _) => message.parts.push(crate::session::MessagePart::Reasoning {
                     text: delta.to_string(),
                 }),
             _ => {}
@@ -346,7 +373,9 @@ impl HostState {
             id: id.to_string(),
             name: update.name.unwrap_or_else(|| id.to_string()),
             input: update.input.unwrap_or(Value::Null),
-            state: update.state.unwrap_or(crate::session::ToolState::InputAvailable),
+            state: update
+                .state
+                .unwrap_or(crate::session::ToolState::InputAvailable),
             output: update.output,
             error_text: update.error_text,
             approval: update.approval,

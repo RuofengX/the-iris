@@ -63,7 +63,7 @@ fn sibling_socket(read_socket: &Path, suffix: &str) -> PathBuf {
 /// `Authorization: Bearer <凭据>`。
 ///
 /// 宿主可以把返回的 `Router` 用 `.nest("/skill", ...)` 挂到自己的回环端口上
-/// （与 boxes、khala 的 `http_router` 同形），不必各开端口。
+/// （boxes 用 `http_router`、khala 用 `mcp_router` 同理嵌套），不必各开端口。
 pub fn mcp_router<H>(handler: H, auth: Option<Arc<core::config::EndpointToken>>) -> Router
 where
     H: ServerHandler + Clone + Send + Sync + 'static,

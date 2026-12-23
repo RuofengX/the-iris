@@ -7,7 +7,8 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "preview": "vite preview",
-    "typecheck": "tsc -b --pretty false"
+    "typecheck": "tsc -b --pretty false",
+    "test": "node --test src/lib/tool-terminal.test.ts src/lib/stream.test.ts src/lib/process-segments.test.ts"
   },
   "dependencies": {
     "@ai-sdk/react": "^4.0.212",

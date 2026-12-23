@@ -3,15 +3,10 @@ import { createRoot } from "react-dom/client"
 
 import "./index.css"
 import App from "./App"
+import { initTheme } from "./lib/theme"
 
-// 主题跟随系统：给 <html> 打上 dark / light 类，供 shadcn 的 dark: 变体使用。
-const media = window.matchMedia("(prefers-color-scheme: dark)")
-function applyTheme() {
-  document.documentElement.classList.toggle("dark", media.matches)
-  document.documentElement.classList.toggle("light", !media.matches)
-}
-applyTheme()
-media.addEventListener("change", applyTheme)
+// 主题：默认跟随系统，手动切换后记住选择（dark / light 类供 shadcn dark: 变体使用）。
+initTheme()
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>

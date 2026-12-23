@@ -283,13 +283,13 @@ mod tests {
     }
 
     #[test]
-    fn 默认配置包含四个根且只有_agents_可写() {
+    fn 默认配置包含四个根且全部只读() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         clear();
         let config = Config::load().unwrap();
         let aliases: Vec<&str> = config.roots.iter().map(|r| r.alias.as_str()).collect();
         assert_eq!(aliases, ["agents", "claude", "pi", "codex"]);
-        assert!(config.roots[0].writable);
+        assert!(!config.roots[0].writable);
         assert!(!config.roots[1].writable);
         assert!(!config.roots[2].writable);
         assert!(!config.roots[3].writable);

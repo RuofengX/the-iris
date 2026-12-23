@@ -135,7 +135,7 @@ APPDIR="${CARGO_TARGET_DIR:-$HOME/Coding/iris-shared-target}/release/bundle/appi
 # 在 devShell（不是 FHS）里用 ldd 扫出缺的库，从 nix store 拷进 AppDir/usr/lib。
 LIBDIR="$APPDIR/usr/lib"
 for round in 1 2 3; do
-  miss="$(LD_LIBRARY_PATH="$LIBDIR" ldd "$APPDIR/usr/bin/iris-desktop" 2>/dev/null \
+  miss="$(LD_LIBRARY_PATH="$LIBDIR" ldd "$APPDIR/usr/bin/iris-app" 2>/dev/null \
           | grep 'not found' | awk '{print $1}' | sort -u || true)"
   [ -z "$miss" ] && break
   changed=0
@@ -146,7 +146,7 @@ for round in 1 2 3; do
   [ "$changed" = 1 ] || break
 done
 chmod -R a+rX "$APPDIR" 2>/dev/null || true
-chmod a+rx "$APPDIR/AppRun" "$APPDIR/usr/bin/iris-desktop" 2>/dev/null || true
+chmod a+rx "$APPDIR/AppRun" "$APPDIR/usr/bin/iris-app" 2>/dev/null || true
 
 # 用 Tauri 缓存的 appimage 插件把补全的 AppDir 重新打成 AppImage。
 PLUGIN="$HOME/.cache/tauri/linuxdeploy-plugin-appimage.AppImage"

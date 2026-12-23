@@ -62,7 +62,7 @@ fn set(entries: &[(&str, PolicyValue)]) -> BTreeMap<String, PolicyValue> {
 
 fn strict() -> BTreeMap<String, PolicyValue> {
     use PolicyValue::*;
-    set(&[
+    with_upstream_ask(set(&[
         ("*", Allow),
         ("local_shell", Off),
         ("local_fs_write", Off),
@@ -77,12 +77,30 @@ fn strict() -> BTreeMap<String, PolicyValue> {
         ("policy_list", Allow),
         ("policy_get", Allow),
         ("policy_create", Off),
-    ])
+    ]))
+}
+
+/// 外部组件（技能库、知识图谱）的写/删工具清单：在 `standard` 与 `strict` 默认策略下
+/// 都需要用户审批（`ask`）；沙箱容器内的 `shell`/`fs_*` 仍保持默认放行。
+pub const UPSTREAM_WRITE_TOOLS: &[&str] = &[
+    "skill_create", "skill_write", "skill_write_file", "skill_delete",
+    "create_graph", "delete_graph", "add_agent", "add_node", "link_nodes", "write_entry",
+    "claim_node", "submit_node", "fail_node", "cancel_node", "retry_node", "supersede_node",
+    "revise_node", "accept_graph", "finish_graph", "run_graph", "pause_graph", "step_graph",
+    "write_experience", "verify_experience", "expand_method", "export_replay",
+    "create_method", "add_method_node", "link_method_nodes", "update_method_status",
+];
+
+fn with_upstream_ask(mut set: BTreeMap<String, PolicyValue>) -> BTreeMap<String, PolicyValue> {
+    for name in UPSTREAM_WRITE_TOOLS {
+        set.insert((*name).to_string(), PolicyValue::Ask);
+    }
+    set
 }
 
 fn standard() -> BTreeMap<String, PolicyValue> {
     use PolicyValue::*;
-    set(&[
+    with_upstream_ask(set(&[
         ("*", Allow),
         ("local_shell", Ask),
         ("local_fs_read", Ask),
@@ -97,7 +115,7 @@ fn standard() -> BTreeMap<String, PolicyValue> {
         ("policy_list", Allow),
         ("policy_get", Allow),
         ("policy_create", Allow),
-    ])
+    ]))
 }
 
 fn relaxed() -> BTreeMap<String, PolicyValue> {
@@ -115,6 +133,32 @@ fn open() -> BTreeMap<String, PolicyValue> {
 }
 
 impl PolicyConfig {
+    /// 配置版本升级时把内置预设里新增的工具键补进已有同名策略集（只补缺失键，
+    /// 不覆盖用户对某个工具的显式设置）；缺失的内置策略集整体补上。
+    /// 返回是否发生了变更。
+    pub fn upgrade_builtin_entries(&mut self) -> bool {
+        let mut changed = false;
+        for (name, builtin) in builtin_sets() {
+            match self.sets.get_mut(&name) {
+                Some(existing) => {
+                    for (key, value) in builtin {
+                        if let std::collections::btree_map::Entry::Vacant(entry) =
+                            existing.entry(key)
+                        {
+                            entry.insert(value);
+                            changed = true;
+                        }
+                    }
+                }
+                None => {
+                    self.sets.insert(name, builtin);
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
     /// 查某个工具在当前策略集下的策略值。
     pub fn value_for(&self, tool: &str) -> PolicyValue {
         let set = self
@@ -128,5 +172,41 @@ impl PolicyConfig {
             .copied()
             .or_else(|| set.get("*").copied())
             .unwrap_or(PolicyValue::Allow)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PolicyConfig, PolicyValue, UPSTREAM_WRITE_TOOLS};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn upstream_writes_ask_and_sandbox_allowed() {
+        assert_eq!(UPSTREAM_WRITE_TOOLS.len(), 30);
+        let standard = PolicyConfig::default();
+        for name in UPSTREAM_WRITE_TOOLS {
+            assert_eq!(standard.value_for(name), PolicyValue::Ask);
+        }
+        for name in ["shell", "fs_read", "sandbox_list", "skills_list", "skill_load", "list_graphs", "policy_create"] {
+            assert_eq!(standard.value_for(name), PolicyValue::Allow, "{name}");
+        }
+        assert_eq!(standard.value_for("local_shell"), PolicyValue::Ask);
+        let strict = PolicyConfig { active: "strict".into(), ..standard.clone() };
+        for name in UPSTREAM_WRITE_TOOLS {
+            assert_eq!(strict.value_for(name), PolicyValue::Ask);
+        }
+        assert_eq!(strict.value_for("local_shell"), PolicyValue::Off);
+    }
+
+    #[test]
+    fn upgrade_fills_only_missing_keys() {
+        let mut cfg = PolicyConfig {
+            active: "standard".into(),
+            sets: BTreeMap::from([("standard".into(), BTreeMap::from([("*".into(), PolicyValue::Allow), ("skill_write".into(), PolicyValue::Allow)]))]),
+        };
+        assert!(cfg.upgrade_builtin_entries());
+        assert_eq!(cfg.value_for("skill_write"), PolicyValue::Allow);
+        assert_eq!(cfg.value_for("skill_delete"), PolicyValue::Ask);
+        assert!(cfg.sets.contains_key("open") && !cfg.upgrade_builtin_entries());
     }
 }

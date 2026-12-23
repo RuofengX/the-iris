@@ -4,7 +4,9 @@
 @custom-variant dark (&:is(.dark *));
 
 :root {
-  --radius: 0.625rem;
+  --radius: 6px;
+  --term-bg: rgba(255, 255, 255, 0.97);
+  --term-fg: #1e2736;
   --background: oklch(1 0 0);
   --foreground: oklch(0.145 0 0);
   --card: oklch(1 0 0);
@@ -40,7 +42,9 @@
 }
 
 .dark {
-  --background: oklch(0.145 0 0);
+  --background: oklch(0.14 0.012 264);
+  --term-bg: rgba(13, 16, 23, 0.97);
+  --term-fg: #d8dfeb;
   --foreground: oklch(0.985 0 0);
   --card: oklch(0.205 0 0);
   --card-foreground: oklch(0.985 0 0);
@@ -77,10 +81,10 @@
 @theme inline {
   --font-sans: ui-sans-serif, system-ui, sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, monospace;
-  --radius-sm: calc(var(--radius) - 4px);
-  --radius-md: calc(var(--radius) - 2px);
-  --radius-lg: var(--radius);
-  --radius-xl: calc(var(--radius) + 4px);
+  --radius-sm: 4px;
+  --radius-md: 5px;
+  --radius-lg: 6px;
+  --radius-xl: 8px;
   --color-background: var(--background);
   --color-foreground: var(--foreground);
   --color-card: var(--card);
@@ -128,4 +132,238 @@
     @apply bg-background text-foreground;
     overflow: hidden;
   }
+}
+
+/* 终端工具卡：背景画在 ::before（z-index 0），柔光 canvas 在其上（z-index 1），正文在最上层（z-index 2）。 */
+.term-tool-card {
+  isolation: isolate;
+  border-radius: 6px !important;
+}
+.term-tool-card > div {
+  border-radius: 6px !important;
+}
+.term-tool-card::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  border-radius: inherit;
+  background: var(--term-bg);
+  border: 1px solid var(--border);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  transition: border-color 0.24s ease;
+}
+.term-tool-card[data-focus-active="true"]::before {
+  border-color: color-mix(in srgb, var(--glow-a, #5b8cff) 24%, var(--border));
+}
+.term-head {
+  cursor: pointer;
+  background: transparent;
+  border: 0;
+}
+.term-head:hover .term-prompt,
+.term-head:focus-visible .term-prompt {
+  color: var(--foreground);
+}
+.term-head:focus-visible {
+  border-radius: 0;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--glow-a, #ffbe7a) 45%, transparent);
+}
+.term-prompt {
+  color: var(--muted-foreground);
+}
+.dark .term-prompt {
+  color: #737d91;
+}
+.term-tool-card[data-focus-active="true"] .term-prompt {
+  color: var(--glow-a, #8aa9ff);
+  text-shadow: 0 0 12px color-mix(in srgb, var(--glow-a, #5b8cff) 45%, transparent);
+}
+.term-status {
+  text-shadow: 0 1px 5px var(--term-bg);
+}
+.term-status.running {
+  color: var(--foreground);
+}
+.term-dur {
+  color: var(--muted-foreground);
+  opacity: 0.8;
+  font-variant-numeric: tabular-nums;
+}
+
+
+
+.composer-shell [data-slot="input-group"] {
+  border-radius: 6px;
+  background: var(--term-bg);
+  border-color: var(--border);
+  box-shadow: none;
+  transition: border-color 0.15s ease;
+}
+.composer-shell [data-slot="input-group"]:has([data-slot="input-group-control"]:focus-visible) {
+  border-color: color-mix(in srgb, var(--glow-a, #6ec6ff) 40%, var(--border));
+  box-shadow: none;
+}
+.composer-shell [data-slot="input-group-addon"] {
+  padding-top: 6px;
+  padding-bottom: 8px;
+}
+.composer-shell button[type="submit"] {
+  border-radius: 4px;
+}
+
+.iris-conversation > div[style*="overflow"] {
+  overflow-x: hidden !important;
+}
+
+/* 背景点亮图层：预先画好的彩色波点 + CSS 椭圆蒙版，只做 opacity 合成器交叉淡化 */
+.ambient-lit-canvas {
+  will-change: opacity;
+  transition: opacity 320ms cubic-bezier(0.45, 0, 0.55, 1);
+  -webkit-mask-image: radial-gradient(
+    ellipse var(--mw, 480px) var(--mh, 180px) at var(--mx, 50%) var(--my, 50%),
+    #000 0%,
+    rgba(0, 0, 0, 0.92) 38%,
+    rgba(0, 0, 0, 0.42) 68%,
+    transparent 100%
+  );
+  mask-image: radial-gradient(
+    ellipse var(--mw, 480px) var(--mh, 180px) at var(--mx, 50%) var(--my, 50%),
+    #000 0%,
+    rgba(0, 0, 0, 0.92) 38%,
+    rgba(0, 0, 0, 0.42) 68%,
+    transparent 100%
+  );
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ambient-lit-canvas {
+    transition: none;
+  }
+}
+
+/* 实时柔光 canvas：位于卡片底（z-index 0）之上、内容（z-index 2）之下 */
+.term-tool-card::before {
+  z-index: 0;
+}
+.term-glow-live {
+  position: absolute;
+  inset: -72px;
+  z-index: 1;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 200ms ease-out;
+}
+.term-glow-live[data-active="true"] {
+  opacity: 1;
+}
+.term-glow-live canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .term-glow-live { transition: none; }
+}
+
+html:not(.dark) .term-tool-card[data-focus-active="true"] .term-prompt {
+  color: var(--foreground);
+}
+
+/* 小圆角体系：卡片与弹窗 6px，按钮与输入控件 4px，兼顾小按钮精致感 */
+button,
+input,
+textarea,
+select,
+[role="button"],
+[role="switch"] {
+  border-radius: 4px !important;
+}
+[role="dialog"],
+[role="menu"],
+[role="listbox"],
+.rounded-lg,
+.rounded-xl,
+.rounded-2xl,
+.rounded-full {
+  border-radius: 6px !important;
+}
+.rounded-sm,
+.rounded-md {
+  border-radius: 4px !important;
+}
+.top-icon-btn,
+button[aria-label="最小化"],
+button[aria-label="最大化"],
+button[aria-label="关闭"] {
+  border-radius: 4px !important;
+}
+
+.top-icon-btn svg {
+  width: 14px;
+  height: 14px;
+  stroke-width: 1.5;
+}
+.top-icon-btn {
+  box-shadow: none;
+}
+.composer-shell button[type="submit"] {
+  width: 26px !important;
+  height: 26px !important;
+  min-width: 26px !important;
+  padding: 0 !important;
+}
+.composer-shell button[type="submit"] svg {
+  width: 13px !important;
+  height: 13px !important;
+}
+
+
+/* 统一主列轨：顶栏内容、会话消息/工具卡、底部输入框共享完全相同的左右边界 */
+.app-column-inner {
+  width: 100% !important;
+  max-width: 760px !important;
+  margin-left: auto !important;
+  margin-right: auto !important;
+  padding-left: 20px !important;
+  padding-right: 20px !important;
+  box-sizing: border-box;
+}
+/* 工具卡内文字竖轨：与命令首字严格同一列（pl-3 12 + 图标 13 + 间距 9 = 34px） */
+.term-tool-card .term-body {
+  padding-left: 34px !important;
+}
+.term-tool-card .tool-input-pad {
+  padding-left: 34px !important;
+}
+
+
+/* 横向平铺工具格：紧凑态（运行中多列或单行未展开）用小两行头部；展开看详情时恢复单行宽排 */
+.term-tool-card[data-compact="true"] .tool-tag {
+  display: none !important;
+}
+.term-tool-card[data-compact="true"] .term-head {
+  flex-wrap: wrap;
+  height: auto;
+  min-height: 48px;
+  gap: 2px 6px;
+  padding: 6px 10px;
+}
+.term-tool-card[data-compact="true"] .term-head > span.min-w-0 {
+  flex: 0 1 calc(100% - 19px);
+}
+.term-tool-card[data-compact="true"] .term-head .tool-head-right {
+  flex-basis: 100%;
+  margin-left: 19px;
+  gap: 6px;
+  font-size: 10.5px;
+  justify-content: space-between;
+}
+.term-tool-card[data-compact="true"] .term-body {
+  padding-left: 10px !important;
+}
+.tool-tile-grid > * {
+  will-change: transform;
 }

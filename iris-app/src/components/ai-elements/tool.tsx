@@ -1,173 +1,317 @@
-"use client";
+"use client"
 
-import { Badge } from "@/components/ui/badge";
 import {
   Collapsible,
   CollapsibleContent,
   CollapsibleTrigger,
-} from "@/components/ui/collapsible";
-import { cn } from "@/lib/utils";
-import type { DynamicToolUIPart, ToolUIPart } from "ai";
+} from "@/components/ui/collapsible"
+import { ToolFocusGlow } from "@/components/focus-atmosphere"
 import {
-  CheckCircleIcon,
+  formatInputEcho,
+  isToolRunning,
+  parseToolOutput,
+  runningStatusText,
+  tokenizeJsonLine,
+  type JsonToken,
+  type OutputTone,
+} from "@/lib/tool-terminal"
+import type { ToolPart } from "@/lib/types"
+import { cn } from "@/lib/utils"
+import {
+  CheckIcon,
   ChevronDownIcon,
-  CircleIcon,
   ClockIcon,
-  WrenchIcon,
-  XCircleIcon,
-} from "lucide-react";
-import type { ComponentProps, ReactNode } from "react";
-import { isValidElement } from "react";
+  LoaderCircleIcon,
+  ShieldAlertIcon,
+  XIcon,
+} from "lucide-react"
+import { useEffect, useMemo, useState, type ComponentProps } from "react"
 
-import { CodeBlock } from "./code-block";
+// 直角灯箱：独立磨砂方框（0 圆角），仅运行中的工具点亮冷/暖灯膜。
+export type ToolProps = ComponentProps<typeof Collapsible> & {
+  active?: boolean
+}
 
-export type ToolProps = ComponentProps<typeof Collapsible>;
-
-export const Tool = ({ className, ...props }: ToolProps) => (
+export const Tool = ({ className, active = false, children, ...props }: ToolProps) => (
   <Collapsible
-    className={cn("group not-prose mb-4 w-full rounded-md border", className)}
+    className={cn("term-tool-card group relative w-full rounded-none", className)}
+    data-focus-active={active ? "true" : undefined}
     {...props}
-  />
-);
+  >
+    <ToolFocusGlow active={active} />
+    <div className="relative z-[2] overflow-hidden rounded-none">{children}</div>
+  </Collapsible>
+)
 
-export type ToolPart = ToolUIPart | DynamicToolUIPart;
+export const ToolContent = ({ className, ...props }: ComponentProps<typeof CollapsibleContent>) => (
+  <CollapsibleContent className={cn("outline-none", className)} {...props} />
+)
 
-export type ToolHeaderProps = {
-  title?: string;
-  className?: string;
-} & (
-  | { type: ToolUIPart["type"]; state: ToolUIPart["state"]; toolName?: never }
-  | {
-      type: DynamicToolUIPart["type"];
-      state: DynamicToolUIPart["state"];
-      toolName: string;
-    }
-);
+export type ToolHeaderProps = Omit<ComponentProps<typeof CollapsibleTrigger>, "children"> & {
+  command: string
+  args?: string
+  tag?: string
+  state: ToolPart["state"]
+  errorText?: string
+  canExpand?: boolean
+}
 
-const statusLabels: Record<ToolPart["state"], string> = {
-  "approval-requested": "等待审批",
-  "approval-responded": "已响应",
+const STATUS_LABELS: Record<string, string> = {
+  "approval-requested": "待审批",
+  "approval-responded": "已允许",
   "input-available": "执行中",
   "input-streaming": "准备中",
   "output-available": "已完成",
   "output-denied": "已拒绝",
   "output-error": "出错",
-};
+}
 
-const statusIcons: Record<ToolPart["state"], ReactNode> = {
-  "approval-requested": <ClockIcon className="size-4 text-yellow-600" />,
-  "approval-responded": <CheckCircleIcon className="size-4 text-blue-600" />,
-  "input-available": <ClockIcon className="size-4 animate-pulse" />,
-  "input-streaming": <CircleIcon className="size-4" />,
-  "output-available": <CheckCircleIcon className="size-4 text-green-600" />,
-  "output-denied": <XCircleIcon className="size-4 text-orange-600" />,
-  "output-error": <XCircleIcon className="size-4 text-red-600" />,
-};
+function isQuietStop(state: string, errorText?: string): boolean {
+  return state === "output-error" && (errorText === "已取消" || errorText === "已中断")
+}
 
-export const getStatusBadge = (status: ToolPart["state"]) => (
-  <Badge className="gap-1.5 rounded-full text-xs" variant="secondary">
-    {statusIcons[status]}
-    {statusLabels[status]}
-  </Badge>
-);
+function RunningElapsed() {
+  const [seconds, setSeconds] = useState(0)
+  useEffect(() => {
+    const start = Date.now()
+    const id = window.setInterval(() => {
+      setSeconds(Math.floor((Date.now() - start) / 1000))
+    }, 1000)
+    return () => window.clearInterval(id)
+  }, [])
+  const mm = String(Math.floor(seconds / 60)).padStart(2, "0")
+  const ss = String(seconds % 60).padStart(2, "0")
+  return <span className="term-dur font-mono text-[10.5px]">{mm}:{ss}</span>
+}
+
+function StatusInline({ state, errorText }: { state: string; errorText?: string }) {
+  if (isQuietStop(state, errorText)) {
+    return <span className="term-status inline-flex items-center gap-1 text-muted-foreground">{errorText}</span>
+  }
+  if (state === "input-available" || state === "input-streaming") {
+    return (
+      <>
+        <span className="term-status running inline-flex items-center gap-1 font-semibold">
+          <LoaderCircleIcon className="size-3 animate-spin" strokeWidth={1.8} />
+          {STATUS_LABELS[state]}
+        </span>
+        <RunningElapsed />
+      </>
+    )
+  }
+  if (state === "output-available") {
+    return (
+      <span className="term-status done inline-flex items-center gap-1">
+        <CheckIcon className="size-3 text-foreground/75" strokeWidth={1.8} />
+        {STATUS_LABELS[state]}
+      </span>
+    )
+  }
+  if (state === "output-denied") {
+    return (
+      <span className="term-status inline-flex items-center gap-1 text-muted-foreground">
+        <XIcon className="size-3" strokeWidth={1.6} />
+        {STATUS_LABELS[state]}
+      </span>
+    )
+  }
+  if (state === "output-error") {
+    return (
+      <span className="term-status inline-flex items-center gap-1 text-destructive">
+        <XIcon className="size-3" strokeWidth={1.8} />
+        {STATUS_LABELS[state]}
+      </span>
+    )
+  }
+  return (
+    <span className="term-status inline-flex items-center gap-1 text-amber-600 dark:text-amber-400">
+      {state === "approval-requested" ? (
+        <ShieldAlertIcon className="size-3.5" strokeWidth={1.6} />
+      ) : (
+        <ClockIcon className="size-3.5" strokeWidth={1.6} />
+      )}
+      {STATUS_LABELS[state] ?? state}
+    </span>
+  )
+}
 
 export const ToolHeader = ({
-  className,
-  title,
-  type,
+  command,
+  args,
+  tag,
   state,
-  toolName,
+  canExpand = true,
+  errorText,
+  className,
   ...props
-}: ToolHeaderProps) => {
-  const derivedName =
-    type === "dynamic-tool" ? toolName : type.split("-").slice(1).join("-");
-
-  return (
-    <CollapsibleTrigger
-      className={cn(
-        "flex w-full items-center justify-between gap-4 p-3",
-        className
+}: ToolHeaderProps) => (
+  <CollapsibleTrigger
+    type="button"
+    className={cn("term-head flex h-[38px] w-full items-center gap-[9px] px-3 text-left outline-none", className)}
+    {...props}
+  >
+    <svg className="term-prompt size-[13px] shrink-0" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={1.7} strokeLinecap="square" aria-hidden="true">
+      <path d="M3.5 4.5 8 8l-4.5 3.5M8.5 12h4" />
+    </svg>
+    <span className="min-w-0 flex-1 overflow-hidden text-ellipsis whitespace-nowrap font-mono text-[12.5px] font-semibold text-[var(--term-fg)]">
+      {command}
+      {args ? <span className="font-normal text-muted-foreground"> {args}</span> : null}
+    </span>
+    <span className="tool-head-right flex shrink-0 items-center gap-2.5 text-[11px]">
+      {tag ? (
+        <span className="tool-tag hidden font-mono text-[10.5px] text-muted-foreground/75 md:inline">{tag}</span>
+      ) : null}
+      <StatusInline state={state} errorText={errorText} />
+      {canExpand ? (
+        <ChevronDownIcon className="size-3 text-muted-foreground/60 transition-transform duration-200 group-data-[state=open]:rotate-180" strokeWidth={1.5} />
+      ) : (
+        <span className="w-3" />
       )}
-      {...props}
-    >
-      <div className="flex items-center gap-2">
-        <WrenchIcon className="size-4 text-muted-foreground" />
-        <span className="font-medium text-sm">{title ?? derivedName}</span>
-        {getStatusBadge(state)}
-      </div>
-      <ChevronDownIcon className="size-4 text-muted-foreground transition-transform group-data-[state=open]:rotate-180" />
-    </CollapsibleTrigger>
-  );
-};
+    </span>
+  </CollapsibleTrigger>
+)
 
-export type ToolContentProps = ComponentProps<typeof CollapsibleContent>;
+export type ToolBodyProps = ComponentProps<"div">
 
-export const ToolContent = ({ className, ...props }: ToolContentProps) => (
-  <CollapsibleContent
+export const ToolBody = ({ className, ...props }: ToolBodyProps) => (
+  <div
     className={cn(
-      "data-[state=closed]:fade-out-0 data-[state=closed]:slide-out-to-top-2 data-[state=open]:slide-in-from-top-2 space-y-4 p-4 text-popover-foreground outline-none data-[state=closed]:animate-out data-[state=open]:animate-in",
+      "term-body px-3 pb-2.5 pl-[14px] font-mono text-[11.5px] leading-[1.66] text-[var(--term-fg)]",
       className
     )}
     {...props}
   />
-);
+)
 
-export type ToolInputProps = ComponentProps<"div"> & {
-  input: ToolPart["input"];
-};
+const TONE_CLASS: Record<OutputTone, string> = {
+  normal: "text-foreground/90",
+  dim: "text-muted-foreground/80",
+  ok: "text-foreground",
+  error: "text-destructive",
+}
 
-export const ToolInput = ({ className, input, ...props }: ToolInputProps) => (
-  <div className={cn("space-y-2 overflow-hidden", className)} {...props}>
-    <h4 className="font-medium text-muted-foreground text-xs uppercase tracking-wide">
-      参数
-    </h4>
-    <div className="rounded-md bg-muted/50">
-      <CodeBlock code={JSON.stringify(input, null, 2)} language="json" />
-    </div>
-  </div>
-);
+// 单色代码染色：统一用主题墨色，仅靠字重区分键名，不用多色语法高亮。
+const TOKEN_CLASS: Record<JsonToken["kind"], string> = {
+  key: "font-semibold text-foreground",
+  string: "text-foreground/90",
+  number: "text-foreground/85",
+  literal: "text-foreground/85",
+  punct: "text-muted-foreground/75",
+}
 
-export type ToolOutputProps = ComponentProps<"div"> & {
-  output: ToolPart["output"];
-  errorText: ToolPart["errorText"];
-};
+function JsonLine({ line }: { line: string }) {
+  const tokens = useMemo(() => tokenizeJsonLine(line), [line])
+  return (
+    <>
+      {tokens.map((t, i) => (
+        <span key={`${i}-${t.text}`} className={TOKEN_CLASS[t.kind]}>{t.text}</span>
+      ))}
+    </>
+  )
+}
 
-export const ToolOutput = ({
-  className,
-  output,
-  errorText,
-  ...props
-}: ToolOutputProps) => {
-  if (!(output || errorText)) {
-    return null;
+export type ToolOutputProps = Omit<ComponentProps<"div">, "part"> & {
+  toolPart: ToolPart
+  expanded: boolean
+}
+
+export const ToolOutput = ({ toolPart: part, expanded, className, ...props }: ToolOutputProps) => {
+  const parsed = useMemo(
+    () => parseToolOutput(part),
+    [part.state, part.output, part.errorText]
+  )
+  const running = isToolRunning(part.state)
+
+  if (parsed.kind === "empty") {
+    return (
+      <ToolBody className={className} {...props}>
+        <div className="truncate text-muted-foreground/80">
+          {running ? (
+            <>
+              {runningStatusText(part.name)}
+            </>
+          ) : (
+            "（无输出）"
+          )}
+        </div>
+      </ToolBody>
+    )
   }
 
-  let Output = <div>{output as ReactNode}</div>;
-
-  if (typeof output === "object" && !isValidElement(output)) {
-    Output = (
-      <CodeBlock code={JSON.stringify(output, null, 2)} language="json" />
-    );
-  } else if (typeof output === "string") {
-    Output = <CodeBlock code={output} language="json" />;
+  if (parsed.kind === "json") {
+    return (
+      <ToolBody className={className} {...props}>
+        {expanded ? (
+          <pre className="m-0 max-h-44 overflow-auto whitespace-pre font-mono text-[11.5px] leading-[1.62]">
+            {parsed.pretty.split("\n").map((line, i) => (
+              <div key={`l-${i}`}><JsonLine line={line} /></div>
+            ))}
+          </pre>
+        ) : (
+          <div className="truncate" title={parsed.compact}>
+            <JsonLine line={parsed.compact} />
+          </div>
+        )}
+      </ToolBody>
+    )
   }
 
   return (
-    <div className={cn("space-y-2", className)} {...props}>
-      <h4 className="font-medium text-muted-foreground text-xs uppercase tracking-wide">
-        {errorText ? "错误" : "结果"}
-      </h4>
+    <ToolBody className={className} {...props}>
+      {expanded ? (
+        <div className="max-h-44 overflow-y-auto">
+          {parsed.lines.map((line, i) => (
+            <div key={`r-${i}`} className={cn("truncate", TONE_CLASS[line.tone])} title={line.text}>
+              {line.text}
+            </div>
+          ))}
+        </div>
+      ) : (
+        <div className={cn("truncate", TONE_CLASS[parsed.tail.tone])} title={parsed.tail.text}>
+          {parsed.tail.text}
+        </div>
+      )}
+    </ToolBody>
+  )
+}
+
+export type ToolInputProps = Omit<ComponentProps<"div">, "input"> & {
+  toolName: string
+  input: ToolPart["input"]
+  full?: boolean
+}
+
+export const ToolInput = ({ toolName, input, full = false, className, ...props }: ToolInputProps) => {
+  if (full) {
+    if (input === undefined || input === null) return null
+    const text = typeof input === "string" ? input : JSON.stringify(input, null, 2)
+    if (!text || text === "{}") return null
+    return (
       <div
         className={cn(
-          "overflow-x-auto rounded-md text-xs [&_table]:w-full",
-          errorText
-            ? "bg-destructive/10 text-destructive"
-            : "bg-muted/50 text-foreground"
+          "tool-input-pad tool-extra-input px-3 pb-2 font-mono text-[10.5px] leading-[1.6] text-muted-foreground",
+          className
         )}
+        {...props}
       >
-        {errorText && <div>{errorText}</div>}
-        {Output}
+        <div className="mb-0.5 text-[10px] text-muted-foreground/60">参数</div>
+        <pre className="m-0 max-h-40 overflow-auto font-mono whitespace-pre">{text}</pre>
       </div>
+    )
+  }
+  const text = formatInputEcho(toolName, input)
+  if (!text) return null
+  return (
+    <div
+      className={cn(
+        "tool-input-pad tool-extra-input truncate px-3 pb-2.5 font-mono text-[10.5px] text-muted-foreground/80",
+        className
+      )}
+      title={text}
+      {...props}
+    >
+      <span className="text-muted-foreground/60">参数 </span>
+      {text}
     </div>
-  );
-};
+  )
+}

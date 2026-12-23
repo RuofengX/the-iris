@@ -12,12 +12,13 @@ import {
 import { Spinner } from "@/components/ui/spinner"
 
 export type ComposerProps = {
+  model?: string | null
   streaming: boolean
   onSubmit: (text: string) => void
   onStop: () => void
 }
 
-export function Composer({ streaming, onSubmit, onStop }: ComposerProps) {
+export function Composer({ model, streaming, onSubmit, onStop }: ComposerProps) {
   function handleSubmit(message: PromptInputMessage) {
     const text = message.text.trim()
     if (!text || streaming) {
@@ -27,18 +28,23 @@ export function Composer({ streaming, onSubmit, onStop }: ComposerProps) {
   }
 
   return (
-    <div className="mx-auto w-full max-w-[760px] shrink-0 px-4 pb-3">
-      <div className="flex flex-col gap-2">
+    <div className="composer-shell app-column-inner relative z-10 shrink-0 pt-1.5 pb-2.5">
+      <div className="flex flex-col gap-1.5">
         <PromptInput onSubmit={handleSubmit}>
           <PromptInputBody>
             <PromptInputTextarea
-              className="max-h-48 min-h-[72px] resize-none overflow-x-hidden"
+              className="max-h-40 min-h-[44px] resize-none overflow-x-hidden pt-3.5 pb-2 text-[13px] leading-5"
               disabled={streaming}
               placeholder="输入消息，Enter 发送，Shift+Enter 换行"
             />
           </PromptInputBody>
           <PromptInputFooter>
             <PromptInputTools>
+              {model && (
+                <span className="rounded-none bg-muted/70 px-1.5 py-0.5 font-mono text-[10.5px] text-muted-foreground">
+                  {model}
+                </span>
+              )}
               {streaming && (
                 <span className="flex items-center gap-1.5 text-muted-foreground text-xs">
                   <Spinner className="size-3" />
@@ -47,6 +53,8 @@ export function Composer({ streaming, onSubmit, onStop }: ComposerProps) {
               )}
             </PromptInputTools>
             <PromptInputSubmit
+              className="size-[26px] p-0"
+              size="icon-xs"
               onStop={streaming ? onStop : undefined}
               status={streaming ? "streaming" : "ready"}
             />

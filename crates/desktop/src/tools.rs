@@ -114,7 +114,7 @@ pub fn builtin_specs() -> Vec<(&'static str, &'static str, Value)> {
         ),
         (
             "sandbox_create",
-            "新建一个沙箱（给语义化的名字）",
+            "新建一个沙箱（给语义化的名字）；之后可在 shell / fs_* 的 sandbox 参数里传这个名字在该沙箱中执行",
             json!({"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}),
         ),
         (
@@ -179,9 +179,7 @@ pub fn catalog(state: &HostState) -> Vec<ToolEntry> {
             });
         }
     }
-    entries.sort_by(|a, b| {
-        (group_rank(a.group), &a.name).cmp(&(group_rank(b.group), &b.name))
-    });
+    entries.sort_by(|a, b| (group_rank(a.group), &a.name).cmp(&(group_rank(b.group), &b.name)));
     entries
 }
 
@@ -198,7 +196,11 @@ fn group_rank(group: &str) -> u8 {
 }
 
 /// 本轮实际交给模型的本机工具调用入口：宿主内置实现。
-pub fn call_local(state: &Arc<HostState>, name: &str, input: &Value) -> Result<String, String> {
+pub async fn call_local(
+    state: &Arc<HostState>,
+    name: &str,
+    input: &Value,
+) -> Result<String, String> {
     let args = input;
     match name {
         "local_shell" => {
@@ -206,15 +208,24 @@ pub fn call_local(state: &Arc<HostState>, name: &str, input: &Value) -> Result<S
             if command.trim().is_empty() {
                 return Err("command 不能为空".to_string());
             }
-            let timeout = args.get("timeout_secs").and_then(Value::as_u64).unwrap_or(0);
+            let timeout = args
+                .get("timeout_secs")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
             let local = state.local.clone();
             let command = command.to_string();
-            futures::executor::block_on(local.shell(&command, timeout))
+            local.shell(&command, timeout, state.turn_cancel()).await
         }
         "local_fs_read" => {
             let path = args.get("path").and_then(Value::as_str).unwrap_or("");
-            let offset = args.get("offset").and_then(Value::as_u64).map(|v| v as usize);
-            let limit = args.get("limit").and_then(Value::as_u64).map(|v| v as usize);
+            let offset = args
+                .get("offset")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize);
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize);
             state.local.fs_read(path, offset, limit)
         }
         "local_fs_write" => {
@@ -226,13 +237,22 @@ pub fn call_local(state: &Arc<HostState>, name: &str, input: &Value) -> Result<S
             let path = args.get("path").and_then(Value::as_str).unwrap_or("");
             let old = args.get("old_string").and_then(Value::as_str).unwrap_or("");
             let new = args.get("new_string").and_then(Value::as_str).unwrap_or("");
-            let all = args.get("replace_all").and_then(Value::as_bool).unwrap_or(false);
+            let all = args
+                .get("replace_all")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             state.local.fs_edit(path, old, new, all)
         }
         "local_fs_list" => {
             let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
-            let recursive = args.get("recursive").and_then(Value::as_bool).unwrap_or(false);
-            let max_depth = args.get("max_depth").and_then(Value::as_u64).map(|v| v as usize);
+            let recursive = args
+                .get("recursive")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let max_depth = args
+                .get("max_depth")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize);
             state.local.fs_list(path, recursive, max_depth)
         }
         "local_fs_stat" => {
@@ -245,7 +265,10 @@ pub fn call_local(state: &Arc<HostState>, name: &str, input: &Value) -> Result<S
         }
         "local_fs_remove" => {
             let path = args.get("path").and_then(Value::as_str).unwrap_or("");
-            let recursive = args.get("recursive").and_then(Value::as_bool).unwrap_or(false);
+            let recursive = args
+                .get("recursive")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             state.local.fs_remove(path, recursive)
         }
         other => Err(format!("未知的本机工具：{other}")),
@@ -273,8 +296,14 @@ pub fn call_memory(state: &Arc<HostState>, name: &str, input: &Value) -> Result<
         }
         "memory_read" => {
             let topic = input.get("topic").and_then(Value::as_str).unwrap_or("");
-            let offset = input.get("offset").and_then(Value::as_u64).map(|v| v as usize);
-            let limit = input.get("limit").and_then(Value::as_u64).map(|v| v as usize);
+            let offset = input
+                .get("offset")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize);
+            let limit = input
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize);
             state.memory.read(topic, offset, limit)
         }
         other => Err(format!("未知的记忆工具：{other}")),
@@ -318,7 +347,11 @@ pub fn call_settings(state: &Arc<HostState>, name: &str, input: &Value) -> Resul
             }
         }
         "policy_create" => {
-            let name = input.get("name").and_then(Value::as_str).unwrap_or("").trim();
+            let name = input
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
             if name.is_empty() {
                 return Err("name 不能为空".to_string());
             }
@@ -333,13 +366,18 @@ pub fn call_settings(state: &Arc<HostState>, name: &str, input: &Value) -> Resul
                 return Err(format!("策略集已存在：{name}"));
             }
             let mut set: BTreeMap<String, crate::policy::PolicyValue> = BTreeMap::new();
-            let source = input.get("from").and_then(Value::as_str).unwrap_or(&config.policy.active);
+            let source = input
+                .get("from")
+                .and_then(Value::as_str)
+                .unwrap_or(&config.policy.active);
             if let Some(source_set) = config.policy.sets.get(source) {
                 set = source_set.clone();
             }
             if let Some(overrides) = input.get("tools").and_then(Value::as_object) {
                 for (key, value) in overrides {
-                    if let Ok(policy) = serde_json::from_value::<crate::policy::PolicyValue>(value.clone()) {
+                    if let Ok(policy) =
+                        serde_json::from_value::<crate::policy::PolicyValue>(value.clone())
+                    {
                         set.insert(key.clone(), policy);
                     }
                 }
@@ -347,7 +385,10 @@ pub fn call_settings(state: &Arc<HostState>, name: &str, input: &Value) -> Resul
             config.policy.sets.insert(name.to_string(), set);
             // 模型只能新建策略集，不能自己应用：`active` 保持原样。
             state.save_config(config)?;
-            Ok(json!({"created": name, "note": "已保存，需用户在工具弹窗里切换到它才生效"}).to_string())
+            Ok(
+                json!({"created": name, "note": "已保存，需用户在工具弹窗里切换到它才生效"})
+                    .to_string(),
+            )
         }
         other => Err(format!("未知的设置工具：{other}")),
     }

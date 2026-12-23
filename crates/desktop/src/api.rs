@@ -12,7 +12,7 @@ use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put, any};
+use axum::routing::{any, get, post, put};
 use futures::stream::Stream;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -188,7 +188,10 @@ pub async fn rebuild_iris_card(state: &Shared) {
 }
 
 /// `PUT /api/provider`：写 infer 的运行时 provider 配置。
-async fn put_provider(State(state): State<Shared>, axum::Json(body): axum::Json<Value>) -> Response {
+async fn put_provider(
+    State(state): State<Shared>,
+    axum::Json(body): axum::Json<Value>,
+) -> Response {
     let url = format!("{}/infer/provider", state.base_url);
     let response = reqwest::Client::new()
         .put(url)
@@ -227,7 +230,11 @@ async fn post_chat(State(state): State<Shared>, axum::Json(body): axum::Json<Val
         .trim()
         .to_string();
     if text.is_empty() {
-        return (StatusCode::BAD_REQUEST, axum::Json(json!({"error": "消息不能为空"}))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({"error": "消息不能为空"})),
+        )
+            .into_response();
     }
     let (sender, receiver) = mpsc::unbounded_channel::<TurnEvent>();
     let cancel = core::Cancel::new();
@@ -277,32 +284,60 @@ async fn post_approval(
         .and_then(Value::as_str)
         .unwrap_or("deny");
     if !matches!(decision, "once" | "session" | "deny") {
-        return (StatusCode::BAD_REQUEST, axum::Json(json!({"error": "decision 不合法"}))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({"error": "decision 不合法"})),
+        )
+            .into_response();
     }
     if state.pending.resolve(&id, decision) {
         axum::Json(json!({"ok": true})).into_response()
     } else {
-        (StatusCode::NOT_FOUND, axum::Json(json!({"error": "审批项不存在或已处理"}))).into_response()
+        (
+            StatusCode::NOT_FOUND,
+            axum::Json(json!({"error": "审批项不存在或已处理"})),
+        )
+            .into_response()
     }
 }
 
 /// `POST /api/session/reset`：清空会话（不动 `memory/`）。
 async fn post_reset(State(state): State<Shared>) -> axum::Json<Value> {
+    if let Some(cancel) = state.turn_cancel() {
+        cancel.cancel();
+    }
+    state.pending.deny_all();
+    state.invalidate_turn();
     let _ = state.save_session(crate::session::SessionFile::default());
     axum::Json(json!({"ok": true}))
 }
 
 /// `PUT /api/policy/active`：切换当前策略集。
-async fn put_policy_active(State(state): State<Shared>, axum::Json(body): axum::Json<Value>) -> Response {
-    let name = body.get("name").and_then(Value::as_str).unwrap_or("").trim();
+async fn put_policy_active(
+    State(state): State<Shared>,
+    axum::Json(body): axum::Json<Value>,
+) -> Response {
+    let name = body
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
     let mut config = state.config_snapshot();
     if !config.policy.sets.contains_key(name) {
-        return (StatusCode::NOT_FOUND, axum::Json(json!({"error": format!("策略集不存在：{name}")}))).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            axum::Json(json!({"error": format!("策略集不存在：{name}")})),
+        )
+            .into_response();
     }
     config.policy.active = name.to_string();
     match state.save_config(config) {
         Ok(()) => axum::Json(json!({"ok": true})).into_response(),
-        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": error}))).into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"error": error})),
+        )
+            .into_response(),
     }
 }
 
@@ -313,7 +348,11 @@ async fn put_policy_set(
     axum::Json(body): axum::Json<Value>,
 ) -> Response {
     let Some(tools) = body.get("tools").and_then(Value::as_object) else {
-        return (StatusCode::BAD_REQUEST, axum::Json(json!({"error": "缺少 tools"}))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({"error": "缺少 tools"})),
+        )
+            .into_response();
     };
     let mut set = BTreeMap::new();
     for (tool, value) in tools {
@@ -334,16 +373,24 @@ async fn put_policy_set(
     config.policy.sets.insert(name.clone(), set);
     match state.save_config(config) {
         Ok(()) => axum::Json(json!({"ok": true})).into_response(),
-        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error": error}))).into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"error": error})),
+        )
+            .into_response(),
     }
 }
 
 /// `POST /api/archive`：手动归档当前话题（把消息写进 `memory/`，然后清空会话并换新 contextId）。
-async fn post_archive(State(state): State<Shared>) -> axum::Json<Value> {
+async fn post_archive(State(state): State<Shared>) -> Response {
     let session = state.session_snapshot();
     let mut transcript = String::new();
     for message in &session.messages {
-        let role = if message.role == "user" { "用户" } else { "助手" };
+        let role = if message.role == "user" {
+            "用户"
+        } else {
+            "助手"
+        };
         let mut text = String::new();
         for part in &message.parts {
             if let crate::session::MessagePart::Text { text: chunk } = part {
@@ -355,16 +402,33 @@ async fn post_archive(State(state): State<Shared>) -> axum::Json<Value> {
         }
     }
     if transcript.trim().is_empty() {
-        return axum::Json(json!({"error": "当前会话没有可归档的内容"}));
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({"error": "当前会话没有可归档的内容"})),
+        )
+            .into_response();
     }
+    // 写入前取消并作废旧回合，避免归档后旧回合晚到结果重新写回会话。
+    if let Some(cancel) = state.turn_cancel() {
+        cancel.cancel();
+    }
+    state.pending.deny_all();
+    state.invalidate_turn();
     let topic = format!("topic-{}", chrono_stamp());
     match state.memory.write(&topic, "归档的话题", &transcript) {
         Ok(file) => {
-            // 归档后会话清空：消息与上下文都重开（归档文件留在 memory/）。
             let _ = state.save_session(crate::session::SessionFile::default());
-            axum::Json(json!({"ok": true, "file": file}))
+            (
+                StatusCode::OK,
+                axum::Json(json!({"ok": true, "file": file})),
+            )
+                .into_response()
         }
-        Err(error) => axum::Json(json!({"error": error})),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"error": error})),
+        )
+            .into_response(),
     }
 }
 

@@ -1,7 +1,7 @@
 # the-iris
 
 the-iris 项目的 Rust 工作区：以上下文为中心的 agent 基础件，分成七个 crate（六个服务/库 crate 加一个端到端测试 crate）。
-桌面端 `iris-app/` 正在按 React 重构（只有一个会话的极简前端，接入 infer / khala / boxes / skill），PRD 见 [`docs/prd/iris-app.md`](docs/prd/iris-app.md)。桌面壳在 `crates/desktop`（Tauri 2）：Linux 打 AppImage（`bash scripts/package-appimage.sh`），macOS 打 app/dmg，Windows 打 nsis/msi。
+桌面端 `iris-app/` 正在按 React 重构（只有一个会话的极简前端，接入 infer / khala / boxes / skill），PRD 见 [`docs/prd/iris-app.md`](docs/prd/iris-app.md)。桌面应用 `app` 在 `crates/desktop`（Tauri 2，包名与二进制 `iris-app`，内含宿主与四个集成组件）：Linux 打 AppImage（`bash scripts/package-appimage.sh`），macOS 打 app/dmg，Windows 打 nsis/msi。
 
 ## 工作区结构
 
@@ -102,7 +102,8 @@ cargo run -p boxes --bin boxes -- serve
 
 ## 文档
 
-- [`docs/prd/iris-app.md`](docs/prd/iris-app.md)：桌面端 PRD（单会话极简界面、工具与审批、上下文归档、配置与存储边界）。
+- [`docs/prd/iris-app.md`](docs/prd/iris-app.md)：桌面端 `app` PRD（Tauri 单应用、单会话极简界面、拼接账本与审批、上下文归档、配置与存储边界）。
+- 组件契约 PRD：[`docs/prd/components.md`](docs/prd/components.md)（总纲）、[`infer.md`](docs/prd/infer.md)、[`khala.md`](docs/prd/khala.md)、[`skill.md`](docs/prd/skill.md)、[`boxes.md`](docs/prd/boxes.md)。
 - [`docs/guide/infer.md`](docs/guide/infer.md)：infer 用户指南（路由与两个绑定、卡片 CRUD 与 `mcp`、会话与任务隔离、工具合并、boxes 注入、客户端接入、已知边界）。
 - [`docs/guide/khala.md`](docs/guide/khala.md)：khala 用户指南（配置、MCP 端点与工具、节点 A2A、存储恢复、示例）。
 - [`docs/guide/irish.md`](docs/guide/irish.md)：irish 用户指南（命令行参数、输入路由、AI 对话行为、`::` 本机 shell MCP、配置与登录 shell 集成）。

@@ -1,19 +1,37 @@
 [package]
-name = "iris-desktop"
+name = "iris-app"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "iris-app 的桌面壳：Tauri 窗口 + 内嵌宿主"
+description = "Iris 桌面智能体（唯一 Tauri 应用：宿主集成组件 + 窗口 + 前端）"
 
 [[bin]]
-name = "iris-desktop"
+name = "iris-app"
 path = "src/main.rs"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-iris-app-host = { path = "../app-host" }
 tauri = { version = "2", features = [] }
-tokio.workspace = true
 core = { path = "../core" }
+infer = { path = "../infer" }
+khala = { path = "../khala" }
+boxes = { path = "../boxes" }
+skill = { path = "../skill" }
+axum.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tower.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+reqwest.workspace = true
+a2a-lf.workspace = true
+a2a-client-lf.workspace = true
+rmcp = { workspace = true, features = ["macros", "server", "transport-streamable-http-server"] }
+getrandom.workspace = true
+hex.workspace = true
+rustix = { workspace = true, features = ["process"] }
+landlock = "0.4"
