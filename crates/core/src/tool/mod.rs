@@ -11,7 +11,10 @@ pub mod a2a;
 pub mod mcp;
 pub mod mcp_result;
 
-pub use a2a::{A2aCardBuilder, A2aToolError, AgentCard, DEFAULT_PREFIX};
+pub use a2a::{
+    A2aCardBuilder, A2aToolError, AgentCard, DEFAULT_PREFIX, reply_to_output,
+    reply_to_output_with_space,
+};
 pub use mcp::{McpConfig, McpError, McpServer};
 
 use std::collections::HashSet;

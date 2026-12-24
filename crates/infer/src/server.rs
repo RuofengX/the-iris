@@ -43,7 +43,7 @@
 //!
 //! 两种方式的主体规则不变：对外入口用 token 摘要，本机 UDS 用连接方 uid。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -134,8 +134,73 @@ impl Connected<axum::serve::IncomingStream<'_, tokio::net::UnixListener>> for Pe
 }
 
 /// 入口算出的调用主体，放在请求扩展里，由 [`dispatch`] 写进 [`PRINCIPAL_HEADER`]。
+///
+/// 公开可构造：宿主对端网关创建 `Principal::new("peer:<peer_id>")`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Principal(String);
+
+impl Principal {
+    /// 校验并构造主体：非空、无控制字符、长度不超过 128。
+    pub fn new(raw: impl Into<String>) -> Result<Self, String> {
+        let raw = raw.into();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("主体不能为空".to_string());
+        }
+        if trimmed.len() > 128 {
+            return Err("主体长度不能超过 128".to_string());
+        }
+        if trimmed.chars().any(|ch| ch.is_control()) {
+            return Err("主体不能包含控制字符".to_string());
+        }
+        Ok(Self(trimmed.to_string()))
+    }
+
+    /// 主体字符串。
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for Principal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// 请求级 MCP 注入策略（门控入口用）。
 #[derive(Debug, Clone)]
-struct Principal(String);
+pub enum McpInjection {
+    /// 保留客户端请求级的 `iris.mcp`（仅可信内部入口）。
+    AllowClient,
+    /// 不写：剥掉外部值后不注入新的。
+    Deny,
+    /// 服务端按当前会话上下文算出的可信 MCP 列表。
+    ReplaceWith(Vec<McpConfig>),
+}
+
+/// 门控对单次请求的准入决定。
+#[derive(Debug, Clone)]
+pub struct GateDecision {
+    /// 调用主体（已认证）。
+    pub principal: Principal,
+    /// 允许访问的卡片集合；`None` 不按集合过滤本地卡（可信内部入口）。
+    pub allowed_cards: Option<std::collections::BTreeSet<String>>,
+    /// 请求级 `iris.mcp` 的处理方式。
+    pub mcp_injection: McpInjection,
+    /// 是否允许本请求携带 `iris.parent_task_id`。
+    pub allow_parent_task_id: bool,
+    /// 本作用域是否允许 `delegate` 与 `allow_self`。
+    pub scope_allow_delegate: bool,
+}
+
+/// 门控：根据已认证请求给出准入决定。
+#[async_trait::async_trait]
+pub trait AgentAccessGate: Send + Sync {
+    /// 根据请求（扩展里可能有网关已放入的 [`Principal`]、也可能要看头）给出
+    /// 决定；`None` 表示拒绝（401）。
+    async fn decide(&self, request: &Request<Body>) -> Option<GateDecision>;
+}
 
 /// 本机入口的主体名：`uid:<n>`；读不到 peer 凭据时是 `uid:unknown`。
 fn uid_principal(peer: Option<PeerUid>) -> Principal {
@@ -183,6 +248,7 @@ async fn uds_principal(mut request: Request<Body>, next: Next) -> Response {
         .get::<ConnectInfo<PeerUid>>()
         .map(|info| info.0);
     request.extensions_mut().insert(uid_principal(peer));
+    request.extensions_mut().insert(UdsOrigin);
     next.run(request).await
 }
 
@@ -273,6 +339,38 @@ impl InferServer {
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> Result<(), InferError> {
         self.serve(Some(listener), false, shutdown).await
+    }
+
+    /// 只绑定并服务本机 UDS（`0660`、带 `ConnectInfo<PeerUid>`、退出删套接字）。
+    ///
+    /// 不要求 `http.listen` 非空，也不开对外 HTTP 入口：嵌入宿主用它跑内部
+    /// 委派与 `allow_self`。
+    pub async fn serve_uds(
+        self,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+    ) -> Result<(), InferError> {
+        let InferServer { socket, uds, .. } = self;
+        let listener = bind_unix_with(
+            &socket,
+            SocketOptions {
+                mode: 0o660,
+                group: None,
+            },
+        )
+        .await?;
+        let result = axum::serve(
+            listener,
+            uds.into_make_service_with_connect_info::<PeerUid>(),
+        )
+        .with_graceful_shutdown(shutdown)
+        .await
+        .map_err(InferError::Serve);
+        match tokio::fs::remove_file(&socket).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => eprintln!("infer：删除套接字 {} 失败：{error}", socket.display()),
+        }
+        result
     }
 
     /// [`run`](Self::run) / [`run_with_shutdown`](Self::run_with_shutdown) /
@@ -405,19 +503,20 @@ pub async fn build(config: &Config) -> Result<InferServer, InferError> {
         match runtime {
             Some(provider) if !provider.model.trim().is_empty() => {
                 let mut resolved = model_config.provider.clone();
-                resolved.model = provider.model.clone();
                 if !provider.base_url.trim().is_empty() {
                     resolved.base_url = Some(provider.base_url.clone());
                 }
                 if model_key_file.is_file() {
                     resolved.api_key_file = Some(model_key_file.display().to_string());
                 }
+                // 命名 provider 表（`fast/chat` 之类）照旧生效。
+                let providers = model_config.providers.clone();
                 let reference = if reference.trim().is_empty() {
                     provider.model.clone()
                 } else {
                     reference.to_string()
                 };
-                core::config::build_model(&resolved, &Default::default(), &reference)
+                core::config::build_model(&resolved, &providers, &reference)
                     .map_err(|error| error.to_string())
             }
             _ => model_config
@@ -504,11 +603,22 @@ async fn connect_default_mcp(config: &Config) -> Result<Vec<DynamicTool>, InferE
     Ok(tools)
 }
 
+/// 请求扩展标记：这个请求来自本机 UDS 入口（卡片地址基址用 `http://localhost`）。
+#[derive(Debug, Clone, Copy)]
+pub struct UdsOrigin;
+
+/// 请求扩展：门控入口带入的准入决定（见 [`gated_agents_router`]）。
+#[derive(Debug, Clone)]
+struct GateContext {
+    allowed_cards: Option<std::collections::BTreeSet<String>>,
+    mcp_injection: McpInjection,
+    allow_parent_task_id: bool,
+    scope_allow_delegate: bool,
+    public_base: String,
+}
+
 /// 本机 UDS 路由：全部卡片的 A2A 路由、健康检查，加上把连接方 uid 算成主体的
 /// 中间件（见 [`uds_principal`]）。
-///
-/// 路由本身只从请求扩展里取主体；直接用本路由（不挂这层中间件）时所有请求都归到
-/// [`NO_PRINCIPAL`](crate::executor::NO_PRINCIPAL)。
 pub fn uds_router(registry: Arc<Registry>) -> Router {
     agents_router(registry)
         .route("/healthz", get(|| async { "ok" }))
@@ -519,14 +629,268 @@ pub fn uds_router(registry: Arc<Registry>) -> Router {
 ///
 /// `/agents/{id}/...` 按 id 交给该卡片自己的单智能体路由：剩余路径原样转发，
 /// 所以官方 `jsonrpc_router`、`rest::rest_router` 与 `agent_card_router` 不用重写。
-///
-/// 主体不由这层行：本路由只从请求扩展里取入口中间件算好的 [`Principal`]，没经过
-/// 入口（直接挂本路由调用）就没有主体，全部归到 `NO_PRINCIPAL`。
 pub fn agents_router(registry: Arc<Registry>) -> Router {
     Router::new()
+        .route("/agents", get(list_agents))
+        .route(
+            "/agents/{id}/.well-known/agent-card.json",
+            get(serve_agent_card),
+        )
         .route("/agents/{id}/{*rest}", any(dispatch))
         .route("/.well-known/agent-card.json", get(root_card))
         .with_state(registry)
+}
+
+/// `GET /agents`：列出当前入口可见的卡片（门控按 `allowed_cards` 过滤；默认全部本地卡）。
+async fn list_agents(State(registry): State<Arc<Registry>>, request: Request<Body>) -> Response {
+    let gate = request.extensions().get::<GateContext>().cloned();
+    let uds = request.extensions().get::<UdsOrigin>().is_some();
+    let mut cards = Vec::new();
+    for spec in registry.list().await {
+        if let Some(gate) = &gate
+            && let Some(allowed) = &gate.allowed_cards
+            && !allowed.contains(&spec.id)
+        {
+            continue;
+        }
+        cards.push(card_for(&registry, &spec, gate.as_ref(), uds));
+    }
+    Json(cards).into_response()
+}
+
+/// `GET /agents/{id}/.well-known/agent-card.json`：按入口基址与 ACL 返回单卡。
+async fn serve_agent_card(
+    State(registry): State<Arc<Registry>>,
+    AxumPath(id): AxumPath<String>,
+    request: Request<Body>,
+) -> Response {
+    let gate = request.extensions().get::<GateContext>().cloned();
+    let uds = request.extensions().get::<UdsOrigin>().is_some();
+    if let Some(gate) = &gate
+        && let Some(allowed) = &gate.allowed_cards
+        && !allowed.contains(&id)
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Some(spec) = registry.get(&id).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    Json(card_for(&registry, &spec, gate.as_ref(), uds)).into_response()
+}
+
+/// 门控的 A2A 路由（供对端 HTTPS 入口复用）：按 `AgentAccessGate` 过滤卡片，
+/// 入站 `iris.mcp` / 保留 metadata 统一在这里清洗，入口写入内部开关。
+///
+/// `public_base` 必须是规范化 base（纯 https origin，测试可用本机 loopback http），
+/// 尾部 `/` 在这里去掉；非法时 panic（启动期配置错误）。
+pub fn gated_agents_router(
+    registry: Arc<Registry>,
+    gate: Arc<dyn AgentAccessGate>,
+    public_base: String,
+) -> Router {
+    let public_base = normalize_public_base(&public_base);
+    let state = GatedState {
+        registry,
+        gate,
+        public_base,
+    };
+    Router::new()
+        .route("/agents", get(list_agents))
+        .route(
+            "/agents/{id}/.well-known/agent-card.json",
+            get(serve_agent_card),
+        )
+        .route("/agents/{id}/{*rest}", any(dispatch))
+        .route("/.well-known/agent-card.json", get(root_card))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            gated_middleware,
+        ))
+        .with_state(state.registry)
+}
+
+#[derive(Clone)]
+struct GatedState {
+    registry: Arc<Registry>,
+    gate: Arc<dyn AgentAccessGate>,
+    public_base: String,
+}
+
+fn normalize_public_base(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let url = url::Url::parse(trimmed).unwrap_or_else(|error| {
+        panic!("public_base 不是合法 URL: {trimmed} ({error})");
+    });
+    assert!(
+        url.username().is_empty() && url.password().is_none(),
+        "public_base 不能带 userinfo"
+    );
+    assert!(url.query().is_none(), "public_base 不能带 query");
+    assert!(url.fragment().is_none(), "public_base 不能带 fragment");
+    let scheme = url.scheme();
+    let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    assert!(
+        scheme == "https" || (scheme == "http" && loopback),
+        "public_base 必须是 https origin（测试可为本机 loopback http）: {trimmed}"
+    );
+    trimmed.to_string()
+}
+
+/// 门控中间件：调 `gate.decide`、清洗 metadata、写入请求扩展。
+async fn gated_middleware(
+    State(state): State<GatedState>,
+    mut request: Request<Body>,
+    next: Next,
+) -> Response {
+    let decision = state.gate.decide(&request).await;
+    let Some(decision) = decision else {
+        let mut response = (StatusCode::UNAUTHORIZED, "未认证").into_response();
+        response.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            header::HeaderValue::from_static("Bearer"),
+        );
+        return response;
+    };
+    let gate_context = GateContext {
+        allowed_cards: decision.allowed_cards,
+        mcp_injection: decision.mcp_injection,
+        allow_parent_task_id: decision.allow_parent_task_id,
+        scope_allow_delegate: decision.scope_allow_delegate,
+        public_base: state.public_base.clone(),
+    };
+    request.extensions_mut().insert(decision.principal);
+    request.extensions_mut().insert(gate_context);
+    // 只在发消息类请求上统一重写 metadata；其它请求原样放行。
+    let is_send = is_send_request(&request);
+    if !is_send {
+        return next.run(request).await;
+    }
+    let (parts, body) = request.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, MAX_REQUEST_BODY_BYTES).await else {
+        return (StatusCode::PAYLOAD_TOO_LARGE, "请求体过大").into_response();
+    };
+    let body = match rewrite_metadata(&bytes, &parts) {
+        Some(rewritten) => Body::from(rewritten),
+        None => Body::from(bytes),
+    };
+    next.run(Request::from_parts(parts, body)).await
+}
+
+/// 请求是否是发消息类请求（JSON-RPC 的 Send* 或 REST 的 message:send/stream）。
+fn is_send_request(request: &Request<Body>) -> bool {
+    if request.extensions().get::<GateContext>().is_none()
+        && request.extensions().get::<UdsOrigin>().is_none()
+        && request.extensions().get::<Principal>().is_none()
+    {
+        return true;
+    }
+    let path = request.uri().path();
+    if path.ends_with("/message:send")
+        || path.ends_with("/message:stream")
+        || path.ends_with("/message/send")
+        || path.ends_with("/message/stream")
+    {
+        return true;
+    }
+    // JSON-RPC 一律 POST 到 /agents/<id>/jsonrpc；其它路径只在 body 里有 method 时处理。
+    path.ends_with("/jsonrpc")
+}
+
+/// 从门控扩展里取请求级 metadata 改写结果；`None` 表示 body 不用改。
+fn rewrite_metadata(body: &[u8], parts: &axum::http::request::Parts) -> Option<Vec<u8>> {
+    let gate = parts.extensions.get::<GateContext>()?;
+    let mut value: Value = serde_json::from_slice(body).ok()?;
+    // JSON-RPC 请求：params 里有 message；REST：整个 body 就是 SendMessageRequest。
+    let params: &mut serde_json::Map<String, Value> = if value.get("method").is_some() {
+        let method = value.get("method")?.as_str()?;
+        if method != a2a::jsonrpc::methods::SEND_MESSAGE
+            && method != a2a::jsonrpc::methods::SEND_STREAMING_MESSAGE
+        {
+            return None;
+        }
+        value.get_mut("params")?.as_object_mut()?
+    } else {
+        value.as_object_mut()?
+    };
+    let message = params.entry("message").or_insert_with(|| json!({}));
+    if let Some(message) = message.as_object_mut() {
+        let empty = message
+            .get("contextId")
+            .and_then(Value::as_str)
+            .is_none_or(|text| text.trim().is_empty());
+        if empty {
+            message.insert(
+                "contextId".to_string(),
+                json!(crate::delegate::new_trace_id()),
+            );
+        }
+        if let Some(metadata) = message.get_mut("metadata").and_then(Value::as_object_mut) {
+            sanitize_inbound_metadata(metadata);
+        }
+    }
+    let request_metadata = params
+        .entry("metadata")
+        .or_insert_with(|| Value::Object(Default::default()));
+    let request_metadata = request_metadata.as_object_mut()?;
+    sanitize_inbound_metadata(request_metadata);
+    match &gate.mcp_injection {
+        McpInjection::AllowClient => {}
+        McpInjection::Deny => {
+            request_metadata.remove(META_MCP);
+        }
+        McpInjection::ReplaceWith(list) => match serde_json::to_value(list) {
+            Ok(value) => {
+                request_metadata.insert(META_MCP.to_string(), value);
+            }
+            Err(_) => {
+                request_metadata.remove(META_MCP);
+            }
+        },
+    }
+    serde_json::to_vec(&value).ok()
+}
+
+/// 删除保留键：`iris.mcp`、`iris.parent_task_id`、`iris.usage`、`khala.*` 前缀，
+/// 以及格式不合法的 `iris.trace_id`。
+fn sanitize_inbound_metadata(metadata: &mut serde_json::Map<String, Value>) {
+    metadata.remove(META_MCP);
+    metadata.remove(core::protocol::META_PARENT_TASK_ID);
+    metadata.remove(core::protocol::META_USAGE);
+    metadata.retain(|key, _| !key.starts_with("khala."));
+    if let Some(trace) = metadata.get(core::protocol::META_TRACE_ID) {
+        let valid = trace.as_str().is_some_and(crate::delegate::valid_trace_id);
+        if !valid {
+            metadata.remove(core::protocol::META_TRACE_ID);
+        }
+    }
+}
+
+/// 按入口基址生成 AgentCard：门控用 `public_base` 并声明 Bearer；UDS 用
+/// `http://localhost`；其它用注册表自身的 base。
+fn card_for(
+    registry: &Registry,
+    spec: &InferAgent,
+    gate: Option<&GateContext>,
+    uds: bool,
+) -> a2a::AgentCard {
+    if let Some(gate) = gate {
+        let mut card = crate::cards::build_card(spec, &gate.public_base, &spec.id);
+        let scheme = a2a::SecurityScheme::HttpAuth(a2a::HttpAuthSecurityScheme {
+            scheme: "bearer".to_string(),
+            description: None,
+            bearer_format: None,
+        });
+        card.security_schemes = Some(HashMap::from([("bearerAuth".to_string(), scheme)]));
+        card.security_requirements = Some(vec![HashMap::from([(
+            "bearerAuth".to_string(),
+            Vec::<String>::new(),
+        )])]);
+        return card;
+    }
+    if uds {
+        return crate::cards::build_card(spec, "http://localhost", &spec.id);
+    }
+    crate::cards::build_card(spec, registry.base_url(), &spec.id)
 }
 
 /// 对外 HTTP 路由：卡片增删改查加同一套 A2A 路由，统一 Bearer 鉴权。
@@ -540,7 +904,10 @@ pub fn external_router(registry: Arc<Registry>, auth: Arc<ExternalAuth>) -> Rout
         .route("/cards", get(list_cards).post(create_card))
         .route(
             "/cards/{id}",
-            get(get_card).put(update_card).delete(delete_card),
+            get(get_card)
+                .put(update_card)
+                .patch(patch_card)
+                .delete(delete_card),
         )
         .route("/provider", get(get_provider).put(put_provider))
         .with_state(Arc::clone(&registry))
@@ -662,16 +1029,48 @@ async fn dispatch(
     AxumPath((id, _rest)): AxumPath<(String, String)>,
     request: Request<Body>,
 ) -> Response {
+    let gate = request.extensions().get::<GateContext>().cloned();
+    if let Some(gate) = &gate
+        && let Some(allowed) = &gate.allowed_cards
+        && !allowed.contains(&id)
+    {
+        return (StatusCode::NOT_FOUND, "未知智能体").into_response();
+    }
     let Some(entry) = registry.entry(&id).await else {
         return (StatusCode::NOT_FOUND, "未知智能体").into_response();
     };
     let (mut parts, body) = request.into_parts();
-    parts.headers.remove(PRINCIPAL_HEADER);
+    // 先剥外部伪造的内部头，再按扩展写入。
+    for name in [
+        PRINCIPAL_HEADER,
+        crate::executor::ALLOW_PARENT_TASK_HEADER,
+        crate::executor::SCOPE_ALLOW_DELEGATE_HEADER,
+    ] {
+        parts.headers.remove(name);
+    }
     let principal = parts.extensions.get::<Principal>().map(|p| p.0.clone());
     if let Some(principal) = principal
         && let Ok(value) = header::HeaderValue::from_str(&principal)
     {
         parts.headers.insert(PRINCIPAL_HEADER, value);
+    }
+    if let Some(gate) = &gate {
+        parts.headers.insert(
+            crate::executor::ALLOW_PARENT_TASK_HEADER,
+            header::HeaderValue::from_static(if gate.allow_parent_task_id {
+                "true"
+            } else {
+                "false"
+            }),
+        );
+        parts.headers.insert(
+            crate::executor::SCOPE_ALLOW_DELEGATE_HEADER,
+            header::HeaderValue::from_static(if gate.scope_allow_delegate {
+                "true"
+            } else {
+                "false"
+            }),
+        );
     }
     // 清掉外层路由留下的扩展（包括 `/agents/{id}/{*rest}` 的路径参数）：内层路由
     // 自己重新匹配并写入路径参数；否则 REST 的 `Path<...>` 会看到外层的两个参数。
@@ -709,10 +1108,28 @@ async fn dispatch(
     }
 }
 
-/// 根卡片：当前默认智能体的卡片；一张卡片都没有时 404。
-async fn root_card(State(registry): State<Arc<Registry>>) -> Response {
-    match registry.default_card().await {
-        Some(card) => (StatusCode::OK, Json(card)).into_response(),
+/// 根卡片：当前默认智能体的卡片（门控按 ACL 过滤，无可见卡时 404）。
+async fn root_card(State(registry): State<Arc<Registry>>, request: Request<Body>) -> Response {
+    let gate = request.extensions().get::<GateContext>().cloned();
+    let uds = request.extensions().get::<UdsOrigin>().is_some();
+    let mut specs = registry.list().await;
+    specs.sort_by(|a, b| a.id.cmp(&b.id));
+    if let Some(gate) = &gate
+        && let Some(allowed) = &gate.allowed_cards
+    {
+        specs.retain(|spec| allowed.contains(&spec.id));
+    }
+    let chosen = specs
+        .iter()
+        .find(|spec| spec.default)
+        .or_else(|| specs.first())
+        .cloned();
+    match chosen {
+        Some(spec) => (
+            StatusCode::OK,
+            Json(card_for(&registry, &spec, gate.as_ref(), uds)),
+        )
+            .into_response(),
         None => (StatusCode::NOT_FOUND, "没有可用卡片").into_response(),
     }
 }
@@ -767,8 +1184,22 @@ async fn put_provider(
     }
 }
 
-async fn list_cards(State(registry): State<Arc<Registry>>) -> Json<Vec<InferAgent>> {
-    Json(registry.list().await)
+async fn list_cards(State(registry): State<Arc<Registry>>) -> Response {
+    let specs = registry.list().await;
+    let mut revisions: Vec<u64> = Vec::new();
+    for spec in &specs {
+        revisions.push(registry.revision(&spec.id).await.unwrap_or(1));
+    }
+    let header_value = revisions
+        .iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut response = Json(specs).into_response();
+    if let Ok(value) = header::HeaderValue::from_str(&header_value) {
+        response.headers_mut().insert("x-card-revision", value);
+    }
+    response
 }
 
 async fn get_card(
@@ -776,17 +1207,36 @@ async fn get_card(
     AxumPath(id): AxumPath<String>,
 ) -> Response {
     match registry.get(&id).await {
-        Some(spec) => Json(spec).into_response(),
+        Some(spec) => {
+            let revision = registry.revision(&id).await.unwrap_or(1);
+            card_response(spec, revision)
+        }
         None => card_error(CardError::NotFound(id)),
     }
+}
+
+fn card_response(spec: InferAgent, revision: u64) -> Response {
+    let mut response = Json(spec).into_response();
+    if let Ok(value) = header::HeaderValue::from_str(&revision.to_string()) {
+        response.headers_mut().insert("x-card-revision", value);
+    }
+    response
 }
 
 async fn create_card(
     State(registry): State<Arc<Registry>>,
     Json(spec): Json<InferAgent>,
 ) -> Response {
+    let id = spec.id.clone();
     match registry.create(spec).await {
-        Ok(spec) => (StatusCode::CREATED, Json(spec)).into_response(),
+        Ok(spec) => {
+            let revision = registry.revision(&id).await.unwrap_or(1);
+            let mut response = (StatusCode::CREATED, Json(spec)).into_response();
+            if let Ok(value) = header::HeaderValue::from_str(&revision.to_string()) {
+                response.headers_mut().insert("x-card-revision", value);
+            }
+            response
+        }
         Err(error) => card_error(error),
     }
 }
@@ -796,8 +1246,34 @@ async fn update_card(
     AxumPath(id): AxumPath<String>,
     Json(spec): Json<InferAgent>,
 ) -> Response {
+    // 显式给了非空 spec.id 且不等于路径 id：400。
+    let given = spec.id.trim().to_string();
+    if !given.is_empty() && given != id {
+        return card_error(CardError::Invalid(format!(
+            "卡片载荷里的 id（{given}）与路径 id（{id}）不一致"
+        )));
+    }
     match registry.update(&id, spec).await {
-        Ok(spec) => Json(spec).into_response(),
+        Ok(spec) => {
+            let revision = registry.revision(&id).await.unwrap_or(1);
+            card_response(spec, revision)
+        }
+        Err(error) => card_error(error),
+    }
+}
+
+async fn patch_card(
+    State(registry): State<Arc<Registry>>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let patch = body.get("patch").cloned().unwrap_or(Value::Null);
+    let expected = body.get("expected_revision").and_then(Value::as_u64);
+    match registry.patch(&id, patch, expected).await {
+        Ok(spec) => {
+            let revision = registry.revision(&id).await.unwrap_or(1);
+            card_response(spec, revision)
+        }
         Err(error) => card_error(error),
     }
 }

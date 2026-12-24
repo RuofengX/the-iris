@@ -60,35 +60,119 @@ fn set(entries: &[(&str, PolicyValue)]) -> BTreeMap<String, PolicyValue> {
         .collect()
 }
 
+/// 18 个浏览器工具名（`docs/prd/browser.md` 5.1，按预设写入策略集）。
+pub const BROWSER_TOOLS: &[&str] = &[
+    "browser_open",
+    "browser_list",
+    "browser_close",
+    "browser_focus",
+    "browser_tabs",
+    "browser_open_tab",
+    "browser_switch_tab",
+    "browser_close_tab",
+    "browser_goto",
+    "browser_read",
+    "browser_click",
+    "browser_type",
+    "browser_press",
+    "browser_screenshot",
+    "browser_save",
+    "browser_handoff",
+    "browser_fill_password",
+    "browser_cdp",
+];
+
+/// 卡片管理工具（`card_*`）的默认策略：读默认开，写默认审查。
+const CARD_TOOLS: &[(&str, PolicyValue)] = &[
+    ("card_list", PolicyValue::Allow),
+    ("card_get", PolicyValue::Allow),
+    ("card_create", PolicyValue::Ask),
+    ("card_update", PolicyValue::Ask),
+    ("card_delete", PolicyValue::Ask),
+];
+
+fn with_card_ask(mut set: BTreeMap<String, PolicyValue>) -> BTreeMap<String, PolicyValue> {
+    for (name, value) in CARD_TOOLS {
+        set.insert((*name).to_string(), *value);
+    }
+    set
+}
+
+/// 按 `browser.md` 5.1 把浏览器工具默认值写进预设。
+fn with_browser_defaults(
+    mut set: BTreeMap<String, PolicyValue>,
+    preset: &str,
+) -> BTreeMap<String, PolicyValue> {
+    use PolicyValue::*;
+    for name in BROWSER_TOOLS {
+        let value = match (preset, *name) {
+            (_, "browser_cdp") => Off,
+            ("open", _) => Allow,
+            (_, "browser_fill_password") => Ask,
+            ("strict", "browser_click" | "browser_type" | "browser_press" | "browser_goto") => Ask,
+            _ => Allow,
+        };
+        set.insert((*name).to_string(), value);
+    }
+    set
+}
+
 fn strict() -> BTreeMap<String, PolicyValue> {
     use PolicyValue::*;
-    with_upstream_ask(set(&[
-        ("*", Allow),
-        ("local_shell", Off),
-        ("local_fs_write", Off),
-        ("local_fs_edit", Off),
-        ("local_fs_mkdir", Off),
-        ("local_fs_remove", Off),
-        ("local_fs_read", Ask),
-        ("local_fs_list", Ask),
-        ("local_fs_stat", Ask),
-        ("settings_get", Allow),
-        ("settings_set", Off),
-        ("policy_list", Allow),
-        ("policy_get", Allow),
-        ("policy_create", Off),
-    ]))
+    with_browser_defaults(
+        with_card_ask(with_upstream_ask(set(&[
+            ("*", Allow),
+            ("local_shell", Off),
+            ("local_fs_write", Off),
+            ("local_fs_edit", Off),
+            ("local_fs_mkdir", Off),
+            ("local_fs_remove", Off),
+            ("local_fs_read", Ask),
+            ("local_fs_list", Ask),
+            ("local_fs_stat", Ask),
+            ("settings_get", Allow),
+            ("settings_set", Off),
+            ("policy_list", Allow),
+            ("policy_get", Allow),
+            ("policy_create", Off),
+        ]))),
+        "strict",
+    )
 }
 
 /// 外部组件（技能库、知识图谱）的写/删工具清单：在 `standard` 与 `strict` 默认策略下
 /// 都需要用户审批（`ask`）；沙箱容器内的 `shell`/`fs_*` 仍保持默认放行。
 pub const UPSTREAM_WRITE_TOOLS: &[&str] = &[
-    "skill_create", "skill_write", "skill_write_file", "skill_delete",
-    "create_graph", "delete_graph", "add_agent", "add_node", "link_nodes", "write_entry",
-    "claim_node", "submit_node", "fail_node", "cancel_node", "retry_node", "supersede_node",
-    "revise_node", "accept_graph", "finish_graph", "run_graph", "pause_graph", "step_graph",
-    "write_experience", "verify_experience", "expand_method", "export_replay",
-    "create_method", "add_method_node", "link_method_nodes", "update_method_status",
+    "skill_create",
+    "skill_write",
+    "skill_write_file",
+    "skill_delete",
+    "create_graph",
+    "delete_graph",
+    "add_agent",
+    "add_node",
+    "link_nodes",
+    "write_entry",
+    "claim_node",
+    "submit_node",
+    "fail_node",
+    "cancel_node",
+    "retry_node",
+    "supersede_node",
+    "revise_node",
+    "accept_graph",
+    "finish_graph",
+    "run_graph",
+    "pause_graph",
+    "step_graph",
+    "write_experience",
+    "verify_experience",
+    "expand_method",
+    "export_replay",
+    "create_method",
+    "add_method_node",
+    "link_method_nodes",
+    "update_method_status",
 ];
 
 fn with_upstream_ask(mut set: BTreeMap<String, PolicyValue>) -> BTreeMap<String, PolicyValue> {
@@ -100,36 +184,42 @@ fn with_upstream_ask(mut set: BTreeMap<String, PolicyValue>) -> BTreeMap<String,
 
 fn standard() -> BTreeMap<String, PolicyValue> {
     use PolicyValue::*;
-    with_upstream_ask(set(&[
-        ("*", Allow),
-        ("local_shell", Ask),
-        ("local_fs_read", Ask),
-        ("local_fs_list", Ask),
-        ("local_fs_stat", Ask),
-        ("local_fs_write", Ask),
-        ("local_fs_edit", Ask),
-        ("local_fs_mkdir", Ask),
-        ("local_fs_remove", Ask),
-        ("settings_get", Allow),
-        ("settings_set", Ask),
-        ("policy_list", Allow),
-        ("policy_get", Allow),
-        ("policy_create", Allow),
-    ]))
+    with_browser_defaults(
+        with_card_ask(with_upstream_ask(set(&[
+            ("*", Allow),
+            ("local_shell", Ask),
+            ("local_fs_read", Ask),
+            ("local_fs_list", Ask),
+            ("local_fs_stat", Ask),
+            ("local_fs_write", Ask),
+            ("local_fs_edit", Ask),
+            ("local_fs_mkdir", Ask),
+            ("local_fs_remove", Ask),
+            ("settings_get", Allow),
+            ("settings_set", Ask),
+            ("policy_list", Allow),
+            ("policy_get", Allow),
+            ("policy_create", Allow),
+        ]))),
+        "standard",
+    )
 }
 
 fn relaxed() -> BTreeMap<String, PolicyValue> {
     use PolicyValue::*;
-    set(&[
-        ("*", Allow),
-        ("settings_get", Allow),
-        ("settings_set", Ask),
-        ("policy_create", Allow),
-    ])
+    with_browser_defaults(
+        with_card_ask(set(&[
+            ("*", Allow),
+            ("settings_get", Allow),
+            ("settings_set", Ask),
+            ("policy_create", Allow),
+        ])),
+        "relaxed",
+    )
 }
 
 fn open() -> BTreeMap<String, PolicyValue> {
-    set(&[("*", PolicyValue::Allow)])
+    with_browser_defaults(with_card_ask(set(&[("*", PolicyValue::Allow)])), "open")
 }
 
 impl PolicyConfig {
@@ -187,11 +277,22 @@ mod tests {
         for name in UPSTREAM_WRITE_TOOLS {
             assert_eq!(standard.value_for(name), PolicyValue::Ask);
         }
-        for name in ["shell", "fs_read", "sandbox_list", "skills_list", "skill_load", "list_graphs", "policy_create"] {
+        for name in [
+            "shell",
+            "fs_read",
+            "sandbox_list",
+            "skills_list",
+            "skill_load",
+            "list_graphs",
+            "policy_create",
+        ] {
             assert_eq!(standard.value_for(name), PolicyValue::Allow, "{name}");
         }
         assert_eq!(standard.value_for("local_shell"), PolicyValue::Ask);
-        let strict = PolicyConfig { active: "strict".into(), ..standard.clone() };
+        let strict = PolicyConfig {
+            active: "strict".into(),
+            ..standard.clone()
+        };
         for name in UPSTREAM_WRITE_TOOLS {
             assert_eq!(strict.value_for(name), PolicyValue::Ask);
         }
@@ -202,7 +303,13 @@ mod tests {
     fn upgrade_fills_only_missing_keys() {
         let mut cfg = PolicyConfig {
             active: "standard".into(),
-            sets: BTreeMap::from([("standard".into(), BTreeMap::from([("*".into(), PolicyValue::Allow), ("skill_write".into(), PolicyValue::Allow)]))]),
+            sets: BTreeMap::from([(
+                "standard".into(),
+                BTreeMap::from([
+                    ("*".into(), PolicyValue::Allow),
+                    ("skill_write".into(), PolicyValue::Allow),
+                ]),
+            )]),
         };
         assert!(cfg.upgrade_builtin_entries());
         assert_eq!(cfg.value_for("skill_write"), PolicyValue::Allow);

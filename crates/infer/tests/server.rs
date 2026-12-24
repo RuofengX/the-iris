@@ -423,7 +423,11 @@ async fn 对外入口要_bearer_token_但健康检查不鉴权() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     let (status, body) = http(&router, Method::GET, "/cards", Some(TOKEN), None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body.trim(), "[]", "空卡片库先列空数组");
+    // 默认卡 `iris` 始终存在（模型未配置也在库里）。
+    let listed: Vec<Value> = serde_json::from_str(&body).expect("卡片列表");
+    assert_eq!(listed.len(), 1, "空卡片库只有默认卡 iris: {body}");
+    assert_eq!(listed[0]["id"], json!("iris"));
+    assert_eq!(listed[0]["default"], json!(true));
 
     let (status, body) = http(&router, Method::GET, "/healthz", None, None).await;
     assert_eq!(status, StatusCode::OK);
@@ -496,8 +500,8 @@ async fn 卡片可增删改查并落盘() {
     assert_eq!(status, StatusCode::OK, "卡片端点应可用: {body}");
     assert!(body.contains("乙"), "卡片名应已更新: {body}");
 
-    // 最多一张默认卡片。
-    let (status, _) = http(
+    // 只有默认卡 `iris` 能标 default = true：普通卡建卡带 default 返回 409。
+    let (status, body) = http(
         &router,
         Method::POST,
         "/cards",
@@ -505,20 +509,20 @@ async fn 卡片可增删改查并落盘() {
         Some(json!({"id": "first", "default": true})),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let (status, body) = http(
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "普通卡 default=true 应 409: {body}"
+    );
+    let (status, _) = http(
         &router,
         Method::POST,
         "/cards",
         Some(TOKEN),
-        Some(json!({"id": "second", "default": true})),
+        Some(json!({"id": "first", "name": "第一张"})),
     )
     .await;
-    assert_eq!(
-        status,
-        StatusCode::CONFLICT,
-        "第二个 default 应 409: {body}"
-    );
+    assert_eq!(status, StatusCode::CREATED);
 
     // 删卡片。
     let (status, _) = http(&router, Method::DELETE, "/cards/alpha", Some(TOKEN), None).await;
@@ -545,8 +549,9 @@ async fn 卡片可增删改查并落盘() {
     )
     .await;
     let specs = reopened.list().await;
-    assert_eq!(specs.len(), 1, "只剩 first: {specs:?}");
+    assert_eq!(specs.len(), 2, "只剩默认卡 iris 与 first: {specs:?}");
     assert_eq!(specs[0].id, "first");
+    assert_eq!(specs[1].id, "iris");
     // 原注册表里删掉的 alpha 不会再被种子捕回。
     assert!(registry.get("alpha").await.is_none());
 }
@@ -1693,7 +1698,7 @@ async fn 改卡片或删后重建都看不到旧任务记录() {
         .expect("旧任务 id")
         .to_string();
 
-    // 覆盖卡片（同 id、新实例）：旧任务查不到，新卡任务正常。
+    // 只改名字/描述（mcp 未变）：不换 instance，旧任务仍可查。
     let (status, body) = http(
         &router,
         Method::PUT,
@@ -1704,16 +1709,15 @@ async fn 改卡片或删后重建都看不到旧任务记录() {
     .await;
     assert_eq!(status, StatusCode::OK, "改卡应成功: {body}");
     let (_, body) = rpc(&router, AGENT, TOKEN, "GetTask", json!({"id": old_task})).await;
-    assert_eq!(
-        rpc_error_code(&body),
-        a2a::error_code::TASK_NOT_FOUND,
-        "旧任务应不可见: {body}"
+    assert!(
+        rpc_result(&body)["id"].as_str() == Some(old_task.as_str()),
+        "非 MCP 更新不该换 instance，旧任务应仍可见: {body}"
     );
     let (_, body) = rpc(&router, AGENT, TOKEN, "ListTasks", json!({})).await;
     assert_eq!(
         rpc_result(&body)["totalSize"].as_i64(),
-        Some(0),
-        "新实例列表应为空: {body}"
+        Some(1),
+        "非 MCP 更新后旧任务应仍在列表: {body}"
     );
 
     let (status, body) = rpc(

@@ -78,12 +78,14 @@ pub async fn serve_mcp_with_auth(UnixListener, handler, Option<Arc<EndpointToken
 ## 4. 节点推理调 infer 的 A2A 契约
 
 - 客户端：`core::a2a::call`（`a2a-lf` + `a2a-client-lf`），走本机 UDS（`IRIS_KHALA__A2A__SOCKET`，默认 `/run/iris/sockets/infer.sock`），UDS 上免 token。
-- AgentCard：按节点智能体的 `card_url` 解析（去掉 `/.well-known/agent-card.json` 后缀），内存缓存不主动刷新。
+- **桌面内嵌模式的 UDS 前提（目标修复项）**：桌面 `host.rs` 把 `khala_cfg.a2a.socket` 设为 `<data>/infer/infer.sock`，但当前内嵌 infer 只挂了 HTTP 路由、没有绑定这条 UDS，且 infer UDS 上若返回带 `/infer` 前缀的卡片 URL 会导致 khala 请求 404。目标契约要求：桌面启动时 infer 必须通过 `serve_uds` 监听该 socket，且 UDS 上的 `agent-card.json` 接口 URL 使用根路径 `/agents/<id>/...`（见 `docs/prd/infer.md` 2.2）。这样 khala 不改代码即可经 `client_from_card_over_socket` 连通本机 infer。
+- AgentCard：按节点智能体的 `card_url` 解析（为空时默认 `http://localhost`，去 `/.well-known/agent-card.json` 后缀），经 UDS `resolve_card_over_socket` 获取并在内存缓存；UDS 卡片接口路径为 `/agents/<id>/...`。
 - 会话 `contextId`：`attempt_context_id`——优先用节点持久化的 `attempt_session`（随机 32 位 hex），无则临时随机生成；**不拼入图 id**。
 - metadata：
   - 只写非敏感谱系到 A2A 消息 metadata：`khala.node_id`、`khala.attempt`、`khala.agent_id`、`khala.role`。
   - 请求级 metadata 额外携带：`khala.node_mcp`（节点作用域 endpoint JSON：`{transport:"http", url:"http://localhost/mcp", socket:..., token:..., tools:["submit","fail","cancel"]}`）、`khala.graph_token`（尝试 token 字符串）、`iris.mcp`（`[{"name":"khala-node","transport":"http","url":"http://localhost/mcp","socket":...}]`）。
-  - **不携带图 id 到模型上下文，也不携带 `iris.parent_task_id`**（节点任务是顶层任务）。
+- **不携带图 id 到模型上下文，也不携带 `iris.parent_task_id`**（节点任务是顶层任务，khala 不写该键）。注意桌面内嵌时 khala 与 infer 同进程同 uid，infer 在 UDS 上会把同 euid 连接方识别为 `internal` 主体（`uid:<euid>`）；因为 khala 不传 `iris.parent_task_id`，khala 会话键仍落在该 uid 主体下，不同图/尝试靠各自随机的 `contextId` 区分。对端协作引入后此规则不变：khala 节点**不是**远端 `peer:` 主体，也**不允许**远端对端借 khala 图 id 走 khala MCP（khala 路由只在回环）。
+- **`delegate` 与节点能力隔离（目标契约）**：khala 节点的 `iris.mcp` 只包含本尝试的 `khala-node` MCP，metadata 另带 `khala.node_mcp` / `khala.graph_token`。当节点所用卡片开启 `allow_delegate` 时，infer 默认**对带 `khala.node_id` / `khala.graph_token` 的节点作用域任务关闭 `delegate`/`agent_list`**（除非为 khala 显式配置了委派白名单）；即便显式开启，也**绝不**把 `khala-node` 节点提交 MCP 或 `khala.graph_token` 继承给子代理（见 `infer.md` 5.2 可继承 MCP 白名单）——子代理不能用父节点的 `submit`/`fail`/`cancel` 能力写回父节点结果。节点任务仍由父节点自己调用 `submit`/`fail` 收尾。
 - 流式：仅当卡片 `capabilities.streaming == Some(true)` 时走流式。
 - 终态映射：`Completed`/无状态 → `Done`；`Canceled` → `Cancelled`；其他 → `Failed`（note 含状态名 + 文本）。用量从终态 status/artifact metadata 的 `iris.usage` 读取，缺键或解析失败按未上报处理。
 
@@ -117,6 +119,9 @@ pub async fn serve_mcp_with_auth(UnixListener, handler, Option<Arc<EndpointToken
 1. 工具面计数断言：读 15、写 26（测试在 `crates/khala/tests/mcp.rs:518-519`）；节点面 3。
 2. 节点隔离验收：过期尝试 token 调用被拒（`attempt_invalid`）；越界 graph/node 参数因 schema 不存在而不被接受。
 3. 鉴权验收：嵌入与 `mcp_router` Bearer 模式缺 token 返回 401（含 `WWW-Authenticate: Bearer`），正确 token 200。
-4. 已修正的旧文档口径（不得再引用旧说法）：
+4. 桌面内嵌连通验收（目标）：桌面宿主跑起来后 `infer.sock` 存在且在监听，khala 在桌面内嵌模式下真实完成一次经 UDS 的节点 A2A 派发（不再连接失败或 `/infer` 前缀 404）。
+5. 子代理能力隔离验收（目标）：开启节点卡片 `delegate` 的显式白名单测试中，子代理上下文里没有 `submit`/`fail`/`cancel` 工具，metadata 继承不含 `khala.graph_token`；节点任务的 `delegate` 默认不注入。
+6. 网络隔离验收：khala 的 `/khala/mcp`、`/khala/write/mcp` 与节点 socket 不出现在对端 HTTPS 监听器上（访问返回 404）。
+7. 已修正的旧文档口径（不得再引用旧说法）：
    - 旧 `khala-concepts.md` 说三套端点都不监听 TCP、读端点不要凭据——独立 daemon 可选 TCP，嵌入读端点强制 Bearer，且节点作用域端点是 UDS。
    - khala 没有 `http_router`，统一用 `mcp_router`。

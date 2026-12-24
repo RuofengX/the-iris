@@ -1,10 +1,53 @@
-//! 本机 `local_shell` 的 Landlock 限制：子进程只能写本机工作目录与 `/tmp`。
+//! 本机 `local_shell` 的 Landlock 限制：子进程只能写本机工作目录与 `/tmp`，
+//! 也只能读白名单目录（系统目录 + `/proc`/`/dev`/`/tmp` + `PATH` + 工作目录）。
 //!
-//! 数据目录里的 `config.json`、`memory/`、`provider.key`、infer 库不在可写范围，
-//! 所以终端里的命令改不了策略与密钥（不变量 6）。内核不支持 Landlock 时调用方
-//! 应拒绝执行，不静默降级。
+//! 数据目录里的 `config.json`、`memory/`、`provider.key`、`peer/identity.seed`、
+//! infer 库不在可读也不可写范围，所以终端里的命令改不了策略与密钥，也读不到
+//! 这些秘密（不变量 6）。内核不支持 Landlock 时调用方应拒绍执行，不静默降级。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// 固定只读系统目录（存在才加）。
+const SYSTEM_READ_DIRS: &[&str] = &["/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc", "/nix"];
+
+/// 只读目录白名单：固定系统目录 + `/proc` + `/dev` + `/tmp` + `PATH` 各目录
+/// + `write_roots`（工作目录与 `/tmp`）。
+///
+/// 绝不给整个 `<数据目录>` 或 `$HOME` 加读规则：Landlock 目录规则只对白名单子树
+/// 生效，所以 `<数据目录>/workspace` 可读不会让兄弟目录 `<数据目录>/peer`、
+/// `<数据目录>/infer/provider.key` 可读。
+pub fn read_roots(write_roots: &[&Path]) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for dir in SYSTEM_READ_DIRS {
+        let path = Path::new(dir);
+        if path.exists() {
+            roots.push(path.to_path_buf());
+        }
+    }
+    for dir in ["/proc", "/dev", "/tmp"] {
+        let path = Path::new(dir);
+        if path.exists() {
+            roots.push(path.to_path_buf());
+        }
+    }
+    if let Ok(path) = std::env::var("PATH") {
+        for entry in path.split(':') {
+            let trimmed = entry.trim();
+            if !trimmed.is_empty() {
+                let path = PathBuf::from(trimmed);
+                if path.is_dir() {
+                    roots.push(path);
+                }
+            }
+        }
+    }
+    for root in write_roots {
+        if root.exists() {
+            roots.push(root.to_path_buf());
+        }
+    }
+    roots
+}
 
 /// 构建并应用 Landlock 规则；返回 `Err` 表示内核不支持或规则失败。
 ///
@@ -24,12 +67,15 @@ pub fn restrict(write_roots: &[&Path]) -> Result<(), String> {
     let created = ruleset
         .create()
         .map_err(|error| format!("Landlock 创建失败: {error}"))?;
-    let mut created = created
-        .add_rules(path_beneath_rules(
-            [Path::new("/")],
-            AccessFs::from_read(abi),
-        ))
-        .map_err(|error| format!("Landlock 只读规则失败: {error}"))?;
+    let mut created = created;
+    for root in read_roots(write_roots) {
+        created = created
+            .add_rules(path_beneath_rules(
+                [root.as_path()],
+                AccessFs::from_read(abi),
+            ))
+            .map_err(|error| format!("Landlock 只读规则失败（{}）: {error}", root.display()))?;
+    }
     for path in write_roots {
         if path.exists() {
             created = created

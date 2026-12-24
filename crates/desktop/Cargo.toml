@@ -19,7 +19,7 @@ infer = { path = "../infer" }
 khala = { path = "../khala" }
 boxes = { path = "../boxes" }
 skill = { path = "../skill" }
-axum.workspace = true
+axum = { workspace = true, features = ["ws"] }
 tokio.workspace = true
 tokio-util.workspace = true
 tower.workspace = true
@@ -30,6 +30,22 @@ thiserror.workspace = true
 reqwest.workspace = true
 a2a-lf.workspace = true
 a2a-client-lf.workspace = true
+a2a-server-lf.workspace = true
+chromiumoxide.workspace = true
+spake2.workspace = true
+mdns-sd.workspace = true
+rcgen.workspace = true
+x25519-dalek.workspace = true
+ed25519-dalek.workspace = true
+chacha20poly1305.workspace = true
+hkdf.workspace = true
+hmac.workspace = true
+zeroize.workspace = true
+async-trait.workspace = true
+rusqlite.workspace = true
+base64.workspace = true
+sha2.workspace = true
+url.workspace = true
 rmcp = { workspace = true, features = ["macros", "server", "transport-streamable-http-server"] }
 getrandom.workspace = true
 hex.workspace = true

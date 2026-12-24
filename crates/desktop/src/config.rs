@@ -22,6 +22,52 @@ pub struct AppConfig {
     pub workspace_root: String,
     /// 自动归档阈值（模型窗口的百分比，1-99）。
     pub archive_threshold: u8,
+    /// 对端配对与 HTTPS 监听配置。
+    pub peer: PeerSection,
+    /// 浏览器 MCP 配置（默认值即可工作，见 `docs/prd/browser.md`）。
+    pub browser: BrowserSection,
+}
+
+/// 对端配置节。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PeerSection {
+    /// 是否开启对端 HTTPS 监听。
+    pub enabled: bool,
+    /// 对端 HTTPS 监听地址。
+    pub listen: String,
+    /// 显式公网/对内基址（空表示自动）。
+    pub public_url: String,
+    /// 设备名（空表示系统主机名）。
+    pub name: String,
+    /// 局域网免配对码直接配对开关（`/api/peers/open-pairing` 改它）。
+    pub open_pairing: bool,
+}
+
+impl Default for PeerSection {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            listen: "0.0.0.0:47620".to_string(),
+            public_url: String::new(),
+            name: String::new(),
+            open_pairing: false,
+        }
+    }
+}
+
+/// 浏览器配置节。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrowserSection {
+    /// Chromium 可执行文件绝对路径（空表示自动解析）。
+    pub executable: String,
+    /// 新实例是否默认无头。
+    pub default_headless: bool,
+    /// 允许加载的 PKCS#11 模块路径。
+    pub pkcs11_modules: Vec<String>,
+    /// 允许使用摄像头的来源（origin 列表）。
+    pub camera_allowed_origins: Vec<String>,
 }
 
 impl Default for AppConfig {
@@ -31,6 +77,8 @@ impl Default for AppConfig {
             policy: PolicyConfig::default(),
             workspace_root: String::new(),
             archive_threshold: 80,
+            peer: PeerSection::default(),
+            browser: BrowserSection::default(),
         }
     }
 }
@@ -56,7 +104,7 @@ pub fn data_dir() -> PathBuf {
 }
 
 /// 读 `config.json`；不存在或坏文件时退回默认值（并写回一份正常的）。
-const CONFIG_VERSION: u32 = 2;
+const CONFIG_VERSION: u32 = 3;
 
 fn legacy_version() -> u32 {
     0
@@ -98,9 +146,15 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("config.json"), r#"{"policy":{"active":"standard","sets":{"standard":{"*":"allow","skill_write":"allow"}}},"archive_threshold":70}"#).unwrap();
         let cfg = super::load(&dir);
-        assert_eq!((cfg.version, cfg.archive_threshold), (2, 70));
-        assert_eq!(cfg.policy.value_for("skill_write"), crate::policy::PolicyValue::Allow);
-        assert_eq!(cfg.policy.value_for("skill_delete"), crate::policy::PolicyValue::Ask);
+        assert_eq!((cfg.version, cfg.archive_threshold), (3, 70));
+        assert_eq!(
+            cfg.policy.value_for("skill_write"),
+            crate::policy::PolicyValue::Allow
+        );
+        assert_eq!(
+            cfg.policy.value_for("skill_delete"),
+            crate::policy::PolicyValue::Ask
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

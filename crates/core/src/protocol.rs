@@ -14,6 +14,14 @@ pub const META_MCP: &str = "iris.mcp";
 /// 终态 metadata 里的累计用量键（rig `Usage` 的 JSON）。
 pub const META_USAGE: &str = "iris.usage";
 
+/// 跨机/跨代理调用链追踪 id 键（1–64 位 ASCII 字母数字或 `-`）。
+///
+/// 只做日志与界面链路关联，不参与鉴权、任务归属或父任务校验。
+pub const META_TRACE_ID: &str = "iris.trace_id";
+
+/// 原生工具生命周期事件键，只写在 A2A `StatusUpdate` 事件的顶层 metadata 里。
+pub const META_TOOL_EVENT: &str = "iris.tool_event";
+
 /// 答案正文的 artifact id。
 pub const ARTIFACT_RESPONSE: &str = "response";
 

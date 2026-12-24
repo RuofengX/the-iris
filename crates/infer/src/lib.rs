@@ -43,11 +43,24 @@
 
 pub mod cards;
 pub mod config;
+pub mod delegate;
 pub mod executor;
 pub mod server;
 mod tasks;
 
-pub use cards::{CardError, Registry, build_card};
-pub use config::EmbeddedConfig;
+pub use cards::{CardError, Registry, build_card, redact_card_spec};
+pub use config::{DEFAULT_CARD_ID, EmbeddedConfig};
+pub use delegate::{
+    DenyAllMcpInheritance, McpInheritance, NoRemoteDirectory, RemoteAgentConnection,
+    RemoteAgentDirectory, RemoteAgentEntry, ToolPolicyFilter,
+};
 pub use executor::{AgentRuntime, InferExecutor, Shared};
-pub use server::{ExternalAuth, InferError, InferServer, agents_router, build, external_router};
+pub use server::{
+    AgentAccessGate, ExternalAuth, GateDecision, InferError, InferServer, McpInjection, Principal,
+    agents_router, build, external_router, gated_agents_router, uds_router,
+};
+
+/// 任务状态名（`TASK_STATE_*`），转发给上游序列化实现。
+pub(crate) fn a2a_state_name(state: &a2a::TaskState) -> String {
+    core::a2a::state_name(state)
+}

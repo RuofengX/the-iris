@@ -67,3 +67,16 @@ libc = "0.2"
 # 按主体分发 A2A 请求时，把官方 jsonrpc 路由当 tower Service 调用。
 tower = { version = "0.5", default-features = false, features = ["util"] }
 base64 = "0.23"
+# 主机浏览器 CDP 客户端（默认特性只含 bytes，不含下载器 fetcher）。
+chromiumoxide = { version = "0.9.1", default-features = false }
+# 局域网发现、mDNS/DNS-SD。
+mdns-sd = "0.23.1"
+# 配对身份、临时密钥交换与 AEAD（版本对齐 sha2 0.10 / digest 0.10，避免 digest 0.11 分裂）。
+spake2 = "0.4.0"
+rcgen = "0.14.12"
+x25519-dalek = { version = "2.0.1", features = ["static_secrets"] }
+ed25519-dalek = "2.2.0"
+chacha20poly1305 = "0.10.1"
+hkdf = "0.12.4"
+hmac = "0.12.1"
+zeroize = "1.9.2"

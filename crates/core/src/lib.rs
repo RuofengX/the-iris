@@ -26,6 +26,7 @@ pub mod infer;
 pub mod protocol;
 #[cfg(unix)]
 pub mod safe_fs;
+pub mod save_space;
 #[cfg(any(feature = "store", feature = "store-dir"))]
 pub mod store;
 pub mod tool;

@@ -110,6 +110,12 @@ pub struct A2aCardBuilder {
     self_url: Option<String>,
     socket: Option<PathBuf>,
     cancel: Option<Cancel>,
+    /// 宿主配置好的 reqwest 客户端（钉证书、禁重定向）：给了就走官方传输工厂。
+    reqwest_client: Option<reqwest::Client>,
+    /// 是否把当前任务 id 写进远端请求的 `iris.parent_task_id`；默认 `true`。
+    send_parent_task_id: bool,
+    /// 统一文件保存目录空间（给了它，模型才可用 `save_dir` 把产物落到宿主或任意沙箱）。
+    save_space: Option<crate::save_space::SaveSpace>,
 }
 
 impl A2aCardBuilder {
@@ -124,7 +130,16 @@ impl A2aCardBuilder {
             self_url: None,
             socket: None,
             cancel: None,
+            reqwest_client: None,
+            send_parent_task_id: true,
+            save_space: None,
         }
+    }
+
+    /// 注入统一文件保存目录空间（启用 `save_dir` 参数保存文件产物）。
+    pub fn save_space(mut self, space: crate::save_space::SaveSpace) -> Self {
+        self.save_space = Some(space);
+        self
     }
 
     /// 设置工具名前缀，默认 `a2a_`。显式 [`name`](Self::name) 优先于前缀。
@@ -161,6 +176,19 @@ impl A2aCardBuilder {
     #[cfg(unix)]
     pub fn unix_socket(mut self, path: impl Into<PathBuf>) -> Self {
         self.socket = Some(path.into());
+        self
+    }
+
+    /// 用调用方配置好的 reqwest 客户端建官方客户端（优先于 UDS 与默认客户端）。
+    pub fn reqwest_client(mut self, client: reqwest::Client) -> Self {
+        self.reqwest_client = Some(client);
+        self
+    }
+
+    /// 是否在请求 metadata 里带当前任务的 `iris.parent_task_id`。默认 `true`；
+    /// 跨机调用（对端卡）必须关掉，只靠 `iris.trace_id` 关联。
+    pub fn send_parent_task_id(mut self, send: bool) -> Self {
+        self.send_parent_task_id = send;
         self
     }
 
@@ -224,17 +252,38 @@ impl A2aCardBuilder {
         let name = ToolName::new(self.tool_name())
             .map_err(|_| A2aToolError::Client(A2AError::internal("empty tool name")))?;
         #[cfg(unix)]
-        let client: Arc<A2AClient<Box<dyn Transport>>> = Arc::new(match &self.socket {
-            Some(socket) => client_from_card_over_socket(&self.card, socket).await?,
+        let client: Arc<A2AClient<Box<dyn Transport>>> =
+            Arc::new(match (&self.reqwest_client, &self.socket) {
+                (Some(client), _) => {
+                    crate::a2a::client_from_card_with_client(
+                        &self.card,
+                        client.clone(),
+                        self.bearer.as_deref(),
+                    )
+                    .await?
+                }
+                (None, Some(socket)) => client_from_card_over_socket(&self.card, socket).await?,
+                (None, None) => client_from_card(&self.card, self.bearer.as_deref()).await?,
+            });
+        #[cfg(not(unix))]
+        let client: Arc<A2AClient<Box<dyn Transport>>> = Arc::new(match &self.reqwest_client {
+            Some(client) => {
+                crate::a2a::client_from_card_with_client(
+                    &self.card,
+                    client.clone(),
+                    self.bearer.as_deref(),
+                )
+                .await?
+            }
             None => client_from_card(&self.card, self.bearer.as_deref()).await?,
         });
-        #[cfg(not(unix))]
-        let client: Arc<A2AClient<Box<dyn Transport>>> =
-            Arc::new(client_from_card(&self.card, self.bearer.as_deref()).await?);
         let streams = self.card.capabilities.streaming == Some(true);
         let description = tool_description(&self.card, is_self);
         let parameters = args_schema::<Args>();
         let fallback_cancel = self.cancel;
+        let send_parent = self.send_parent_task_id;
+        let save_space = self.save_space;
+        let save_http = self.reqwest_client.clone();
 
         Ok(DynamicTool::new_with_context(
             name,
@@ -247,9 +296,20 @@ impl A2aCardBuilder {
                     .map(|cancel| (*cancel).clone())
                     .or_else(|| fallback_cancel.clone());
                 // 父任务 id 来自推理注入的任务作用域：当前任务就是远端子任务的父任务。
-                let parent = current_task_id(context);
+                let parent = if send_parent {
+                    current_task_id(context)
+                } else {
+                    None
+                };
                 let client = Arc::clone(&client);
-                Box::pin(async move { run_call(client, streams, arguments, cancel, parent).await })
+                let save_space = save_space.clone();
+                let save_http = save_http.clone();
+                Box::pin(async move {
+                    run_call(
+                        client, streams, arguments, cancel, parent, save_space, save_http,
+                    )
+                    .await
+                })
             },
         ))
     }
@@ -283,6 +343,10 @@ struct Args {
     /// 可选。续接已有任务时，填上次结果里的 task_id。
     #[serde(default)]
     task_id: Option<String>,
+    /// 可选。把本次返回的文件产物保存到统一目录空间下的目录：
+    /// `local/<目录>` 存宿主本机工作目录，`sandbox/<沙箱名>/<目录>` 存指定沙箱容器的 `/workspace/<目录>`。
+    #[serde(default)]
+    save_dir: Option<String>,
 }
 
 /// 工具描述：卡片 name/description/skills 摘要 + 不可信输入提示 + 续聊/自调用引导。
@@ -311,6 +375,10 @@ fn tool_description(card: &AgentCard, is_self: bool) -> String {
     }
     lines.push(
         "传 context_id 可继续同一对话；传 task_id 可续接未终态任务；结果里的 context_id/task_id 可留到下次使用。"
+            .to_string(),
+    );
+    lines.push(
+        "可选传 save_dir 把返回的文件产物保存到本地目录空间：local/<目录> 存宿主工作目录，sandbox/<沙箱名>/<目录> 存指定沙箱容器的 /workspace/<目录>；保存结果见返回 JSON files 里的 saved_path。"
             .to_string(),
     );
     if is_self {
@@ -406,6 +474,8 @@ async fn run_call(
     arguments: Value,
     cancel: Option<Cancel>,
     parent_task_id: Option<String>,
+    save_space: Option<crate::save_space::SaveSpace>,
+    save_http: Option<reqwest::Client>,
 ) -> Result<ToolOutput, ToolExecutionError> {
     let args: Args = serde_json::from_value(arguments)
         .map_err(|error| ToolExecutionError::invalid_args(format!("参数不合法: {error}")))?;
@@ -422,7 +492,148 @@ async fn run_call(
     let reply = a2a::call(&client, call, |_event| {})
         .await
         .map_err(|error| ToolExecutionError::other(error.to_string()))?;
-    reply_output(&card_reply(reply))
+    reply_to_output_with_space(reply, None, save_space, args.save_dir.as_deref(), save_http).await
+}
+
+/// 把一次调用的回答折成与本工具一致的摘要 JSON（失败状态转成工具错误）。
+///
+/// `agent_ref` 非空时在摘要里追加 `agent_ref` 字段：infer 的 `delegate`
+/// 分发壳复用同一套输出形状。
+pub fn reply_to_output(
+    reply: Reply,
+    agent_ref: Option<&str>,
+) -> Result<ToolOutput, ToolExecutionError> {
+    reply_output(&card_reply(reply), agent_ref)
+}
+
+/// 与 [`reply_to_output`] 相同，但支持把文件产物按统一目录空间命名法写入 `save_dir`。
+///
+/// - `save_dir` 为 `local/<目录>` 或 `sandbox/<沙箱名>/<目录>`；权限由 `space` 的 `allow_local`/`allow_sandbox` 决定；
+/// - 文件产物（`PartContent::Raw` 直接写；`PartContent::Url` 下载 http/https 后写）逐个落盘，返回 JSON 的
+///   `files` 里附带 `saved_path`；保存失败返回明确错误，绝不静默丢弃。
+pub async fn reply_to_output_with_space(
+    reply: Reply,
+    agent_ref: Option<&str>,
+    space: Option<crate::save_space::SaveSpace>,
+    save_dir: Option<&str>,
+    http_client: Option<reqwest::Client>,
+) -> Result<ToolOutput, ToolExecutionError> {
+    let mut card = card_reply(reply);
+    if let Some(dir) = save_dir.map(str::trim).filter(|d| !d.is_empty()) {
+        let space = space.ok_or_else(|| {
+            ToolExecutionError::other("宿主未配置统一保存目录空间（SaveSpace），无法使用 save_dir")
+        })?;
+        save_reply_files(&mut card, &space, dir, http_client)
+            .await
+            .map_err(ToolExecutionError::other)?;
+    }
+    reply_output(&card, agent_ref)
+}
+
+async fn save_reply_files(
+    card: &mut CardReply,
+    space: &crate::save_space::SaveSpace,
+    save_dir: &str,
+    http_client: Option<reqwest::Client>,
+) -> Result<(), String> {
+    let dir = space.resolve_dir(save_dir)?;
+    let mut used = std::collections::HashSet::new();
+    for (idx, file) in card.files.iter_mut().enumerate() {
+        let bytes = match &file.content {
+            CardFileContent::Bytes(b) => b.clone(),
+            CardFileContent::Url(url) => fetch_url_bytes(http_client.as_ref(), url).await?,
+        };
+        let base_name = artifact_file_name(file.name.as_deref(), file.media_type.as_deref(), idx);
+        let mut candidate = base_name.clone();
+        let mut counter = 2usize;
+        while used.contains(&candidate) {
+            candidate = match base_name.rfind('.') {
+                Some(dot) if dot > 0 => {
+                    format!(
+                        "{}-{}.{}",
+                        &base_name[..dot],
+                        counter,
+                        &base_name[dot + 1..]
+                    )
+                }
+                _ => format!("{base_name}-{counter}"),
+            };
+            counter += 1;
+        }
+        used.insert(candidate.clone());
+        let saved = dir.write_file(&candidate, &bytes)?;
+        file.saved_path = Some(saved.logical_path);
+    }
+    Ok(())
+}
+
+fn artifact_file_name(name: Option<&str>, media_type: Option<&str>, idx: usize) -> String {
+    let cleaned = name
+        .and_then(|n| std::path::Path::new(n.trim()).file_name())
+        .map(|s| s.to_string_lossy().to_string())
+        .filter(|s| crate::save_space::pure_file_name(s).is_ok());
+    if let Some(cleaned) = cleaned {
+        return cleaned;
+    }
+    let ext = match media_type
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+    {
+        "image/png" => ".png",
+        "image/jpeg" => ".jpg",
+        "image/webp" => ".webp",
+        "image/gif" => ".gif",
+        "application/pdf" => ".pdf",
+        "application/json" => ".json",
+        "text/plain" => ".txt",
+        "text/csv" => ".csv",
+        _ => ".bin",
+    };
+    format!("artifact-{}{}", idx + 1, ext)
+}
+
+async fn fetch_url_bytes(client: Option<&reqwest::Client>, url: &str) -> Result<Vec<u8>, String> {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err(format!("产物 url 只支持 http/https 下载（实得 {url}）"));
+    }
+    let owned;
+    let client = match client {
+        Some(c) => c,
+        None => {
+            owned = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(std::time::Duration::from_secs(30))
+                .build()
+                .map_err(|error| format!("创建下载客户端失败：{error}"))?;
+            &owned
+        }
+    };
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|error| format!("下载产物文件失败：{error}"))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "下载产物文件返回 HTTP {}",
+            response.status().as_u16()
+        ));
+    }
+    const MAX_BYTES: u64 = 50 * 1024 * 1024;
+    if response.content_length().is_some_and(|len| len > MAX_BYTES) {
+        return Err("产物文件超过 50MB 上限，拒绝下载".to_string());
+    }
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|error| format!("读取产物字节失败：{error}"))?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err("产物文件超过 50MB 上限".to_string());
+    }
+    Ok(bytes.to_vec())
 }
 
 fn build_message(args: &Args) -> Message {
@@ -450,6 +661,8 @@ struct CardFile {
     name: Option<String>,
     media_type: Option<String>,
     content: CardFileContent,
+    /// 若已落盘到统一目录空间，记录其逻辑保存路径。
+    saved_path: Option<String>,
 }
 
 #[derive(Debug)]
@@ -473,6 +686,7 @@ fn card_reply(reply: Reply) -> CardReply {
             name: part.filename.clone(),
             media_type: part.media_type.clone(),
             content,
+            saved_path: None,
         };
         match &part.content {
             PartContent::Text(text) => lines.push(text.as_str()),
@@ -486,7 +700,10 @@ fn card_reply(reply: Reply) -> CardReply {
 }
 
 /// 失败、被拒或被取消的任务转成工具错误；其余状态返回 JSON + 图片内容块。
-fn reply_output(reply: &CardReply) -> Result<ToolOutput, ToolExecutionError> {
+fn reply_output(
+    reply: &CardReply,
+    agent_ref: Option<&str>,
+) -> Result<ToolOutput, ToolExecutionError> {
     if let Some(state) = &reply.state
         && matches!(
             state,
@@ -518,6 +735,9 @@ fn reply_output(reply: &CardReply) -> Result<ToolOutput, ToolExecutionError> {
     summary.insert("state".into(), json!(reply.state.as_ref().map(state_name)));
     summary.insert("data".into(), json!(reply.data));
     summary.insert("files".into(), json!(files));
+    if let Some(agent_ref) = agent_ref {
+        summary.insert("agent_ref".into(), json!(agent_ref));
+    }
     let mut content = vec![ToolResultContent::json(Value::Object(summary))];
     content.extend(images);
     ToolOutput::content(content)
@@ -528,6 +748,9 @@ fn describe_file(file: &CardFile, images: &mut Vec<ToolResultContent>) -> Value 
     let mut described = Map::new();
     described.insert("name".into(), json!(file.name));
     described.insert("media_type".into(), json!(file.media_type));
+    if let Some(saved) = &file.saved_path {
+        described.insert("saved_path".into(), json!(saved));
+    }
     let image_kind = |bytes: Option<&[u8]>| {
         file.media_type
             .as_deref()
@@ -1458,7 +1681,7 @@ mod tests {
                 text: "  ".into(),
                 ..CardReply::default()
             };
-            let error = reply_output(&reply).unwrap_err();
+            let error = reply_output(&reply, None).unwrap_err();
             let feedback = error.model_feedback().unwrap_or_default();
             assert!(feedback.contains(name), "实际: {feedback}");
             assert!(feedback.contains("无状态说明"), "实际: {feedback}");
@@ -1470,7 +1693,7 @@ mod tests {
             text: "  远端挂了  ".into(),
             ..CardReply::default()
         };
-        let error = reply_output(&reply).unwrap_err();
+        let error = reply_output(&reply, None).unwrap_err();
         let feedback = error.model_feedback().unwrap_or_default();
         assert!(feedback.contains("远端挂了"), "实际: {feedback}");
         assert!(!feedback.contains("无状态说明"), "实际: {feedback}");
@@ -1648,5 +1871,123 @@ mod tests {
             &[Some("caller-task".to_string())]
         );
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn a2a_产物按统一路径空间保存到宿主与任意沙箱() {
+        let base = std::env::temp_dir().join(format!(
+            "iris-a2a-save-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let space =
+            crate::save_space::SaveSpace::new(base.join("local"), base.join("boxes/workspaces"));
+        let mut p1 = Part::raw(b"hello report".to_vec()).with_filename("report.txt");
+        p1.media_type = Some("text/plain".to_string());
+        // 恶意文件名携带目录穿越段：必须只取纯文件名落在目标目录内。
+        let p2 = Part::raw(b"payload".to_vec()).with_filename("../../escape.bin");
+        let reply = Reply {
+            parts: vec![Part::text("完成"), p1, p2],
+            reasoning: String::new(),
+            context_id: None,
+            task_id: None,
+            state: None,
+        };
+
+        // 存到指定沙箱 team1 的 /workspace/out（即宿主挂载目录 boxes/workspaces/team1/out）
+        let out = reply_to_output_with_space(
+            reply,
+            None,
+            Some(space.clone()),
+            Some("sandbox/team1/out"),
+            None,
+        )
+        .await
+        .expect("产物应能保存到指定沙箱");
+        let json = out.as_content()[0].as_json().expect("JSON 摘要");
+        assert_eq!(
+            json["files"][0]["saved_path"],
+            "sandbox/team1/out/report.txt"
+        );
+        assert_eq!(
+            std::fs::read(base.join("boxes/workspaces/team1/out/report.txt")).unwrap(),
+            b"hello report"
+        );
+        assert_eq!(
+            std::fs::read(base.join("boxes/workspaces/team1/out/escape.bin")).unwrap(),
+            b"payload"
+        );
+        assert!(!base.join("boxes/workspaces/team1/escape.bin").exists());
+        assert!(!base.join("boxes/workspaces/escape.bin").exists());
+
+        // 存到宿主 local/a2a
+        let reply2 = Reply {
+            parts: vec![Part::raw(b"host bytes".to_vec()).with_filename("h.bin")],
+            reasoning: String::new(),
+            context_id: None,
+            task_id: None,
+            state: None,
+        };
+        reply_to_output_with_space(reply2, None, Some(space), Some("local/a2a"), None)
+            .await
+            .expect("产物应能保存到宿主 local/");
+        assert_eq!(
+            std::fs::read(base.join("local/a2a/h.bin")).unwrap(),
+            b"host bytes"
+        );
+        std::fs::remove_dir_all(base).ok();
+    }
+
+    #[tokio::test]
+    async fn a2a_产物保存权限关闭与非http_url拒绝() {
+        let base = std::env::temp_dir().join(format!(
+            "iris-a2a-save-guard-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let no_local = crate::save_space::SaveSpace::new(base.join("local"), base.join("sb"))
+            .with_permissions(false, true);
+        let reply_local = Reply {
+            parts: vec![Part::raw(b"x".to_vec()).with_filename("a.txt")],
+            reasoning: String::new(),
+            context_id: None,
+            task_id: None,
+            state: None,
+        };
+        assert!(
+            reply_to_output_with_space(reply_local, None, Some(no_local), Some("local/out"), None)
+                .await
+                .is_err(),
+            "权限关闭时必须拒绝写宿主"
+        );
+
+        // file:// 协议拒绝下载（防借产物 URL 读宿主任意文件）
+        let sb_space = crate::save_space::SaveSpace::new(base.join("local"), base.join("sb"));
+        let reply_file_url = Reply {
+            parts: vec![Part::url("file:///etc/passwd")],
+            reasoning: String::new(),
+            context_id: None,
+            task_id: None,
+            state: None,
+        };
+        assert!(
+            reply_to_output_with_space(
+                reply_file_url,
+                None,
+                Some(sb_space),
+                Some("sandbox/default/out"),
+                None,
+            )
+            .await
+            .is_err(),
+            "非 http/https URL 必须拒绝"
+        );
+        std::fs::remove_dir_all(base).ok();
     }
 }

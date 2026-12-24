@@ -1,71 +1,53 @@
 # iris-app PRD（终态）
 
-> 本文描述完整终态，不拆简化版 v1。每节给出「要求 / 现状 / 还差什么 / 验收方式」。
+> 本文描述完整终态，不拆简化版 v1。每节给出目标契约；「现状 / 待实现」以第十一节与各节明确说明为准。
+> 本轮关键更新：支持选择对话的智能体；默认卡 `iris` 永久不可删；本地卡、子代理与已配对远端智能体统一进 `agent_ref` 空间；`delegate` 下沉到 `infer`；新增独立对端 HTTPS 端口与 6 位 PIN 互信配对（A 发起、B 显示、A 输入）。
 > 参考：Vercel AI Elements（shadcn/ui 的 AI 组件）与 billion-context 的上下文归档思路。
 > 组件对外接口契约已拆出并固化（修改接口须同步更新）：
 > - 总纲：`docs/prd/components.md`
-> - 子契约：`docs/prd/infer.md`、`docs/prd/khala.md`、`docs/prd/skill.md`、`docs/prd/boxes.md`
-> - 当前代码架构现状梳理：`docs/design/app-architecture.md`
+> - 子契约：`docs/prd/infer.md`、`docs/prd/khala.md`、`docs/prd/skill.md`、`docs/prd/boxes.md`、`docs/prd/peer.md`、`docs/prd/browser.md`
+> - 当前代码架构现状梳理：`docs/design/app-architecture.md`（部分旧描述以各 PRD 的当前基线章节为准）
 
 ## 一、终态一句话
 
-`iris-app` 是一个超级简约的本地桌面智能体：**一个会话、一个输入框、没有导航**。
-前端是 React 19 + Vite + Tailwind 4 + shadcn/ui + AI Elements；后端就是这一个 Tauri 应用本身：`app` 对应 `crates/desktop`（包名与二进制 `iris-app`），
-宿主 `host` 直接作为它的 Rust 模块内嵌在 Tauri crate 里，把 `infer`（推理）、`khala`（图谱）、
-`boxes`（沙箱）、`skill`（技能）四个 crate 作为库挂在**同一个回环端口、不同路径前缀**下，
-不再单独维护 `app-host` crate 或独立宿主 CLI 二进制。所有能力都接进会话，由
-模型调工具完成；模型能做什么由用户选的**策略集**决定，`allow / ask / off`（开 / 审查 / 关）逐工具配置，
-`ask` 的工具在会话里弹审批卡片。上下文放不下时归档进本地的 `memory/` 目录，模型可以
-按需检索。
+`iris-app` 是一个桌面与局域网协作智能体：**顶栏 + 左侧「智能体与会话」常驻侧栏（可收起）+ 聚焦会话流 + 输入框**（右侧可选内嵌浏览器面板）。
+用户可以在对话时选择跟本机默认卡 `iris`、其他本地智能体卡、或已配对对端 Iris App 的共享卡对话；
+所有智能体共享统一的 `agent_ref` 寻址空间，每个启用了 `allow_delegate` 的智能体都具备 `agent_list` 与 `delegate` 工具，
+既能开子代理，也能与其他本地卡或已配对远端卡对话。卡片创建/配置、策略与设置都在对话中通过工具完成；
+默认卡 `iris` 永远存在、不可删除。模型能做什么由**会话作用域绑定的策略集**决定，`allow / ask / off` 逐工具配置，
+`ask` 的工具在对应会话或来源明确的协作审批区弹审批。上下文放不下时归档进 `memory/`。
+
+前端是 React 19 + Vite + Tailwind 4 + shadcn/ui + AI Elements；后端就是唯一 Tauri 应用 `crates/desktop`（包名与二进制 `iris-app`，库 `iris_app`）。
+`infer`、`khala`、`boxes`、`skill` 作为库挂在同一宿主进程的回环端口下；另有一个**独立的对端 HTTPS 监听器**专门服务局域网配对后的 A2A 协作。
 
 ## 二、不变量
 
-1. **只有一个会话**。界面没有侧边栏、没有导航、没有会话列表、没有多标签；不能新建、
-   不能切换，「清空会话」等于重开（只删活上下文，不动 `memory/` 归档）。
-2. **所有能力接入会话**。工具、沙箱、图谱、技能、记忆、设置全部由模型在会话里通过
-   工具调用完成；界面不出现针对单个能力的页面。交互只有「人 ↔ 模型」这一条。
-3. **四个模块是库，不是进程**。`infer` / `khala` / `boxes` / `skill` 在一个宿主进程的
-   tokio 运行时里跑，经回环 TCP + 路径前缀对外（`/infer`、`/khala`、`/boxes`、`/skill`），
-   统一 `Authorization: Bearer`（`infer` 用内存 token 常量时间比较，`khala`/`skill` 用 `EndpointToken`，`boxes` HTTP 用 `HttpToken`）；不另起子进程、不各开端口。
-4. **推理归 infer，界面状态归 app**。智能体卡片（提示词、模型、温度、工具开关、MCP）、
-   会话上下文、任务、模型 provider 配置都归 `infer` 存；app 只存界面消息流、
-   contextId / taskId、当前策略与工具开关、策略集定义。
-5. **策略只能由人应用**。模型可以新建策略集，但只能落进待选列表，是否生效由用户在工具
-   弹窗里选；模型不能改自己正在用的策略。
-6. **策略文件不经终端改写**。本机 `shell` 与文件工具所在的环境**不能写**数据目录里的
-   `config.json`、策略与密钥；只有带权限前置审计的工具调用（`settings` / `policy_*`，
-   受策略管、可要求审批）才能改。
-7. **本机与外部写默认要审批，沙箱内执行默认开放**。本机层（`local_*`）与 `settings_set`
-   默认 `ask`；沙箱容器内的 `shell` / `fs_*` 默认放行，并可用可选参数 `sandbox` 指定
-   目标沙箱名（默认 `default`；宿主校验租户名后路由到对应 `/boxes/tenants/<名>/mcp`，
-   转发前剥掉 `sandbox`）。外部组件写操作（skill 的 `skill_create`/`skill_write`/
-   `skill_write_file`/`skill_delete` 与 khala 的 26 个写工具）在 `standard` 与 `strict`
-   默认策略集下均为 `ask`（只读工具如 `skills_list`/`skill_load`/`list_graphs` 仍 `allow`）。
-   沙箱 `default` 永远存在且不可删；其他沙箱由模型用 `sandbox_*` 工具管理。
-8. **密钥不是配置**。API key 写 `<数据目录>/provider.key`（0600），`config.json` 不含
-   任何密钥；Bearer 凭据只在进程内存里生成、不落盘，`Debug` 脱敏。
-9. **不设上限，只做取消**。没有步数、回合、上下文窗口、token 预算、单任务超时的硬
-   上限；上下文快满时归档而非截断；只有用户显式取消（A2A `CancelTask`）。
-10. **不造轮子**。界面组件用 shadcn/ui 与 AI Elements；A2A 用 `a2a-lf` /
-    `a2a-client-lf` + `core::a2a`；MCP 用 `rmcp`；流式事件透传 rig 的类型；模型层用
-    rig 的 `DynModel`、工具层用 `DynamicTool`。自研只限本文写明的编排（宿主装配、
-    工具聚合、策略与审批、归档）。
-11. **Linux 原型**。验收只在 Linux（Fedora，内核 7.3）上做；Windows 跟随四个 crate 的
-    Unix 依赖平台化之后另行支持。
+1. **单条聚焦会话流，但可切换/新建对话对象与多个会话**。界面左侧为**字面意义上的常驻「智能体 + 会话」侧边栏**（默认展开，可用顶栏小按钮收起并记住折叠状态）；不设多标签栏。每条会话记录绑定一个规范 `agent_ref` 和该会话自己的 `contextId`（本地卡上下文在本地 infer，远端卡上下文在远端 infer）。支持新建会话、切换历史会话与清空**当前这一条**会话，不再限制「全应用只能有一个会话」。
+2. **所有能力优先接入对话**。工具、沙箱、图谱、技能、记忆、卡片配置（`card_*`）、策略与配对协作能力都能通过工具或会话内入口完成；卡片的新建、改提示词/模型/温度/MCP/共享开关走对话里的 `card_*` 工具。配对 PIN 输入、敏感审批与设备解绑确认必须提供清晰的人机确认弹窗/卡片（不能只靠模型一句文本就自动输 PIN 或自动解绑）。
+3. **四个业务模块仍是库；端口边界只有两个层级**。`infer` / `khala` / `boxes` / `skill` 在一个宿主进程的 tokio 运行时里跑；本地回环监听器按前缀挂 `/infer`、`/khala`、`/boxes`、`/skill` 并强制只绑回环地址。局域网对端只连宿主另开的**对端 HTTPS 监听器**（见 `peer.md`），上面不挂任何本地管理或业务 MCP 路由。宿主还会启动 `infer` 的本机 UDS（`serve_uds`），供内部 `delegate`、`allow_self` 与 khala 派发使用。
+4. **推理与上下文归 infer，界面快照归 app**。
+   - 本地卡会话：模型上下文与任务归本地 `infer`（`infer.db` / `tasks.db`）；
+   - 远端卡会话：模型上下文与任务归**远端机器的 infer**，本地宿主只是官方 A2A 客户端，不伪造或中转本地上下文；
+   - app 只存按会话划分的界面消息快照、`agent_ref`、`contextId`/`taskId` 指针、当前策略与归档设置。
+5. **策略只能由人应用，且按作用域隔离**。模型可以新建策略集，但只能落进待选列表，由用户在弹窗里选；模型不能切换自己正在用的策略集。「本会话始终允许」的审批记忆**绑定到具体会话作用域**（本机 `conversation_id` 或对端 `peer:<peer_id>` + 会话标识），重启失效，绝不跨会话或对端共享。
+6. **密钥与身份不被终端读写**。API key、设备身份种子、TLS 私钥与对端 token 文件落 0600；`config.json` 不含任何密钥。`local_shell` 的 Landlock 必须同时限制**写**与对敏感密钥目录的**读**（见 6.4），不能只靠文件权限位防同用户模型 shell 读取。
+7. **本机与外部写默认要审批，沙箱内执行对本机默认开放，对远端从严默认**。本机层（`local_*`）与 `settings_set` 默认 `ask`；本机会话的沙箱 `shell`/`fs_*` 默认放行，`sandbox` 参数指定沙箱名（默认 `default`）。卡片管理 `card_list/card_get` 默认 `allow`，`card_create/card_update/card_delete` 默认 `ask`；删除 `iris` 即使策略 `allow` 也被 infer 拒绝。沙箱 `default` 永远存在且不可删。
+   **对端会话不适用本机默认放行**：对端会话使用服务端注入的独立工具作用域与对端策略（见 4.4，`tool_policy` 默认 `{"*":"off"}`），**默认不挂载任何宿主 MCP 工具**（`local_*`、`memory_*`、`settings_*`、`policy_*`、`sandbox_*`、`skill_*`、khala 裸名工具一律默认不给，`card_*` 永不挂载）；原生 `delegate`/`agent_list` 是否给由 `allow_delegate` 单独控制。
+8. **密钥与凭据的分工清晰**。API key 写 `<数据目录>/infer/provider.key`（0600，实际 `cards_db` 同目录）；`peer/` 下身份种子、TLS 私钥、出站 token 文件均 0600；入站对端 token 在 `peers.db` 只存 SHA-256 哈希。本机模块 Bearer 凭据只在内存生成、不落盘。
+9. **不设推理预算，只做取消与入口准入**。没有步数、回合、上下文窗口、token 预算、单任务超时的硬上限；上下文快满时归档而非静默截断；用户或对端显式取消走 A2A `CancelTask`。对端监听器按 peer 限制同时运行任务数属于入口准入，不改变单次任务预算规则。
+10. **不造轮子**。界面组件用 shadcn/ui 与 AI Elements；A2A 用 `a2a-lf` / `a2a-server-lf` / `a2a-client-lf` 与 `core::a2a`、`A2aCardBuilder`；MCP 用 `rmcp`；TLS 用 `a2a-server-lf::tls`；发现用 mDNS（`mdns-sd`）；PIN 用 SPAKE2 PAKE 实现；不自造协议或密码学原语。
+11. **Linux 优先验收**。验收在 Linux（Fedora）上做；对端 TLS 与标准 A2A 客户端本身保持跨平台结构，其他平台支持随宿主 Tauri 目标后续验证。
 
 ## 三、界面
 
 ### 3.1 布局
 
-整屏只有一个纵向列：**顶栏（一行）→ 会话流（占满剩余高度）→ 输入框（底部固定）**。
-没有侧边栏、没有左栏、没有导航条、没有会话列表。宽度上限约 760px 居中，超宽屏留白。
+顶栏下方主区域为左右分栏：**左侧常驻侧边栏（默认展开，宽度 `clamp(200px, 20vw, 244px)`，`relative` 正常文档流、`bg-background/72 backdrop-blur-md` 透光磨砂底，`AmbientDotField` 铺满整个窗口底层含顶栏与左栏背后，可通过顶栏最左侧小按钮收起）**；右侧主列保持原有的纵向结构：**会话流（占满剩余高度，`min-w-0` 不溢出，内容宽上限约 760px 居中）→ 输入框（底部固定）**；右侧可选展开内嵌浏览器面板。**左栏在包括窄窗口在内的任何宽度下都必须使用正常文档流布局（`relative` flex 子项，禁止 `absolute`/`fixed` 浮层或遮罩），绝不模态遮挡右侧主会话区；窄窗口下左栏自适应收窄，需要更大空间时由用户点顶栏按钮主动收起左栏**。设备配对仍通过顶栏「设备」按钮打开弹窗，不提供「智能体与会话」模态弹窗。
 
-- **顶栏**：应用名「Iris」、连接状态点（后端运行中 / 模型未配置）、当前模型名、
-  工具与策略按钮（打开工具弹窗：策略集切换 + 工具长列表，每个工具三态：开 /
-  审查 / 关）、设置按钮（打开模型配置表单）、归档按钮、清空会话按钮。
-- **会话流**：用户消息右对齐方框片段，助手消息左对齐，含思考块、过程分段（Segment）自动折叠与 Delta 式摘要：仅模型直接输出的正文永久展示；连续思考与工具合并为过程分段，只有流式进行中的末尾分段临时展开；折叠态与展开触发器均为无边框无底色纯文本短语行（精简为「调用了 N 次工具，思考了 M 次 ›」，箭头紧跟文字），思考只是纯文本下拉加内容缩进、不套卡片，分段结束（正文出现或回合结束）立刻 A→B 收成一行；运行中的工具横向多列并排体现并行感，完成即自动占满整行（手动点开详情也占整行），位置重排用 motion FLIP 纯 tween 平滑过渡（无 spring 回弹）；偏好折叠可手动展开，未决审批强制可见；小圆角磨砂工具灯箱（卡片 6px、按钮 4px）+ `tail -1`，代码与 JSON 采用单色主题墨色染色（靠字重区分键名，不用多色语法高亮），审批在卡内底边呈现，与正文 Markdown、消息动作（复制等）。流式输出时自动吸底，离底时出现「回到底部」按钮。
-- **输入框**：textarea + 发送（流式中变停止）。Enter 发送、Shift+Enter 换行。输入框
-  为空且会话为空时，上方显示四枚建议胶囊。
+- **顶栏**：应用名「Iris」、连接状态点、**收起/展开左栏小图标按钮 + 当前智能体名称与来源标签**（点击在左栏收起时重新展开左栏）、**浏览器面板开关**（在主窗口内展开/收起内嵌浏览器视图，默认所有浏览器画面与 Tab 1/2/3 都渲染在 Iris 这同一个窗口里）、当前模型名（远端目标时显示「对端推理」并提示模型归对端管）、工具与策略按钮、**设备与配对按钮**（打开设备弹窗：顶部是**「允许局域网直接配对（免 PIN）」开关**及开启时的警示文案，下面是「附近的 Iris / 待连接候选」（mDNS 发现 + 对端引荐导入，支持勾选后「一键连接」与「从对端导入设备」）与「已配对设备」列表（权限、解绑、查看该对端的对端列表））、设置按钮（打开模型 provider 配置表单）、归档当前话题按钮、清空当前会话按钮。
+- **会话流**：展示当前会话（按 `conversation_id` 标识）的消息。用户消息右对齐方框片段，助手消息左对齐，含思考块、过程分段（Segment）自动折叠与 Delta 式摘要：仅模型直接输出的正文永久展示；连续思考与工具合并为过程分段，只有流式进行中的末尾分段临时展开；折叠态与展开触发器均为无边框无底色纯文本短语行（精简为「调用了 N 次工具，思考了 M 次 ›」，箭头紧跟文字），思考只是纯文本下拉加内容缩进、不套卡片，分段结束（正文出现或回合结束）立刻 A→B 收成一行；运行中的工具横向多列并排体现并行感，完成即自动占满整行（手动点开详情也占整行），位置重排用 motion FLIP 平滑过渡；偏好折叠可手动展开，未决审批强制可见；小圆角磨砂工具灯箱（卡片 6px、按钮 4px）+ `tail -1`，代码与 JSON 采用单色主题墨色染色（靠字重区分键名，不用多色语法高亮），审批在卡内底边呈现。流式输出时自动吸底，离底时出现「回到底部」按钮。
+  - **对端会话进统一列表（不跑隐藏后台黑盒）**：对端通过 A2A 调本机共享卡时，宿主以 `(peer_id, contextId)` 为键建立或复用一条正式会话记录（`origin="peer"`、`peer_id`、`peer_name`），与「我的会话」一起出现在同一个会话列表中。用户点开这条会话即可实时看到对方的任务消息、本机模型的思考与正文、工具卡；其中触发 `ask` 的工具审批直接渲染在该会话的工具卡内（复用 `Confirmation`），不再使用独立审批弹窗。
+- **输入框**：textarea + 发送（当前会话流式中变停止）。Enter 发送、Shift+Enter 换行。输入框为空且会话为空时，上方显示四枚建议胶囊（例如「列出可用的子代理和远端智能体」「新建一个负责写测试的子代理卡片」「附近有哪些已配对的 Iris」）。
 
 ### 3.2 组件映射（全部走 shadcn/ui + AI Elements）
 
@@ -86,84 +68,141 @@
 | 工具与策略弹窗 | `Dialog` + 可滚动长列表（按类分组，每行：工具名、说明、三态切换 开/审查/关） |
 | 上下文用量 | `Context`（token 用量与归档阈值） |
 | 模型配置表单 | `Dialog` + `Field` + `Input` |
+| 左侧栏（本机/远程 Radio + bento + 会话） | `<aside>`（`relative` 正常流、透光磨砂底）+ `ui/Button` 实现的 `role="radiogroup"`/`radio` + bento 网格（34px 卡高、`max-h-[114px]` 约 3 行内滚动、副标题不显示原始 `default` 值）+ `+ 新建` 按钮 + 按 `updated_at` 纯倒序会话行（固定 6px 状态点占位槽保证标题左轨全行对齐、右侧「外」小提示与时间、`hover/focus-within` 垃圾桶绝对定位替换并内联二次确认） |
+| 设备与配对弹窗 | `Dialog` + 紧凑分段按钮切换（配对发现 / 已配对设备）+ `ui/switch`（免密开关）+ `ui/checkbox`（候选与 delegate）+ `ui/select`（引荐导入来源与 ACL 权限预设）+ `Badge`；UI 原语的 `cn` 统一走 `@/lib/utils`（`twMerge`）保证 `className` 覆盖生效；内嵌浏览器实例切换与策略集切换均用 `ui/select`；工具三态切换用 `ui/button-group` |
+| PIN 显示与输入弹窗 | `Dialog` + 大号等宽 PIN 展示 / `InputOTP` 或 6 位数字 `Input`（限 6 位 ASCII 数字）+ 倒计时 |
+| 会话选择面板中的对端待批角标 | 会话行内 `Badge`（如「待审批 1」）+ 顶栏小型待确认入口按钮（点击直接跳到对应会话） |
 
-主题：shadcn/ui 中性色板（暗色略偏冷深底），CSS 变量写进 `src/index.css` 的 `:root` 与 `.dark`，亮/暗默认跟随系统，顶栏提供深浅色手动切换按钮（记住用户选择到 localStorage）。全界面采用克制小圆角仪器风（卡片/弹窗 `6px`、按钮与输入控件 `4px`、气泡 `6px`，光效画布圆角同步跟随卡片圆角），按钮整体收小一档（常规按钮 28px 高、图标钮 22–26px、顶栏图标钮 26×26px），图标统一细线矢量风格（stroke 1.5~1.8，工具提示符为矢量 `>_` SVG，不使用字体字符 `➜`）。只有 `input-available` 运行中的工具卡显示灯膜，色温随模式对应：**深色模式用冷色灯膜（默认 `#6ec6ff` 冰蓝青），浅色模式用暖色灯膜（默认 `#ffbe7a` 琥珀暖）**，均为单色明暗、不做互补色渐变（外雾 0.28/32px/blur28、内导光 0.15/13px/blur12、切边线 0.24、呼吸幅度 0.18/速度 0.7、关闭蚀刻微点）。周围常驻波点按当前模式的灯色交叉淡化点亮（强度 0.24、半径 180px，不闪烁）。展开/收起与完成收起均直接 A→B 切换内容高度，无弹簧补间；全部静止后停止后台绘制循环。
+主题与视觉语言：shadcn/ui 中性色板（暗色略偏冷深底），CSS 变量写进 `src/index.css` 的 `:root` 与 `.dark`，亮/暗默认跟随系统，顶栏提供深浅色手动切换按钮（记住用户选择到 localStorage）。全界面采用克制小圆角仪器风（卡片/弹窗 `6px`、按钮与输入控件 `4px`、气泡 `6px`，光效画布圆角同步跟随卡片圆角），按钮整体收小一档（常规按钮 26–28px 高、图标钮 22–26px、顶栏图标钮 26×26px），**精细、紧凑、极简**（字号 12px 主信息 / 11px 次级信息、克制留白、无冗余说明段落与徽章堆砌）。**所有二次确认**（免密开启、批量配对、解绑设备、清空会话）一律用界面内非阻塞确认（行内确认小条、行内二次确认或小型 `Dialog`），禁用原生 `window.confirm`/`alert`（Tauri WebView 兼容性差且会阻塞 JS 线程）。**图标统一采用 MingCute 圆润线性（`mingcute` 的 `-line` 变体，非实心 `-fill`）**，通过 `src/components/icons.tsx`（底层 `@iconify/react` 本地内联渲染 `src/lib/icon-data.json`）导出统一组件，不走外网 CDN（工具提示符保留矢量 `>_` SVG，不使用字体字符 `➜`）。
+
+**AI components 统一迁移与防原生方框**：界面组件统一基于 `src/components/ai-elements/`（`message`、`reasoning`、`tool`、`confirmation`、`prompt-input`、`suggestion`、`shimmer`、`code-block`、`conversation`）与 `src/components/ui/`（button、badge、select、dropdown-menu、dialog、command、input-group 等）承载，不自造平行重复控件；**全界面禁止露出原生 `<select>` 方框**（下拉菜单/下拉框一律用样式化 Radix Select 或 DropdownMenu/Command 弹层）。
+
+**蓝色柔光重点色与「透光」质感**：
+- 蓝色发光不再只给工具卡：作为统一重点色延伸到侧栏当前选中会话行、radio 激活段、左栏 bento 选中智能体卡、主按钮 focus/active、浏览器面板开启态等重点组件。
+- 复用 `src/index.css` 的 `--glow-a` 变量与 `focus-atmosphere.tsx` 光效体系（UI 重点色浅色固定 `#5b8def`、深色 `#6ec6ff`，由 `GLOW_CONFIG.accentLight/accentDark` 提供；派生变量 `--glow-border`/`--glow-border-strong`/`--glow-shadow`/`--glow-shadow-soft`/`--glow-inner` 与共享类 `.btn-glow`（`Button` `variant="glow"`）/`.iris-glow-selected`/`.iris-glow-row`/`.top-icon-active` 为全界面统一蓝光来源；工具运行画布灯膜色温仍由 `lightColor`/`darkColor` 控制，禁止全局 `border-radius: ... !important` 覆盖），**降低突出度、不突兀**：边框混入低比例光色（如 15–22% `color-mix`）、外/内光晕低透明度柔和扩散，浅色模式同样用低饱和清透蓝柔光；不做硬亮边、强阴影或呼吸闪烁；`input-available` 运行中工具灯膜保留并与之协调。
+- **透光感**：顶栏、左栏、卡片、弹窗与下拉弹层背景适度半透明并配轻微 `backdrop-blur`（如 `/80`–`/95` 透明度底色、`backdrop-blur-md`），边框细而淡（`border-border/50`–`/70`），让底层点阵与柔光隐约透出，同时文字对比度保持清晰可读；静止后停止后台绘制循环的节能约束不变。只有 `input-available` 运行中的工具卡显示灯膜，色温随模式对应：**深色模式用冷色灯膜（默认 `#6ec6ff` 冰蓝青），浅色模式用暖色灯膜（默认 `#ffbe7a` 琥珀暖）**，均为单色明暗、不做互补色渐变（外雾 0.28/32px/blur28、内导光 0.15/13px/blur12、切边线 0.24、呼吸幅度 0.18/速度 0.7、关闭蚀刻微点）。周围常驻波点按当前模式的灯色交叉淡化点亮（强度 0.24、半径 180px，不闪烁）。展开/收起与完成收起均直接 A→B 切换内容高度，无弹簧补间；全部静止后停止后台绘制循环。
 中文界面；字体 `Noto Sans SC`（正文）+ `Geist Mono`（代码、工具名）。
 
 ### 3.3 交互规则
 
-- 首次打开且模型未配置：会话流里出现一张配置表单（模型名、base URL、API key），
-  保存后开始会话；之后只能从顶栏设置按钮改，改完立即生效（不需要重启）。
-- 发送消息：写进会话流 → 调宿主 `POST /api/chat`（SSE）→ 流式更新同一条消息的
-  reasoning / tool / text 片段 → 结束落盘。
-- 审批：模型调用处于 `ask` 的工具时，该工具的 `Tool` 卡片下出现 `Confirmation`；
-  三个按钮分别回 `approve-once` / `approve-session` / `deny`。拒绝时把
-  `{"error":"用户拒绝"}` 作为工具结果回给模型继续推理。
-- 工具卡统一为终端格式：第一行是命令（`shell` 直接显示真实命令，参数跟在命令后，空参数 `{}` 不占行），下面是 stdout（JSON 行内着色，洗掉 `标准输出:`/`(空)` 等协议标签）。运行中展开实时输出并发光；完成后自动收成 `tail -1` 一行结果且光效退场，点命令行展开完整输出或格式化 JSON。审批中的工具只显示一行命令，下方挂 `Confirmation`，不加光效。
-- 清空会话：确认后调用宿主 `POST /api/session/reset`，删 `session.json` 与活上下文
-  （infer 的 `contextId` 换新），不动 `memory/`。
+- **首次打开且模型未配置**：本地会话流里出现模型配置表单（模型名、base URL、API key），保存后开始本地会话。即使模型未配，默认卡 `iris` 也已存在于本地目录；选择未配好 provider 的本地卡发送消息会得到明确的「模型未配置」提示。
+- **左侧栏（本机/远程 Radio + bento + 会话列表）**：
+  - **Radio 语义（定稿）**：**「本机」= 我自己发起的会话**（`origin !== "peer"`，无论目标是谁）；**「远程」= 别的电脑在我这台电脑上跑起来的会话**（`origin === "peer"`，对方通过 A2A 调我的共享卡产生）。只有「本机」模式显示本机智能体 bento 与「+ 新建」按钮；「远程」模式只显示简短说明与远程会话列表。
+  - **远端智能体不是独立会话**：我调用外部电脑的智能体统一走本地会话里的 `delegate` 子代理工具（工具卡展示目标 `agent_ref` 与返回结果）；`POST /api/conversations` 拒绝 `peer:` 目标（返回 400 提示改用 `delegate`）。
+  - **谁执行谁审批**：对方在我这台电脑上跑远程会话时，能用哪些本机工具、哪些需要审批，全部由**我这台执行方**在设备弹窗里为该对端配置（「会话权限」三态 `ToolBento`，`fallback="off"`，保存到 `PUT /api/peers/{peer_id}` 的 `tool_policy`，并实时同步到运行中的对端作用域）；`ask` 工具在该远程会话的工具卡内由我批准，外部调用方只等结果。
+  - **收起与展开**：默认展开（宽 `clamp(200px, 20vw, 244px)`，`relative` 正常流、`border-r border-border/55`、`bg-background/72 backdrop-blur-md` 透光磨砂底）；顶栏左侧 `PanelLeft` 小图标按钮切换并写入 `localStorage`（快捷键 `Ctrl/Cmd+B`）。
+  - **第一层：Radio 切换「本机 / 远程」**：侧栏最上方为 `role="radiogroup"` 的两段 radio（「本机」「远程」），复用紧凑分段样式（整宽均分）。「本机」= 我发起的会话（`origin !== "peer"`），下方 bento 只列本机智能体（`kind !== "peer"`）；「远程」= 别的电脑在我这台电脑上跑的会话（`origin === "peer"`），不显示 bento 与新建按钮，只显示说明与远程会话列表。打开某会话时 radio 跟随它的来源；手动切 radio 只改变筛选，不关闭当前会话。
+  - **第二层：紧凑 bento 智能体选择 + 新建按钮（禁原生下拉框）**：radio 下方**禁止原生 `<select>` 下拉框**，改为紧凑的 **bento 小卡片网格**展示当前 radio 组的智能体（1–2 列自适应紧凑排布，每卡只显示智能体名称与极短副说明，尺寸约 30–36px 高，最多显示前若干张或限高内滚动 `max-h-[150px]`，不堆多个徽章）。点击 bento 卡**只选中「待新建的目标智能体」**（低浓度蓝色柔光描边高亮），**不创建也不切换会话**；其下/旁常驻一个极简「+ 新建」按钮，点击才用选中的 `agent_ref` 调 `POST /api/conversations` 新建会话并切到它。当前打开某会话时 bento 选中卡同步指向该会话的智能体；切 radio 只改左栏筛选与 bento 范围，不关闭当前会话。
+  - **第三层：纯时间倒序会话列表**：再往下是**一整条按 `updated_at` 倒序排列**的会话列表（不再按我的/对端拆成两组打断时间顺序），过滤当前 radio 对应的来源（本机= `origin !== "peer"`，远程= `origin === "peer"`）。每行单行：小状态点（仅待审批琥珀点或运行中绿点时出现）+ 标题（截断）+ 右侧来源设备名（远程会话）+ `N 分钟前` 小时间；**不再出现可点击跳转的智能体行**。删除图标平时隐藏、悬停替换时间位置出现，点击后行内二次确认。
+  - **「会话」列表规则补充**：会话列表保持纯时间倒序、只负责打开；智能体选择只在上方 bento 区与「新建」按钮中完成，不在列表里混入智能体按钮。
+- **发送消息**：前端调宿主 `POST /api/chat`，body 为 `{"conversation_id": string, "text": string}`（目标智能体由该会话记录里的 `agent_ref` 决定，前端不能在同一 `conversation_id` 中途偷换目标；要换目标需新建会话）。响应为 SSE，事件带 `conversation_id`，界面只把属于当前打开 `conversation_id` 的事件渲染进当前流，其余会话的事件更新其后台状态/未读提示。本地卡与远端卡的具体路由见第七节。
+- **取消**：点停止调 `POST /api/chat/cancel`，body `{"conversation_id": string}`，只取消该会话当前正在跑的任务（向本地或远端 infer 发 `CancelTask`）。
+- **审批（本机会话内）**：模型调用处于 `ask` 的工具时，宿主向该会话的 SSE 推 `approval` 事件并保存该会话作用域的待审批状态；该工具的 `Tool` 卡片下显示 `Confirmation`，按钮对应线上的 `Decision` 序列化值 `once` / `session` / `deny` 回 `POST /api/approval/{id}`（body `{"decision": ...}`）。拒绝时把 `{"error":"用户拒绝"}` 作为工具结果回给模型继续推理。「本会话始终允许」只对该会话作用域生效。
+- **审批（对端会话，会话内就地处理）**：对端任务作为一条 `origin="peer"` 的正式会话写入统一会话存储（按 `(peer_id, context_id)` 复用），其工具卡、思考与正文都写入这条会话自己的 `messages`（绝不写进本机主人的其他 `conversation_id`）。触发 `ask` 的工具在该会话内将 `ToolPart` 置为 `approval-requested` 并附随机 `approval.id`，界面渲染标准 `Confirmation` 卡，用户选 `once`/`session`/`deny` 后 `POST /api/approval/{id}`，工具结果回到正在等待的对端推理循环。顶栏与会话列表只额外显示「待审批 N」计数角标（点击跳到对应会话），不另设审批中心弹窗。
+- **围观、介入与取消对端会话**：前端每 1.5–2 秒轮询会话摘要列表（获取新出现的对端会话、`pending_approvals`、`running` 状态），并在当前查看 `origin="peer"` 会话且本地未在 SSE 流式时轮询 `GET /api/conversations/{id}` 更新消息快照。本机主人点「停止」调 `POST /api/chat/cancel` 取消该对端任务；本机主人也可以在该会话输入框发消息介入（作为该会话的一条用户消息标注 `[本机操作员]` 进入模型上下文，**仍使用该对端会话原作用域与 `tool_policy`**，绝不因主人插话而把会话升级成本机全权工具；需要全权本机工具请在自己的「我的会话」里操作）。删除一条对端会话记录会先取消其在跑任务，对端下次发起新 `contextId` 会建立新会话记录。
+- **工具卡统一为终端格式**：第一行是命令（`shell` 直接显示真实命令，参数跟在命令后，空参数 `{}` 不占行），下面是 stdout（JSON 行内着色，洗掉协议标签）。运行中展开实时输出并发光；完成后收成 `tail -1` 一行结果且光效退场；审批中的工具只显示一行命令，下方挂 `Confirmation`，不加光效。`delegate` 工具卡额外显示目标 `agent_ref` 与返回的 `context_id`/`task_id` 摘要，方便看出它在跟哪个智能体说话。
+- **卡片管理**：不在界面提供复杂的卡片字段表单页；卡片的新建、提示词/模型/温度/MCP/共享开关修改、非主卡删除由对话里的 `card_*` 工具完成（`card_create/update/delete` 默认 `ask`）。顶栏选择器在每次卡片变更后刷新本地卡列表。
+- **配对交互（先看本机/对方开关）**：
+  - **免配对码开关**：设备弹窗顶部有「允许局域网直接配对（免配对码）」开关，默认**关**（`peer.open_pairing=false`）。打开后显示醒目警示「开启期间局域网内任何设备都能直接与你配对，建议组网完成后关闭」；只有人点这个开关才生效（模型工具不能改它）。
+  - **对方要求 PIN（对方开关关闭，`mode="pin"`）**：
+    - 作为**发起方 A**：A 弹出 PIN 输入框与 120 秒倒计时，提示「请输入对方屏幕上的 6 位数字」→ 用户输入并确认 → 前端调**本机回环** `POST /api/peers/pair/{pair_id}/pin` → SSE/轮询获取结果。
+    - 作为**被配对 B**：B 弹出配对卡片**显示 6 位 PIN**、A 自报名称与公钥短指纹、剩余有效时间与「取消配对」按钮；B 无需输入数字，验证通过自动变为「已与 A 配对」。
+  - **对方允许直接配对（对方开关打开，`mode="open"`）**：手动单台配对时 A 弹出「直接配对（无需配对码）」确认按钮，点击后调 `POST /api/peers/pair/{pair_id}/confirm-direct` 自动完成握手；B 不弹 PIN 框，只在通知区显示非阻塞的「`<设备名>` 已通过直接配对加入」提示（可在设备列表解绑）。
+- **一键导入与批量互连**：
+  - 在已配对某台设备 B 上点「查看它的设备列表」或「导入它的对端」→ 宿主调 `POST /api/peers/import` 把 B 的对端引荐写入候选列表（界面立刻多出这些待连接设备，标注「由 `<B名>` 引荐」和预估的「免密直连 / 需配对码」徽标；预估仅来自公开描述提示，最终以握手为准）。也有「一键导入（同步所有已配对设备的引荐）」按钮。
+  - 用户勾选候选设备（或点「一键连接全部未配对」）后，界面弹**一次**批量确认框列出目标数量与预计需要输 PIN 的数量 → 确认后调 `POST /api/peers/batch-pair`：开免密的目标自动直连配对成功；没开免密的目标在其自己屏幕弹出各自 PIN，并在 A 的**批量配对面板**里集中出现一排「目标名称 + 6 位 PIN 输入框」供用户逐个填入提交。
+  - 五六人组网完成后，各自把免配对开关关掉，已建立的互信和卡片连接不受影响。
+- **清空当前会话**：确认后调 `POST /api/conversations/{id}/reset`：取消该会话在跑任务，清掉该会话界面消息并把 `context_id`/`task_id` 置空（下一条消息开新上下文），不动其他会话、不动 `memory/`。默认卡 `iris` 本身不会被清空操作删除。
 
 ## 四、工具层
 
-### 4.1 两层，一套工具
+### 4.1 工具总表（MCP 业务/管理工具 + infer 原生编排工具）
 
-每轮请求由宿主把当前可用工具拼成 infer 的 `iris.mcp`（`McpConfig` 数组）。工具只有
-**一套**，沙箱靠调用参数指定，不按沙箱复制工具定义：
+本地会话的业务工具经会话作用域 MCP 提供给 infer（请求 `iris.mcp` 指向回环 MCP，并带**本会话专属作用域凭据**）；
+`agent_list` 与 `delegate` 是 infer 原生注入的 A2A 编排工具（不经 MCP，所有 `allow_delegate=true` 的卡默认都有）。
 
-| 层 | 提供方 | 工具 | 参数约定 |
+| 层 | 提供方 | 工具 | 参数与规则 |
 | --- | --- | --- | --- |
-| 沙箱层 | `boxes`（租户 MCP `/boxes/tenants/<sandbox>/mcp`） | `shell`、`fs_read`、`fs_write`、`fs_list`、`fs_stat`、`fs_mkdir`、`fs_remove`、`fs_edit` | 由宿主按本轮沙箱路由到对应租户端点；模型看到的工具描述里写明「当前沙箱是 `<name>`」 |
-| 沙箱管理 | 宿主内置（调 `boxes` 的 `/boxes/sandboxes*`） | `sandbox_list`、`sandbox_create`、`sandbox_info`、`sandbox_delete` | `sandbox_create(name, purpose)`：起容器并建工作目录；`sandbox_delete(name)`：停容器并删工作目录；`default` 不可删 |
-| 本机层 | 宿主内置（直接复用 `core::safe_fs` 与进程执行） | `shell`、`fs_read`、`fs_write`、`fs_list`、`fs_stat`、`fs_mkdir`、`fs_remove`、`fs_edit` | 限定在「本机工作目录」根下（`<数据目录>/workspace/` 之外由策略决定，默认只读）；`shell` 在受限环境里跑（见不变量 6） |
-| 记忆层 | 宿主内置 | `memory_write`、`memory_search`、`memory_read` | 见第五节 |
-| 技能层 | `skill`（`/skill/mcp`） | `skills_list`、`skill_load`、`skill_read`、`skill_validate`、`skill_create`、`skill_write`、`skill_write_file`、`skill_delete` | 默认根只读自动导入（`~/.agents/skills`、`~/.claude/skills`、`~/.pi/agent/skills`、`~/.codex/skills`），写工具要显式配可写根 |
-| 图谱层 | `khala`（`/khala/mcp` 读、`/khala/write/mcp` 写） | 读 15 个、写 25 个（`list_graphs`、`create_graph`、`add_node`、`run_graph` 等） | 与现有 khala 工具面一致 |
-| 设置层 | 宿主内置 | `settings_get`、`settings_set`、`policy_list`、`policy_get`、`policy_create` | 不能改策略应用状态（不变量 5）；`settings_set` 可改工具开关与引擎，受策略与审批约束 |
+| 沙箱层 | `boxes`（租户 MCP `/boxes/tenants/<sandbox>/mcp`） | `shell`、`fs_read`、`fs_write`、`fs_list`、`fs_stat`、`fs_mkdir`、`fs_remove`、`fs_edit` | 沙箱内 `/workspace`；宿主为 `boxes` 工具注入可选 `sandbox` 参数（本机会话默认 `default`）；转发前剥掉该参数并按作用域路由校验 |
+| 沙箱管理 | 宿主内置（进程内 `boxes::service::Service`） | `sandbox_list`、`sandbox_create`、`sandbox_info`、`sandbox_delete` | `sandbox_create(name)`：创建沙箱与工作目录；`sandbox_delete(name)` 删除非 `default` 沙箱；**不对对端会话开放** |
+| 本机层 | 宿主内置（`local_tools` / `core::safe_fs`） | `local_shell`、`local_fs_read`、`local_fs_write`、`local_fs_edit`、`local_fs_list`、`local_fs_stat`、`local_fs_mkdir`、`local_fs_remove` | `local_shell` 受 Landlock 写与读双重白名单限制（见 6.4）；`local_fs_*` 限在本机工作目录根内；**默认只对本地会话作用域开放** |
+| 记忆层 | 宿主内置 | `memory_write`、`memory_search`、`memory_read` | 见第五节（写本机 `memory/`；对端会话默认不开放） |
+| 技能层 | `skill`（`/skill/mcp`，`Dangerous` 面） | `skills_list`、`skill_load`、`skill_read`、`skill_validate`、`skill_create`、`skill_write`、`skill_write_file`、`skill_delete` | 默认四根 `writable=false`，所以 4 个写/删工具虽在面内但会因只读根拒绝；写/删在 `standard`/`strict` 默认 `ask` |
+| 图谱层 | `khala`（`/khala/mcp` 读 15 个、`/khala/write/mcp` 写 **26** 个） | 读 15 + 写 26（`list_graphs`、`create_graph`、`add_node`、`run_graph` 等） | 与 `docs/prd/khala.md` 工具表一致；写 26 在 `standard`/`strict` 默认 `ask`；节点作用域不自动挂这些面 |
+| **浏览器层（目标新增，共 17 个）** | 宿主浏览器 MCP **`/api/browser/mcp`**（内部用 CDP 控制主机原生 Chromium/Chrome，不进沙箱） | `browser_open`、`browser_list`、`browser_close`、`browser_focus`、`browser_tabs`、`browser_open_tab`、`browser_switch_tab`、`browser_close_tab`、`browser_goto`、`browser_read`、`browser_click`、`browser_type`、`browser_press`、`browser_screenshot`、`browser_handoff`、`browser_fill_password`、`browser_cdp` | 经 `iris.mcp` 追加 `McpConfig` 下发；多实例独立 profile、实例内多 Tab；U盾/摄像头/控件走主机原生能力；详见 `docs/prd/browser.md` |
+| 设置与策略 | 宿主内置 | `settings_get`、`settings_set`、`policy_list`、`policy_get`、`policy_create` | `policy_create` 只新建不改 `active`；对端会话**默认全不开放**（含 `settings_get`，仅在该对端 `tool_policy` 显式设为 `allow`/`ask` 时才挂载） |
+| **卡片管理（目标新增，共 5 个）** | 宿主作用域 MCP 内置（底层调本地 infer `Registry`/`/cards`） | `card_list`、`card_get`、`card_create`、`card_update`、`card_delete` | 仅 `card_admin=true` 的会话作用域可见（本机主会话默认 true；对端会话恒为 false）。详见 4.4 |
+| **A2A 编排（infer 原生，各 1 个）** | `infer`（`allow_delegate=true` 时按任务动态注入） | `agent_list`、`delegate` | 参数与目标 ACL 见 `docs/prd/infer.md` 5.2；本机各张卡（含子代理卡）、本卡自委派以及已配对远端卡与远端子智能体都通过 `target` 寻址 |
 
-同名的 `shell` / `fs_*` 来自本机层与沙箱层，**工具名不重复**：本机层加 `local_` 前缀
-（`local_shell`、`local_fs_read` …），沙箱层保留裸名（`shell`、`fs_read` …），因为
-沙箱是默认安全层、本机是危险层。策略集按这些最终工具名逐条配。
+本机层一律 `local_` 前缀，沙箱层保留裸名，二者不撞名。原生 `delegate`/`agent_list` 不与任何 MCP 工具重名；若用户给卡片配置了同名 MCP 工具会按 `DuplicateTool` 明确失败。
 
 ### 4.2 工具与策略（顶栏弹窗）
 
-右上角「工具与策略」按钮打开弹窗，工具开关与安全策略合成一个窗口：
+右上角「工具与策略」按钮打开弹窗（管理**本机本地会话**的策略集；对端权限在设备弹窗里单独配置）：
 
-- 顶部：策略集切换（`strict` / `standard` / `relaxed` / `open` + 自定义）与「另存为
-  策略集」。
-- 主体：可滚动的工具长列表。每类工具一个大标题（本机 / 沙箱 / 记忆 / 技能 / 图谱 /
-  设置），下面一行一个工具：工具名、说明文字、右侧三态切换。
-- 三态：**开**（`allow`，直接执行）、**审查**（`ask`，调用前弹审批）、**关**（`off`，
-  不交给模型）。三态就是策略值：工具的状态来自当前策略集，改它就改当前策略集。
-- 每个分组标题右侧有「全设开 / 全设审查 / 全设关」批量按钮。
-- 状态存 `<数据目录>/config.json` 的 `policy.sets`，重启保留。`off` 的工具不进入
-  `iris.mcp`，模型看不到也调不到。
+- 顶部：策略集切换（`strict` / `standard` / `relaxed` / `open` + 自定义）与「另存为策略集」。
+- 主体：可滚动的工具长列表，分组标题为：本机 / 沙箱 / 沙箱管理 / 卡片管理 / 浏览器 / 记忆 / 技能 / 图谱 / 设置。每行：工具名、说明、右侧三态切换；每分组可批量「全设开 / 全设审查 / 全设关」。
+- 三态：`allow`（直接执行）、`ask`（弹审批）、`off`（不进该作用域 MCP 的 `tools/list`，调用也拒）。原生 `delegate`/`agent_list` 也在此列表显示（`off` 时通过 infer 工具过滤钩子不注入；`ask` 对委派动作本身按放行处理并在界面注明「内部工具仍按各自策略审批」）。
+- 状态存 `<数据目录>/config.json` 的 `policy.sets`（`config.json` 版本升级时把新增的 `card_*` 与 `delegate`/`agent_list` 键按预设补齐，不覆盖用户已显式修改的键，沿用 `upgrade_builtin_entries` 机制）。
 
 ### 4.3 沙箱命名空间
 
 - 一个沙箱 = 一个 `boxes` 租户 = 一个容器 + 一个工作目录（`<数据目录>/boxes/workspaces/<name>`）。
-- `default` 沙箱永远存在：应用启动时确保其容器就绪（复用 `boxes` 的 `reconcile`），
-  退出不自动删除，下次启动接管。
-- 新建沙箱时由模型起名，提示词鼓励语义化（如 `build-iris-app`、`scrape-docs`）；
-  名字规则与 `boxes::tenant::validate_tenant` 一致。
-- 模型看到的 `shell` / `fs_*` 默认路由到当前沙箱；`sandbox_*` 工具管理生命周期，可以
-  在参数里指定其它沙箱名，从而跨沙箱执行（`shell(sandbox="work", ...)`）。
-- 沙箱工具永远不弹审批（`boxes` 层策略固定为 allow）。
+- `default` 沙箱永远存在：应用启动时确保其容器就绪（`reconcile`），退出不自动删除，下次启动接管；宿主 `sandbox_delete("default")` 永远拒绝。
+- 本机多个本地会话默认可共用 `default` 沙箱，也可在会话作用域配置默认沙箱名；不同会话共用同一沙箱时 `/workspace` 文件互相可见，界面在沙箱标签上显示当前默认沙箱名。
+- 沙箱工具默认不弹审批（本机作用域下 `boxes` 层策略为 `allow`）。
+
+### 4.4 卡片管理工具、会话作用域 MCP 与对端工具策略
+
+#### `card_*` 工具契约（恰好 5 个，计数测试锁定）
+
+| 工具 | 参数 | 行为契约 |
+| --- | --- | --- |
+| `card_list` | `query?`（可选过滤） | 返回 `{cards:[{...脱敏InferAgent, revision}]}`（`revision` 为 infer 返回的整数版本号） |
+| `card_get` | `id*` | 返回单张脱敏后的 `InferAgent` 与 `revision`；不存在返回工具错误 |
+| `card_create` | `id*`, `name?`, `description?`, `model?`, `system_prompt?`, `temperature?`, `allow_delegate?`（默认 true）, `shared?`（默认 false）, `mcp?` | `default` 恒为 false（显式传 `true` 报错）；`allow_self` 默认 false；校验同一卡内 `mcp[].name` 不重复；底层调 infer 创建并校验；成功后返回脱敏 spec 与 `revision` |
+| `card_update` | `id*`, `patch*`, `remove_mcp?`, `expected_revision?` | `patch` 为部分 `InferAgent` 字段（禁止含 `id` 或含了与 `id` 不同则报错；`id=iris` 时 `default:false` 被拒）。`patch.mcp` 若给，是**按 `mcp.name` 合并的补丁列表**：同名更新/新增、未提及的旧 MCP 保留不动；`remove_mcp` 是要删除的 server name 列表（在合并后执行）。给 `expected_revision` 则调 infer `PATCH` 乐观校验，不符返回 409 工具错误；成功返回脱敏新 spec 与新 `revision` |
+| `card_delete` | `id*` | 先取消该卡相关运行任务再由 infer `Registry::delete` 删除；`id="iris"` 即使策略 `allow` 也返回错误（说明默认卡不可删） |
+
+- **凭据脱敏与 `"***"` 还原硬规则**：
+  - 输出脱敏统一调 infer 的 `redact_card_spec`：`mcp[].authorization` 与 `mcp[].headers` 各 value 变为 `"***"`；`url` 中的 userinfo 密码去掉或打码，query 参数名含 `token`/`key`/`secret`/`auth`（大小写不敏感）的值打码为 `"***"`。
+  - `card_update` 合并 `patch.mcp` 时按 **`mcp.name`** 找回旧列表中的同名元素：该元素 `authorization == "***"` → 保留旧 `authorization`；其 `headers` 中某个 key 值为 `"***"` → 保留旧元素同 key 的值（若是**新出现的 key** 却给 `"***"` 则报参数错误，无从恢复）；字符串 `""`（空串）表示**清除**该项凭据；其他非 `"***"` 值按新值使用。新加的 server 若给 `"***"` 同样报参数错误。这样既不泄露秘密也不靠数组下标猜对应关系。
+  - `revision` 是数据库单调递增整数版本，**不是** spec 或秘密的哈希，模型拿到它无法离线穷举验证秘密。
+- `card_*` 只在本机作用域 MCP（loopback）提供，且要求该 MCP 作用域凭据绑定 `card_admin=true`；对端端口永不挂载它。
+
+#### 会话作用域 MCP（解决多会话与多对端混用）
+
+- **地址与凭据固定形式**：所有会话作用域共用回环地址 `http://127.0.0.1:<本地端口>/api/mcp`，凭据放在 `McpConfig.authorization = "Bearer <scope_token>"`（32 字节随机不可猜测 token）。**禁止**把 `scope_token` 放进 URL path 或 query（`McpConfig` 的 URL 打印不脱敏）。作用域只能由服务端根据该 Bearer token 查出，模型与外部请求参数都不能自报身份切换作用域。
+- 每个 MCP 作用域在内存 `ScopeRegistry` 中绑定：`{scope_id: String（"sc_<16hex>" 全局唯一）, kind: LocalConversation(conversation_id, context_epoch) | PeerSession(peer_id, context_id), token: String, card_admin: bool, tool_policy_map: BTreeMap<String, PolicyValue>, sandbox_allow: Option<Vec<String>>（None=不限定名，Some=只准列表内）, default_sandbox: String, session_allowed: BTreeSet<String>, inheritable: bool}`。浏览器 MCP `/api/browser/mcp` **复用同一个会话 `token`** 查 `ScopeRegistry`（只允许 `LocalConversation`），再按实例上的 `allowed_scopes`（存 `scope_id`）过滤可操作的浏览器实例（见 `browser.md` 第 4 节）。
+  - 只有上述两种 `kind`（**没有单独的 `Subagent` kind**）：本地 `delegate` 子代理**直接复用父会话的同一个作用域 token**，权限与 `session_allowed` 完全继承父会话，不升权也不另立审批策略。
+  - **对端 scope 缓存键与 contextId**：对端门控在 `SendMessage`/`SendStreamingMessage` 进 infer 前已保证 `message.contextId` 非空（空则生成新随机值写入标准字段），故作用域字段 `context_id` 在首条请求起就确定；对端 scope 以 `(peer_id, context_id)` 为键缓存复用同一 token，跨轮「本会话始终允许」不丢。
+  - **本机会话 reset/删除**：调 `POST /api/conversations/{id}/reset`（或删除该会话）时，递增该会话 `context_epoch`、使旧 `scope_token` 在 `ScopeRegistry` 中失效，并**清空该会话全部 `session_allowed`**，确保新上下文不带旧放行记忆。重启时所有 `ScopeRegistry` 与 `session_allowed` 全部清空重建。
+- **可继承标记只在服务端账本**：本地会话注入的宿主 MCP 在 `ScopeRegistry` 里标 `inheritable=true`；对端会话的作用域 MCP 标 `inheritable=true`（子代理继承父会话受限范围）但 `card_admin=false`；khala 的节点 MCP 与外部调用方自报的 MCP **不在 `ScopeRegistry` 注册**，infer 查表查不到就绝不继承给子代理（对应 `infer.md` 5.2）。
+- **工具事件归因**：infer 为本任务连接服务端 `iris.mcp` 时自动带上内部头 `X-Iris-Task-Id` / `X-Iris-Context-Id`（仅回环 MCP 可见，且只用于把 `tools/call` 归到哪个任务下显示，**不**改变权限）。工具卡、运行状态与 `ask` 审批写入该 scope 对应的会话账本：本机会话与对端会话都写入各自 `conversation_id` 的 `messages` 快照（附 `task_id` 供把子代理工具折叠到对应委派下）；区别只在于会话列表里 `origin="local"` 归入「我的会话」、`origin="peer"` 归入「对端会话」并带来源设备徽标。
+
+#### 对端会话默认工具策略
+
+- 对端通过 A2A 调本机共享卡时，服务端为该 `(peer_id, contextId)` 注入专属 MCP 作用域（`card_admin=false`、`tool_policy_map` 取自 `peers.tool_policy`，默认 `{"*":"off"}`）：
+  - **默认宿主 MCP `tools/list` 为空**：`local_*`、`memory_*`、`settings_*`（含 `settings_get`）、`policy_*`、`sandbox_*`（含管理工具与沙箱 `shell`/`fs_*`）、`skill_*`（含只读 `skills_list`/`skill_load`）与 khala 裸名工具**默认一个都不挂载**；`card_*` 与 `sandbox_create`/`sandbox_delete`/`sandbox_list`/`sandbox_info` 管理工具**即使在 `tool_policy` 里误配为 allow 也强制不挂载**（沙箱管理工具永不开放给对端，见 `boxes.md`）。
+  - 只有当 `tool_policy` 把某个具体工具名显式设为 `"allow"` 或 `"ask"`（或在 `"*":"off"` 下显式列名覆盖）时才挂载对应工具并应用该三态；权限收窄按 `peer.md` 第 6 节规则取消该 peer 在跑任务。
+  - 被授予沙箱 `shell`/`fs_*` 时，`sandbox_allow` 固定为 `Some(vec![peer.sandbox])`（`peer.sandbox` 默认 `peer-<peer_id 前12位>`，永不为 `"default"`）：省略 `sandbox` 参数用 `default_sandbox`（= 该沙箱）；显式传 `sandbox` 不等于该沙箱名直接返回参数越权错误。宿主授予时确保该沙箱已创建。
+  - 原生 `delegate`/`agent_list` 不来自此 MCP：仅当 `peers.allow_delegate` 与卡片 `allow_delegate` 均为 true 时由 infer 注入（对端 ACL `allow_delegate` 经 `scope_allow_delegate` 传给 infer），目标仍受 `infer.md` 5.1 的 ACL 过滤。
+
+#### 本机会话的沙箱白名单规则（与 `boxes.md` 一致）
+
+- 本机会话作用域默认 `sandbox_allow=None`（不限制合法沙箱名，省略 `sandbox` 时用 `default_sandbox`，初始 `"default"`）；若给某会话配置了受限 `sandbox_allow=Some(list)`，则显式 `sandbox` 不在 `list` 内同样返回参数越权错误，省略时用 `list` 里的 `default_sandbox`。
 
 ## 五、上下文与归档
 
-- 只有一个会话：`contextId` 由 app 生成并在 `session.json` 里保存，infer 的活上下文
-  按它落在 `infer.db`。
-- `<数据目录>/memory/` 是归档目录；每个话题一个 Markdown 文件（模型写，文件名即
-  话题名），索引文件 `memory/index.md` 由 app 维护（标题 + 摘要 + 时间 + 文件）。
-- `memory_write(topic, title, content)`：写或追加归档文件并更新索引；
-  `memory_search(query, limit)`：在归档里检索（先用文件名/标题/正文的全文匹配，命
-  中片段返回）；`memory_read(topic, offset?, limit?)`：读归档文件的一段。
-- 自动归档：当下一轮请求估算超过模型窗口的 80%（默认阈值，可配）时，宿主让 infer 的
-  模型对最早的若干轮做摘要，写进 `memory/`（`memory_write` 同样的文件格式），然后把
-  已归档段从活上下文裁剪。裁剪只针对活上下文，不改界面消息流。
-- 用户也可以手动「归档现在的话题」：输入框旁的按钮，等效于让模型写一条归档并开新
-  活上下文（同一个 `contextId` 下换新段，不新建会话）。
-- `memory_*` 默认开放，属于安全层（只读写 `<数据目录>/memory/`）。
+- **多会话记录**：每条会话记录为 `ConversationFile`：`{id: "conv_<16hex>", agent_ref: "local:iris" | "peer:<peer_id>/<card_id>", title: string, context_id: string|null, task_id: string|null, messages: [ChatMessage...], created_at: i64, updated_at: i64}`。
+  - 存放于 `<数据目录>/conversations/<id>.json`（目录 `0700`、文件 `0600`、临时文件原子 rename）；`<数据目录>/conversations/index.json` 存 `{"active_id": string, "order": [string...]}`。
+  - **旧 `session.json` 迁移**：启动若发现旧 `session.json` 且尚无对应迁移记录，读取其 `messages`/`contextId`/`taskId` 生成一条绑定 `local:iris` 的会话并设为 `active_id`，落盘成功后将旧文件改名 `session.json.migrated` 留作备份（不直接删除用户数据）。
+  - 本地卡会话的 `contextId` 对应的模型上下文在本地 `infer.db`（会话键含本地用户主体与卡片 id）；远端卡会话的 `contextId` 由远端 infer 管理，本地 `conversations/<id>.json` 只是界面快照与指针。两端都遵循「推理只读 infer 上下文，不读界面快照」。
+- **记忆归档目录** `<数据目录>/memory/`：每个话题一个 Markdown 文件，索引 `memory/index.md` 由 app 维护（标题 + 摘要 + 时间 + 文件）。`memory_write(topic, title, content)` 写/追加并更新索引，`memory_search(query, limit?)` 关键词检索，`memory_read(topic, offset?, limit?)` 分段读取。
+- **归档与上下文关系**：
+  - 手动「归档当前话题」：把当前会话选定的对话内容写入 `memory/` 后，对该会话调用 reset 换新上下文（不改动其他会话）。
+  - 本地卡自动归档：当估算上下文超过阈值时，目标由宿主调用 `infer` 的受控会话压缩/裁剪接口（目标新增，需操作指定 `<主体, 卡片, contextId>` 的活上下文并写回 `infer.db`，不伪造模型上下文）把已归档旧段压缩为摘要写入上下文；界面 `messages` 保持完整可回看。
+  - **远端卡上下文边界**：本地宿主不能直接裁剪远端机器的 `infer.db`。与远端卡对话触发自动/手动归档时，本地把界面记录归档进本地 `memory/`，随后清空本会话的 `context_id`/`task_id` 开启一段新的远端对话（旧远端上下文留在远端，按远端的保留策略处理），并在界面提示已开启新远端上下文。
 
 ## 六、策略与审批
 
@@ -185,36 +224,37 @@
 - 每条策略 = `工具名 → allow | ask | off`（开 / 审查 / 关）。`allow` 直接执行；
   `ask` 弹审批卡片；`off` 不出现在 `tools/list` 里，直接调用时返回
   `{"error":"工具已关闭"}` 给模型。（旧配置的 `deny` 读成 `off`。）
-- 未列出的工具按策略集里的 `"*"` 默认值处理（预设里用 `"*"` 写默认值）。
+- 未列出的工具按策略集里的 `"*"` 默认值处理（预设里用 `"*"` 写默认值）。**策略键只做精确工具名匹配加 `"*"` 通配，不做 `skill_*` 这类前缀通配匹配**（例如 `skill_write` 只命中 `skill_write`，匹配不到 `skills_list`）。
 
-### 6.2 预设（四套，默认 `standard`）
+### 6.2 预设（四套，默认 `standard`，作用于本地会话作用域）
 
-| 策略集 | 本机 `local_*` | `memory_*`、`skill_*`、`khala_*`、`sandbox_*` | `shell`/`fs_*`（沙箱） | `settings_*` / `policy_*` |
-| --- | --- | --- | --- | --- |
-| `strict` | `off`（`local_fs_read` / `local_fs_list` 为 `ask`） | `allow` | `allow` | `settings_get` allow，`settings_set` off，`policy_list`/`policy_get` allow，`policy_create` off |
-| `standard` | `ask`（`local_fs_read` / `local_fs_list` 为 `ask`，其余 `ask`） | `allow` | `allow` | `settings_get` allow，`settings_set` ask，`policy_create` allow |
-| `relaxed` | `allow` | `allow` | `allow` | `settings_get` allow，`settings_set` ask，`policy_create` allow |
-| `open` | `allow` | `allow` | `allow` | 全部 allow |
+| 策略集 | 本机 `local_*`（精确名） | `memory_*`、`sandbox_*`、技能工具、khala 工具 | 沙箱 `shell`/`fs_*` | 卡片 `card_*` 与编排 `delegate`/`agent_list` | `settings_*` / `policy_*` |
+| --- | --- | --- | --- | --- | --- |
+| `strict` | 写/删/`shell` 为 `off`；`local_fs_read`/`list`/`stat` 为 `ask` | `memory_*` 与 `sandbox_list`/`info`/`create`/`delete` 为 `allow`；skill 写删 4 + khala 写 26 为 `ask` | `allow` | `card_list`/`card_get`/`delegate`/`agent_list` `allow`；`card_create`/`card_update`/`card_delete` `ask` | `settings_get`/`policy_list`/`policy_get` `allow`，`settings_set`/`policy_create` `off` |
+| `standard` | 全部 `ask` | `memory_*` 与沙箱管理 `allow`，skill/khala 写工具 `ask` | `allow` | 读与 `delegate`/`agent_list` `allow`，`card_create`/`card_update`/`card_delete` `ask` | `settings_get`/`policy_list`/`policy_get`/`policy_create` `allow`，`settings_set` `ask` |
+| `relaxed` | 全部 `allow` | 全部 `allow` | `allow` | 全部 `allow` | `settings_get`/`policy_list`/`policy_get`/`policy_create` `allow`，`settings_set` `ask` |
+| `open` | 全部 `allow` | 全部 `allow` | `allow` | 全部 `allow`（删 `iris` 仍被后端硬拒） | 全部 `allow` |
 
-- 用户可以在任一预设上改单条并「另存为」自己的策略集。
-- 模型可以 `policy_create` 新建策略集（写进 `config.json` 的 `policy.sets`），但**不能
-  把 `policy.active` 改成它**；新的策略集出现在工具弹窗的策略集列表里等用户选。
-- 审批卡片「本会话始终允许」只记在内存（一个会话级集合），重启失效。
+- 用户可以在任一预设上改单条并「另存为」自己的策略集。模型可用 `policy_create` 新建策略集但不能改 `policy.active`。
+- **浏览器工具（17 个）默认策略**：`browser_cdp` 在 strict/standard/relaxed/open 中**默认都为 `off`**；`browser_fill_password` 在 strict/standard/relaxed 为 `ask`（open 为 `allow`）；其余 15 个在 strict 中 `click`/`type`/`press`/`goto` 为 `ask`、其余 `allow`，在 standard/relaxed/open 中全为 `allow`（见 `browser.md` 5.1）。`browser_*` 只对 `LocalConversation` 作用域挂载，对端会话一律不挂载 `/api/browser/mcp`。
+- 上表分组标签只是给人看的归类；落进 `config.json` 的键仍是每个工具的**精确全名**（如 `skills_list`、`skill_write`、`create_graph`），查表规则按 6.1 的「精确匹配 + `"*"`」执行。对端会话不使用上面这张本机预设表，使用 `peers.db` 中该 peer 的 `tool_policy`（格式相同，默认 `{"*":"off"}`）。
+- 「本会话始终允许」只记在**该会话作用域**的内存集合里，重启失效。
 
 ### 6.3 审批交互
 
-`ask` 的工具被调用时，宿主暂不执行、向 SSE 流推一个 `approval` 事件；界面在该工具
-卡片下显示 `Confirmation`（工具名、参数 JSON、风险提示、三个按钮）。用户选择后前端
-`POST /api/approval/{id}`，宿主执行或拒绝并把结果作为工具结果回给模型继续推理。
-待审批项不落盘；会话关闭时未决的审批按拒绝处理。
+`ask` 的工具被调用时，宿主在对应**会话作用域**挂起工具 future，把审批信息写入该会话 `conversation_id` 的消息快照（`ToolState::ApprovalRequested`），本机会话同时推 SSE `tool`/`approval` 事件，对端会话由前端轮询快照拿到。界面在该工具卡内用 `Confirmation`（工具名、参数 JSON、来源会话/设备徽标、风险提示、三个按钮）让用户选 `once`（允许一次）/ `session`（本会话始终允许）/ `deny`（拒绝），前端 `POST /api/approval/{id}`（128 位随机不可猜测 hex id，处理时校验仍属未决状态；线上 body 使用 `Decision` 序列化值 `once`/`session`/`deny`）。宿主执行或拒绝并把结果作为工具结果返回正在等待的推理循环。
 
-### 6.4 策略文件不被终端改写
+待审批项不落盘；应用关闭、会话清空、对端解绑或对应任务取消时，该作用域的未决审批一律按拒绝唤醒，绝不遗留永久阻塞的工具调用。
 
-数据目录里的 `config.json`、`policy`、`provider.key`、`memory/` 只允许宿主改写。
-本机 `local_shell` 与 `local_fs_*` 运行在受限环境里：用 Linux Landlock 拒绝对
-`<数据目录>` 下 `config.json` / `policy` / `provider.key` / `infer/` / `memory/` 的写
-与执行（以及 `local_fs_*` 本就按 `core::safe_fs` 限定在 `workspace/` 根下）。内核不
-支持 Landlock 时 `local_shell` 直接不可用并提示，不静默降级。
+### 6.4 密钥、策略与身份不被终端读取或改写
+
+数据目录里的 `config.json`、`conversations/`、`peer/`（身份种子、TLS 私钥、`peers.db`、token 文件）、`infer/provider.key`、`memory/` 只允许宿主进程改写。
+
+`local_shell` 与 `local_fs_*` 的边界目标：
+- `local_fs_*` 继续按 `core::safe_fs` 限定在 `workspace/` 根下（拒绝 `..` 与 symlink 逃逸），碰不到上述目录。
+- `local_shell` 用 Linux Landlock 沙箱：**Landlock 是白名单机制，不支持黑名单**，因此目标规则从当前的「`/` 全可读 + 工作区可写」改为「只给明确列出的系统只读目录（如 `/usr`、`/lib`、`/lib64`、`/bin`、`/etc` 的非敏感配置、`/proc`/`/dev` 必要项）授读权限，数据目录中只授 `workspace/`（以及允许访问的沙箱工作目录）可读写，**不授** `<数据目录>/peer/`、`<数据目录>/infer/`、`<数据目录>/conversations/`、`<数据目录>/browser-profiles/`（含登录 Cookies）、`<数据目录>/browser/`（密码库）等敏感目录的任何读写权限」。可写根仍只有工作区与 `/tmp`。
+- 这样模型即使被提示词注入诱导执行 `cat ~/.local/share/iris-app/peer/identity.seed` 或 `cat .../provider.key` 也会被内核拒绝，而不是只靠同用户 POSIX 权限位（同 uid 挡不住同 uid 的 `cat`）。
+- 内核不支持所需 Landlock ABI 时 `local_shell` 直接不可用并给出明确提示，不静默降级。
 
 ## 六点五、桌面壳与打包
 
@@ -254,145 +294,233 @@
   `libsoup_3(.dev)`、`webkitgtk_4_1(.dev)`、`librsvg`、`cargo-tauri`；Linux 上
   链接 Tauri 需要 WebKitGTK 4.1 的 pkg-config 文件。
 
+### 6.5 生成式 UI（AI 自写卡片）
+
+工具结果不止文本与终端卡：**模型可以自己编写一张卡片的 HTML/CSS（及少量交互脚本）作为结果，界面直接把这张由 AI 编写的卡片渲染出来**，而不是预先写死若干业务卡片组件。
+
+- **纯展示工具 `render_ui`**：模型调用 `render_ui`，参数 `{title?: string, html: string}`（`html` 必填非空、上限 200KB；`title` 可选 ≤80 字），`additionalProperties: false`，默认策略为 `allow`（不执行外部网络请求，卡片由模型根据已知信息编写）。宿主 `agent_mcp.rs` 校验后把 `{title, html}` 结构化 JSON 写入 `ToolPart.output` 与 SSE `tool` 事件 `output`；回给模型的 MCP 文本是简短确认（不重复回传整段 HTML 占上下文）。
+- **前端识别与 AI SDK 语义兼容**：`src/lib/generative-ui.ts` 的 `resolveGenerativeToolName` 同时识别 `name="render_ui"` 与 AI SDK 风格 `part.type === "tool-renderUi"`（以及 `render_card` 别名）。`input-streaming`/`input-available` 显示紧凑骨架（「AI 正在编写界面卡片…」）；`output-available` 校验出 `{title, html}` 后渲染卡片；`approval-requested`/`output-error`/`output-denied` 或解析失败一律回退现有标准工具卡/审批卡（**绝不吞掉未决审批，绝不因卡片数据异常崩掉对话页**）。
+- **安全沙箱渲染（绝不把模型代码 eval 进宿主窗口）**：前端用 `<iframe sandbox="allow-scripts" referrerPolicy="no-referrer">`（**不带 `allow-same-origin`**，隔离源、读不到宿主 DOM/localStorage/Cookie）渲染 `srcDoc`，并注入严格 CSP：`default-src 'none'; connect-src 'none'; img-src data: blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; font-src data:; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'`——卡片脚本**完全无法联网外发数据**，也不能嵌套外站或弹窗。
+- **预置 Iris 原生基底样式与主题同步**：iframe 内预注入宿主当前真实 CSS 变量（`--background`、`--foreground`、`--card`、`--muted`、`--border`、`--glow-a` 等）与一套紧凑小圆角基础类（`.card`、`.row`、`.col`、`.grid-2/3`、`.metric`、`.badge`、`.btn`、`.kv`、`.bar` 等），AI 写简洁语义 HTML 即得到与 Iris 一致的极简透光观感；主题切换时宿主通过 `postMessage({type:"iris:ui-theme"})` 增量更新变量，不重载 iframe。
+- **宿主 ↔ 卡片白名单 postMessage**：宿主只处理 `event.source === 当前卡片 iframe.contentWindow` 的消息，且只放行两种：
+  1. `{type:"iris:ui-height", height}`：自适应卡片高度（夹在 44–720px 之间，防塌陷或无限撑高）；
+  2. `{type:"iris:ui-send", text}`：卡片按钮调用 `window.irisCard.send("指令")`（非可写不可配置属性），宿主将其作为**用户可见消息**经正常 `POST /api/chat` 发到当前会话（绝不静默触发隐藏工具调用），模型后续回复继续流式显示在当前对话。
+- **消息流挂载位置**：`render_ui` 工具片段在消息流里作为**独立展示块**直接渲染（不折进「调用了 N 次工具」过程分段，也不被随后的正文收起），其余工具与思考仍按过程分段规则折叠。前端通过 `GenerativeUIProvider` 将卡片 `send_message` 回传接到当前会话的 `sendMessage`（作为可见用户消息）。
+- **卡片外围样式**：沿用全局低浓度蓝色柔光描边与半透明磨砂底（`backdrop-blur`），卡片主体完全由 AI 的 HTML 呈现（外围不加重复标题条），底部只放一条极细的「AI 生成卡片 · 沙箱隔离」小字与可折叠「查看代码」（默认收起），干净克制。
+- **扩展边界**：不为特定业务写死卡片组件（不设专门的天气卡/股票卡组件）；卡片长相完全由 AI 按内容自写，前端只维护原生基底样式与安全桥接。
+
 ## 七、服务装配（宿主进程）
 
-宿主直接集成在唯一 Tauri crate `crates/desktop`（包名与二进制 `iris-app`，库 `iris_app`）；
-前端源码在 `iris-app/`（React），构建产物 `iris-app/dist` 由该 crate 打包。宿主用 axum 在**一个回环端口**（默认 `127.0.0.1:4173`，
-可配 `IRIS_APP__LISTEN`）上按路径前缀挂四个模块与 app 自己的 API：
+宿主直接集成在唯一 Tauri crate `crates/desktop`（包名与二进制 `iris-app`，库 `iris_app`）；前端源码在 `iris-app/`（React），构建产物 `iris-app/dist` 由该 crate 打包。
+
+### 7.1 监听器与路由
+
+**本地回环监听器**：默认 `127.0.0.1:0`（随机空闲端口；`IRIS_APP__LISTEN` 若给非回环 IP 一律拒绝启动）。挂法：
 
 ```text
 /               构建好的前端静态文件（dev 时由 Vite 代理 /api）
-/api/*          app 自己：会话、配置、策略、审批、归档、清空
-/infer/*        infer 对外 HTTP（/cards、/agents/<id>/*、/healthz）
+/api/*          宿主自己的回环管理 API（清单见 7.2；只绑回环、校验 Host 头）
+/api/mcp         宿主主作用域聚合工具 MCP（按会话作用域凭据鉴权；仅回环）
+/api/browser/mcp 浏览器 MCP（17 个 browser_* 工具，复用会话 scope_token；仅 LocalConversation 可用，仅回环）
+/api/browser/*  浏览器实例查询/聚焦/接管交还/共享/内嵌画面 stream 与输入/密码库管理（回环 + CSRF + ticket 或会话凭据）
+/infer/*        infer 本地 HTTP（/cards、/provider、/agents/<id>/*、/.well-known/agent-card.json）
 /khala/*        khala 读/写 MCP（/khala/mcp 读、/khala/write/mcp 写）
 /boxes/*        boxes 回环 HTTP（/boxes/tenants/<t>/mcp、/boxes/sandboxes*）
 /skill/*        skill MCP（/skill/mcp）
 ```
 
-- 每个模块的 Bearer 凭据由宿主启动时随机生成（进程内存，不落盘），经各 crate 的嵌
-  入入口注入；宿主自己的 `/api/*` 只绑回环、不鉴权（单用户桌面）。
-- 模块入口（已具备 / 需补）：
+- 本机模块 Bearer 凭据由宿主启动时随机生成（24 字节随机 hex，驻内存不落盘）。
+- `infer` 同时通过 `serve_uds` 绑定 `<数据目录>/infer/infer.sock`（`0660`），UDS 路由根为 `/agents/...`。
 
-| 模块 | 现有入口 | 需补 |
+**对端 HTTPS 监听器**：绑定 `peer.listen`（默认 `0.0.0.0:47620`），只挂 `docs/prd/peer.md` 2.2 列出的配对路由、公开描述和受控共享卡 A2A 路由；卡片目录与分发通过 `infer` 的 `gated_agents_router` / 宿主对等实现挂载，且按 `shared=true` 与该 peer ACL 双重过滤。
+
+### 7.2 宿主回环 `/api` 路由契约（目标）
+
+除 `/api/mcp`（rmcp 协议与作用域 Bearer）外，`/api/*` 只在回环监听，并统一执行 `peer.md` 2.1 的三条防护：① `Host` 头白名单；② 非 GET 必须 `Content-Type: application/json`（否则 415）；③ 拒绝 `Sec-Fetch-Site: cross-site`（403）和不等于本回环源的 `Origin`（403）。为配合多会话、卡片目录与配对，路由契约更新为：
+
+| 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| infer | `Config::into_embedded` + `http_router()`（宿主 `.nest("/infer", ...)`）；`/cards`、`/provider` 均已实现 | 无（运行时 provider 生效后命名 provider 表为空是已登记边界，见 `docs/prd/infer.md`） |
-| khala | `mcp_router` 已为 `pub`（内部路径 `/mcp`），宿主用 `merge` + `nest("/write", ...)` 挂到 `/khala/mcp` 与 `/khala/write/mcp` | 无 |
-| boxes | `embed::serve_tcp_embedded`、`daemon::http_router`、`HttpToken::memory`、`HttpTenants` | 无；`.nest("/boxes", http_router(...))` |
-| skill | `Library::open` + `scan_all`、`SkillHandler::with_surface`、`daemon::serve_unix` | **`daemon::mcp_router(handler, auth)` 与 `serve_mcp_tcp`**（TCP + 可选 `EndpointToken` Bearer），默认根全部只读 |
+| GET | `/api/state` | 返回配置、策略集、`runtime`、`peer_open_pairing`（布尔）、当前激活会话摘要、`agents`（统一智能体目录摘要） |
+| GET | `/api/agents` | 统一智能体目录：`{agents:[{ref, name, description, kind: "local"\|"peer", card_id, peer_id?, peer_name?, shared?, model?, online}]}`；本地卡来自 infer，远端卡来自已配对目录缓存（可后台刷新） |
+| GET / POST | `/api/conversations` | 列出会话（返回摘要列表，含 `origin: "local"\|"peer"`、`peer_id?`、`peer_name?`、`pending_approvals`、`running`；我的会话与对端会话在同一列表返回，前端分组展示）/ 新建我的会话：body `{agent_ref: string, title?: string}`，解析并规范化 `agent_ref`（裸卡 id 解析为本地卡）后生成 `ConversationFile`（`origin="local"`） |
+| GET / PATCH / DELETE | `/api/conversations/{id}` | 读取单条会话快照 / 修改标题等元数据 / 删除一条本地会话记录（先取消其在跑任务；删会话记录**绝不删除卡片本身**；`iris` 卡片不受任何会话删除影响） |
+| POST | `/api/conversations/{id}/reset` | 清空该条会话活上下文指针与界面消息、取消在跑任务，并作废该会话旧 `scope_token`、清空它的 `session_allowed`（规则见 3.3 与 4.4） |
+| POST | `/api/chat` | body `{conversation_id, text}`，SSE 流式返回该会话事件（所有事件带 `conversation_id`） |
+| POST | `/api/chat/cancel` | body `{conversation_id}`，只取消该会话当前任务 |
+| POST | `/api/approval/{id}` | 提交审批决定（body `{decision}`，`once` / `session` / `deny`） |
+| PUT | `/api/provider` | 写本地 infer `/infer/provider`；成功后无需重建 `iris` 记录（infer 新任务即时解析模型），返回最新状态 |
+| GET / PUT / DELETE | `/api/peers...` | 见下 |
+| GET | `/api/peers` | 已配对设备列表（含名称、ACL、`last_seen_at`、在线提示；**绝不返回 token 明文/哈希或私钥**） |
+| GET | `/api/peers/pairing-sessions` | 当前未完结配对会话列表 `[{pair_id, role: "initiator"\|"responder", peer_name, pin: string\|null, state, error: string\|null, expires_in_secs}]`（`pin` **只在 responder 即本机为 B 时返回给本机界面显示**；供 PIN 弹窗每秒轮询，稳定可靠） |
+| GET | `/api/peers/discovered` + SSE `GET /api/peers/events` | 获取/订阅 mDNS 附近设备与配对状态变更（配对状态 SSE 供 PIN 弹窗实时更新，也可用轮询兜底） |
+| POST | `/api/peers/pair/start` | A 手动单台发起：body `{address: string}` 或 `{peer_id: string}`（可带期望公钥），宿主调目标 `/pair/start`，按对方返回 `mode` 返回 `{pair_id, mode:"pin"\|"open", status:"awaiting_local_pin"\|"awaiting_direct_confirm"}` |
+| POST | `/api/peers/pair/{pair_id}/confirm-direct` | A 在界面对手动单台 open 目标点「直接配对」确认后调用，宿主执行 open finish；成功返回已配对设备摘要 |
+| POST | `/api/peers/pair/{pair_id}/pin` | A 本机输入 PIN：body `{pin: string}`（6 位数字），宿主用 `attempt` 序号发 pake1/finish；若上次输错可原会话换 attempt 重试（最多 5 次）；结果与剩余次数经 SSE/查询给出 |
+| POST | `/api/peers/pair/{pair_id}/cancel` | A 或 B 本机取消配对：本地会话立即作废，并向对端 best-effort 发 `POST /pair/cancel` 让对面立刻关 PIN 弹窗 |
+| PUT | `/api/peers/open-pairing` | 切换本机免配对码开关：body `{"enabled": bool}`，写 `config.json` `peer.open_pairing` 立即生效（仅人工界面调用，不进模型工具） |
+| GET | `/api/peers/candidates` | 候选/待连接设备列表（mDNS、手动地址与引荐导入合并结果及来源） |
+| GET | `/api/peers/{peer_id}/referrals` | 拉取指定已配对设备 B 的对端引荐列表（宿主带 token 调 B 的 `/peers/referrals`）并合并入候选缓存 |
+| POST | `/api/peers/import` | 一键导入引荐到候选列表（只导入不配对）：body `{"from_peer_ids":[...], "all_paired":false}` 或 `{"all_paired":true}`，契约见 `peer.md` 7.3 |
+| POST | `/api/peers/batch-pair` | 一键批量连接所选候选：body `{"targets":[...]}`，开免密自动直连、关免密转各目标 `awaiting_local_pin` 队列，状态经 `/api/peers/events` 推送，契约见 `peer.md` 7.3–7.4 |
+| PUT / DELETE | `/api/peers/{peer_id}` | 修改对端 ACL / 解绑（规则见 `peer.md` 第 6 节） |
 
-- 模型配置：app 首次配置表单写到 infer 的 `GET/PUT /infer/provider`（新增接口）：
-  请求 `{ model, base_url, api_key }`，infer 更新内存里的 provider 表（`RwLock<Provider>`，
-  `build_model` 下次读新值，无需重启），把 `model` / `base_url` 存进 `cards.db` 的新表
-  `settings`，`api_key` 写 `<数据目录>/infer/provider.key`（0600），并把它设成默认
-  provider 的 `api_key_file`。`GET` 返回 `{ model, base_url, has_key }`（不回传密钥）。
-- 默认卡片：启动时若 `cards.db` 里没有 `iris` 则创建一张（`id: "iris"`、`default: true`、
-  `system_prompt` 为空用 infer 的 `default_prompt`，`mcp: []`，`model: ""` 即默认
-  provider）；卡片由前端经 `/api/cards` 代理到 `/infer/cards` 读写（智能体提示词、
-  模型、`allow_self`、`mcp` 都在卡片上）。
-- 会话请求路径：前端 `POST /api/chat { text }` → 宿主（`crates/desktop/src/turn.rs`）读卡片 AgentCard
-  后用 A2A `SendStreamingMessage` 请求 `/infer/agents/iris`；会话与任务续接写 A2A 标准字段
-  `message.context_id` 与 `message.task_id`（**不存在** `iris.contextId` metadata 键），请求 metadata
-  带 `iris.mcp: [McpConfig { url: "<base>/api/mcp", authorization: "Bearer <host_token>", ... }]`。
-  宿主把 A2A 流折叠为前端 SSE（`reasoning` / `text` / `tool` / `approval` / `error` / `done`）。
-- 取消：前端 `POST /api/chat/cancel` → 宿主 `Call::cancel`（`CancelTask`）。
-- 数据目录默认 `<XDG_DATA_HOME>/iris-app/`，可用 `IRIS_APP_DATA_DIR` 覆盖：
+- 兼容说明：旧 `POST /api/session/reset` 重定向到「当前激活会话的 reset」或返回 308 兼容说明；前端新代码只用 `/api/conversations/{id}/reset`。
+- 不新增通用无保护的 `/api/cards` 代理：卡片读取走 `GET /api/agents`（供选择器），卡片增删改在对话里由 `card_*` 工具做（策略与审计统一）。若未来给界面加卡片编辑弹窗，再单独定义受策略约束的 API。
+
+### 7.3 模型配置、默认卡与模块入口
+
+- 模型配置：首次表单或设置弹窗写 `PUT /api/provider` → 转发 infer `PUT /infer/provider`：`model`/`base_url` 落 `infer/cards.db` 的 `settings`，`api_key` 写 `<数据目录>/infer/provider.key`（0600）；`GET` 不回传密钥。
+- **默认卡 `iris`**：由 `infer` 启动时负责保证存在（`id="iris"`、`default=true`、`allow_delegate=true`、`shared=true`、其余字段默认；提示词为空用 infer `default_prompt`，`model` 为空用默认 provider）。宿主原来的 `ensure_iris_card` / `rebuild_iris_card` 懒建与强制 PUT 重建逻辑移除，改为只读查询确保 provider 可用（模型更新由 infer 每次任务解析，无需换 `instance`）。用户改主卡提示词、温度、MCP、`shared` 用对话里的 `card_update` 或 `PATCH /infer/cards/iris`（受本机策略约束），但 `default` 与存在性由 infer 保底。
+- 模块嵌入入口现状与目标：
+
+| 模块 | 当前实际入口 | 本轮目标变动 |
+| --- | --- | --- |
+| infer | `Config::into_embedded` + `http_router()`（宿主 `.nest("/infer", ...)`），未绑 UDS | 补 `serve_uds` 并启动 UDS；修 UDS 路径前缀；`Registry` 保护 `iris`；新增 `agent_list`/`delegate`、`PATCH /cards/{id}`、公开 `Principal` 与 `gated_agents_router`、按任务解析模型 |
+| khala | `App::from_config` + `Handler` + `mcp_router`，`nest` 在 `/khala`；`khala_cfg.a2a.socket` 指向 infer UDS | 保持路由；infer UDS 绑定后验证 khala 桌面节点 A2A 派发能真实连通 |
+| boxes | `Service::new` + `http_router` nest `/boxes` | 保持不变（仍只挂回环） |
+| skill | `Library::open` + `scan_all` + `SkillHandler::with_surface(Dangerous)` + `mcp_router` 挂在 `/skill` | 保持不变（`mcp_router` 与 `serve_mcp_tcp` **已经实现**，不再列为需补）；默认四根仍只读 |
+
+### 7.4 一轮会话的路由（本地卡 vs 远端卡）
+
+`turn.rs` 改为按会话记录的 `agent_ref` 分派，**不再硬编码 `agents/iris`**，也不再共用单一 `context_id`：
+
+1. **本地目标 `local:<card_id>`**：
+   - 宿主用 `core::a2a::resolve_card` + `client_from_card`（或 UDS 客户端）请求本地 `/infer/agents/<card_id>`，Bearer 为内存 `infer_token`；消息写标准字段 `contextId`/`taskId`（Rust 字段 `message.context_id`/`message.task_id`），HTTP 请求带 `a2a-version: 1.0`（官方 SDK 客户端已自动带）。
+   - metadata `iris.mcp` 默认传一个主作用域 `McpConfig`（固定回环 URL `/api/mcp`、`authorization: "Bearer <会话 scope_token>"`）；当会话启用了任一 `browser_*` 工具时，**再追加一个 `browser` MCP 的 `McpConfig`**（URL `/api/browser/mcp`、`authorization` 用同一个会话 `scope_token`），组成数组下发给 infer。这两个本机会话 MCP 配置都登记进 `ScopeRegistry`（`inheritable=true`）供本地 `delegate` 继承；浏览器实例对子代理可见由同一个 `scope_id` 自动延续；`iris.trace_id` 有则带上。
+   - 宿主折叠 A2A 流为 SSE 事件并写入该 `conversation_id` 的快照：既消费宿主 MCP 回调产生的本机工具卡，也消费 `infer` 通过 `StatusUpdate` 顶层 metadata `iris.tool_event` 发来的原生 `delegate`/`agent_list` 工具事件（按 `id` 归并成同一套 `tool` SSE，详见 `infer.md` 4.4）。
+2. **远端目标 `peer:<peer_id>/<card_id>`**：
+   - 宿主用钉证书 + `token_a_calls_b` 的自定义 `reqwest::Client`（**强制 `redirect::Policy::none()`**）创建官方 `A2AClient`（复用官方 transport factories）。卡片 `AgentCard.supportedInterfaces` 的 origin **不盲信**：统一重写为已验证 `peers.base_url`（或当次已验证连通的地址 origin）再拼固定卡片路径，防恶意卡片把 Bearer 引到第三方 host。
+   - 直接向 `https://.../agents/<card_id>/jsonrpc`（或 `rest`）发 A2A `SendStreamingMessage`，带 `token_a_calls_b` 的 `Authorization: Bearer` 拦截器，标准 `message.context_id` / `message.task_id` 续接。
+   - **绝不**在请求中附带本机 `iris.mcp`、`host_token`、本机 `/infer` token 或 `iris.parent_task_id`；可附带 `iris.trace_id` 用于链路对账。
+   - 远端返回的 `context_id`/`task_id` 存进本会话记录；模型上下文保存在**远端机器的 infer**。本地工具（`card_*`、本机 shell 等）不会被这次远端调用自动执行——除非对端自己的模型调用它自己那边的工具。
+3. **取消**：`POST /api/chat/cancel {conversation_id}` 置位该会话本轮 `Cancel`（`core::a2a` 取消守护向对应本地或远端 infer 发 `CancelTask`），同时该会话未决审批按拒绝唤醒。
+
+### 7.5 配置与数据目录布局
+
+`config.json`（`version` 升到 3）新增可选 `peer` 节（不含私钥/token 明文）：
+
+```json
+{
+  "peer": {
+    "enabled": true,
+    "listen": "0.0.0.0:47620",
+    "public_url": "",
+    "name": "",
+    "open_pairing": false
+  },
+  "browser": {
+    "executable": "",
+    "default_headless": false,
+    "pkcs11_modules": [],
+    "camera_allowed_origins": []
+  }
+}
+```
+
+- `peer.name` 为空时用系统主机名；`peer.public_url` 为空时按 `peer.md` 2.2 规则推导（优先 `https://<默认路由出口局域网IPv4>:<对端实际端口>`，无默认路由 IP 时回落 `https://<主机名>.local:<对端实际端口>`；非空时校验为纯 `https` origin、无 userinfo/query/fragment，存盘去尾部 `/`）；`peer.open_pairing` 默认 `false`（需 PIN），只能由回环 `PUT /api/peers/open-pairing` 切换。
+- `browser.executable` 为空时按 `browser.md` 3.1 从 PATH 找 `chromium`/`chromium-browser`/`google-chrome`；`pkcs11_modules` 是宿主 U盾 PKCS#11 `.so` 绝对路径列表（由用户在配置/设置中填，模型工具改不了）。
+- 启动迁移：`version < 3` 的旧配置补齐 `peer` 默认节（含 `open_pairing:false`）、`browser` 默认节与新工具（`card_*`、`delegate`/`agent_list`、`browser_*`）策略键后写回；保留用户原有策略集自定义项。
+
+数据目录默认 `<XDG_DATA_HOME>/iris-app/`（`IRIS_APP_DATA_DIR` 可覆盖）：
 
 ```text
 <数据目录>/
-  config.json        app 配置（version 当前 2，旧版启动只补缺失默认键迁移）：策略集、工具开关（不含密钥）
-  session.json       界面消息流、contextId、当前 taskId
-  provider.key       模型 API key（0600，实际由 infer 写）
-  workspace/         本机层工具默认根（local_shell 的 cwd）
-  memory/            上下文归档（话题 .md + index.md）
-  infer/             infer.db、cards.db、tasks.db
-  khala/             khala 三库与 node-sockets
-  boxes/workspaces/<sandbox>/   沙箱工作目录
-  skill/             skill 索引库
+  config.json                    app 配置（version 3：策略集、归档阈值、peer 非密配置）
+  session.json.migrated          旧单会话文件迁移后的备份（迁移成功才有；原 session.json 不再读写）
+  conversations/                 0700
+    index.json                   active_id 与排序（0600）
+    <conversation_id>.json       单条会话界面快照 + agent_ref + contextId/taskId（0600）
+  memory/                        话题归档 Markdown + index.md
+  workspace/                     local_* 工具默认根（local_shell 的 cwd 与主要可写根）
+  infer/                         infer.db、cards.db、tasks.db、provider.key（0600）、infer.sock（0660，运行期存在）
+  peer/                          0700：identity.seed（0600）、tls_cert.pem、tls_key.pem（0600）、peers.db、tokens/<对端peer_id>.token（0600）
+  browser-profiles/<instance_id>/   0700：每个主机浏览器实例独立的 --user-data-dir（含 Cookie，Landlock 禁读）
+  browser/secrets.json           0600：宿主密码库（Landlock 禁读，明文只由宿主注入不回模型）
+  khala/                         khala 三库与 node-sockets
+  boxes/workspaces/<sandbox>/    沙箱工作目录（含对端专属沙箱 peer-<...>）
+  skill/                         skill 索引库
 ```
 
-## 八、infer 契约与剩余缺口
+## 八、infer 契约与协作边界
 
-`infer` 的完整接口与状态契约已固化在 `docs/prd/infer.md`（`GET/PUT /provider`、`/cards` CRUD、A2A 双绑定、`iris.mcp`、取消语义、存储布局均已实现并写明）。仍需留意的真实缺口（详见该文档第 8 节）：
+`infer` 的完整目标接口与当前缺口已固化在 `docs/prd/infer.md`。与桌面宿主直接相关的重点：
 
-1. 崩溃/重启后处于 `working` 的非终态任务没有自动续跑或清理，会一直显示 `working`。
-2. 除每卡片 256 条终态任务回收外，会话上下文与任务没有长期 GC。
-3. push notification 与扩展 AgentCard 未配置（上游返回不支持错误）。
-4. `PUT /provider` 设置运行时 provider 后，命名 provider 表传空导致 `fast/chat` 形式引用解析不到。
-5. 卡片 `mcp` 连不上会让 `infer` 启动失败；`iris.mcp` 只接受 `McpConfig` 数组，不支持 `{servers:[...]}` 包装。
+- 会话上下文只由 infer 读写（本地目标在本地 `infer.db`，远端目标在远端 `infer.db`）；宿主只存 `conversations/<id>.json` 的界面快照与指针。
+- `iris` 主卡不可删、`default=true` 恒成立由 infer `Registry` 保证；宿主不再承担「建 `iris` 卡」的职责，也不能提供绕过 infer 删主卡的接口。
+- 本地 `delegate` 走已绑定的 infer UDS，子任务通过 `iris.parent_task_id` 继承原调用方主体；跨机器 `delegate` 不带 `iris.parent_task_id`。
+- 保留的真实边界（目标上线后仍存在）：崩溃前的非终态任务重启标 `Failed` 不自动续跑；终态任务除每卡 256 条上限外无长期 TTL GC；push notification 与扩展卡上游返回不支持；`iris.mcp` 只接受 `Vec<McpConfig>` 数组。
+- 远端卡会话的上下文裁剪不在本机权限内：归档后开新 `contextId`（见第五节），不在本地篡改远端状态。
 
 ## 九、前端 `iris-app/` 结构
 
 ```text
 iris-app/
-  package.json        依赖：react 19、vite 8、tailwindcss 4、@tailwindcss/vite、
-                      lucide-react、streamdown、class-variance-authority、clsx、tailwind-merge
+  package.json        react 19、vite 8、tailwindcss 4、@iconify/react + @iconify-json/mingcute（MingCute -line 图标本地内联渲染）、streamdown、shadcn 相关依赖（含 cmdk）
   components.json     shadcn 配置（style: new-york，css: src/index.css，别名 @/*）
   index.html
-  vite.config.ts      React + tailwind 插件；/api 代理到 127.0.0.1:4173
+  vite.config.ts      React + tailwind 插件；/api 代理到本地回环宿主地址
   src/
     main.tsx
     index.css         Tailwind 4 + 主题变量（亮/暗）
-    App.tsx           单会话布局：TopBar + Conversation + Composer
-    components/ui/            shadcn/ui 基础组件（button、dialog、field、input、
-                              dropdown-menu、tooltip、scroll-area 等）
-    components/ai-elements/   AI Elements（conversation、message、reasoning、tool、
-                              confirmation、prompt-input、suggestion、context）
+    App.tsx           TopBar + 左侧栏（可折叠 AgentSidebar）+ 当前 Conversation + Composer（右侧可选 BrowserPanel）；维护多会话缓存与对端会话快照轮询
+    components/ui/    shadcn/ui 基础组件（button、dialog、popover、command、tabs、badge、field、input 等）
+    components/ai-elements/  AI Elements（conversation、message、reasoning、tool、confirmation、prompt-input、suggestion、context）
     components/
-      top-bar.tsx         顶栏（状态点、模型名、工具与策略、设置、归档、清空）
-      conversation.tsx    会话流（消息、思考块的抽屉、工具卡片、审批）
+      top-bar.tsx         顶栏（左栏开关与当前智能体标签、当前模型/对端标识、待审批跳转按钮、工具与策略、设备配对、设置、归档、清空当前会话）
+      icons.tsx           MingCute -line 线性图标统一组件导出（本地内联，不走外网）
+      generative-ui/index.tsx  AI 自写卡片（render_ui）沙箱 iframe 渲染、主题同步与白名单 postMessage 桥
+      sidebar.tsx          左侧常驻侧边栏（本机/远程 Radio + 智能体 bento 网格 +「新建」按钮 + 按时间倒序的会话列表）
+      conversation.tsx    当前会话流（消息、思考块、工具卡、会话内统一审批 Confirmation；delegate 卡显示目标 agent_ref）
       composer.tsx        输入框
-      tool-dialog.tsx     工具与策略弹窗（策略集切换 + 可滚动工具长列表）
-      tool-bento.tsx      工具长列表（分组大标题 + 每行工具与三态切换）
-      model-dialog.tsx    模型配置表单
+      tool-dialog.tsx     工具与策略弹窗（策略集切换 + 分组工具三态，含 card_* 与 delegate/agent_list）
+      model-dialog.tsx    模型 provider 配置表单
+      peer-dialog.tsx     设备与配对弹窗（免配对码开关与警示、附近/候选设备、一键导入引荐、批量配对与 PIN 队列、手动地址、已配对 ACL 与解绑）
+      pair-pin-dialog.tsx PIN 显示（B 侧）与 PIN 输入（A 侧）弹窗、倒计时、状态机与错误展示
+      browser-panel.tsx     主窗口内嵌浏览器视图（默认在 Iris 同一窗口渲染 Tab 1/2/3 与实时画面；默认锁定键鼠、悬停显示「禁止操作」遮罩、点击遮罩解锁、解锁期间模型全部 browser_* 工具立即报「目前用户正在操作，请稍等」、点「重新锁定并交还模型」按钮恢复）
     lib/
-      api.ts              /api 客户端（SSE 流解析）
-      sse.ts              自写 SSE 解析（fetch + ReadableStream）
-      types.ts            与宿主对齐的消息 / 事件类型
+      api.ts              上述回环 /api 客户端（按 conversation_id 收发 SSE 与 REST）
+      sse.ts              fetch + ReadableStream SSE 解析
+      types.ts            与宿主对齐的 AgentRef / ConversationFile / Peer / PairEvent 等类型
 ```
 
-- 消息状态由 app 自己持有（不依赖 AI SDK 的 `useChat`；后端是 A2A 流不是 AI SDK 协议），
-  但组件全部用 AI Elements 的，喂它们 `UIMessage-like` 的数据形状。
-- 主题变量与组件一致用 shadcn/ui 的 `--background` / `--foreground` / `--muted` /
-  `--border` / `--primary` / `--secondary` 等。
+- 消息与多会话状态由 app 前端自己持有（不依赖 AI SDK 的 `useChat`；后端是 A2A 折叠后的 SSE 协议），组件用 AI Elements 与 shadcn/ui。切换当前查看的 `conversation_id` 时保留各会话已收到的消息与未决审批提示，后台 SSE 流继续写入各自会话缓存。
+- 主题变量沿用 `--background` / `--foreground` / `--muted` / `--border` / `--primary` / `--secondary` 等。
 
 ## 十、验收
 
-1. `cargo test --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo fmt --check` 全过。
-2. `crates/desktop`（库 `iris_app`）测试：装配（四个模块挂同一端口、凭据注入）、`/api/config` 与
-   `/api/policy` 往返、`/api/chat` 用 `e2e` 的 `MockCompletionModel` 走通一轮带
-   `reasoning` + `tool_call` + `approval` + `text` 的流；本机 `local_shell` 被 Landlock
-   挡住写 `config.json`。
-3. `skill` 新增 `mcp_router`/`serve_mcp_tcp` 的 Bearer 测试（无 token 401、有 token 200）；
-   `khala` 只改可见性不新增测试。
-4. `infer` 新增 `PUT /provider` 测试：写入后 `build_model` 用新配置、`GET` 不回传 key、
-   key 文件权限 0600。
-5. 手动验收（Linux，podman 可用，配置真实模型 key）：
-   - `npm install` 于 `iris-app/`，`npm run build`；运行 `iris-app`（或调 `iris_app::host::run` 指定 `listen`）后打开
-     对应回环地址：只有一个会话，无侧边栏；
-   - 首次配置表单保存 → 顶栏显示模型名与运行状态；桌面壳里顶栏同时是可拖动
-     的标题栏，右端是窗口按钮；
-   - 发「帮我看看沙盒里 podman 的状态」→ 出现思考块、`shell` 工具卡片（不弹审批，因为
-     是沙箱）、正文回答；点工具卡片能展开参数与结果；
-   - 让模型 `sandbox_create` 一个语义化名字的沙箱，再在其中 `shell`；`sandbox_delete`
-     能删掉它，`default` 删不掉；
-   - 让模型调 `local_shell`（`standard` 策略下）→ 弹审批卡片；拒绝 → 模型收到拒绝并
-     改道；允许一次 → 执行；「本会话始终允许」→ 同一工具再调不弹；
-   - 顶栏切策略到 `open` 再切回 `standard`，工具开关存盘重启保留；
-   - 长对话触发归档：`memory/` 出现话题文件与 `index.md`；`memory_search` 能查回；
-   - 清空会话后 `session.json` 清空而 `memory/` 保留；
-   - 关掉应用再开：会话恢复，上下文继续（同一 `contextId`）。
-6. 文档：`README.md`、`AGENTS.md`、`docs/plan/final-state.md` 指向本文；`scripts/verify.sh`
-   仍六步通过（`VERIFY_SKIP_CARGO=1`）。
+统一要求：协议测试用真实 `a2a-client-lf` / `rmcp` 客户端与官方服务路由，不用 Python 手写 JSON-RPC 假服务器；构建和测试进 nix devShell。
 
-## 十一、现状与缺口
+1. **静态门禁**：`cargo test --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo fmt --check` 全过；`npm run build` 于 `iris-app/` 通过。
+2. **默认卡与卡片 CRUD**：
+   - 未配置模型 provider 启动桌面宿主：本地目录与 `GET /api/agents` 已含 `local:iris`；调 `DELETE /infer/cards/iris`（带本地 token）返回 409；`PUT` 把 `default` 改 false 返回 409。
+   - 配置模型后在主对话调 `card_create` 建一张 `writer` 卡（`standard` 下先 `ask` 审批）→ 下一条 `agent_list` 立即可见 `local:writer` → `delegate` 能调用它且返回 `agent_ref="local:writer"` 与新 `context_id`；再 `card_update` 改 `temperature` 不换 `instance` 且字段不被清空；`card_list` 输出不含 MCP token 明文。
+3. **多目标会话与上下文隔离**：
+   - 顶栏可切换 `local:iris`、另一张本地卡与远端卡，新建各自会话；两条本地会话并发跑回合互不打断（不再互相 `turn_cancel`），同一 `contextId` 重复串接不串上下文；
+   - 对某会话点「清空当前会话」只清该会话，其他会话与 `iris` 卡、沙箱 `default`、`memory/` 均保留；旧 `session.json` 启动迁移到 `conversations/` 并留 `.migrated` 备份。
+4. **本地子代理与工具继承**：
+   - 主对话让子代理执行任务，子任务继承本地用户主体；本机作用域沙箱工具可被子代理使用（通过可继承宿主 MCP）；子代理的事件归属正确；
+   - 桌面内嵌 infer 的 `infer.sock` 真实监听，`allow_self=true` 的旧自调用路径与 khala 节点 UDS 派发在桌面内嵌模式下真实连通（不再 404/拒绝连接）。
+5. **发现、PIN 配对与互信（两台及以上独立宿主进程实测）**：
+   - 开关默认关闭：A 发起配对 → PIN 只在 B 侧显示 → A 提交 PIN 后成功；错 PIN、5 次烧毁、120 秒过期、重放均失败。
+   - 打开 B 的「允许直接配对」开关：B 生成 `open_pairing=true` 后，A 无需输 PIN 完成直接配对（手动单台在 A 点一次「直接配对」确认，批量确认后自动完成）；在 open 握手进行中关掉 B 的开关，未完成的 finish 被拒，已配对的旧连接不受影响。
+   - **引荐与批量**：C、D 两台先与 B 配对，A 与 B 配对后通过 B 的对端列表一键导入 C、D 到 A 的候选列表；C 开免密时一键批量自动配对成功，D 关免密时不会被绕过 PIN，而是 D 屏幕出 PIN、A 批量面板填入后成功；5 台节点按 `peer.md` 7.4 流程全部互连且互调 200。
+   - mDNS 能找到真实端口；关 mDNS 后手动 `IP:端口` 同样可配对；证书指纹不符或解绑后旧 token 立刻 401 且任务被取消；`IRIS_APP__LISTEN=0.0.0.0` 被拒；对端端口访问 `/cards`、`/api/state`、`/api/mcp`、`/khala/mcp` 均 404。
+6. **远端对话与远端子代理**：
+   - A 在本机聊天窗口选择 `peer:<B_id>/iris` 直接对话 → 请求直达 B 的 HTTPS A2A（A 上下文写在 B 的 `infer.db`、主体为 `peer:<A_id>`），A 的 `infer.db` 不为该对话建本地推理上下文，B 拿不到 A 的本机 token；
+   - B 的 `iris` 配置 `local_fs_write` 为 `ask` 且对端策略允许时 → B 的统一会话列表「对端会话」分组中出现一条来源为 A 的会话，消息流里含该工具卡与 `Confirmation`；B 在会话内批准后继续执行，A 收到 A2A 结果，且该消息不混进 B 自己原有的任何「我的会话」
+   - A 的本地智能体用 `delegate(target="peer:<B_id>/writer")` 调 B 的子代理卡 → B 的该卡在其机器上再 `delegate` 到 B 的另一张 `local:` 子卡 → 跨机与跨卡结果合并返回，取消 A 的任务能取消链路；解绑后不可再调。
+7. **Landlock 与沙箱边界**：`local_shell` 下 `cat <数据目录>/peer/identity.seed`、读 `browser-profiles/` 与 `browser/secrets.json`、写 `config.json` 均失败；对端被授予沙箱工具时不能通过 `sandbox="default"` 进入主人默认沙箱。
+8. **主机浏览器与 CDP MCP（按 `browser.md` 11 验收）**：17 个 `browser_*` 工具经 `iris.mcp` 下发且真实 `rmcp` 客户端可列；两个会话多开实例 profile 与 Cookie 互不可见、各开 Tab 1/2/3 可切换；跨会话拿别人 `instance_id` 调用被拒而子代理共享父会话实例可用；U盾 PIN 通过 `browser_handoff` 弹原生 Chrome 窗口由人输入、密码框值不进 `browser_read`。
+9. **文档同步**：实现落地后同步更新 `README.md`、`docs/plan/final-state.md`、`docs/design/app-architecture.md` 与本套 PRD 的「当前实现基线」章节，`scripts/verify.sh` 门禁通过。
 
-| 项 | 现状 | 缺口 |
+## 十一、当前实现基线与本轮待做缺口（写本版 PRD 时核实）
+
+| 项 | 当前代码真实情况 | 本轮目标缺口 |
 | --- | --- | --- |
-| 前端脚手架 | `iris-app/` 已有 Vite + React 19 + TS + Tailwind 4 配置与 `package.json`，`src/` 为空 | 全部界面代码、AI Elements 组件安装、`components.json` |
-| infer | 对外 HTTP `/cards` 全量 CRUD、A2A 双绑定 + SSE、嵌入模式、provider 环境配置 | `GET/PUT /provider` 运行时配置；provider 表需支持运行时更新 |
-| khala | `serve_embedded`、`serve_mcp_tcp`、读 15 / 写 26 / 节点作用域 3 工具，`mcp_router` 已为 `pub` | 无；契约见 `docs/prd/khala.md` |
-| boxes | `serve_tcp_embedded`、`http_router`（`/tenants/{t}/mcp`、`/sandboxes*`） | 无（宿主直接 `.nest`） |
-| skill | `Library`/`SkillHandler`/`mcp_router`/`serve_mcp_tcp`/`serve_unix`、默认四个根全部只读 | 无；契约见 `docs/prd/skill.md` |
-| 宿主 | 已集成进 `crates/desktop`（`iris_app` 库）：装配、`/api/*`、A2A 流桥、工具聚合、策略与审批、归档、Landlock 限制 |
-| 文档 | 旧 `docs/guide/iris-app.md`、`docs/plan/iris-app.md` 已删；README/AGENTS/final-state 已指向本文 | — |
-| 旧产物 | `design/`、`.agents/skills/open-pencil` 已删 | — |
+| 前端 | `iris-app/src/` 已有单会话聊天界面与本轮已合入的多会话/选择器/配对/浏览器面板组件 | 对端会话并入统一列表（我的会话 / 对端会话分组）、会话内就地审批替代独立审批弹窗 |
+| infer | 多卡片注册表、`/cards` CRUD、`/provider` 已实现；A2A 双绑定 + SQLite 上下文/任务存储；单 token 主体；`allow_self` 已有但未在桌面生效 | 默认 `iris` 不可删且启动无条件落库、`serve_uds` 与 UDS 路径修复、`agent_list`/`delegate` 与远端目录接口、`shared`/`allow_delegate`、`PATCH` 与非 MCP 更新不换 `instance`、按任务解析模型、公开 `Principal` 与 `gated_agents_router` |
+| 宿主会话与 `/api` | 全局单一 `session.json` 与单一 `turn_cancel`，硬编码调 `agents/iris`；`/api/*` 无鉴权（只依赖回环），`/api/cards` **不存在**；`/api/mcp` 工具卡与 `session_allowed` 全局共享 | 按 `conversation_id` 的多会话存储、切换与本地/远端双路 A2A 客户端；会话作用域 MCP（独立账本与审批）；`Host` 头校验与非回环监听拒绝；conversations 与 peers API；`Landlock` 读白名单收紧 |
+| 局域网与互信 | 完全未实现（无 mDNS、无 TLS、无配对、无 peer 存储、无免密开关、无引荐） | 独立对端 HTTPS 监听器、`mdns-sd`、可切换免配对开关 `peer.open_pairing`（默认关，仅人工可切）、SPAKE2 PIN 配对与 X25519+Ed25519 open 配对、Ed25519 身份、证书固定、每对端 token/ACL/解绑、对端 `/peers/referrals` 与一键导入/批量互连 |
+| 主机浏览器与 CDP MCP | 完全没有浏览器模块、浏览器工具或 CDP 客户端；宿主只有一个 `main` Tauri 窗口 | 新增 `browser` 管理模块、主机 Chrome 多开与多标签、`/api/browser/mcp` 17 个工具与 `iris.mcp` 下发、`browser-panel.tsx` 内嵌面板、密码库与原生交接状态机（契约见 `docs/prd/browser.md`） |
+| khala | 读 15 / 写 26 / 节点 3 已实现，`mcp_router` 已挂进宿主；`a2a.socket` 指向未绑定的 infer UDS | 代码工具面无需改；随 infer UDS 修复验证桌面节点派发连通，并遵守节点凭据不被 `delegate` 继承 |
+| skill | `mcp_router`/`serve_mcp_tcp` 已实现并挂 `/skill/mcp`（`Dangerous` 面）；默认四根只读；`standard`/`strict` 已对 4 个 skill 写工具设 `ask` | 代码无需为配对改接口；保持 `/skill/mcp` 只在回环暴露，对端工具按 `tool_policy` 显式授权 |

@@ -39,7 +39,7 @@ pub fn builtin_specs() -> Vec<(&'static str, &'static str, Value)> {
         ),
         (
             "local_fs_write",
-            "写本机工作目录内的文件",
+            "写文本文件：默认写本机工作目录相对路径；也可传统一空间路径 local/<路径>（宿主工作目录）或 sandbox/<沙箱名>/<路径>（指定沙箱容器 /workspace）写到任意沙箱",
             json!({"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}),
         ),
         (
@@ -127,7 +127,93 @@ pub fn builtin_specs() -> Vec<(&'static str, &'static str, Value)> {
             "删除一个沙箱（default 不能删）",
             json!({"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}),
         ),
+        (
+            "card_list",
+            "列出全部智能体卡片（敏感 MCP 凭据已抹去）",
+            json!({"type": "object", "properties": {"include_mcp": {"type": "boolean"}}}),
+        ),
+        (
+            "card_get",
+            "读取一张智能体卡片的当前定义",
+            json!({"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}),
+        ),
+        (
+            "card_create",
+            "新建一张智能体卡片（字段对齐 infer 卡片定义）",
+            json!({"type": "object", "properties": {"id": {"type": "string"}, "name": {"type": "string"}, "description": {"type": "string"}, "system_prompt": {"type": "string"}, "model": {"type": "string"}, "temperature": {"type": "number"}, "shared": {"type": "boolean"}, "allow_delegate": {"type": "boolean"}, "allow_self": {"type": "boolean"}, "default": {"type": "boolean"}}, "required": ["id", "name"]}),
+        ),
+        (
+            "card_update",
+            "局部修改一张智能体卡片（patch 为 JSON 对象；可带 revision 防并发覆盖）",
+            json!({"type": "object", "properties": {"id": {"type": "string"}, "patch": {"type": "object"}, "revision": {"type": "number"}}, "required": ["id", "patch"]}),
+        ),
+        (
+            "card_delete",
+            "删除一张智能体卡片（默认卡 iris 不可删）",
+            json!({"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}),
+        ),
+        (
+            "render_ui",
+            "生成式 UI 纯展示工具：把你自己编写的 HTML+CSS 卡片在对话流里渲染出来给用户看（不执行网络请求）。html 写语义化卡片内容（可带内联 <style>），宿主会自动套用 Iris 原生主题变量与紧凑基础类（.card/.row/.col/.grid/.metric/.badge/.btn 等）；沙箱禁联网，交互按钮可调用 irisCard.send('文本') 把指令作为用户可见消息发回当前对话。",
+            json!({"type": "object", "additionalProperties": false, "properties": {"title": {"type": "string"}, "html": {"type": "string"}}, "required": ["html"]}),
+        ),
     ]
+}
+
+/// 仅供工具目录展示、不在宿主聚合 MCP 里提供的工具（由其他模块提供）。
+///
+/// `browser_*` 由 `/api/browser/mcp` 提供，`delegate`/`agent_list` 是 infer
+/// 原生工具；这里列出只为设置弹窗能展示并配置它们的策略。
+fn catalog_only_specs() -> Vec<(&'static str, &'static str, &'static str)> {
+    vec![
+        (
+            "agent",
+            "delegate",
+            "委派给其他本地卡或已配对对端卡执行子任务",
+        ),
+        (
+            "agent",
+            "agent_list",
+            "列出当前可委派的本地卡与已配对远端卡",
+        ),
+        (
+            "browser",
+            "browser_open",
+            "打开一个主机浏览器实例并返回 instance_id",
+        ),
+        ("browser", "browser_list", "列出当前会话可用的浏览器实例"),
+        ("browser", "browser_close", "关闭一个浏览器实例"),
+        ("browser", "browser_focus", "把浏览器实例切到前台"),
+        ("browser", "browser_tabs", "列出实例的标签页"),
+        ("browser", "browser_open_tab", "在实例里新建标签页"),
+        ("browser", "browser_switch_tab", "切换活动标签页"),
+        ("browser", "browser_close_tab", "关闭标签页"),
+        ("browser", "browser_goto", "导航到指定地址"),
+        ("browser", "browser_read", "读取当前页面文本与可操作元素"),
+        ("browser", "browser_click", "点击页面元素或坐标"),
+        ("browser", "browser_type", "向页面输入框输入文本"),
+        ("browser", "browser_press", "发送按键或组合键"),
+        ("browser", "browser_screenshot", "截取网页画面"),
+        (
+            "browser",
+            "browser_handoff",
+            "把浏览器解锁交给用户处理弹窗/验证",
+        ),
+        (
+            "browser",
+            "browser_fill_password",
+            "从密码库代填登录密码（默认需审批）",
+        ),
+        ("browser", "browser_cdp", "受限 CDP 直通（默认关闭）"),
+    ]
+}
+
+/// 只在目录里出现的名字：不在宿主聚合 MCP 的 `tools/list` 里返回。
+pub fn catalog_only_names() -> Vec<&'static str> {
+    catalog_only_specs()
+        .into_iter()
+        .map(|(_, name, _)| name)
+        .collect()
 }
 
 /// 工具所属分组（界面大标题）。
@@ -143,6 +229,12 @@ fn group_of(name: &str, server: Option<&str>) -> &'static str {
     }
     if name.starts_with("sandbox_") {
         return "sandbox";
+    }
+    if name.starts_with("card_") {
+        return "card";
+    }
+    if name.starts_with("browser_") {
+        return "browser";
     }
     match server {
         Some("skill") => "skill",
@@ -165,6 +257,13 @@ pub fn catalog(state: &HostState) -> Vec<ToolEntry> {
             description: description.to_string(),
         })
         .collect();
+    for (group, name, description) in catalog_only_specs() {
+        entries.push(ToolEntry {
+            group,
+            name: name.to_string(),
+            description: description.to_string(),
+        });
+    }
     let upstream = state
         .upstream_defs
         .lock()
@@ -190,16 +289,21 @@ fn group_rank(group: &str) -> u8 {
         "memory" => 2,
         "skill" => 3,
         "graph" => 4,
-        "settings" => 5,
-        _ => 6,
+        "card" => 5,
+        "browser" => 6,
+        "settings" => 7,
+        _ => 8,
     }
 }
 
 /// 本轮实际交给模型的本机工具调用入口：宿主内置实现。
+///
+/// `cancel` 是该会话当前回合的取消令牌（取消后立即杀掉 `local_shell` 进程组）。
 pub async fn call_local(
     state: &Arc<HostState>,
     name: &str,
     input: &Value,
+    cancel: Option<core::Cancel>,
 ) -> Result<String, String> {
     let args = input;
     match name {
@@ -214,7 +318,7 @@ pub async fn call_local(
                 .unwrap_or(0);
             let local = state.local.clone();
             let command = command.to_string();
-            local.shell(&command, timeout, state.turn_cancel()).await
+            local.shell(&command, timeout, cancel).await
         }
         "local_fs_read" => {
             let path = args.get("path").and_then(Value::as_str).unwrap_or("");
@@ -231,7 +335,20 @@ pub async fn call_local(
         "local_fs_write" => {
             let path = args.get("path").and_then(Value::as_str).unwrap_or("");
             let content = args.get("content").and_then(Value::as_str).unwrap_or("");
-            state.local.fs_write(path, content)
+            // 统一目录空间命名法：带显式前缀时写宿主或任意指定沙箱（本工具调用前已通过 local_fs_write 策略权限门控）；
+            // 不带前缀保持原有本机工作目录相对路径语义。
+            if path.trim_start().starts_with("local/") || path.trim_start().starts_with("sandbox/")
+            {
+                let space = core::save_space::SaveSpace::new(
+                    state.workspace_root.clone(),
+                    state.dir.join("boxes/workspaces"),
+                );
+                space
+                    .write_file(path, content.as_bytes())
+                    .map(|saved| format!("已写入 {}（{} 字节）", saved.logical_path, saved.size))
+            } else {
+                state.local.fs_write(path, content)
+            }
         }
         "local_fs_edit" => {
             let path = args.get("path").and_then(Value::as_str).unwrap_or("");

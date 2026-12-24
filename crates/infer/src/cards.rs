@@ -20,7 +20,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use a2a::{
     AgentCapabilities, AgentCard, AgentInterface, AgentSkill, TRANSPORT_PROTOCOL_HTTP_JSON,
@@ -40,7 +40,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::RwLock;
 
-use crate::config::InferAgent;
+use crate::config::{DEFAULT_CARD_ID, InferAgent};
+use crate::delegate::{McpInheritance, RemoteAgentDirectory, ToolPolicyFilter};
 use crate::executor::{
     AgentRuntime, InferExecutor, PrincipalScopedHandler, SanitizingTaskStore, Shared,
     authorize_task,
@@ -121,14 +122,26 @@ pub struct Registry {
     runtime_provider: Arc<std::sync::RwLock<Option<RuntimeProvider>>>,
     /// 运行时密钥文件路径（`<数据目录>/provider.key`）。
     provider_key_file: PathBuf,
+    /// 远端智能体目录（宿主注入；默认空）。
+    remote_directory: std::sync::RwLock<Arc<dyn RemoteAgentDirectory>>,
+    /// 允许继承给本地子代理的 `iris.mcp` 过滤钩子。
+    mcp_inheritance: std::sync::RwLock<Arc<dyn McpInheritance>>,
+    /// 原生工具策略过滤钩子（返回 false 时不注入）。
+    tool_policy_filter: std::sync::RwLock<Option<ToolPolicyFilter>>,
+    /// 自身弱引用：构造卡片运行部件时传给执行器。
+    weak: std::sync::OnceLock<Weak<Registry>>,
 }
 
 /// 一张可用卡片的运行期部件。
 pub struct AgentEntry {
     spec: InferAgent,
     card: AgentCard,
+    /// UDS 入口使用的卡片：接口基址固定 `http://localhost`。
+    uds_card: AgentCard,
     /// 卡片实例 id：新建/覆盖卡片时重新生成，任务记录按它隔离。
     instance: String,
+    /// 乐观并发修订号：每次成功写 spec 递增。
+    revision: u64,
     /// `jsonrpc_router`、`rest_router` 与 `agent_card_router` 组成的单智能体路由。
     router: Router,
 }
@@ -142,6 +155,21 @@ impl AgentEntry {
     /// 对外的 A2A 卡片。
     pub fn card(&self) -> &AgentCard {
         &self.card
+    }
+
+    /// UDS 入口的 A2A 卡片（接口基址 `http://localhost`）。
+    pub fn uds_card(&self) -> &AgentCard {
+        &self.uds_card
+    }
+
+    /// 卡片实例 id。
+    pub fn instance(&self) -> &str {
+        &self.instance
+    }
+
+    /// 卡片修订号。
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// 单智能体路由（路径相对于 `/agents/<id>`）。
@@ -174,6 +202,8 @@ impl Registry {
     ) -> Result<Arc<Self>, CardError> {
         let conn = open_private(&options.store_path).map_err(CardError::Store)?;
         ensure_cards_schema(&conn)?;
+        // 启动迁移：补 revision 列、保 Iris 默认卡、清其他卡的 default。
+        migrate_default_card(&conn)?;
         let tasks = Arc::new(TaskDatabase::open(&tasks_db).map_err(CardError::Store)?);
 
         let registry = Arc::new(Self {
@@ -187,23 +217,37 @@ impl Registry {
             agents: RwLock::new(HashMap::new()),
             runtime_provider: options.runtime_provider,
             provider_key_file: options.provider_key_file,
+            remote_directory: std::sync::RwLock::new(Arc::new(crate::delegate::NoRemoteDirectory)),
+            mcp_inheritance: std::sync::RwLock::new(Arc::new(
+                crate::delegate::DenyAllMcpInheritance,
+            )),
+            tool_policy_filter: std::sync::RwLock::new(None),
+            weak: std::sync::OnceLock::new(),
         });
+        let _ = registry.weak.set(Arc::downgrade(&registry));
         registry.load_runtime_provider()?;
 
         let mut agents = HashMap::new();
         for loaded in registry.load_all()? {
-            let entry = build_entry(&registry, loaded.spec, loaded.instance).await?;
+            let entry =
+                build_entry(&registry, loaded.spec, loaded.instance, loaded.revision).await?;
             agents.insert(entry.spec.id.clone(), Arc::new(entry));
         }
         for mut spec in options.seed {
             spec.id = spec.id.trim().to_string();
             validate_agent_id(&spec.id).map_err(CardError::Invalid)?;
+            if spec.id != DEFAULT_CARD_ID && spec.default {
+                return Err(CardError::Invalid(format!(
+                    "只有默认卡 {DEFAULT_CARD_ID} 能标 default = true: {}",
+                    spec.id
+                )));
+            }
             if agents.contains_key(&spec.id) {
                 continue;
             }
             let instance = registry.new_instance()?;
-            let entry = build_entry(&registry, spec, instance).await?;
-            registry.persist(&entry.spec, &entry.instance)?;
+            let entry = build_entry(&registry, spec, instance, 1).await?;
+            registry.persist(&entry.spec, &entry.instance, entry.revision)?;
             agents.insert(entry.spec.id.clone(), Arc::new(entry));
         }
         // 先清理孤立记录，再把留存记录的归属与谱系恢复到共享表。
@@ -225,6 +269,40 @@ impl Registry {
             .map_err(|error| CardError::Store(error.to_string()))?;
         *registry.agents.write().await = agents;
         Ok(registry)
+    }
+
+    /// 卡片对外地址基址（`http.public_url`）。
+    pub fn base_url(&self) -> &str {
+        &self.base
+    }
+
+    /// 默认卡 id（标了 `default` 的那张；没有就取 id 最小的）。
+    pub async fn default_card_id(&self) -> Option<String> {
+        let agents = self.agents.read().await;
+        agents
+            .values()
+            .filter(|entry| entry.spec.default)
+            .min_by(|a, b| a.spec.id.cmp(&b.spec.id))
+            .or_else(|| agents.values().min_by(|a, b| a.spec.id.cmp(&b.spec.id)))
+            .map(|entry| entry.spec.id.clone())
+    }
+
+    /// 本机 UDS 路径（本地 `delegate`、自调用工具用）。
+    pub fn socket_path(&self) -> &Path {
+        &self.socket
+    }
+
+    /// 按 task id 查持久化任务记录：返回 `(agent_id, card_instance, task)`。
+    ///
+    /// 供 `delegate` 续接参数归属校验用；任务不存在或不在当前卡片实例下时
+    /// 返回 `None`。
+    pub async fn task_record(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<(String, String, a2a::Task)>, CardError> {
+        self.tasks
+            .lookup(task_id)
+            .map_err(|error| CardError::Store(error.to_string()))
     }
 
     /// 全部卡片，按 id 排序。
@@ -266,6 +344,12 @@ impl Registry {
     /// 锁内只做最终的冲突判定、落库与内存插入，期间所有 A2A 请求照常走读锁。
     pub async fn create(&self, spec: InferAgent) -> Result<InferAgent, CardError> {
         let spec = check_spec(spec)?;
+        check_mcp_names(&spec.mcp)?;
+        if spec.id != DEFAULT_CARD_ID && spec.default {
+            return Err(CardError::Conflict(format!(
+                "只有默认卡 {DEFAULT_CARD_ID} 能标 default = true"
+            )));
+        }
         // 锁外先看一眼：明显冲突时不必为一次会被拒的建卡去连 MCP。
         {
             let agents = self.agents.read().await;
@@ -275,7 +359,7 @@ impl Registry {
             check_default_conflict(&agents, &spec)?;
         }
         let instance = self.new_instance()?;
-        let entry = build_entry(self, spec, instance).await?;
+        let entry = build_entry(self, spec, instance, 1).await?;
         let mut agents = self.agents.write().await;
         // 建卡期间卡片集可能已经变了：以锁内的最新状态再判一次。
         if agents.contains_key(&entry.spec.id) {
@@ -285,52 +369,226 @@ impl Registry {
             )));
         }
         check_default_conflict(&agents, &entry.spec)?;
-        self.persist(&entry.spec, &entry.instance)?;
+        self.persist(&entry.spec, &entry.instance, entry.revision)?;
         let spec = entry.spec.clone();
         agents.insert(spec.id.clone(), Arc::new(entry));
         Ok(spec)
     }
 
-    /// 覆盖一张已有卡片。
-    ///
-    /// 与 [`Registry::create`] 一样：先锁外构造运行部件，再拿写锁重查存在性与
-    /// `default` 冲突，锁内只做落库与内存替换。
+    /// 覆盖一张已有卡片：`mcp` 不变时保留原 `instance`。
     pub async fn update(&self, id: &str, spec: InferAgent) -> Result<InferAgent, CardError> {
         let mut spec = spec;
         spec.id = id.trim().to_string();
         let spec = check_spec(spec)?;
-        // 锁外先看一眼：不存在的卡片不必为一次会被拒的更新去连 MCP。
+        self.write_spec(spec, None).await
+    }
+
+    /// 部分更新：先合并旧 spec 再校验与应用；`expected_revision` 不符报冲突。
+    pub async fn patch(
+        &self,
+        id: &str,
+        patch: serde_json::Value,
+        expected_revision: Option<u64>,
+    ) -> Result<InferAgent, CardError> {
+        let id = id.trim().to_string();
+        let old = self
+            .get(&id)
+            .await
+            .ok_or_else(|| CardError::NotFound(id.clone()))?;
+        let current_revision = self.revision(&id).await.unwrap_or(1);
+        if let Some(expected) = expected_revision
+            && expected != current_revision
+        {
+            return Err(CardError::Conflict(format!(
+                "revision 不匹配: 期望 {expected}，当前 {current_revision}"
+            )));
+        }
+        let Some(overrides) = patch.as_object() else {
+            return Err(CardError::Invalid("patch 必须是 JSON 对象".to_string()));
+        };
+        let mut merged = serde_json::to_value(&old).map_err(|e| CardError::Store(e.to_string()))?;
+        if let Some(target) = merged.as_object_mut() {
+            for (key, value) in overrides {
+                target.insert(key.clone(), value.clone());
+            }
+        }
+        let spec: InferAgent = serde_json::from_value(merged)
+            .map_err(|e| CardError::Invalid(format!("patch 合并后不合法: {e}")))?;
+        let given = spec.id.trim().to_string();
+        if !given.is_empty() && given != id {
+            return Err(CardError::Invalid(format!(
+                "卡片载荷里的 id（{given}）与路径 id（{id}）不一致"
+            )));
+        }
+        let mut spec = spec;
+        spec.id = id.clone();
+        self.write_spec(spec, Some(current_revision)).await
+    }
+
+    /// `PUT` / `PATCH` 共用写入路径：校验主卡规则、决定是否换 `instance`。
+    async fn write_spec(
+        &self,
+        spec: InferAgent,
+        expected_revision: Option<u64>,
+    ) -> Result<InferAgent, CardError> {
+        let id = spec.id.clone();
+        let previous = self
+            .entry(&id)
+            .await
+            .ok_or_else(|| CardError::NotFound(id.clone()))?;
+        if let Some(expected) = expected_revision
+            && expected != previous.revision
+        {
+            return Err(CardError::Conflict(format!(
+                "revision 不匹配: 期望 {expected}，当前 {}",
+                previous.revision
+            )));
+        }
+        let mut spec = spec;
+        if id == DEFAULT_CARD_ID {
+            if !spec.default {
+                return Err(CardError::Conflict(
+                    "default_card_protected: 不允许把 iris 的 default 改成 false".to_string(),
+                ));
+            }
+            spec.default = true;
+        } else if spec.default {
+            return Err(CardError::Conflict(format!(
+                "只有默认卡 {DEFAULT_CARD_ID} 能标 default = true"
+            )));
+        }
+        check_mcp_names(&spec.mcp)?;
         {
             let agents = self.agents.read().await;
-            if !agents.contains_key(&spec.id) {
-                return Err(CardError::NotFound(spec.id));
-            }
             check_default_conflict(&agents, &spec)?;
         }
-        let instance = self.new_instance()?;
-        let entry = build_entry(self, spec, instance).await?;
+        // `McpConfig` 没实现 `PartialEq`：按序列化后的 JSON 比较列表是否变化。
+        let mcp_changed =
+            serde_json::to_value(&previous.spec.mcp).ok() != serde_json::to_value(&spec.mcp).ok();
+        let instance = if mcp_changed {
+            self.new_instance()?
+        } else {
+            previous.instance.clone()
+        };
+        let revision = previous.revision + 1;
+        let entry = build_entry(self, spec, instance, revision).await?;
         let mut agents = self.agents.write().await;
-        // 建卡期间卡片可能已被删改：以锁内的最新状态再判一次。
-        if !agents.contains_key(&entry.spec.id) {
-            return Err(CardError::NotFound(entry.spec.id.clone()));
+        let Some(current) = agents.get(&id) else {
+            return Err(CardError::NotFound(id));
+        };
+        if expected_revision.is_some_and(|expected| expected != current.revision) {
+            return Err(CardError::Conflict(format!(
+                "revision 不匹配: 当前 {}",
+                current.revision
+            )));
         }
         check_default_conflict(&agents, &entry.spec)?;
-        self.persist(&entry.spec, &entry.instance)?;
+        self.persist(&entry.spec, &entry.instance, entry.revision)?;
         let spec = entry.spec.clone();
-        agents.insert(spec.id.clone(), Arc::new(entry));
+        agents.insert(id, Arc::new(entry));
         Ok(spec)
     }
 
     /// 删除一张卡片。先落库再移除内存条目，避免库删失败时两边不一致。
+    ///
+    /// 默认卡永不可删；删普通卡前先取消该卡正在运行的本地任务。
     pub async fn delete(&self, id: &str) -> Result<(), CardError> {
         let id = id.trim();
+        if id == DEFAULT_CARD_ID {
+            return Err(CardError::Conflict(
+                "default_card_protected: 默认卡 iris 不可删除".to_string(),
+            ));
+        }
         let mut agents = self.agents.write().await;
         if !agents.contains_key(id) {
             return Err(CardError::NotFound(id.to_string()));
         }
+        self.shared.cancel_card(id);
         self.remove(id)?;
         agents.remove(id);
         Ok(())
+    }
+
+    /// 卡片当前修订号；卡片不存在时返回 `None`。
+    pub async fn revision(&self, id: &str) -> Option<u64> {
+        self.agents
+            .read()
+            .await
+            .get(id.trim())
+            .map(|entry| entry.revision)
+    }
+
+    /// 取消该卡片正在运行的本地任务（供宿主与 `delete` 调用）。
+    pub fn cancel_card(&self, id: &str) {
+        self.shared.cancel_card(id.trim());
+    }
+
+    /// 取消该主体名下所有在跑任务。
+    pub fn cancel_principal(&self, principal: &str) {
+        self.shared.cancel_principal(principal);
+    }
+
+    /// 设置某个主体的并发任务数上限。
+    pub fn set_principal_task_limit(&self, principal: &str, limit: usize) {
+        self.shared.set_principal_task_limit(principal, limit);
+    }
+
+    /// 注入远端智能体目录（默认空）。
+    pub fn set_remote_agent_directory(&self, directory: Arc<dyn RemoteAgentDirectory>) {
+        *self
+            .remote_directory
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = directory;
+    }
+
+    /// 注入 `iris.mcp` 继承过滤钩子。
+    pub fn set_mcp_inheritance(&self, filter: Arc<dyn McpInheritance>) {
+        *self
+            .mcp_inheritance
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = filter;
+    }
+
+    /// 设置原生工具策略过滤钩子（返回 `false` 时该任务不注入）。
+    pub fn set_tool_policy_filter(&self, filter: ToolPolicyFilter) {
+        *self
+            .tool_policy_filter
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = Some(filter);
+    }
+
+    pub(crate) fn remote_directory(&self) -> Arc<dyn RemoteAgentDirectory> {
+        Arc::clone(
+            &self
+                .remote_directory
+                .read()
+                .unwrap_or_else(|error| error.into_inner()),
+        )
+    }
+
+    pub(crate) fn mcp_inheritance(&self) -> Arc<dyn McpInheritance> {
+        Arc::clone(
+            &self
+                .mcp_inheritance
+                .read()
+                .unwrap_or_else(|error| error.into_inner()),
+        )
+    }
+
+    pub(crate) fn tool_policy_allows(&self, tool: &str) -> bool {
+        match self
+            .tool_policy_filter
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+        {
+            Some(filter) => filter(tool),
+            None => true,
+        }
+    }
+
+    pub(crate) fn weak_reference(&self) -> Option<Weak<Registry>> {
+        self.weak.get().cloned()
     }
 
     /// 启动时把 `settings` 表里的运行时 provider 读回内存（没有就用环境变量配置）。
@@ -422,9 +680,9 @@ impl Registry {
 
     fn load_all(&self) -> Result<Vec<LoadedCard>, CardError> {
         let conn = self.lock_store()?;
-        let rows: Vec<(String, String, String)> = {
+        let rows: Vec<(String, String, String, i64)> = {
             let mut statement = conn
-                .prepare("SELECT id, spec, instance FROM cards ORDER BY id")
+                .prepare("SELECT id, spec, instance, revision FROM cards ORDER BY id")
                 .map_err(store_error)?;
             let rows = statement
                 .query_map([], |row| {
@@ -432,6 +690,7 @@ impl Registry {
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
                     ))
                 })
                 .map_err(store_error)?;
@@ -442,7 +701,7 @@ impl Registry {
             collected
         };
         let mut loaded = Vec::new();
-        for (id, text, mut instance) in rows {
+        for (id, text, mut instance, revision) in rows {
             let spec: InferAgent = serde_json::from_str(&text)
                 .map_err(|error| CardError::Store(format!("卡片库里的定义解析失败: {error}")))?;
             if instance.trim().is_empty() {
@@ -454,7 +713,11 @@ impl Registry {
                 )
                 .map_err(store_error)?;
             }
-            loaded.push(LoadedCard { spec, instance });
+            loaded.push(LoadedCard {
+                spec,
+                instance,
+                revision: revision.max(1) as u64,
+            });
         }
         Ok(loaded)
     }
@@ -464,14 +727,15 @@ impl Registry {
         generate_instance(&conn).map_err(store_error)
     }
 
-    fn persist(&self, spec: &InferAgent, instance: &str) -> Result<(), CardError> {
+    fn persist(&self, spec: &InferAgent, instance: &str, revision: u64) -> Result<(), CardError> {
         let text =
             serde_json::to_string(spec).map_err(|error| CardError::Store(error.to_string()))?;
         let conn = self.lock_store()?;
         conn.execute(
-            "INSERT INTO cards (id, spec, instance) VALUES (?1, ?2, ?3) \
-             ON CONFLICT(id) DO UPDATE SET spec = excluded.spec, instance = excluded.instance",
-            params![spec.id, text, instance],
+            "INSERT INTO cards (id, spec, instance, revision) VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT(id) DO UPDATE SET spec = excluded.spec, instance = excluded.instance, \
+             revision = excluded.revision",
+            params![spec.id, text, instance, revision as i64],
         )
         .map_err(store_error)?;
         Ok(())
@@ -495,42 +759,194 @@ fn store_error(error: rusqlite::Error) -> CardError {
     CardError::Store(error.to_string())
 }
 
-/// 从卡片库装载出来的一行：卡片定义与它的实例 id。
+/// 从卡片库装载出来的一行：卡片定义、实例 id 与修订号。
 struct LoadedCard {
     spec: InferAgent,
     instance: String,
+    revision: u64,
 }
 
-/// 卡片库表结构；旧库缺 `instance` 列时补上（旧行由 `load_all` 补实例 id）。
+/// 卡片库表结构；旧库缺 `instance`/`revision` 列时补上。
 fn ensure_cards_schema(conn: &Connection) -> Result<(), CardError> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS cards (id TEXT PRIMARY KEY, spec TEXT NOT NULL)",
     )
     .map_err(store_error)?;
-    let has_instance = {
-        let mut statement = conn
-            .prepare("PRAGMA table_info(cards)")
-            .map_err(store_error)?;
-        let columns = statement
-            .query_map([], |row| row.get::<_, String>(1))
-            .map_err(store_error)?;
-        let mut found = false;
-        for column in columns {
-            if column.map_err(store_error)? == "instance" {
-                found = true;
-                break;
-            }
-        }
-        found
-    };
-    if !has_instance {
-        conn.execute(
+    for (column, ddl) in [
+        (
+            "instance",
             "ALTER TABLE cards ADD COLUMN instance TEXT NOT NULL DEFAULT ''",
-            [],
+        ),
+        (
+            "revision",
+            "ALTER TABLE cards ADD COLUMN revision INTEGER NOT NULL DEFAULT 1",
+        ),
+    ] {
+        if !has_column(conn, "cards", column)? {
+            conn.execute_batch(ddl).map_err(store_error)?;
+        }
+    }
+    Ok(())
+}
+
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, CardError> {
+    let mut statement = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(store_error)?;
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(store_error)?;
+    for name in columns {
+        if name.map_err(store_error)? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// 启动时的默认卡修复迁移（单事务、幂等）。
+///
+/// 保证：`iris` 卡片存在且 `default=true`；所有非 `iris` 卡 `default=false`。
+/// 已有 `iris` 保留用户改过的其它字段，只强制修正 `id` 与 `default`。
+fn migrate_default_card(conn: &Connection) -> Result<(), CardError> {
+    let tx = conn.unchecked_transaction().map_err(store_error)?;
+    let rows: Vec<(String, String, Option<String>)> = {
+        let mut statement = tx
+            .prepare("SELECT id, spec, instance FROM cards ORDER BY id")
+            .map_err(store_error)?;
+        let mapped = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .map_err(store_error)?;
+        let mut out = Vec::new();
+        for row in mapped {
+            out.push(row.map_err(store_error)?);
+        }
+        out
+    };
+    let mut saw_default = false;
+    for (row_id, text, instance) in rows {
+        let mut spec: InferAgent = match serde_json::from_str(&text) {
+            Ok(spec) => spec,
+            Err(_) => continue,
+        };
+        let mut changed = false;
+        if row_id == DEFAULT_CARD_ID {
+            saw_default = true;
+            if spec.id != DEFAULT_CARD_ID {
+                spec.id = DEFAULT_CARD_ID.to_string();
+                changed = true;
+            }
+            if !spec.default {
+                spec.default = true;
+                changed = true;
+            }
+        } else if spec.default {
+            spec.default = false;
+            changed = true;
+        }
+        let mut instance = instance.unwrap_or_default();
+        if instance.trim().is_empty() {
+            instance = generate_instance(&tx).map_err(store_error)?;
+            changed = true;
+        }
+        if changed {
+            let text = serde_json::to_string(&spec)
+                .map_err(|error| CardError::Store(error.to_string()))?;
+            tx.execute(
+                "UPDATE cards SET spec = ?1, instance = ?2 WHERE id = ?3",
+                params![text, instance, row_id],
+            )
+            .map_err(store_error)?;
+        }
+    }
+    if !saw_default {
+        let spec = InferAgent {
+            id: DEFAULT_CARD_ID.to_string(),
+            name: "Iris".to_string(),
+            description: "Iris 默认智能体".to_string(),
+            default: true,
+            shared: true,
+            allow_delegate: true,
+            ..InferAgent::default()
+        };
+        let text =
+            serde_json::to_string(&spec).map_err(|error| CardError::Store(error.to_string()))?;
+        let instance = generate_instance(&tx).map_err(store_error)?;
+        tx.execute(
+            "INSERT INTO cards (id, spec, instance, revision) VALUES (?1, ?2, ?3, 1)",
+            params![DEFAULT_CARD_ID, text, instance],
         )
         .map_err(store_error)?;
     }
+    tx.commit().map_err(store_error)?;
     Ok(())
+}
+
+/// 卡片 `mcp` 列表内的 `name` 必须互不重复。
+fn check_mcp_names(mcp: &[core::McpConfig]) -> Result<(), CardError> {
+    let mut seen = std::collections::HashSet::new();
+    for server in mcp {
+        if !seen.insert(server.name.trim().to_string()) {
+            return Err(CardError::Invalid(format!(
+                "卡片 mcp 的 name 重复: {}",
+                server.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// 卡片脱敏副本：`mcp[].authorization` 与 `headers` 值替换为 `***`，`url` 里的
+/// userinfo 密码与敏感 query 参数打码。
+pub fn redact_card_spec(spec: &InferAgent) -> InferAgent {
+    let mut redacted = spec.clone();
+    for server in &mut redacted.mcp {
+        if server.authorization.is_some() {
+            server.authorization = Some("***".to_string());
+        }
+        for value in server.headers.values_mut() {
+            *value = "***".to_string();
+        }
+        if let Some(url) = server.url.as_mut() {
+            *url = redact_url(url);
+        }
+    }
+    redacted
+}
+
+fn redact_url(raw: &str) -> String {
+    let Ok(mut url) = url::Url::parse(raw) else {
+        return raw.to_string();
+    };
+    if url.password().is_some() {
+        let _ = url.set_password(Some("***"));
+    }
+    let pairs: Vec<(String, String)> = url
+        .query_pairs()
+        .map(|(k, v)| {
+            let key = k.to_string();
+            let lower = key.to_ascii_lowercase();
+            let sensitive = ["token", "key", "secret", "auth"]
+                .iter()
+                .any(|needle| lower.contains(needle));
+            let value = if sensitive {
+                "***".to_string()
+            } else {
+                v.into_owned()
+            };
+            (key, value)
+        })
+        .collect();
+    if !pairs.is_empty() {
+        url.query_pairs_mut().clear().extend_pairs(pairs);
+    }
+    url.to_string()
 }
 
 /// 生成一个卡片实例 id（SQLite 的随机 128 位十六进制）。
@@ -609,10 +1025,25 @@ async fn build_entry(
     registry: &Registry,
     spec: InferAgent,
     instance: String,
+    revision: u64,
 ) -> Result<AgentEntry, CardError> {
     let id = spec.id.clone();
     let card = build_card(&spec, &registry.base, &id);
-    let model = (registry.model)(&spec.model).map_err(CardError::Invalid)?;
+    let uds_card = build_card(&spec, "http://localhost", &id);
+    // 模型在每次任务开始时按当前 provider 配置解析；建卡时构不出来（如
+    // provider 未配置）不阻止 `iris` 落入卡片库。
+    let model = match (registry.model)(&spec.model) {
+        Ok(model) => Some(model),
+        Err(error) if id == DEFAULT_CARD_ID || spec.model.trim().is_empty() => {
+            if id == DEFAULT_CARD_ID {
+                eprintln!(
+                    "infer：默认卡 {DEFAULT_CARD_ID} 暂未解析出模型（{error}），将在任务开始时重试"
+                );
+            }
+            None
+        }
+        Err(error) => return Err(CardError::Invalid(error)),
+    };
     let mut tools = registry.tools.clone();
     for mcp in &spec.mcp {
         let prefix = mcp.prefix_tools;
@@ -628,10 +1059,14 @@ async fn build_entry(
 
     let mut self_tool = None;
     if spec.allow_self {
-        let tool = core::A2aCardBuilder::new(card.clone())
+        let mut builder = core::A2aCardBuilder::new(uds_card.clone())
             .allow_self(true)
-            .self_url(format!("{}/agents/{id}", registry.base))
-            .unix_socket(registry.socket.clone())
+            .self_url(format!("http://localhost/agents/{id}"))
+            .unix_socket(registry.socket.clone());
+        if let Some(space) = registry.shared.save_space() {
+            builder = builder.save_space(space);
+        }
+        let tool = builder
             .build()
             .await
             .map_err(|error| CardError::Build(format!("自调用工具构造失败: {error}")))?;
@@ -648,6 +1083,7 @@ async fn build_entry(
         spec.system_prompt.clone()
     };
 
+    let model_resolver = Some(Arc::clone(&registry.model));
     let runtime = Arc::new(AgentRuntime {
         id: id.clone(),
         card: card.clone(),
@@ -656,6 +1092,9 @@ async fn build_entry(
         self_tool,
         system_prompt,
         temperature: spec.temperature,
+        spec: spec.clone(),
+        registry: registry.weak_reference(),
+        model_resolver,
     });
     let executor = InferExecutor::new(runtime, Arc::clone(&registry.shared));
     let shared = Arc::clone(&registry.shared);
@@ -696,7 +1135,9 @@ async fn build_entry(
     Ok(AgentEntry {
         spec,
         card,
+        uds_card,
         instance,
+        revision,
         router,
     })
 }
@@ -908,7 +1349,9 @@ mod tests {
         let listed = tokio::time::timeout(Duration::from_millis(400), registry.list())
             .await
             .expect("建卡连 MCP 期间卡片查询不该被全局锁阻塞");
-        assert!(listed.is_empty());
+        // 默认卡 `iris` 始终在库里；正在建的 `slow` 还没入表。
+        assert_eq!(listed.len(), 1, "建卡未完成时只应有默认卡: {listed:?}");
+        assert_eq!(listed[0].id, crate::config::DEFAULT_CARD_ID);
 
         let error = creating.await.expect("建卡任务不该 panic");
         assert!(

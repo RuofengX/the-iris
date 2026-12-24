@@ -241,10 +241,34 @@ pub async fn client_from_card_over_socket(
     socket: impl AsRef<Path>,
 ) -> Result<A2AClient<Box<dyn Transport>>, A2AError> {
     let client = unix_socket_client(socket)?;
-    let factory = A2AClientFactory::builder()
+    client_from_card_with_client(card, client, None).await
+}
+
+/// 用调用方配置好的 reqwest 客户端（例如宿主钉了证书指纹、禁了重定向的）建
+/// 官方 A2A 客户端；`bearer` 非空时带 `Authorization: Bearer`。
+///
+/// JSON-RPC 与 REST 传输工厂都换成这个客户端；接口协商仍由 `a2a-client-lf`
+/// 的工厂完成。
+pub async fn client_from_card_with_client(
+    card: &AgentCard,
+    client: reqwest::Client,
+    bearer: Option<&str>,
+) -> Result<A2AClient<Box<dyn Transport>>, A2AError> {
+    let mut factory = A2AClientFactory::builder()
         .register(Arc::new(JsonRpcTransportFactory::new(Some(client.clone()))))
-        .register(Arc::new(RestTransportFactory::new(Some(client))));
+        .register(Arc::new(RestTransportFactory::new(Some(client.clone()))));
+    if let Some(token) = bearer {
+        factory = factory.with_interceptor(Arc::new(AuthInterceptor::bearer(token.to_string())));
+    }
     factory.build().create_from_card(card).await
+}
+
+/// 用调用方配置好的 reqwest 客户端取卡片（`{base}/.well-known/agent-card.json`）。
+pub async fn resolve_card_with_client(
+    base: &str,
+    client: reqwest::Client,
+) -> Result<AgentCard, A2AError> {
+    AgentCardResolver::new(Some(client)).resolve(base).await
 }
 
 /// 发起一次调用，直到任务收尾、被取消或出错。

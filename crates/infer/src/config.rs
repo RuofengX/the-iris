@@ -145,10 +145,13 @@ pub struct EmbeddedConfig {
     pub boxes_mcp: Option<McpConfig>,
 }
 
+/// 默认卡硬编码 id：永远存在、不可删、`default` 恒为 true。
+pub const DEFAULT_CARD_ID: &str = "iris";
+
 /// infer 里的一个智能体（也就是它的卡片定义）。
 ///
 /// 字段与 `IRIS_INFER__AGENTS` 的元素、以及对外 HTTP 的 `/cards` 载荷是同一套。
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct InferAgent {
     /// 路由 id：小写字母、数字与连字符。卡片地址是 `<base>/agents/<id>`。
@@ -167,8 +170,12 @@ pub struct InferAgent {
     pub temperature: Option<f64>,
     /// 允许这个智能体通过 A2A 调自己。默认关闭。
     pub allow_self: bool,
+    /// 是否给本卡注入原生编排工具 `agent_list` / `delegate`；默认 `true`。
+    pub allow_delegate: bool,
     /// 根路径 `/.well-known/agent-card.json` 指向这张卡片。
     pub default: bool,
+    /// 是否允许已配对对端通过 A2A 发现并调用本卡；默认 `false`（`iris` 种子为 true）。
+    pub shared: bool,
     /// 这张卡片自带的 MCP 服务器列表（`McpConfig` 数组，默认空）。
     ///
     /// 建卡时逐个连接并列出工具，追加在所有卡片共享的 `default_mcp` 工具之后；
@@ -176,6 +183,26 @@ pub struct InferAgent {
     /// 重复时不在这里取舍，交给推理时的重名规则处理。
     #[serde(default)]
     pub mcp: Vec<McpConfig>,
+}
+
+impl Default for InferAgent {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            description: String::new(),
+            version: String::new(),
+            model: String::new(),
+            system_prompt: String::new(),
+            temperature: None,
+            allow_self: false,
+            // 所有卡（含 `iris` 与新卡）默认具备子代理/跨卡对话能力。
+            allow_delegate: true,
+            default: false,
+            shared: false,
+            mcp: Vec::new(),
+        }
+    }
 }
 
 impl Config {

@@ -2,12 +2,19 @@
 
 pub mod agent_mcp;
 pub mod api;
+pub mod browser;
+pub mod browser_bridge;
+pub mod card_tools;
 pub mod config;
+pub mod conversations;
 pub mod host;
 pub mod landlock;
 pub mod local_tools;
 pub mod memory;
+pub mod peer;
+pub mod peer_a2a;
 pub mod policy;
+pub mod scope;
 pub mod session;
 pub mod state;
 pub mod tools;

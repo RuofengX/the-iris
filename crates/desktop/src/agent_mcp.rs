@@ -1,9 +1,9 @@
-//! 宿主对模型暴露的聚合 MCP 端点：一个 `/mcp`，把本机层、沙箱层、记忆层、
-//! 设置层与上游（skill / khala / boxes）的工具统一成一套 `iris.mcp`。
+//! 宿主对模型暴露的聚合 MCP 端点：一个 `/api/mcp`，把本机层、沙箱层、记忆层、
+//! 设置层、卡片管理与上游（skill / khala / boxes）的工具统一成一套 `iris.mcp`。
 //!
-//! infer 按请求的 `iris.mcp` 连这个端点取工具；每个工具的三元状态就是策略值：
-//! `allow` 开（直接执行）、`ask` 审查（推 `approval` 事件等用户决定）、
-//! `off` 关（不出现在 `tools/list` 里，模型看不到也调不到）。
+//! 权限按**本次 HTTP 请求的 Bearer token** 查 `ScopeRegistry`：
+//! `off` 的工具不进 `tools/list`，也调不到；`ask` 的工具先弹审批卡片（写回该
+//! scope 对应的会话）再执行。绝不按 MCP 连接缓存权限。
 
 use std::sync::Arc;
 
@@ -17,9 +17,30 @@ use rmcp::{RoleServer, ServerHandler};
 use serde_json::{Value, json};
 
 use crate::policy::PolicyValue;
+use crate::scope::ScopeSnapshot;
 use crate::session::{Approval, ToolState};
 use crate::state::{HostState, ToolUpdate, UpstreamTool};
 use crate::tools::{builtin_specs, call_local, call_memory, call_settings};
+
+/// 从 `RequestContext` 的扩展里取本次 HTTP 请求的 Bearer token。
+fn bearer_from_context(context: &RequestContext<RoleServer>) -> Option<String> {
+    let parts = context.extensions.get::<axum::http::request::Parts>()?;
+    let raw = parts
+        .headers
+        .get(axum::http::header::AUTHORIZATION)?
+        .to_str()
+        .ok()?;
+    let rest = raw
+        .trim()
+        .strip_prefix("Bearer ")
+        .or_else(|| raw.trim().strip_prefix("bearer "))?;
+    let token = rest.trim();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token.to_string())
+    }
+}
 
 /// 聚合 MCP 处理器。
 #[derive(Clone)]
@@ -32,13 +53,11 @@ impl HostHandler {
         Self { state }
     }
 
-    /// 当前可用工具定义（本机 / 记忆 / 设置 / 沙箱管理 + 上游），
-    /// 已按策略过滤：`off` 的工具不在这里。
-    pub fn available_tools(&self) -> Vec<Tool> {
-        let config = self.state.config_snapshot();
+    /// 某个 scope 下可见的工具定义（`off` 的不在列表里）。
+    pub fn available_tools_for(&self, scope: &ScopeSnapshot) -> Vec<Tool> {
         let mut tools = Vec::new();
         for (name, description, schema) in builtin_specs() {
-            if config.policy.value_for(name) != PolicyValue::Off {
+            if self.state.scope_registry.policy_value(scope, name) != PolicyValue::Off {
                 tools.push(make_tool(name, description, schema));
             }
         }
@@ -50,20 +69,21 @@ impl HostHandler {
             .clone();
         for (server_name, list) in upstream {
             for tool in list {
-                if config.policy.value_for(&tool.name) != PolicyValue::Off {
-                    let (desc, schema) = if server_name == "boxes" {
-                        (
-                            format!(
-                                "{}（可用 sandbox 参数指定沙箱名，默认 default）",
-                                tool.description
-                            ),
-                            with_sandbox_param(tool.schema.clone()),
-                        )
-                    } else {
-                        (tool.description.clone(), tool.schema.clone())
-                    };
-                    tools.push(make_tool(&tool.name, &desc, schema));
+                if self.state.scope_registry.policy_value(scope, &tool.name) == PolicyValue::Off {
+                    continue;
                 }
+                let (desc, schema) = if server_name == "boxes" {
+                    (
+                        format!(
+                            "{}（可用 sandbox 参数指定沙箱名，默认 default）",
+                            tool.description
+                        ),
+                        with_sandbox_param(tool.schema.clone()),
+                    )
+                } else {
+                    (tool.description.clone(), tool.schema.clone())
+                };
+                tools.push(make_tool(&tool.name, &desc, schema));
             }
         }
         tools
@@ -129,6 +149,7 @@ pub fn install_upstream(state: &Arc<HostState>, server: &str, tools: &[Tool]) {
         .insert(server.to_string(), list);
 }
 
+// __REPLACE_MARKER__
 impl ServerHandler for HostHandler {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
@@ -138,209 +159,352 @@ impl ServerHandler for HostHandler {
     fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> impl std::future::Future<Output = Result<ListToolsResult, ErrorData>> + Send + '_ {
-        std::future::ready(Ok(ListToolsResult::with_all_items(self.available_tools())))
+        let Some(token) = bearer_from_context(&context) else {
+            return std::future::ready(Ok(ListToolsResult::with_all_items(Vec::new())));
+        };
+        let tools = match self.state.scope_registry.lookup_token(&token) {
+            Some(scope) => self.available_tools_for(&scope),
+            None => Vec::new(),
+        };
+        std::future::ready(Ok(ListToolsResult::with_all_items(tools)))
     }
 
     fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> impl std::future::Future<Output = Result<CallToolResponse, ErrorData>> + Send + '_ {
         let state = Arc::clone(&self.state);
+        let token = bearer_from_context(&context);
         async move {
             let name = request.name.to_string();
             let input = Value::Object(request.arguments.unwrap_or_default());
-            let call_id = state.next_call_id();
-
-            // `off` 工具直接拒绝，绝不先推运行态卡片。
-            if state.policy_for(&name) == PolicyValue::Off {
-                let msg = format!("工具已关闭：{name}");
-                state.emit(
-                    "tool",
-                    json!({"id": call_id, "name": name, "input": input, "state": "output-error", "errorText": msg}),
-                );
-                state.upsert_tool(
-                    &call_id,
-                    ToolUpdate {
-                        name: Some(name),
-                        input: Some(input),
-                        state: Some(ToolState::OutputError),
-                        error_text: Some(msg.clone()),
-                        ..Default::default()
-                    },
-                );
-                return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
-                    ContentBlock::text(msg),
-                ])));
-            }
-
-            // 需要审批时绝不先推 input-available（否则前端先亮一下运行灯膜再跳审批）；
-            // 只把会话快照落盘为 ApprovalRequested，SSE 由 execute_tool 推 approval-requested。
-            if requires_approval(&state, &name) {
-                state.upsert_tool(
-                    &call_id,
-                    ToolUpdate {
-                        name: Some(name.clone()),
-                        input: Some(input.clone()),
-                        state: Some(ToolState::ApprovalRequested),
-                        ..Default::default()
-                    },
-                );
-            } else {
-            state.emit(
-                "tool",
-                json!({
-                    "id": call_id,
-                    "name": name,
-                    "input": input,
-                    "state": "input-available",
-                }),
-            );
-            state.upsert_tool(
-                &call_id,
-                ToolUpdate {
-                    name: Some(name.clone()),
-                    input: Some(input.clone()),
-                    state: Some(ToolState::InputAvailable),
-                    ..Default::default()
+            let outcome = match token {
+                Some(token) => match state.scope_registry.lookup_token(&token) {
+                    Some(scope) => run_scoped_call(&state, &token, &scope, &name, &input).await,
+                    None => Err(format!("权限错误：scope token 无效（{name}）")),
                 },
-            );
-            }
-
-            let outcome = execute_tool(&state, &call_id, &name, &input).await;
+                None => Err(format!("权限错误：缺少 Bearer 凭据（{name}）")),
+            };
             match outcome {
-                Ok(text) => {
-                    state.emit(
-                        "tool",
-                        json!({"id": call_id, "state": "output-available", "output": text}),
-                    );
-                    state.upsert_tool(
-                        &call_id,
-                        ToolUpdate {
-                            state: Some(ToolState::OutputAvailable),
-                            output: Some(Value::String(text.clone())),
-                            ..Default::default()
-                        },
-                    );
-                    Ok(CallToolResponse::Complete(CallToolResult::success(vec![
-                        ContentBlock::text(text),
-                    ])))
-                }
-                Err(message) => {
-                    let denied = message == "用户拒绝";
-                    let ui_state = if denied {
-                        ToolState::OutputDenied
-                    } else {
-                        ToolState::OutputError
-                    };
-                    let sse_state = if denied {
-                        "output-denied"
-                    } else {
-                        "output-error"
-                    };
-                    state.emit(
-                        "tool",
-                        json!({"id": call_id, "state": sse_state, "errorText": message}),
-                    );
-                    state.upsert_tool(
-                        &call_id,
-                        ToolUpdate {
-                            state: Some(ui_state),
-                            error_text: Some(message.clone()),
-                            ..Default::default()
-                        },
-                    );
-                    Ok(CallToolResponse::Complete(CallToolResult::error(vec![
-                        ContentBlock::text(message.clone()),
-                    ])))
-                }
+                Ok(text) => Ok(CallToolResponse::Complete(CallToolResult::success(vec![
+                    ContentBlock::text(text),
+                ]))),
+                Err(message) => Ok(CallToolResponse::Complete(CallToolResult::error(vec![
+                    ContentBlock::text(message),
+                ]))),
             }
         }
     }
 }
 
-/// 当前是否需要弹人工审批（`ask` 且本会话尚未放行）；`call_tool` 与 `execute_tool` 共用同一条规则。
-fn requires_approval(state: &HostState, name: &str) -> bool {
-    state.policy_for(name) == PolicyValue::Ask && !state.is_session_allowed(name)
-}
-
-/// 按策略执行一次工具调用：`allow` 直接执行，`ask` 弹审批等决定，`off` 直接拒绝。
-async fn execute_tool(
+/// 按 scope 执行一次工具调用：权限、审批卡片、工具卡更新都在这里。
+async fn run_scoped_call(
     state: &Arc<HostState>,
-    call_id: &str,
+    token: &str,
+    scope: &ScopeSnapshot,
     name: &str,
     input: &Value,
 ) -> Result<String, String> {
-    if state.policy_for(name) == PolicyValue::Off {
-        return Err("工具已关闭".to_string());
+    let conversation_id = scope.conversation_id.clone();
+    let call_id = state.next_call_id();
+    let policy = state.scope_registry.policy_value(scope, name);
+    if policy == PolicyValue::Off {
+        let message = format!("工具已关闭：{name}");
+        emit_tool(
+            state,
+            ToolEvent {
+                conversation_id: &conversation_id,
+                call_id: &call_id,
+                name,
+                input,
+                sse_state: "output-error",
+                output: None,
+                error_text: Some(&message),
+            },
+        );
+        state.conversations.upsert_tool(
+            &conversation_id,
+            &call_id,
+            ToolUpdate {
+                name: Some(name.to_string()),
+                input: Some(input.clone()),
+                state: Some(ToolState::OutputError),
+                error_text: Some(message.clone()),
+                ..Default::default()
+            },
+        );
+        return Err(message);
     }
-    if requires_approval(state, name) {
-                let approval_id = state.next_approval_id();
-        // 先发 tool 事件（approval-requested）再发 approval 事件。
-                state.emit(
-                    "tool",
-                    json!({
-                        "id": call_id,
-                        "state": "approval-requested",
-                        "approval": {"id": approval_id},
-                    }),
-                );
-                state.emit(
-                    "approval",
-                    json!({"id": approval_id, "tool": name, "input": input}),
-                );
-                state.upsert_tool(
-                    call_id,
-                    ToolUpdate {
-                        state: Some(ToolState::ApprovalRequested),
-                        approval: Some(Approval {
-                            id: approval_id.clone(),
-                            decision: None,
-                        }),
-                        ..Default::default()
-                    },
-                );
-                let receiver = state
-                    .pending
-                    .insert(approval_id.clone(), name.to_string(), input.clone());
-                let decision = match receiver.await {
-                    Ok(decision) => decision,
-                    Err(_) => "deny".to_string(),
-                };
-                if decision == "deny" {
-            state.upsert_tool(
-                call_id,
+    let needs_approval =
+        policy == PolicyValue::Ask && !state.scope_registry.is_session_allowed(token, name);
+    if needs_approval {
+        let decision = ask_approval(state, token, scope, &call_id, name, input).await;
+        if decision == "deny" {
+            emit_tool(
+                state,
+                ToolEvent {
+                    conversation_id: &conversation_id,
+                    call_id: &call_id,
+                    name,
+                    input,
+                    sse_state: "output-denied",
+                    output: None,
+                    error_text: Some("用户拒绝"),
+                },
+            );
+            state.conversations.upsert_tool(
+                &conversation_id,
+                &call_id,
                 ToolUpdate {
-                    approval: Some(Approval {
-                        id: approval_id.clone(),
-                        decision: Some("deny".to_string()),
-                    }),
+                    state: Some(ToolState::OutputDenied),
+                    error_text: Some("用户拒绝".to_string()),
                     ..Default::default()
                 },
             );
-                    return Err("用户拒绝".to_string());
-                }
-                if decision == "session" {
-                    state.allow_session(name);
-                }
-                state.emit("tool", json!({"id": call_id, "state": "input-available"}));
-                state.upsert_tool(
-                    call_id,
-                    ToolUpdate {
-                        state: Some(ToolState::InputAvailable),
-                approval: Some(Approval {
-                    id: approval_id.clone(),
-                    decision: Some(decision.clone()),
-                }),
-                        ..Default::default()
-                    },
-                );
-            }
+            return Err("用户拒绝".to_string());
+        }
+        if decision == "session" {
+            state.scope_registry.allow_for_session(token, name);
+        }
+    }
+    emit_tool(
+        state,
+        ToolEvent {
+            conversation_id: &conversation_id,
+            call_id: &call_id,
+            name,
+            input,
+            sse_state: "input-available",
+            output: None,
+            error_text: None,
+        },
+    );
+    state.conversations.upsert_tool(
+        &conversation_id,
+        &call_id,
+        ToolUpdate {
+            name: Some(name.to_string()),
+            input: Some(input.clone()),
+            state: Some(ToolState::InputAvailable),
+            ..Default::default()
+        },
+    );
+    match execute_tool(state, token, name, input).await {
+        Ok(text) => {
+            // 若工具输出是合法 JSON（对象或数组），ToolPart.output 与 SSE output 直接携带结构化
+            // JSON 供生成式 UI 卡片渲染；回给模型的 MCP 文本仍是紧凑字符串。
+            let structured = serde_json::from_str::<Value>(&text)
+                .ok()
+                .filter(|v| v.is_object() || v.is_array());
+            emit_tool(
+                state,
+                ToolEvent {
+                    conversation_id: &conversation_id,
+                    call_id: &call_id,
+                    name,
+                    input,
+                    sse_state: "output-available",
+                    output: Some(match &structured {
+                        Some(value) => value.clone(),
+                        None => Value::String(text.clone()),
+                    }),
+                    error_text: None,
+                },
+            );
+            state.conversations.upsert_tool(
+                &conversation_id,
+                &call_id,
+                ToolUpdate {
+                    state: Some(ToolState::OutputAvailable),
+                    output: Some(
+                        structured
+                            .clone()
+                            .unwrap_or_else(|| Value::String(text.clone())),
+                    ),
+                    ..Default::default()
+                },
+            );
+            // render_ui 给模型回简短确认即可，避免整段卡片 HTML 重复进模型上下文；
+            // 界面快照与 SSE 里已经带上完整结构化 JSON 供渲染。
+            let model_text = if name == "render_ui" {
+                let title = structured
+                    .as_ref()
+                    .and_then(|v| v.get("title"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                format!("已把卡片展示在对话中（标题：{title}），用户可直接查看并在卡片里点击交互。")
+            } else {
+                text
+            };
+            Ok(model_text)
+        }
+        Err(message) => {
+            emit_tool(
+                state,
+                ToolEvent {
+                    conversation_id: &conversation_id,
+                    call_id: &call_id,
+                    name,
+                    input,
+                    sse_state: "output-error",
+                    output: None,
+                    error_text: Some(&message),
+                },
+            );
+            state.conversations.upsert_tool(
+                &conversation_id,
+                &call_id,
+                ToolUpdate {
+                    state: Some(ToolState::OutputError),
+                    error_text: Some(message.clone()),
+                    ..Default::default()
+                },
+            );
+            Err(message)
+        }
+    }
+}
 
+/// 一次工具调用事件的内容。
+struct ToolEvent<'a> {
+    /// 目标会话。
+    conversation_id: &'a str,
+    /// 工具调用 id。
+    call_id: &'a str,
+    /// 工具名。
+    name: &'a str,
+    /// 参数。
+    input: &'a Value,
+    /// 界面的工具状态（kebab-case）。
+    sse_state: &'a str,
+    /// 成功输出（纯文本字符串或供生成式 UI 渲染的结构化 JSON）。
+    output: Option<Value>,
+    /// 失败/拒绝原因。
+    error_text: Option<&'a str>,
+}
+
+/// 推一条 `tool` 事件（带 `conversation_id`）。
+fn emit_tool(state: &HostState, event: ToolEvent<'_>) {
+    let mut payload = json!({
+        "conversation_id": event.conversation_id,
+        "id": event.call_id,
+        "name": event.name,
+        "input": event.input,
+        "state": event.sse_state,
+    });
+    if let Some(output) = event.output {
+        payload["output"] = output;
+    }
+    if let Some(error_text) = event.error_text {
+        payload["errorText"] = Value::String(error_text.to_string());
+    }
+    state
+        .conversations
+        .emit(event.conversation_id, "tool", payload);
+}
+
+/// 弹审批卡片等用户决定（`once` / `session` / `deny`）；超时或会话取消按 `deny`。
+async fn ask_approval(
+    state: &Arc<HostState>,
+    _token: &str,
+    scope: &ScopeSnapshot,
+    call_id: &str,
+    name: &str,
+    input: &Value,
+) -> String {
+    let conversation_id = scope.conversation_id.clone();
+    let approval_id = crate::scope::random_hex(16);
+    state.conversations.upsert_tool(
+        &conversation_id,
+        call_id,
+        ToolUpdate {
+            name: Some(name.to_string()),
+            input: Some(input.clone()),
+            state: Some(ToolState::ApprovalRequested),
+            approval: Some(Approval {
+                id: approval_id.clone(),
+                decision: None,
+            }),
+            ..Default::default()
+        },
+    );
+    let mut payload = json!({
+        "conversation_id": conversation_id,
+        "id": call_id,
+        "name": name,
+        "input": input,
+        "state": "approval-requested",
+        "approval": {"id": approval_id},
+    });
+    payload["approval"] = json!({"id": approval_id});
+    state.conversations.emit(&conversation_id, "tool", payload);
+    state.conversations.emit(
+        &conversation_id,
+        "approval",
+        json!({"conversation_id": conversation_id, "id": approval_id, "tool": name, "input": input}),
+    );
+    let receiver = state.pending.insert(
+        approval_id.clone(),
+        name.to_string(),
+        input.clone(),
+        &conversation_id,
+        &scope.scope_id,
+    );
+    let cancel = state.conversations.cancel_token(&conversation_id);
+    let wait = async {
+        match receiver.await {
+            Ok(decision) => decision,
+            Err(_) => "deny".to_string(),
+        }
+    };
+    let decision = tokio::select! {
+        decision = tokio::time::timeout(std::time::Duration::from_secs(300), wait) => {
+            decision.unwrap_or_else(|_| "deny".to_string())
+        }
+        _ = async {
+            match cancel {
+                Some(cancel) => cancel.cancelled().await,
+                None => std::future::pending::<()>().await,
+            }
+        } => "deny".to_string(),
+    };
+    state.conversations.upsert_tool(
+        &conversation_id,
+        call_id,
+        ToolUpdate {
+            approval: Some(Approval {
+                id: approval_id,
+                decision: Some(decision.clone()),
+            }),
+            ..Default::default()
+        },
+    );
+    decision
+}
+
+/// 按工具名分发执行（不含权限判断）。
+async fn execute_tool(
+    state: &Arc<HostState>,
+    token: &str,
+    name: &str,
+    input: &Value,
+) -> Result<String, String> {
+    if name == "render_ui" {
+        return call_render_ui(input);
+    }
+    if name.starts_with("card_") {
+        return crate::card_tools::call_card(state, name, input).await;
+    }
     if name.starts_with("local_") {
-        return call_local(state, name, input).await;
+        // 取消令牌按 scope 对应会话取：显式取消 / reset 会立刻杀掉进程组。
+        let cancel = state
+            .scope_registry
+            .lookup_token(token)
+            .and_then(|scope| state.conversations.cancel_token(&scope.conversation_id));
+        return call_local(state, name, input, cancel).await;
     }
     if name.starts_with("memory_") {
         return call_memory(state, name, input);
@@ -352,6 +516,27 @@ async fn execute_tool(
         return call_sandbox(state, name, input).await;
     }
     call_upstream(state, name, input).await
+}
+
+/// `render_ui`：校验 AI 自写卡片 HTML 并原样打包成结构化 JSON 供前端沙箱渲染。
+fn call_render_ui(input: &Value) -> Result<String, String> {
+    let html = input
+        .get("html")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "html 不能为空（请提供卡片 HTML）".to_string())?;
+    if html.len() > 200_000 {
+        return Err("html 过长（上限 200KB）".to_string());
+    }
+    let title = input
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(80)
+        .collect::<String>();
+    Ok(json!({ "title": title, "html": html }).to_string())
 }
 
 /// 沙箱管理：`sandbox_list` / `sandbox_create` / `sandbox_info` / `sandbox_delete`。
@@ -487,11 +672,18 @@ mod tests {
     #[test]
     fn sandbox_param_validates_and_injects() {
         assert_eq!(sandbox_for_boxes(&json!({})).unwrap(), "default");
-        assert_eq!(sandbox_for_boxes(&json!({"sandbox": "build-2"})).unwrap(), "build-2");
+        assert_eq!(
+            sandbox_for_boxes(&json!({"sandbox": "build-2"})).unwrap(),
+            "build-2"
+        );
         for bad in ["../evil", "a/b", "a b", "..", &"x".repeat(65)] {
             assert!(sandbox_for_boxes(&json!({"sandbox": bad})).is_err());
         }
-        let schema = with_sandbox_param(json!({"type": "object", "properties": {"path": {}}, "required": ["path"]}));
-        assert!(schema["properties"]["sandbox"].is_object() && schema["required"] == json!(["path"]));
+        let schema = with_sandbox_param(
+            json!({"type": "object", "properties": {"path": {}}, "required": ["path"]}),
+        );
+        assert!(
+            schema["properties"]["sandbox"].is_object() && schema["required"] == json!(["path"])
+        );
     }
 }

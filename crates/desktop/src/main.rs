@@ -80,7 +80,8 @@ fn main() {
     prefer_x11_backend();
     let options = DesktopOptions::from_env();
     let shutdown = core::Cancel::new();
-    let base_url_slot: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+    let base_url_slot: Arc<std::sync::Mutex<Option<String>>> =
+        Arc::new(std::sync::Mutex::new(None));
 
     // 宿主在后台线程自己的 tokio 运行时里跑；端口一旦绑定就把 base_url 交出来。
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -97,6 +98,8 @@ fn main() {
                 listen: options.listen,
                 dist: options.dist,
                 data_dir: None,
+                peer_listen: None,
+                allow_mdns: true,
             },
             move |ready: RunningHost| {
                 if let Ok(mut guard) = ready_slot.lock() {
@@ -125,11 +128,10 @@ fn main() {
     let url = tauri::Url::parse(&base_url).expect("宿主地址无法解析为 URL");
     let app = tauri::Builder::default()
         .setup(move |app| {
-            let builder =
-                WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url.clone()))
-                    .title("Iris")
-                    .inner_size(1180.0, 820.0)
-                    .min_inner_size(720.0, 520.0);
+            let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url.clone()))
+                .title("Iris")
+                .inner_size(1180.0, 820.0)
+                .min_inner_size(720.0, 520.0);
             // macOS 保留系统红绿灯（透明标题栏叠在内容上），顶栏左侧留出位置；
             // Linux / Windows 去掉原生标题栏，顶栏自己画拖拽区与窗口按钮。
             #[cfg(target_os = "macos")]

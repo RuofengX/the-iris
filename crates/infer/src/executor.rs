@@ -98,8 +98,8 @@ pub struct AgentRuntime {
     pub id: String,
     /// 对外的 AgentCard。
     pub card: AgentCard,
-    /// 模型句柄。
-    pub model: DynModel<Completion>,
+    /// 模型句柄（建卡时若能构出就存下；未配置 provider 时为 `None`）。
+    pub model: Option<DynModel<Completion>>,
     /// 基础工具，普通任务都带上（节点作用域任务与自调用子任务受交集约束）。
     /// 从配置构建时先放全局 `default_mcp` 工具、再追加卡片自带的 `mcp` 工具；
     /// 调用者还可以在 `iris.mcp` 里按请求追加。测试可以直接构造它。
@@ -110,7 +110,20 @@ pub struct AgentRuntime {
     pub system_prompt: String,
     /// 采样温度。
     pub temperature: Option<f64>,
+    /// 卡片定义（原生工具与模型解析需要）。
+    pub spec: crate::config::InferAgent,
+    /// 注册表弱引用：原生工具与每任务模型解析用它；测试可直接构造为 `None`。
+    pub registry: Option<std::sync::Weak<crate::cards::Registry>>,
+    /// 每次任务开始时解析模型的工厂（优先于固定 `model`）；
+    /// `None` 时直接用 `model`。
+    pub model_resolver: Option<crate::cards::ModelFactory>,
 }
+
+/// 内部头：入口门控写入的「允许携带父任务 id」开关（默认 true）。
+pub const ALLOW_PARENT_TASK_HEADER: &str = "x-iris-allow-parent-task";
+
+/// 内部头：入口门控写入的「本作用域允许委派」开关（默认 true）。
+pub const SCOPE_ALLOW_DELEGATE_HEADER: &str = "x-iris-scope-allow-delegate";
 
 /// 各智能体共享的状态。
 ///
@@ -131,8 +144,14 @@ pub struct Shared {
     pub terminal_task_limit: Option<usize>,
     /// 正在跑的会话键。
     sessions: Mutex<HashSet<String>>,
-    /// 正在跑的任务的取消句柄，带它所属的主体。
+    /// 正在跑的任务的取消句柄，带它所属的主体与卡片。
     cancels: Mutex<HashMap<String, CancelEntry>>,
+    /// 按最终归属主体（`owner`）的运行中任务数。
+    running: Mutex<HashMap<String, usize>>,
+    /// 按主体的并发任务上限（默认无上限）。
+    limits: Mutex<HashMap<String, usize>>,
+    /// 宿主注入的统一文件保存目录空间（供 A2A / delegate 产物保存使用）。
+    save_space: Mutex<Option<core::save_space::SaveSpace>>,
 }
 
 impl Shared {
@@ -145,6 +164,101 @@ impl Shared {
             terminal_task_limit,
             sessions: Mutex::new(HashSet::new()),
             cancels: Mutex::new(HashMap::new()),
+            running: Mutex::new(HashMap::new()),
+            limits: Mutex::new(HashMap::new()),
+            save_space: Mutex::new(None),
+        }
+    }
+
+    /// 注入统一文件保存目录空间（宿主工作目录 + 各沙箱 workspace）。
+    pub fn set_save_space(&self, space: core::save_space::SaveSpace) {
+        *self.save_space.lock().unwrap_or_else(|e| e.into_inner()) = Some(space);
+    }
+
+    /// 读取统一文件保存目录空间（未注入时为 None）。
+    pub fn save_space(&self) -> Option<core::save_space::SaveSpace> {
+        self.save_space
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// 设置某个主体的并发任务数上限。
+    pub fn set_principal_task_limit(&self, principal: &str, limit: usize) {
+        self.limits
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(principal.to_string(), limit);
+    }
+
+    /// 给某个主体占一个运行名额；超限时返回 `false`（不占位）。
+    pub(crate) fn try_acquire(&self, owner: &str) -> bool {
+        let mut running = self
+            .running
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let limit = self
+            .limits
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(owner)
+            .copied();
+        let count = running.get(owner).copied().unwrap_or(0);
+        if limit.is_some_and(|limit| count >= limit) {
+            return false;
+        }
+        *running.entry(owner.to_string()).or_insert(0) += 1;
+        true
+    }
+
+    /// 释放主体一个运行名额。
+    pub(crate) fn release(&self, owner: &str) {
+        let mut running = self
+            .running
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(count) = running.get_mut(owner) {
+            if *count <= 1 {
+                running.remove(owner);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
+    /// 当前某主体在跑的任务数。
+    pub fn running_tasks(&self, owner: &str) -> usize {
+        self.running
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(owner)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// 取消该主体名下所有在跑任务。
+    pub fn cancel_principal(&self, principal: &str) {
+        let entries = self
+            .cancels
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for entry in entries.values() {
+            if entry.owner == principal {
+                entry.cancel.cancel();
+            }
+        }
+    }
+
+    /// 取消某张卡片正在跑的所有任务。
+    pub fn cancel_card(&self, card_id: &str) {
+        let entries = self
+            .cancels
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for entry in entries.values() {
+            if entry.card == card_id {
+                entry.cancel.cancel();
+            }
         }
     }
 
@@ -209,6 +323,7 @@ pub struct InferExecutor {
 struct CancelEntry {
     owner: String,
     cancel: Cancel,
+    card: String,
 }
 
 impl InferExecutor {
@@ -245,6 +360,7 @@ impl AgentExecutor for InferExecutor {
                 CancelEntry {
                     owner: principal.clone(),
                     cancel: cancel.clone(),
+                    card: self.agent.id.clone(),
                 },
             );
         // 生命周期守卫：早退、失败或 panic 都会清掉取消句柄；panic 时任务停在
@@ -299,6 +415,69 @@ impl AgentExecutor for InferExecutor {
         // 发终态事件，这里不需要再补。
         Box::pin(futures::stream::empty())
     }
+}
+
+/// 按主体并发名额守卫：离开作用域时释放（正常结束、早退、错误、panic 均释放）。
+struct LimitGuard {
+    shared: Arc<Shared>,
+    owner: String,
+}
+
+impl Drop for LimitGuard {
+    fn drop(&mut self) {
+        self.shared.release(&self.owner);
+    }
+}
+
+/// 从内部头取布尔开关：缺省 `true`（只在服务端入口显式关闭时为 false）。
+fn header_flag(params: &ServiceParams, header: &str) -> bool {
+    params
+        .get(header)
+        .and_then(|values| values.first())
+        .map(|value| value.trim())
+        .map(|value| !matches!(value, "0" | "false" | "no"))
+        .unwrap_or(true)
+}
+
+/// 本地 `delegate` 可继承的 MCP 列表：外部自带与 `khala.node_mcp` 绝不继承，
+/// 由宿主过滤钩子按 `(url, authorization)` 判定。
+async fn inheritable_mcp(
+    ctx: &ExecutorContext,
+    registry: &crate::cards::Registry,
+) -> Vec<McpConfig> {
+    let Some(value) = ctx
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get(META_MCP))
+    else {
+        return Vec::new();
+    };
+    let Ok(configs) = serde_json::from_value::<Vec<McpConfig>>(value.clone()) else {
+        return Vec::new();
+    };
+    let filter = registry.mcp_inheritance();
+    let mut out = Vec::new();
+    for config in configs {
+        if filter.inheritable(&config).await {
+            out.push(config);
+        }
+    }
+    crate::delegate::dedup_mcp(out)
+}
+
+/// 带 `iris.tool_event` 的 StatusUpdate（顶层 metadata）。
+pub(crate) fn tool_event_update(
+    task_id: &str,
+    context_id: &str,
+    metadata: HashMap<String, Value>,
+) -> StreamResponse {
+    status_update(
+        task_id,
+        context_id,
+        TaskState::Working,
+        None,
+        Some(metadata),
+    )
 }
 
 /// 会话占用守卫：离开作用域时释放会话键。
@@ -430,6 +609,17 @@ async fn run_task(
         lineage.insert(task_id.clone(), depth);
         (owner, depth)
     };
+    // 按最终归属主体做并发准入（继承后的 owner 也算在原主体头上）。
+    if !shared.try_acquire(&principal) {
+        return Err(A2AError::invalid_request(
+            "rate_limited: 该主体运行中任务数已达上限".to_string(),
+        ));
+    }
+    let _limit_guard = LimitGuard {
+        shared: Arc::clone(&shared),
+        owner: principal.clone(),
+    };
+
     // 取消句柄登记时用的是调用方主体；最终归属（自调用可能继承父任务主体）
     // 算出来后同步过去，任务主体与内部调用都能取消它。
     if let Some(entry) = shared
@@ -470,6 +660,61 @@ async fn run_task(
     // 本次任务的有效工具：智能体默认 MCP 与自调用工具，加上调用者按请求提供的
     // 任意 HTTP MCP 工具。建连/列工具阶段也受取消控制，避免调用者提供不响应的
     // MCP 时任务卡住且占用会话键。
+    let mut scope = TaskScope::new()
+        .task_id(task_id.clone())
+        .context_id(context_id.clone())
+        .depth(depth);
+    if let Some(parent) = &parent_task_id {
+        scope = scope.parent_task_id(parent.clone());
+    }
+
+    // 本次任务的 trace id：合法则沿用，否则新生成。
+    let trace_id = ctx
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get(core::protocol::META_TRACE_ID))
+        .and_then(Value::as_str)
+        .filter(|value| crate::delegate::valid_trace_id(value))
+        .map(str::to_string)
+        .unwrap_or_else(crate::delegate::new_trace_id);
+
+    // 原生编排工具（`agent_list` / `delegate`）：每次任务开始时动态构造。
+    let scope_allow_delegate = header_flag(&ctx.service_params, SCOPE_ALLOW_DELEGATE_HEADER);
+    let allow_parent_task_id = header_flag(&ctx.service_params, ALLOW_PARENT_TASK_HEADER);
+    let khala_scope = ctx.metadata.as_ref().is_some_and(|metadata| {
+        metadata.contains_key("khala.node_id") || metadata.contains_key("khala.graph_token")
+    });
+    let registry = agent.registry.as_ref().and_then(std::sync::Weak::upgrade);
+    let mut native_tools = Vec::new();
+    if agent.spec.allow_delegate
+        && scope_allow_delegate
+        && !khala_scope
+        && let Some(registry) = &registry
+    {
+        let inheritable_mcp = inheritable_mcp(&ctx, registry).await;
+        let deps = crate::delegate::NativeToolDeps {
+            shared: Arc::clone(&shared),
+            registry: Some(Arc::downgrade(registry)),
+            owner: principal.clone(),
+            task_id: task_id.clone(),
+            context_id: context_id.clone(),
+            sender: sender.clone(),
+            cancel: cancel.clone(),
+            trace_id: trace_id.clone(),
+            inheritable_mcp,
+            allow_parent_task_id,
+        };
+        if registry.tool_policy_allows("agent_list") {
+            native_tools.push(crate::delegate::agent_list_tool(deps.clone()));
+        }
+        if registry.tool_policy_allows("delegate") {
+            native_tools.push(crate::delegate::delegate_tool(deps));
+        }
+    }
+    let mut base_tools = base_tools;
+    base_tools.extend(native_tools);
+
+    // 本次任务的有效工具：基础工具（含原生编排工具）加请求 `iris.mcp`。
     let tools = tokio::select! {
         tools = effective_tools(&ctx, &base_tools) => tools?,
         _ = cancel.cancelled() => {
@@ -481,14 +726,6 @@ async fn run_task(
             return Ok(());
         }
     };
-
-    let mut scope = TaskScope::new()
-        .task_id(task_id.clone())
-        .context_id(context_id.clone())
-        .depth(depth);
-    if let Some(parent) = &parent_task_id {
-        scope = scope.parent_task_id(parent.clone());
-    }
 
     // 取消句柄已在 execute 里登记（早到的 CancelTask 也在）；这里已经拿到副本，
     // 清理由 run_task 开头的 TaskGuard 负责。
@@ -513,8 +750,44 @@ async fn run_task(
     };
     let _ = save_tx.send(context.clone());
 
+    let model = match &agent.model_resolver {
+        Some(resolver) => match resolver(&agent.spec.model) {
+            Ok(model) => model,
+            Err(error) => {
+                send(
+                    &sender,
+                    &cancel,
+                    status_update(
+                        &task_id,
+                        &context_id,
+                        TaskState::Failed,
+                        Some(format!("模型未配置或不可用: {error}")),
+                        None,
+                    ),
+                );
+                return Ok(());
+            }
+        },
+        None => match &agent.model {
+            Some(model) => model.clone(),
+            None => {
+                send(
+                    &sender,
+                    &cancel,
+                    status_update(
+                        &task_id,
+                        &context_id,
+                        TaskState::Failed,
+                        Some("模型未配置".to_string()),
+                        None,
+                    ),
+                );
+                return Ok(());
+            }
+        },
+    };
     let step_saves = save_tx.clone();
-    let mut inference = Inference::new(agent.model.clone(), context)
+    let mut inference = Inference::new(model, context)
         .with_tools(tools)
         .with_task_scope(scope)
         .with_cancel(cancel.clone())
@@ -1559,11 +1832,17 @@ mod tests {
         Arc::new(AgentRuntime {
             id: AGENT.to_string(),
             card,
-            model,
+            model: Some(model),
             tools,
             self_tool: None,
             system_prompt: "你是测试智能体。".to_string(),
             temperature: None,
+            spec: InferAgent {
+                id: AGENT.to_string(),
+                ..Default::default()
+            },
+            registry: None,
+            model_resolver: None,
         })
     }
 
@@ -2472,6 +2751,7 @@ mod tests {
             CancelEntry {
                 owner: NO_PRINCIPAL.to_string(),
                 cancel: Cancel::new(),
+                card: AGENT.to_string(),
             },
         );
         drop(TaskGuard {

@@ -1,4 +1,4 @@
-//! 宿主共享状态：配置、会话、待审批、归档、本机工具与各模块端点。
+//! 宿主共享状态：配置、多会话、作用域、待审批、归档、本机工具与各模块端点。
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -6,20 +6,21 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
-use tokio::sync::mpsc::UnboundedSender;
 
 use crate::config::{AppConfig, load, save};
+use crate::conversations::ConversationStore;
 use crate::local_tools::LocalTools;
 use crate::memory::Memory;
 use crate::policy::PolicyValue;
-use crate::session::{PendingApprovals, SessionFile, load as load_session, save as save_session};
+use crate::scope::ScopeRegistry;
+use crate::session::PendingApprovals;
 
 /// 一条推给前端的 SSE 事件。
 #[derive(Debug, Clone)]
 pub struct TurnEvent {
     /// 事件名（`reasoning` / `text` / `tool` / `done` / `error`）。
     pub event: String,
-    /// 事件负载。
+    /// 事件负载（负载内一定带 `conversation_id`）。
     pub data: Value,
 }
 
@@ -27,10 +28,12 @@ pub struct TurnEvent {
 pub struct HostState {
     /// 数据目录。
     pub dir: PathBuf,
-    /// 应用配置（`config.json`）。
-    config: Mutex<AppConfig>,
-    /// 会话文件（`session.json`）。
-    session: Mutex<SessionFile>,
+    /// 应用配置（`config.json`）：回调与后台任务也直接共享这份。
+    pub config: Arc<Mutex<AppConfig>>,
+    /// 多会话存储与每会话运行态。
+    pub conversations: Arc<ConversationStore>,
+    /// 会话作用域注册表（每个会话一个受限 token）。
+    pub scope_registry: Arc<ScopeRegistry>,
     /// 待审批项。
     pub pending: PendingApprovals,
     /// 上下文归档。
@@ -39,16 +42,6 @@ pub struct HostState {
     pub local: LocalTools,
     /// 本机工作目录。
     pub workspace_root: PathBuf,
-    /// 当前回合的 SSE 发送端（单会话，同一时刻只有一轮）。
-    turn: Mutex<Option<UnboundedSender<TurnEvent>>>,
-    /// 当前回合的取消令牌。
-    turn_cancel: Mutex<Option<core::Cancel>>,
-    /// 回合代次：每次新回合开始或清空会话时递增，防止旧回合晚到结果覆盖新会话。
-    turn_epoch: std::sync::atomic::AtomicU64,
-    /// 当前回合正在构造的助手消息（文本、思考与工具片段都在这里累积）。
-    turn_assistant: Mutex<Option<crate::session::ChatMessage>>,
-    /// 本轮会话级「始终允许」的工具集合（重启失效）。
-    session_allowed: Mutex<Vec<String>>,
     /// 工具调用序号。
     next_call: AtomicU64,
     /// 审批序号。
@@ -61,7 +54,7 @@ pub struct HostState {
     pub base_url: String,
     /// 各模块 Bearer 凭据（只在内存）。
     pub infer_token: String,
-    /// 宿主聚合 MCP 端点的凭据。
+    /// 宿主聚合 MCP 端点的凭据（仅回环内部使用；模型不再拿它）。
     pub host_token: String,
     /// skill 端点凭据。
     pub skill_token: String,
@@ -77,6 +70,12 @@ pub struct HostState {
     pub upstream_defs: Mutex<BTreeMap<String, Vec<UpstreamTool>>>,
     /// 宿主聚合 MCP 端点的 service（只建一次，会话留在它的 `LocalSessionManager` 里）。
     pub host_mcp: std::sync::OnceLock<Arc<HostMcpService>>,
+    /// infer 卡片注册表（对端网关设 principal 任务上限与取消用；`host.rs` 装配后填入）。
+    pub infer_registry: std::sync::OnceLock<Arc<infer::Registry>>,
+    /// 对端管理器（`host.rs` 装配后填入）。
+    pub peer: std::sync::OnceLock<crate::peer::PeerManager>,
+    /// 远程智能体目录（`host.rs` 装配后填入）。
+    pub peer_directory: std::sync::OnceLock<Arc<crate::peer_a2a::PeerDirectory>>,
 }
 
 /// 宿主聚合 MCP 端点的 service 类型。
@@ -112,20 +111,18 @@ impl HostState {
         } else {
             core::config::expand_home(&config.workspace_root)
         };
-        let session = load_session(&dir);
+        let config = Arc::new(Mutex::new(config));
+        let conversations = ConversationStore::open(&dir);
+        let scope_registry = ScopeRegistry::new(Arc::clone(&config));
         Arc::new(Self {
             dir: dir.clone(),
-            config: Mutex::new(config),
-            session: Mutex::new(session),
+            config,
+            conversations,
+            scope_registry,
             pending: PendingApprovals::default(),
             memory: Arc::new(Memory::new(dir.clone())),
             local: LocalTools::new(workspace_root.clone()),
             workspace_root,
-            turn: Mutex::new(None),
-            turn_cancel: Mutex::new(None),
-            turn_epoch: std::sync::atomic::AtomicU64::new(0),
-            turn_assistant: Mutex::new(None),
-            session_allowed: Mutex::new(Vec::new()),
             next_call: AtomicU64::new(1),
             next_approval: AtomicU64::new(1),
             running: AtomicBool::new(true),
@@ -140,6 +137,9 @@ impl HostState {
             boxes_service,
             upstream_defs: Mutex::new(BTreeMap::new()),
             host_mcp: std::sync::OnceLock::new(),
+            infer_registry: std::sync::OnceLock::new(),
+            peer: std::sync::OnceLock::new(),
+            peer_directory: std::sync::OnceLock::new(),
         })
     }
 
@@ -161,235 +161,6 @@ impl HostState {
         Ok(())
     }
 
-    /// 会话快照。
-    pub fn session_snapshot(&self) -> SessionFile {
-        self.session
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
-    }
-
-    /// 写会话并落盘。
-    pub fn save_session(&self, session: SessionFile) -> Result<(), String> {
-        save_session(&self.dir, &session).map_err(|error| format!("写会话失败: {error}"))?;
-        *self
-            .session
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = session;
-        Ok(())
-    }
-
-    /// 设置当前回合的 SSE 发送端与取消令牌。
-    pub fn begin_turn(&self, sender: UnboundedSender<TurnEvent>, cancel: core::Cancel) {
-        self.turn_epoch
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        *self.turn.lock().unwrap_or_else(|error| error.into_inner()) = Some(sender);
-        *self
-            .turn_cancel
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(cancel);
-    }
-
-    /// 取当前回合的发送端。
-    pub fn turn_sender(&self) -> Option<UnboundedSender<TurnEvent>> {
-        self.turn
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
-    }
-
-    /// 结束当前回合。
-    pub fn end_turn(&self) {
-        *self.turn.lock().unwrap_or_else(|error| error.into_inner()) = None;
-        *self
-            .turn_cancel
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = None;
-    }
-
-    /// 取当前回合的取消令牌。
-    pub fn turn_cancel(&self) -> Option<core::Cancel> {
-        self.turn_cancel
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
-    }
-
-    /// 推一条事件给前端。
-    pub fn emit(&self, event: &str, data: Value) {
-        if let Some(sender) = self.turn_sender() {
-            let send_result = sender.send(TurnEvent {
-                event: event.to_string(),
-                data,
-            });
-            // 前端关页/刷新导致 SSE 通道关闭：立刻取消后台回合并拒绝所有挂起审批，
-            // 不让模型在无人接收结果的情况下继续空跑。
-            if send_result.is_err() && event != "done" && event != "error" {
-                if let Some(cancel) = self.turn_cancel() {
-                    cancel.cancel();
-        }
-                self.pending.deny_all();
-            }
-        }
-    }
-
-    /// 当前回合代次。
-    pub fn current_turn_epoch(&self) -> u64 {
-        self.turn_epoch.load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    /// 清空会话/取消时使旧回合失效并清掉句柄（不动已持久化文件）。
-    pub fn invalidate_turn(&self) {
-        self.turn_epoch
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.end_turn();
-        *self
-            .turn_assistant
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = None;
-    }
-
-    /// 开始一条新的助手消息。
-    pub fn begin_assistant(&self, id: String) {
-        *self
-            .turn_assistant
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(crate::session::ChatMessage {
-            id,
-            role: "assistant".to_string(),
-            parts: Vec::new(),
-        });
-    }
-
-    /// 取当前助手消息的快照。
-    pub fn assistant_snapshot(&self) -> Option<crate::session::ChatMessage> {
-        self.turn_assistant
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
-    }
-
-    /// 往当前助手消息追加一段文本（同类型相邻合并）。
-    pub fn push_text(&self, kind: &str, delta: &str) {
-        let mut guard = self
-            .turn_assistant
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let Some(message) = guard.as_mut() else {
-            return;
-        };
-        match (kind, message.parts.last_mut()) {
-            ("text", Some(crate::session::MessagePart::Text { text })) => text.push_str(delta),
-            ("reasoning", Some(crate::session::MessagePart::Reasoning { text })) => {
-                text.push_str(delta)
-            }
-            ("text", _) => message.parts.push(crate::session::MessagePart::Text {
-                text: delta.to_string(),
-            }),
-            ("reasoning", _) => message.parts.push(crate::session::MessagePart::Reasoning {
-                    text: delta.to_string(),
-                }),
-            _ => {}
-        }
-    }
-
-    /// 覆盖当前助手消息里的文本 / 思考整段（服务端 Replace 更新）。
-    pub fn replace_text(&self, kind: &str, text: String) {
-        let mut guard = self
-            .turn_assistant
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let Some(message) = guard.as_mut() else {
-            return;
-        };
-        match kind {
-            "text" => {
-                if let Some(crate::session::MessagePart::Text { text: slot }) =
-                    message.parts.last_mut()
-                {
-                    *slot = text;
-                } else {
-                    message
-                        .parts
-                        .push(crate::session::MessagePart::Text { text });
-                }
-            }
-            "reasoning" => {
-                if let Some(crate::session::MessagePart::Reasoning { text: slot }) =
-                    message.parts.last_mut()
-                {
-                    *slot = text;
-                } else {
-                    message
-                        .parts
-                        .push(crate::session::MessagePart::Reasoning { text });
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// 按工具调用 id 新建或更新一个工具片段。
-    pub fn upsert_tool(&self, id: &str, update: ToolUpdate) {
-        let mut guard = self
-            .turn_assistant
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let Some(message) = guard.as_mut() else {
-            return;
-        };
-        if let Some(crate::session::MessagePart::Tool {
-            name,
-            input,
-            state,
-            output,
-            error_text,
-            approval,
-            ..
-        }) = message.parts.iter_mut().find(|part| {
-            matches!(part, crate::session::MessagePart::Tool { id: existing, .. } if existing == id)
-        }) {
-            if let Some(next) = update.name {
-                *name = next;
-            }
-            if let Some(next) = update.input {
-                *input = next;
-            }
-            if let Some(next) = update.state {
-                *state = next;
-            }
-            if let Some(next) = update.output {
-                *output = Some(next);
-            }
-            if let Some(next) = update.error_text {
-                *error_text = Some(next);
-            }
-            if let Some(next) = update.approval {
-                *approval = Some(next);
-            }
-            return;
-        }
-        message.parts.push(crate::session::MessagePart::Tool {
-            id: id.to_string(),
-            name: update.name.unwrap_or_else(|| id.to_string()),
-            input: update.input.unwrap_or(Value::Null),
-            state: update
-                .state
-                .unwrap_or(crate::session::ToolState::InputAvailable),
-            output: update.output,
-            error_text: update.error_text,
-            approval: update.approval,
-        });
-    }
-
-    /// 结束当前助手消息：返回整条消息并清空缓冲。
-    pub fn take_assistant(&self) -> Option<crate::session::ChatMessage> {
-        self.turn_assistant
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take()
-    }
-
     /// 下一个工具调用 id。
     pub fn next_call_id(&self) -> String {
         format!("call_{}", self.next_call.fetch_add(1, Ordering::Relaxed))
@@ -398,26 +169,6 @@ impl HostState {
     /// 下一个审批 id。
     pub fn next_approval_id(&self) -> String {
         format!("ap_{}", self.next_approval.fetch_add(1, Ordering::Relaxed))
-    }
-
-    /// 当前工具是否在本会话被「始终允许」。
-    pub fn is_session_allowed(&self, tool: &str) -> bool {
-        self.session_allowed
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .iter()
-            .any(|name| name == tool)
-    }
-
-    /// 记下会话级「始终允许」。
-    pub fn allow_session(&self, tool: &str) {
-        let mut list = self
-            .session_allowed
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if !list.iter().any(|name| name == tool) {
-            list.push(tool.to_string());
-        }
     }
 
     /// 设置后端运行状态。
@@ -440,22 +191,175 @@ impl HostState {
         )
     }
 
-    /// 当前策略值（查 `config.policy`）。
+    /// 当前策略值（查 `config.policy` 激活集）。
     pub fn policy_for(&self, tool: &str) -> PolicyValue {
         self.config_snapshot().policy.value_for(tool)
+    }
+
+    /// 为本机会话建作用域（返回 scope 快照）。
+    pub fn ensure_local_scope(&self, conversation_id: &str) -> crate::scope::ScopeSnapshot {
+        match self.scope_registry.lookup_conversation(conversation_id) {
+            Some(snapshot) if snapshot.is_local_conversation => snapshot,
+            _ => self
+                .scope_registry
+                .create_local_conversation(conversation_id),
+        }
+    }
+
+    /// 给浏览桥接用的公开方法：按会话 id 拿本地会话的当前 scope。
+    ///
+    /// 返回 `(scope_token, scope_id, tool_policy_map)`；不是本地会话或会话不存在时
+    /// 返回 `None`。主线程把 `BrowserScopeResolver` 接到它上即可。
+    pub fn resolve_browser_scope_for_conversation(
+        &self,
+        conversation_id: &str,
+    ) -> Option<(String, String, BTreeMap<String, PolicyValue>)> {
+        self.scope_registry
+            .find_local_by_conversation(conversation_id)
+    }
+
+    /// 给浏览桥接用的公开方法：走同一张按 scope 的审批表与工具卡。
+    ///
+    /// 参数可以是 `scope_id` 或 `scope token`；返回用户是否批准（`once` /
+    /// `session` → `true`，`deny` / 超时 / 会话取消 → `false`）。`session` 会写入
+    /// 该 scope 的 `session_allowed`。
+    pub async fn request_browser_approval(
+        &self,
+        scope_id_or_token: &str,
+        tool: &str,
+        input: &Value,
+    ) -> bool {
+        self.request_browser_approval_with_id(scope_id_or_token, None, tool, input)
+            .await
+    }
+
+    /// 在指定工具卡 `call_id` 上呈现审批（`None` 时新建卡片），审批通过置回执行中状态。
+    pub async fn request_browser_approval_with_id(
+        &self,
+        scope_id_or_token: &str,
+        call_id_override: Option<&str>,
+        tool: &str,
+        input: &Value,
+    ) -> bool {
+        let scope = match self.scope_registry.lookup_token(scope_id_or_token) {
+            Some(scope) => scope,
+            None => match self.scope_registry.lookup_scope_id(scope_id_or_token) {
+                Some(scope) => scope,
+                None => return false,
+            },
+        };
+        if !scope.is_local_conversation {
+            return false;
+        }
+        let conversation_id = scope.conversation_id.clone();
+        let call_id = call_id_override
+            .map(str::to_string)
+            .unwrap_or_else(|| self.next_call_id());
+        let approval_id = crate::scope::random_hex(16);
+        self.conversations.upsert_tool(
+            &conversation_id,
+            &call_id,
+            crate::conversations::ToolUpdate {
+                name: Some(tool.to_string()),
+                input: Some(input.clone()),
+                state: Some(crate::session::ToolState::ApprovalRequested),
+                approval: Some(crate::session::Approval {
+                    id: approval_id.clone(),
+                    decision: None,
+                }),
+                ..Default::default()
+            },
+        );
+        self.conversations.emit(
+            &conversation_id,
+            "tool",
+            serde_json::json!({
+                "conversation_id": conversation_id,
+                "id": call_id,
+                "name": tool,
+                "input": input,
+                "state": "approval-requested",
+                "approval": {"id": approval_id},
+            }),
+        );
+        self.conversations.emit(
+            &conversation_id,
+            "approval",
+            serde_json::json!({
+                "conversation_id": conversation_id,
+                "id": approval_id,
+                "tool": tool,
+                "input": input,
+            }),
+        );
+        let receiver = self.pending.insert(
+            approval_id.clone(),
+            tool.to_string(),
+            input.clone(),
+            &conversation_id,
+            &scope.scope_id,
+        );
+        let cancel = self.conversations.cancel_token(&conversation_id);
+        let wait = async {
+            match receiver.await {
+                Ok(decision) => decision,
+                Err(_) => "deny".to_string(),
+            }
+        };
+        let decision = tokio::select! {
+            decision = tokio::time::timeout(std::time::Duration::from_secs(300), wait) => {
+                decision.unwrap_or_else(|_| "deny".to_string())
+            }
+            _ = async {
+                match cancel {
+                    Some(cancel) => cancel.cancelled().await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => "deny".to_string(),
+        };
+        let approved = decision != "deny";
+        if decision == "session" {
+            self.scope_registry.allow_for_session(&scope.token, tool);
+        }
+        self.conversations.upsert_tool(
+            &conversation_id,
+            &call_id,
+            crate::conversations::ToolUpdate {
+                state: Some(if approved {
+                    crate::session::ToolState::InputAvailable
+                } else {
+                    crate::session::ToolState::OutputDenied
+                }),
+                approval: Some(crate::session::Approval {
+                    id: approval_id,
+                    decision: Some(decision),
+                }),
+                ..Default::default()
+            },
+        );
+        approved
+    }
+
+    /// 给对端会话建/复用作用域。
+    pub fn ensure_peer_scope(
+        &self,
+        conversation_id: &str,
+        peer_id: &str,
+        context_id: &str,
+        policy: crate::scope::PeerScopePolicy,
+    ) -> crate::scope::ScopeSnapshot {
+        self.scope_registry
+            .create_peer_session(conversation_id, peer_id, context_id, policy)
+    }
+
+    /// 对端 ACL 变更后，立即把新权限同步到该对端已存在的所有会话作用域。
+    pub fn apply_peer_policy(&self, peer_id: &str, policy: crate::scope::PeerScopePolicy) -> usize {
+        self.scope_registry.update_peer_policy(peer_id, policy)
     }
 }
 
 /// 工具片段的一次更新（只给有值的字段）。
-#[derive(Debug, Clone, Default)]
-pub struct ToolUpdate {
-    pub name: Option<String>,
-    pub input: Option<Value>,
-    pub state: Option<crate::session::ToolState>,
-    pub output: Option<Value>,
-    pub error_text: Option<String>,
-    pub approval: Option<crate::session::Approval>,
-}
+pub use crate::conversations::ToolUpdate;
 
 /// 各模块的内存 Bearer 凭据。
 #[derive(Debug, Clone)]

@@ -49,7 +49,7 @@ pub async fn serve_unix<H>(listener: UnixListener, handler: H) -> Result<(), Dae
 - `mcp_router` / `serve_mcp_tcp`：`auth = Some(EndpointToken)` 时校验 `Authorization: Bearer`，常量时间比较，失败 `401` + `WWW-Authenticate: Bearer`。
 - `serve_unix`（独立 UDS）：**不接受 auth 参数**，固定 `mcp_router(handler, None)`，安全边界完全靠套接字权限 `0660` 与系统用户隔离。
 - 独立守护进程默认三个端点（读、`.write` 写、`.dangerous` 危险）走 UDS；可配置对外 TCP。
-- 桌面 `app` 嵌入：`host.rs` 目前挂**单一 `/skill/mcp`**，使用 `ToolSurface::Dangerous` 面 + Bearer token（宿主 `skill_token`）；因此 skill 写/删安全依赖宿主策略集（`allow/ask/off`）。注意宿主默认 `standard` 策略里 `"*"` 是 `Allow`，默认不会为 `skill_write`/`skill_delete` 弹审批（见宿主 PRD 现状说明）。
+- 桌面 `app` 嵌入：`host.rs` 目前挂**单一 `/skill/mcp`**，使用 `ToolSurface::Dangerous` 面 + Bearer token（宿主内存 `skill_token`）；宿主 `config` 虽设 `dangerous: true`、`read_only: false`，但默认 `roots` 仍全部 `writable: false`，所以 4 个写/删工具在列表中可见、实际调用会返回 `read_only` / `read_only_root`。写/删安全同时受宿主策略集约束：当前代码 `policy.rs` 的 `standard` 与 `strict` 已通过 `UPSTREAM_WRITE_TOOLS` 把 `skill_create`/`skill_write`/`skill_write_file`/`skill_delete` 四个工具设为 **`ask`**（修正本节旧版「默认 standard 不弹审批」的过时说法）。
 
 ## 5. 工具面与工具契约
 
@@ -82,7 +82,14 @@ pub async fn serve_unix<H>(listener: UnixListener, handler: H) -> Result<(), Dae
 
 除工具外还支持：`list_skills`、`get_skill`、`list_resources`、`read_resource`、`read_resource_directory`。分页 `page_size`（默认 50），游标为偏移量字符串：非数字游标返回 JSON-RPC `-32602`，游标越过末尾返回空页 + 空游标（不报错）。
 
-## 6. 索引库表结构与验收
+## 6. 多会话与对端协作边界（目标契约）
+
+1. **`/skill/mcp` 只在本地回环监听器的 `/skill` 前缀下提供**，用内存 `skill_token` 鉴权；对端 HTTPS 监听器**绝不**直接挂载 `/skill` 或 `/skill/mcp`（外部直接访问返回 404）。
+2. **对端会话默认不授予任何 `skill` 工具**：远端对端通过 A2A 调本机共享卡时，其模型上下文跑在本机 infer 上，工具来自服务端注入的对端会话 MCP 作用域。该作用域默认 `tool_policy = {"*":"off"}`，不包含 `skills_list`/`skill_load` 等任何技能库工具（避免把主人的私有技能库内容与目录结构默认暴露给对端）；只有主人在该 peer 的 `tool_policy` 中把**精确工具全名**（如 `skill_load`）显式设为 `allow`/`ask` 时，才挂载对应工具（`tool_policy` 不做前缀通配匹配）。
+3. **技能写工具的 `ask` 审批归属**：对端会话若被显式授予 skill 写/删工具，其 `ask` 审批作为工具卡直接出现在该对端会话自己的消息流中（`origin="peer"` 会话归入会话列表「对端会话」分组），在会话内用 `Confirmation` 批准或拒绝；「本会话始终允许」只在该 `(peer_id, contextId)` 作用域内有效，权限收紧或解绑即清。默认四根只读时即使批准也仍由 `skill` 后端按 `read_only_root` 拒绝（宿主不为对端自动开启可写技能根）。
+4. **本地子代理继承技能工具**：本地 `delegate` 子代理**直接复用父会话的同一个宿主 MCP 作用域**（`ScopeRegistry` 中该会话 MCP 标 `inheritable=true` 时），因此子代理看到的 `skill` 工具集与父会话完全相同（不多也不少）；对端发起的本地子代理因为父作用域本身就受该对端 `tool_policy` 约束，子代理自然也不会多拿到主人的技能权限。
+
+## 7. 索引库表结构与验收
 
 `skill.db` 表：`roots`、`skills`（uri/name/description/frontmatter/raw_frontmatter/digest/size/mtime/诊断等元数据，**无正文字段**）、`skill_files`、`skill_dirs`、`diagnostics`。
 
@@ -91,3 +98,4 @@ pub async fn serve_unix<H>(listener: UnixListener, handler: H) -> Result<(), Dae
 2. 面裁剪与工具数量测试：`Read`/`Write`/`Dangerous` 分别暴露精确 4/7/8 工具（`daemon/mcp.rs` 测试已断言）。
 3. 并发写测试：多客户端同时写同一技能且同一 `expected_digest` 时只允许一个成功，其余收到 `digest_mismatch`（已有 `tests/integration.rs` 覆盖）。
 4. 路径安全测试：`..`、绝对路径、逃逸 symlink 均被拒（已有集成测试覆盖）。
+5. 协作边界验收（目标）：对端 HTTPS 端口访问 `/skill/mcp` 返回 404；默认对端会话的 MCP `tools/list` 不含任何 skill 工具（`skills_list`/`skill_load` 也不在）；显式给对端 `skill_load` 精确权限后 `skill_write` 仍不可见，被授予写工具且 `ask` 时审批只出现在该对端的审批待办中。

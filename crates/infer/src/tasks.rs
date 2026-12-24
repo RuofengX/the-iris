@@ -109,6 +109,27 @@ impl TaskDatabase {
             .map_err(|_| A2AError::internal("任务库锁中毒"))
     }
 
+    /// 按 task id 查最新一条任务记录（跨卡片视图）：返回 `(agent_id, card_instance, task)`。
+    pub(crate) fn lookup(&self, task_id: &str) -> Result<Option<(String, String, Task)>, A2AError> {
+        let conn = self.lock()?;
+        let row: Option<(String, String, String)> = conn
+            .query_row(
+                "SELECT agent_id, card_instance, task FROM tasks WHERE id = ?1 \
+                 ORDER BY terminal_seq IS NULL DESC, terminal_seq DESC LIMIT 1",
+                params![task_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(db_error)?;
+        match row {
+            Some((agent_id, card_instance, text)) => {
+                let task: Task = serde_json::from_str(&text).map_err(deserialize_error)?;
+                Ok(Some((agent_id, card_instance, task)))
+            }
+            None => Ok(None),
+        }
+    }
+
     fn create(
         &self,
         view: &View<'_>,
@@ -1225,26 +1246,52 @@ mod tests {
             let db = Arc::new(TaskDatabase::open(&path).unwrap());
             let shared = shared_at(&dir, Some(256)).await;
             let view = view_store(&db, &shared, "agent-a", "inst-1", Some(256));
-            for (id, st) in [("t-work1", TaskState::Working), ("t-work2", TaskState::InputRequired), ("t-done", TaskState::Completed)] {
-                shared.task_owners.lock().unwrap().insert(id.into(), "token:aaa".into());
+            for (id, st) in [
+                ("t-work1", TaskState::Working),
+                ("t-work2", TaskState::InputRequired),
+                ("t-done", TaskState::Completed),
+            ] {
+                shared
+                    .task_owners
+                    .lock()
+                    .unwrap()
+                    .insert(id.into(), "token:aaa".into());
                 view.create(task(id, "c1", st)).await.unwrap();
             }
-            view_store(&db, &shared, "agent-b", "inst-old", Some(256)).create(task("t-other", "c2", TaskState::Working)).await.unwrap();
+            view_store(&db, &shared, "agent-b", "inst-old", Some(256))
+                .create(task("t-other", "c2", TaskState::Working))
+                .await
+                .unwrap();
         }
         {
             let db2 = Arc::new(TaskDatabase::open(&path).unwrap());
             let shared2 = shared_at(&dir, Some(256)).await;
-            assert_eq!((db2.fail_interrupted(&live, Some(256)).unwrap(), db2.fail_interrupted(&live, Some(256)).unwrap()), (2, 0));
+            assert_eq!(
+                (
+                    db2.fail_interrupted(&live, Some(256)).unwrap(),
+                    db2.fail_interrupted(&live, Some(256)).unwrap()
+                ),
+                (2, 0)
+            );
             db2.restore_shared(&live, &shared2).unwrap();
             let kept = view_store(&db2, &shared2, "agent-a", "inst-1", Some(256));
             for id in ["t-work1", "t-work2"] {
-                assert_eq!(kept.get(id).await.unwrap().unwrap().status.state, TaskState::Failed);
+                assert_eq!(
+                    kept.get(id).await.unwrap().unwrap().status.state,
+                    TaskState::Failed
+                );
                 assert_eq!(shared2.task_owner(id).as_deref(), Some("token:aaa"));
             }
-            assert_eq!(kept.get("t-done").await.unwrap().unwrap().status.state, TaskState::Completed);
+            assert_eq!(
+                kept.get("t-done").await.unwrap().unwrap().status.state,
+                TaskState::Completed
+            );
             assert_eq!(kept.terminal_task_ids().unwrap().len(), 3);
             let other = view_store(&db2, &shared2, "agent-b", "inst-old", Some(256));
-            assert_eq!(other.get("t-other").await.unwrap().unwrap().status.state, TaskState::Working);
+            assert_eq!(
+                other.get("t-other").await.unwrap().unwrap().status.state,
+                TaskState::Working
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

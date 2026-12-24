@@ -90,10 +90,10 @@ impl LocalTools {
             let timed = async {
                 if timeout_secs > 0 {
                     tokio::time::timeout(timeout_dur, work).await.ok()
-        } else {
+                } else {
                     Some(work.await)
                 }
-        };
+            };
             let cancelled = async {
                 match &cancel {
                     Some(token) => token.cancelled().await,
@@ -233,7 +233,7 @@ impl LocalTools {
                 path
             },
         )
-            .map_err(|error| format!("打开目录失败: {error}"))?;
+        .map_err(|error| format!("打开目录失败: {error}"))?;
         let mut out = Vec::new();
         list_recursive(
             &dir,
@@ -367,11 +367,79 @@ mod shell_tests {
         let _ = std::fs::remove_dir_all(&dir);
         let tools = super::LocalTools::new(dir.clone());
         if tools.shell("printf ok", 5, None).await.is_ok() {
-            assert!(tools.shell("sleep 30 & sleep 30", 1, None).await.unwrap_err().contains("超过"));
+            assert!(
+                tools
+                    .shell("sleep 30 & sleep 30", 1, None)
+                    .await
+                    .unwrap_err()
+                    .contains("超过")
+            );
             let cancel = core::Cancel::new();
             let trigger = cancel.clone();
-            tokio::spawn(async move { tokio::time::sleep(std::time::Duration::from_millis(80)).await; trigger.cancel(); });
-            assert_eq!(tools.shell("sleep 30", 0, Some(cancel)).await.unwrap_err(), "已取消");
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                trigger.cancel();
+            });
+            assert_eq!(
+                tools.shell("sleep 30", 0, Some(cancel)).await.unwrap_err(),
+                "已取消"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Landlock 读白名单：工作目录可读可写，兄弟目录里的秘密读不到。
+    ///
+    /// 测试目录必须放在 `/tmp` 之外：读白名单按设计包含 `/tmp`（bash / git 需要
+    /// 临时文件），所以 `/tmp` 下的「秘密」本来就可读。生产数据目录在
+    /// `$XDG_DATA_HOME/iris-app`，落在 `$HOME` 下且不在白名单里。
+    #[tokio::test]
+    async fn landlock_read_whitelist_hides_sibling_secrets() {
+        let home = std::env::var("HOME").unwrap_or_default();
+        if home.trim().is_empty() {
+            eprintln!("跳过：没有 HOME，选不到非 /tmp 的测试目录");
+            return;
+        }
+        let dir = std::path::PathBuf::from(home)
+            .join(".cache")
+            .join(format!("iris-landlock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let workspace = dir.join("workspace");
+        let peer_dir = dir.join("peer");
+        std::fs::create_dir_all(&peer_dir).unwrap();
+        std::fs::write(peer_dir.join("identity.seed"), "SUPER-SECRET-SEED").unwrap();
+        std::fs::write(dir.join("config.json"), "SECRET-CONFIG").unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("hello.txt"), "hi").unwrap();
+        let tools = super::LocalTools::new(workspace.clone());
+
+        let ok: serde_json::Value = serde_json::from_str(
+            &tools
+                .shell(
+                    "echo hi > test.txt && cat test.txt && ls /usr/bin > /dev/null && echo DONE",
+                    10,
+                    None,
+                )
+                .await
+                .expect("工作目录内读写与系统只读目录仍可用"),
+        )
+        .unwrap();
+        assert_eq!(ok["exit_code"], 0, "正常命令应成功：{ok}");
+        assert!(ok["output"].as_str().unwrap_or_default().contains("DONE"));
+
+        // 读兄弟目录里的秘密：应失败，输出里绝不能含秘密。
+        for secret in [peer_dir.join("identity.seed"), dir.join("config.json")] {
+            let outcome = tools
+                .shell(&format!("cat {}", secret.display()), 10, None)
+                .await;
+            if let Ok(text) = outcome {
+                assert!(
+                    !text.contains("SUPER-SECRET-SEED") && !text.contains("SECRET-CONFIG"),
+                    "不应读出秘密 {secret:?}：{text}"
+                );
+                let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+                assert_ne!(parsed["exit_code"], 0, "cat 秘密应非零退出");
+            }
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

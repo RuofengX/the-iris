@@ -124,6 +124,10 @@ pub struct PendingApprovals {
 pub struct PendingApproval {
     pub tool: String,
     pub input: serde_json::Value,
+    /// 这条审批属于哪条会话与哪个作用域（取消时按会话拒绝）。
+    pub conversation_id: String,
+    /// 作用域标识（`session` 决定写回它的 `session_allowed`）。
+    pub scope_id: String,
     pub sender: tokio::sync::oneshot::Sender<String>,
 }
 
@@ -132,6 +136,7 @@ impl std::fmt::Debug for PendingApproval {
         formatter
             .debug_struct("PendingApproval")
             .field("tool", &self.tool)
+            .field("conversation_id", &self.conversation_id)
             .finish()
     }
 }
@@ -143,6 +148,8 @@ impl PendingApprovals {
         id: String,
         tool: String,
         input: serde_json::Value,
+        conversation_id: &str,
+        scope_id: &str,
     ) -> tokio::sync::oneshot::Receiver<String> {
         let (sender, receiver) = tokio::sync::oneshot::channel();
         self.inner
@@ -153,10 +160,31 @@ impl PendingApprovals {
                 PendingApproval {
                     tool,
                     input,
+                    conversation_id: conversation_id.to_string(),
+                    scope_id: scope_id.to_string(),
                     sender,
                 },
             );
         receiver
+    }
+
+    /// 查一条待审批的归属（不取走）。
+    pub fn owner_of(&self, id: &str) -> Option<(String, String)> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(id)
+            .map(|entry| (entry.conversation_id.clone(), entry.scope_id.clone()))
+    }
+
+    /// 该会话的未决审批数。
+    pub fn count_for_conversation(&self, conversation_id: &str) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .values()
+            .filter(|entry| entry.conversation_id == conversation_id)
+            .count()
     }
 
     /// 提交一个审批决定（`once` / `session` / `deny`），返回是否找到该项。
@@ -173,6 +201,24 @@ impl PendingApprovals {
             }
             None => false,
         }
+    }
+
+    /// 只拒绝某条会话的未决审批（不误伤其他会话）。
+    pub fn deny_for_conversation(&self, conversation_id: &str) -> usize {
+        let mut map = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        let ids: Vec<String> = map
+            .iter()
+            .filter(|(_, entry)| entry.conversation_id == conversation_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut denied = 0;
+        for id in ids {
+            if let Some(entry) = map.remove(&id) {
+                let _ = entry.sender.send("deny".to_string());
+                denied += 1;
+            }
+        }
+        denied
     }
 
     /// 清空（取消时把所有等待方按拒绝唤醒）。

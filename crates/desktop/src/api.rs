@@ -1,7 +1,7 @@
-//! 前端 `/api/*`：状态、模型配置、对话 SSE、审批、工具开关、策略、归档与清空。
+//! 前端 `/api/*`：状态、模型配置、多会话、对话 SSE、审批、工具开关、策略、归档。
 //!
-//! 另外挂 `/api/mcp`（宿主聚合 MCP 端点，给 infer 用）：一个 `/mcp` 路由，
-//! Bearer 凭据是 `state.host_token`，只在进程内回环上可达。
+//! 另外挂 `/api/mcp`（宿主聚合 MCP 端点，给 infer 用）：Bearer 是本会话的
+//! **scope token**（不是全局 host token），权限按 scope 逐请求查。
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
@@ -15,7 +15,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post, put};
 use futures::stream::Stream;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
 
 use crate::state::{HostState, TurnEvent};
 use crate::tools::catalog;
@@ -36,13 +35,24 @@ pub fn router(state: Shared) -> Router {
         .route("/api/policy/sets/{name}", put(put_policy_set))
         .route("/api/archive", post(post_archive))
         .route("/api/mcp", any(handle_mcp))
+        .route("/api/agents", get(get_agents))
+        .route(
+            "/api/conversations",
+            get(list_conversations).post(create_conversation),
+        )
+        .route(
+            "/api/conversations/{id}",
+            get(get_conversation)
+                .patch(patch_conversation)
+                .delete(delete_conversation),
+        )
+        .route("/api/conversations/{id}/reset", post(reset_conversation))
         .with_state(state)
 }
 
 /// `GET /api/state`
 async fn get_state(State(state): State<Shared>) -> axum::Json<Value> {
     let config = state.config_snapshot();
-    let session = state.session_snapshot();
     let provider = fetch_infer_provider(&state).await;
     let (running, error) = state.runtime();
     let model = provider
@@ -65,6 +75,11 @@ async fn get_state(State(state): State<Shared>) -> axum::Json<Value> {
             json!({"name": entry.name, "group": entry.group, "description": entry.description})
         })
         .collect();
+    // 当前激活（默认）会话的消息与 contextId（兼容旧前端）。
+    let active_id = state.conversations.active_id();
+    let active = active_id
+        .as_deref()
+        .and_then(|id| state.conversations.get(id));
     axum::Json(json!({
         "configured": configured,
         "model": model,
@@ -76,9 +91,10 @@ async fn get_state(State(state): State<Shared>) -> axum::Json<Value> {
         },
         "tools": tools,
         "runtime": {"running": running, "error": error},
+        "peer_open_pairing": config.peer.open_pairing,
         "session": {
-            "contextId": session.context_id,
-            "messages": session.messages,
+            "contextId": active.as_ref().and_then(|record| record.context_id.clone()),
+            "messages": active.map(|record| record.messages.clone()).unwrap_or_default(),
         },
     }))
 }
@@ -221,7 +237,7 @@ async fn put_provider(
     }
 }
 
-/// `POST /api/chat`：SSE 流式返回本轮事件。
+/// `POST /api/chat`：把一条消息发给指定会话，SSE 流式返回该会话的本轮事件。
 async fn post_chat(State(state): State<Shared>, axum::Json(body): axum::Json<Value>) -> Response {
     let text = body
         .get("text")
@@ -236,40 +252,105 @@ async fn post_chat(State(state): State<Shared>, axum::Json(body): axum::Json<Val
         )
             .into_response();
     }
-    let (sender, receiver) = mpsc::unbounded_channel::<TurnEvent>();
+    let conversation_id = body
+        .get("conversation_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| state.conversations.active_id());
+    let Some(conversation_id) = conversation_id else {
+        return (
+            StatusCode::NOT_FOUND,
+            axum::Json(json!({"error": "没有可用会话"})),
+        )
+            .into_response();
+    };
+    let Some(record) = state.conversations.get(&conversation_id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            axum::Json(json!({"error": format!("会话不存在：{conversation_id}")})),
+        )
+            .into_response();
+    };
+    // 对端来源会话由本机操作员介入：权限仍限在对端 scope 内。
+    let text = if record.is_peer_origin() {
+        format!("[本机操作员] {text}")
+    } else {
+        text
+    };
     let cancel = core::Cancel::new();
-    state.begin_turn(sender, cancel);
+    let assistant_id = format!("msg-{}", state.next_call_id());
+    let Some(receiver) = state
+        .conversations
+        .begin_turn(&conversation_id, cancel, assistant_id)
+    else {
+        return (
+            StatusCode::CONFLICT,
+            axum::Json(json!({"error": "该会话正在回复中"})),
+        )
+            .into_response();
+    };
     let task_state = Arc::clone(&state);
+    let task_conversation = conversation_id.clone();
     tokio::spawn(async move {
-        crate::turn::run_turn(task_state, text).await;
+        let _ = crate::turn::run_turn(task_state, task_conversation, text).await;
     });
-    let stream = receiver_stream(receiver);
+    let stream = conversation_stream(receiver, conversation_id);
     Sse::new(stream)
         .keep_alive(axum::response::sse::KeepAlive::default())
         .into_response()
 }
 
-fn receiver_stream(
-    receiver: mpsc::UnboundedReceiver<TurnEvent>,
+/// 把会话广播转成 SSE 流：直到收到 `done`；接收端断开不取消后台回合。
+fn conversation_stream(
+    receiver: tokio::sync::broadcast::Receiver<TurnEvent>,
+    conversation_id: String,
 ) -> impl Stream<Item = Result<Event, Infallible>> {
-    // 状态 `None` 表示已经发出 done，流随即结束。
-    futures::stream::unfold(Some(receiver), |state| async move {
-        let mut receiver = state?;
-        let event = receiver.recv().await?;
-        let data = serde_json::to_string(&event.data).unwrap_or_else(|_| "{}".to_string());
-        let is_done = event.event == "done";
-        let item = Ok(Event::default().event(event.event).data(data));
-        let next = if is_done { None } else { Some(receiver) };
-        Some((item, next))
+    futures::stream::unfold(Some(receiver), move |state| {
+        let conversation_id = conversation_id.clone();
+        async move {
+            let mut receiver = state?;
+            loop {
+                match receiver.recv().await {
+                    Ok(event) => {
+                        // 只转发本会话的事件（广播频道只属该会话，此处再兜一层）。
+                        if event.data.get("conversation_id").and_then(Value::as_str)
+                            != Some(conversation_id.as_str())
+                        {
+                            continue;
+                        }
+                        let data =
+                            serde_json::to_string(&event.data).unwrap_or_else(|_| "{}".to_string());
+                        let is_done = event.event == "done";
+                        let item = Ok(Event::default().event(event.event).data(data));
+                        let next = if is_done { None } else { Some(receiver) };
+                        return Some((item, next));
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => return None,
+                }
+            }
+        }
     })
 }
 
-/// `POST /api/chat/cancel`：取消当前回合。
-async fn post_cancel(State(state): State<Shared>) -> axum::Json<Value> {
-    if let Some(cancel) = state.turn_cancel() {
-        cancel.cancel();
+/// `POST /api/chat/cancel`：只取消指定会话的任务（不误伤其他会话）。
+async fn post_cancel(
+    State(state): State<Shared>,
+    axum::Json(body): axum::Json<Value>,
+) -> axum::Json<Value> {
+    let conversation_id = body
+        .get("conversation_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| state.conversations.active_id());
+    if let Some(id) = &conversation_id {
+        state.conversations.abort_turn(id);
+        state.pending.deny_for_conversation(id);
     }
-    state.pending.deny_all();
     axum::Json(json!({"ok": true}))
 }
 
@@ -301,15 +382,30 @@ async fn post_approval(
     }
 }
 
-/// `POST /api/session/reset`：清空会话（不动 `memory/`）。
+/// `POST /api/session/reset`：旧单会话清空（兼容旧前端，作用于当前激活会话）。
 async fn post_reset(State(state): State<Shared>) -> axum::Json<Value> {
-    if let Some(cancel) = state.turn_cancel() {
-        cancel.cancel();
+    if let Some(id) = state.conversations.active_id() {
+        reset_conversation_state(&state, &id);
     }
-    state.pending.deny_all();
-    state.invalidate_turn();
-    let _ = state.save_session(crate::session::SessionFile::default());
     axum::Json(json!({"ok": true}))
+}
+
+/// 清空一条会话的活上下文与界面消息，并作废旧 scope token。
+fn reset_conversation_state(state: &Shared, id: &str) {
+    state.conversations.abort_turn(id);
+    state.pending.deny_for_conversation(id);
+    state.scope_registry.revoke_conversation(id);
+    if let Some(mut record) = state.conversations.get(id) {
+        record.context_id = None;
+        record.task_id = None;
+        record.messages.clear();
+        state.conversations.save_record(&record);
+    }
+    // 立刻给它一个新的空 scope（同 id，新 token）。
+    let snapshot = state.scope_registry.create_local_conversation(id);
+    state
+        .scope_registry
+        .clear_session_allowed(&snapshot.scope_id);
 }
 
 /// `PUT /api/policy/active`：切换当前策略集。
@@ -381,11 +477,34 @@ async fn put_policy_set(
     }
 }
 
-/// `POST /api/archive`：手动归档当前话题（把消息写进 `memory/`，然后清空会话并换新 contextId）。
-async fn post_archive(State(state): State<Shared>) -> Response {
-    let session = state.session_snapshot();
+/// `POST /api/archive`：手动归档一条会话的话题（把消息写进 `memory/` 后清空）。
+async fn post_archive(
+    State(state): State<Shared>,
+    axum::Json(body): axum::Json<Value>,
+) -> Response {
+    let id = body
+        .get("conversation_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| state.conversations.active_id());
+    let Some(id) = id else {
+        return (
+            StatusCode::NOT_FOUND,
+            axum::Json(json!({"error": "没有可用会话"})),
+        )
+            .into_response();
+    };
+    let Some(record) = state.conversations.get(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            axum::Json(json!({"error": format!("会话不存在：{id}")})),
+        )
+            .into_response();
+    };
     let mut transcript = String::new();
-    for message in &session.messages {
+    for message in &record.messages {
         let role = if message.role == "user" {
             "用户"
         } else {
@@ -408,22 +527,14 @@ async fn post_archive(State(state): State<Shared>) -> Response {
         )
             .into_response();
     }
-    // 写入前取消并作废旧回合，避免归档后旧回合晚到结果重新写回会话。
-    if let Some(cancel) = state.turn_cancel() {
-        cancel.cancel();
-    }
-    state.pending.deny_all();
-    state.invalidate_turn();
+    reset_conversation_state(&state, &id);
     let topic = format!("topic-{}", chrono_stamp());
     match state.memory.write(&topic, "归档的话题", &transcript) {
-        Ok(file) => {
-            let _ = state.save_session(crate::session::SessionFile::default());
-            (
-                StatusCode::OK,
-                axum::Json(json!({"ok": true, "file": file})),
-            )
-                .into_response()
-        }
+        Ok(file) => (
+            StatusCode::OK,
+            axum::Json(json!({"ok": true, "file": file})),
+        )
+            .into_response(),
         Err(error) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             axum::Json(json!({"error": error})),
@@ -441,16 +552,212 @@ fn chrono_stamp() -> String {
     format!("{seconds}")
 }
 
-/// `/api/mcp`：宿主聚合 MCP 端点，Bearer 校验后交给常驻的 `HostHandler` service。
+/// 一条会话的摘要 JSON（带未决审批数与 running）。
+fn conversation_json(
+    state: &HostState,
+    record: &crate::conversations::ConversationRecord,
+) -> Value {
+    let pending = state.pending.count_for_conversation(&record.id);
+    let running = state.conversations.is_running(&record.id);
+    let messages = state
+        .conversations
+        .assistant_snapshot(&record.id)
+        .map(|assistant| {
+            let mut all = record.messages.clone();
+            all.push(assistant);
+            all
+        })
+        .unwrap_or_else(|| record.messages.clone());
+    record.summary_json(pending, running, &messages)
+}
+
+/// `GET /api/conversations`：裸数组会话摘要列表。
+async fn list_conversations(State(state): State<Shared>) -> axum::Json<Value> {
+    let items: Vec<Value> = state
+        .conversations
+        .list()
+        .iter()
+        .map(|record| conversation_json(&state, record))
+        .collect();
+    axum::Json(Value::Array(items))
+}
+
+/// `POST /api/conversations`：新建我的会话（同时建它的 scope）。
+///
+/// 对话目标只能是本机卡（`local:<card_id>` 或裸卡 id）；远端对端卡不再作为
+/// 独立会话目标，请在本地会话里用 `delegate` 子代理工具调用。
+async fn create_conversation(
+    State(state): State<Shared>,
+    axum::Json(body): axum::Json<Value>,
+) -> Response {
+    let raw_ref = body
+        .get("agent_ref")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("local:iris");
+    if raw_ref.starts_with("peer:") {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({
+                "error": "remote_target_not_conversation",
+                "message": "远端智能体不在本机新建会话；请在本地会话里让模型用 delegate 工具调用"
+            })),
+        )
+            .into_response();
+    }
+    let agent_ref = if raw_ref.starts_with("local:") {
+        raw_ref.to_string()
+    } else {
+        format!("local:{raw_ref}")
+    };
+    let title = body.get("title").and_then(Value::as_str).unwrap_or("");
+    let record = state.conversations.create(&agent_ref, title);
+    state.scope_registry.create_local_conversation(&record.id);
+    axum::Json(conversation_json(&state, &record)).into_response()
+}
+
+/// `GET /api/conversations/{id}`：快照（含最新消息与未决审批卡）。
+async fn get_conversation(State(state): State<Shared>, Path(id): Path<String>) -> Response {
+    let Some(record) = state.conversations.get(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            axum::Json(json!({"error": format!("会话不存在：{id}")})),
+        )
+            .into_response();
+    };
+    let mut snapshot = conversation_json(&state, &record);
+    let messages = state
+        .conversations
+        .assistant_snapshot(&id)
+        .map(|assistant| {
+            let mut all = record.messages.clone();
+            all.push(assistant);
+            all
+        })
+        .unwrap_or_else(|| record.messages.clone());
+    snapshot["messages"] = serde_json::to_value(messages).unwrap_or_default();
+    axum::Json(snapshot).into_response()
+}
+
+/// `PATCH /api/conversations/{id}`：改标题。
+async fn patch_conversation(
+    State(state): State<Shared>,
+    Path(id): Path<String>,
+    axum::Json(body): axum::Json<Value>,
+) -> Response {
+    let title = body.get("title").and_then(Value::as_str).unwrap_or("");
+    match state.conversations.set_title(&id, title) {
+        Some(record) => axum::Json(conversation_json(&state, &record)).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            axum::Json(json!({"error": format!("会话不存在：{id}")})),
+        )
+            .into_response(),
+    }
+}
+
+/// `DELETE /api/conversations/{id}`：取消在跑任务并删记录（不动卡片）。
+async fn delete_conversation(State(state): State<Shared>, Path(id): Path<String>) -> Response {
+    if state.conversations.get(&id).is_none() {
+        return (
+            StatusCode::NOT_FOUND,
+            axum::Json(json!({"error": format!("会话不存在：{id}")})),
+        )
+            .into_response();
+    }
+    state.conversations.abort_turn(&id);
+    state.pending.deny_for_conversation(&id);
+    state.scope_registry.revoke_conversation(&id);
+    state.conversations.delete(&id);
+    axum::Json(json!({"ok": true})).into_response()
+}
+
+/// `POST /api/conversations/{id}/reset`：清空该会话活上下文，作废旧 scope token。
+async fn reset_conversation(State(state): State<Shared>, Path(id): Path<String>) -> Response {
+    if state.conversations.get(&id).is_none() {
+        return (
+            StatusCode::NOT_FOUND,
+            axum::Json(json!({"error": format!("会话不存在：{id}")})),
+        )
+            .into_response();
+    }
+    reset_conversation_state(&state, &id);
+    match state.scope_registry.lookup_conversation(&id) {
+        Some(snapshot) => {
+            axum::Json(json!({"ok": true, "scope_id": snapshot.scope_id})).into_response()
+        }
+        None => axum::Json(json!({"ok": true})).into_response(),
+    }
+}
+
+/// `GET /api/agents`：统一智能体目录（本地卡 + 已配对对端卡）。
+async fn get_agents(State(state): State<Shared>) -> axum::Json<Value> {
+    let mut agents: Vec<Value> = Vec::new();
+    if let Some(registry) = state.infer_registry.get() {
+        for spec in registry.list().await {
+            agents.push(json!({
+                "ref": format!("local:{}", spec.id),
+                "name": spec.name,
+                "description": spec.description,
+                "kind": "local",
+                "card_id": spec.id,
+                "shared": spec.shared,
+                "model": spec.model,
+                "online": true,
+            }));
+        }
+    }
+    if let Some(peer) = state.peer.get() {
+        let directory = state.peer_directory.get().cloned();
+        if let Some(directory) = directory {
+            let entries =
+                <crate::peer_a2a::PeerDirectory as infer::RemoteAgentDirectory>::list_remote(
+                    &*directory,
+                    "local:operator",
+                    None,
+                )
+                .await;
+            for entry in entries {
+                agents.push(json!({
+                    "ref": entry.agent_ref,
+                    "name": entry.name,
+                    "description": entry.description,
+                    "kind": "peer",
+                    "card_id": entry.agent_ref.rsplit('/').next().unwrap_or(""),
+                    "peer_id": entry.peer_id,
+                    "peer_name": entry.peer_id,
+                    "online": entry.online,
+                }));
+            }
+        }
+        let _ = peer;
+    }
+    axum::Json(json!({"agents": agents}))
+}
+
+/// `/api/mcp`：宿主聚合 MCP 端点。
+///
+/// Bearer 必须是合法 scope token（不是全局 host token）：权限按 scope 逐请求查，
+/// 同一 URL 下不同 token 互不串权限。
 async fn handle_mcp(State(state): State<Shared>, request: Request) -> Response {
-    let headers = request.headers();
-    let okay = headers
+    let token = request
+        .headers()
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
-        .map(|value| core::config::bearer_matches(Some(value), state.host_token.as_bytes()))
-        .unwrap_or(false);
-    if !okay {
-        let mut response = (StatusCode::UNAUTHORIZED, "需要 Bearer 凭据").into_response();
+        .map(|value| value.trim().to_string())
+        .and_then(|value| {
+            value
+                .strip_prefix("Bearer ")
+                .or_else(|| value.strip_prefix("bearer "))
+                .map(|rest| rest.trim().to_string())
+        });
+    let valid = token
+        .as_deref()
+        .and_then(|token| state.scope_registry.lookup_token(token))
+        .is_some();
+    if !valid {
+        let mut response = (StatusCode::UNAUTHORIZED, "需要有效 scope 凭据").into_response();
         response
             .headers_mut()
             .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
@@ -468,7 +775,6 @@ async fn handle_mcp(State(state): State<Shared>, request: Request) -> Response {
             ),
         )
     });
-    // 第一次请求时把 service 存进 `OnceLock`，后续请求共用同一个会话表。
     let _ = state.host_mcp.set(service.clone());
     let response = service.handle(request).await.into_response();
     if !response.status().is_success() {
