@@ -109,7 +109,7 @@ export function AgentSidebar({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="shrink-0 p-2.5">
+      <div className="rail-top shrink-0 p-2.5">
         <div
           aria-label="会话来源"
           onKeyDown={(event) => {
@@ -127,10 +127,10 @@ export function AgentSidebar({
             <Button
               aria-checked={mode === value}
               className={cn(
-                "h-6 flex-1 rounded-sm border px-2 py-0 text-xs font-normal leading-4",
+                "h-6 flex-1 rounded-[4px] border-transparent px-2 py-0 text-xs font-normal leading-4",
                 mode === value
                   ? "font-medium"
-                  : "border-transparent text-muted-foreground hover:text-foreground"
+                  : "text-muted-foreground hover:text-foreground"
               )}
               key={value}
               onClick={() => {
@@ -143,7 +143,7 @@ export function AgentSidebar({
               type="button"
               variant="ghost"
             >
-              {value === "local" ? <LaptopIcon className="size-3" /> : <NetworkIcon className="size-3" />}
+              {value === "local" ? <LaptopIcon className="size-3 shrink-0" /> : <NetworkIcon className="size-3 shrink-0" />}
               {label}
             </Button>
           ))}
@@ -153,10 +153,10 @@ export function AgentSidebar({
           groupAgents.length > 0 ? (
             <div
               aria-label="新会话智能体"
-              className="agent-list mt-3 flex max-h-[min(24dvh,152px)] flex-col gap-0.5 overflow-y-auto"
+              className="agent-list mt-3 flex max-h-[min(26dvh,168px)] flex-col gap-1 overflow-y-auto"
               role="group"
             >
-              <p className="mb-0.5 px-1.5 text-caption text-muted-foreground">选择智能体</p>
+              <p className="agent-list-label mb-1 px-2 text-caption leading-4 text-muted-foreground">选择智能体</p>
               {groupAgents.map((agent) => {
                 const selected = agent.ref === selectValue
                 const sub = agentSubLabel(agent)
@@ -164,8 +164,8 @@ export function AgentSidebar({
                   <Button
                     aria-pressed={selected}
                     className={cn(
-                      "h-8 w-full min-w-0 justify-start gap-1.5 rounded-sm px-1.5 py-0 text-left text-xs font-normal leading-5",
-                      !selected && "text-muted-foreground"
+                      "agent-option-btn h-[30px] w-full min-w-0 justify-start gap-2 rounded-[5px] px-2 py-0 text-left text-xs font-normal leading-4",
+                      selected ? "text-foreground" : "text-muted-foreground"
                     )}
                     key={agent.ref}
                     onClick={() => setDraftAgentRef(agent.ref)}
@@ -173,16 +173,16 @@ export function AgentSidebar({
                     type="button"
                     variant="ghost"
                   >
-                    <BotIcon className={cn("size-3.5 shrink-0", selected ? "text-accent-foreground" : "text-muted-foreground")} strokeWidth={1.6} />
-                    <span className="min-w-0 flex-1 truncate text-xs font-medium leading-5">{agent.name || agent.ref}</span>
-                    <span className="max-w-[38%] truncate text-caption text-muted-foreground">{sub}</span>
-                    {selected && <CheckIcon className="size-3 shrink-0 text-accent-foreground" strokeWidth={1.8} />}
+                    <BotIcon className="agent-option-icon size-3.5 shrink-0" strokeWidth={1.6} />
+                    <span className="agent-option-name min-w-0 flex-1 truncate text-xs font-medium leading-4">{agent.name || agent.ref}</span>
+                    <span className="agent-option-sub ml-auto max-w-[44%] shrink-0 truncate text-caption leading-4 text-muted-foreground">{sub}</span>
+                    {selected && <CheckIcon className="agent-option-check size-3 shrink-0" strokeWidth={1.8} />}
                   </Button>
                 )
               })}
             </div>
           ) : (
-            <div className="mt-2 flex h-9 items-center rounded-sm border border-dashed border-border/60 px-2 text-caption text-muted-foreground">
+            <div className="mt-2 flex h-[30px] items-center rounded-[5px] border border-dashed border-border/60 px-2 text-caption text-muted-foreground">
               暂无本机智能体
             </div>
           )
@@ -194,27 +194,27 @@ export function AgentSidebar({
 
         {mode === "local" && (
           <Button
-            className="mt-2 h-7 w-full gap-1.5 rounded-sm py-0 text-xs font-normal leading-4"
+            className="new-session-btn mt-2 h-[30px] w-full justify-start gap-2 rounded-[5px] px-2 py-0 text-xs font-medium leading-4"
             disabled={!selectValue}
             onClick={() => {
               if (selectValue) void onNewConversation(selectValue)
             }}
             title={selectValue ? `使用 ${describeAgent(agents, selectValue).name} 新建会话` : "暂无可新建的智能体"}
             type="button"
-            variant="default"
+            variant="outline"
           >
-            <PlusIcon className="size-3.5" strokeWidth={1.8} />
-            新建会话
+            <PlusIcon className="new-session-icon size-3.5 shrink-0" strokeWidth={1.8} />
+            <span className="leading-4">新建会话</span>
           </Button>
         )}
       </div>
 
-      <div className="flex min-h-0 flex-1 flex-col mt-1">
-        <div className="flex h-7 shrink-0 items-center justify-between px-3 text-caption text-muted-foreground">
-          <span>{mode === "remote" ? "远程会话" : "我的会话"}</span>
-          <span className="font-mono text-caption tabular-nums">{visibleConversations.length}</span>
+      <div className="rail-conversations mt-1 flex min-h-0 flex-1 flex-col">
+        <div className="flex h-7 shrink-0 items-center justify-between px-2.5 text-caption leading-4 text-muted-foreground">
+          <span className="px-2">{mode === "remote" ? "远程会话" : "我的会话"}</span>
+          <span className="px-2 font-mono tabular-nums">{visibleConversations.length}</span>
         </div>
-        <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-3">
+        <div className="min-h-0 flex-1 overflow-y-auto px-2.5 pb-2.5">
           {visibleConversations.length === 0 && (
             <p className="px-2 py-4 text-center text-caption text-muted-foreground">
               {mode === "remote" ? "暂无远程会话" : "暂无会话，点上方「新建」开始"}
@@ -229,13 +229,13 @@ export function AgentSidebar({
               return (
                 <div
                   className={cn(
-                    "conv-row group relative flex min-h-7 min-w-0 items-center rounded-sm border border-transparent transition-[background-color,border-color,box-shadow]",
-                    active ? "conv-current" : "hover:bg-foreground/5"
+                    "conv-row group relative flex min-h-[30px] min-w-0 items-center rounded-[5px] border border-transparent transition-[background-color,box-shadow]",
+                    active && "conv-current"
                   )}
                   key={conversation.id}
                 >
                   {confirming ? (
-                    <div className="flex w-full items-center justify-between gap-1 px-2">
+                    <div className="flex min-h-[30px] w-full items-center justify-between gap-1 px-2">
                       <span className="truncate text-caption text-destructive">确认删除？</span>
                       <div className="flex shrink-0 items-center gap-0.5">
                         <Button
@@ -271,7 +271,7 @@ export function AgentSidebar({
                           conversation.peer_name,
                           pending ? `${pending} 条待审批` : running ? "运行中" : null,
                         ].filter(Boolean).join("，")}
-                        className="h-auto min-h-7 min-w-0 flex-1 justify-start gap-2 rounded-sm px-2 py-1.5 text-left text-xs font-normal hover:bg-transparent"
+                        className="conv-row-main h-auto min-h-[30px] min-w-0 flex-1 justify-start gap-2 rounded-[5px] px-2 py-1 text-left text-xs font-normal hover:bg-transparent"
                         onClick={() => {
                           setConfirmDeleteId(null)
                           void onSelectConversation(conversation.id)
@@ -284,23 +284,23 @@ export function AgentSidebar({
                         type="button"
                         variant="ghost"
                       >
-                        <span className="flex size-4 shrink-0 items-center justify-center">
+                        <span className="conv-row-icon flex size-3.5 shrink-0 items-center justify-center">
                           {pending || running ? (
                             <span className={cn("size-2 rounded-full", pending ? "bg-[#c28b45]" : "bg-[#4f9478]")}
                               title={pending ? `${pending} 条待审批` : "运行中"} />
-                          ) : <ChatIcon className="size-4 text-muted-foreground" />}
+                          ) : <ChatIcon className="size-3.5 text-muted-foreground" />}
                         </span>
                         <span className="min-w-0 flex-1">
-                          <span className={cn("block truncate leading-5", active && "font-medium")}>{conversation.title || "未命名会话"}</span>
+                          <span className={cn("block truncate leading-4", active && "font-medium")}>{conversation.title || "未命名会话"}</span>
                           {conversation.origin === "peer" && (
-                            <span className="block truncate text-caption text-muted-foreground">{conversation.peer_name || "其他设备"}</span>
+                            <span className="block truncate text-caption leading-4 text-muted-foreground">{conversation.peer_name || "其他设备"}</span>
                           )}
                         </span>
-                        <span className="conv-row-meta text-caption text-muted-foreground tabular-nums">{formatUpdatedAt(conversation.updated_at)}</span>
+                        <span className="conv-row-meta ml-auto shrink-0 text-right text-caption text-muted-foreground tabular-nums">{formatUpdatedAt(conversation.updated_at)}</span>
                       </Button>
                       <Button
                         aria-label={`删除会话 ${conversation.title || "未命名会话"}`}
-                        className="conv-row-trash absolute top-1/2 right-1 size-6 -translate-y-1/2 p-0 text-muted-foreground opacity-0 transition-opacity hover:text-destructive"
+                        className="conv-row-trash absolute top-1/2 right-[5px] size-5 p-0 text-muted-foreground opacity-0 hover:text-destructive"
                         onClick={() => setConfirmDeleteId(conversation.id)}
                         title="删除会话记录"
                         type="button"

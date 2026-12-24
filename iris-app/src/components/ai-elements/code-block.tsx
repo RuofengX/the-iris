@@ -60,15 +60,15 @@ const addKeysToTokens = (lines: ThemedToken[][]): KeyedLine[] =>
 // Token rendering component
 const TokenSpan = ({ token }: { token: ThemedToken }) => (
   <span
-    className="dark:!bg-[var(--shiki-dark-bg)] dark:!text-[var(--shiki-dark)]"
+    className="dark:!text-[var(--shiki-dark)]"
     style={
       {
-        backgroundColor: token.bgColor,
         color: token.color,
         fontStyle: isItalic(token.fontStyle) ? "italic" : undefined,
         fontWeight: isBold(token.fontStyle) ? "bold" : undefined,
         textDecoration: isUnderline(token.fontStyle) ? "underline" : undefined,
         ...token.htmlStyle,
+        backgroundColor: "transparent",
       } as CSSProperties
     }
   >
@@ -82,8 +82,9 @@ const LINE_NUMBER_CLASSES = cn(
   "before:content-[counter(line)]",
   "before:inline-block",
   "before:[counter-increment:line]",
-  "before:w-8",
-  "before:mr-4",
+  "before:w-[18px]",
+  "before:mr-3",
+  "before:text-[11px]",
   "before:text-right",
   "before:text-muted-foreground/50",
   "before:font-mono",
@@ -255,14 +256,6 @@ const CodeBlockBody = memo(
     showLineNumbers: boolean;
     className?: string;
   }) => {
-    const preStyle = useMemo(
-      () => ({
-        backgroundColor: tokenized.bg,
-        color: tokenized.fg,
-      }),
-      [tokenized.bg, tokenized.fg]
-    );
-
     const keyedLines = useMemo(
       () => addKeysToTokens(tokenized.tokens),
       [tokenized.tokens]
@@ -271,14 +264,14 @@ const CodeBlockBody = memo(
     return (
       <pre
         className={cn(
-          "dark:!bg-[var(--shiki-dark-bg)] dark:!text-[var(--shiki-dark)] m-0 p-4 text-sm",
+          "m-0 bg-transparent p-2.5 font-mono text-xs leading-[1.65]",
           className
         )}
-        style={preStyle}
+        style={{ backgroundColor: "transparent" }}
       >
         <code
           className={cn(
-            "font-mono text-sm",
+            "font-mono text-xs leading-[1.65]",
             showLineNumbers && "[counter-increment:line_0] [counter-reset:line]"
           )}
         >
@@ -309,7 +302,7 @@ export const CodeBlockContainer = ({
 }: HTMLAttributes<HTMLDivElement> & { language: string }) => (
   <div
     className={cn(
-      "group relative w-full overflow-hidden rounded-md border border-border/60 bg-background text-foreground",
+      "group relative w-full min-w-0 max-w-full overflow-hidden rounded-[6px] border border-border bg-card text-foreground",
       className
     )}
     data-language={language}
@@ -329,7 +322,7 @@ export const CodeBlockHeader = ({
 }: HTMLAttributes<HTMLDivElement>) => (
   <div
     className={cn(
-      "flex items-center justify-between border-b border-border/60 bg-muted/50 px-3 py-2 text-muted-foreground text-xs",
+      "flex h-7 items-center justify-between border-b border-border bg-transparent px-2.5 text-[11px] text-muted-foreground",
       className
     )}
     {...props}
@@ -364,7 +357,7 @@ export const CodeBlockActions = ({
   ...props
 }: HTMLAttributes<HTMLDivElement>) => (
   <div
-    className={cn("-my-1 -mr-1 flex items-center gap-2", className)}
+    className={cn("flex items-center gap-0.5", className)}
     {...props}
   >
     {children}
@@ -419,7 +412,7 @@ export const CodeBlockContent = ({
   const tokenized = asyncTokens ?? syncTokens;
 
   return (
-    <div className="relative overflow-auto">
+    <div className="relative min-w-0 max-w-full overflow-auto">
       <CodeBlockBody showLineNumbers={showLineNumbers} tokenized={tokenized} />
     </div>
   );
@@ -499,9 +492,12 @@ export const CodeBlockCopyButton = ({
 
   return (
     <Button
-      className={cn("shrink-0", className)}
+      className={cn(
+        "shrink-0 rounded-[4px] text-muted-foreground hover:bg-muted hover:text-foreground",
+        className
+      )}
       onClick={copyToClipboard}
-      size="icon"
+      size="icon-xs"
       variant="ghost"
       {...props}
     >

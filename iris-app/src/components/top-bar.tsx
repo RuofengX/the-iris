@@ -94,7 +94,7 @@ function IconAction({ label, onClick, active, children }: IconActionProps) {
           aria-label={label}
           aria-pressed={active}
           className={cn(
-            "size-6 p-0 text-muted-foreground hover:bg-muted hover:text-foreground [&_svg:not([class*='size-'])]:size-3.5",
+            "top-icon-btn size-[26px] p-0 text-muted-foreground hover:bg-muted hover:text-foreground",
             active && "top-icon-active"
           )}
           onClick={onClick}
@@ -162,22 +162,22 @@ export function TopBar({
       <div
         className={cn("flex h-full w-full items-center justify-between gap-2 px-4", macLeftPadding && "!pl-[76px]")}
       >
-      <div className="flex min-w-0 items-center gap-2">
-        <span className="wordmark flex shrink-0 items-center gap-2 text-foreground"><IrisMark className="size-5 text-foreground" />智瞳</span>
+      <div className="topbar-left flex min-w-0 items-center gap-2">
+        <span className="wordmark flex shrink-0 items-center gap-2 text-foreground"><IrisMark className="size-[18px] shrink-0 text-foreground" />智瞳</span>
         <span
-          className="flex h-action shrink-0 items-center gap-1.5 text-caption leading-none text-muted-foreground"
+          className="topbar-status flex h-6 shrink-0 items-center gap-1.5 text-caption leading-4 text-muted-foreground"
           aria-label={status.label}
           title={status.title ?? status.label}
         >
           <span className={cn("status-light size-1.5 shrink-0 rounded-full", status.dot)} />
-          <span className="hidden leading-none min-[900px]:inline">{status.label}</span>
+          <span className="topbar-status-label hidden leading-4 min-[900px]:inline-flex min-[900px]:items-center">{status.label}</span>
         </span>
-        {agentSlot && <span aria-hidden="true" className="mx-1 h-5 w-px shrink-0 bg-border" />}
-        {agentSlot}
+        {agentSlot && <span aria-hidden="true" className="topbar-divider mx-1.5 h-3.5 w-px shrink-0 bg-border" />}
+        {agentSlot && <span className="topbar-agent-slot flex min-w-0 items-center">{agentSlot}</span>}
       </div>
 
-      <div className="flex shrink-0 items-center gap-1.5">
-        <div className="flex items-center gap-1">
+      <div className="topbar-right flex shrink-0 items-center gap-1.5">
+        <div className="topbar-icon-group flex items-center gap-1">
           {approvalSlot}
           {onOpenPeers && (
             <IconAction
@@ -213,8 +213,8 @@ export function TopBar({
           </IconAction>
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
-              <Button aria-label="会话操作" size="icon-sm" className="size-6 p-0 text-muted-foreground hover:text-foreground" variant="ghost">
-                <MoreIcon className="size-4" />
+              <Button aria-label="会话操作" size="icon-sm" className="top-icon-btn size-[26px] p-0 text-muted-foreground hover:bg-muted hover:text-foreground" variant="ghost">
+                <MoreIcon className="size-[15px]" />
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="w-44 p-1">
@@ -229,7 +229,7 @@ export function TopBar({
         </div>
 
         {customControls && (
-          <div className="ml-1 flex items-center gap-0.5 border-l border-border/60 pl-1.5">
+          <div className="topbar-window-controls ml-1 flex items-center gap-0.5 border-l border-border/60 pl-1.5">
             <WindowButton label="最小化" onClick={minimizeWindow}>
               <WindowMinIcon className="size-3" />
             </WindowButton>
@@ -263,7 +263,7 @@ function WindowButton({
     <Button
       aria-label={label}
       className={cn(
-        "size-6 p-0 text-muted-foreground hover:bg-muted hover:text-foreground [&_svg:not([class*='size-'])]:size-3.5",
+        "top-window-btn size-6 p-0 text-muted-foreground hover:bg-muted hover:text-foreground",
         danger && "hover:border-transparent hover:bg-destructive/10 hover:text-destructive"
       )}
       onClick={onClick}

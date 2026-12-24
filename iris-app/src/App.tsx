@@ -741,11 +741,11 @@ export default function App() {
         <TopBar
           loadFailed={loadFailed}
           agentSlot={
-            <div className="agent-slot flex min-w-0 items-center gap-1">
+            <div className="agent-slot flex min-w-0 items-center gap-1.5">
               <Button
                 aria-expanded={sidebarOpen}
                 aria-label={sidebarOpen ? "收起侧边栏" : "展开侧边栏"}
-                className="size-action shrink-0 p-0 text-muted-foreground hover:text-foreground"
+                className="size-action shrink-0 rounded-md p-0 text-muted-foreground hover:text-foreground"
                 onClick={toggleSidebar}
                 size="icon-sm"
                 title={sidebarOpen ? "收起侧边栏 (Ctrl+B)" : "展开侧边栏 (Ctrl+B)"}
@@ -755,7 +755,7 @@ export default function App() {
                 <PanelLeft className="size-4" strokeWidth={1.6} />
               </Button>
               <Button
-                className="h-action min-w-0 max-w-[190px] shrink gap-1.5 rounded-sm px-2 text-xs font-medium text-foreground hover:bg-muted/70"
+                className="!h-7 min-w-0 max-w-[210px] shrink gap-2 rounded-md px-2 text-xs font-medium text-foreground hover:bg-muted/70"
                 aria-expanded={sidebarOpen}
                 onClick={toggleSidebar}
                 title={`当前智能体：${currentAgentLabel.name}`}
@@ -763,7 +763,7 @@ export default function App() {
                 variant="ghost"
               >
                 <span className="truncate leading-none">{currentAgentLabel.name}</span>
-                <Badge className="h-5 shrink-0 rounded-[4px] px-1.5 text-caption leading-none" variant="outline">
+                <Badge className="h-[18px] shrink-0 rounded-[4px] border-border/50 bg-muted/60 px-1.5 text-[10px] font-normal leading-none text-muted-foreground" variant="outline">
                   {currentAgentLabel.badge}
                 </Badge>
               </Button>

@@ -46,26 +46,26 @@ export function Composer({ model, streaming, empty, onConfigure, onSuggestion, o
           <PromptInputBody>
             <PromptInputTextarea
               rows={1}
-              className="min-h-8 max-h-36 resize-none overflow-x-hidden px-3 pt-2 pb-1 text-reading leading-5"
+              className="composer-textarea min-h-10 max-h-36 resize-none overflow-x-hidden px-2.5 py-2.5 text-reading leading-5"
               aria-label="输入消息"
               disabled={streaming}
               placeholder={placeholder ?? "输入消息或描述任务…"}
             />
           </PromptInputBody>
-          <PromptInputFooter className="px-2 pt-0.5 pb-2">
+          <PromptInputFooter className="composer-footer px-2.5 pt-0 pb-2.5">
             <PromptInputTools>
-              <Button onClick={onConfigure} variant="ghost" size="sm" type="button" title="模型配置" className="h-6 min-w-0 shrink rounded-sm px-1.5 text-caption font-normal text-muted-foreground hover:text-foreground">
-                <BotIcon className="size-3 text-primary" />
-                <span className="truncate">{model || "配置模型"}</span>
-                <ChevronDownIcon className="size-3 text-muted-foreground/60" />
+              <Button onClick={onConfigure} variant="ghost" size="sm" type="button" title="模型配置" className="composer-model-btn h-6 min-w-0 shrink rounded-sm px-1.5 text-caption font-normal text-muted-foreground hover:text-foreground">
+                <BotIcon className="size-3.5 shrink-0 text-primary" />
+                <span className="truncate leading-4">{model || "配置模型"}</span>
+                <ChevronDownIcon className="size-3 shrink-0 text-muted-foreground/60" />
               </Button>
               {streaming && <span className="flex shrink-0 items-center gap-1 text-caption"><Spinner className="size-3" />正在回复</span>}
             </PromptInputTools>
-            <span className="composer-hint ml-auto mr-2.5 text-caption text-muted-foreground">Shift + Enter 换行</span>
+            <span className="composer-hint ml-auto text-caption leading-4 text-muted-foreground">Shift + Enter 换行</span>
             <PromptInputSubmit
               aria-label={streaming ? "停止回复" : "发送消息"}
               title={streaming ? "停止回复" : "发送消息 (Enter)"}
-              className="size-6 rounded-sm p-0"
+              className="composer-send-btn size-6 shrink-0 rounded-sm p-0"
               size="icon-sm"
               variant={streaming ? "destructive" : "default"}
               onStop={streaming ? onStop : undefined}

@@ -1,0 +1,693 @@
+/* 对话流 Markdown 排版打磨：统一列表、行内代码、代码块、表格与段落节奏。
+   选择器优先锚定 Streamdown 2.8 的 data-streamdown 属性与 .iris-conversation 作用域，
+   不依赖 Tailwind 任意值类，对亮色 / 暗色与 lumen 皮肤同时生效。 */
+
+/* ---------- 0. 横向尺寸约束：长代码只在 code-block-body 内部滚动 ---------- */
+
+.iris-conversation .app-column-inner,
+.iris-conversation .is-assistant,
+.iris-conversation .is-assistant > div,
+.iris-conversation .iris-markdown,
+.iris-conversation .iris-markdown > div,
+.iris-conversation [data-streamdown="table-wrapper"],
+.iris-conversation [data-streamdown="code-block"],
+.iris-conversation [data-streamdown="code-block-body"] {
+  min-width: 0;
+}
+
+.iris-conversation .is-assistant {
+  max-width: 100% !important;
+}
+
+.iris-conversation .iris-markdown {
+  line-height: 1.65;
+}
+
+/* ---------- 1. 段落与标题节奏（收敛 space-y-4，首末元素不留外边距） ---------- */
+
+/* Streamdown 根容器的 space-y-4 会给直接子级加 16px margin-bottom，
+   代码块外还包了一层无类名 div，叠加 my-* 后间距散乱；统一收回由内部元素自己控制。 */
+.iris-conversation .iris-markdown.space-y-4 > :not(:last-child) {
+  margin-bottom: 0 !important;
+  margin-block-end: 0 !important;
+}
+
+.iris-conversation .iris-markdown p {
+  margin-block: 8px !important;
+  line-height: 1.65;
+}
+
+.iris-conversation .iris-markdown p:first-child {
+  margin-top: 0 !important;
+}
+
+.iris-conversation .iris-markdown p:last-child {
+  margin-bottom: 0 !important;
+}
+
+.iris-conversation .iris-markdown > :first-child,
+.iris-conversation .iris-markdown > :first-child > [data-streamdown="code-block"],
+.iris-conversation .iris-markdown > :first-child > [data-streamdown="table-wrapper"] {
+  margin-top: 0 !important;
+}
+
+.iris-conversation .iris-markdown > :last-child,
+.iris-conversation .iris-markdown > :last-child > [data-streamdown="code-block"],
+.iris-conversation .iris-markdown > :last-child > [data-streamdown="table-wrapper"] {
+  margin-bottom: 0 !important;
+}
+
+.iris-conversation [data-streamdown^="heading-"] {
+  margin: 12px 0 5px !important;
+  font-weight: 600 !important;
+  color: var(--foreground) !important;
+  line-height: 1.5 !important;
+  letter-spacing: -0.01em;
+}
+
+.iris-conversation [data-streamdown="heading-1"] {
+  font-size: 16px !important;
+  line-height: 1.45 !important;
+  margin-top: 14px !important;
+}
+
+.iris-conversation [data-streamdown="heading-2"] {
+  font-size: 15px !important;
+  line-height: 1.45 !important;
+  margin-top: 13px !important;
+}
+
+.iris-conversation [data-streamdown="heading-3"] {
+  font-size: 14px !important;
+  line-height: 1.5 !important;
+}
+
+.iris-conversation [data-streamdown="heading-4"],
+.iris-conversation [data-streamdown="heading-5"],
+.iris-conversation [data-streamdown="heading-6"] {
+  font-size: 13px !important;
+  line-height: 1.5 !important;
+}
+
+.iris-conversation [data-streamdown^="heading-"]:first-child {
+  margin-top: 0 !important;
+}
+
+.iris-conversation [data-streamdown^="heading-"]:last-child {
+  margin-bottom: 0 !important;
+}
+
+.iris-conversation [data-streamdown="superscript"],
+.iris-conversation [data-streamdown="subscript"] {
+  font-size: 0.75em !important;
+  line-height: 0 !important;
+}
+
+/* ---------- 2. 列表：外侧实心圆点 / 数字编号，消除 list-inside 与双重缩进 ---------- */
+
+.iris-conversation [data-streamdown="unordered-list"],
+.iris-conversation [data-streamdown="ordered-list"] {
+  list-style-position: outside !important;
+  padding-top: 0 !important;
+  padding-bottom: 0 !important;
+  padding-inline-start: 1.3rem !important;
+  padding-left: 1.3rem !important;
+  margin-block: 8px !important;
+  margin-inline: 0 !important;
+  line-height: 1.65 !important;
+}
+
+.iris-conversation [data-streamdown="unordered-list"] {
+  list-style-type: disc !important;
+}
+
+.iris-conversation [data-streamdown="ordered-list"] {
+  list-style-type: decimal !important;
+}
+
+/* 嵌套列表收紧与上一行的距离 */
+.iris-conversation [data-streamdown="list-item"] > [data-streamdown="unordered-list"],
+.iris-conversation [data-streamdown="list-item"] > [data-streamdown="ordered-list"] {
+  margin-block: 4px 0 !important;
+}
+
+.iris-conversation [data-streamdown="list-item"] {
+  padding-top: 3px !important;
+  padding-bottom: 3px !important;
+  padding-inline-start: 0 !important;
+  padding-left: 0 !important;
+  margin: 0 !important;
+  line-height: 1.65 !important;
+}
+
+.iris-conversation [data-streamdown="list-item"] > p {
+  margin: 0 !important;
+}
+
+/* 强制 marker 可见：覆盖 Streamdown 动画样式中从 transparent 渐变的 sd-markerIn */
+.iris-conversation [data-streamdown="list-item"]::marker {
+  color: var(--muted-foreground) !important;
+  opacity: 1 !important;
+  animation: none !important;
+  font-weight: 400 !important;
+}
+
+.iris-conversation [data-streamdown="unordered-list"] > [data-streamdown="list-item"]::marker {
+  font-size: 0.85em !important;
+  color: var(--muted-foreground) !important;
+}
+
+/* ---------- 3. 行内代码：缩小字号与内边距，不撑高正文行盒 ---------- */
+
+.iris-conversation [data-streamdown="inline-code"] {
+  display: inline !important;
+  margin: 0 !important;
+  padding: 1px 5px !important;
+  font-family: var(--font-mono) !important;
+  font-size: 0.86em !important;
+  line-height: 1.4 !important;
+  vertical-align: baseline !important;
+  border-radius: 4px !important;
+  background-color: color-mix(in srgb, var(--muted-foreground) 10%, transparent) !important;
+  border: 1px solid color-mix(in srgb, var(--muted-foreground) 14%, transparent) !important;
+  box-shadow: none !important;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+  color: inherit !important;
+}
+
+.dark .iris-conversation [data-streamdown="inline-code"] {
+  background-color: rgba(148, 163, 184, 0.12) !important;
+  border-color: rgba(148, 163, 184, 0.14) !important;
+}
+
+/* ---------- 4. 代码块：单层外框 + 28px 头部 + 22px 内嵌按钮组 + 可横向滚动主体 ---------- */
+
+.iris-conversation [data-streamdown="code-block"] {
+  position: relative;
+  display: flex !important;
+  flex-direction: column !important;
+  width: 100% !important;
+  max-width: 100% !important;
+  min-width: 0 !important;
+  box-sizing: border-box !important;
+  margin-block: 10px !important;
+  margin-inline: 0 !important;
+  padding: 0 !important;
+  gap: 0 !important;
+  border: 1px solid var(--border) !important;
+  border-radius: 6px !important;
+  background: var(--ln-card-bg, var(--card, var(--background))) !important;
+  box-shadow: none !important;
+  overflow: hidden !important;
+  color: var(--foreground) !important;
+}
+
+.iris-conversation [data-streamdown="code-block-header"] {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: flex-start !important;
+  flex: 0 0 auto !important;
+  gap: 0 !important;
+  height: 28px !important;
+  min-height: 28px !important;
+  max-height: 28px !important;
+  box-sizing: border-box !important;
+  /* 右侧预留 60px 给按钮组（46px 按钮宽 + 6px 右距 + 8px 安全间距），语言名永不重叠 */
+  padding: 0 60px 0 10px !important;
+  font-size: 11px !important;
+  line-height: 1.4 !important;
+  font-weight: 500 !important;
+  color: var(--muted-foreground) !important;
+  background: color-mix(in srgb, var(--muted) 32%, transparent) !important;
+  border: 0 !important;
+  border-bottom: 1px solid var(--border) !important;
+  border-radius: 0 !important;
+  opacity: 1 !important;
+}
+
+.iris-conversation [data-streamdown="code-block-header"] > span {
+  min-width: 0;
+  margin: 0 !important;
+  padding: 0 !important;
+  font-family: var(--font-mono) !important;
+  font-size: 11px !important;
+  line-height: 1.4 !important;
+  font-weight: 500 !important;
+  color: var(--muted-foreground) !important;
+  letter-spacing: 0.02em !important;
+  opacity: 1 !important;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Streamdown 真实 DOM：absolute top-2 right-2 在 actions 的父级 div 上（无 data-streamdown 属性），
+   必须同时定位父级，按钮组才会落在 28px header 的正中央。 */
+.iris-conversation [data-streamdown="code-block"] > div:has(> [data-streamdown="code-block-actions"]) {
+  position: absolute !important;
+  top: 0 !important;
+  right: 6px !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: flex-end !important;
+  height: 28px !important;
+  min-height: 0 !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  gap: 0 !important;
+  border: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  z-index: 2 !important;
+  pointer-events: none !important;
+}
+
+/* 内层 actions 本身 position: static，保持静态流避免二次偏移；top/right 仅作兜底声明 */
+.iris-conversation [data-streamdown="code-block-actions"] {
+  position: static !important;
+  top: 3px !important;
+  right: 6px !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: flex-end !important;
+  gap: 2px !important;
+  height: 22px !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: none !important;
+  border-radius: 4px !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  pointer-events: auto !important;
+  opacity: 1 !important;
+}
+
+.iris-conversation [data-streamdown="code-block-actions"] button,
+.iris-conversation [data-streamdown="code-block-download-button"],
+.iris-conversation [data-streamdown="code-block-copy-button"] {
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  width: 22px !important;
+  height: 22px !important;
+  min-width: 22px !important;
+  min-height: 22px !important;
+  max-width: 22px !important;
+  max-height: 22px !important;
+  box-sizing: border-box !important;
+  margin: 0 !important;
+  padding: 3px !important;
+  border: 0 !important;
+  border-radius: 4px !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  color: var(--muted-foreground) !important;
+  cursor: pointer !important;
+  opacity: 1 !important;
+}
+
+.iris-conversation [data-streamdown="code-block-actions"] button:hover,
+.iris-conversation [data-streamdown="code-block-download-button"]:hover,
+.iris-conversation [data-streamdown="code-block-copy-button"]:hover {
+  background: var(--muted) !important;
+  color: var(--foreground) !important;
+}
+
+.iris-conversation [data-streamdown="code-block-actions"] button:active,
+.iris-conversation [data-streamdown="code-block-download-button"]:active,
+.iris-conversation [data-streamdown="code-block-copy-button"]:active {
+  transform: none !important;
+}
+
+.iris-conversation [data-streamdown="code-block-actions"] button:focus-visible,
+.iris-conversation [data-streamdown="code-block-download-button"]:focus-visible,
+.iris-conversation [data-streamdown="code-block-copy-button"]:focus-visible {
+  outline: 1.5px solid var(--ring) !important;
+  outline-offset: -1px !important;
+}
+
+.iris-conversation [data-streamdown="code-block-actions"] button svg,
+.iris-conversation [data-streamdown="code-block-download-button"] svg,
+.iris-conversation [data-streamdown="code-block-copy-button"] svg {
+  width: 14px !important;
+  height: 14px !important;
+  margin: 0 !important;
+  color: inherit !important;
+  flex-shrink: 0;
+}
+
+.iris-conversation [data-streamdown="code-block-body"] {
+  width: 100% !important;
+  max-width: 100% !important;
+  min-width: 0 !important;
+  box-sizing: border-box !important;
+  margin: 0 !important;
+  padding: 8px 12px !important;
+  border: none !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  font-family: var(--font-mono) !important;
+  font-size: 12px !important;
+  line-height: 1.65 !important;
+  overflow-x: auto !important;
+  overflow-y: auto !important;
+  color: var(--foreground) !important;
+  tab-size: 2;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--muted-foreground) 28%, transparent) transparent;
+}
+
+.iris-conversation [data-streamdown="code-block-body"]::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.iris-conversation [data-streamdown="code-block-body"]::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.iris-conversation [data-streamdown="code-block-body"]::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--muted-foreground) 24%, transparent);
+  border-radius: 3px;
+}
+
+.iris-conversation [data-streamdown="code-block-body"]::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--muted-foreground) 42%, transparent);
+}
+
+.iris-conversation [data-streamdown="code-block-body"] pre {
+  display: block !important;
+  width: max-content !important;
+  min-width: 100% !important;
+  max-width: none !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  font-family: var(--font-mono) !important;
+  font-size: 12px !important;
+  line-height: 1.65 !important;
+  white-space: pre !important;
+  overflow: visible !important;
+  overflow-wrap: normal !important;
+  word-break: normal !important;
+  tab-size: 2;
+  box-shadow: none !important;
+}
+
+.iris-conversation [data-streamdown="code-block-body"] code {
+  display: block !important;
+  width: max-content !important;
+  min-width: 100% !important;
+  max-width: none !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  background: transparent !important;
+  font-family: var(--font-mono) !important;
+  font-size: 12px !important;
+  line-height: 1.65 !important;
+  white-space: pre !important;
+  overflow-wrap: normal !important;
+  word-break: normal !important;
+  box-shadow: none !important;
+}
+
+/* 只改字号、行高与背景，不碰 color / font-style / font-weight，保留 shiki 语法高亮 */
+.iris-conversation [data-streamdown="code-block-body"] code span {
+  font-size: inherit !important;
+  line-height: inherit !important;
+  background-color: transparent !important;
+}
+
+.iris-conversation [data-streamdown="code-block-body"] pre code > span {
+  display: block !important;
+  white-space: pre !important;
+}
+
+/* 行号伪元素：只改盒尺寸与外观，不覆盖 content / counter-increment，兼容 lineNumbers=false。
+   只命中直接子行容器 code > span，不会误伤内层 token span。 */
+.iris-conversation [data-streamdown="code-block-body"] pre code > span::before {
+  display: inline-block !important;
+  width: 18px !important;
+  min-width: 18px !important;
+  max-width: 18px !important;
+  margin: 0 !important;
+  margin-right: 12px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  background: transparent !important;
+  font-family: var(--font-mono) !important;
+  font-size: 11px !important;
+  font-weight: 400 !important;
+  font-style: normal !important;
+  line-height: inherit !important;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted-foreground) !important;
+  opacity: 0.55 !important;
+  text-align: right !important;
+  vertical-align: baseline !important;
+  user-select: none !important;
+}
+
+/* text / 纯文本围栏常自带 1. 编号，隐藏伪元素行号防双重编号 */
+.iris-conversation [data-streamdown="code-block"][data-language="text"] [data-streamdown="code-block-body"] code > span::before,
+.iris-conversation [data-streamdown="code-block"][data-language="plaintext"] [data-streamdown="code-block-body"] code > span::before,
+.iris-conversation [data-streamdown="code-block"][data-language="txt"] [data-streamdown="code-block-body"] code > span::before {
+  content: none !important;
+}
+
+/* 无高亮插件或降级渲染的原始代码块同样保持单层干净外框与横向滚动 */
+.iris-conversation [data-streamdown="raw-code-block"] {
+  width: 100% !important;
+  max-width: 100% !important;
+  box-sizing: border-box !important;
+  margin-block: 10px !important;
+  margin-inline: 0 !important;
+  padding: 8px 12px !important;
+  border: 1px solid var(--border) !important;
+  border-radius: 6px !important;
+  background: var(--ln-card-bg, var(--card, var(--background))) !important;
+  font-family: var(--font-mono) !important;
+  font-size: 12px !important;
+  line-height: 1.65 !important;
+  white-space: pre !important;
+  overflow-x: auto !important;
+  box-shadow: none !important;
+}
+
+/* ---------- 5. 引用、链接、分割线 ---------- */
+
+.iris-conversation [data-streamdown="blockquote"] {
+  margin-block: 10px !important;
+  margin-inline: 0 !important;
+  padding: 2px 0 2px 10px !important;
+  border-top: 0 !important;
+  border-right: 0 !important;
+  border-bottom: 0 !important;
+  border-left: 2px solid color-mix(in srgb, var(--muted-foreground) 32%, transparent) !important;
+  border-inline-start: 2px solid color-mix(in srgb, var(--muted-foreground) 32%, transparent) !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  font-size: inherit !important;
+  line-height: 1.65 !important;
+  font-style: normal !important;
+  color: var(--muted-foreground) !important;
+}
+
+.iris-conversation [data-streamdown="blockquote"] p {
+  margin-block: 4px !important;
+}
+
+.iris-conversation [data-streamdown="blockquote"] p:first-child {
+  margin-top: 0 !important;
+}
+
+.iris-conversation [data-streamdown="blockquote"] p:last-child {
+  margin-bottom: 0 !important;
+}
+
+/* Streamdown 默认开启 linkSafety 时链接渲染为 button[data-streamdown="link"]，两种标签一起覆盖 */
+.iris-conversation [data-streamdown="link"] {
+  display: inline !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  border-radius: 2px !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  font-family: inherit !important;
+  font-size: inherit !important;
+  line-height: inherit !important;
+  font-weight: 500 !important;
+  color: var(--primary) !important;
+  text-decoration: underline !important;
+  text-decoration-color: color-mix(in srgb, var(--primary) 45%, transparent) !important;
+  text-decoration-thickness: 1px !important;
+  text-underline-offset: 3px !important;
+  vertical-align: baseline !important;
+  overflow-wrap: anywhere;
+  cursor: pointer !important;
+}
+
+.iris-conversation [data-streamdown="link"]:hover {
+  background: transparent !important;
+  color: var(--primary) !important;
+  text-decoration-color: var(--primary) !important;
+}
+
+.iris-conversation [data-streamdown="horizontal-rule"] {
+  height: 0 !important;
+  margin-block: 12px !important;
+  margin-inline: 0 !important;
+  border: 0 !important;
+  border-top: 1px solid var(--border) !important;
+  background: transparent !important;
+}
+
+.iris-conversation [data-streamdown="horizontal-rule"]:first-child {
+  margin-top: 0 !important;
+}
+
+.iris-conversation [data-streamdown="horizontal-rule"]:last-child {
+  margin-bottom: 0 !important;
+}
+
+/* ---------- 6. 表格：单层圆角外框 + 单元格 6px 10px + 12px 字号 ---------- */
+
+/* table-wrapper 不能 overflow:hidden：复制下拉菜单 absolute top-full 挂在内部，裁切会挡住菜单 */
+.iris-conversation [data-streamdown="table-wrapper"] {
+  display: flex !important;
+  flex-direction: column !important;
+  width: 100% !important;
+  max-width: 100% !important;
+  min-width: 0 !important;
+  box-sizing: border-box !important;
+  margin-block: 10px !important;
+  margin-inline: 0 !important;
+  padding: 0 !important;
+  gap: 0 !important;
+  border: 1px solid var(--border) !important;
+  border-radius: 6px !important;
+  background: var(--ln-card-bg, var(--card, var(--background))) !important;
+  box-shadow: none !important;
+  overflow: visible !important;
+}
+
+/* 工具条：贴合外框顶部，按钮与代码块头部同一套轻量图标钮，下拉菜单项不在此选择器内 */
+.iris-conversation [data-streamdown="table-wrapper"] > div:first-child:not(:has([data-streamdown="table"])) {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: flex-end !important;
+  gap: 2px !important;
+  margin: 0 !important;
+  padding: 2px 6px !important;
+  border: 0 !important;
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 70%, transparent) !important;
+  border-radius: 5px 5px 0 0 !important;
+  background: transparent !important;
+  flex: 0 0 auto;
+}
+
+.iris-conversation [data-streamdown="table-wrapper"] > div:first-child > button,
+.iris-conversation [data-streamdown="table-wrapper"] > div:first-child > div > button {
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  width: 22px !important;
+  height: 22px !important;
+  min-width: 22px !important;
+  min-height: 22px !important;
+  box-sizing: border-box !important;
+  margin: 0 !important;
+  padding: 3px !important;
+  border: 0 !important;
+  border-radius: 4px !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  color: var(--muted-foreground) !important;
+  cursor: pointer !important;
+}
+
+.iris-conversation [data-streamdown="table-wrapper"] > div:first-child > button:hover,
+.iris-conversation [data-streamdown="table-wrapper"] > div:first-child > div > button:hover {
+  background: var(--muted) !important;
+  color: var(--foreground) !important;
+}
+
+.iris-conversation [data-streamdown="table-wrapper"] > div:first-child > button svg,
+.iris-conversation [data-streamdown="table-wrapper"] > div:first-child > div > button svg {
+  width: 14px !important;
+  height: 14px !important;
+  color: inherit !important;
+}
+
+/* 内层滚动框：去掉第二重边框与灰底，自己负责横向滚动 */
+.iris-conversation [data-streamdown="table-wrapper"] > div:has(> [data-streamdown="table"]) {
+  width: 100% !important;
+  max-width: 100% !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: none !important;
+  border-radius: 0 0 5px 5px !important;
+  background: transparent !important;
+  overflow-x: auto !important;
+  overflow-y: auto !important;
+  scrollbar-width: thin;
+}
+
+.iris-conversation [data-streamdown="table"] {
+  width: 100% !important;
+  margin: 0 !important;
+  border-collapse: collapse !important;
+  border-color: var(--border) !important;
+  background: transparent !important;
+  font-size: 12px !important;
+  line-height: 1.55 !important;
+}
+
+.iris-conversation [data-streamdown="table-header"] {
+  background: color-mix(in srgb, var(--muted) 55%, transparent) !important;
+}
+
+.iris-conversation [data-streamdown="table-row"] {
+  border-color: var(--border) !important;
+}
+
+.iris-conversation [data-streamdown="table-header-cell"],
+.iris-conversation [data-streamdown="table-cell"] {
+  padding: 6px 10px !important;
+  border: 0 !important;
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 80%, transparent) !important;
+  font-size: 12px !important;
+  line-height: 1.55 !important;
+  white-space: normal !important;
+  text-align: start !important;
+  vertical-align: top !important;
+}
+
+.iris-conversation [data-streamdown="table-header-cell"] {
+  font-weight: 600 !important;
+  color: var(--foreground) !important;
+  background: color-mix(in srgb, var(--muted) 55%, transparent) !important;
+}
+
+.iris-conversation [data-streamdown="table-cell"] {
+  font-weight: 400 !important;
+  color: var(--foreground) !important;
+}
+
+.iris-conversation [data-streamdown="table-header-cell"] + [data-streamdown="table-header-cell"],
+.iris-conversation [data-streamdown="table-cell"] + [data-streamdown="table-cell"] {
+  border-inline-start: 1px solid color-mix(in srgb, var(--border) 55%, transparent) !important;
+}
+
+.iris-conversation [data-streamdown="table-body"] tr:last-child > [data-streamdown="table-cell"] {
+  border-bottom: 0 !important;
+}

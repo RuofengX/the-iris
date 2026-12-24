@@ -1,6 +1,6 @@
 /* Lumen — 去 slop 版：iOS 6 触感 × LED 导光膜 × 极简
    纪律：无伪纹理条纹、无渐变假立体、无外扩光晕、无彩色竖条；
-   elevation 边框或阴影只取其一；光只存在于灯珠/灯丝本体。
+   elevation 边框或阴影只取其一；光只存在于灯珠/灯丝/灯膜本体。
 
    可选元素（html 属性）：
      data-mat = soft | pure | bevel      表面层次
@@ -40,7 +40,7 @@ html[data-skin="lumen"] {
   --ln-side-bg: #e9ebee;
   --ln-main-bg: #f2f3f5;
   --ln-card-bg: #fafbfc;
-  --ln-bevel-line: none;
+  --ln-bevel-line: 0 0 0 0 transparent;
   --ln-sel-bg: #dde5ee;
   --ln-user-bg: #e6ebf1;
   --ln-btn-bg: #fafbfc;
@@ -82,7 +82,7 @@ html.dark[data-skin="lumen"] {
   --ln-side-bg: #252931;
   --ln-main-bg: #1e2127;
   --ln-card-bg: #2a2f38;
-  --ln-bevel-line: none;
+  --ln-bevel-line: 0 0 0 0 transparent;
   --ln-sel-bg: #313b49;
   --ln-user-bg: #313944;
   --ln-btn-bg: #323842;
@@ -371,40 +371,94 @@ html.dark[data-skin="lumen"] .iris-conversation .is-user > div > div:first-child
   background: var(--ln-user-bg) !important;
 }
 
-/* 工具卡：只声明一次 elevation（细边框），不叠投影 */
+/* 工具卡：6px 小圆角、细边框单层 elevation，背景用 --ln-card-bg，不叠外投影 */
 html[data-skin="lumen"] .term-tool-card {
+  overflow: hidden;
   background: var(--ln-card-bg) !important;
   border: 1px solid var(--border) !important;
-  border-radius: var(--ln-r-card) !important;
+  border-radius: 6px !important;
   box-shadow: var(--ln-bevel-line) !important;
   backdrop-filter: none !important;
-  transition: border-color 0.15s ease;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
 }
+/* DOM 核对：.term-tool-card 的首个直接子 div 是内层容器（带 overflow-hidden 与 z-[2]），并非 .term-head。
+   这里只给内层容器与卡片同心的 5px 内圆角（6px 外圆角减 1px 边框），不重复加 padding/border。 */
 html[data-skin="lumen"] .term-tool-card > div:first-child {
   background: transparent !important;
-  border-radius: inherit !important;
+  border-radius: 5px !important;
 }
 html[data-skin="lumen"] .term-tool-card .term-head {
+  height: 31px !important;
+  gap: 8px !important;
+  padding: 0 10px !important;
   background: transparent !important;
-  border-radius: inherit !important;
+  border-radius: 5px 5px 0 0 !important;
+  transition: background-color 0.14s ease;
 }
 html[data-skin="lumen"] .term-tool-card .term-head:hover {
-  background: rgba(110, 125, 145, 0.05) !important;
+  background: rgba(110, 125, 145, 0.06) !important;
+}
+html.dark[data-skin="lumen"] .term-tool-card .term-head:hover {
+  background: rgba(255, 255, 255, 0.04) !important;
+}
+/* 紧凑运行态（data-compact=true）保留双行布局，第二行右组左缩进 20px（图标 12px + 间距 8px）对齐命令文字 */
+html[data-skin="lumen"] .term-tool-card[data-compact="true"] .term-head {
+  height: auto !important;
+  min-height: 31px !important;
+  flex-wrap: wrap !important;
+  row-gap: 4px !important;
+  padding: 6px 10px !important;
+}
+html[data-skin="lumen"] .term-tool-card .tool-head-right {
+  align-items: center;
+  gap: 6px;
+  line-height: 16px;
+}
+html[data-skin="lumen"] .term-tool-card[data-compact="true"] .tool-head-right {
+  flex: 0 0 calc(100% - 20px) !important;
+  margin-left: 20px !important;
+  gap: 8px;
 }
 html[data-skin="lumen"] .term-tool-card:hover {
   border-color: rgba(70, 90, 120, 0.22) !important;
 }
+html.dark[data-skin="lumen"] .term-tool-card:hover {
+  border-color: rgba(255, 255, 255, 0.16) !important;
+}
+html[data-skin="lumen"] .term-tool-card[data-state="open"] {
+  border-color: rgba(70, 104, 134, 0.24) !important;
+}
+html.dark[data-skin="lumen"] .term-tool-card[data-state="open"] {
+  border-color: rgba(141, 176, 210, 0.24) !important;
+}
 html[data-skin="lumen"] .tool-tag {
+  height: 18px !important;
+  padding: 0 6px !important;
   border-radius: calc(var(--ln-r-btn) - 1px) !important;
   background: var(--muted) !important;
   border: 0 !important;
   box-shadow: none !important;
   color: var(--muted-foreground) !important;
   font-weight: 500;
+  line-height: 18px !important;
+}
+html[data-skin="lumen"] .term-prompt {
+  color: var(--muted-foreground);
+}
+html[data-skin="lumen"] .term-tool-card[data-focus-active="true"] .term-prompt {
+  color: var(--primary);
+}
+html[data-skin="lumen"] .term-status {
+  align-items: center;
+  line-height: 16px;
 }
 html[data-skin="lumen"] .term-status.done,
 html[data-skin="lumen"] .term-dur {
   color: var(--muted-foreground) !important;
+}
+html[data-skin="lumen"] .term-dur {
+  font-variant-numeric: tabular-nums;
+  line-height: 16px;
 }
 html[data-skin="lumen"] .term-status.running {
   color: var(--primary) !important;
@@ -413,6 +467,8 @@ html[data-skin="lumen"] .term-status.running {
 /* 折叠过程段标题 */
 html[data-skin="lumen"] .process-segment > button {
   border-radius: var(--ln-r-btn) !important;
+  line-height: 16px;
+  transition: color 0.14s ease;
 }
 
 /* ============ LED 灯膜表达（光只从灯珠/接缝灯丝透出） ============ */
@@ -427,20 +483,103 @@ html[data-skin="lumen"][data-led="dot"] .term-tool-card[data-focus-active="true"
   border-color: rgba(90, 140, 190, 0.32) !important;
 }
 
-/* B. 细线灯丝 film：灯丝藏在接缝里（分段器选中块下缘、运行卡片顶缘接缝、输入框底缘），1px 无外扩光圈 */
+/* B. LED 柔光导光膜 film：贴在接缝/边缘内侧的导光薄膜。
+   三层 inset 结构：1px 亮芯线 + 近场实光薄层（向内侧延伸约 1–2px 实心光膜再以模糊羽化衰减）+ 远场柔带。
+   内缩盒阴影被圆角 border-box 裁切，绝不外扩成光斑、不超出圆角。
+   几何关系：底缘距内边缘的实光深度为 S - O（S=spread、O=offset_y），顶缘为 S + O；blur 决定羽化厚度。 */
+
+/* B1. 分段器选中块：下缘内侧一条精致背光导光膜，未选中项保持 box-shadow: none */
 html[data-skin="lumen"][data-led="film"] .iris-segments button:is([aria-checked="true"], [aria-pressed="true"]) {
-  box-shadow: var(--ln-seg-shadow), inset 0 -1px 0 rgba(90, 145, 195, 0.45) !important;
+  box-shadow:
+    var(--ln-seg-shadow),
+    inset 0 -1px 0 0 rgba(75, 135, 195, 0.56),
+    inset 0 -2px 4px -1px rgba(75, 135, 195, 0.34),
+    inset 0 -2px 6px -1px rgba(75, 135, 195, 0.20) !important;
 }
+html.dark[data-skin="lumen"][data-led="film"] .iris-segments button:is([aria-checked="true"], [aria-pressed="true"]) {
+  box-shadow:
+    var(--ln-seg-shadow),
+    inset 0 -1px 0 0 rgba(125, 180, 235, 0.66),
+    inset 0 -2px 4px -1px rgba(125, 180, 235, 0.38),
+    inset 0 -2px 6px -1px rgba(125, 180, 235, 0.22) !important;
+}
+
+/* B2. 运行中工具卡：顶缘内侧灯膜独立放在 ::after（z-index 高于内层 z-[2] 容器，不被头部 hover 底色盖住，
+   且只需用合成器 opacity 做 2.8s 慢呼吸，不重绘卡片内容）。inset 1px + 5px 圆角与卡片 6px 圆角同心贴合。 */
 html[data-skin="lumen"][data-led="film"] .term-tool-card[data-focus-active="true"] {
-  border-color: rgba(90, 140, 190, 0.28) !important;
-  box-shadow: inset 0 1px 0 var(--ln-led-soft), var(--ln-bevel-line) !important;
+  /* 边框保持中性细线，只让顶缘内侧灯膜发光，避免四边像普通发光边框 */
+  border-color: var(--border) !important;
+  box-shadow: var(--ln-bevel-line) !important;
 }
+html[data-skin="lumen"][data-led="film"] .term-tool-card[data-focus-active="true"]::after {
+  content: "";
+  position: absolute;
+  inset: 1px;
+  z-index: 3;
+  pointer-events: none;
+  border-radius: 5px;
+  background: transparent;
+  box-shadow:
+    inset 0 1px 0 0 rgba(75, 135, 195, 0.78),
+    inset 0 3px 5px -1px rgba(75, 135, 195, 0.42),
+    inset 0 3px 9px -2px rgba(75, 135, 195, 0.26);
+  animation: ln-film-breathe 2.8s ease-in-out infinite;
+}
+html.dark[data-skin="lumen"][data-led="film"] .term-tool-card[data-focus-active="true"] {
+  border-color: rgba(255, 255, 255, 0.10) !important;
+}
+html.dark[data-skin="lumen"][data-led="film"] .term-tool-card[data-focus-active="true"]::after {
+  box-shadow:
+    inset 0 1px 0 0 rgba(125, 180, 235, 0.86),
+    inset 0 3px 5px -1px rgba(125, 180, 235, 0.50),
+    inset 0 3px 9px -2px rgba(125, 180, 235, 0.32);
+}
+@keyframes ln-film-breathe {
+  0%, 100% { opacity: 0.8; }
+  50% { opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  html[data-skin="lumen"][data-led="film"] .term-tool-card[data-focus-active="true"]::after {
+    animation: none !important;
+    opacity: 1 !important;
+  }
+}
+
+/* B3. 底部输入框底缘接缝：只有底缘有灯膜，其余三边干净（不叠 --ln-input-inset / --ln-bevel-line） */
 html[data-skin="lumen"][data-led="film"] .composer-shell [data-slot="input-group"] {
-  box-shadow: var(--ln-input-inset), var(--ln-bevel-line), inset 0 -1px 0 rgba(90, 145, 195, 0.30) !important;
+  box-shadow:
+    inset 0 -1px 0 0 rgba(75, 135, 195, 0.65),
+    inset 0 -3px 5px -1px rgba(75, 135, 195, 0.34),
+    inset 0 -3px 9px -2px rgba(75, 135, 195, 0.20) !important;
+  transition: border-color 0.15s ease, box-shadow 0.24s ease;
 }
 html[data-skin="lumen"][data-led="film"] .composer-shell [data-slot="input-group"]:focus-within {
-  border-color: rgba(90, 140, 190, 0.42) !important;
-  box-shadow: var(--ln-input-inset), inset 0 -2px 0 rgba(90, 145, 195, 0.62) !important;
+  border-color: rgba(75, 135, 195, 0.50) !important;
+  box-shadow:
+    inset 0 -1px 0 0 rgba(75, 135, 195, 0.88),
+    inset 0 -3px 6px -1px rgba(75, 135, 195, 0.48),
+    inset 0 -4px 12px -2px rgba(75, 135, 195, 0.32) !important;
+}
+html.dark[data-skin="lumen"][data-led="film"] .composer-shell [data-slot="input-group"] {
+  box-shadow:
+    inset 0 -1px 0 0 rgba(125, 180, 235, 0.74),
+    inset 0 -3px 5px -1px rgba(125, 180, 235, 0.44),
+    inset 0 -3px 9px -2px rgba(125, 180, 235, 0.28) !important;
+}
+html.dark[data-skin="lumen"][data-led="film"] .composer-shell [data-slot="input-group"]:focus-within {
+  border-color: rgba(125, 180, 235, 0.52) !important;
+  box-shadow:
+    inset 0 -1px 0 0 rgba(125, 180, 235, 0.95),
+    inset 0 -3px 6px -1px rgba(125, 180, 235, 0.60),
+    inset 0 -4px 12px -2px rgba(125, 180, 235, 0.40) !important;
+}
+
+/* B4. 顶栏就绪状态灯：保持微小 LED 灯珠本体与一圈极淡紧贴柔光（不抢灯膜主体） */
+html[data-skin="lumen"][data-led="film"] .status-light {
+  box-shadow: 0 0 3px 0 rgba(101, 182, 124, 0.36) !important;
+}
+html.dark[data-skin="lumen"][data-led="film"] .status-light {
+  box-shadow: 0 0 3px 0 rgba(110, 200, 135, 0.40) !important;
 }
 
 /* C. 极静无光 off：连状态灯也只有纯哑光色点，零光效（彻底安静） */
@@ -535,4 +674,85 @@ html.dark[data-skin="lumen"] [data-slot="dropdown-menu-content"] {
 html[data-skin="lumen"] [data-slot="dialog-overlay"] {
   backdrop-filter: none !important;
   background: rgba(18, 24, 34, 0.24) !important;
+}
+
+/* ============ 右侧浏览器面板：表面与控件对齐打磨 ============ */
+html[data-skin="lumen"] [data-browser-panel] {
+  background: var(--ln-side-bg) !important;
+  backdrop-filter: none !important;
+  box-shadow: none !important;
+}
+/* 顶栏下拉框：与右侧 h-7 按钮同高同圆角，白/深色卡面细边框，聚焦只走外描边不叠内发光环 */
+html[data-skin="lumen"] [data-browser-panel] [data-slot="select-trigger"] {
+  background: var(--ln-card-bg) !important;
+  border-color: var(--border) !important;
+  border-radius: var(--ln-r-btn) !important;
+  box-shadow: none !important;
+}
+html[data-skin="lumen"] [data-browser-panel] [data-slot="select-trigger"]:hover {
+  border-color: rgba(70, 90, 120, 0.26) !important;
+}
+html.dark[data-skin="lumen"] [data-browser-panel] [data-slot="select-trigger"]:hover {
+  border-color: rgba(255, 255, 255, 0.18) !important;
+}
+/* 顶栏 outline「新建」小按钮：轻按键面，5px 圆角 */
+html[data-skin="lumen"] [data-browser-panel] button[data-variant="outline"] {
+  background: var(--ln-btn-bg) !important;
+  border-color: var(--ln-btn-border) !important;
+  border-radius: var(--ln-r-btn) !important;
+  box-shadow: var(--ln-btn-shadow) !important;
+}
+html[data-skin="lumen"] [data-browser-panel] button[data-variant="outline"]:hover {
+  background: var(--ln-btn-hover) !important;
+  border-color: var(--ln-btn-border) !important;
+}
+/* 地址栏输入组：干净细边框，无外扩 ring 阴影 */
+html[data-skin="lumen"] [data-browser-panel] [data-slot="input-group"] {
+  background: var(--ln-card-bg) !important;
+  border-color: var(--input) !important;
+  border-radius: var(--ln-r-btn) !important;
+  box-shadow: none !important;
+}
+html[data-skin="lumen"] [data-browser-panel] [data-slot="input-group"]:focus-within {
+  border-color: rgba(70, 104, 134, 0.42) !important;
+  box-shadow: none !important;
+}
+html.dark[data-skin="lumen"] [data-browser-panel] [data-slot="input-group"]:focus-within {
+  border-color: rgba(141, 176, 210, 0.40) !important;
+}
+/* 选中标签：干净的卡面色块，去掉内描边叠影 */
+html[data-skin="lumen"] .browser-tab.selected {
+  background: var(--ln-card-bg) !important;
+  border-color: var(--border) !important;
+  box-shadow: none !important;
+  color: var(--foreground) !important;
+}
+/* 空态主按钮：柔和小色块。亮色用低饱和钢蓝，暗色用柔蓝填充替代过亮浅蓝大色块 */
+html[data-skin="lumen"] [data-browser-panel] .browser-empty-action {
+  background: var(--ln-send-bg) !important;
+  color: #ffffff !important;
+  border: 1px solid transparent !important;
+  border-radius: var(--ln-r-btn) !important;
+  box-shadow: none !important;
+}
+html[data-skin="lumen"] [data-browser-panel] .browser-empty-action:hover {
+  background: var(--ln-send-hover) !important;
+}
+html[data-skin="lumen"] [data-browser-panel] .browser-empty-action:active:not(:disabled) {
+  background: var(--ln-send-bg) !important;
+  box-shadow: none !important;
+  transform: none !important;
+}
+html.dark[data-skin="lumen"] [data-browser-panel] .browser-empty-action {
+  background: rgba(141, 176, 210, 0.16) !important;
+  color: var(--accent-foreground) !important;
+  border-color: rgba(141, 176, 210, 0.28) !important;
+}
+html.dark[data-skin="lumen"] [data-browser-panel] .browser-empty-action:hover {
+  background: rgba(141, 176, 210, 0.24) !important;
+}
+html.dark[data-skin="lumen"] [data-browser-panel] .browser-empty-action:active:not(:disabled) {
+  background: rgba(141, 176, 210, 0.28) !important;
+  box-shadow: none !important;
+  transform: none !important;
 }

@@ -33,11 +33,11 @@ export type ToolProps = ComponentProps<typeof Collapsible> & {
 
 export const Tool = ({ className, active = false, children, ...props }: ToolProps) => (
   <Collapsible
-    className={cn("term-tool-card group relative w-full rounded-lg", className)}
+    className={cn("term-tool-card group relative w-full overflow-hidden rounded-md", className)}
     data-focus-active={active ? "true" : undefined}
     {...props}
   >
-    <div className="relative z-[2] overflow-hidden rounded-lg">{children}</div>
+    <div className="relative z-[2] overflow-hidden rounded-[inherit]">{children}</div>
   </Collapsible>
 )
 
@@ -79,18 +79,18 @@ function RunningElapsed() {
   }, [])
   const mm = String(Math.floor(seconds / 60)).padStart(2, "0")
   const ss = String(seconds % 60).padStart(2, "0")
-  return <span className="term-dur font-mono text-caption">{mm}:{ss}</span>
+  return <span className="term-dur inline-flex items-center font-mono text-caption leading-4">{mm}:{ss}</span>
 }
 
 function StatusInline({ state, errorText }: { state: string; errorText?: string }) {
   if (isQuietStop(state, errorText)) {
-    return <span className="term-status inline-flex items-center gap-1 text-muted-foreground">{errorText}</span>
+    return <span className="term-status inline-flex h-4 items-center gap-1 leading-4 text-muted-foreground">{errorText}</span>
   }
   if (state === "input-available" || state === "input-streaming") {
     return (
       <>
-        <span className="term-status running inline-flex items-center gap-1 font-semibold">
-          <LoaderCircleIcon className="size-3 animate-spin" strokeWidth={1.8} />
+        <span className="term-status running inline-flex h-4 items-center gap-1 font-semibold leading-4">
+          <LoaderCircleIcon className="size-3 shrink-0 animate-spin" strokeWidth={1.8} />
           {STATUS_LABELS[state]}
         </span>
         <RunningElapsed />
@@ -99,7 +99,7 @@ function StatusInline({ state, errorText }: { state: string; errorText?: string 
   }
   if (state === "output-available") {
     return (
-      <span className="term-status done inline-flex items-center gap-1">
+      <span className="term-status done inline-flex h-4 items-center gap-1 leading-4">
         <CheckIcon className="size-3 text-foreground/75" strokeWidth={1.8} />
         {STATUS_LABELS[state]}
       </span>
@@ -107,7 +107,7 @@ function StatusInline({ state, errorText }: { state: string; errorText?: string 
   }
   if (state === "output-denied") {
     return (
-      <span className="term-status inline-flex items-center gap-1 text-muted-foreground">
+      <span className="term-status inline-flex h-4 items-center gap-1 leading-4 text-muted-foreground">
         <XIcon className="size-3" strokeWidth={1.6} />
         {STATUS_LABELS[state]}
       </span>
@@ -115,14 +115,14 @@ function StatusInline({ state, errorText }: { state: string; errorText?: string 
   }
   if (state === "output-error") {
     return (
-      <span className="term-status inline-flex items-center gap-1 text-destructive">
+      <span className="term-status inline-flex h-4 items-center gap-1 leading-4 text-destructive">
         <XIcon className="size-3" strokeWidth={1.8} />
         {STATUS_LABELS[state]}
       </span>
     )
   }
   return (
-    <span className="term-status inline-flex items-center gap-1 text-amber-700 dark:text-amber-300">
+    <span className="term-status inline-flex h-4 items-center gap-1 leading-4 text-amber-700 dark:text-amber-300">
       {state === "approval-requested" ? (
         <ShieldAlertIcon className="size-3" strokeWidth={1.6} />
       ) : (
@@ -145,25 +145,25 @@ export const ToolHeader = ({
 }: ToolHeaderProps) => (
   <CollapsibleTrigger
     type="button"
-    className={cn("term-head flex h-8 w-full items-center gap-2 px-3 text-left outline-none transition-colors", className)}
+    className={cn("term-head flex h-8 w-full items-center gap-2 px-2.5 text-left leading-4 outline-none transition-colors", className)}
     {...props}
   >
     <svg className="term-prompt size-3 shrink-0" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={1.7} strokeLinecap="square" aria-hidden="true">
       <path d="M3.5 4.5 8 8l-4.5 3.5M8.5 12h4" />
     </svg>
-    <span className="min-w-0 flex-1 overflow-hidden text-ellipsis whitespace-nowrap font-mono text-xs font-medium text-foreground">
+    <span className="min-w-0 flex-1 overflow-hidden text-ellipsis whitespace-nowrap font-mono text-xs font-medium leading-4 text-foreground">
       {command}
       {args ? <span className="font-normal text-muted-foreground"> {args}</span> : null}
     </span>
-    <span className="tool-head-right flex shrink-0 items-center gap-2 text-caption">
+    <span className="tool-head-right flex shrink-0 items-center gap-1.5 text-caption leading-4">
       {tag ? (
-        <span className="tool-tag max-w-32 truncate hidden font-mono text-caption text-muted-foreground md:inline">{tag}</span>
+        <span className="tool-tag hidden max-w-32 shrink-0 truncate px-1.5 font-mono text-caption leading-4 text-muted-foreground md:inline-block">{tag}</span>
       ) : null}
       <StatusInline state={state} errorText={errorText} />
       {canExpand ? (
-        <ChevronDownIcon className="size-3 text-muted-foreground/60 transition-transform duration-200 group-data-[state=open]:rotate-180" strokeWidth={1.5} />
+        <ChevronDownIcon className="size-3 shrink-0 text-muted-foreground/60 transition-transform duration-200 group-data-[state=open]:rotate-180" strokeWidth={1.5} />
       ) : (
-        <span className="w-3" />
+        <span className="w-3 shrink-0" />
       )}
     </span>
   </CollapsibleTrigger>
@@ -174,7 +174,7 @@ export type ToolBodyProps = ComponentProps<"div">
 export const ToolBody = ({ className, ...props }: ToolBodyProps) => (
   <div
     className={cn(
-      "term-body px-3 pb-1.5 font-mono text-xs leading-[1.6] text-foreground",
+      "term-body px-2.5 pb-1.5 font-mono text-xs leading-[1.6] text-foreground",
       className
     )}
     {...props}
@@ -222,7 +222,7 @@ export const ToolOutput = ({ toolPart: part, expanded, className, ...props }: To
 
   if (parsed.kind === "empty") {
     return (
-      <ToolBody className={cn(!expanded && "pl-8", className)} {...props}>
+      <ToolBody className={cn(!expanded && "pl-[30px]", className)} {...props}>
         <div className="truncate text-muted-foreground">
           {running ? (
             <>
@@ -239,7 +239,7 @@ export const ToolOutput = ({ toolPart: part, expanded, className, ...props }: To
   if (parsed.kind === "json") {
     const summary = !expanded && agentResultSummary(part.name, part.output)
     return (
-      <ToolBody className={cn(!expanded ? "pl-8" : "pt-2.5", className)} {...props}>
+      <ToolBody className={cn(!expanded ? "pl-[30px]" : "pt-2.5", className)} {...props}>
         {expanded ? (
           <pre className="m-0 max-h-44 overflow-auto whitespace-pre rounded-sm border border-border/50 bg-muted/75 px-3 py-2 font-mono text-xs leading-[1.65]">
             {parsed.pretty.split("\n").map((line, i) => (
@@ -258,7 +258,7 @@ export const ToolOutput = ({ toolPart: part, expanded, className, ...props }: To
   }
 
   return (
-    <ToolBody className={cn(!expanded && "pl-8", className)} {...props}>
+    <ToolBody className={cn(!expanded && "pl-[30px]", className)} {...props}>
       {expanded ? (
         <div className="max-h-44 overflow-y-auto leading-[1.6]">
           {parsed.lines.map((line, i) => (
@@ -290,7 +290,7 @@ export const ToolInput = ({ toolName, input, full = false, className, ...props }
     return (
       <div
         className={cn(
-          "tool-input-pad tool-extra-input px-3 pt-1.5 pb-2.5 font-mono text-xs leading-[1.65] text-muted-foreground",
+          "tool-input-pad tool-extra-input px-2.5 pt-1.5 pb-2.5 font-mono text-xs leading-[1.65] text-muted-foreground",
           className
         )}
         {...props}
@@ -305,7 +305,7 @@ export const ToolInput = ({ toolName, input, full = false, className, ...props }
   return (
     <div
       className={cn(
-        "tool-input-pad tool-extra-input truncate px-3 pb-1.5 pl-8 font-mono text-caption text-muted-foreground",
+        "tool-input-pad tool-extra-input truncate px-2.5 pb-1.5 pl-[30px] font-mono text-caption text-muted-foreground",
         className
       )}
       title={text}

@@ -607,7 +607,7 @@ export function BrowserPanel({ conversationId, onToast, onClose }: BrowserPanelP
     >
       <div className="flex h-10 shrink-0 items-center gap-1.5 border-b border-border/50 px-2.5">
         <Select onValueChange={(value) => setInstanceId(value || null)} value={instanceId ?? ""}>
-          <SelectTrigger aria-label="选择浏览器实例" className="h-action min-w-0 flex-1 text-xs">
+          <SelectTrigger aria-label="选择浏览器实例" className="h-7 min-w-0 flex-1 rounded-md px-2 text-xs leading-4" size="sm">
             <SelectValue placeholder="尚未打开浏览器" />
           </SelectTrigger>
           <SelectContent>
@@ -623,14 +623,14 @@ export function BrowserPanel({ conversationId, onToast, onClose }: BrowserPanelP
           <TooltipTrigger asChild>
             <Button
               aria-label="新建浏览器"
-              className="h-action shrink-0 px-2 text-xs"
+              className="h-7! shrink-0 gap-1 rounded-md px-2.5 text-xs leading-4 has-[>svg]:px-2.5"
               disabled={busy === "open"}
               onClick={() => void handleOpenNew()}
               size="sm"
               type="button"
               variant="outline"
             >
-              <PlusIcon className="size-3.5" strokeWidth={1.5} />
+              <PlusIcon className="size-3" strokeWidth={1.6} />
               新建
             </Button>
           </TooltipTrigger>
@@ -641,7 +641,7 @@ export function BrowserPanel({ conversationId, onToast, onClose }: BrowserPanelP
           <TooltipTrigger asChild>
             <Button
               aria-label="弹出窗口"
-              className="size-7 shrink-0 rounded-md p-0 text-muted-foreground"
+              className="size-7 shrink-0 rounded-[5px] p-0 text-muted-foreground"
               disabled={!instanceId}
               onClick={() => void handleFocus()}
               size="icon-sm"
@@ -658,7 +658,7 @@ export function BrowserPanel({ conversationId, onToast, onClose }: BrowserPanelP
           <TooltipTrigger asChild>
             <Button
               aria-label="收起浏览器面板"
-              className="size-7 shrink-0 rounded-md p-0 text-muted-foreground"
+              className="size-7 shrink-0 rounded-[5px] p-0 text-muted-foreground"
               onClick={onClose}
               size="icon-sm"
               type="button"
@@ -696,14 +696,14 @@ export function BrowserPanel({ conversationId, onToast, onClose }: BrowserPanelP
               <Button
                 ref={lockButtonRef}
                 title="按 F6 将焦点移回此按钮"
-                className="h-7 shrink-0 px-2 text-caption"
+                className="h-7 shrink-0 gap-1 rounded-[5px] px-2 text-caption leading-4 has-[>svg]:px-2"
                 disabled={busy === "lock"}
                 onClick={() => void handleRelock()}
                 size="xs"
                 type="button"
                 variant="default"
               >
-                <LockIcon className="size-3.5" strokeWidth={1.5} />
+                <LockIcon className="size-3" strokeWidth={1.6} />
                 {busy === "lock" ? "锁定中…" : "重新锁定并交还模型"}
               </Button>
             )}
@@ -714,7 +714,7 @@ export function BrowserPanel({ conversationId, onToast, onClose }: BrowserPanelP
             {(instance?.tabs ?? []).map((tab, index) => (
               <div
                 className={cn(
-                  "browser-tab group flex h-7 min-w-24 max-w-40 shrink items-center gap-0.5 rounded-md border pr-1 pl-2 transition-[background-color,color,border-color] duration-150",
+                  "browser-tab group flex h-7 min-w-24 max-w-40 shrink items-center gap-0.5 rounded-[5px] border pr-1 pl-2 transition-[background-color,color,border-color] duration-150",
                   tab.active
                     ? "selected"
                     : "border-transparent text-muted-foreground hover:bg-muted/50 hover:text-foreground"
@@ -734,7 +734,7 @@ export function BrowserPanel({ conversationId, onToast, onClose }: BrowserPanelP
                 <Button
                   aria-label={`关闭标签 ${index + 1}`}
                   className={cn(
-                    "browser-tab-close size-5 shrink-0 rounded-sm p-0 text-muted-foreground transition-colors duration-150 hover:text-foreground",
+                    "browser-tab-close size-5 shrink-0 rounded-[4px] p-0 text-muted-foreground transition-colors duration-150 hover:text-foreground",
                     tab.active ? "opacity-100" : "opacity-0"
                   )}
                   disabled={busy === `tab-close-${tab.tab_id}`}
@@ -746,13 +746,13 @@ export function BrowserPanel({ conversationId, onToast, onClose }: BrowserPanelP
                   type="button"
                   variant="ghost"
                 >
-                  <XIcon className="size-3.5" strokeWidth={1.8} />
+                  <XIcon className="size-3" strokeWidth={1.8} />
                 </Button>
               </div>
             ))}
             <Button
               aria-label="新建标签"
-              className="size-6 shrink-0 rounded-md p-0 text-muted-foreground"
+              className="size-6 shrink-0 rounded-[5px] p-0 text-muted-foreground"
               disabled={busy === "tab-new"}
               onClick={() => void handleNewTab()}
               size="icon-xs"
@@ -766,7 +766,7 @@ export function BrowserPanel({ conversationId, onToast, onClose }: BrowserPanelP
 
           {/* 地址栏 */}
           <div className="flex shrink-0 items-center border-b border-border/55 bg-card/50 px-2.5 py-1.5">
-            <InputGroup className="h-action">
+            <InputGroup className="h-7 rounded-md">
               <InputGroupInput
                 aria-label="地址栏"
                 autoComplete="off"
@@ -787,14 +787,14 @@ export function BrowserPanel({ conversationId, onToast, onClose }: BrowserPanelP
               <InputGroupAddon align="inline-end" className="py-0 pr-1">
                 <InputGroupButton
                   aria-label="前往"
-                  className="size-5 rounded-sm p-0"
+                  className="size-5 rounded-[4px] p-0"
                   disabled={!activeTab || busy === "navigate" || !address.trim()}
                   onClick={() => void handleNavigate()}
                   size="icon-xs"
                   type="button"
                   variant="ghost"
                 >
-                  <ArrowRightIcon className="size-3.5" strokeWidth={1.5} />
+                  <ArrowRightIcon className="size-3" strokeWidth={1.6} />
                 </InputGroupButton>
               </InputGroupAddon>
             </InputGroup>
@@ -805,13 +805,13 @@ export function BrowserPanel({ conversationId, onToast, onClose }: BrowserPanelP
               <span role="alert" title={error} className="min-w-0 truncate">{error}</span>
               <Button
                 aria-label="关闭错误提示"
-                className="size-5 shrink-0 rounded-sm p-0 hover:text-destructive"
+                className="size-5 shrink-0 rounded-[4px] p-0 hover:text-destructive"
                 onClick={() => setError(null)}
                 size="icon-xs"
                 type="button"
                 variant="ghost"
               >
-                <XIcon className="size-3.5" strokeWidth={1.5} />
+                <XIcon className="size-3" strokeWidth={1.6} />
               </Button>
             </div>
           )}
@@ -866,25 +866,27 @@ export function BrowserPanel({ conversationId, onToast, onClose }: BrowserPanelP
           </div>
         </div>
       ) : (
-        <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 px-4 text-center">
-          <MonitorIcon className="size-5 text-muted-foreground" strokeWidth={1.5} />
-          <p className="text-xs text-muted-foreground">
-            {error ? "浏览器暂不可用" : "尚未打开浏览器"}
-          </p>
-          {error && (
-            <p className="max-w-xs text-caption text-destructive">{error}</p>
-          )}
-          <Button
-            className="mt-1 h-action px-2.5 text-xs"
-            disabled={busy === "open"}
-            onClick={() => void handleOpenNew()}
-            size="sm"
-            type="button"
-            variant="default"
-          >
-            <PlusIcon className="size-3.5" strokeWidth={1.5} />
-            新建浏览器
-          </Button>
+        <div className="flex min-h-0 flex-1 items-center justify-center px-4 py-8 text-center">
+          <div className="flex flex-col items-center">
+            <MonitorIcon className="size-[22px] text-muted-foreground/60" strokeWidth={1.5} />
+            <p className="mt-2.5 text-xs leading-4 text-muted-foreground">
+              {error ? "浏览器暂不可用" : "尚未打开浏览器"}
+            </p>
+            {error && (
+              <p className="mt-1.5 max-w-xs text-caption leading-4 text-destructive">{error}</p>
+            )}
+            <Button
+              className="browser-empty-action mt-3.5 h-7! gap-1 rounded-md px-3 text-xs leading-4 has-[>svg]:px-3"
+              disabled={busy === "open"}
+              onClick={() => void handleOpenNew()}
+              size="sm"
+              type="button"
+              variant="default"
+            >
+              <PlusIcon className="size-3" strokeWidth={1.6} />
+              新建浏览器
+            </Button>
+          </div>
         </div>
       )}
     </aside>

@@ -200,7 +200,7 @@ function MessageView({
         )}
 
         {!streaming && hasContent && text.trim().length > 0 && (
-          <MessageActions className="-ml-1.5 -mt-1 text-muted-foreground">
+          <MessageActions className="mt-1 flex items-center gap-1 text-muted-foreground/70">
             <CopyAction text={text} />
           </MessageActions>
         )}
@@ -517,11 +517,12 @@ function CopyAction({ text }: { text: string }) {
       aria-label={copied ? "已复制" : "复制"}
       onClick={handleCopy}
       tooltip={copied ? "已复制" : "复制"}
+      className="size-[22px] rounded-[4px] p-0 text-muted-foreground/70 transition-colors duration-150 hover:bg-muted/70 hover:text-foreground"
     >
       {copied ? (
-        <CheckIcon className={cn("size-3.5")} strokeWidth={1.6} />
+        <CheckIcon size={13} className="size-[13px]" strokeWidth={1.6} />
       ) : (
-        <CopyIcon className={cn("size-3.5")} strokeWidth={1.5} />
+        <CopyIcon size={13} className="size-[13px]" strokeWidth={1.5} />
       )}
     </MessageAction>
   )
