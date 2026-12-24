@@ -1,0 +1,1306 @@
+/* 皮肤：精密仪器（precision）
+   设计母题：台式测量仪器前面板 / 示波器与信号分析仪。
+   核心语言：直角与微圆角（0–2px）机加工平面、1px 硬线与游标刻度、内嵌凹槽与斜面高光按键、
+   等宽字宽字距铭牌、模块化仪器单元与数据表格式行。去掉松散柔影与外扩光晕，靠几何与排布区分风格。 */
+
+/* ========== 1. 仪器变量与材质基板 ========== */
+
+html[data-skin="precision"] {
+  color-scheme: light;
+  --radius: 2px;
+  --control-radius: 2px;
+  --column-width: 840px;
+  --frost: none;
+  --background: #f6f7f8;
+  --foreground: #171b21;
+  --sidebar: #eef0f3;
+  --card: #ffffff;
+  --popover: #ffffff;
+  --muted: #e6e9ed;
+  --muted-foreground: #545e6a;
+  --border: #ccd3dc;
+  --input: #b4bec9;
+  --primary: #0b5fa5;
+  --primary-foreground: #ffffff;
+  --accent: rgba(11, 95, 165, 0.09);
+  --accent-foreground: #0a4e88;
+  --destructive: #b42318;
+  --destructive-foreground: #ffffff;
+  --highlight: rgba(255, 255, 255, 0.85);
+  --ring: var(--primary);
+  --edge: inset 0 1px 0 rgba(255, 255, 255, 0.85);
+  --shadow: none;
+
+  --precision-mono: ui-monospace, "JetBrains Mono", "SFMono-Regular", Menlo, Consolas, monospace;
+  --precision-sans: "Inter", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  --precision-signal: #0b5fa5;
+  --precision-ok: #1f7a55;
+  --precision-warn: #92580a;
+  --precision-btn-bg: #0b5fa5;
+  --precision-btn-hover: #0d6dba;
+  --precision-btn-border: #083f6d;
+  --precision-bevel: rgba(255, 255, 255, 0.85);
+  --precision-key-bg: #ffffff;
+  --precision-key-hover: #f1f3f6;
+  --precision-key-active-bg: #f4f6f8;
+  --precision-key-border: #c2cad4;
+  --precision-key-top-hi: rgba(255, 255, 255, 0.9);
+  --precision-groove-bg: var(--muted);
+  --precision-groove-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.12), inset 0 0 0 1px rgba(0, 0, 0, 0.04);
+  --precision-slider-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.95), 0 1px 1px rgba(20, 28, 38, 0.1);
+  --precision-tick: rgba(23, 27, 33, 0.13);
+  --precision-tick-strong: rgba(23, 27, 33, 0.32);
+  --precision-row-line: rgba(23, 27, 33, 0.085);
+  --precision-row-hover: rgba(23, 27, 33, 0.035);
+  --precision-hard-shadow: rgba(20, 28, 38, 0.09);
+  --precision-inset-soft: rgba(18, 24, 32, 0.06);
+}
+
+html.dark[data-skin="precision"] {
+  color-scheme: dark;
+  --background: #14181d;
+  --foreground: #e3e7ed;
+  --sidebar: #181d24;
+  --card: #1d232b;
+  --popover: #1f252e;
+  --muted: #242b35;
+  --muted-foreground: #9ba7b4;
+  --border: #323c48;
+  --input: #465363;
+  --primary: #7cc4fa;
+  --primary-foreground: #ffffff;
+  --accent: rgba(108, 186, 245, 0.13);
+  --accent-foreground: #9ed0fb;
+  --destructive: #f2756b;
+  --destructive-foreground: #1b1212;
+  --highlight: rgba(255, 255, 255, 0.07);
+  --ring: #6cbaf5;
+  --edge: inset 0 1px 0 rgba(255, 255, 255, 0.07);
+
+  --precision-signal: #6cbaf5;
+  --precision-ok: #55c795;
+  --precision-warn: #e6ad55;
+  --precision-btn-bg: #2b6cb0;
+  --precision-btn-hover: #357cc6;
+  --precision-btn-border: #173f6b;
+  --precision-bevel: rgba(255, 255, 255, 0.08);
+  --precision-key-bg: #202730;
+  --precision-key-hover: #28313c;
+  --precision-key-active-bg: #29323e;
+  --precision-key-border: #3b4756;
+  --precision-key-top-hi: rgba(255, 255, 255, 0.09);
+  --precision-groove-bg: #12161b;
+  --precision-groove-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.5), inset 0 0 0 1px rgba(0, 0, 0, 0.35);
+  --precision-slider-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1), 0 1px 2px rgba(0, 0, 0, 0.38);
+  --precision-tick: rgba(255, 255, 255, 0.12);
+  --precision-tick-strong: rgba(255, 255, 255, 0.28);
+  --precision-row-line: rgba(255, 255, 255, 0.06);
+  --precision-row-hover: rgba(255, 255, 255, 0.035);
+  --precision-hard-shadow: rgba(0, 0, 0, 0.38);
+  --precision-inset-soft: rgba(0, 0, 0, 0.28);
+}
+
+/* ========== 2. 全局基底：字体、硬线、方角与键帽手感 ========== */
+
+html[data-skin="precision"] body {
+  font-family: var(--precision-sans);
+  background: var(--background);
+  color: var(--foreground);
+}
+
+html[data-skin="precision"] * {
+  scrollbar-color: color-mix(in srgb, var(--muted-foreground) 36%, transparent) transparent;
+}
+
+html[data-skin="precision"] ::selection {
+  background: color-mix(in srgb, var(--precision-signal) 20%, transparent);
+}
+
+html[data-skin="precision"] .iris-shell {
+  background: var(--background);
+}
+
+html[data-skin="precision"] button:focus-visible,
+html[data-skin="precision"] [role="button"]:focus-visible {
+  outline: 1px solid var(--precision-signal);
+  outline-offset: 2px;
+}
+
+/* 顶栏、侧栏、浮层去掉毛玻璃模糊与默认内高光浮影，改为纯平面硬线。 */
+html[data-skin="precision"] .app-header,
+html[data-skin="precision"] .session-rail,
+html[data-skin="precision"] .browser-pane > aside,
+html[data-skin="precision"] [data-slot="dialog-content"],
+html[data-skin="precision"] [data-slot="select-content"],
+html[data-skin="precision"] [data-slot="dropdown-menu-content"] {
+  backdrop-filter: none;
+}
+
+/* 描边与次表面按钮统一为方形精密仪表键：细边框、顶缘斜面高光、active 内凹行程。 */
+html[data-skin="precision"] [data-slot="button"][data-variant="outline"],
+html[data-skin="precision"] [data-slot="button"][data-variant="secondary"] {
+  border-radius: 2px;
+  border-color: var(--precision-key-border);
+  background: var(--precision-key-bg);
+  box-shadow: inset 0 1px 0 var(--precision-key-top-hi), 0 1px 0 var(--precision-inset-soft);
+}
+
+html[data-skin="precision"] [data-slot="button"][data-variant="outline"]:enabled:hover,
+html[data-skin="precision"] [data-slot="button"][data-variant="secondary"]:enabled:hover {
+  background: var(--precision-key-hover);
+  border-color: var(--input);
+  box-shadow: inset 0 1px 0 var(--precision-key-top-hi), 0 1px 0 var(--precision-inset-soft);
+}
+
+html[data-skin="precision"] [data-slot="button"][data-variant="outline"]:enabled:active,
+html[data-skin="precision"] [data-slot="button"][data-variant="secondary"]:enabled:active {
+  background: var(--precision-key-active-bg);
+  box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.14);
+  transform: translateY(0.5px);
+}
+
+html[data-skin="precision"] [data-slot="button"][data-variant="destructive"] {
+  border-radius: 2px;
+  border-color: color-mix(in srgb, var(--destructive) 38%, var(--border));
+  box-shadow: none;
+}
+
+/* 实心主键：方正信号蓝键帽、顶缘斜面高光与底部硬边，无模糊外发光。 */
+html[data-skin="precision"] .iris-primary {
+  border-radius: 2px;
+  border: 1px solid var(--precision-btn-border);
+  background-color: var(--precision-btn-bg);
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.1) 0%, rgba(0, 0, 0, 0.08) 100%);
+  color: #ffffff;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), inset 0 -1px 0 rgba(0, 0, 0, 0.16);
+}
+
+html[data-skin="precision"] .iris-primary:enabled:hover {
+  border-color: var(--precision-btn-border);
+  background-color: var(--precision-btn-hover);
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.14) 0%, rgba(0, 0, 0, 0.06) 100%);
+  color: #ffffff;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.3),
+    0 0 0 1px var(--card),
+    0 0 0 2px color-mix(in srgb, var(--precision-signal) 55%, transparent);
+}
+
+html[data-skin="precision"] .iris-primary:enabled:active {
+  background-color: var(--precision-btn-bg);
+  background-image: none;
+  box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.28);
+  transform: translateY(1px);
+}
+
+/* ========== 3. 顶栏：底部刻度尺、铭牌字标、方形仪表键 ========== */
+
+html[data-skin="precision"] .app-header {
+  background-color: var(--sidebar);
+  border-bottom: 1px solid var(--border);
+  box-shadow: none;
+  background-image:
+    repeating-linear-gradient(90deg, var(--precision-tick-strong) 0 1px, transparent 1px 40px),
+    repeating-linear-gradient(90deg, var(--precision-tick) 0 1px, transparent 1px 8px);
+  background-size: 100% 5px, 100% 3px;
+  background-position: bottom left, bottom left;
+  background-repeat: no-repeat;
+}
+
+html[data-skin="precision"] .wordmark {
+  font-family: var(--precision-mono);
+  font-size: 12.5px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  padding: 5px 8px;
+  border: 1px solid var(--precision-key-border);
+  border-radius: 2px;
+  background: var(--precision-key-bg);
+  color: var(--foreground);
+  box-shadow: inset 0 1px 0 var(--precision-key-top-hi), 0 1px 0 var(--precision-inset-soft);
+  gap: 6px;
+}
+
+html[data-skin="precision"] .wordmark > svg {
+  color: var(--precision-signal);
+  width: 15px;
+  height: 15px;
+}
+
+/* 铭牌尾部流内信号方点：占位在文字之后，不遮挡任何字符。 */
+html[data-skin="precision"] .wordmark::after {
+  content: "";
+  display: inline-block;
+  flex: none;
+  width: 4px;
+  height: 4px;
+  margin-left: 1px;
+  background: var(--precision-signal);
+}
+
+/* 状态指示灯由圆点改为方形表头灯，外圈细刻线。 */
+html[data-skin="precision"] .status-light,
+html[data-skin="precision"] .conv-row span.rounded-full,
+html[data-skin="precision"] .app-header button span.rounded-full {
+  border-radius: 1px;
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--foreground) 22%, transparent);
+}
+
+html[data-skin="precision"] .app-header .status-light + span {
+  font-family: var(--precision-mono);
+  font-size: 10.5px;
+  letter-spacing: 0.06em;
+  font-variant-numeric: tabular-nums;
+}
+
+html[data-skin="precision"] .app-header > div > div:first-child > span.bg-border {
+  background: var(--border);
+  height: 18px;
+}
+
+html[data-skin="precision"] .app-header button[data-size="icon-sm"] {
+  border-radius: 2px;
+  border: 1px solid var(--precision-key-border);
+  background-color: var(--precision-key-bg);
+  color: var(--foreground);
+  box-shadow: inset 0 1px 0 var(--precision-key-top-hi), 0 1px 0 var(--precision-inset-soft);
+}
+
+html[data-skin="precision"] .app-header button[data-size="icon-sm"]:not(.top-icon-active):hover {
+  background-color: var(--precision-key-hover);
+  border-color: var(--input);
+  color: var(--foreground);
+  box-shadow: inset 0 1px 0 var(--precision-key-top-hi), 0 1px 0 var(--precision-inset-soft);
+}
+
+html[data-skin="precision"] .app-header button[data-size="icon-sm"]:not(.top-icon-active):active {
+  background-color: var(--precision-key-active-bg);
+  box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.16);
+  transform: translateY(0.5px);
+}
+
+html[data-skin="precision"] .app-header button[data-size="icon-sm"][data-state="open"],
+html[data-skin="precision"] .app-header .top-icon-active,
+html[data-skin="precision"] .app-header .top-icon-active:hover {
+  background-color: color-mix(in srgb, var(--precision-signal) 10%, var(--card));
+  border-color: color-mix(in srgb, var(--precision-signal) 48%, var(--border));
+  color: var(--precision-signal);
+  box-shadow: inset 0 -2px 0 var(--precision-signal), inset 0 1px 0 var(--precision-key-top-hi);
+}
+
+html[data-skin="precision"] .agent-slot button[aria-expanded] {
+  border-radius: 2px;
+}
+
+html[data-skin="precision"] .agent-slot button[aria-expanded]:not([data-size="icon-sm"]):hover {
+  background: var(--card);
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+
+html[data-skin="precision"] .agent-slot [data-slot="badge"] {
+  border-radius: 2px;
+  border-color: var(--border);
+  background: var(--muted);
+  font-family: var(--precision-mono);
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  color: var(--muted-foreground);
+}
+
+/* ========== 4. 侧栏：内嵌凹槽轨道、工程标注、数据表行 ========== */
+
+html[data-skin="precision"] .session-rail {
+  background: var(--sidebar);
+  border-right: 1px solid var(--border);
+  box-shadow: none;
+}
+
+html[data-skin="precision"] .iris-segments {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--precision-groove-bg);
+  box-shadow: var(--precision-groove-shadow);
+}
+
+html[data-skin="precision"] .iris-segments button {
+  height: 23px;
+  border-radius: 2px;
+  border: 1px solid transparent;
+  font-family: var(--precision-mono);
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  background: transparent;
+  color: var(--muted-foreground);
+  box-shadow: none;
+}
+
+html[data-skin="precision"] .iris-segments button:not([aria-checked="true"]):not([aria-pressed="true"]):hover {
+  background: color-mix(in srgb, var(--card) 45%, transparent);
+  color: var(--foreground);
+}
+
+html[data-skin="precision"] .iris-segments :is([aria-checked="true"], [aria-pressed="true"]),
+html.dark[data-skin="precision"] .iris-segments :is([aria-checked="true"], [aria-pressed="true"]) {
+  background: var(--precision-key-active-bg);
+  border-color: var(--input);
+  color: var(--foreground);
+  font-weight: 600;
+  box-shadow:
+    inset 0 -2px 0 var(--precision-signal),
+    var(--precision-slider-shadow);
+}
+
+/* 侧栏分组小标题：等宽小字号、宽字距、前置工程短线。 */
+html[data-skin="precision"] .agent-list > p {
+  font-family: var(--precision-mono);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted-foreground);
+  margin-bottom: 4px;
+}
+
+html[data-skin="precision"] .agent-list > p::before {
+  content: "//";
+  margin-right: 4px;
+  color: var(--precision-signal);
+  font-weight: 700;
+}
+
+html[data-skin="precision"] .agent-list button {
+  border-radius: 2px;
+  border: 1px solid transparent;
+  box-shadow: none;
+}
+
+html[data-skin="precision"] .agent-list button:hover {
+  background: var(--precision-row-hover);
+}
+
+html[data-skin="precision"] .agent-list [aria-pressed="true"] {
+  background: var(--card);
+  border-color: var(--border);
+  color: var(--foreground);
+  box-shadow: inset 2px 0 0 var(--precision-signal);
+}
+
+html[data-skin="precision"] .agent-list [aria-pressed="true"] svg.text-accent-foreground {
+  color: var(--precision-signal);
+}
+
+html[data-skin="precision"] .agent-list button > span + span {
+  font-family: var(--precision-mono);
+  font-size: 10px;
+  letter-spacing: 0.02em;
+}
+
+/* 会话列表区：分区标注条 + 去掉左右留白与行距，拼成连续数据表。 */
+html[data-skin="precision"] .session-rail > div > div:last-child > div:first-child {
+  height: 27px;
+  padding-inline: 12px;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  background: color-mix(in srgb, var(--muted) 42%, transparent);
+  font-family: var(--precision-mono);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted-foreground);
+}
+
+html[data-skin="precision"] .session-rail > div > div:last-child > div:first-child > span:first-child {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+html[data-skin="precision"] .session-rail > div > div:last-child > div:first-child > span:first-child::before {
+  content: "";
+  display: inline-block;
+  flex: none;
+  width: 5px;
+  height: 5px;
+  background: var(--precision-signal);
+}
+
+html[data-skin="precision"] .session-rail > div > div:last-child > div:first-child > span:last-child {
+  font-family: var(--precision-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--foreground);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.04em;
+}
+
+html[data-skin="precision"] .session-rail > div > div:last-child > div:nth-child(2) {
+  padding-left: 0;
+  padding-right: 0;
+  padding-bottom: 6px;
+}
+
+html[data-skin="precision"] .session-rail > div > div:last-child > div:nth-child(2) > div {
+  gap: 0;
+}
+
+html[data-skin="precision"] .conv-row {
+  border-radius: 0;
+  border: 0;
+  border-bottom: 1px solid var(--precision-row-line);
+  background: transparent;
+  box-shadow: none;
+  min-height: 31px;
+}
+
+/* 左侧 2px 指示槽：默认透明，选中变实心条，hover 变细微刻度线。 */
+html[data-skin="precision"] .conv-row::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: transparent;
+  pointer-events: none;
+}
+
+html[data-skin="precision"] .conv-row > button:first-child {
+  border-radius: 0;
+  padding-left: 10px;
+  padding-right: 8px;
+}
+
+html[data-skin="precision"] .conv-row:not(.conv-current):hover,
+html[data-skin="precision"] .conv-row:not(.conv-current):focus-within {
+  background: var(--precision-row-hover);
+  box-shadow: none;
+}
+
+html[data-skin="precision"] .conv-row:not(.conv-current):hover::before,
+html[data-skin="precision"] .conv-row:not(.conv-current):focus-within::before {
+  background: repeating-linear-gradient(to bottom, var(--muted-foreground) 0 1px, transparent 1px 4px);
+  opacity: 0.65;
+}
+
+html[data-skin="precision"] .conv-row.conv-current,
+html[data-skin="precision"] .conv-row:has([aria-current="page"]) {
+  background: var(--card);
+  box-shadow: inset 0 1px 0 var(--border), inset 0 -1px 0 var(--border);
+}
+
+html[data-skin="precision"] .conv-row.conv-current::before,
+html[data-skin="precision"] .conv-row:has([aria-current="page"])::before {
+  background: var(--precision-signal);
+  opacity: 1;
+}
+
+html[data-skin="precision"] .conv-row.conv-current button {
+  color: var(--foreground);
+}
+
+html[data-skin="precision"] .conv-row-meta {
+  font-family: var(--precision-mono);
+  font-size: 10px;
+  letter-spacing: 0.02em;
+  font-variant-numeric: tabular-nums;
+}
+
+html[data-skin="precision"] .conv-row-trash {
+  border-radius: 2px;
+  border: 1px solid var(--border);
+  background: var(--card);
+}
+
+/* ========== 5. 主区与对话流：指令单气泡、过程分段开关 ========== */
+
+html[data-skin="precision"] .iris-conversation {
+  background: transparent;
+}
+
+/* 用户消息改为白底硬线指令单：右侧 3px 信号色标，2px 直角，无柔和气泡感。 */
+html[data-skin="precision"] .iris-conversation .is-user > div {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-right: 3px solid var(--precision-signal);
+  border-radius: 2px;
+  box-shadow: none;
+  padding: 8px 13px;
+  line-height: 1.62;
+  color: var(--foreground);
+}
+
+html[data-skin="precision"] .iris-conversation :not(pre) > code {
+  font-family: var(--precision-mono);
+  font-size: 0.88em;
+  background: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  padding: 0 4px;
+}
+
+html[data-skin="precision"] .iris-conversation pre {
+  border-radius: 2px;
+  box-shadow: none;
+}
+
+html[data-skin="precision"] .iris-artifact,
+html[data-skin="precision"] .iris-surface {
+  border-radius: 2px;
+  border: 1px solid var(--border);
+  background: var(--card);
+  box-shadow: none;
+}
+
+html[data-skin="precision"] .iris-error {
+  border-radius: 2px;
+  border: 1px solid color-mix(in srgb, var(--destructive) 38%, var(--border));
+  border-left: 3px solid var(--destructive);
+  background: color-mix(in srgb, var(--destructive) 6%, var(--card));
+  box-shadow: none;
+  font-family: var(--precision-mono);
+  font-size: 11.5px;
+}
+
+/* 折叠过程段：等宽诊断轨道头 + 流内方块开关（展开实心、收起空心）。 */
+html[data-skin="precision"] .process-segment > button {
+  width: fit-content;
+  max-width: 100%;
+  font-family: var(--precision-mono);
+  font-size: 11px;
+  letter-spacing: 0.03em;
+  padding: 2px 8px 2px 6px;
+  border: 1px solid transparent;
+  border-radius: 2px;
+  color: var(--muted-foreground);
+}
+
+html[data-skin="precision"] .process-segment > button::before {
+  content: "";
+  display: inline-block;
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border: 1px solid currentColor;
+  background: transparent;
+}
+
+html[data-skin="precision"] .process-segment > button:hover {
+  border-color: var(--border);
+  background: var(--sidebar);
+  color: var(--foreground);
+}
+
+html[data-skin="precision"] .process-segment[data-open="true"] > button {
+  border-color: var(--border);
+  background: var(--sidebar);
+  color: var(--foreground);
+}
+
+html[data-skin="precision"] .process-segment[data-open="true"] > button::before {
+  background: var(--precision-signal);
+  border-color: var(--precision-signal);
+}
+
+html[data-skin="precision"] .process-segment[data-live="true"] > button {
+  color: var(--precision-signal);
+  border-color: color-mix(in srgb, var(--precision-signal) 32%, var(--border));
+}
+
+/* ========== 6. 工具卡：模块化仪器单元 ========== */
+
+@keyframes precision-bar-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.32; }
+}
+
+html[data-skin="precision"] .term-tool-card {
+  border: 1px solid var(--border);
+  border-left: 3px solid #8b96a3;
+  border-radius: 2px;
+  background: var(--card);
+  box-shadow: none;
+  transition: border-color 0.16s ease;
+}
+
+html.dark[data-skin="precision"] .term-tool-card {
+  border-left-color: #6c7987;
+}
+
+html[data-skin="precision"] .term-tool-card > div:first-child {
+  border-radius: 1px;
+}
+
+/* 完成：墨绿状态条；待审批/其它：中性石墨条；出错：信号红状态条。 */
+html[data-skin="precision"] .term-tool-card:has(.term-status.done) {
+  border-left-color: var(--precision-ok);
+}
+
+html[data-skin="precision"] .term-tool-card:has(.term-status.text-amber-700) {
+  border-left-color: var(--precision-warn);
+}
+
+html[data-skin="precision"] .term-tool-card:has(.term-status.text-destructive) {
+  border-color: color-mix(in srgb, var(--destructive) 38%, var(--border));
+  border-left-color: var(--destructive);
+  box-shadow: none;
+}
+
+/* 运行中：左侧状态条贴边覆盖并做克制的透明度呼吸，不带任何外扩光晕。 */
+html[data-skin="precision"] .term-tool-card[data-focus-active="true"],
+html[data-skin="precision"] .term-tool-card:has(.term-status.running) {
+  border-color: color-mix(in srgb, var(--precision-signal) 45%, var(--border));
+  border-left-color: var(--precision-signal);
+  background: var(--card);
+  box-shadow: none;
+}
+
+html[data-skin="precision"] .term-tool-card[data-focus-active="true"]::before,
+html[data-skin="precision"] .term-tool-card:has(.term-status.running)::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  background: var(--precision-signal);
+  pointer-events: none;
+  animation: precision-bar-pulse 1.8s ease-in-out infinite;
+}
+
+html[data-skin="precision"] .term-head {
+  font-family: var(--precision-mono);
+  background: var(--card);
+  border-radius: 0;
+  letter-spacing: -0.01em;
+}
+
+html[data-skin="precision"] .term-head:hover {
+  background: color-mix(in srgb, var(--muted) 50%, var(--card));
+}
+
+html[data-skin="precision"] .term-tool-card[data-state="open"] .term-head {
+  border-bottom: 1px solid var(--border);
+  background: color-mix(in srgb, var(--muted) 32%, var(--card));
+}
+
+html[data-skin="precision"] .term-tool-card .term-prompt {
+  color: var(--precision-signal);
+}
+
+html[data-skin="precision"] .term-head > span:first-of-type {
+  font-family: var(--precision-mono);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+}
+
+html[data-skin="precision"] .tool-head-right {
+  gap: 6px;
+}
+
+/* 铭牌徽章：2px 微圆角、1px 细边框、等宽小字。不改动 display，保留紧凑态与窄容器隐藏规则。 */
+html[data-skin="precision"] .term-tool-card .tool-tag {
+  padding: 0 5px;
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  background: var(--sidebar);
+  color: var(--muted-foreground);
+  font-family: var(--precision-mono);
+  font-size: 10px;
+  line-height: 15px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  vertical-align: middle;
+  box-shadow: inset 0 1px 0 var(--precision-bevel);
+}
+
+html[data-skin="precision"] .term-status {
+  min-height: 18px;
+  padding: 0 5px;
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  background: var(--sidebar);
+  color: var(--foreground);
+  font-family: var(--precision-mono);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 16px;
+  letter-spacing: 0.05em;
+  font-variant-numeric: tabular-nums;
+  box-shadow: inset 0 1px 0 var(--precision-bevel);
+}
+
+html[data-skin="precision"] .term-status.done {
+  color: var(--precision-ok);
+  border-color: color-mix(in srgb, var(--precision-ok) 35%, var(--border));
+  background: color-mix(in srgb, var(--precision-ok) 7%, var(--card));
+}
+
+html[data-skin="precision"] .term-status.running {
+  color: var(--precision-signal);
+  border-color: color-mix(in srgb, var(--precision-signal) 42%, var(--border));
+  background: color-mix(in srgb, var(--precision-signal) 8%, var(--card));
+  font-weight: 600;
+}
+
+html[data-skin="precision"] .term-status.text-destructive {
+  color: var(--destructive);
+  border-color: color-mix(in srgb, var(--destructive) 42%, var(--border));
+  background: color-mix(in srgb, var(--destructive) 7%, var(--card));
+}
+
+html[data-skin="precision"] .term-status.text-amber-700 {
+  color: var(--precision-warn);
+  border-color: color-mix(in srgb, var(--precision-warn) 38%, var(--border));
+  background: color-mix(in srgb, var(--precision-warn) 8%, var(--card));
+}
+
+/* 计时读数窗：内凹小 LCD 铭牌，等宽表格数字。 */
+html[data-skin="precision"] .term-tool-card .term-dur {
+  padding: 1px 4px;
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  background: var(--muted);
+  color: var(--foreground);
+  font-family: var(--precision-mono);
+  font-size: 10px;
+  line-height: 14px;
+  letter-spacing: 0.04em;
+  font-variant-numeric: tabular-nums;
+  box-shadow: inset 0 1px 1px var(--precision-inset-soft);
+}
+
+html[data-skin="precision"] .term-body,
+html[data-skin="precision"] .tool-extra-input {
+  font-family: var(--precision-mono);
+  letter-spacing: -0.01em;
+}
+
+html[data-skin="precision"] .term-body {
+  font-size: 11.5px;
+}
+
+html[data-skin="precision"] .term-tool-card pre {
+  border-radius: 2px;
+  border-color: var(--border);
+  background: var(--sidebar);
+  box-shadow: inset 0 1px 2px var(--precision-inset-soft);
+}
+
+html[data-skin="precision"] .term-tool-card [data-slot="alert"] {
+  border-radius: 0;
+  border-left: 0;
+  border-right: 0;
+  border-bottom: 0;
+  border-top: 1px solid color-mix(in srgb, var(--precision-warn) 30%, var(--border));
+  background: color-mix(in srgb, var(--precision-warn) 7%, var(--card));
+  box-shadow: none;
+}
+
+html[data-skin="precision"] .term-tool-card [data-slot="alert"] button[data-variant="default"] {
+  background-color: var(--precision-warn);
+  background-image: none;
+  border-color: color-mix(in srgb, var(--precision-warn) 80%, #000000);
+  color: #ffffff;
+}
+
+/* ========== 7. 输入控制台：凹槽槽位、对焦刻度角、读数提示 ========== */
+
+html[data-skin="precision"] .composer-shell {
+  background: transparent;
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+  padding-bottom: 12px;
+}
+
+html[data-skin="precision"] .composer-shell[data-empty="true"] {
+  border-top-color: transparent;
+  background: transparent;
+}
+
+/* 输入框外框：清晰 1px 硬线 + 内部极浅凹槽；放开 overflow 让对焦角画在外侧。 */
+html[data-skin="precision"] .composer-shell [data-slot="input-group"] {
+  position: relative;
+  overflow: visible;
+  border: 1px solid var(--input);
+  border-radius: 3px !important;
+  background: var(--card);
+  box-shadow: inset 0 1px 2px var(--precision-inset-soft);
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+/* 内缘顶部极细标尺刻度：位于 y=0..3px，避开文字区。 */
+html[data-skin="precision"] .composer-shell [data-slot="input-group"]::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 14px;
+  right: 14px;
+  height: 3px;
+  background-image: repeating-linear-gradient(90deg, var(--precision-tick) 0 1px, transparent 1px 6px);
+  background-repeat: repeat-x;
+  pointer-events: none;
+}
+
+/* 聚焦取景框四角短粗刻度线：双层渐变画四个 L 角，位于槽位外侧 -5px，透明中心不碰文字。 */
+html[data-skin="precision"] .composer-shell [data-slot="input-group"]::before {
+  content: "";
+  position: absolute;
+  inset: -5px;
+  opacity: 0;
+  transition: opacity 0.15s ease;
+  pointer-events: none;
+  background-image:
+    linear-gradient(var(--precision-signal), var(--precision-signal)),
+    linear-gradient(var(--precision-signal), var(--precision-signal)),
+    linear-gradient(var(--precision-signal), var(--precision-signal)),
+    linear-gradient(var(--precision-signal), var(--precision-signal)),
+    linear-gradient(var(--precision-signal), var(--precision-signal)),
+    linear-gradient(var(--precision-signal), var(--precision-signal)),
+    linear-gradient(var(--precision-signal), var(--precision-signal)),
+    linear-gradient(var(--precision-signal), var(--precision-signal));
+  background-repeat: no-repeat;
+  background-size:
+    9px 2px, 2px 9px,
+    9px 2px, 2px 9px,
+    9px 2px, 2px 9px,
+    9px 2px, 2px 9px;
+  background-position:
+    0 0, 0 0,
+    100% 0, 100% 0,
+    0 100%, 0 100%,
+    100% 100%, 100% 100%;
+}
+
+html[data-skin="precision"] .composer-shell [data-slot="input-group"]:focus-within,
+html[data-skin="precision"] .composer-shell [data-slot="input-group"]:has([data-slot="input-group-control"]:focus-visible),
+html.dark[data-skin="precision"] .composer-shell [data-slot="input-group"]:focus-within,
+html.dark[data-skin="precision"] .composer-shell [data-slot="input-group"]:has([data-slot="input-group-control"]:focus-visible) {
+  border-color: var(--precision-signal);
+  box-shadow: inset 0 1px 2px var(--precision-inset-soft), 0 0 0 1px color-mix(in srgb, var(--precision-signal) 22%, transparent);
+}
+
+html[data-skin="precision"] .composer-shell [data-slot="input-group"]:focus-within::before,
+html[data-skin="precision"] .composer-shell [data-slot="input-group"]:has([data-slot="input-group-control"]:focus-visible)::before {
+  opacity: 1;
+}
+
+html[data-skin="precision"] .composer-shell [data-slot="input-group-control"],
+html[data-skin="precision"] .composer-shell [data-slot="input-group-control"]:focus-visible {
+  background: transparent;
+  box-shadow: none;
+  caret-color: var(--precision-signal);
+}
+
+html[data-skin="precision"] .composer-shell [data-slot="input-group-control"]::placeholder {
+  color: color-mix(in srgb, var(--muted-foreground) 82%, transparent);
+}
+
+/* 底部工具行：细线分隔的仪表控制条。 */
+html[data-skin="precision"] .composer-shell [data-slot="input-group"] > [data-slot="input-group-addon"][data-align="block-end"] {
+  border-top: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
+  background: color-mix(in srgb, var(--sidebar) 62%, var(--card));
+  padding: 4px 8px 6px;
+}
+
+html[data-skin="precision"] .composer-shell [data-slot="input-group-addon"] [data-slot="button"][data-variant="ghost"] {
+  height: 22px;
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  background: var(--card);
+  color: var(--foreground);
+  font-family: var(--precision-mono);
+  font-size: 10.5px;
+  letter-spacing: 0.02em;
+  box-shadow: inset 0 1px 0 var(--precision-key-top-hi);
+}
+
+html[data-skin="precision"] .composer-shell [data-slot="input-group-addon"] [data-slot="button"][data-variant="ghost"]:hover {
+  background: var(--muted);
+  border-color: var(--input);
+}
+
+html[data-skin="precision"] .composer-shell [data-slot="input-group-addon"] [data-slot="button"][data-variant="ghost"] > svg:first-child {
+  color: var(--precision-signal);
+}
+
+html[data-skin="precision"] .composer-shell [data-slot="input-group-addon"] > div > span {
+  font-family: var(--precision-mono);
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  color: var(--precision-signal);
+}
+
+/* Shift+Enter 提示：键帽图例式参数读数牌（不设置 display，保留窄容器隐藏）。 */
+html[data-skin="precision"] .composer-hint {
+  font-family: var(--precision-mono);
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  line-height: 14px;
+  padding: 1px 5px;
+  border: 1px solid var(--border);
+  border-bottom-color: var(--input);
+  border-radius: 2px;
+  background: var(--card);
+  color: var(--muted-foreground);
+  font-variant-numeric: tabular-nums;
+  box-shadow: inset 0 1px 0 var(--precision-key-top-hi), 0 1px 0 var(--border);
+  vertical-align: middle;
+}
+
+/* 右下角发送键：方正实心小钮，硬边高光与机械按压行程。 */
+html[data-skin="precision"] .composer-shell [data-slot="input-group-addon"] > button[data-slot="button"] {
+  width: 26px;
+  height: 26px;
+  border-radius: 2px;
+  border: 1px solid var(--precision-btn-border);
+  background-color: var(--precision-btn-bg);
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.12) 0%, rgba(0, 0, 0, 0.08) 100%);
+  color: #ffffff;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 1px 0 rgba(0, 0, 0, 0.16);
+}
+
+html[data-skin="precision"] .composer-shell [data-slot="input-group-addon"] > button[data-slot="button"]:enabled:hover {
+  background-color: var(--precision-btn-hover);
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.16) 0%, rgba(0, 0, 0, 0.06) 100%);
+  color: #ffffff;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.3), 0 0 0 2px var(--card), 0 0 0 3px var(--precision-signal);
+}
+
+html[data-skin="precision"] .composer-shell [data-slot="input-group-addon"] > button[data-slot="button"]:enabled:active {
+  background-image: none;
+  box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.3);
+  transform: translateY(1px);
+}
+
+html[data-skin="precision"] .composer-shell [data-slot="input-group-addon"] > button[data-slot="button"][data-variant="destructive"] {
+  border-color: color-mix(in srgb, var(--destructive) 70%, #000000);
+  background-color: var(--destructive);
+  background-image: none;
+  color: #ffffff;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22);
+}
+
+html[data-skin="precision"] .composer-shell [data-slot="input-group-addon"] > button[data-slot="button"][data-variant="destructive"]:enabled:hover {
+  background-color: var(--destructive);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 0 0 2px var(--card), 0 0 0 3px var(--destructive);
+}
+
+/* 建议标签：等宽小标签按钮，hover 左侧出现信号刻度条。 */
+html[data-skin="precision"] .suggestions button {
+  height: 28px;
+  border-radius: 2px;
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--foreground);
+  font-family: var(--precision-mono);
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  box-shadow: inset 0 1px 0 var(--precision-key-top-hi), 0 1px 0 var(--precision-inset-soft);
+}
+
+html[data-skin="precision"] .suggestions button > svg {
+  color: var(--precision-signal);
+}
+
+html[data-skin="precision"] .suggestions button:hover {
+  background: color-mix(in srgb, var(--precision-signal) 5%, var(--card));
+  border-color: color-mix(in srgb, var(--precision-signal) 42%, var(--border));
+  color: var(--foreground);
+  box-shadow: inset 2px 0 0 var(--precision-signal), inset 0 1px 0 var(--precision-key-top-hi);
+}
+
+html[data-skin="precision"] .suggestions button:active {
+  background: var(--muted);
+  box-shadow: inset 2px 0 0 var(--precision-signal), inset 0 1px 3px rgba(0, 0, 0, 0.12);
+}
+
+/* ========== 8. 欢迎空态：校准靶标、几何标题、游标卡尺分隔线 ========== */
+
+html[data-skin="precision"] .welcome {
+  margin-bottom: 20px;
+}
+
+html[data-skin="precision"] .welcome svg {
+  width: 46px;
+  height: 46px;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  background: var(--card);
+  color: var(--precision-signal);
+  box-shadow: 0 0 0 3px var(--background), 0 0 0 4px var(--precision-tick-strong);
+}
+
+html[data-skin="precision"] .welcome h1 {
+  margin-top: 16px;
+  font-family: var(--precision-sans);
+  font-size: clamp(19px, 2.4cqi, 23px);
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -0.02em;
+  color: var(--foreground);
+}
+
+/* h1 下方游标卡尺式极细分隔线：流内装饰块，纯线条刻度不含文字。 */
+html[data-skin="precision"] .welcome::after {
+  content: "";
+  display: block;
+  width: min(280px, 72%);
+  height: 7px;
+  margin: 12px auto 0;
+  border-top: 1px solid var(--border);
+  background-image:
+    linear-gradient(90deg, var(--precision-signal), var(--precision-signal)),
+    repeating-linear-gradient(90deg, var(--precision-tick-strong) 0 1px, transparent 1px 10px);
+  background-size: 24px 1px, 100% 4px;
+  background-position: center top, left top;
+  background-repeat: no-repeat;
+}
+
+/* ========== 9. 浮层、弹窗、表单控件与回到底部按钮 ========== */
+
+html[data-skin="precision"] [data-slot="dialog-overlay"] {
+  background-color: rgba(14, 19, 25, 0.42);
+  backdrop-filter: none;
+}
+
+html[data-skin="precision"] [data-slot="dialog-content"] {
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: var(--popover);
+  box-shadow: 6px 6px 0 var(--precision-hard-shadow), 0 0 0 1px rgba(0, 0, 0, 0.04);
+  gap: 14px;
+  padding: 16px;
+}
+
+html[data-skin="precision"] [data-slot="dialog-header"] {
+  padding-bottom: 10px;
+  padding-right: 32px;
+  border-bottom: 1px solid var(--border);
+  gap: 6px;
+}
+
+html[data-skin="precision"] [data-slot="dialog-title"] {
+  font-family: var(--precision-mono);
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  line-height: 20px;
+}
+
+html[data-skin="precision"] [data-slot="dialog-description"] {
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+html[data-skin="precision"] [data-slot="dialog-footer"] {
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+html[data-skin="precision"] [data-slot="dialog-close"] {
+  top: 12px;
+  right: 12px;
+  border: 1px solid var(--precision-key-border);
+  border-radius: 2px;
+  background: var(--card);
+  box-shadow: inset 0 1px 0 var(--precision-key-top-hi);
+}
+
+html[data-skin="precision"] [data-slot="popover-content"],
+html[data-skin="precision"] [data-slot="dropdown-menu-content"],
+html[data-skin="precision"] [data-slot="dropdown-menu-sub-content"],
+html[data-skin="precision"] [data-slot="select-content"],
+html[data-skin="precision"] [data-slot="hover-card-content"] {
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: var(--popover);
+  color: var(--popover-foreground);
+  box-shadow: 4px 4px 0 var(--precision-hard-shadow);
+  backdrop-filter: none;
+}
+
+html[data-skin="precision"] [data-slot="dropdown-menu-item"],
+html[data-skin="precision"] [data-slot="dropdown-menu-checkbox-item"],
+html[data-skin="precision"] [data-slot="dropdown-menu-radio-item"],
+html[data-skin="precision"] [data-slot="select-item"],
+html[data-skin="precision"] [data-slot="command-item"] {
+  border-radius: 2px;
+  font-size: 12px;
+}
+
+html[data-skin="precision"] [data-slot="dropdown-menu-item"]:focus,
+html[data-skin="precision"] [data-slot="dropdown-menu-checkbox-item"]:focus,
+html[data-skin="precision"] [data-slot="select-item"]:focus,
+html[data-skin="precision"] [data-slot="command-item"][data-selected="true"] {
+  background: color-mix(in srgb, var(--precision-signal) 10%, var(--popover));
+  color: var(--foreground);
+  box-shadow: inset 2px 0 0 var(--precision-signal);
+}
+
+html[data-skin="precision"] [data-slot="dropdown-menu-label"],
+html[data-skin="precision"] [data-slot="select-label"] {
+  font-family: var(--precision-mono);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted-foreground);
+}
+
+html[data-skin="precision"] [data-slot="dropdown-menu-shortcut"],
+html[data-skin="precision"] [data-slot="command-shortcut"] {
+  font-family: var(--precision-mono);
+  font-size: 10px;
+  letter-spacing: 0.04em;
+}
+
+html[data-skin="precision"] [data-slot="tooltip-content"] {
+  border-radius: 2px;
+  font-family: var(--precision-mono);
+  font-size: 10.5px;
+  letter-spacing: 0.02em;
+}
+
+/* 弹窗内输入框、下拉触发器：方角细线 + 浅内凹。 */
+html[data-skin="precision"] [data-slot="input"],
+html[data-skin="precision"] [data-slot="textarea"],
+html[data-skin="precision"] [data-slot="select-trigger"] {
+  border-radius: 2px;
+  border-color: var(--input);
+  background: var(--card);
+  box-shadow: inset 0 1px 2px var(--precision-inset-soft);
+}
+
+html[data-skin="precision"] [data-slot="input"]:focus-visible,
+html[data-skin="precision"] [data-slot="textarea"]:focus-visible,
+html[data-skin="precision"] [data-slot="select-trigger"]:focus-visible {
+  border-color: var(--precision-signal);
+  box-shadow: inset 0 1px 2px var(--precision-inset-soft), 0 0 0 2px color-mix(in srgb, var(--precision-signal) 18%, transparent);
+}
+
+html[data-skin="precision"] [data-slot="badge"] {
+  border-radius: 2px;
+  font-family: var(--precision-mono);
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  border-color: var(--border);
+}
+
+html[data-skin="precision"] [data-slot="switch"] {
+  border-radius: 2px;
+  border: 1px solid var(--input);
+  background: var(--muted);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.12);
+}
+
+html[data-skin="precision"] [data-slot="switch"][data-state="checked"] {
+  background: var(--precision-btn-bg);
+  border-color: var(--precision-btn-border);
+}
+
+html[data-skin="precision"] [data-slot="switch-thumb"] {
+  border-radius: 1px;
+  background: var(--card);
+  border: 1px solid rgba(0, 0, 0, 0.18);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.7);
+}
+
+html[data-skin="precision"] [data-slot="checkbox"] {
+  border-radius: 2px;
+  border-color: var(--input);
+  box-shadow: inset 0 1px 1px var(--precision-inset-soft);
+}
+
+/* 工具策略弹窗内滚动表与三元开关：统一成凹槽轨道与细线行。 */
+html[data-skin="precision"] [data-slot="dialog-content"] .overflow-y-auto.rounded-lg {
+  border-radius: 2px;
+  border-color: var(--border);
+  background: var(--card);
+}
+
+html[data-skin="precision"] [role="group"][aria-label$="状态"] {
+  border-radius: 4px;
+  padding: 3px;
+  gap: 2px;
+  border: 1px solid var(--border);
+  background: var(--precision-groove-bg);
+  box-shadow: var(--precision-groove-shadow);
+}
+
+html[data-skin="precision"] [role="group"][aria-label$="状态"] button {
+  border-radius: 2px;
+  border: 1px solid transparent;
+  font-family: var(--precision-mono);
+  font-size: 10.5px;
+  box-shadow: none;
+}
+
+html[data-skin="precision"] [role="group"][aria-label$="状态"] button[aria-pressed="true"] {
+  background: var(--precision-key-active-bg);
+  border-color: var(--input);
+  color: var(--foreground);
+  box-shadow: var(--precision-slider-shadow);
+}
+
+html[data-skin="precision"] [role="log"] + button.rounded-full,
+html[data-skin="precision"] .iris-conversation button.rounded-full {
+  border-radius: 2px;
+  border: 1px solid var(--border);
+  background: var(--popover);
+  box-shadow: 3px 3px 0 var(--precision-hard-shadow);
+  color: var(--foreground);
+}
+
+html[data-skin="precision"] .iris-notice {
+  border-radius: 2px;
+  border: 1px solid var(--border);
+  background: var(--popover);
+  box-shadow: 4px 4px 0 var(--precision-hard-shadow);
+  font-family: var(--precision-mono);
+  font-size: 11px;
+  letter-spacing: 0.02em;
+  backdrop-filter: none;
+}
+
+/* ========== 10. 紧凑视口与短屏适配（保持基础响应式意图） ========== */
+
+@media (max-height: 620px) {
+  html[data-skin="precision"] .welcome svg {
+    width: 36px;
+    height: 36px;
+    padding: 6px;
+  }
+  html[data-skin="precision"] .welcome {
+    margin-block: 8px 12px;
+  }
+  html[data-skin="precision"] .welcome h1 {
+    margin-top: 10px;
+    font-size: 18px;
+  }
+  html[data-skin="precision"] .welcome::after {
+    margin-top: 8px;
+  }
+}
+
+@media (max-width: 760px) {
+  html[data-skin="precision"] .wordmark {
+    padding: 4px 6px;
+    font-size: 11.5px;
+  }
+  html[data-skin="precision"] .conv-row-meta {
+    font-size: 9.5px;
+  }
+}
+
+@media (max-width: 570px) {
+  html[data-skin="precision"] .conv-row > button:first-child {
+    padding-left: 8px;
+    padding-right: 6px;
+  }
+}

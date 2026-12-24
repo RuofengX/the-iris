@@ -41,7 +41,7 @@ export function ModelDialog({
   const [error, setError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
 
-  // 只在「打开」这一刻用当前配置回填（API key 永不复显）；
+  // 只在「打开」这一刻用当前配置回填（API 密钥 永不复显）；
   // 打开期间的 state 变化不会把正在输入的内容冲掉。
   const latest = useRef(state)
   latest.current = state
@@ -70,7 +70,7 @@ export function ModelDialog({
       return
     }
     if (!configured && !nextApiKey) {
-      setError("首次配置需要填写 API key。")
+      setError("首次配置需要填写 API 密钥。")
       return
     }
 
@@ -119,49 +119,48 @@ export function ModelDialog({
             <DialogTitle>{configured ? "模型配置" : "配置模型"}</DialogTitle>
             <DialogDescription>
               {configured
-                ? "修改模型名或接口地址，API key 留空表示不变。"
-                : "填写模型名、接口地址与 API key 后即可开始对话。"}
+                ? "API 密钥留空时，继续使用已保存的密钥。"
+                : "填写模型名、接口地址与 API 密钥后即可开始对话。"}
             </DialogDescription>
           </DialogHeader>
 
-          {/* 表单列：标签与输入框间距 6px（gap-1.5），输入框与提交按钮同高 32px。 */}
-          <FieldGroup className="gap-4">
-            <Field className="gap-1.5">
+          <FieldGroup className="gap-3">
+            <Field className="gap-2">
               <FieldLabel className="text-xs leading-4" htmlFor="provider-model">
                 模型名
               </FieldLabel>
               <Input
                 autoComplete="off"
-                className="h-8 px-3 text-xs"
+                className="h-action px-2.5 font-mono text-xs"
                 id="provider-model"
                 onChange={(event) => setModel(event.target.value)}
                 placeholder="deepseek-chat"
                 value={model}
               />
             </Field>
-            <Field className="gap-1.5">
+            <Field className="gap-2">
               <FieldLabel className="text-xs leading-4" htmlFor="provider-base-url">
                 接口地址
               </FieldLabel>
               <Input
                 autoComplete="off"
-                className="h-8 px-3 text-xs"
+                className="h-action px-2.5 font-mono text-xs"
                 id="provider-base-url"
                 onChange={(event) => setBaseUrl(event.target.value)}
                 placeholder="https://api.deepseek.com"
                 value={baseUrl}
               />
             </Field>
-            <Field className="gap-1.5">
+            <Field className="gap-2">
               <FieldLabel className="text-xs leading-4" htmlFor="provider-api-key">
-                API key
+                API 密钥
               </FieldLabel>
               <Input
                 autoComplete="off"
-                className="h-8 px-3 text-xs"
+                className="h-action px-2.5 font-mono text-xs"
                 id="provider-api-key"
                 onChange={(event) => setApiKey(event.target.value)}
-                placeholder={configured ? "留空表示不变" : "sk-..."}
+                placeholder={configured ? "保留现有密钥" : "输入 API 密钥"}
                 type="password"
                 value={apiKey}
               />
@@ -169,9 +168,8 @@ export function ModelDialog({
             {error && <FieldError className="text-xs leading-4">{error}</FieldError>}
           </FieldGroup>
 
-          {/* 底部右缘与输入框右缘同线（均距弹窗右缘 24px）。 */}
           <DialogFooter>
-            <Button className="h-8" disabled={saving} type="submit">
+            <Button className="h-action px-4" disabled={saving} size="sm" type="submit" variant="default">
               {saving ? "保存中…" : "保存"}
             </Button>
           </DialogFooter>

@@ -17,7 +17,7 @@ export const Suggestions = ({
   ...props
 }: SuggestionsProps) => (
   <ScrollArea className="w-full overflow-x-auto whitespace-nowrap" {...props}>
-    <div className={cn("flex w-max flex-nowrap items-center gap-2", className)}>
+    <div className={cn("flex w-max flex-nowrap items-center gap-1.5", className)}>
       {children}
     </div>
     <ScrollBar className="hidden" orientation="horizontal" />
@@ -34,7 +34,7 @@ export const Suggestion = ({
   onClick,
   className,
   variant = "outline",
-  size = "sm",
+  size = "xs",
   children,
   ...props
 }: SuggestionProps) => {
@@ -44,7 +44,7 @@ export const Suggestion = ({
 
   return (
     <Button
-      className={cn("cursor-pointer rounded-[4px]! px-3", className)}
+      className={cn("cursor-pointer rounded-md px-3 font-normal text-xs text-muted-foreground hover:text-foreground", className)}
       onClick={handleClick}
       size={size}
       type="button"

@@ -68,7 +68,7 @@ export const Confirmation = ({
 
   return (
     <ConfirmationContext.Provider value={contextValue}>
-      <Alert className={cn("flex flex-col gap-2", className)} {...props} />
+      <Alert className={cn("flex flex-col gap-1.5 rounded-md border-border/60 bg-card p-3 transition-colors duration-150", className)} {...props} />
     </ConfirmationContext.Provider>
   );
 };
@@ -156,7 +156,7 @@ export const ConfirmationActions = ({
 
   return (
     <div
-      className={cn("flex items-center justify-end gap-2 self-end", className)}
+      className={cn("flex flex-wrap items-center justify-end gap-1.5 self-center", className)}
       {...props}
     />
   );
@@ -164,6 +164,6 @@ export const ConfirmationActions = ({
 
 export type ConfirmationActionProps = ComponentProps<typeof Button>;
 
-export const ConfirmationAction = (props: ConfirmationActionProps) => (
-  <Button className="h-7 px-2.5 text-xs" type="button" {...props} />
+export const ConfirmationAction = ({ className, size = "xs", ...props }: ConfirmationActionProps) => (
+  <Button className={cn("rounded-sm transition-colors duration-150", className)} size={size} type="button" {...props} />
 );

@@ -1,14 +1,22 @@
-// 顶栏：品牌与状态点、当前模型，右上角一排按钮——工具与策略 / 设置 / 归档 / 清空；
+// 顶栏：品牌与状态、当前智能体、常用工具和会话操作菜单；
 // 桌面壳里再补上窗口按钮（最小化 / 最大化 / 关闭）并充当可拖动的标题栏。
 
+import { IrisMark } from "@/components/iris-mark"
 import {
   ArchiveIcon,
+  MoreIcon,
   Grid2X2Icon,
+  MonitorIcon,
   MoonIcon,
+  RouterIcon,
   SunIcon,
   SlidersHorizontalIcon,
   Trash2Icon,
-} from "lucide-react"
+  WindowCloseIcon,
+  WindowMaxIcon,
+  WindowMinIcon,
+} from "@/components/icons"
+import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem } from "@/components/ui/dropdown-menu"
 import { Button } from "@/components/ui/button"
 import {
   Tooltip,
@@ -31,12 +39,22 @@ import type { AppState } from "@/lib/types"
 
 export type TopBarProps = {
   state: AppState | null
+  loadFailed?: boolean
   streaming?: boolean
   hasMessages?: boolean
   onOpenTools: () => void
   onOpenSettings: () => void
   onResetSession: () => void
   onArchive: () => void
+  /** 智能体与会话选择器（渲染在状态点右侧）。 */
+  agentSlot?: React.ReactNode
+  /** 对端审批中心（渲染在右侧按钮组里）。 */
+  approvalSlot?: React.ReactNode
+  browserOpen?: boolean
+  onToggleBrowser?: () => void
+  onOpenPeers?: () => void
+  /** 设备按钮是否提示未读状态（如新候选）。 */
+  peersAttention?: boolean
 }
 
 type Status = { label: string; dot: string; title?: string }
@@ -47,41 +65,40 @@ function statusOf(state: AppState | null, streaming: boolean): Status {
   }
   if (!state.runtime.running) {
     return {
-      label: "后端未运行",
+      label: "服务未启动",
       dot: "bg-destructive",
       title: state.runtime.error,
     }
   }
   if (!state.configured) {
-    return { label: "模型未配置", dot: "bg-amber-500" }
+    return { label: "模型未配置", dot: "bg-[#c28b45]" }
   }
   if (streaming) {
-    return { label: "执行中", dot: "bg-[var(--glow-a,#6ec6ff)]", title: "模型正在处理当前回合" }
+    return { label: "执行中", dot: "bg-primary", title: "模型正在处理当前回合" }
   }
-  return { label: "就绪", dot: "bg-emerald-500", title: "已连接，可发送消息" }
+  return { label: "就绪", dot: "bg-[#4f9478]", title: "已连接，可发送消息" }
 }
 
 type IconActionProps = {
   label: string
   onClick: () => void
-  danger?: boolean
-  disabled?: boolean
+  active?: boolean
   children: React.ReactNode
 }
 
-function IconAction({ label, onClick, danger, disabled, children }: IconActionProps) {
+function IconAction({ label, onClick, active, children }: IconActionProps) {
   return (
     <Tooltip>
       <TooltipTrigger asChild>
         <Button
           aria-label={label}
-          disabled={disabled}
+          aria-pressed={active}
           className={cn(
-            "top-icon-btn size-[26px] border border-transparent p-0 text-muted-foreground hover:border-border hover:bg-muted/60 hover:text-foreground",
-            danger && "hover:text-destructive"
+            "size-6 p-0 text-muted-foreground hover:bg-muted hover:text-foreground [&_svg:not([class*='size-'])]:size-3.5",
+            active && "top-icon-active"
           )}
           onClick={onClick}
-          size="icon-xs"
+          size="icon-sm"
           type="button"
           variant="ghost"
         >
@@ -95,14 +112,21 @@ function IconAction({ label, onClick, danger, disabled, children }: IconActionPr
 
 export function TopBar({
   state,
+  loadFailed = false,
   streaming = false,
   hasMessages = false,
   onOpenTools,
   onOpenSettings,
   onResetSession,
   onArchive,
+  agentSlot,
+  approvalSlot,
+  browserOpen = false,
+  onToggleBrowser,
+  onOpenPeers,
+  peersAttention = false,
 }: TopBarProps) {
-  const status = statusOf(state, streaming)
+  const status: Status = loadFailed ? { label: "连接失败", dot: "bg-destructive" } : statusOf(state, streaming)
   const [dark, setDark] = useState(() =>
     typeof document !== "undefined" && document.documentElement.classList.contains("dark")
   )
@@ -122,47 +146,56 @@ export function TopBar({
 
   return (
     <header
-      className="relative z-20 h-11 shrink-0 border-b bg-background select-none"
-      // 桌面壳没有原生标题栏：顶栏空白处按下即拖窗口。
+      className="app-header relative z-20 h-10 shrink-0 select-none border-b bg-sidebar"
+      // 桌面壳没有原生标题栏：顶栏非交互空白处按下即拖窗口。
       onMouseDown={(event) => {
-        if (desktop && event.button === 0 && event.target === event.currentTarget) {
-          startWindowDrag()
+        if (!desktop || event.button !== 0) {
+          return
         }
+        const target = event.target as HTMLElement | null
+        if (target?.closest("button, input, select, textarea, a, [role='button'], [role='switch']")) {
+          return
+        }
+        startWindowDrag()
       }}
     >
       <div
-        className={cn("app-column-inner flex h-full items-center justify-between gap-3", macLeftPadding && "!pl-[76px]")}
-        
+        className={cn("flex h-full w-full items-center justify-between gap-2 px-4", macLeftPadding && "!pl-[76px]")}
       >
-      <div
-        className="flex min-w-0 items-center gap-2.5"
-        onMouseDown={(event) => {
-          if (desktop && event.button === 0) {
-            startWindowDrag()
-          }
-        }}
-      >
-        <span className="font-semibold text-sm tracking-tight">Iris</span>
+      <div className="flex min-w-0 items-center gap-2">
+        <span className="wordmark flex shrink-0 items-center gap-2 text-foreground"><IrisMark className="size-5 text-foreground" />智瞳</span>
         <span
-          className="flex items-center gap-1.5 text-muted-foreground text-xs"
-          title={status.title}
+          className="flex h-action shrink-0 items-center gap-1.5 text-caption leading-none text-muted-foreground"
+          aria-label={status.label}
+          title={status.title ?? status.label}
         >
-          <span className={cn("size-[7px] shrink-0", status.dot)} />
-          {status.label}
+          <span className={cn("status-light size-1.5 shrink-0 rounded-full", status.dot)} />
+          <span className="hidden leading-none min-[900px]:inline">{status.label}</span>
         </span>
+        {agentSlot && <span aria-hidden="true" className="mx-1 h-5 w-px shrink-0 bg-border" />}
+        {agentSlot}
       </div>
 
-      <div className="flex min-w-0 items-center gap-2">
-        {state?.model && (
-          <span
-            className="hidden max-w-44 truncate text-muted-foreground text-xs sm:inline"
-            title={state.model}
-          >
-            {state.model}
-          </span>
-        )}
-
+      <div className="flex shrink-0 items-center gap-1.5">
         <div className="flex items-center gap-1">
+          {approvalSlot}
+          {onOpenPeers && (
+            <IconAction
+              label={peersAttention ? "设备与配对（有新的候选设备）" : "设备与配对"}
+              onClick={onOpenPeers}
+            >
+              <RouterIcon className={cn(peersAttention && "text-amber-500")} />
+            </IconAction>
+          )}
+          {onToggleBrowser && (
+            <IconAction
+              active={browserOpen}
+              label={browserOpen ? "收起浏览器面板" : "打开浏览器面板"}
+              onClick={onToggleBrowser}
+            >
+              <MonitorIcon />
+            </IconAction>
+          )}
           <IconAction
             label={dark ? "切换到浅色模式" : "切换到深色模式"}
             onClick={() => toggleThemeMode()}
@@ -178,28 +211,33 @@ export function TopBar({
           <IconAction label="模型配置" onClick={onOpenSettings}>
             <SlidersHorizontalIcon />
           </IconAction>
-          <IconAction
-            label={streaming ? "正在执行中，回合结束后才能归档" : hasMessages ? "归档当前话题" : "当前会话为空，暂无可归档内容"}
-            onClick={onArchive}
-            disabled={!hasMessages || streaming}
-          >
-            <ArchiveIcon />
-          </IconAction>
-          <IconAction label="清空会话" onClick={onResetSession} danger>
-            <Trash2Icon />
-          </IconAction>
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button aria-label="会话操作" size="icon-sm" className="size-6 p-0 text-muted-foreground hover:text-foreground" variant="ghost">
+                <MoreIcon className="size-4" />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="w-44 p-1">
+              <DropdownMenuItem className="h-7 rounded-sm" disabled={!hasMessages || streaming} onSelect={onArchive}>
+                <ArchiveIcon />归档当前话题
+              </DropdownMenuItem>
+              <DropdownMenuItem className="h-7 rounded-sm" variant="destructive" onSelect={onResetSession}>
+                <Trash2Icon />清空会话
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
         </div>
 
         {customControls && (
-          <div className="ml-1 flex items-center gap-1 border-l border-border/70 pl-2">
+          <div className="ml-1 flex items-center gap-0.5 border-l border-border/60 pl-1.5">
             <WindowButton label="最小化" onClick={minimizeWindow}>
-              <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.5"><path d="M2 6h8" /></svg>
+              <WindowMinIcon className="size-3" />
             </WindowButton>
             <WindowButton label="最大化" onClick={toggleMaximizeWindow}>
-              <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.5"><rect x="2.5" y="2.5" width="7" height="7" /></svg>
+              <WindowMaxIcon className="size-3" />
             </WindowButton>
             <WindowButton danger label="关闭" onClick={closeWindow}>
-              <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.5"><path d="m3 3 6 6M9 3 3 9" /></svg>
+              <WindowCloseIcon className="size-3" />
             </WindowButton>
           </div>
         )}
@@ -222,17 +260,19 @@ function WindowButton({
   children: React.ReactNode
 }) {
   return (
-    <button
+    <Button
       aria-label={label}
       className={cn(
-        "flex size-[26px] cursor-pointer items-center justify-center rounded-[4px] border border-transparent text-muted-foreground transition-colors hover:border-border hover:bg-muted/60 hover:text-foreground",
-        danger && "hover:bg-destructive hover:text-destructive-foreground"
+        "size-6 p-0 text-muted-foreground hover:bg-muted hover:text-foreground [&_svg:not([class*='size-'])]:size-3.5",
+        danger && "hover:border-transparent hover:bg-destructive/10 hover:text-destructive"
       )}
       onClick={onClick}
+      size="icon-sm"
       title={label}
       type="button"
+      variant="ghost"
     >
       {children}
-    </button>
+    </Button>
   )
 }

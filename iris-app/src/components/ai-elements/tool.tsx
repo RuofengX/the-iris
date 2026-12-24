@@ -5,8 +5,8 @@ import {
   CollapsibleContent,
   CollapsibleTrigger,
 } from "@/components/ui/collapsible"
-import { ToolFocusGlow } from "@/components/focus-atmosphere"
 import {
+  agentResultSummary,
   formatInputEcho,
   isToolRunning,
   parseToolOutput,
@@ -24,22 +24,20 @@ import {
   LoaderCircleIcon,
   ShieldAlertIcon,
   XIcon,
-} from "lucide-react"
+} from "@/components/icons"
 import { useEffect, useMemo, useState, type ComponentProps } from "react"
 
-// 直角灯箱：独立磨砂方框（0 圆角），仅运行中的工具点亮冷/暖灯膜。
 export type ToolProps = ComponentProps<typeof Collapsible> & {
   active?: boolean
 }
 
 export const Tool = ({ className, active = false, children, ...props }: ToolProps) => (
   <Collapsible
-    className={cn("term-tool-card group relative w-full rounded-none", className)}
+    className={cn("term-tool-card group relative w-full rounded-lg", className)}
     data-focus-active={active ? "true" : undefined}
     {...props}
   >
-    <ToolFocusGlow active={active} />
-    <div className="relative z-[2] overflow-hidden rounded-none">{children}</div>
+    <div className="relative z-[2] overflow-hidden rounded-lg">{children}</div>
   </Collapsible>
 )
 
@@ -81,7 +79,7 @@ function RunningElapsed() {
   }, [])
   const mm = String(Math.floor(seconds / 60)).padStart(2, "0")
   const ss = String(seconds % 60).padStart(2, "0")
-  return <span className="term-dur font-mono text-[10.5px]">{mm}:{ss}</span>
+  return <span className="term-dur font-mono text-caption">{mm}:{ss}</span>
 }
 
 function StatusInline({ state, errorText }: { state: string; errorText?: string }) {
@@ -124,11 +122,11 @@ function StatusInline({ state, errorText }: { state: string; errorText?: string 
     )
   }
   return (
-    <span className="term-status inline-flex items-center gap-1 text-amber-600 dark:text-amber-400">
+    <span className="term-status inline-flex items-center gap-1 text-amber-700 dark:text-amber-300">
       {state === "approval-requested" ? (
-        <ShieldAlertIcon className="size-3.5" strokeWidth={1.6} />
+        <ShieldAlertIcon className="size-3" strokeWidth={1.6} />
       ) : (
-        <ClockIcon className="size-3.5" strokeWidth={1.6} />
+        <ClockIcon className="size-3" strokeWidth={1.6} />
       )}
       {STATUS_LABELS[state] ?? state}
     </span>
@@ -147,19 +145,19 @@ export const ToolHeader = ({
 }: ToolHeaderProps) => (
   <CollapsibleTrigger
     type="button"
-    className={cn("term-head flex h-[38px] w-full items-center gap-[9px] px-3 text-left outline-none", className)}
+    className={cn("term-head flex h-8 w-full items-center gap-2 px-3 text-left outline-none transition-colors", className)}
     {...props}
   >
-    <svg className="term-prompt size-[13px] shrink-0" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={1.7} strokeLinecap="square" aria-hidden="true">
+    <svg className="term-prompt size-3 shrink-0" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={1.7} strokeLinecap="square" aria-hidden="true">
       <path d="M3.5 4.5 8 8l-4.5 3.5M8.5 12h4" />
     </svg>
-    <span className="min-w-0 flex-1 overflow-hidden text-ellipsis whitespace-nowrap font-mono text-[12.5px] font-semibold text-[var(--term-fg)]">
+    <span className="min-w-0 flex-1 overflow-hidden text-ellipsis whitespace-nowrap font-mono text-xs font-medium text-foreground">
       {command}
       {args ? <span className="font-normal text-muted-foreground"> {args}</span> : null}
     </span>
-    <span className="tool-head-right flex shrink-0 items-center gap-2.5 text-[11px]">
+    <span className="tool-head-right flex shrink-0 items-center gap-2 text-caption">
       {tag ? (
-        <span className="tool-tag hidden font-mono text-[10.5px] text-muted-foreground/75 md:inline">{tag}</span>
+        <span className="tool-tag max-w-32 truncate hidden font-mono text-caption text-muted-foreground md:inline">{tag}</span>
       ) : null}
       <StatusInline state={state} errorText={errorText} />
       {canExpand ? (
@@ -176,7 +174,7 @@ export type ToolBodyProps = ComponentProps<"div">
 export const ToolBody = ({ className, ...props }: ToolBodyProps) => (
   <div
     className={cn(
-      "term-body px-3 pb-2.5 pl-[34px] font-mono text-[11.5px] leading-[1.66] text-[var(--term-fg)]",
+      "term-body px-3 pb-1.5 font-mono text-xs leading-[1.6] text-foreground",
       className
     )}
     {...props}
@@ -185,7 +183,7 @@ export const ToolBody = ({ className, ...props }: ToolBodyProps) => (
 
 const TONE_CLASS: Record<OutputTone, string> = {
   normal: "text-foreground/90",
-  dim: "text-muted-foreground/80",
+  dim: "text-muted-foreground",
   ok: "text-foreground",
   error: "text-destructive",
 }
@@ -224,8 +222,8 @@ export const ToolOutput = ({ toolPart: part, expanded, className, ...props }: To
 
   if (parsed.kind === "empty") {
     return (
-      <ToolBody className={className} {...props}>
-        <div className="truncate text-muted-foreground/80">
+      <ToolBody className={cn(!expanded && "pl-8", className)} {...props}>
+        <div className="truncate text-muted-foreground">
           {running ? (
             <>
               {runningStatusText(part.name)}
@@ -239,14 +237,17 @@ export const ToolOutput = ({ toolPart: part, expanded, className, ...props }: To
   }
 
   if (parsed.kind === "json") {
+    const summary = !expanded && agentResultSummary(part.name, part.output)
     return (
-      <ToolBody className={className} {...props}>
+      <ToolBody className={cn(!expanded ? "pl-8" : "pt-2.5", className)} {...props}>
         {expanded ? (
-          <pre className="m-0 max-h-44 overflow-auto whitespace-pre font-mono text-[11.5px] leading-[1.62]">
+          <pre className="m-0 max-h-44 overflow-auto whitespace-pre rounded-sm border border-border/50 bg-muted/75 px-3 py-2 font-mono text-xs leading-[1.65]">
             {parsed.pretty.split("\n").map((line, i) => (
               <div key={`l-${i}`}><JsonLine line={line} /></div>
             ))}
           </pre>
+        ) : summary ? (
+          <div className="truncate text-muted-foreground" title={summary}>{summary}</div>
         ) : (
           <div className="truncate" title={parsed.compact}>
             <JsonLine line={parsed.compact} />
@@ -257,11 +258,11 @@ export const ToolOutput = ({ toolPart: part, expanded, className, ...props }: To
   }
 
   return (
-    <ToolBody className={className} {...props}>
+    <ToolBody className={cn(!expanded && "pl-8", className)} {...props}>
       {expanded ? (
-        <div className="max-h-44 overflow-y-auto">
+        <div className="max-h-44 overflow-y-auto leading-[1.6]">
           {parsed.lines.map((line, i) => (
-            <div key={`r-${i}`} className={cn("truncate", TONE_CLASS[line.tone])} title={line.text}>
+            <div key={`r-${i}`} className={cn("whitespace-pre-wrap wrap-anywhere", TONE_CLASS[line.tone])} title={line.text}>
               {line.text}
             </div>
           ))}
@@ -289,13 +290,13 @@ export const ToolInput = ({ toolName, input, full = false, className, ...props }
     return (
       <div
         className={cn(
-          "tool-input-pad tool-extra-input px-3 pb-2 font-mono text-[10.5px] leading-[1.6] text-muted-foreground",
+          "tool-input-pad tool-extra-input px-3 pt-1.5 pb-2.5 font-mono text-xs leading-[1.65] text-muted-foreground",
           className
         )}
         {...props}
       >
-        <div className="mb-0.5 text-[10px] text-muted-foreground/60">参数</div>
-        <pre className="m-0 max-h-40 overflow-auto font-mono whitespace-pre">{text}</pre>
+        <div className="mb-1 text-caption text-muted-foreground">参数</div>
+        <pre className="m-0 max-h-44 overflow-auto rounded-sm border border-border/50 bg-muted/75 px-3 py-2 font-mono text-xs leading-[1.65] whitespace-pre-wrap wrap-anywhere text-foreground/90">{text}</pre>
       </div>
     )
   }
@@ -304,13 +305,13 @@ export const ToolInput = ({ toolName, input, full = false, className, ...props }
   return (
     <div
       className={cn(
-        "tool-input-pad tool-extra-input truncate px-3 pb-2.5 font-mono text-[10.5px] text-muted-foreground/80",
+        "tool-input-pad tool-extra-input truncate px-3 pb-1.5 pl-8 font-mono text-caption text-muted-foreground",
         className
       )}
       title={text}
       {...props}
     >
-      <span className="text-muted-foreground/60">参数 </span>
+      <span className="text-muted-foreground">参数 </span>
       {text}
     </div>
   )

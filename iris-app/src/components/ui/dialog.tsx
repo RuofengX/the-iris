@@ -1,8 +1,8 @@
 "use client"
 
 import * as React from "react"
-import { cn } from "cn"
-import { XIcon } from "lucide-react"
+import { cn } from "@/lib/utils"
+import { XIcon } from "@/components/icons"
 import { Dialog as DialogPrimitive } from "radix-ui"
 
 import { Button } from "@/components/ui/button"
@@ -39,7 +39,7 @@ function DialogOverlay({
     <DialogPrimitive.Overlay
       data-slot="dialog-overlay"
       className={cn(
-        "fixed inset-0 z-50 bg-black/50 data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:animate-in data-[state=open]:fade-in-0",
+        "fixed inset-0 z-50 bg-black/30 duration-150 ease-[cubic-bezier(.2,0,0,1)] data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:animate-in data-[state=open]:fade-in-0",
         className
       )}
       {...props}
@@ -61,21 +61,16 @@ function DialogContent({
       <DialogPrimitive.Content
         data-slot="dialog-content"
         className={cn(
-          "fixed top-[50%] left-[50%] z-50 grid w-full max-w-[calc(100%-2rem)] translate-x-[-50%] translate-y-[-50%] gap-4 rounded-lg border bg-background p-6 duration-150 outline-none data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:animate-in data-[state=open]:fade-in-0 sm:max-w-lg",
+          "dialog-content-motion fixed top-[50%] left-[50%] z-50 grid max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] translate-x-[-50%] translate-y-[-50%] overflow-y-auto wrap-anywhere gap-4 rounded-lg border bg-popover/95 p-4 text-popover-foreground shadow-lg outline-none sm:max-w-lg",
           className
         )}
         {...props}
       >
         {children}
-        {/*
-          关闭按钮与标题行同轴：DialogContent 的 p-6（24px）+ DialogTitle 的 leading-none（18px）
-          让标题行垂直中心落在 24 + 9 = 33px；按钮 24×24 居中即 top = 33 - 12 = 21px。
-          右边距取 right-6（24px），与正文的 p-6 同一条内边距线。
-        */}
         {showCloseButton && (
           <DialogPrimitive.Close
             data-slot="dialog-close"
-            className="absolute top-[21px] right-6 inline-flex size-6 items-center justify-center rounded-[4px] text-muted-foreground opacity-70 ring-offset-background transition-colors hover:bg-accent hover:text-accent-foreground hover:opacity-100 focus:ring-2 focus:ring-ring focus:ring-offset-2 focus:outline-hidden disabled:pointer-events-none [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg]:size-3.5 [&_svg]:stroke-[1.5]"
+            className="absolute top-4 right-4 inline-flex size-6 items-center justify-center rounded-sm text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-primary/15 focus-visible:outline-none disabled:pointer-events-none [&_svg]:pointer-events-none [&_svg]:block [&_svg]:size-3.5"
           >
             <XIcon />
             <span className="sr-only">关闭</span>
@@ -90,7 +85,7 @@ function DialogHeader({ className, ...props }: React.ComponentProps<"div">) {
   return (
     <div
       data-slot="dialog-header"
-      className={cn("flex flex-col gap-2 text-center sm:text-left", className)}
+      className={cn("flex flex-col gap-2 text-left", className)}
       {...props}
     />
   )
@@ -108,7 +103,7 @@ function DialogFooter({
     <div
       data-slot="dialog-footer"
       className={cn(
-        "flex flex-col-reverse gap-2 sm:flex-row sm:justify-end",
+        "flex flex-wrap items-center justify-end gap-2 pt-1",
         className
       )}
       {...props}
@@ -116,7 +111,7 @@ function DialogFooter({
       {children}
       {showCloseButton && (
         <DialogPrimitive.Close asChild>
-          <Button className="h-8" variant="outline">
+          <Button className="h-action" variant="outline">
             关闭
           </Button>
         </DialogPrimitive.Close>
@@ -132,8 +127,7 @@ function DialogTitle({
   return (
     <DialogPrimitive.Title
       data-slot="dialog-title"
-      // pr-8：给右上角 24px 关闭按钮留位（按钮左缘距弹窗右缘 48px，标题文字右缘距弹窗右缘 56px）。
-      className={cn("pr-8 text-lg leading-none font-semibold", className)}
+      className={cn("pr-8 text-[13px] leading-6 font-semibold [&>svg]:size-3.5 [&>svg]:text-muted-foreground", className)}
       {...props}
     />
   )
@@ -146,7 +140,7 @@ function DialogDescription({
   return (
     <DialogPrimitive.Description
       data-slot="dialog-description"
-      className={cn("text-xs leading-5 text-muted-foreground", className)}
+      className={cn("text-xs leading-relaxed text-muted-foreground", className)}
       {...props}
     />
   )

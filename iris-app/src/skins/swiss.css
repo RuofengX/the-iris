@@ -1,0 +1,1676 @@
+/* ==========================================================================
+   Iris 皮肤：瑞士网格 / 包豪斯排版（swiss）
+   原则：纯直角、粗墨线分格、海报级字重反差、实色反白选中、硬边偏移投影。
+   除主题令牌与响应式包装外，所有规则均以 html[data-skin="swiss"] 开头。
+   ========================================================================== */
+
+/* 一、主题令牌：纸白与浓墨主导，正红只做小面积几何点睛 */
+html[data-skin="swiss"] {
+  --font-sans: "Helvetica Neue", "Inter", "PingFang SC", "Microsoft YaHei", Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --radius: 0px;
+  --control-radius: 0px;
+  --column-width: 840px;
+  --frost: none;
+  --edge: none;
+  --shadow: none;
+
+  --background: #fbfbf9;
+  --foreground: #141414;
+  --sidebar: #f3f2ed;
+  --card: #ffffff;
+  --popover: #ffffff;
+  --muted: #ebeae4;
+  --muted-foreground: #4a4a45;
+  --border: #141414;
+  --input: #141414;
+  --primary: #d92b2b;
+  --primary-foreground: #ffffff;
+  --secondary: #ebeae4;
+  --secondary-foreground: #141414;
+  --accent: rgba(20, 20, 20, 0.08);
+  --accent-foreground: #141414;
+  --destructive: #c81e1e;
+  --destructive-foreground: #ffffff;
+  --ring: #d92b2b;
+  --term-fg: #141414;
+  --highlight: transparent;
+  --glow: transparent;
+  --ice: transparent;
+  --shade: rgba(20, 20, 20, 0.14);
+
+  /* 供 Shimmer 等读取 --color-* 的组件使用 */
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-primary: var(--primary);
+
+  /* 皮肤内部几何常量 */
+  --swiss-accent: #d92b2b;
+  --swiss-line: 2px;
+  --swiss-line-thin: 1.5px;
+  color-scheme: light;
+  scrollbar-color: rgba(20, 20, 20, 0.45) transparent;
+}
+
+html.dark[data-skin="swiss"] {
+  --background: #121212;
+  --foreground: #f2f0ea;
+  --sidebar: #181818;
+  --card: #1b1b1b;
+  --popover: #1b1b1b;
+  --muted: #272727;
+  --muted-foreground: #b8b5ad;
+  --border: #f2f0ea;
+  --input: #f2f0ea;
+  --primary: #d92b2b;
+  --primary-foreground: #ffffff;
+  --secondary: #272727;
+  --secondary-foreground: #f2f0ea;
+  --accent: rgba(242, 240, 234, 0.12);
+  --accent-foreground: #f2f0ea;
+  --destructive: #f05252;
+  --destructive-foreground: #121212;
+  --ring: #f2f0ea;
+  --term-fg: #f2f0ea;
+  --shade: rgba(0, 0, 0, 0.5);
+  --swiss-accent: #d92b2b;
+  color-scheme: dark;
+  scrollbar-color: rgba(242, 240, 234, 0.45) transparent;
+}
+
+/* 二、全局几何纪律：所有元素与伪元素一律零圆角，禁用磨砂与柔光 */
+html[data-skin="swiss"] *,
+html[data-skin="swiss"] *::before,
+html[data-skin="swiss"] *::after {
+  border-radius: 0 !important;
+}
+
+html[data-skin="swiss"] body {
+  font-family: "Helvetica Neue", "Inter", "PingFang SC", "Microsoft YaHei", Arial, sans-serif !important;
+  background: var(--background) !important;
+  color: var(--foreground) !important;
+  letter-spacing: -0.005em;
+  -webkit-font-smoothing: antialiased;
+}
+
+html[data-skin="swiss"] button,
+html[data-skin="swiss"] input,
+html[data-skin="swiss"] textarea,
+html[data-skin="swiss"] select {
+  font-family: var(--font-sans);
+}
+
+html[data-skin="swiss"] input,
+html[data-skin="swiss"] textarea {
+  caret-color: var(--swiss-accent);
+}
+
+html[data-skin="swiss"] ::selection {
+  background: var(--foreground) !important;
+  color: var(--background) !important;
+}
+
+html[data-skin="swiss"] ::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+html[data-skin="swiss"] ::-webkit-scrollbar-track {
+  background: var(--sidebar);
+}
+
+html[data-skin="swiss"] ::-webkit-scrollbar-thumb {
+  background: var(--foreground);
+  border: 2px solid var(--sidebar);
+}
+
+html[data-skin="swiss"] button:focus-visible,
+html[data-skin="swiss"] [role="button"]:focus-visible,
+html[data-skin="swiss"] a:focus-visible {
+  outline: 2px solid var(--swiss-accent) !important;
+  outline-offset: 2px !important;
+}
+
+html[data-skin="swiss"] .iris-shell,
+html[data-skin="swiss"] .workspace,
+html[data-skin="swiss"] .chat-column,
+html[data-skin="swiss"] .split {
+  background-color: var(--background) !important;
+  background-image: none !important;
+}
+
+html[data-skin="swiss"] .app-header,
+html[data-skin="swiss"] .session-rail,
+html[data-skin="swiss"] .browser-pane > aside,
+html[data-skin="swiss"] [data-slot="dialog-content"],
+html[data-skin="swiss"] [data-slot="select-content"],
+html[data-skin="swiss"] [data-slot="dropdown-menu-content"],
+html[data-skin="swiss"] [data-slot="popover-content"],
+html[data-skin="swiss"] [data-slot="hover-card-content"] {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+html[data-skin="swiss"] .font-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+/* 三、按钮体系：主按钮红块硬偏移，次级按钮 1.5px 墨框 */
+html[data-skin="swiss"] [data-slot="button"] {
+  border-radius: 0 !important;
+  font-family: var(--font-sans);
+  letter-spacing: 0.01em;
+}
+
+html[data-skin="swiss"] [data-slot="button"][data-variant="ghost"] {
+  border: 1px solid transparent !important;
+  box-shadow: none !important;
+}
+
+html[data-skin="swiss"] [data-slot="button"][data-variant="ghost"]:enabled:hover {
+  background-color: var(--muted);
+  color: var(--foreground);
+  border-color: var(--foreground);
+}
+
+html[data-skin="swiss"] [data-slot="button"][data-variant="outline"],
+html[data-skin="swiss"] [data-slot="button"][data-variant="secondary"] {
+  border: 1.5px solid var(--foreground) !important;
+  background: var(--card) !important;
+  color: var(--foreground) !important;
+  box-shadow: none !important;
+  font-weight: 600;
+}
+
+html[data-skin="swiss"] [data-slot="button"][data-variant="outline"]:enabled:hover,
+html[data-skin="swiss"] [data-slot="button"][data-variant="secondary"]:enabled:hover {
+  background: var(--muted) !important;
+  color: var(--foreground) !important;
+  border-color: var(--foreground) !important;
+  box-shadow: 2px 2px 0 var(--foreground) !important;
+  transform: translate(-1px, -1px) !important;
+  transition-property: transform, box-shadow, background-color, color, border-color;
+  transition-duration: 0.12s;
+  transition-timing-function: cubic-bezier(0.2, 0, 0, 1);
+}
+
+html[data-skin="swiss"] [data-slot="button"][data-variant="outline"]:enabled:active,
+html[data-skin="swiss"] [data-slot="button"][data-variant="secondary"]:enabled:active {
+  transform: translate(1px, 1px) !important;
+  box-shadow: none !important;
+}
+
+html[data-skin="swiss"] .iris-primary {
+  background: var(--swiss-accent) !important;
+  background-image: none !important;
+  color: #ffffff !important;
+  border: 1.5px solid var(--foreground) !important;
+  border-radius: 0 !important;
+  box-shadow: 3px 3px 0 var(--foreground) !important;
+  font-weight: 700 !important;
+  letter-spacing: 0.03em;
+  transition-property: transform, box-shadow, background-color, color, border-color;
+  transition-duration: 0.12s;
+  transition-timing-function: cubic-bezier(0.2, 0, 0, 1);
+}
+
+html[data-skin="swiss"] .iris-primary svg {
+  color: #ffffff !important;
+}
+
+html[data-skin="swiss"] .iris-primary:enabled:hover {
+  background: #c42323 !important;
+  background-image: none !important;
+  color: #ffffff !important;
+  transform: translate(1px, 1px) !important;
+  box-shadow: 2px 2px 0 var(--foreground) !important;
+}
+
+html[data-skin="swiss"] .iris-primary:enabled:active {
+  transform: translate(3px, 3px) !important;
+  box-shadow: 0 0 0 var(--foreground) !important;
+}
+
+html[data-skin="swiss"] .iris-primary:focus-visible {
+  outline: 2px solid var(--foreground) !important;
+  outline-offset: 4px !important;
+}
+
+html[data-skin="swiss"] .iris-primary:disabled {
+  transform: none !important;
+  box-shadow: none !important;
+  opacity: 0.45;
+}
+
+html[data-skin="swiss"] [data-slot="button"][data-variant="destructive"] {
+  border: 1.5px solid var(--swiss-accent) !important;
+  background: var(--card) !important;
+  color: var(--swiss-accent) !important;
+  box-shadow: none !important;
+  font-weight: 700;
+}
+
+html[data-skin="swiss"] [data-slot="button"][data-variant="destructive"]:enabled:hover {
+  background: var(--swiss-accent) !important;
+  color: #ffffff !important;
+  box-shadow: 2px 2px 0 var(--foreground) !important;
+}
+
+html[data-skin="swiss"] [data-slot="button"][data-variant="destructive"]:enabled:hover svg {
+  color: #ffffff !important;
+}
+
+html[data-skin="swiss"] [data-slot="button"][data-variant="link"] {
+  color: var(--foreground) !important;
+  text-decoration: underline;
+  text-decoration-thickness: 1.5px;
+  text-underline-offset: 3px;
+}
+
+/* 四、顶栏：2px 粗墨线封边、超粗大写品牌字、方块状态灯与图标格 */
+html[data-skin="swiss"] .app-header {
+  min-height: 44px;
+  border-bottom: 2px solid var(--foreground) !important;
+  background: var(--sidebar) !important;
+  box-shadow: none !important;
+}
+
+html[data-skin="swiss"] .wordmark {
+  font-family: var(--font-sans) !important;
+  font-size: 16px !important;
+  font-weight: 800 !important;
+  letter-spacing: 0.12em !important;
+  text-transform: uppercase;
+  color: var(--foreground) !important;
+  gap: 10px !important;
+}
+
+html[data-skin="swiss"] .wordmark svg {
+  width: 24px !important;
+  height: 24px !important;
+  padding: 2px;
+  box-sizing: border-box;
+  border: 1.5px solid var(--foreground);
+  background: var(--card);
+  color: var(--foreground) !important;
+}
+
+html[data-skin="swiss"] .status-light {
+  width: 8px !important;
+  height: 8px !important;
+  box-shadow: none !important;
+  outline: 1.5px solid var(--foreground);
+  outline-offset: 1px;
+}
+
+html[data-skin="swiss"] .app-header .bg-border {
+  width: 1.5px !important;
+  background-color: var(--foreground) !important;
+}
+
+html[data-skin="swiss"] .app-header button[data-size="icon-sm"] {
+  width: 26px !important;
+  height: 26px !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+}
+
+html[data-skin="swiss"] .app-header button[data-size="icon-sm"][data-variant="ghost"]:not(.top-icon-active):enabled:hover {
+  background: var(--foreground) !important;
+  color: var(--background) !important;
+  border-color: var(--foreground) !important;
+}
+
+html[data-skin="swiss"] .app-header button[data-size="icon-sm"][data-variant="ghost"]:not(.top-icon-active):enabled:hover svg {
+  color: var(--background) !important;
+}
+
+html[data-skin="swiss"] .app-header .top-icon-active,
+html[data-skin="swiss"] .app-header .top-icon-active:hover,
+html[data-skin="swiss"] .app-header button[data-state="open"] {
+  background: var(--foreground) !important;
+  color: var(--background) !important;
+  border-color: var(--foreground) !important;
+  box-shadow: none !important;
+}
+
+html[data-skin="swiss"] .app-header .top-icon-active svg,
+html[data-skin="swiss"] .app-header button[data-state="open"] svg {
+  color: var(--background) !important;
+}
+
+html[data-skin="swiss"] .app-header button[aria-label="关闭"]:enabled:hover {
+  background: var(--swiss-accent) !important;
+  color: #ffffff !important;
+  border-color: var(--foreground) !important;
+}
+
+html[data-skin="swiss"] .app-header button[aria-label="关闭"]:enabled:hover svg {
+  color: #ffffff !important;
+}
+
+html[data-skin="swiss"] .agent-slot > button[data-variant="ghost"]:not([data-size="icon-sm"]) {
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: var(--foreground) !important;
+}
+
+html[data-skin="swiss"] .agent-slot > button[data-variant="ghost"]:not([data-size="icon-sm"]):enabled:hover {
+  background: var(--card) !important;
+  border-color: var(--foreground) !important;
+}
+
+/* 徽标：直角小标签块 */
+html[data-skin="swiss"] [data-slot="badge"] {
+  border-radius: 0 !important;
+  border: 1px solid var(--foreground) !important;
+  background: var(--card) !important;
+  color: var(--foreground) !important;
+  font-weight: 700 !important;
+  letter-spacing: 0.08em;
+  padding-inline: 6px !important;
+}
+
+html[data-skin="swiss"] .agent-slot [data-slot="badge"],
+html[data-skin="swiss"] [data-slot="badge"][data-variant="default"] {
+  background: var(--foreground) !important;
+  color: var(--background) !important;
+}
+
+/* 五、侧栏：2px 右墨线、黑底小矩块分组标签、实色反白会话行 */
+html[data-skin="swiss"] .session-rail {
+  width: clamp(212px, 19vw, 248px);
+  border-right: 2px solid var(--foreground) !important;
+  background: var(--sidebar) !important;
+  box-shadow: none !important;
+}
+
+html[data-skin="swiss"] .session-rail > div > div:first-child {
+  padding: 12px !important;
+  border-bottom: 1.5px solid var(--foreground);
+}
+
+/* 分段器：2px 外框 + 直角实色反白选中块 */
+html[data-skin="swiss"] .iris-segments {
+  display: inline-flex;
+  border: 2px solid var(--foreground) !important;
+  background: var(--card) !important;
+  padding: 0 !important;
+  gap: 0 !important;
+  box-shadow: none !important;
+}
+
+html[data-skin="swiss"] .iris-segments button {
+  height: 28px !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  color: var(--foreground) !important;
+  box-shadow: none !important;
+  font-size: 12px !important;
+  font-weight: 700 !important;
+  letter-spacing: 0.12em;
+}
+
+html[data-skin="swiss"] .iris-segments button + button {
+  border-left: 1.5px solid var(--foreground) !important;
+}
+
+html[data-skin="swiss"] .iris-segments button:enabled:hover {
+  background: var(--muted) !important;
+  color: var(--foreground) !important;
+}
+
+html[data-skin="swiss"] .iris-segments :is([aria-checked="true"], [aria-pressed="true"]),
+html[data-skin="swiss"] .iris-segments :is([aria-checked="true"], [aria-pressed="true"]):hover {
+  background: var(--foreground) !important;
+  color: var(--background) !important;
+  box-shadow: none !important;
+}
+
+html[data-skin="swiss"] .iris-segments :is([aria-checked="true"], [aria-pressed="true"]) svg {
+  color: var(--background) !important;
+}
+
+/* 分组小矩块标签 */
+html[data-skin="swiss"] .session-rail .agent-list > p,
+html[data-skin="swiss"] .session-rail > div > div:nth-child(2) > div:first-child {
+  display: inline-flex !important;
+  align-items: center;
+  justify-content: flex-start !important;
+  gap: 8px;
+  width: fit-content;
+  height: auto !important;
+  padding: 5px 8px !important;
+  background: var(--foreground) !important;
+  color: var(--background) !important;
+  border: 1.5px solid var(--foreground);
+  font-family: var(--font-sans) !important;
+  font-size: 10px !important;
+  font-weight: 800 !important;
+  line-height: 1.2 !important;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+}
+
+html[data-skin="swiss"] .session-rail .agent-list > p {
+  margin: 14px 0 8px 2px !important;
+}
+
+html[data-skin="swiss"] .session-rail .agent-list > p::before,
+html[data-skin="swiss"] .session-rail > div > div:nth-child(2) > div:first-child::before {
+  content: "";
+  display: block;
+  flex: none;
+  width: 6px;
+  height: 6px;
+  background: var(--swiss-accent);
+  box-shadow: 0 0 0 1px var(--background);
+  pointer-events: none;
+}
+
+html[data-skin="swiss"] .session-rail > div > div:nth-child(2) {
+  margin-top: 12px !important;
+}
+
+html[data-skin="swiss"] .session-rail > div > div:nth-child(2) > div:first-child {
+  margin: 0 0 10px 12px !important;
+}
+
+html[data-skin="swiss"] .session-rail > div > div:nth-child(2) > div:first-child span:last-child {
+  margin-left: 4px;
+  padding: 1px 5px;
+  background: var(--background);
+  color: var(--foreground) !important;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+}
+
+html[data-skin="swiss"] .session-rail > div > div:nth-child(2) > div:last-child {
+  padding-inline: 12px !important;
+}
+
+/* 智能体列表：未选中纯平面，选中白底粗框加左侧黑条 */
+html[data-skin="swiss"] .agent-list {
+  gap: 3px !important;
+  margin-top: 8px !important;
+}
+
+html[data-skin="swiss"] .agent-list button[data-slot="button"] {
+  height: auto !important;
+  min-height: 32px;
+  padding-inline: 8px !important;
+  border: 1.5px solid transparent !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  color: var(--foreground) !important;
+  background-image: none !important;
+}
+
+html[data-skin="swiss"] .agent-list button > span {
+  color: var(--foreground) !important;
+}
+
+html[data-skin="swiss"] .agent-list button svg {
+  color: var(--muted-foreground) !important;
+}
+
+html[data-skin="swiss"] .agent-list button:enabled:hover {
+  background: var(--muted) !important;
+  border-color: var(--foreground) !important;
+}
+
+html[data-skin="swiss"] .agent-list button[aria-pressed="true"],
+html[data-skin="swiss"] .agent-list button[aria-pressed="true"]:enabled:hover {
+  background: var(--card) !important;
+  color: var(--foreground) !important;
+  border: 1.5px solid var(--foreground) !important;
+  border-left: 5px solid var(--foreground) !important;
+  box-shadow: 2px 2px 0 var(--foreground) !important;
+  font-weight: 700 !important;
+}
+
+html[data-skin="swiss"] .agent-list button[aria-pressed="true"] svg {
+  color: var(--foreground) !important;
+}
+
+html[data-skin="swiss"] .session-rail .iris-primary {
+  margin-top: 12px !important;
+  height: 34px !important;
+  letter-spacing: 0.1em;
+}
+
+/* 会话行与序号竖标 */
+html[data-skin="swiss"] .conv-row {
+  border: 1px solid transparent !important;
+  border-bottom-color: rgba(20, 20, 20, 0.16) !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  color: var(--foreground) !important;
+}
+
+html.dark[data-skin="swiss"] .conv-row {
+  border-bottom-color: rgba(242, 240, 234, 0.16) !important;
+}
+
+html[data-skin="swiss"] .conv-row::before {
+  content: "";
+  display: block;
+  flex: 0 0 auto;
+  align-self: center;
+  width: 3px;
+  height: 16px;
+  margin-left: 5px;
+  background: var(--foreground);
+  opacity: 0.2;
+  pointer-events: none;
+}
+
+html[data-skin="swiss"] .conv-row:hover {
+  background: var(--muted) !important;
+  border-color: var(--foreground) !important;
+}
+
+html[data-skin="swiss"] .conv-row:hover::before {
+  opacity: 1;
+}
+
+html[data-skin="swiss"] .conv-row > button,
+html[data-skin="swiss"] .conv-row > button[data-variant="ghost"] {
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  color: var(--foreground) !important;
+  font-weight: 500;
+  padding-left: 8px !important;
+}
+
+html[data-skin="swiss"] .conv-row > button:enabled:hover {
+  background: transparent !important;
+  color: inherit !important;
+}
+
+html[data-skin="swiss"] .conv-row svg {
+  color: var(--muted-foreground) !important;
+}
+
+html[data-skin="swiss"] .conv-row-meta {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace !important;
+  font-size: 10px !important;
+  font-weight: 600;
+  color: var(--muted-foreground) !important;
+}
+
+html[data-skin="swiss"] .conv-row span[class*="rounded-full"] {
+  border-radius: 0 !important;
+}
+
+/* 当前会话：整条实色反白块，内部文字与图标同步反色 */
+html[data-skin="swiss"] .conv-row.conv-current,
+html[data-skin="swiss"] .conv-row:has(button[aria-current="page"]),
+html[data-skin="swiss"] .conv-row.conv-current:hover,
+html[data-skin="swiss"] .conv-row:has(button[aria-current="page"]):hover {
+  background: var(--foreground) !important;
+  background-image: none !important;
+  color: var(--background) !important;
+  border-color: var(--foreground) !important;
+  box-shadow: none !important;
+}
+
+html[data-skin="swiss"] .conv-row.conv-current::before,
+html[data-skin="swiss"] .conv-row:has(button[aria-current="page"])::before {
+  background: var(--swiss-accent);
+  opacity: 1;
+  width: 4px;
+}
+
+html[data-skin="swiss"] .conv-row.conv-current :is(button, span, div),
+html[data-skin="swiss"] .conv-row:has(button[aria-current="page"]) :is(button, span, div) {
+  color: var(--background) !important;
+}
+
+html[data-skin="swiss"] .conv-row.conv-current > button,
+html[data-skin="swiss"] .conv-row:has(button[aria-current="page"]) > button {
+  background: transparent !important;
+  font-weight: 700;
+}
+
+html[data-skin="swiss"] .conv-row.conv-current svg,
+html[data-skin="swiss"] .conv-row:has(button[aria-current="page"]) svg {
+  color: var(--background) !important;
+}
+
+html[data-skin="swiss"] .conv-row.conv-current span[class*="bg-"],
+html[data-skin="swiss"] .conv-row:has(button[aria-current="page"]) span[class*="bg-"] {
+  background-color: var(--swiss-accent) !important;
+  box-shadow: 0 0 0 1px var(--background);
+}
+
+html[data-skin="swiss"] .conv-row.conv-current .conv-row-trash:hover,
+html[data-skin="swiss"] .conv-row:has(button[aria-current="page"]) .conv-row-trash:hover {
+  background: var(--background) !important;
+  color: var(--foreground) !important;
+}
+
+html[data-skin="swiss"] .conv-row.conv-current .conv-row-trash:hover svg,
+html[data-skin="swiss"] .conv-row:has(button[aria-current="page"]) .conv-row-trash:hover svg {
+  color: var(--foreground) !important;
+}
+
+/* 六、对话列与排印：840px 网格栏宽、干净大留白、几何正文层级 */
+html[data-skin="swiss"] .iris-conversation {
+  background: transparent !important;
+}
+
+html[data-skin="swiss"] .iris-conversation .app-column-inner {
+  row-gap: 32px !important;
+  padding-block: 32px 40px !important;
+  padding-inline: clamp(18px, 4cqi, 36px);
+}
+
+html[data-skin="swiss"] .iris-conversation .is-assistant {
+  max-width: 100% !important;
+  width: 100%;
+}
+
+html[data-skin="swiss"] .iris-conversation .is-assistant > div {
+  font-size: 14px !important;
+  line-height: 1.75 !important;
+  letter-spacing: -0.005em;
+  gap: 14px !important;
+  color: var(--foreground) !important;
+}
+
+html[data-skin="swiss"] .iris-conversation .is-assistant p {
+  line-height: 1.75;
+}
+
+html[data-skin="swiss"] .iris-conversation .is-assistant strong {
+  font-weight: 800;
+}
+
+html[data-skin="swiss"] .iris-conversation .is-assistant :is(h1, h2, h3, h4) {
+  font-family: var(--font-sans) !important;
+  font-weight: 800 !important;
+  letter-spacing: -0.025em !important;
+  line-height: 1.2 !important;
+  color: var(--foreground) !important;
+  margin-top: 22px !important;
+  margin-bottom: 8px !important;
+}
+
+html[data-skin="swiss"] .iris-conversation .is-assistant h1 {
+  font-size: 24px !important;
+  padding-bottom: 8px;
+  border-bottom: 2px solid var(--foreground);
+}
+
+html[data-skin="swiss"] .iris-conversation .is-assistant h2 {
+  font-size: 20px !important;
+  padding-bottom: 6px;
+  border-bottom: 1.5px solid var(--foreground);
+}
+
+html[data-skin="swiss"] .iris-conversation .is-assistant h3 {
+  font-size: 16px !important;
+}
+
+html[data-skin="swiss"] .iris-conversation .is-assistant a {
+  color: var(--foreground) !important;
+  text-decoration: underline;
+  text-decoration-thickness: 1.5px;
+  text-underline-offset: 3px;
+}
+
+html[data-skin="swiss"] .iris-conversation .is-assistant a:hover {
+  color: var(--swiss-accent) !important;
+}
+
+html[data-skin="swiss"] .iris-conversation .is-assistant ul li::marker {
+  color: var(--swiss-accent);
+}
+
+html[data-skin="swiss"] .iris-conversation :not(pre) > code {
+  border-radius: 0 !important;
+  border: 1px solid var(--foreground) !important;
+  background: var(--muted) !important;
+  color: var(--foreground) !important;
+  padding: 1px 5px !important;
+  font-size: 0.88em;
+}
+
+html[data-skin="swiss"] .iris-conversation pre {
+  border-radius: 0 !important;
+  border: 1.5px solid var(--foreground) !important;
+  background: var(--sidebar) !important;
+  color: var(--foreground) !important;
+  box-shadow: none !important;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace !important;
+}
+
+html[data-skin="swiss"] .iris-conversation pre code {
+  border: 0 !important;
+  background: transparent !important;
+}
+
+html[data-skin="swiss"] .iris-conversation .is-assistant blockquote {
+  margin-block: 14px !important;
+  padding: 10px 16px !important;
+  border: 0 !important;
+  border-left: 4px solid var(--swiss-accent) !important;
+  background: var(--muted) !important;
+  color: var(--foreground) !important;
+  font-style: normal !important;
+}
+
+html[data-skin="swiss"] .iris-conversation .is-assistant hr {
+  border: 0 !important;
+  border-top: 2px solid var(--foreground) !important;
+  margin-block: 24px !important;
+  height: 0 !important;
+}
+
+html[data-skin="swiss"] .iris-conversation .is-assistant table {
+  border-collapse: collapse !important;
+  border: 1.5px solid var(--foreground) !important;
+}
+
+html[data-skin="swiss"] .iris-conversation .is-assistant :is(th, td) {
+  border: 1px solid var(--foreground) !important;
+  padding: 7px 11px !important;
+}
+
+html[data-skin="swiss"] .iris-conversation .is-assistant th {
+  background: var(--foreground) !important;
+  color: var(--background) !important;
+  font-weight: 700 !important;
+}
+
+/* 用户消息：方正直角色块 + 2px 粗框 + 4px 无模糊硬偏移投影 */
+html[data-skin="swiss"] .iris-conversation .is-user {
+  max-width: min(84%, 640px) !important;
+  width: auto;
+  align-items: flex-end;
+}
+
+html[data-skin="swiss"] .iris-conversation .is-user::before {
+  content: "USER";
+  display: block;
+  margin: 0 0 6px auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 9px;
+  font-weight: 800;
+  line-height: 1;
+  letter-spacing: 0.2em;
+  color: var(--muted-foreground);
+  pointer-events: none;
+}
+
+html[data-skin="swiss"] .iris-conversation .is-user > div {
+  border-radius: 0 !important;
+  background: var(--card) !important;
+  color: var(--foreground) !important;
+  border: 2px solid var(--foreground) !important;
+  box-shadow: 4px 4px 0 var(--foreground) !important;
+  padding: 11px 16px !important;
+  font-size: 14px !important;
+  line-height: 1.65 !important;
+  max-width: 100% !important;
+}
+
+html[data-skin="swiss"] .iris-error {
+  border: 1.5px solid var(--foreground) !important;
+  border-left: 6px solid var(--swiss-accent) !important;
+  background: var(--card) !important;
+  color: var(--foreground) !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  font-weight: 600;
+}
+
+/* 回到底部按钮：方形墨框块 */
+html[data-skin="swiss"] .iris-conversation > button[data-slot="button"] {
+  border-radius: 0 !important;
+  border: 2px solid var(--foreground) !important;
+  background: var(--foreground) !important;
+  color: var(--background) !important;
+  box-shadow: 3px 3px 0 var(--swiss-accent) !important;
+}
+
+html[data-skin="swiss"] .iris-conversation > button[data-slot="button"] svg {
+  color: var(--background) !important;
+}
+
+/* 七、过程分段与工具卡：粗线分格替代柔光与阴影 */
+/* 原内层 3px 内边距无法容纳 4px 硬投影；改为 6px 配 -6px 外边距，内容坐标不变但不被 overflow 裁切 */
+html[data-skin="swiss"] .smooth-disclosure-inner {
+  padding: 6px !important;
+  margin: -6px !important;
+}
+
+html[data-skin="swiss"] .process-segment {
+  width: 100%;
+}
+
+html[data-skin="swiss"] .process-segment > button,
+html[data-skin="swiss"] .process-segment > button[data-variant="ghost"] {
+  display: inline-flex;
+  width: fit-content;
+  max-width: 100%;
+  border: 0 !important;
+  border-left: 4px solid var(--foreground) !important;
+  background: var(--muted) !important;
+  color: var(--foreground) !important;
+  padding: 5px 10px !important;
+  font-size: 11px !important;
+  font-weight: 700 !important;
+  letter-spacing: 0.04em;
+  box-shadow: none !important;
+}
+
+html[data-skin="swiss"] .process-segment > button:enabled:hover {
+  background: var(--foreground) !important;
+  color: var(--background) !important;
+}
+
+html[data-skin="swiss"] .process-segment > button > svg {
+  color: currentColor !important;
+}
+
+html[data-skin="swiss"] .process-segment > button:hover > svg {
+  color: var(--background) !important;
+}
+
+html[data-skin="swiss"] .process-segment[data-live="true"] > button,
+html[data-skin="swiss"] .process-segment[data-live="true"] > button:hover {
+  border-left-color: var(--swiss-accent) !important;
+}
+
+html[data-skin="swiss"] .process-segment button[data-slot="collapsible-trigger"]:not(.term-head) {
+  border-radius: 0 !important;
+  font-weight: 600 !important;
+  letter-spacing: 0.04em;
+  color: var(--foreground) !important;
+}
+
+html[data-skin="swiss"] .process-segment button[data-slot="collapsible-trigger"]:not(.term-head)::before {
+  content: "";
+  display: block;
+  flex: none;
+  width: 6px;
+  height: 6px;
+  margin-right: 2px;
+  background: var(--foreground);
+  pointer-events: none;
+}
+
+html[data-skin="swiss"] .process-segment button[data-slot="collapsible-trigger"]:not(.term-head):hover::before {
+  background: var(--swiss-accent);
+}
+
+html[data-skin="swiss"] .process-segment [data-slot="collapsible-content"] {
+  border-left: 2px solid var(--foreground) !important;
+  background: var(--sidebar) !important;
+  padding: 10px 14px !important;
+  margin: 6px 0 8px !important;
+  font-size: 12px !important;
+  line-height: 1.7 !important;
+}
+
+html[data-skin="swiss"] .tool-tile-grid {
+  gap: 12px !important;
+}
+
+html[data-skin="swiss"] .term-tool-card {
+  border: 2px solid var(--foreground) !important;
+  border-radius: 0 !important;
+  background: var(--card) !important;
+  box-shadow: none !important;
+  color: var(--foreground);
+  transition: box-shadow 0.12s ease, border-color 0.12s ease;
+}
+
+html[data-skin="swiss"] .term-tool-card[data-state="open"] {
+  box-shadow: 3px 3px 0 var(--foreground) !important;
+}
+
+html[data-skin="swiss"] .term-tool-card[data-focus-active="true"] {
+  border-color: var(--foreground) !important;
+  box-shadow: 4px 4px 0 var(--swiss-accent) !important;
+}
+
+html[data-skin="swiss"] .term-head {
+  height: auto !important;
+  min-height: 36px;
+  padding: 8px 12px !important;
+  gap: 8px !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+}
+
+html[data-skin="swiss"] .term-head:hover {
+  background: var(--muted) !important;
+}
+
+html[data-skin="swiss"] .term-tool-card[data-state="open"] .term-head {
+  border-bottom: 2px solid var(--foreground) !important;
+  background: var(--sidebar) !important;
+}
+
+html[data-skin="swiss"] .term-tool-card[data-compact="true"] .term-head {
+  padding-block: 8px !important;
+  padding-inline: 10px !important;
+  gap: 4px 8px !important;
+}
+
+html[data-skin="swiss"] .term-prompt {
+  color: var(--foreground) !important;
+}
+
+html[data-skin="swiss"] .term-head > span:first-of-type {
+  font-weight: 700 !important;
+  letter-spacing: -0.01em;
+}
+
+html[data-skin="swiss"] .term-tool-card[data-focus-active="true"] .term-prompt {
+  color: var(--swiss-accent) !important;
+}
+
+/* 工具标签：直角实色小色块 */
+html[data-skin="swiss"] .tool-tag,
+html[data-skin="swiss"] .term-tag {
+  border-radius: 0 !important;
+  border: 1px solid var(--foreground) !important;
+  background: var(--foreground) !important;
+  color: var(--background) !important;
+  padding: 1px 6px !important;
+  font-size: 10px !important;
+  font-weight: 700 !important;
+  line-height: 1.4 !important;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+html[data-skin="swiss"] .term-status {
+  font-size: 10px !important;
+  font-weight: 700 !important;
+  letter-spacing: 0.06em;
+  padding: 1px 4px;
+}
+
+html[data-skin="swiss"] .term-status.done {
+  color: var(--muted-foreground) !important;
+}
+
+html[data-skin="swiss"] .term-status.done svg {
+  color: var(--foreground) !important;
+}
+
+html[data-skin="swiss"] .term-status.running {
+  background: var(--swiss-accent) !important;
+  color: #ffffff !important;
+  border: 1px solid var(--swiss-accent) !important;
+  padding: 1px 6px;
+}
+
+html[data-skin="swiss"] .term-status.running svg {
+  color: #ffffff !important;
+}
+
+html[data-skin="swiss"] .term-dur {
+  color: var(--foreground) !important;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+html[data-skin="swiss"] .term-tool-card .term-body {
+  line-height: 1.65 !important;
+}
+
+html[data-skin="swiss"] .term-tool-card pre {
+  border: 1px solid var(--foreground) !important;
+  border-radius: 0 !important;
+  background: var(--sidebar) !important;
+  box-shadow: none !important;
+}
+
+html[data-skin="swiss"] .term-tool-card .smooth-disclosure-inner > div[class*="border-t"],
+html[data-skin="swiss"] .term-tool-card [data-slot="alert"] {
+  border-top: 2px solid var(--foreground) !important;
+}
+
+html[data-skin="swiss"] .term-tool-card [data-slot="alert"] {
+  border-right: 0 !important;
+  border-bottom: 0 !important;
+  border-left: 0 !important;
+  background: var(--muted) !important;
+  color: var(--foreground) !important;
+  padding: 10px 12px !important;
+}
+
+/* 八、输入区：粗框稿格、黑色页脚分隔线、包豪斯几何发送块 */
+html[data-skin="swiss"] .composer-shell {
+  padding-block: 12px 16px !important;
+  background: transparent !important;
+}
+
+html[data-skin="swiss"] .composer-shell[data-empty="true"] {
+  padding-block: clamp(20px, 5vh, 52px) 24px !important;
+}
+
+html[data-skin="swiss"] .composer-shell .app-column-inner {
+  padding-inline: clamp(18px, 4cqi, 36px);
+}
+
+html[data-skin="swiss"] .composer-shell [data-slot="input-group"] {
+  border: 2px solid var(--foreground) !important;
+  border-radius: 0 !important;
+  background: var(--card) !important;
+  box-shadow: none !important;
+  outline: none !important;
+  transition: box-shadow 0.12s ease, border-color 0.12s ease;
+}
+
+html[data-skin="swiss"] .composer-shell [data-slot="input-group"]:focus-within,
+html[data-skin="swiss"] .composer-shell [data-slot="input-group"]:has([data-slot="input-group-control"]:focus-visible) {
+  border-color: var(--foreground) !important;
+  box-shadow: 4px 4px 0 var(--foreground) !important;
+}
+
+html[data-skin="swiss"] .composer-shell [data-slot="input-group-control"] {
+  border: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  outline: none !important;
+  color: var(--foreground) !important;
+  padding: 12px 14px 8px !important;
+  font-size: 14px !important;
+  line-height: 1.55 !important;
+}
+
+html[data-skin="swiss"] .composer-shell [data-slot="input-group-control"]:focus-visible {
+  box-shadow: none !important;
+  outline: none !important;
+}
+
+html[data-skin="swiss"] .composer-shell [data-slot="input-group-addon"][data-align="block-end"] {
+  border-top: 1.5px solid var(--foreground) !important;
+  background: var(--sidebar) !important;
+  padding: 7px 10px !important;
+  min-height: 44px;
+  margin-top: 2px;
+}
+
+html[data-skin="swiss"] .composer-shell [data-slot="input-group-addon"] button[data-variant="ghost"] {
+  height: 26px !important;
+  padding-inline: 8px !important;
+  border: 1px solid var(--foreground) !important;
+  background: var(--card) !important;
+  color: var(--foreground) !important;
+  font-weight: 600 !important;
+  font-size: 11px !important;
+  letter-spacing: 0.02em;
+  box-shadow: none !important;
+}
+
+html[data-skin="swiss"] .composer-shell [data-slot="input-group-addon"] button[data-variant="ghost"]:enabled:hover {
+  background: var(--foreground) !important;
+  color: var(--background) !important;
+}
+
+html[data-skin="swiss"] .composer-shell [data-slot="input-group-addon"] button[data-variant="ghost"] svg {
+  color: currentColor !important;
+}
+
+html[data-skin="swiss"] .composer-hint {
+  font-size: 10px !important;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted-foreground) !important;
+  margin-right: 12px !important;
+}
+
+html[data-skin="swiss"] .composer-shell .iris-primary {
+  width: 32px !important;
+  height: 32px !important;
+  min-width: 32px;
+  padding: 0 !important;
+  border: 1.5px solid var(--foreground) !important;
+  box-shadow: 2px 2px 0 var(--foreground) !important;
+}
+
+html[data-skin="swiss"] .composer-shell .iris-primary:enabled:hover {
+  transform: translate(1px, 1px) !important;
+  box-shadow: 1px 1px 0 var(--foreground) !important;
+}
+
+html[data-skin="swiss"] .composer-shell .iris-primary:enabled:active {
+  transform: translate(2px, 2px) !important;
+  box-shadow: 0 0 0 var(--foreground) !important;
+}
+
+html[data-skin="swiss"] .composer-shell button[aria-label="停止回复"] {
+  width: 32px !important;
+  height: 32px !important;
+  background: var(--foreground) !important;
+  color: var(--background) !important;
+  border: 2px solid var(--foreground) !important;
+  box-shadow: none !important;
+}
+
+html[data-skin="swiss"] .composer-shell button[aria-label="停止回复"] svg {
+  color: var(--background) !important;
+}
+
+/* 欢迎页：瑞士海报式左对齐大标题 + 顶部粗线 + 编号标注 + 几何方块图标 */
+html[data-skin="swiss"] .welcome {
+  display: grid !important;
+  grid-template-columns: 56px minmax(0, 1fr);
+  align-items: end;
+  column-gap: 20px;
+  row-gap: 16px;
+  width: 100%;
+  margin: 0 0 28px !important;
+  padding: 18px 0 24px !important;
+  border-top: 4px solid var(--foreground) !important;
+  border-bottom: 2px solid var(--foreground) !important;
+  background: transparent !important;
+  text-align: left !important;
+  animation: none !important;
+}
+
+html[data-skin="swiss"] .welcome::before {
+  content: "IRIS / SYSTEM 01";
+  display: flex;
+  grid-column: 1 / -1;
+  align-items: center;
+  margin: 0;
+  padding-left: 10px;
+  border-left: 8px solid var(--swiss-accent);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  font-weight: 800;
+  line-height: 1.2;
+  letter-spacing: 0.22em;
+  color: var(--foreground);
+  text-align: left;
+  text-transform: uppercase;
+  pointer-events: none;
+}
+
+html[data-skin="swiss"] .welcome svg {
+  display: block;
+  grid-column: 1;
+  grid-row: 2;
+  width: 56px !important;
+  height: 56px !important;
+  margin: 0 !important;
+  padding: 11px;
+  box-sizing: border-box;
+  border: 2px solid var(--foreground);
+  background: var(--foreground) !important;
+  color: var(--background) !important;
+  box-shadow: 4px 4px 0 var(--swiss-accent);
+}
+
+html[data-skin="swiss"] .welcome h1 {
+  display: block !important;
+  grid-column: 2;
+  grid-row: 2;
+  margin: 0 !important;
+  font-family: "Helvetica Neue", "Inter", "PingFang SC", "Microsoft YaHei", Arial, sans-serif !important;
+  font-size: clamp(34px, 5cqi, 44px) !important;
+  font-weight: 800 !important;
+  line-height: 1.05 !important;
+  letter-spacing: -0.035em !important;
+  color: var(--foreground) !important;
+  text-align: left !important;
+  text-wrap: balance;
+}
+
+/* 建议标签：1.5px 墨框，悬停硬偏移投影 */
+html[data-skin="swiss"] .suggestions {
+  justify-content: flex-start !important;
+  gap: 8px !important;
+  margin-top: 16px !important;
+}
+
+html[data-skin="swiss"] .suggestions button {
+  height: 32px !important;
+  padding-inline: 12px !important;
+  border: 1.5px solid var(--foreground) !important;
+  border-radius: 0 !important;
+  background: var(--card) !important;
+  color: var(--foreground) !important;
+  box-shadow: none !important;
+  font-size: 12px !important;
+  font-weight: 600 !important;
+  letter-spacing: 0.02em;
+  transition-property: transform, box-shadow, background-color, color;
+  transition-duration: 0.12s;
+  transition-timing-function: cubic-bezier(0.2, 0, 0, 1);
+}
+
+html[data-skin="swiss"] .suggestions button svg {
+  color: var(--swiss-accent) !important;
+}
+
+html[data-skin="swiss"] .suggestions button:hover {
+  background: var(--card) !important;
+  color: var(--foreground) !important;
+  border-color: var(--foreground) !important;
+  box-shadow: 3px 3px 0 var(--foreground) !important;
+  transform: translate(-1px, -1px) !important;
+}
+
+html[data-skin="swiss"] .suggestions button:active {
+  transform: translate(2px, 2px) !important;
+  box-shadow: 0 0 0 var(--foreground) !important;
+}
+
+/* 九、浮层与表单控件：全部直角、2px 粗框、硬偏移投影、实色反白悬停 */
+html[data-skin="swiss"] [data-slot="dialog-content"],
+html[data-skin="swiss"] [data-slot="popover-content"],
+html[data-skin="swiss"] [data-slot="dropdown-menu-content"],
+html[data-skin="swiss"] [data-slot="dropdown-menu-sub-content"],
+html[data-skin="swiss"] [data-slot="select-content"],
+html[data-skin="swiss"] [data-slot="hover-card-content"] {
+  border-radius: 0 !important;
+  border: 2px solid var(--foreground) !important;
+  background: var(--popover) !important;
+  background-image: none !important;
+  color: var(--popover-foreground) !important;
+  box-shadow: 6px 6px 0 var(--foreground) !important;
+}
+
+html[data-skin="swiss"] [data-slot="dropdown-menu-content"],
+html[data-skin="swiss"] [data-slot="dropdown-menu-sub-content"],
+html[data-skin="swiss"] [data-slot="select-content"],
+html[data-skin="swiss"] [data-slot="popover-content"] {
+  box-shadow: 4px 4px 0 var(--foreground) !important;
+}
+
+html[data-skin="swiss"] [data-slot="dialog-overlay"] {
+  background: rgba(20, 20, 20, 0.36) !important;
+  backdrop-filter: none !important;
+}
+
+html.dark[data-skin="swiss"] [data-slot="dialog-overlay"] {
+  background: rgba(0, 0, 0, 0.62) !important;
+}
+
+html[data-skin="swiss"] [data-slot="dialog-header"] {
+  padding-bottom: 12px;
+  border-bottom: 2px solid var(--foreground);
+  margin-bottom: 4px;
+  text-align: left !important;
+}
+
+html[data-skin="swiss"] [data-slot="dialog-title"] {
+  font-family: var(--font-sans) !important;
+  font-size: 20px !important;
+  font-weight: 800 !important;
+  line-height: 1.2 !important;
+  letter-spacing: -0.025em !important;
+  color: var(--foreground) !important;
+}
+
+html[data-skin="swiss"] [data-slot="dialog-content"] > [data-slot="dialog-title"] {
+  padding-bottom: 10px;
+  margin-bottom: 4px;
+  border-bottom: 2px solid var(--foreground);
+}
+
+html[data-skin="swiss"] [data-slot="dialog-description"] {
+  font-size: 12px !important;
+  line-height: 1.6 !important;
+  color: var(--muted-foreground) !important;
+}
+
+html[data-skin="swiss"] [data-slot="dialog-close"] {
+  top: 16px !important;
+  right: 16px !important;
+  width: 28px !important;
+  height: 28px !important;
+  border: 1.5px solid var(--foreground) !important;
+  border-radius: 0 !important;
+  background: var(--popover) !important;
+  color: var(--foreground) !important;
+  box-shadow: none !important;
+}
+
+html[data-skin="swiss"] [data-slot="dialog-close"]:hover {
+  background: var(--foreground) !important;
+  color: var(--background) !important;
+}
+
+html[data-skin="swiss"] [data-slot="dialog-close"]:hover svg {
+  color: var(--background) !important;
+}
+
+html[data-skin="swiss"] [data-slot="dialog-footer"] {
+  padding-top: 12px;
+  border-top: 1.5px solid var(--foreground);
+}
+
+html[data-skin="swiss"] [data-slot="dialog-content"] label {
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  color: var(--foreground);
+}
+
+html[data-skin="swiss"] [data-slot="command"],
+html[data-skin="swiss"] [data-slot="command-input-wrapper"] {
+  border-radius: 0 !important;
+}
+
+html[data-skin="swiss"] [data-slot="command-input-wrapper"] {
+  border-bottom: 1.5px solid var(--foreground) !important;
+}
+
+html[data-skin="swiss"] [data-slot="command-group"] [cmdk-group-heading],
+html[data-skin="swiss"] [data-slot="dropdown-menu-label"],
+html[data-skin="swiss"] [data-slot="select-label"] {
+  font-size: 10px !important;
+  font-weight: 800 !important;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--muted-foreground) !important;
+}
+
+html[data-skin="swiss"] [data-slot="dropdown-menu-item"],
+html[data-skin="swiss"] [data-slot="dropdown-menu-checkbox-item"],
+html[data-skin="swiss"] [data-slot="dropdown-menu-radio-item"],
+html[data-skin="swiss"] [data-slot="dropdown-menu-sub-trigger"],
+html[data-skin="swiss"] [data-slot="select-item"],
+html[data-skin="swiss"] [data-slot="command-item"] {
+  border-radius: 0 !important;
+  font-weight: 600 !important;
+}
+
+html[data-skin="swiss"] [data-slot="dropdown-menu-item"]:is(:focus, [data-highlighted]),
+html[data-skin="swiss"] [data-slot="dropdown-menu-checkbox-item"]:is(:focus, [data-highlighted]),
+html[data-skin="swiss"] [data-slot="dropdown-menu-radio-item"]:is(:focus, [data-highlighted]),
+html[data-skin="swiss"] [data-slot="dropdown-menu-sub-trigger"]:is(:focus, [data-highlighted], [data-state="open"]),
+html[data-skin="swiss"] [data-slot="select-item"]:is(:focus, [data-highlighted]),
+html[data-skin="swiss"] [data-slot="command-item"][data-selected="true"] {
+  background: var(--foreground) !important;
+  color: var(--background) !important;
+  box-shadow: none !important;
+}
+
+html[data-skin="swiss"] [data-slot="dropdown-menu-item"]:is(:focus, [data-highlighted]) svg,
+html[data-skin="swiss"] [data-slot="select-item"]:is(:focus, [data-highlighted]) svg,
+html[data-skin="swiss"] [data-slot="command-item"][data-selected="true"] svg {
+  color: var(--background) !important;
+}
+
+html[data-skin="swiss"] [data-slot="dropdown-menu-separator"],
+html[data-skin="swiss"] [data-slot="select-separator"],
+html[data-skin="swiss"] [data-slot="command-separator"] {
+  height: 1.5px !important;
+  background: var(--foreground) !important;
+}
+
+/* 弹窗内的分段切换组 */
+html[data-skin="swiss"] [data-slot="dialog-content"] .inline-flex.border {
+  border: 1.5px solid var(--foreground) !important;
+  background: var(--card) !important;
+  padding: 0 !important;
+  gap: 0 !important;
+}
+
+html[data-skin="swiss"] [data-slot="dialog-content"] .inline-flex.border > button {
+  border: 0 !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+}
+
+html[data-skin="swiss"] [data-slot="dialog-content"] .inline-flex.border > button + button {
+  border-left: 1.5px solid var(--foreground) !important;
+}
+
+html[data-skin="swiss"] [data-slot="dialog-content"] .inline-flex.border > button[aria-pressed="true"] {
+  background: var(--foreground) !important;
+  color: var(--background) !important;
+}
+
+html[data-skin="swiss"] [data-slot="dialog-content"] .inline-flex.border > button[aria-pressed="true"] span {
+  color: var(--background) !important;
+}
+
+/* 输入框、下拉触发器：1.5px 墨框，聚焦硬偏移投影 */
+html[data-skin="swiss"] [data-slot="input"]:not([data-slot="input-group-control"]),
+html[data-skin="swiss"] [data-slot="textarea"]:not([data-slot="input-group-control"]),
+html[data-skin="swiss"] [data-slot="select-trigger"] {
+  border: 1.5px solid var(--foreground) !important;
+  border-radius: 0 !important;
+  background: var(--card) !important;
+  color: var(--foreground) !important;
+  box-shadow: none !important;
+}
+
+html[data-skin="swiss"] [data-slot="input"]:not([data-slot="input-group-control"]):focus-visible,
+html[data-skin="swiss"] [data-slot="textarea"]:not([data-slot="input-group-control"]):focus-visible,
+html[data-skin="swiss"] [data-slot="select-trigger"]:focus-visible {
+  border-color: var(--foreground) !important;
+  box-shadow: 3px 3px 0 var(--foreground) !important;
+  outline: none !important;
+}
+
+html[data-skin="swiss"] [data-browser-panel] [data-slot="input-group"] {
+  border: 1.5px solid var(--foreground) !important;
+  border-radius: 0 !important;
+  background: var(--card) !important;
+  box-shadow: none !important;
+}
+
+/* 复选框与开关：几何方块 */
+html[data-skin="swiss"] [data-slot="checkbox"] {
+  border: 1.5px solid var(--foreground) !important;
+  border-radius: 0 !important;
+  background: var(--card) !important;
+  box-shadow: none !important;
+}
+
+html[data-skin="swiss"] [data-slot="checkbox"][data-state="checked"],
+html[data-skin="swiss"] [data-slot="checkbox"][data-state="indeterminate"] {
+  background: var(--foreground) !important;
+  color: var(--background) !important;
+}
+
+html[data-skin="swiss"] [data-slot="switch"] {
+  width: 35px !important;
+  height: 21px !important;
+  padding: 2px !important;
+  border: 1.5px solid var(--foreground) !important;
+  border-radius: 0 !important;
+  background: var(--card) !important;
+  box-shadow: none !important;
+}
+
+html[data-skin="swiss"] [data-slot="switch"][data-state="checked"] {
+  background: var(--foreground) !important;
+}
+
+html[data-skin="swiss"] [data-slot="switch-thumb"] {
+  width: 14px !important;
+  height: 14px !important;
+  border-radius: 0 !important;
+  background: var(--foreground) !important;
+  box-shadow: none !important;
+}
+
+html[data-skin="swiss"] [data-slot="switch"][data-state="checked"] [data-slot="switch-thumb"] {
+  background: var(--background) !important;
+}
+
+/* 提示浮层与轻提示 Toast */
+html[data-skin="swiss"] [data-slot="tooltip-content"] {
+  border-radius: 0 !important;
+  border: 1.5px solid var(--foreground) !important;
+  background: var(--foreground) !important;
+  color: var(--background) !important;
+  box-shadow: 3px 3px 0 var(--swiss-accent) !important;
+  backdrop-filter: none !important;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  padding: 5px 9px !important;
+}
+
+html[data-skin="swiss"] [data-slot="tooltip-content"] svg {
+  border-radius: 0 !important;
+  fill: var(--foreground) !important;
+  background: var(--foreground) !important;
+}
+
+html[data-skin="swiss"] .iris-notice {
+  border: 2px solid var(--foreground) !important;
+  border-radius: 0 !important;
+  background: var(--foreground) !important;
+  color: var(--background) !important;
+  box-shadow: 4px 4px 0 var(--swiss-accent) !important;
+  backdrop-filter: none !important;
+  font-weight: 700 !important;
+  letter-spacing: 0.02em;
+  padding: 9px 14px !important;
+}
+
+/* 通用产物卡与通用 Alert */
+html[data-skin="swiss"] .iris-surface,
+html[data-skin="swiss"] .iris-artifact {
+  border: 1.5px solid var(--foreground) !important;
+  border-radius: 0 !important;
+  background: var(--card) !important;
+  box-shadow: none !important;
+}
+
+html[data-skin="swiss"] [data-slot="alert"] {
+  border-radius: 0 !important;
+}
+
+/* 浏览器分栏：2px 结构墨线与方形标签页 */
+html[data-skin="swiss"] .browser-pane {
+  border-left: 2px solid var(--foreground);
+}
+
+html[data-skin="swiss"] .browser-pane > aside,
+html[data-skin="swiss"] [data-browser-panel] {
+  border-left: 0 !important;
+  background: var(--sidebar) !important;
+  box-shadow: none !important;
+}
+
+html[data-skin="swiss"] [data-browser-panel] > div:first-child {
+  border-bottom: 2px solid var(--foreground) !important;
+  padding-inline: 10px !important;
+}
+
+html[data-skin="swiss"] [data-browser-panel] .border-b {
+  border-bottom-color: var(--foreground);
+}
+
+html[data-skin="swiss"] [data-browser-panel] .border-b[data-browser-input-state] {
+  border-bottom-width: 1.5px;
+}
+
+html[data-skin="swiss"] .browser-tab {
+  border-radius: 0 !important;
+  border: 1px solid transparent !important;
+  box-shadow: none !important;
+}
+
+html[data-skin="swiss"] .browser-tab.selected {
+  background: var(--foreground) !important;
+  color: var(--background) !important;
+  border-color: var(--foreground) !important;
+  box-shadow: none !important;
+}
+
+html[data-skin="swiss"] .browser-tab.selected :is(button, span) {
+  color: var(--background) !important;
+}
+
+html[data-skin="swiss"] .browser-tab.selected svg {
+  color: var(--background) !important;
+}
+
+html[data-skin="swiss"] .browser-tab:not(.selected):hover {
+  background: var(--muted) !important;
+  border-color: var(--foreground) !important;
+}
+
+/* 十、响应式网格调整 */
+@container (width < 640px) {
+  html[data-skin="swiss"] .welcome {
+    grid-template-columns: 44px minmax(0, 1fr);
+    column-gap: 14px;
+    row-gap: 12px;
+    padding-block: 14px 18px !important;
+  }
+
+  html[data-skin="swiss"] .welcome svg {
+    width: 44px !important;
+    height: 44px !important;
+    padding: 8px;
+  }
+
+  html[data-skin="swiss"] .welcome h1 {
+    font-size: clamp(26px, 7cqi, 34px) !important;
+  }
+
+  html[data-skin="swiss"] .iris-conversation .is-user {
+    max-width: 94% !important;
+  }
+}
+
+@media (max-width: 760px) {
+  html[data-skin="swiss"] .session-rail {
+    width: min(204px, 44vw);
+  }
+
+  html[data-skin="swiss"] .session-rail > div > div:first-child {
+    padding: 8px !important;
+  }
+
+  html[data-skin="swiss"] .session-rail > div > div:nth-child(2) > div:first-child {
+    margin-left: 8px !important;
+    letter-spacing: 0.1em;
+  }
+
+  html[data-skin="swiss"] .session-rail > div > div:nth-child(2) > div:last-child {
+    padding-inline: 8px !important;
+  }
+}
+
+@media (max-width: 520px) {
+  html[data-skin="swiss"] .welcome {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  html[data-skin="swiss"] .welcome svg {
+    grid-column: 1;
+    grid-row: 2;
+  }
+
+  html[data-skin="swiss"] .welcome h1 {
+    grid-column: 1;
+    grid-row: 3;
+  }
+
+  html[data-skin="swiss"] .suggestions {
+    display: grid !important;
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  }
+
+  html[data-skin="swiss"] .suggestions button {
+    justify-content: flex-start;
+    padding-inline: 8px !important;
+    font-size: 11px !important;
+  }
+}

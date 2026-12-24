@@ -1,0 +1,726 @@
+/* 浮岛空间 / Bento 悬浮（spatial）
+   空间拓扑重构：顶栏、侧栏、浏览器面板与输入框从贴边分割面板上脱离，
+   成为漂浮在雾蓝灰底布上、彼此留有真实留白间隙的独立圆角岛屿。
+   所有规则均以 html[data-skin="spatial"]（暗色 html.dark[data-skin="spatial"]）为前缀。 */
+
+/* 1. 设计令牌与底布 */
+html[data-skin="spatial"] {
+  --radius: 14px;
+  --control-radius: 10px;
+  --column-width: 820px;
+
+  --background: #eef1f6;
+  --sidebar: #ffffff;
+  --card: #ffffff;
+  --popover: #ffffff;
+  --muted: #f0f3f8;
+  --muted-foreground: #5c6776;
+  --border: rgba(23, 37, 66, 0.1);
+  --input: rgba(23, 37, 66, 0.14);
+  --highlight: rgba(255, 255, 255, 0.72);
+  --shade: rgba(20, 30, 50, 0.08);
+
+  /* 浮岛专属表面与阴影 token（暗色块统一覆写，组件规则复用同一变量） */
+  --spatial-island: #ffffff;
+  --spatial-island-border: rgba(23, 37, 66, 0.075);
+  --spatial-track: #edf1f7;
+  --spatial-row-active-bg: #edf3fb;
+  --spatial-bubble-bg: #e1ebf8;
+  --spatial-bubble-border: rgba(53, 83, 109, 0.08);
+  --spatial-tag-bg: #f1f4f9;
+
+  --spatial-shadow-island:
+    0 2px 6px rgba(20, 30, 50, 0.05),
+    0 10px 30px -12px rgba(20, 30, 50, 0.13);
+  --spatial-shadow-card:
+    0 1px 2px rgba(20, 30, 50, 0.035),
+    0 8px 22px -12px rgba(20, 30, 50, 0.1);
+  --spatial-shadow-composer:
+    0 2px 6px rgba(20, 30, 50, 0.05),
+    0 20px 44px -18px rgba(20, 30, 50, 0.18),
+    0 4px 14px -10px rgba(20, 30, 50, 0.07);
+  --spatial-shadow-composer-focus:
+    0 0 0 4px color-mix(in srgb, var(--primary) 11%, transparent),
+    0 8px 20px -10px rgba(20, 30, 50, 0.14),
+    0 26px 56px -20px rgba(20, 30, 50, 0.24);
+  --spatial-shadow-popover:
+    0 6px 18px -8px rgba(20, 30, 50, 0.12),
+    0 28px 64px -22px rgba(20, 30, 50, 0.24);
+  --spatial-shadow-segment-active:
+    0 1px 3px rgba(20, 30, 50, 0.1),
+    0 3px 10px -4px rgba(20, 30, 50, 0.12);
+  --spatial-shadow-row-active:
+    0 2px 8px -3px rgba(20, 30, 50, 0.12),
+    0 0 0 1px rgba(53, 83, 109, 0.09);
+  --spatial-bubble-shadow:
+    0 2px 6px rgba(30, 50, 80, 0.05),
+    0 12px 26px -14px rgba(30, 50, 80, 0.16);
+
+  --spatial-segment-active-bg: #ffffff;
+  --spatial-halo-a: color-mix(in srgb, var(--primary) 18%, transparent);
+  --spatial-halo-b: color-mix(in srgb, var(--primary) 22%, transparent);
+  --spatial-drop-lift: rgba(20, 30, 50, 0.16);
+}
+
+html.dark[data-skin="spatial"] {
+  color-scheme: dark;
+  --background: #11141c;
+  --foreground: #e6eaf2;
+  --sidebar: #1a1f2b;
+  --card: #1a1f2b;
+  --popover: #1e2533;
+  --muted: #242c3b;
+  --muted-foreground: #9aa6b7;
+  --border: rgba(255, 255, 255, 0.09);
+  --input: rgba(255, 255, 255, 0.13);
+  --highlight: rgba(255, 255, 255, 0.06);
+  --shade: rgba(0, 0, 0, 0.48);
+  --accent: rgba(154, 180, 201, 0.14);
+  --accent-foreground: #d2e2f2;
+
+  --spatial-island: #1a1f2b;
+  --spatial-island-border: rgba(255, 255, 255, 0.075);
+  --spatial-track: #131822;
+  --spatial-row-active-bg: #243044;
+  --spatial-bubble-bg: #232f44;
+  --spatial-bubble-border: rgba(154, 180, 201, 0.15);
+  --spatial-tag-bg: #252f3f;
+
+  --spatial-shadow-island:
+    0 2px 6px rgba(0, 0, 0, 0.36),
+    0 20px 46px -14px rgba(0, 0, 0, 0.62);
+  --spatial-shadow-card:
+    0 2px 4px rgba(0, 0, 0, 0.28),
+    0 12px 28px -12px rgba(0, 0, 0, 0.5);
+  --spatial-shadow-composer:
+    0 4px 12px rgba(0, 0, 0, 0.36),
+    0 26px 60px -20px rgba(0, 0, 0, 0.7);
+  --spatial-shadow-composer-focus:
+    0 0 0 4px rgba(154, 180, 201, 0.16),
+    0 10px 24px -10px rgba(0, 0, 0, 0.5),
+    0 30px 64px -20px rgba(0, 0, 0, 0.72);
+  --spatial-shadow-popover:
+    0 8px 22px -8px rgba(0, 0, 0, 0.5),
+    0 32px 72px -22px rgba(0, 0, 0, 0.72);
+  --spatial-shadow-segment-active:
+    0 2px 6px rgba(0, 0, 0, 0.4),
+    0 0 0 1px rgba(255, 255, 255, 0.06);
+  --spatial-shadow-row-active:
+    0 4px 12px -4px rgba(0, 0, 0, 0.42),
+    0 0 0 1px rgba(154, 180, 201, 0.16);
+  --spatial-bubble-shadow:
+    0 4px 14px rgba(0, 0, 0, 0.32),
+    0 14px 30px -14px rgba(0, 0, 0, 0.5);
+
+  --spatial-segment-active-bg: #2b3648;
+  --spatial-halo-a: rgba(154, 180, 201, 0.18);
+  --spatial-halo-b: rgba(154, 180, 201, 0.24);
+  --spatial-drop-lift: rgba(0, 0, 0, 0.56);
+}
+
+html[data-skin="spatial"] body,
+html[data-skin="spatial"] .iris-shell {
+  background-color: #eef1f6 !important;
+  background-image: none !important;
+}
+
+html.dark[data-skin="spatial"] body,
+html.dark[data-skin="spatial"] .iris-shell {
+  background-color: #11141c !important;
+  background-image: none !important;
+}
+
+html[data-skin="spatial"] button:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--primary) 55%, transparent);
+  outline-offset: 2px;
+}
+
+/* 2. 顶栏悬浮岛：脱离顶边与左右边缘，下方与侧栏、画布留出 12px 间隙 */
+html[data-skin="spatial"] .app-header {
+  height: auto !important;
+  min-height: 44px !important;
+  margin: 10px 12px 0 !important;
+  padding-inline: 4px;
+  border: 1px solid var(--spatial-island-border) !important;
+  border-radius: 14px !important;
+  background: var(--spatial-island) !important;
+  box-shadow: var(--spatial-shadow-island) !important;
+  backdrop-filter: none !important;
+}
+
+html[data-skin="spatial"] .app-header button {
+  border-radius: 999px !important;
+}
+
+html[data-skin="spatial"] .app-header button[data-size="icon-sm"] {
+  width: 28px !important;
+  height: 28px !important;
+}
+
+html[data-skin="spatial"] .app-header button[data-size="icon-sm"]:not(.top-icon-active):hover,
+html[data-skin="spatial"] .app-header button[data-size="icon-sm"][data-state="open"] {
+  background-color: var(--muted) !important;
+  color: var(--foreground) !important;
+  box-shadow: none !important;
+}
+
+html[data-skin="spatial"] .app-header button[data-size="icon-sm"][data-state="open"],
+html[data-skin="spatial"] .top-icon-active,
+html[data-skin="spatial"] .top-icon-active:hover {
+  background-color: var(--accent) !important;
+  color: var(--accent-foreground) !important;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--primary) 14%, transparent) !important;
+}
+
+html[data-skin="spatial"] .agent-slot button {
+  border-radius: 999px !important;
+}
+
+html[data-skin="spatial"] .agent-slot [data-slot="badge"] {
+  border-radius: 999px !important;
+  background: var(--muted) !important;
+  border-color: transparent !important;
+}
+
+html[data-skin="spatial"] .status-light {
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 8%, transparent) !important;
+}
+
+/* 3. 侧栏脱边成岛：取消右侧分割线，四边悬浮于底布上 */
+html[data-skin="spatial"] .session-rail {
+  width: clamp(196px, 19vw, 232px) !important;
+  height: auto !important;
+  min-height: 0 !important;
+  margin: 12px 0 12px 12px !important;
+  overflow: hidden;
+  border: 1px solid var(--spatial-island-border) !important;
+  border-radius: 16px !important;
+  background: var(--spatial-island) !important;
+  box-shadow: var(--spatial-shadow-island) !important;
+  backdrop-filter: none !important;
+}
+
+html[data-skin="spatial"] .session-rail > div > div:first-child {
+  padding: 12px 12px 10px !important;
+}
+
+/* 4. 正圆角胶囊分段器：内凹轨道 + 凸起药丸选中块 */
+html[data-skin="spatial"] .iris-segments {
+  gap: 2px;
+  padding: 3px !important;
+  border: 1px solid rgba(23, 37, 66, 0.05) !important;
+  border-radius: 999px !important;
+  background: var(--spatial-track) !important;
+  box-shadow: inset 0 1px 3px rgba(20, 30, 50, 0.06) !important;
+}
+
+html.dark[data-skin="spatial"] .iris-segments {
+  border-color: rgba(255, 255, 255, 0.04) !important;
+  box-shadow: inset 0 1px 4px rgba(0, 0, 0, 0.35) !important;
+}
+
+html[data-skin="spatial"] .iris-segments button {
+  height: 26px !important;
+  border: none !important;
+  border-radius: 999px !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  color: var(--muted-foreground) !important;
+  transition: background-color 0.18s ease, color 0.18s ease, box-shadow 0.2s ease !important;
+}
+
+html[data-skin="spatial"] .iris-segments button:hover {
+  color: var(--foreground) !important;
+  background: rgba(255, 255, 255, 0.45) !important;
+}
+
+html.dark[data-skin="spatial"] .iris-segments button:hover {
+  background: rgba(255, 255, 255, 0.04) !important;
+}
+
+html[data-skin="spatial"] .iris-segments button:is([aria-checked="true"], [aria-pressed="true"]),
+html[data-skin="spatial"] .iris-segments button:is([aria-checked="true"], [aria-pressed="true"]):hover {
+  background: var(--spatial-segment-active-bg) !important;
+  color: var(--accent-foreground) !important;
+  box-shadow: var(--spatial-shadow-segment-active) !important;
+}
+
+/* 5. 侧栏智能体胶囊列表与新建会话按钮 */
+html[data-skin="spatial"] .agent-list {
+  gap: 4px !important;
+  margin-top: 10px !important;
+}
+
+html[data-skin="spatial"] .agent-list button {
+  height: 34px !important;
+  padding-inline: 11px 12px !important;
+  border: 1px solid transparent !important;
+  border-radius: 999px !important;
+  transition: background-color 0.18s ease, box-shadow 0.2s ease, transform 0.18s ease, color 0.15s ease !important;
+}
+
+html[data-skin="spatial"] .agent-list button:hover:not([aria-pressed="true"]) {
+  background: var(--muted) !important;
+}
+
+html[data-skin="spatial"] .agent-list button[aria-pressed="true"] {
+  background: var(--spatial-row-active-bg) !important;
+  color: var(--accent-foreground) !important;
+  box-shadow: var(--spatial-shadow-row-active) !important;
+  transform: translateY(-1px);
+}
+
+html[data-skin="spatial"] .session-rail button[data-variant="default"] {
+  height: 32px !important;
+  margin-top: 10px !important;
+  border-radius: 999px !important;
+  font-weight: 500;
+  box-shadow: 0 4px 12px -4px rgba(45, 60, 74, 0.32), 0 1px 2px rgba(20, 30, 50, 0.12) !important;
+}
+
+/* 6. 会话行小浮块：选中行浅底凸起，其余行 hover 轻染 */
+html[data-skin="spatial"] .conv-row {
+  min-height: 34px !important;
+  border: 1px solid transparent !important;
+  border-radius: 12px !important;
+  transition: background-color 0.18s ease, box-shadow 0.2s ease, border-color 0.18s ease, transform 0.2s var(--ease-out) !important;
+}
+
+html[data-skin="spatial"] .conv-row:hover:not(.conv-current) {
+  background: var(--muted) !important;
+  box-shadow: none !important;
+}
+
+html[data-skin="spatial"] .conv-row.conv-current {
+  background: var(--spatial-row-active-bg) !important;
+  border-color: transparent !important;
+  box-shadow: var(--spatial-shadow-row-active) !important;
+  transform: translateY(-1px);
+}
+
+html[data-skin="spatial"] .conv-row > button {
+  border-radius: 10px !important;
+}
+
+html[data-skin="spatial"] .conv-row .conv-row-trash {
+  border-radius: 999px !important;
+}
+
+/* 7. 对话画布与 Bento 卡片语言 */
+html[data-skin="spatial"] .workspace {
+  margin: 12px 12px 12px 12px !important;
+  background: transparent !important;
+}
+
+html[data-skin="spatial"] .iris-conversation {
+  background: transparent !important;
+}
+
+html[data-skin="spatial"] .iris-conversation .app-column-inner {
+  row-gap: 24px !important;
+  padding-top: 20px !important;
+  padding-bottom: 20px !important;
+}
+
+html[data-skin="spatial"] .iris-conversation :not(pre) > code {
+  background: color-mix(in srgb, var(--primary) 9%, transparent) !important;
+  border: 1px solid transparent !important;
+  border-radius: 6px !important;
+  padding: 1px 6px !important;
+}
+
+/* 用户鹅卵石气泡：右下微收角指示朝向，柔和底色块加弥散投影 */
+html[data-skin="spatial"] .iris-conversation .is-user {
+  max-width: 92%;
+}
+
+html[data-skin="spatial"] .iris-conversation .is-user > div {
+  border: 1px solid var(--spatial-bubble-border) !important;
+  border-radius: 20px 20px 7px 20px !important;
+  background: var(--spatial-bubble-bg) !important;
+  padding: 11px 16px !important;
+  box-shadow: var(--spatial-bubble-shadow) !important;
+  color: var(--foreground) !important;
+  line-height: 1.65;
+}
+
+/* AI 正文保持干净留白，不套重卡片框；产物与报错卡转为圆角浮岛 */
+html[data-skin="spatial"] .iris-conversation .is-assistant > div {
+  line-height: 1.72;
+}
+
+html[data-skin="spatial"] .iris-artifact {
+  border: 1px solid var(--spatial-island-border) !important;
+  border-radius: 16px !important;
+  background: var(--spatial-island) !important;
+  box-shadow: var(--spatial-shadow-card) !important;
+}
+
+html[data-skin="spatial"] .iris-error {
+  border-radius: 12px !important;
+}
+
+/* 8. Bento 工具卡：14px 圆角白岛 + 极浅边 + 柔和悬浮阴影（box-shadow 不加 important 以便运行微光呼吸动画生效） */
+html[data-skin="spatial"] .term-tool-card {
+  border: 1px solid var(--spatial-island-border) !important;
+  border-radius: 14px !important;
+  background: var(--spatial-island) !important;
+  box-shadow: var(--spatial-shadow-card);
+  transition: border-color 0.2s var(--ease-out), box-shadow 0.25s var(--ease-out);
+}
+
+/* 内层裁剪壳与外框同心圆角：14px 外半径减去 1px 边框，内层取 13px */
+html[data-skin="spatial"] .term-tool-card > div {
+  border-radius: 13px !important;
+}
+
+html[data-skin="spatial"] .term-head {
+  height: auto !important;
+  min-height: 40px !important;
+  gap: 10px !important;
+  padding: 9px 14px !important;
+}
+
+html[data-skin="spatial"] .term-head:hover {
+  background: color-mix(in srgb, var(--muted) 65%, transparent) !important;
+}
+
+html[data-skin="spatial"] .term-tool-card[data-compact="true"] .term-head {
+  min-height: 36px !important;
+  padding: 8px 12px !important;
+}
+
+html[data-skin="spatial"] .tool-tag {
+  border: 1px solid var(--spatial-island-border) !important;
+  border-radius: 999px !important;
+  background: var(--spatial-tag-bg) !important;
+  padding: 2px 9px !important;
+  line-height: 15px !important;
+  color: var(--muted-foreground) !important;
+}
+
+html[data-skin="spatial"] .tool-tile-grid {
+  gap: 12px !important;
+}
+
+html[data-skin="spatial"] .process-segment .smooth-disclosure-inner > div {
+  row-gap: 10px !important;
+}
+
+/* 运行中工具卡：柔和外扩微光 + 深邃落影抬升感，边缘全部带模糊不裁切 */
+html[data-skin="spatial"] .term-tool-card[data-focus-active="true"] {
+  border-color: color-mix(in srgb, var(--primary) 36%, transparent) !important;
+  animation: spatial-focus-halo 3.2s ease-in-out infinite;
+}
+
+/* 9. 悬浮输入岛：输入框体漂浮在画布底部，正圆发送钮 */
+html[data-skin="spatial"] .composer-shell {
+  padding: 8px 0 0 !important;
+  background: transparent !important;
+}
+
+html[data-skin="spatial"] .composer-shell[data-empty="true"] {
+  padding: 20px 0 6vh !important;
+}
+
+html[data-skin="spatial"] .composer-shell [data-slot="input-group"] {
+  border: 1px solid var(--spatial-island-border) !important;
+  border-radius: 20px !important;
+  background: var(--spatial-island) !important;
+  box-shadow: var(--spatial-shadow-composer) !important;
+  backdrop-filter: none !important;
+  transition: border-color 0.2s var(--ease-out), box-shadow 0.25s var(--ease-out) !important;
+}
+
+html[data-skin="spatial"] .composer-shell [data-slot="input-group"]:focus-within,
+html[data-skin="spatial"] .composer-shell [data-slot="input-group"]:has([data-slot="input-group-control"]:focus-visible) {
+  border-color: color-mix(in srgb, var(--primary) 44%, transparent) !important;
+  box-shadow: var(--spatial-shadow-composer-focus) !important;
+}
+
+html[data-skin="spatial"] .composer-shell textarea {
+  min-height: 44px !important;
+  padding: 12px 16px 6px !important;
+}
+
+html[data-skin="spatial"] .composer-shell [data-slot="input-group-addon"][data-align="block-end"] {
+  padding: 4px 12px 12px !important;
+}
+
+html[data-skin="spatial"] .composer-shell [data-slot="input-group"] button[data-size="sm"] {
+  height: 28px !important;
+  padding-inline: 10px !important;
+  border-radius: 999px !important;
+  background: var(--muted) !important;
+  color: var(--foreground) !important;
+  box-shadow: none !important;
+}
+
+html[data-skin="spatial"] .composer-shell [data-slot="input-group"] button[data-size="sm"]:hover {
+  background: var(--accent) !important;
+  color: var(--accent-foreground) !important;
+}
+
+html[data-skin="spatial"] .composer-shell [data-slot="input-group"] button[data-size="icon-sm"] {
+  width: 32px !important;
+  min-width: 32px !important;
+  max-width: 32px !important;
+  height: 32px !important;
+  min-height: 32px !important;
+  padding: 0 !important;
+  border-radius: 999px !important;
+}
+
+html[data-skin="spatial"] .composer-shell [data-slot="input-group"] button[data-size="icon-sm"][data-variant="default"] {
+  box-shadow: 0 4px 12px -4px rgba(45, 60, 74, 0.42), 0 1px 3px rgba(20, 30, 50, 0.16) !important;
+}
+
+html[data-skin="spatial"] .composer-shell [data-slot="input-group"] button[data-size="icon-sm"][data-variant="default"]:enabled:hover {
+  transform: translateY(-1px);
+}
+
+html[data-skin="spatial"] .composer-shell [data-slot="input-group"] button[data-size="icon-sm"][data-variant="destructive"] {
+  background: var(--destructive) !important;
+  color: var(--destructive-foreground) !important;
+  border-color: transparent !important;
+  box-shadow: 0 4px 12px -4px rgba(20, 30, 50, 0.25) !important;
+}
+
+html[data-skin="spatial"] .composer-shell [data-slot="input-group"] button[data-size="icon-sm"] svg {
+  width: 15px !important;
+  height: 15px !important;
+}
+
+html[data-skin="spatial"] .composer-hint {
+  margin-right: 12px !important;
+  opacity: 0.78;
+}
+
+/* 欢迎建议：全圆角胶囊 + 轻悬浮投影 + hover 上浮 */
+html[data-skin="spatial"] .suggestions {
+  gap: 8px !important;
+  margin-top: 14px !important;
+}
+
+html[data-skin="spatial"] .suggestions button {
+  height: 32px !important;
+  padding-inline: 14px !important;
+  border: 1px solid var(--spatial-island-border) !important;
+  border-radius: 999px !important;
+  background: var(--spatial-island) !important;
+  color: var(--foreground) !important;
+  box-shadow: var(--spatial-shadow-card) !important;
+  transition: transform 0.18s var(--ease-out), box-shadow 0.2s ease, border-color 0.2s ease, background-color 0.2s ease !important;
+}
+
+html[data-skin="spatial"] .suggestions button:hover {
+  transform: translateY(-1px) !important;
+  border-color: color-mix(in srgb, var(--primary) 24%, transparent) !important;
+  box-shadow:
+    0 4px 10px rgba(20, 30, 50, 0.06),
+    0 14px 26px -12px rgba(20, 30, 50, 0.16) !important;
+  color: var(--accent-foreground) !important;
+}
+
+html[data-skin="spatial"] .suggestions button:active {
+  transform: translateY(0) !important;
+}
+
+html[data-skin="spatial"] .welcome h1 {
+  margin-top: 14px !important;
+  font-weight: 600 !important;
+  letter-spacing: -0.025em !important;
+}
+
+/* 10. 右侧内嵌浏览器同样成为独立浮岛，与对话画布留出间隙 */
+html[data-skin="spatial"] .browser-pane {
+  margin-left: 12px !important;
+}
+
+html[data-skin="spatial"] .browser-pane > aside {
+  border: 1px solid var(--spatial-island-border) !important;
+  border-radius: 16px !important;
+  background: var(--spatial-island) !important;
+  box-shadow: var(--spatial-shadow-island) !important;
+  backdrop-filter: none !important;
+  overflow: hidden;
+}
+
+html[data-skin="spatial"] .browser-pane > aside > div:first-child {
+  border-bottom-color: var(--spatial-island-border) !important;
+  background: transparent !important;
+}
+
+html[data-skin="spatial"] .browser-tab {
+  border-radius: 10px !important;
+}
+
+/* 11. 浮层 Portal 与轻提示：大圆角、柔和透光、深邃悬浮阴影 */
+html[data-skin="spatial"] [data-slot="dialog-content"] {
+  border: 1px solid var(--spatial-island-border) !important;
+  border-radius: 16px !important;
+  background: color-mix(in srgb, var(--popover) 96%, transparent) !important;
+  box-shadow: var(--spatial-shadow-popover) !important;
+  backdrop-filter: blur(16px) saturate(130%) !important;
+}
+
+html[data-skin="spatial"] [data-slot="popover-content"],
+html[data-skin="spatial"] [data-slot="dropdown-menu-content"],
+html[data-skin="spatial"] [data-slot="select-content"] {
+  border: 1px solid var(--spatial-island-border) !important;
+  border-radius: 14px !important;
+  background: color-mix(in srgb, var(--popover) 96%, transparent) !important;
+  box-shadow: var(--spatial-shadow-popover) !important;
+  backdrop-filter: blur(14px) saturate(130%) !important;
+}
+
+html[data-skin="spatial"] [data-slot="dropdown-menu-content"],
+html[data-skin="spatial"] [data-slot="select-content"] {
+  padding: 5px !important;
+}
+
+html[data-skin="spatial"] [data-slot="dropdown-menu-item"],
+html[data-skin="spatial"] [data-slot="select-item"] {
+  border-radius: 9px !important;
+}
+
+html[data-skin="spatial"] [data-slot="tooltip-content"] {
+  border-radius: 999px !important;
+  padding: 6px 11px !important;
+  backdrop-filter: none !important;
+  box-shadow: 0 6px 20px -6px rgba(20, 30, 50, 0.28) !important;
+}
+
+html[data-skin="spatial"] .iris-notice {
+  border: 1px solid var(--spatial-island-border) !important;
+  border-radius: 999px !important;
+  background: var(--spatial-island) !important;
+  padding: 8px 16px !important;
+  box-shadow: var(--spatial-shadow-popover) !important;
+  backdrop-filter: none !important;
+  bottom: 24px;
+}
+
+html[data-skin="spatial"] body:not(:has(.composer-shell[data-empty="true"])) .iris-notice {
+  bottom: 114px !important;
+}
+
+html[data-skin="spatial"] body:has([data-slot="dialog-content"], .browser-pane) .iris-notice {
+  bottom: 20px !important;
+}
+
+/* 12. 运行中浮岛微光关键帧（纯外扩弥散光晕 + 落影加深，不改变布局几何） */
+@keyframes spatial-focus-halo {
+  0%, 100% {
+    box-shadow:
+      0 0 20px 1px var(--spatial-halo-a),
+      0 6px 16px -6px var(--spatial-drop-lift),
+      0 22px 44px -16px var(--spatial-halo-b);
+  }
+  50% {
+    box-shadow:
+      0 0 30px 4px var(--spatial-halo-a),
+      0 8px 20px -6px var(--spatial-drop-lift),
+      0 28px 56px -14px var(--spatial-halo-b);
+  }
+}
+
+/* 13. 响应式适配：窄窗口收窄浮岛间距与侧栏宽度，保证对话区不溢出 */
+@media (max-width: 960px) {
+  html[data-skin="spatial"] .app-header {
+    margin: 8px 8px 0 !important;
+  }
+
+  html[data-skin="spatial"] .session-rail {
+    width: clamp(180px, 24vw, 204px) !important;
+    margin: 10px 0 10px 8px !important;
+  }
+
+  html[data-skin="spatial"] .workspace {
+    margin: 10px 8px 10px 10px !important;
+  }
+
+  html[data-skin="spatial"] .browser-pane {
+    margin-left: 10px !important;
+  }
+}
+
+@media (max-width: 760px) {
+  html[data-skin="spatial"] .app-header {
+    min-height: 42px !important;
+    margin: 8px 8px 0 !important;
+  }
+
+  html[data-skin="spatial"] .session-rail {
+    width: min(176px, 38vw) !important;
+    margin: 8px 0 8px 8px !important;
+    border-radius: 14px !important;
+  }
+
+  html[data-skin="spatial"] .workspace {
+    margin: 8px 8px 8px 8px !important;
+  }
+
+  html[data-skin="spatial"] .browser-pane {
+    margin-left: 8px !important;
+  }
+}
+
+@media (max-width: 570px) {
+  html[data-skin="spatial"] .app-header {
+    height: auto !important;
+    min-height: 42px !important;
+    margin: 6px 6px 0 !important;
+  }
+
+  html[data-skin="spatial"] .session-rail {
+    width: min(152px, 38vw) !important;
+    margin: 8px 0 8px 6px !important;
+  }
+
+  html[data-skin="spatial"] .session-rail > div > div:first-child {
+    padding: 8px 8px 6px !important;
+  }
+
+  html[data-skin="spatial"] .workspace {
+    margin: 8px 6px 8px 6px !important;
+  }
+
+  html[data-skin="spatial"] .composer-shell [data-slot="input-group"] {
+    border-radius: 18px !important;
+  }
+
+  html[data-skin="spatial"] .conv-row {
+    border-radius: 10px !important;
+  }
+}
+
+/* 与基础样式一致的容器断点：浏览器面板改为上下堆叠时保持浮岛间隙且不撑破宽度 */
+@container (width < 760px) {
+  html[data-skin="spatial"] .browser-pane {
+    width: 100% !important;
+    height: calc(49% - 10px) !important;
+    margin: 10px 0 0 !important;
+    border-top: 0 !important;
+  }
+
+  html[data-skin="spatial"] .browser-pane > aside {
+    border: 1px solid var(--spatial-island-border) !important;
+    border-radius: 14px !important;
+  }
+}
+
+/* 减少动态偏好：关闭呼吸微光与悬浮位移 */
+@media (prefers-reduced-motion: reduce) {
+  html[data-skin="spatial"] .term-tool-card[data-focus-active="true"] {
+    animation: none;
+    box-shadow: var(--spatial-shadow-island);
+  }
+
+  html[data-skin="spatial"] .agent-list button[aria-pressed="true"],
+  html[data-skin="spatial"] .conv-row.conv-current,
+  html[data-skin="spatial"] .suggestions button:hover,
+  html[data-skin="spatial"] .composer-shell [data-slot="input-group"] button[data-size="icon-sm"][data-variant="default"]:enabled:hover {
+    transform: none !important;
+  }
+}

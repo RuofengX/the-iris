@@ -1,0 +1,538 @@
+/* Lumen — 去 slop 版：iOS 6 触感 × LED 导光膜 × 极简
+   纪律：无伪纹理条纹、无渐变假立体、无外扩光晕、无彩色竖条；
+   elevation 边框或阴影只取其一；光只存在于灯珠/灯丝本体。
+
+   可选元素（html 属性）：
+     data-mat = soft | pure | bevel      表面层次
+     data-key = press | soft | inset     按键手感
+     data-led = dot | film | off         LED 灯膜
+     data-rad = calm | tight | soft      圆角尺度
+*/
+
+html[data-skin="lumen"] {
+  color-scheme: light;
+  --radius: 8px;
+  --control-radius: 6px;
+  --ln-r-card: 8px;
+  --ln-r-btn: 5px;
+
+  --background: #f2f3f5;
+  --foreground: #252a32;
+  --sidebar: #e9ebee;
+  --card: #fafbfc;
+  --popover: #fafbfc;
+  --popover-foreground: #252a32;
+  --muted: #e4e7ec;
+  --muted-foreground: #626b78;
+  --border: rgba(35, 48, 68, 0.11);
+  --input: rgba(35, 48, 68, 0.16);
+  --primary: #466886;
+  --primary-foreground: #ffffff;
+  --accent: rgba(70, 104, 134, 0.10);
+  --accent-foreground: #2c4b67;
+  --ring: rgba(70, 104, 134, 0.42);
+  --edge: none;
+  --shadow: none;
+  --glow: transparent;
+  --shade: rgba(20, 32, 48, 0.08);
+
+  /* 材质明度差 */
+  --ln-side-bg: #e9ebee;
+  --ln-main-bg: #f2f3f5;
+  --ln-card-bg: #fafbfc;
+  --ln-bevel-line: none;
+  --ln-sel-bg: #dde5ee;
+  --ln-user-bg: #e6ebf1;
+  --ln-btn-bg: #fafbfc;
+  --ln-btn-shadow: 0 1px 0 rgba(35, 48, 68, 0.09);
+  --ln-btn-border: rgba(35, 48, 68, 0.13);
+  --ln-btn-hover: #ffffff;
+  --ln-btn-active: inset 0 1px 2px rgba(25, 38, 56, 0.12);
+  --ln-seg-track: #dfe3e9;
+  --ln-seg-thumb: #fafbfc;
+  --ln-seg-shadow: 0 1px 1px rgba(25, 38, 56, 0.10);
+  --ln-input-inset: inset 0 1px 2px rgba(25, 38, 56, 0.045);
+  --ln-send-bg: #466886;
+  --ln-send-hover: #3f5e7a;
+
+  /* LED 光源本体（低亮度柔光，无外扩光圈） */
+  --ln-led: #7fa9cf;
+  --ln-led-soft: rgba(110, 160, 205, 0.45);
+  --ln-dot-glow: 0 0 3px 0 rgba(105, 185, 125, 0.45);
+}
+
+html.dark[data-skin="lumen"] {
+  color-scheme: dark;
+  --background: #1e2127;
+  --foreground: #e2e6ec;
+  --sidebar: #252931;
+  --card: #2a2f38;
+  --popover: #2a2f38;
+  --popover-foreground: #e2e6ec;
+  --muted: #2f3540;
+  --muted-foreground: #a1aab8;
+  --border: rgba(255, 255, 255, 0.09);
+  --input: rgba(255, 255, 255, 0.13);
+  --primary: #8db0d2;
+  --primary-foreground: #16222f;
+  --accent: rgba(141, 176, 210, 0.13);
+  --accent-foreground: #c9dff5;
+  --ring: rgba(141, 176, 210, 0.40);
+
+  --ln-side-bg: #252931;
+  --ln-main-bg: #1e2127;
+  --ln-card-bg: #2a2f38;
+  --ln-bevel-line: none;
+  --ln-sel-bg: #313b49;
+  --ln-user-bg: #313944;
+  --ln-btn-bg: #323842;
+  --ln-btn-shadow: none;
+  --ln-btn-border: rgba(255, 255, 255, 0.10);
+  --ln-btn-hover: #39414d;
+  --ln-btn-active: inset 0 1px 3px rgba(0, 0, 0, 0.38);
+  --ln-seg-track: #1d2127;
+  --ln-seg-thumb: #353d49;
+  --ln-seg-shadow: 0 1px 2px rgba(0, 0, 0, 0.30);
+  --ln-input-inset: inset 0 1px 2px rgba(0, 0, 0, 0.22);
+  --ln-send-bg: #8db0d2;
+  --ln-send-hover: #9cbddc;
+
+  --ln-led: #9cc5e8;
+  --ln-led-soft: rgba(140, 190, 235, 0.40);
+  --ln-dot-glow: 0 0 4px 0 rgba(125, 205, 145, 0.42);
+}
+
+/* ============ 1. 表面层次 data-mat（明度与倒角，无假纹理条纹） ============ */
+/* 温润柔雾：侧栏与主区有柔和明度差 */
+html[data-skin="lumen"][data-mat="soft"] {
+  --ln-side-bg: #e8eaee;
+  --ln-main-bg: #f2f3f5;
+  --ln-card-bg: #f9fafb;
+}
+/* 纯净哑光：同一平面极少分界，最干净 */
+html[data-skin="lumen"][data-mat="pure"] {
+  --ln-side-bg: #f4f5f7;
+  --ln-main-bg: #f6f7f8;
+  --ln-card-bg: #f6f7f8;
+  --ln-input-inset: none;
+}
+html.dark[data-skin="lumen"][data-mat="pure"] {
+  --ln-side-bg: #23262d;
+  --ln-main-bg: #23262d;
+  --ln-card-bg: #282c33;
+}
+/* 铝面倒角：仅面板顶缘/卡片内缘一道 1px 铣边高光，无条纹 */
+html[data-skin="lumen"][data-mat="bevel"] {
+  --ln-side-bg: #e7eaee;
+  --ln-main-bg: #eff1f4;
+  --ln-card-bg: #f9fafc;
+  --ln-bevel-line: inset 0 1px 0 rgba(255, 255, 255, 0.95);
+}
+html.dark[data-skin="lumen"][data-mat="bevel"] {
+  --ln-bevel-line: inset 0 1px 0 rgba(255, 255, 255, 0.10);
+}
+
+/* ============ 2. 按键手感 data-key ============ */
+/* 微凸半平 soft：最安静 */
+html[data-skin="lumen"][data-key="soft"] {
+  --ln-btn-shadow: 0 1px 3px rgba(25, 38, 56, 0.10), 0 1px 0 rgba(255, 255, 255, 0.7);
+  --ln-btn-border: var(--border);
+  --ln-btn-active: inset 0 0 0 0 transparent;
+}
+/* 嵌槽 inset：常态内凹，选中才凸 */
+html[data-skin="lumen"][data-key="inset"] {
+  --ln-btn-bg: #e6e9ef;
+  --ln-btn-shadow: inset 0 1px 3px rgba(25, 38, 56, 0.15), 0 1px 0 rgba(255, 255, 255, 0.65);
+  --ln-btn-active: inset 0 2px 4px rgba(25, 38, 56, 0.18);
+  --ln-seg-track: #d6dbe3;
+}
+html.dark[data-skin="lumen"][data-key="inset"] {
+  --ln-btn-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.35);
+  --ln-btn-active: inset 0 2px 5px rgba(0, 0, 0, 0.50);
+}
+
+/* ============ 3. 圆角 data-rad ============ */
+html[data-skin="lumen"][data-rad="tight"] {
+  --ln-r-card: 5px;
+  --ln-r-btn: 4px;
+}
+html[data-skin="lumen"][data-rad="soft"] {
+  --ln-r-card: 12px;
+  --ln-r-btn: 7px;
+}
+
+
+/* 暗色变体对齐覆盖（与亮色变体保持同等更高特异度，杜绝暗色吃浅色变量） */
+html.dark[data-skin="lumen"][data-mat="soft"] {
+  --ln-side-bg: #252931;
+  --ln-main-bg: #1e2127;
+  --ln-card-bg: #2a2f38;
+}
+html.dark[data-skin="lumen"][data-mat="bevel"] {
+  --ln-side-bg: #262a32;
+  --ln-main-bg: #1f2228;
+  --ln-card-bg: #2b3039;
+  --ln-bevel-line: inset 0 1px 0 rgba(255, 255, 255, 0.09);
+}
+html.dark[data-skin="lumen"][data-key="soft"] {
+  --ln-btn-active: none;
+}
+html.dark[data-skin="lumen"][data-key="inset"] {
+  --ln-btn-bg: #21262e;
+  --ln-seg-track: #181b20;
+  --ln-btn-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.36);
+}
+
+/* ============ 原生浏览器表面主题化（去拼装感核心细节） ============ */
+html[data-skin="lumen"] ::selection {
+  background: color-mix(in srgb, var(--primary) 20%, transparent);
+  color: var(--foreground);
+}
+html[data-skin="lumen"] textarea,
+html[data-skin="lumen"] input {
+  caret-color: var(--primary);
+}
+html[data-skin="lumen"] * {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(105, 115, 130, 0.26) transparent;
+}
+html[data-skin="lumen"] *::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+html[data-skin="lumen"] *::-webkit-scrollbar-thumb {
+  background: rgba(105, 115, 130, 0.24);
+  border-radius: 3px;
+}
+html[data-skin="lumen"] *::-webkit-scrollbar-thumb:hover {
+  background: rgba(105, 115, 130, 0.42);
+}
+html[data-skin="lumen"] *::-webkit-scrollbar-track {
+  background: transparent;
+}
+html[data-skin="lumen"] button:focus-visible,
+html[data-skin="lumen"] a:focus-visible,
+html[data-skin="lumen"] [role="button"]:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+html[data-skin="lumen"] a {
+  text-underline-offset: 4px;
+  text-decoration-thickness: 1px;
+}
+html[data-skin="lumen"] .term-dur,
+html[data-skin="lumen"] .conv-row-meta {
+  font-variant-numeric: tabular-nums;
+}
+
+/* ============ 壳层 ============ */
+html[data-skin="lumen"] .iris-shell {
+  background: var(--ln-main-bg) !important;
+  backdrop-filter: none !important;
+  color: var(--foreground);
+}
+
+html[data-skin="lumen"] .app-header {
+  background: var(--ln-side-bg) !important;
+  backdrop-filter: none !important;
+  border-bottom: 1px solid var(--border) !important;
+  box-shadow: none !important;
+  border-radius: 0 !important;
+}
+html[data-skin="lumen"][data-mat="bevel"] .app-header {
+  border-bottom: 0 !important;
+  box-shadow: inset 0 -1px 0 var(--border), var(--ln-bevel-line) !important;
+}
+
+html[data-skin="lumen"] .wordmark {
+  letter-spacing: 0.04em;
+  font-weight: 600;
+}
+
+html[data-skin="lumen"] .session-rail {
+  background: var(--ln-side-bg) !important;
+  backdrop-filter: none !important;
+  border-right: 1px solid var(--border) !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+}
+html[data-skin="lumen"][data-mat="pure"] .session-rail {
+  border-right-color: transparent !important;
+}
+
+/* 分段控件（本机/远程）：细槽 + 干净滑块，不用渐变 */
+html[data-skin="lumen"] .iris-segments {
+  background: var(--ln-seg-track) !important;
+  box-shadow: inset 0 1px 2px rgba(25, 38, 56, 0.07) !important;
+  border: 1px solid var(--border) !important;
+  border-radius: var(--ln-r-card) !important;
+  padding: 2px !important;
+  gap: 2px;
+}
+html.dark[data-skin="lumen"] .iris-segments {
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.28) !important;
+}
+html[data-skin="lumen"] .iris-segments button {
+  border-radius: calc(var(--ln-r-card) - 2px) !important;
+  border: 1px solid transparent !important;
+  box-shadow: none !important;
+  background: transparent !important;
+  transition: background-color 0.14s ease, box-shadow 0.14s ease;
+}
+html[data-skin="lumen"] .iris-segments button:is([aria-checked="true"], [aria-pressed="true"]) {
+  background: var(--ln-seg-thumb) !important;
+  box-shadow: var(--ln-seg-shadow) !important;
+}
+
+/* 会话行 */
+html[data-skin="lumen"] .conv-row {
+  border-radius: var(--ln-r-btn) !important;
+  border: 0 !important;
+  box-shadow: none !important;
+  transition: background-color 0.14s ease;
+}
+html[data-skin="lumen"] .conv-row:hover:not(.conv-current) {
+  background: rgba(110, 125, 145, 0.07) !important;
+}
+html[data-skin="lumen"] .conv-row.conv-current {
+  background: var(--ln-sel-bg) !important;
+}
+html.dark[data-skin="lumen"] .conv-row.conv-current {
+  background: var(--ln-sel-bg) !important;
+}
+html[data-skin="lumen"] .conv-row.conv-current > * {
+  font-weight: 500;
+}
+
+/* 新建会话主按钮 */
+html[data-skin="lumen"] .session-rail button[class*="w-full"][class*="h-7"]:not(.conv-row) {
+  background: var(--ln-btn-bg) !important;
+  color: var(--foreground) !important;
+  border: 1px solid var(--ln-btn-border) !important;
+  border-radius: var(--ln-r-btn) !important;
+  box-shadow: var(--ln-btn-shadow) !important;
+  transition: background-color 0.12s ease, box-shadow 0.12s ease;
+}
+html[data-skin="lumen"] .session-rail button[class*="w-full"][class*="h-7"]:not(.conv-row):hover {
+  background: var(--ln-btn-hover) !important;
+}
+html[data-skin="lumen"] .session-rail button[class*="w-full"][class*="h-7"]:not(.conv-row):active {
+  background: var(--ln-btn-bg) !important;
+  box-shadow: var(--ln-btn-active) !important;
+  transform: none !important;
+}
+html[data-skin="lumen"][data-key="press"] .session-rail button[class*="w-full"][class*="h-7"]:not(.conv-row) svg {
+  color: var(--primary);
+}
+
+/* 顶栏图标按钮与激活态 */
+html[data-skin="lumen"] .app-header button {
+  border-radius: var(--ln-r-btn) !important;
+  transform: none !important;
+}
+html[data-skin="lumen"] .app-header button[data-size="icon-sm"]:hover {
+  background: rgba(110, 125, 145, 0.10) !important;
+}
+html[data-skin="lumen"] .app-header button[data-size="icon-sm"]:active {
+  box-shadow: var(--ln-btn-active) !important;
+  background: rgba(110, 125, 145, 0.14) !important;
+}
+html[data-skin="lumen"] .top-icon-active,
+html[data-skin="lumen"] .app-header button[data-state="open"] {
+  background: var(--ln-sel-bg) !important;
+  color: var(--accent-foreground) !important;
+}
+
+/* 状态灯珠：本体的微亮，不撒大光圈 */
+html[data-skin="lumen"] .status-light {
+  background: #65b67c !important;
+  box-shadow: none !important;
+}
+
+/* ============ 对话区 ============ */
+html[data-skin="lumen"] .workspace,
+html[data-skin="lumen"] .chat-column,
+html[data-skin="lumen"] .iris-conversation {
+  background: var(--ln-main-bg) !important;
+  backdrop-filter: none !important;
+}
+
+/* 用户消息：干净底色块，无框无投影 */
+html[data-skin="lumen"] .iris-conversation .is-user > div,
+html[data-skin="lumen"] .iris-conversation .is-user > div > div:first-child {
+  background: var(--ln-user-bg) !important;
+  box-shadow: none !important;
+  border: 0 !important;
+  border-radius: var(--ln-r-card) !important;
+  color: var(--foreground) !important;
+}
+html.dark[data-skin="lumen"] .iris-conversation .is-user > div,
+html.dark[data-skin="lumen"] .iris-conversation .is-user > div > div:first-child {
+  background: var(--ln-user-bg) !important;
+}
+
+/* 工具卡：只声明一次 elevation（细边框），不叠投影 */
+html[data-skin="lumen"] .term-tool-card {
+  background: var(--ln-card-bg) !important;
+  border: 1px solid var(--border) !important;
+  border-radius: var(--ln-r-card) !important;
+  box-shadow: var(--ln-bevel-line) !important;
+  backdrop-filter: none !important;
+  transition: border-color 0.15s ease;
+}
+html[data-skin="lumen"] .term-tool-card > div:first-child {
+  background: transparent !important;
+  border-radius: inherit !important;
+}
+html[data-skin="lumen"] .term-tool-card .term-head {
+  background: transparent !important;
+  border-radius: inherit !important;
+}
+html[data-skin="lumen"] .term-tool-card .term-head:hover {
+  background: rgba(110, 125, 145, 0.05) !important;
+}
+html[data-skin="lumen"] .term-tool-card:hover {
+  border-color: rgba(70, 90, 120, 0.22) !important;
+}
+html[data-skin="lumen"] .tool-tag {
+  border-radius: calc(var(--ln-r-btn) - 1px) !important;
+  background: var(--muted) !important;
+  border: 0 !important;
+  box-shadow: none !important;
+  color: var(--muted-foreground) !important;
+  font-weight: 500;
+}
+html[data-skin="lumen"] .term-status.done,
+html[data-skin="lumen"] .term-dur {
+  color: var(--muted-foreground) !important;
+}
+html[data-skin="lumen"] .term-status.running {
+  color: var(--primary) !important;
+}
+
+/* 折叠过程段标题 */
+html[data-skin="lumen"] .process-segment > button {
+  border-radius: var(--ln-r-btn) !important;
+}
+
+/* ============ LED 灯膜表达（光只从灯珠/接缝灯丝透出） ============ */
+/* A. 微光灯珠 dot：只给在线灯珠和运行中图标一圈 3px 紧贴微光 */
+html[data-skin="lumen"][data-led="dot"] .status-light {
+  box-shadow: var(--ln-dot-glow) !important;
+}
+html[data-skin="lumen"][data-led="dot"] .term-status.running svg {
+  filter: drop-shadow(0 0 2px var(--ln-led-soft));
+}
+html[data-skin="lumen"][data-led="dot"] .term-tool-card[data-focus-active="true"] {
+  border-color: rgba(90, 140, 190, 0.32) !important;
+}
+
+/* B. 细线灯丝 film：灯丝藏在接缝里（分段器选中块下缘、运行卡片顶缘接缝、输入框底缘），1px 无外扩光圈 */
+html[data-skin="lumen"][data-led="film"] .iris-segments button:is([aria-checked="true"], [aria-pressed="true"]) {
+  box-shadow: var(--ln-seg-shadow), inset 0 -1px 0 rgba(90, 145, 195, 0.45) !important;
+}
+html[data-skin="lumen"][data-led="film"] .term-tool-card[data-focus-active="true"] {
+  border-color: rgba(90, 140, 190, 0.28) !important;
+  box-shadow: inset 0 1px 0 var(--ln-led-soft), var(--ln-bevel-line) !important;
+}
+html[data-skin="lumen"][data-led="film"] .composer-shell [data-slot="input-group"] {
+  box-shadow: var(--ln-input-inset), var(--ln-bevel-line), inset 0 -1px 0 rgba(90, 145, 195, 0.30) !important;
+}
+html[data-skin="lumen"][data-led="film"] .composer-shell [data-slot="input-group"]:focus-within {
+  border-color: rgba(90, 140, 190, 0.42) !important;
+  box-shadow: var(--ln-input-inset), inset 0 -2px 0 rgba(90, 145, 195, 0.62) !important;
+}
+
+/* C. 极静无光 off：连状态灯也只有纯哑光色点，零光效（彻底安静） */
+html[data-skin="lumen"][data-led="off"] .term-tool-card[data-focus-active="true"] {
+  border-color: var(--border) !important;
+}
+
+/* ============ 输入框 ============ */
+html[data-skin="lumen"] .composer-shell [data-slot="input-group"] {
+  background: var(--ln-card-bg) !important;
+  backdrop-filter: none !important;
+  border: 1px solid var(--input) !important;
+  border-radius: var(--ln-r-card) !important;
+  box-shadow: var(--ln-input-inset), var(--ln-bevel-line) !important;
+  transition: border-color 0.15s ease;
+}
+html[data-skin="lumen"] .composer-shell [data-slot="input-group"]:focus-within {
+  border-color: rgba(70, 104, 134, 0.42) !important;
+}
+html.dark[data-skin="lumen"] .composer-shell [data-slot="input-group"]:focus-within {
+  border-color: rgba(141, 176, 210, 0.40) !important;
+}
+html[data-skin="lumen"] .composer-shell textarea {
+  background: transparent !important;
+  box-shadow: none !important;
+}
+html[data-skin="lumen"] .composer-shell [data-slot="input-group"]:focus-within textarea {
+  box-shadow: none !important;
+  outline: none !important;
+}
+
+html[data-skin="lumen"] .composer-shell button[title="模型配置"] {
+  background: transparent !important;
+  border: 0 !important;
+  box-shadow: none !important;
+  border-radius: var(--ln-r-btn) !important;
+}
+html[data-skin="lumen"] .composer-shell button[title="模型配置"]:hover {
+  background: rgba(110, 125, 145, 0.09) !important;
+}
+
+/* 发送按钮：干净主色块 + 按压反馈（无渐变高光假立体） */
+html[data-skin="lumen"] .composer-shell button[aria-label="发送消息"],
+html[data-skin="lumen"] .composer-shell button[aria-label="停止回复"],
+html[data-skin="lumen"] button.iris-primary {
+  background: var(--ln-send-bg) !important;
+  color: var(--primary-foreground) !important;
+  border: 0 !important;
+  border-radius: var(--ln-r-btn) !important;
+  box-shadow: var(--ln-btn-shadow) !important;
+  transition: background-color 0.14s ease, box-shadow 0.12s ease;
+}
+html[data-skin="lumen"] .composer-shell button[aria-label="发送消息"]:hover,
+html[data-skin="lumen"] button.iris-primary:hover {
+  background: var(--ln-send-hover) !important;
+}
+html[data-skin="lumen"] .composer-shell button[aria-label="发送消息"]:active:not(:disabled),
+html[data-skin="lumen"] button.iris-primary:active:not(:disabled) {
+  background: var(--ln-send-bg) !important;
+  box-shadow: inset 0 1px 3px rgba(15, 28, 45, 0.35) !important;
+}
+
+html[data-skin="lumen"] .suggestions button {
+  background: transparent !important;
+  border: 1px solid var(--ln-btn-border) !important;
+  border-radius: var(--ln-r-btn) !important;
+  box-shadow: none !important;
+}
+html[data-skin="lumen"] .suggestions button:hover {
+  background: var(--ln-card-bg) !important;
+}
+html[data-skin="lumen"] .suggestions button:active {
+  box-shadow: var(--ln-btn-active) !important;
+}
+
+/* 弹窗与浮层 */
+html[data-skin="lumen"] [data-slot="dialog-content"],
+html[data-skin="lumen"] [data-slot="popover-content"],
+html[data-skin="lumen"] [data-slot="dropdown-menu-content"],
+html[data-skin="lumen"] [data-slot="select-content"] {
+  background: var(--popover) !important;
+  border: 1px solid var(--border) !important;
+  border-radius: var(--ln-r-card) !important;
+  box-shadow: 0 8px 24px -8px rgba(15, 24, 38, 0.18) !important;
+  backdrop-filter: none !important;
+}
+html.dark[data-skin="lumen"] [data-slot="dialog-content"],
+html.dark[data-skin="lumen"] [data-slot="popover-content"],
+html.dark[data-skin="lumen"] [data-slot="dropdown-menu-content"] {
+  box-shadow: 0 12px 32px -8px rgba(0, 0, 0, 0.48) !important;
+}
+html[data-skin="lumen"] [data-slot="dialog-overlay"] {
+  backdrop-filter: none !important;
+  background: rgba(18, 24, 34, 0.24) !important;
+}

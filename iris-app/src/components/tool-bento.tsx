@@ -6,47 +6,55 @@ import {
   GROUP_LABELS,
   POLICY_HINTS,
   POLICY_LABELS,
-  policyFor,
-  toolGroups,
+  policyForSet,
+  toolGroupsOf,
 } from "@/lib/policy"
 import { cn } from "@/lib/utils"
-import type { AppState, PolicyValue } from "@/lib/types"
+import type { PolicyValue, ToolInfo } from "@/lib/types"
 
 const OPTIONS: PolicyValue[] = ["allow", "ask", "off"]
 
-// 三态分段控件统一尺寸：整组 h-6（24px），每段最小宽 40px，文字 11px 不额外撑高。
-// 分段按钮必须用 important 圆角归零：index.css 里有 `button { border-radius: 4px !important }`，
-// 类选择器（0,1,0）同权重下比元素选择器（0,0,1）高，能覆盖它，让圆角只留在最外层组上。
-const SEGMENT_BASE =
-  "inline-flex min-w-[40px] cursor-pointer items-center justify-center px-2 text-[11px] leading-none transition-colors rounded-none!"
+const ACTIVE_SEGMENT: Record<PolicyValue, string> = {
+  allow:
+    "bg-card text-primary shadow-xs ring-1 ring-border/60 hover:bg-card hover:text-primary",
+  ask: "bg-card text-amber-700 shadow-xs ring-1 ring-border/60 hover:bg-card hover:text-amber-700 dark:text-amber-300 dark:hover:text-amber-300",
+  off:
+    "bg-card text-muted-foreground shadow-xs ring-1 ring-border/60 hover:bg-card hover:text-foreground",
+}
 
 export type ToolBentoProps = {
-  state: AppState
+  tools: ToolInfo[]
+  /** 当前生效的策略表（本地策略集或某对端的 tool_policy）。 */
+  policy: Record<string, PolicyValue>
+  /** 未列出工具的默认行为；对端会话默认 `off`。 */
+  fallback?: PolicyValue
   onChangeTool: (tool: string, value: PolicyValue) => void
   onChangeGroup: (tools: string[], value: PolicyValue) => void
 }
 
 export function ToolBento({
-  state,
+  tools,
+  policy,
+  fallback = "allow",
   onChangeTool,
   onChangeGroup,
 }: ToolBentoProps) {
-  const groups = toolGroups(state)
+  const groups = toolGroupsOf(tools)
 
   return (
-    <div className="flex flex-col gap-4">
+    <div className="flex flex-col">
       {groups.map(([group, tools]) => (
-        <section className="flex flex-col gap-1" key={group}>
-          {/* 行头：标题与三个批量按钮同一个垂直中心（items-center），按钮统一 h-6。 */}
-          <div className="flex items-center justify-between gap-2 border-b pb-1.5">
-            <h3 className="font-medium text-sm leading-none">
+        <section className="flex flex-col" key={group}>
+          <div className="sticky top-0 z-10 flex h-9 items-center justify-between gap-2 border-b border-border/60 bg-popover px-4 backdrop-blur-md">
+            <h3 className="text-xs font-medium leading-4">
               {GROUP_LABELS[group] ?? group}
             </h3>
-            <div className="flex items-center gap-1">
+            <div className="flex items-center gap-0.5 rounded-md border border-transparent p-0.5">
               {OPTIONS.map((value) => (
                 <Button
-                  className="h-6 px-2 text-[11px] leading-none text-muted-foreground"
+                  className="h-6 w-[52px] rounded-sm px-0 text-caption font-normal text-muted-foreground transition-colors duration-150 hover:bg-muted/60 hover:text-foreground"
                   key={value}
+                  aria-label={`${GROUP_LABELS[group] ?? group}：全部${POLICY_LABELS[value]}`}
                   onClick={() =>
                     onChangeGroup(
                       tools.map((tool) => tool.name),
@@ -64,46 +72,41 @@ export function ToolBento({
           </div>
           <ul className="flex flex-col">
             {tools.map((tool) => {
-              const current = policyFor(state, tool.name)
+              const current = policyForSet(policy, tool.name, fallback)
               return (
-                // items-center：左侧名称 + 说明两行文字块与右侧三态控件共用一个垂直中心。
                 <li
-                  className="flex items-center justify-between gap-4 border-b border-border/50 py-2 last:border-b-0"
+                  className="flex items-center justify-between gap-4 border-b border-border/50 px-4 py-2.5 transition-colors duration-150 last:border-b-0 hover:bg-muted/30"
                   key={tool.name}
                 >
-                  <div className="min-w-0">
-                    <p className="font-mono text-xs leading-4">{tool.name}</p>
+                  <div className="min-w-0 wrap-anywhere">
+                    <p className="font-mono text-xs leading-4 text-foreground">{tool.name}</p>
                     {tool.description ? (
-                      <p className="mt-0.5 text-muted-foreground text-xs leading-4">{tool.description}</p>
+                      <p className="mt-0.5 text-caption leading-4 text-muted-foreground">{tool.description}</p>
                     ) : null}
                   </div>
-                  {/* 分段控件：整组固定 h-6，圆角只在最外层 6px，段间 1px 竖线。 */}
                   <div
                     aria-label={`${tool.name} 状态`}
-                    className="flex h-6 shrink-0 items-stretch overflow-hidden rounded-[6px] border"
+                    className="inline-flex shrink-0 items-center gap-0.5 rounded-md border border-border/50 bg-muted/60 p-0.5"
                     role="group"
                   >
-                    {OPTIONS.map((value, index) => (
-                      <button
+                    {OPTIONS.map((value) => (
+                      <Button
                         aria-pressed={current === value}
                         className={cn(
-                          SEGMENT_BASE,
-                          index > 0 && "border-l border-border/60",
+                          "h-6 w-[52px] rounded-sm px-0 text-caption font-normal leading-4 shadow-none transition-[color,background-color,box-shadow] duration-150",
                           current === value
-                            ? value === "allow"
-                              ? "bg-emerald-600 text-white"
-                              : value === "ask"
-                                ? "bg-amber-500 text-white"
-                                : "bg-muted-foreground text-background"
-                            : "text-muted-foreground hover:bg-accent"
+                            ? ACTIVE_SEGMENT[value]
+                            : "text-muted-foreground hover:bg-foreground/[0.04] hover:text-foreground"
                         )}
                         key={value}
                         onClick={() => onChangeTool(tool.name, value)}
+                        size="xs"
                         title={POLICY_HINTS[value]}
                         type="button"
+                        variant="ghost"
                       >
                         {POLICY_LABELS[value]}
-                      </button>
+                      </Button>
                     ))}
                   </div>
                 </li>

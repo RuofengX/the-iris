@@ -1,8 +1,11 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import {
+  agentResultSummary,
+  formatInputEcho,
   formatToolCommand,
   parseToolOutput,
+  runningStatusText,
   tokenizeJsonLine,
 } from "./tool-terminal.ts"
 import type { ToolPart } from "./types"
@@ -119,4 +122,85 @@ test("指定非 default 沙箱时在标签里展示沙箱名且不重复进参�
   const fs = formatToolCommand({ name: "fs_list", input: { path: "src", sandbox: "dev-1" } })
   assert.equal(fs.tag, "沙箱:dev-1")
   assert.equal(formatToolCommand({ name: "shell", input: { command: "ls", sandbox: "default" } }).tag, "shell")
+})
+
+test("browser_open 保留工具名并突出 url，标签标明浏览器来源", () => {
+  const c = formatToolCommand({
+    name: "browser_open",
+    input: { instance_id: "inst-1234567890", url: "https://example.com/login", headless: false },
+  })
+  assert.equal(c.bin, "browser_open")
+  assert.equal(c.tag, "浏览器")
+  assert.ok(c.args.includes("url=https://example.com/login"))
+  assert.ok(c.args.includes("instance_id=inst-1234567890"))
+  assert.ok(c.args.indexOf("url=") < c.args.indexOf("instance_id="))
+  assert.ok(c.fullCommand.startsWith("browser_open "))
+})
+
+test("browser_click 与 MCP 浏览器工具回显 url/selector/ref/text 等操作目标", () => {
+  const click = formatToolCommand({
+    name: "mcp__browser__click",
+    input: { instance_id: "i1", selector: "#submit-btn", tab_id: "t1" },
+  })
+  assert.equal(click.bin, "mcp__browser__click")
+  assert.equal(click.tag, "浏览器")
+  assert.ok(click.args.includes("selector=#submit-btn"))
+
+  const echo = formatInputEcho("browser_click", {
+    instance_id: "inst-long-identifier-0001",
+    ref: "e4",
+    text: "你好 世界",
+    tab_id: "t1",
+  })
+  assert.ok(echo !== null)
+  assert.ok(echo.includes("ref=e4"))
+  assert.ok(echo.includes("text=你好 世界"))
+  assert.ok(echo.indexOf("ref=") < echo.indexOf("instance_id="))
+})
+
+test("runningStatusText 对浏览器工具显示正在操作浏览器，非浏览器工具不变", () => {
+  assert.equal(runningStatusText("browser_open"), "正在操作浏览器…")
+  assert.equal(runningStatusText("mcp__browser__goto"), "正在操作浏览器…")
+  assert.equal(runningStatusText("local_browser_click"), "正在操作浏览器…")
+  assert.equal(runningStatusText("local_shell"), "等待进程输出与退出码")
+})
+
+test("agentResultSummary 对浏览器导航与读取结果提取标题与 url", () => {
+  assert.equal(
+    agentResultSummary("browser_goto", { tab_id: "t1", url: "https://example.com", title: "Example Domain" }),
+    "Example Domain · https://example.com"
+  )
+  assert.equal(
+    agentResultSummary("browser_goto", JSON.stringify({ url: "https://example.com", status: "ok" })),
+    "https://example.com · ok"
+  )
+})
+
+test("agentResultSummary 支持 MCP content 包装、列表与 handoff 状态", () => {
+  const mcp = {
+    content: [{ type: "text", text: JSON.stringify({ title: "Docs", url: "https://docs.rs" }) }],
+  }
+  assert.equal(agentResultSummary("mcp__browser__read", mcp), "Docs · https://docs.rs")
+  assert.equal(
+    agentResultSummary("browser_list", { instances: [{ instance_id: "a" }, { instance_id: "b" }] }),
+    "2 个浏览器实例"
+  )
+  const tabs = agentResultSummary("browser_tabs", {
+    tabs: [
+      { tab_id: "t1", title: "第一页", url: "https://a.test", active: false },
+      { tab_id: "t2", title: "当前页", url: "https://b.test", active: true },
+    ],
+  })
+  assert.ok(tabs !== null && tabs.includes("2 个标签") && tabs.includes("当前页") && tabs.includes("https://b.test"))
+  const handoff = agentResultSummary("browser_handoff", {
+    status: "unlocked_for_user",
+    message: "浏览器已解锁交给用户操作",
+  })
+  assert.ok(handoff !== null && handoff.includes("unlocked_for_user") && handoff.includes("浏览器已解锁交给用户操作"))
+})
+
+test("agentResultSummary 对无标题字段的浏览器结果回退紧凑 JSON，非浏览器工具不受影响", () => {
+  assert.equal(agentResultSummary("browser_click", { clicked: true }), '{"clicked":true}')
+  assert.equal(agentResultSummary("shell", { clicked: true }), null)
+  assert.equal(agentResultSummary("delegate", { agent_ref: "scout" }), "scout")
 })

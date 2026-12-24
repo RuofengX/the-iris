@@ -12,7 +12,7 @@ function tool(id: string, state: ToolPart["state"], extra: Partial<ToolPart> = {
   return { type: "tool", id, name: "local_shell", input: { command: "ls" }, state, ...extra }
 }
 
-test("重载恢复：未完成与待审批工具一律收为静态已中断，不发光也不伪造成功", () => {
+test("重载恢复：运行中工具收为已中断，但仍在后端等待的审批保留原态可继续处理", () => {
   const msgs: UiMessage[] = [{
     id: "m1",
     role: "assistant",
@@ -28,8 +28,23 @@ test("重载恢复：未完成与待审批工具一律收为静态已中断，�
   const p = out[0].parts as ToolPart[]
   assert.equal(p[0].state, "output-error")
   assert.equal(p[0].errorText, "已中断")
-  assert.equal(p[1].state, "output-error")
+  assert.equal(p[1].state, "approval-requested")
   assert.equal(p[2].state, "output-available")
+})
+
+test("对端会话实时快照（live）：后端正在执行与待审批的工具状态原样保留", () => {
+  const msgs: UiMessage[] = [{
+    id: "m1",
+    role: "assistant",
+    parts: [
+      tool("t1", "input-available"),
+      tool("t2", "approval-requested", { approval: { id: "a2" } }),
+    ],
+  }]
+  const out = normalizeRestoredMessages(msgs, { live: true })
+  const p = out[0].parts as ToolPart[]
+  assert.equal(p[0].state, "input-available")
+  assert.equal(p[1].state, "approval-requested")
 })
 
 test("流提前结束与取消：区分已中断与已取消，拒绝残留运行态", () => {

@@ -57,12 +57,83 @@ function compactValue(value: unknown, max = 42): string {
   return one.length > max ? `${one.slice(0, max - 1)}…` : one
 }
 
+/** 浏览器工具名识别：覆盖 browser_*、mcp__browser__* 以及名称里带 browser 段落的 MCP 工具。 */
+function isBrowserTool(name: string): boolean {
+  const n = name.toLowerCase()
+  return (
+    n === "browser" ||
+    n.startsWith("browser_") ||
+    n.endsWith("browser") ||
+    n.includes("browser_") ||
+    n.includes("__browser")
+  )
+}
+
+/** 浏览器参数展示优先级：先看 URL、选择器与输入内容，再看按键/CDP 方法、标签与实例标识。 */
+const BROWSER_PARAM_ORDER = [
+  "url", "selector", "ref", "text", "keys", "method", "reason",
+  "x", "y", "tab_id", "origin", "instance_id",
+]
+
+function browserParamRank(key: string): number {
+  const idx = BROWSER_PARAM_ORDER.indexOf(key)
+  return idx === -1 ? BROWSER_PARAM_ORDER.length : idx
+}
+
+/** 按浏览器关键参数优先级稳定排序输入键值对，保证 url/selector/text 不被长 instance_id 挤掉。 */
+function orderedBrowserEntries(input: Record<string, unknown>): Array<[string, unknown]> {
+  return Object.entries(input)
+    .map((entry, index) => ({ entry, index }))
+    .filter(({ entry }) => entry[1] !== undefined && entry[1] !== null)
+    .sort((a, b) => browserParamRank(a.entry[0]) - browserParamRank(b.entry[0]) || a.index - b.index)
+    .map(({ entry }) => entry)
+}
+
+function browserParamMax(key: string, max: number): number {
+  if (key === "url") return Math.max(max, 56)
+  if (key === "text" || key === "selector") return Math.max(max, 44)
+  return max
+}
+
+/** 浏览器命令行参数：挑最多 4 个关键参数以 key=value 跟在工具名后。 */
+function formatBrowserArgs(input: Record<string, unknown>): string[] {
+  const parts: string[] = []
+  let skipped = 0
+  for (const [key, value] of orderedBrowserEntries(input)) {
+    if (parts.length >= 4) {
+      skipped += 1
+      continue
+    }
+    if (typeof value === "object" && value !== null && !Array.isArray(value) && Object.keys(value).length > 3) {
+      skipped += 1
+      continue
+    }
+    parts.push(`${key}=${quoteArg(compactValue(value, browserParamMax(key, 28)))}`)
+  }
+  if (skipped > 0) parts.push("…")
+  return parts
+}
+
 /** 生成命令行：空参数不占位置；shell 用真实命令，不重复打印工具名和命令。 */
 export function formatToolCommand(
   part: Pick<ToolPart, "name" | "input">
 ): CommandSpec {
   const input = isRecord(part.input) ? part.input : {}
   const name = part.name
+
+  if (isBrowserTool(name)) {
+    const rest = formatBrowserArgs(input)
+    return {
+      bin: name,
+      args: rest.join(" "),
+      tag: "浏览器",
+      fullCommand: [name, ...rest].join(" "),
+    }
+  }
+
+  if (name === "delegate" && typeof input.target === "string") {
+    return { bin: name, args: input.target, fullCommand: `${name} ${input.target}` }
+  }
 
   if (name === "shell" || name === "local_shell") {
     const action = str(input.action) ?? "run"
@@ -233,6 +304,102 @@ function tryParseJsonString(text: string): unknown {
   }
 }
 
+/** 拆出浏览器工具的结构化结果：兼容 JSON 字符串、MCP content 文本块与纯文本。 */
+function unwrapBrowserResult(output: unknown, depth = 0): unknown {
+  if (depth > 4) return output
+  if (typeof output === "string") {
+    const trimmed = output.trim()
+    if (!trimmed) return undefined
+    const parsed = tryParseJsonString(trimmed)
+    return parsed === undefined ? trimmed : unwrapBrowserResult(parsed, depth + 1)
+  }
+  if (Array.isArray(output)) {
+    // MCP 文本内容块数组：[{ type: "text", text: "..." }]
+    if (output.length > 0 && output.every((item) => isRecord(item) && typeof item.text === "string")) {
+      const joined = output.map((item) => (item as Record<string, unknown>).text).join("\n")
+      return unwrapBrowserResult(joined, depth + 1)
+    }
+    return output
+  }
+  if (isRecord(output) && Array.isArray(output.content)) {
+    const texts = output.content
+      .filter((c): c is Record<string, unknown> => isRecord(c) && typeof c.text === "string")
+      .map((c) => c.text as string)
+    if (texts.length > 0) return unwrapBrowserResult(texts.join("\n"), depth + 1)
+  }
+  return output
+}
+
+function browserObjectSummary(obj: Record<string, unknown>): string | null {
+  const parts: string[] = []
+
+  // 列表类结果（browser_list / browser_tabs / browser_open）：先给数量，再带当前标签标题与 URL。
+  if (!str(obj.title) && !str(obj.url) && Array.isArray(obj.instances)) {
+    parts.push(`${obj.instances.length} 个浏览器实例`)
+  } else if (!str(obj.title) && !str(obj.url) && Array.isArray(obj.tabs) && !str(obj.tab_id)) {
+    parts.push(`${obj.tabs.length} 个标签`)
+    const tabs = obj.tabs.filter(isRecord)
+    const active = tabs.find((t) => t.active) ?? tabs[0]
+    if (active) {
+      const activeTitle = str(active.title)
+      const activeUrl = str(active.url)
+      if (activeTitle) parts.push(singleLine(activeTitle))
+      if (activeUrl) parts.push(activeUrl)
+    }
+    return parts.length > 0 ? compactValue(parts.join(" · "), 160) : null
+  }
+
+  const title = str(obj.title)
+  const url = str(obj.url)
+  const status = str(obj.status)
+  const message = str(obj.message)
+  if (title) parts.push(singleLine(title))
+  if (url) parts.push(url)
+  if (status) parts.push(status)
+
+  if (parts.length === 0) {
+    if (message) parts.push(compactValue(message, 80))
+    if (obj.typed === true) parts.push("已输入文本")
+    if (str(obj.ref)) parts.push(`ref=${str(obj.ref)}`)
+    if (str(obj.selector)) parts.push(`selector=${str(obj.selector)}`)
+    if (str(obj.tab_id)) parts.push(`tab_id=${str(obj.tab_id)}`)
+  } else if (!title && !url && message) {
+    // browser_handoff 这类带 status + message 的结果，把说明一并带上。
+    parts.push(compactValue(message, 72))
+  }
+
+  return parts.length > 0 ? compactValue(parts.join(" · "), 160) : null
+}
+
+function browserResultSummary(output: unknown): string | null {
+  const result = unwrapBrowserResult(output)
+  if (result === undefined || result === null || result === "") return null
+  if (typeof result === "string") return compactValue(result, 140)
+  if (Array.isArray(result)) {
+    if (result.length === 0) return "0 项结果"
+    const first = result[0]
+    const firstSummary = isRecord(first) ? browserObjectSummary(first) : compactValue(first, 48)
+    return [`${result.length} 项`, firstSummary].filter(Boolean).join(" · ")
+  }
+  if (!isRecord(result)) return compactValue(result, 140)
+  return browserObjectSummary(result) ?? compactValue(result, 140)
+}
+
+/** 为浏览器与原生编排结果提供一句话摘要，展开仍显示原始 JSON。 */
+export function agentResultSummary(name: string, output: unknown): string | null {
+  if (isBrowserTool(name)) return browserResultSummary(output)
+  if (name !== "delegate" && name !== "agent_list") return null
+  const result = typeof output === "string" ? tryParseJsonString(output) : output
+  if (!isRecord(result)) return null
+  if (name === "agent_list" && Array.isArray(result.agents)) {
+    const names = result.agents.filter(isRecord).map((a) => str(a.name) || str(a.ref)).filter(Boolean)
+    return [`${result.agents.length} 个智能体`, ...names].join(" · ")
+  }
+  if (name !== "delegate" || !str(result.agent_ref)) return null
+  return [result.agent_ref, str(result.context_id) && `上下文 ${result.context_id}`,
+    str(result.task_id) && `任务 ${result.task_id}`].filter(Boolean).join(" · ")
+}
+
 export function parseToolOutput(
   part: Pick<ToolPart, "state" | "output" | "errorText">
 ): ParsedToolOutput {
@@ -279,6 +446,13 @@ export function parseToolOutput(
 /** 正在运行、还没有 stdout 时显示的一行终端提示（不伪造命令输出，只是状态行）。 */
 export function formatInputEcho(name: string, input: unknown): string | null {
   if (!isRecord(input)) return input === null || input === undefined ? null : compactValue(input, 80)
+  if (isBrowserTool(name)) {
+    const ordered = orderedBrowserEntries(input)
+    if (ordered.length === 0) return null
+    return ordered
+      .map(([k, v]) => `${k}=${compactValue(v, browserParamMax(k, 40))}`)
+      .join("  ")
+  }
   const omit = new Set(["command", "sandbox"])
   if (name.includes("fs_")) {
     omit.add("path"); omit.add("recursive"); omit.add("max_depth")
@@ -293,6 +467,7 @@ export function formatInputEcho(name: string, input: unknown): string | null {
 }
 
 export function runningStatusText(name: string): string {
+  if (isBrowserTool(name)) return "正在操作浏览器…"
   if (name.includes("shell")) return "等待进程输出与退出码"
   if (name.includes("fs_")) return "正在访问文件系统"
   return "正在执行工具调用"

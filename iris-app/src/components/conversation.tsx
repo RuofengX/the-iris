@@ -4,16 +4,12 @@
 import {
   CheckIcon,
   ChevronDownIcon,
-  ChevronRightIcon,
   CopyIcon,
   ShieldAlertIcon,
-  SquareTerminalIcon,
-  XIcon,
-} from "lucide-react"
+} from "@/components/icons"
 import {
   Conversation as ConversationRoot,
   ConversationContent,
-  ConversationEmptyState,
   ConversationScrollButton,
 } from "@/components/ai-elements/conversation"
 import {
@@ -23,15 +19,27 @@ import {
   MessageContent,
   MessageResponse,
 } from "@/components/ai-elements/message"
-import { Suggestion } from "@/components/ai-elements/suggestion"
+import {
+  Confirmation,
+  ConfirmationAction,
+  ConfirmationActions,
+  ConfirmationRequest,
+  ConfirmationTitle,
+} from "@/components/ai-elements/confirmation"
+import { ReasoningContent } from "@/components/ai-elements/reasoning"
+import { Shimmer } from "@/components/ai-elements/shimmer"
 import {
   Tool,
-  ToolContent,
   ToolHeader,
   ToolInput,
   ToolOutput,
 } from "@/components/ai-elements/tool"
+import type { Decision, MessagePart, ToolPart, UiMessage } from "@/lib/types"
 import { Button } from "@/components/ui/button"
+import { Collapsible, CollapsibleTrigger } from "@/components/ui/collapsible"
+import { SmoothDisclosure } from "@/components/ui/smooth-disclosure"
+import { GenerativeOrFallback } from "@/components/generative-ui"
+import { resolveGenerativeToolName } from "@/lib/generative-ui"
 import {
   buildTurnSegments,
   hasPendingApprovalIn,
@@ -43,63 +51,100 @@ import {
 } from "@/lib/process-segments"
 import { formatToolCommand, isToolRunning } from "@/lib/tool-terminal"
 import { cn } from "@/lib/utils"
-import type { Decision, ToolPart, UiMessage } from "@/lib/types"
-import { LayoutGroup, motion } from "motion/react"
-import { useState } from "react"
+import { LayoutGroup, motion, useReducedMotion, type Transition } from "motion/react"
+import { useState, type ReactNode } from "react"
 
-// 布局过渡统一用纯 tween 缓出（非 spring），平滑滑到位、无回弹。
-const GRID_LAYOUT_TRANSITION = { type: "tween" as const, duration: 0.26, ease: [0.2, 0, 0, 1] as const }
+// 布局过渡统一用纯 tween 缓出（非 spring），与 SmoothDisclosure 的 0.2s 曲线保持一致，平滑滑到位、无回弹。
+const GRID_LAYOUT_TRANSITION: Transition = {
+  type: "tween",
+  duration: 0.2,
+  ease: [0.2, 0, 0, 1],
+}
 
-const SUGGESTIONS = [
-  "看一下沙箱里的文件",
-  "新建一个沙箱干活",
-  "帮我查一下技能",
-  "总结一下我们这个对话",
-]
+/** 把 render_ui 生成式卡片拆成独立可见块，其余文本与过程工具照常走分段折叠规则。 */
+function buildAssistantBlocks(
+  parts: MessagePart[],
+  streaming: boolean,
+  onApproval: (tool: ToolPart, decision: Decision) => Promise<void>
+): ReactNode[] {
+  const isGenPart = (part: MessagePart) =>
+    part.type === "tool" &&
+    resolveGenerativeToolName({ type: part.type, name: part.name }) === "render_ui"
+
+  const groups: Array<{ items: MessagePart[]; isTail: boolean }> = []
+  let current: MessagePart[] = []
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i]
+    if (isGenPart(part)) {
+      if (current.length) {
+        groups.push({ items: current, isTail: false })
+        current = []
+      }
+      groups.push({ items: [part], isTail: i === parts.length - 1 })
+    } else {
+      current.push(part)
+    }
+  }
+  if (current.length) groups.push({ items: current, isTail: true })
+
+  const blocks: ReactNode[] = []
+  let seq = 0
+  for (const group of groups) {
+    if (group.items.length === 1 && isGenPart(group.items[0])) {
+      const part = group.items[0] as ToolPart
+      blocks.push(
+        <GenerativeOrFallback
+          key={`gen-${part.id}-${seq++}`}
+          part={part}
+          fallback={<ToolPartView part={part} onApproval={onApproval} />}
+        />
+      )
+      continue
+    }
+    const segs = buildTurnSegments(group.items)
+    for (const seg of segs) {
+      if (seg.kind === "text") {
+        blocks.push(
+          <MessageResponse key={`text-${seq++}`} className="mb-0 text-reading">
+            {seg.part.text}
+          </MessageResponse>
+        )
+      } else {
+        blocks.push(
+          <ProcessSegmentView
+            key={`proc-${seq++}`}
+            items={seg.items}
+            live={group.isTail && isSegmentLive(seg, segs, streaming)}
+            onApproval={onApproval}
+          />
+        )
+      }
+    }
+  }
+  return blocks
+}
 
 export type ChatConversationProps = {
   messages: UiMessage[]
-  onSuggestion: (text: string) => void
   onApproval: (tool: ToolPart, decision: Decision) => Promise<void>
 }
 
 export function ChatConversation({
   messages,
-  onSuggestion,
   onApproval,
 }: ChatConversationProps) {
-  const empty = messages.length === 0
+  const reduceMotion = useReducedMotion()
+
+  if (!messages.length) return null
 
   return (
-    <ConversationRoot className="iris-conversation min-h-0 flex-1 overflow-x-clip bg-transparent">
-      <ConversationContent className="app-column-inner min-h-full gap-4 bg-transparent py-5">
-        {empty ? (
-          <ConversationEmptyState className="min-h-full">
-            <div className="flex flex-col items-center gap-3">
-              <SquareTerminalIcon className="size-5 text-muted-foreground" strokeWidth={1.5} />
-              <h3 className="font-medium text-sm">说点什么开始</h3>
-              <div className="mt-2 flex max-w-lg flex-wrap justify-center gap-2">
-                {SUGGESTIONS.map((text) => (
-                  <Suggestion
-                    key={text}
-                    onClick={onSuggestion}
-                    suggestion={text}
-                  />
-                ))}
-              </div>
-            </div>
-          </ConversationEmptyState>
-        ) : (
-          messages.map((message) => (
-            <MessageView
-              key={message.id}
-              message={message}
-              onApproval={onApproval}
-            />
-          ))
-        )}
+    <ConversationRoot initial={reduceMotion ? "instant" : "smooth"} resize={reduceMotion ? "instant" : "smooth"} className="iris-conversation min-h-0 flex-1 overflow-x-clip bg-transparent">
+      <ConversationContent scrollClassName="overflow-x-hidden overflow-y-auto" className="app-column-inner min-h-full gap-7 py-8">
+        {messages.map((message) => (
+          <MessageView key={message.id} message={message} onApproval={onApproval} />
+        ))}
       </ConversationContent>
-      <ConversationScrollButton />
+      <ConversationScrollButton aria-label="回到底部" />
     </ConversationRoot>
   )
 }
@@ -121,8 +166,7 @@ function MessageView({
     return (
       <Message from="user">
         <MessageContent
-          className="whitespace-pre-wrap rounded-[6px] px-3 py-2 text-[13px]"
-          data-ambient-guard
+          className="rounded-md whitespace-pre-wrap text-reading"
         >
           {text}
         </MessageContent>
@@ -134,42 +178,29 @@ function MessageView({
     .map((part) => (part.type === "text" ? part.text : ""))
     .join("")
   const hasContent = message.parts.length > 0 || Boolean(message.error)
-  const segments = buildTurnSegments(message.parts)
+  const assistantBlocks = buildAssistantBlocks(message.parts, streaming, onApproval)
+
+  if (!hasContent && !streaming) return null
 
   return (
     <Message from="assistant" className="max-w-full">
       <MessageContent
-        className="w-full gap-3 overflow-visible text-[13px] leading-relaxed"
-        data-ambient-guard
+        className="w-full gap-2.5 overflow-visible text-xs leading-relaxed"
       >
-        {segments.map((seg) =>
-          seg.kind === "text" ? (
-            // 模型直接输出的正文：永远直接展示，不折叠。
-            <MessageResponse key={seg.key} className="mb-0 text-[13px] leading-relaxed">
-              {seg.part.text}
-            </MessageResponse>
-          ) : (
-            <ProcessSegmentView
-              key={seg.key}
-              items={seg.items}
-              live={isSegmentLive(seg, segments, streaming)}
-              onApproval={onApproval}
-            />
-          )
-        )}
+        {assistantBlocks}
 
         {streaming && message.parts.length === 0 && !message.error && (
-          <p className="text-muted-foreground text-xs">正在思考…</p>
+          <Shimmer className="text-xs" duration={1.6}>正在思考…</Shimmer>
         )}
 
         {message.error && (
-          <div className="rounded-[5px] border border-destructive/40 bg-destructive/10 px-3 py-2 text-destructive text-xs">
+          <div role="alert" className="iris-error">
             {message.error}
           </div>
         )}
 
         {!streaming && hasContent && text.trim().length > 0 && (
-          <MessageActions>
+          <MessageActions className="-ml-1.5 -mt-1 text-muted-foreground">
             <CopyAction text={text} />
           </MessageActions>
         )}
@@ -187,13 +218,17 @@ function ProcessSegmentView({
   live: boolean
   onApproval: (tool: ToolPart, decision: Decision) => Promise<void>
 }) {
+  const reduceMotion = useReducedMotion()
   const hasApproval = hasPendingApprovalIn(items)
   const [open, setOpen] = useState(live)
   const [prevLive, setPrevLive] = useState(live)
-  // 渲染期同步：分段一结束（正文出现或回合完成），open 在浏览器绘制前直接切为折叠，A→B 零中间帧。
+  // instant 初值为 true：初次挂载会话直接呈现正确折叠/展开态，不播入场过渡。
+  const [instant, setInstant] = useState(true)
+  // 渲染期同步：分段运行态翻转时直接跟随 live，并跳过过渡，避免与正文出现叠加抖高。
   if (prevLive !== live) {
     setPrevLive(live)
     setOpen(live)
+    setInstant(true)
   }
 
   const isOpen = hasApproval || open
@@ -201,23 +236,27 @@ function ProcessSegmentView({
 
   return (
     <div className="process-segment w-full" data-live={live ? "true" : "false"} data-open={isOpen ? "true" : "false"}>
-      <button
+      <Button
         type="button"
+        variant="ghost"
         aria-expanded={isOpen}
-        onClick={() => setOpen((value) => !value)}
-        className="group flex items-center py-1 text-left text-[12.5px] leading-5 text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:text-foreground"
+        disabled={hasApproval}
+        onClick={() => {
+          setInstant(false)
+          setOpen((value) => !value)
+        }}
+        className="group h-auto max-w-full justify-start gap-1.5 whitespace-normal rounded-none px-0 py-0.5 text-xs font-normal text-muted-foreground hover:bg-transparent hover:text-foreground disabled:opacity-100"
       >
-        <span>{summary}</span>
-        {isOpen ? (
-          <ChevronDownIcon className="ml-1 size-3 shrink-0 text-muted-foreground/70 group-hover:text-foreground" strokeWidth={1.5} />
-        ) : (
-          <ChevronRightIcon className="ml-1 size-3 shrink-0 text-muted-foreground/70 group-hover:text-foreground" strokeWidth={1.5} />
-        )}
-        {live && <span className="ml-2 text-muted-foreground/75">进行中</span>}
-      </button>
+        <span className="leading-4">{summary}</span>
+        <ChevronDownIcon
+          className={cn("size-3 shrink-0 transition-transform duration-200", isOpen ? "rotate-0" : "-rotate-90")}
+          strokeWidth={1.5}
+        />
+        {live && <Shimmer className="ml-1 text-caption" duration={1.6}>进行中</Shimmer>}
+      </Button>
 
-      {isOpen && (
-        <div className="mt-1 mb-2 flex flex-col gap-2 pl-1.5">
+      <SmoothDisclosure open={isOpen} instant={Boolean(instant || reduceMotion)}>
+        <div className="mt-0.5 mb-1 flex flex-col gap-1.5">
           {segmentRenderBlocks(items).map((block, blockIndex) =>
             block.kind === "reasoning" ? (
               <ProcessReasoningItem
@@ -232,7 +271,7 @@ function ProcessSegmentView({
               <LayoutGroup key={`tools-${blockIndex}`}>
                 <div
                   className="tool-tile-grid grid items-start gap-2"
-                  style={{ gridTemplateColumns: "repeat(auto-fit, minmax(164px, 1fr))" }}
+                  style={{ gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 200px), 1fr))" }}
                 >
                   {block.tools.map((toolPart) => (
                     <ToolPartView key={toolPart.id} part={toolPart} onApproval={onApproval} inGrid />
@@ -242,41 +281,56 @@ function ProcessSegmentView({
             )
           )}
         </div>
-      )}
+      </SmoothDisclosure>
     </div>
   )
 }
 
 function ProcessReasoningItem({ text, tempOpen }: { text: string; tempOpen: boolean }) {
+  const reduceMotion = useReducedMotion()
   const [open, setOpen] = useState(tempOpen)
   const [prevTempOpen, setPrevTempOpen] = useState(tempOpen)
-  // 思考不再流式输出（下一片段到来或分段结束）时立刻收起。
+  const [instant, setInstant] = useState(true)
+  // 自动跟随 tempOpen 时不播过渡；手动点击时在 onOpenChange 里恢复平滑过渡。
   if (prevTempOpen !== tempOpen) {
     setPrevTempOpen(tempOpen)
     setOpen(tempOpen)
+    setInstant(true)
   }
 
   return (
-    <div className="w-full">
-      <button
+    <Collapsible
+      className="w-full"
+      open={open}
+      onOpenChange={(next) => {
+        setInstant(false)
+        setOpen(next)
+      }}
+    >
+      <CollapsibleTrigger
         type="button"
         aria-expanded={open}
-        onClick={() => setOpen((value) => !value)}
-        className="group flex items-center py-1 text-left text-xs text-muted-foreground/90 outline-none transition-colors hover:text-foreground"
+        className="flex h-auto w-fit items-center gap-1 rounded-none px-0 py-0.5 text-xs font-normal leading-4 text-muted-foreground outline-none transition-colors duration-150 hover:text-foreground"
       >
-        <span>{tempOpen ? "正在思考…" : "思考过程"}</span>
-        {open ? (
-          <ChevronDownIcon className="ml-1 size-3 shrink-0 text-muted-foreground/60" strokeWidth={1.5} />
+        {tempOpen ? (
+          <Shimmer className="text-xs" duration={1.6}>正在思考…</Shimmer>
         ) : (
-          <ChevronRightIcon className="ml-1 size-3 shrink-0 text-muted-foreground/60" strokeWidth={1.5} />
+          <span className="leading-4">思考过程</span>
         )}
-      </button>
-      {open && (
-        <div className="pt-0.5 pb-1 pl-4 whitespace-pre-wrap text-[12.5px] leading-relaxed text-muted-foreground/90">
+        <ChevronDownIcon
+          className={cn("size-3 shrink-0 transition-transform duration-200", open ? "rotate-0" : "-rotate-90")}
+          strokeWidth={1.5}
+        />
+      </CollapsibleTrigger>
+      <SmoothDisclosure open={open} instant={Boolean(instant || reduceMotion)}>
+        <ReasoningContent
+          forceMount
+          className="mt-0 pt-0.5 pb-1 pl-3 text-xs leading-relaxed text-muted-foreground"
+        >
           {text}
-        </div>
-      )}
-    </div>
+        </ReasoningContent>
+      </SmoothDisclosure>
+    </Collapsible>
   )
 }
 
@@ -289,6 +343,7 @@ function ToolPartView({
   onApproval: (tool: ToolPart, decision: Decision) => Promise<void>
   inGrid?: boolean
 }) {
+  const reduceMotion = useReducedMotion()
   const running = isToolRunning(part.state)
   const pending = part.state === "approval-requested" && !part.approval?.decision
   // userPinned：用户手动点开看完整详情（跨满整行）；未手动点开时遵循紧凑偏好——
@@ -311,6 +366,8 @@ function ToolPartView({
     setSubmitting(decision)
     try {
       await onApproval(part, decision)
+    } catch {
+      // App 已提示失败，保留审批卡供重试。
     } finally {
       setSubmitting(null)
     }
@@ -318,14 +375,13 @@ function ToolPartView({
 
   const card = (
     <Tool
-      active={running}
+      active={part.state === "input-available"}
       open={userPinned}
-      onOpenChange={(next) => setUserPinned(next)}
+      onOpenChange={setUserPinned}
       data-compact={compact ? "true" : "false"}
     >
       <ToolHeader
         args={command.args}
-        canExpand={!pending}
         command={command.bin}
         errorText={part.errorText}
         state={part.state}
@@ -333,29 +389,40 @@ function ToolPartView({
         title={command.fullCommand}
       />
 
-      {pending ? (
+      {/* 所有工具（含 browser_*）一律渲染工具卡：命令标题 + 参数回显 + 运行状态/结果摘要，不按工具名过滤 */}
+      {!pending && (
+        <div
+          role="button"
+          tabIndex={0}
+          aria-expanded={userPinned}
+          onClick={() => {
+            if (window.getSelection()?.toString()) return
+            setUserPinned((value) => !value)
+          }}
+          onKeyDown={(event) => {
+            if (event.key !== "Enter" && event.key !== " ") return
+            event.preventDefault()
+            setUserPinned((value) => !value)
+          }}
+          title={userPinned ? "点击收起详情" : "点击展开查看完整内容"}
+          className="cursor-pointer"
+        >
+          <ToolOutput expanded={false} toolPart={part} />
+          <ToolInput input={part.input} toolName={part.name} />
+        </div>
+      )}
+      <SmoothDisclosure open={userPinned} instant={Boolean(reduceMotion)}>
+        <div className="border-t border-border/50">
+          <ToolOutput expanded toolPart={part} />
+          <ToolInput full input={part.input} toolName={part.name} />
+        </div>
+      </SmoothDisclosure>
+      {pending && (
         <ApprovalGate
           part={part}
           submitting={submitting}
           onChoose={(decision) => void choose(decision)}
         />
-      ) : userPinned ? (
-        <ToolContent>
-          <div className="border-t border-border/50 pt-1">
-            <ToolOutput expanded toolPart={part} />
-            <ToolInput input={part.input} toolName={part.name} />
-          </div>
-        </ToolContent>
-      ) : (
-        <div
-          onClick={() => {
-            if (window.getSelection()?.toString()) return
-            setUserPinned(true)
-          }}
-          title="点击展开查看完整内容"
-        >
-          <ToolOutput expanded={false} toolPart={part} />
-        </div>
       )}
     </Tool>
   )
@@ -364,8 +431,8 @@ function ToolPartView({
 
   return (
     <motion.div
-      layout
-      transition={{ layout: GRID_LAYOUT_TRANSITION, duration: GRID_LAYOUT_TRANSITION.duration, ease: GRID_LAYOUT_TRANSITION.ease }}
+      layout={!reduceMotion}
+      transition={GRID_LAYOUT_TRANSITION}
       className="min-w-0"
       style={{ gridColumn: spanFull ? "1 / -1" : undefined }}
     >
@@ -383,66 +450,53 @@ function ApprovalGate({
   submitting: Decision | null
   onChoose: (decision: Decision) => void
 }) {
-  const preview = inputPreview(part.input)
   const busy = submitting !== null
   return (
-    <div className="border-t border-border/60">
-      <div className="flex min-h-[34px] flex-wrap items-center justify-between gap-2 px-2.5 py-1.5">
-        <span className="flex min-w-0 items-center gap-1.5 text-[11px] text-foreground/85">
-          <ShieldAlertIcon className="size-3.5 shrink-0 text-muted-foreground" strokeWidth={1.5} />
-          <span className="shrink-0 font-medium">需要审批</span>
-          {preview ? (
-            <span className="max-w-[220px] truncate font-mono text-[10.5px] text-muted-foreground" title={preview}>
-              {preview}
+    <Confirmation
+      approval={{ id: part.approval?.id ?? "pending" }}
+      className="rounded-none border-x-0 border-b-0 border-t border-amber-500/15 bg-amber-500/[0.06] px-3 py-2.5"
+      state="approval-requested"
+    >
+      <ConfirmationRequest>
+        <div className="flex w-full flex-wrap items-center justify-between gap-x-2 gap-y-2">
+          <ConfirmationTitle className="min-w-0 text-caption text-foreground/85">
+            <span className="flex min-w-0 items-center gap-1.5">
+              <ShieldAlertIcon className="size-3.5 shrink-0 text-amber-700 dark:text-amber-300" strokeWidth={1.5} />
+              <span className="font-medium">允许在本机执行此操作？</span>
             </span>
-          ) : null}
-        </span>
-        <div className="flex shrink-0 items-center gap-1.5">
-          <Button
-            type="button"
-            size="xs"
-            variant="outline"
-            disabled={busy}
-            onClick={() => onChoose("once")}
-            className="h-6 rounded-[4px] px-2 text-[11px]"
-          >
-            <CheckIcon className="size-3" strokeWidth={1.6} />
-            {submitting === "once" ? "提交中" : "允许一次"}
-          </Button>
-          <Button
-            type="button"
-            size="xs"
-            variant="outline"
-            disabled={busy}
-            onClick={() => onChoose("session")}
-            className="h-6 rounded-[4px] px-2 text-[11px]"
-          >
-            本会话允许
-          </Button>
-          <Button
-            type="button"
-            size="xs"
-            variant="ghost"
-            disabled={busy}
-            onClick={() => onChoose("deny")}
-            className="h-6 rounded-[4px] px-2 text-[11px] text-muted-foreground hover:text-foreground"
-          >
-            <XIcon className="size-3" strokeWidth={1.6} />
-            {submitting === "deny" ? "提交中" : "拒绝"}
-          </Button>
+          </ConfirmationTitle>
+          <ConfirmationActions className="ml-auto gap-1.5 self-end">
+            <ConfirmationAction
+              disabled={busy}
+              onClick={() => onChoose("once")}
+              size="xs"
+              variant="default"
+            >
+              <CheckIcon className="size-3" strokeWidth={1.6} />
+              {submitting === "once" ? "提交中" : "允许一次"}
+            </ConfirmationAction>
+            <ConfirmationAction
+              disabled={busy}
+              onClick={() => onChoose("session")}
+              size="xs"
+              variant="outline"
+            >
+              {submitting === "session" ? "提交中" : "本会话允许"}
+            </ConfirmationAction>
+            <ConfirmationAction
+              className="text-destructive hover:text-destructive"
+              disabled={busy}
+              onClick={() => onChoose("deny")}
+              size="xs"
+              variant="ghost"
+            >
+              {submitting === "deny" ? "提交中" : "拒绝"}
+            </ConfirmationAction>
+          </ConfirmationActions>
         </div>
-      </div>
-    </div>
+      </ConfirmationRequest>
+    </Confirmation>
   )
-}
-
-function inputPreview(input: unknown): string {
-  if (input === null || input === undefined) return ""
-  try {
-    return typeof input === "string" ? input : JSON.stringify(input)
-  } catch {
-    return ""
-  }
 }
 
 function CopyAction({ text }: { text: string }) {

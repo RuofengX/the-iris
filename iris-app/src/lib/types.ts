@@ -22,6 +22,147 @@ export type AppState = {
   tools: ToolInfo[]
   runtime: { running: boolean; error?: string }
   session: { contextId: string | null; messages: ChatMessage[] }
+  /** 本机免配对码开关（PRD 7.2 的 peer_open_pairing）。 */
+  peer_open_pairing?: boolean
+}
+
+/** 统一智能体目录里的一条（GET /api/agents）。 */
+export type AgentInfo = {
+  ref: string
+  name: string
+  description?: string
+  kind: "local" | "peer"
+  card_id: string
+  peer_id?: string
+  peer_name?: string
+  shared?: boolean
+  model?: string
+  online?: boolean
+}
+
+/** 会话摘要（GET /api/conversations）。 */
+export type ConversationSummary = {
+  id: string
+  agent_ref: string
+  title: string
+  context_id?: string | null
+  task_id?: string | null
+  created_at?: number
+  updated_at?: number
+  message_count?: number
+  /** 会话归属：local（缺省）= 我发起的会话；peer = 对端通过 A2A 调进来产生的会话。 */
+  origin?: "local" | "peer"
+  peer_id?: string | null
+  peer_name?: string | null
+  /** 该会话内未决 ask 审批数量（对端会话在会话列表显示角标）。 */
+  pending_approvals?: number
+  /** 服务端是否正在执行该会话的回合。 */
+  running?: boolean
+}
+
+/** 会话快照（GET /api/conversations/{id}）。 */
+export type ConversationSnapshot = ConversationSummary & {
+  messages?: ChatMessage[]
+}
+
+/** 已配对设备（GET /api/peers）。 */
+export type PeerInfo = {
+  peer_id: string
+  name: string
+  base_url?: string
+  addrs?: string[]
+  allowed_cards?: string[]
+  allow_delegate?: boolean
+  allow_peer_relay?: boolean
+  sandbox?: string
+  /** 该对端在我本机发起会话时可用的本机工具与三态权限（缺省全部关）。 */
+  tool_policy?: Record<string, PolicyValue>
+  last_seen_at?: number
+  online?: boolean
+  note?: string
+}
+
+/** 候选 / 待连接设备（mDNS、手动地址、引荐导入合并）。 */
+export type PeerCandidate = {
+  peer_id?: string
+  name: string
+  base_url?: string
+  addrs?: string[]
+  identity_pubkey?: string
+  tls_fp?: string
+  sources?: string[]
+  source?: string
+  source_peer_id?: string
+  source_peer_name?: string
+  open_pair?: boolean
+  conflict?: boolean
+  already_paired?: boolean
+  last_seen_at?: number
+}
+
+/** 引荐列表里的一条（GET /api/peers/{peer_id}/referrals）。 */
+export type ReferralPeer = {
+  peer_id: string
+  name: string
+  base_url?: string
+  addrs?: string[]
+  identity_pubkey?: string
+  tls_fp?: string
+  last_seen_at?: number
+}
+
+/** 未完结配对会话（GET /api/peers/pairing-sessions）。 */
+export type PairingSession = {
+  pair_id: string
+  role: "initiator" | "responder" | string
+  peer_name?: string
+  pin?: string | null
+  state: string
+  error?: string | null
+  expires_in_secs?: number
+}
+
+/** POST /api/peers/pair/start 的返回。 */
+export type PairStartResult = {
+  pair_id: string
+  mode?: "pin" | "open" | string
+  status?: string
+}
+
+/** 批量配对的目标（POST /api/peers/batch-pair）。 */
+export type BatchTarget = {
+  peer_id?: string
+  addrs: string[]
+  identity_pubkey?: string
+  tls_fp?: string
+}
+
+/** 内嵌浏览器的标签页。 */
+export type BrowserTab = {
+  tab_id: string
+  index: number
+  title: string
+  url: string
+  active: boolean
+}
+
+/** 内嵌浏览器实例（GET /api/browser/instances 与单实例详情）。 */
+export type BrowserInstance = {
+  instance_id: string
+  conversation_id?: string
+  created_by_scope?: string
+  tabs?: BrowserTab[]
+  input_state?: "locked" | "unlocked" | string
+  window_mode?: string
+  headless?: boolean
+  title?: string
+}
+
+/** 内嵌画面 WebSocket 票据（POST /api/browser/ticket）。 */
+export type BrowserTicket = {
+  ticket: string
+  view_token?: string
+  expires_in_secs?: number
 }
 
 export type ToolState =
@@ -65,4 +206,15 @@ export type ChatMessage = {
 export type UiMessage = ChatMessage & {
   streaming?: boolean
   error?: string
+}
+
+/** 一条对话在界面里的运行态（按 conversation_id 分开存）。 */
+export type ConversationRuntime = {
+  id: string
+  agent_ref: string
+  title: string
+  context_id: string | null
+  task_id: string | null
+  messages: UiMessage[]
+  streaming: boolean
 }

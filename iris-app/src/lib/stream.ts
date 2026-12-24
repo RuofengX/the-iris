@@ -245,11 +245,25 @@ function isRunningPart(part: ToolPart): boolean {
   return part.state === "input-available" || part.state === "input-streaming"
 }
 
-/** 页面重新加载时恢复会话快照：上一页的 SSE 已断开，不可能再有工具结果回来，未完结工具一律静态收为已中断。 */
-export function normalizeRestoredMessages(messages: UiMessage[]): UiMessage[] {
+/**
+ * 恢复快照：
+ * - 冷恢复（页面重载、打开本地历史会话）：本页 SSE 已断开，运行中工具收为已中断；
+ *   但仍在后端挂起等待的 approval-requested 审批保留原态，用户刷新页面后仍能批准或拒绝。
+ * - live=true（围观对端会话快照）：任务在后端继续跑，工具状态完全以后端为准，原样保留。
+ */
+export function normalizeRestoredMessages(
+  messages: UiMessage[],
+  opts?: { live?: boolean }
+): UiMessage[] {
   return messages.map((message) => ({
     ...message,
     streaming: false,
-    parts: settleStreamingParts(message.parts, false),
+    parts: opts?.live
+      ? message.parts
+      : message.parts.map((part) =>
+          part.type === "tool" && part.state === "approval-requested"
+            ? part
+            : settleStreamingParts([part], false)[0]
+        ),
   }))
 }

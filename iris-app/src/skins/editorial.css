@@ -1,0 +1,1438 @@
+/* 纸感杂志 / 暖墨档案（editorial）
+   设计语言：编辑部纸感、信笺档案与杂志排印。
+   - 衬线正文与刊头对无衬线/等宽注释：正文 1.8 行高、740px 书籍版心、三线表与朱印方块题花。
+   - 纸纹肌理与墨线装订：160x160 feTurbulence 极细纸纹平铺，1px 暖墨线、硬纸偏移投影，零渐变光雾。
+   - 书签侧栏与索引签：选中会话为竖书签带 + 左探三角旗标纸片，分段器为纸质文件夹索引签。
+   - 档案卡与信笺：工具卡虚线归档与微斜朱印邮戳；用户消息为右上角折角信笺（drop-shadow 贴合折角轮廓）。
+   所有规则均限定在 html[data-skin="editorial"] 下，暗色变体限定在 html.dark[data-skin="editorial"]。 */
+
+/* --------------------------------------------------------------------------
+   一、纸墨基调与肌理变量
+   -------------------------------------------------------------------------- */
+
+html[data-skin="editorial"] {
+  color-scheme: light;
+  --editorial-serif: "Noto Serif SC", "Songti SC", "Source Han Serif SC", "STSong", Georgia, "Times New Roman", serif;
+  --editorial-sans: "PingFang SC", "Noto Sans SC", "Noto Sans CJK SC", "Microsoft YaHei", system-ui, sans-serif;
+  --editorial-mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  --radius: 2px;
+  --control-radius: 2px;
+  --column-width: 740px;
+  --frost: none;
+
+  /* 纸面与墨色 */
+  --background: #f6f3ec;
+  --foreground: #2a251e;
+  --sidebar: #efece4;
+  --card: #fdfcf9;
+  --popover: #fdfcf9;
+  --muted: #ebe6da;
+  --muted-foreground: #6d6455;
+  --border: #d6cebd;
+  --input: #c9bfab;
+  --primary: #2b251d;
+  --primary-foreground: #fbf8f1;
+  --accent: rgba(43, 37, 29, 0.06);
+  --accent-foreground: #2a251e;
+  --destructive: #9c3328;
+  --destructive-foreground: #fdfcf9;
+  --ring: #2b251d;
+
+  /* 结构墨色层级 */
+  --ink-strong: #3a3228;
+  --ink-frame: #b8ad99;
+  --ink-rule: #d3cab8;
+
+  /* 纸面层次（供组件统一引用，暗色只换变量） */
+  --paper-letter: #fffdf8;
+  --paper-fold: #e7dfd0;
+  --paper-hover: #f3eee3;
+  --paper-raised: #fffef9;
+  --paper-inset: #f0ebdf;
+  --paper-code: #ebe5d8;
+  --paper-wash: rgba(58, 50, 40, 0.035);
+  --paper-wash-strong: rgba(58, 50, 40, 0.07);
+  --paper-shadow: rgba(60, 50, 35, 0.06);
+  --paper-shadow-strong: rgba(60, 50, 35, 0.11);
+  --card-shadow: 2px 3px 0 rgba(60, 50, 35, 0.06);
+  --btn-shadow: rgba(60, 50, 35, 0.16);
+
+  /* 朱印点缀与墨色章钮 */
+  --seal: #9c3328;
+  --seal-soft: rgba(156, 51, 40, 0.08);
+  --ink-btn: #2b251d;
+  --ink-btn-hover: #42382c;
+  --ink-btn-fg: #fbf8f1;
+  --nib-line: #4a4134;
+  --nib-line-focus: #1d1812;
+
+  /* 原变量去玻璃、去内高光、去光晕（--edge 不能为 none，否则会破坏 box-shadow 逗号列表） */
+  --highlight: rgba(255, 253, 248, 0.5);
+  --glow: rgba(0, 0, 0, 0);
+  --ice: rgba(0, 0, 0, 0);
+  --shade: rgba(60, 50, 35, 0.08);
+  --edge: 0 0 0 transparent;
+  --shadow: var(--card-shadow);
+
+  /* 160x160 极细纸纹噪点：feColorMatrix 直接输出暖墨颗粒，alpha 均值约 0.03-0.04 */
+  --paper-grain: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160' viewBox='0 0 160 160'%3E%3Cfilter id='paper-grain'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.82' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix type='matrix' values='0 0 0 0 0.23 0 0 0 0 0.19 0 0 0 0 0.13 0 0 0 1.7 -0.25'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23paper-grain)' opacity='0.055'/%3E%3C/svg%3E");
+  --crease-img: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='M0.5 0.5L11.5 11.5' stroke='%238c8270' stroke-width='1' fill='none'/%3E%3C/svg%3E");
+}
+
+html.dark[data-skin="editorial"] {
+  color-scheme: dark;
+
+  /* 夜读羊皮 / 深墨纸本 */
+  --background: #1f1d19;
+  --foreground: #e8e1d2;
+  --sidebar: #24211c;
+  --card: #2a2721;
+  --popover: #2b2822;
+  --muted: #333028;
+  --muted-foreground: #aaa08e;
+  --border: #3f3a30;
+  --input: #4a4438;
+  --primary: #e3d9c5;
+  --primary-foreground: #24211b;
+  --accent: rgba(232, 225, 210, 0.07);
+  --accent-foreground: #f0eadc;
+  --destructive: #d97564;
+  --destructive-foreground: #1f1d19;
+  --ring: #cbbfa6;
+
+  --ink-strong: #cbbfa6;
+  --ink-frame: #4c4538;
+  --ink-rule: #3b362c;
+
+  --paper-letter: #2e2a23;
+  --paper-fold: #3c362c;
+  --paper-hover: #333028;
+  --paper-raised: #353128;
+  --paper-inset: #24211b;
+  --paper-code: #353027;
+  --paper-wash: rgba(232, 225, 210, 0.04);
+  --paper-wash-strong: rgba(232, 225, 210, 0.08);
+  --paper-shadow: rgba(0, 0, 0, 0.28);
+  --paper-shadow-strong: rgba(0, 0, 0, 0.42);
+  --card-shadow: 2px 3px 0 rgba(0, 0, 0, 0.26);
+  --btn-shadow: rgba(0, 0, 0, 0.38);
+
+  --seal: #d97564;
+  --seal-soft: rgba(217, 117, 100, 0.13);
+  --ink-btn: #e3d9c5;
+  --ink-btn-hover: #f3ede0;
+  --ink-btn-fg: #24211b;
+  --nib-line: #8e836e;
+  --nib-line-focus: #e8dec8;
+
+  --highlight: rgba(255, 248, 230, 0.04);
+  --glow: rgba(0, 0, 0, 0);
+  --ice: rgba(0, 0, 0, 0);
+  --shade: rgba(0, 0, 0, 0.4);
+  --edge: 0 0 0 transparent;
+
+  /* 暗色纸纹改为极轻米白纤维，不脏眼 */
+  --paper-grain: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160' viewBox='0 0 160 160'%3E%3Cfilter id='paper-grain'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.82' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix type='matrix' values='0 0 0 0 0.84 0 0 0 0 0.79 0 0 0 0 0.68 0 0 0 1.7 -0.25'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23paper-grain)' opacity='0.038'/%3E%3C/svg%3E");
+  --crease-img: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='M0.5 0.5L11.5 11.5' stroke='%23b5a88f' stroke-width='1' fill='none'/%3E%3C/svg%3E");
+}
+
+/* --------------------------------------------------------------------------
+   二、全局纸底、选中色与基础控件（去玻璃模糊、去圆角、去柔光）
+   -------------------------------------------------------------------------- */
+
+html[data-skin="editorial"] body {
+  background-color: var(--background);
+  background-image: var(--paper-grain);
+  background-repeat: repeat;
+  color: var(--foreground);
+}
+
+html[data-skin="editorial"] .iris-shell {
+  background-color: var(--background);
+  background-image: var(--paper-grain);
+  background-repeat: repeat;
+  box-shadow: none;
+}
+
+html[data-skin="editorial"] ::selection {
+  background-color: rgba(156, 51, 40, 0.16);
+  color: var(--foreground);
+}
+
+html.dark[data-skin="editorial"] ::selection {
+  background-color: rgba(217, 117, 100, 0.24);
+  color: #f6f1e6;
+}
+
+html[data-skin="editorial"] * {
+  scrollbar-color: var(--ink-frame) transparent;
+}
+
+html[data-skin="editorial"] input,
+html[data-skin="editorial"] textarea {
+  caret-color: var(--seal);
+}
+
+html[data-skin="editorial"] button:focus-visible,
+html[data-skin="editorial"] [role="button"]:focus-visible {
+  outline: 1px solid var(--ink-strong);
+  outline-offset: 2px;
+}
+
+html[data-skin="editorial"] .term-head:focus-visible {
+  outline-offset: -2px;
+}
+
+/* 主按钮做成活字墨块：实心墨色、无渐变、硬纸影，按压如盖章落纸 */
+html[data-skin="editorial"] .iris-primary {
+  background-color: var(--ink-btn) !important;
+  background-image: none !important;
+  color: var(--ink-btn-fg) !important;
+  border: 1px solid var(--ink-btn);
+  border-radius: 2px !important;
+  box-shadow: 2px 2px 0 var(--btn-shadow) !important;
+}
+
+html[data-skin="editorial"] .iris-primary:enabled:hover {
+  background-color: var(--ink-btn-hover) !important;
+  background-image: none !important;
+  color: var(--ink-btn-fg) !important;
+  border-color: var(--ink-btn-hover);
+  box-shadow: 3px 3px 0 var(--btn-shadow) !important;
+  transform: translate(-0.5px, -0.5px);
+}
+
+html[data-skin="editorial"] .iris-primary:enabled:active {
+  background-color: var(--ink-btn) !important;
+  box-shadow: 0 0 0 var(--btn-shadow) !important;
+  transform: translate(2px, 2px);
+}
+
+html[data-skin="editorial"] [data-variant="outline"] {
+  border-color: var(--ink-frame);
+  background-color: var(--card);
+  box-shadow: 1px 2px 0 var(--paper-shadow);
+  border-radius: 2px !important;
+}
+
+html[data-skin="editorial"] [data-variant="outline"]:enabled:hover {
+  background-color: var(--paper-hover);
+  border-color: var(--ink-strong);
+}
+
+html[data-skin="editorial"] .iris-surface,
+html[data-skin="editorial"] .iris-artifact {
+  background-color: var(--card);
+  background-image: var(--paper-grain);
+  border: 1px solid var(--border);
+  border-radius: 2px !important;
+  box-shadow: var(--card-shadow) !important;
+  backdrop-filter: none !important;
+}
+
+html[data-skin="editorial"] .iris-error {
+  background-color: var(--seal-soft);
+  border: 1px solid var(--seal);
+  border-left-width: 3px;
+  border-radius: 2px !important;
+  box-shadow: none;
+}
+
+html[data-skin="editorial"] .iris-notice {
+  background-color: var(--card);
+  border-color: var(--ink-frame);
+  border-radius: 2px !important;
+  box-shadow: 3px 4px 0 var(--paper-shadow-strong) !important;
+  backdrop-filter: none !important;
+}
+
+/* 徽章做小型编目戳记 */
+html[data-skin="editorial"] [data-slot="badge"] {
+  background-color: transparent !important;
+  border: 1px solid var(--ink-frame) !important;
+  border-radius: 1px !important;
+  color: var(--ink-soft) !important;
+  font-family: var(--editorial-mono);
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  box-shadow: none !important;
+}
+
+/* --------------------------------------------------------------------------
+   三、顶栏刊头
+   -------------------------------------------------------------------------- */
+
+html[data-skin="editorial"] header.app-header,
+html[data-skin="editorial"] .app-header {
+  background-color: var(--sidebar) !important;
+  background-image: var(--paper-grain);
+  border-bottom: 2px solid var(--ink-strong) !important;
+  backdrop-filter: none !important;
+  box-shadow: none !important;
+}
+
+html[data-skin="editorial"] .wordmark {
+  font-family: var(--editorial-serif) !important;
+  font-size: 19px !important;
+  font-weight: 700 !important;
+  letter-spacing: 0.06em !important;
+  color: var(--foreground) !important;
+  line-height: 1.1 !important;
+}
+
+html[data-skin="editorial"] .wordmark svg {
+  color: var(--seal) !important;
+}
+
+/* 刊头状态灯改成方形套准墨点 */
+html[data-skin="editorial"] .status-light {
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  outline: 1px solid var(--sidebar);
+  outline-offset: 1px;
+}
+
+html[data-skin="editorial"] .app-header button {
+  border-radius: 2px !important;
+  box-shadow: none !important;
+}
+
+html[data-skin="editorial"] .top-icon-active,
+html[data-skin="editorial"] .top-icon-active:hover {
+  background-color: var(--paper-wash-strong) !important;
+  background-image: none !important;
+  color: var(--foreground) !important;
+  box-shadow: inset 0 -2px 0 var(--seal) !important;
+}
+
+html[data-skin="editorial"] .app-header button[data-size="icon-sm"]:not(.top-icon-active):hover,
+html[data-skin="editorial"] .app-header button[data-size="icon-sm"][data-state="open"]:not(.top-icon-active) {
+  background-color: var(--paper-wash) !important;
+  color: var(--foreground) !important;
+  box-shadow: inset 0 -1px 0 var(--ink-frame) !important;
+}
+
+/* --------------------------------------------------------------------------
+   四、侧栏：墨线装订、纸质索引签与书签会话行
+   -------------------------------------------------------------------------- */
+
+html[data-skin="editorial"] aside.session-rail,
+html[data-skin="editorial"] .session-rail {
+  background-color: var(--sidebar) !important;
+  background-image: var(--paper-grain);
+  background-repeat: repeat;
+  border-right: 1px solid var(--ink-strong) !important;
+  backdrop-filter: none !important;
+  box-shadow: none !important;
+}
+
+/* 刊头卷号标注：流内标题带，不遮挡任何内容 */
+html[data-skin="editorial"] .session-rail::before {
+  content: "目 次  ·  CONTENTS";
+  display: block;
+  flex: none;
+  padding: 10px 14px 8px;
+  font-family: var(--editorial-sans);
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0.18em;
+  color: var(--ink-soft);
+  border-bottom: 3px double var(--ink-frame);
+  pointer-events: none;
+  user-select: none;
+}
+
+html[data-skin="editorial"] .session-rail .font-mono {
+  font-family: var(--editorial-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+html[data-skin="editorial"] .agent-list > p {
+  font-size: 10px;
+  letter-spacing: 0.14em;
+  color: var(--ink-soft);
+}
+
+/* 分段器：底部墨线轨道 + 纸质文件夹索引签 */
+html[data-skin="editorial"] .iris-segments {
+  background-color: transparent !important;
+  background-image: none !important;
+  border: 0 !important;
+  border-bottom: 1px solid var(--ink-strong) !important;
+  border-radius: 0 !important;
+  padding: 0 2px !important;
+  gap: 4px;
+  box-shadow: none !important;
+  backdrop-filter: none !important;
+}
+
+html[data-skin="editorial"] .iris-segments button {
+  height: 26px !important;
+  background-color: transparent !important;
+  background-image: none !important;
+  border: 1px solid transparent !important;
+  border-bottom-width: 1px !important;
+  border-radius: 2px 2px 0 0 !important;
+  color: var(--ink-soft) !important;
+  font-family: var(--editorial-sans);
+  font-size: 11px !important;
+  letter-spacing: 0.06em;
+  box-shadow: none !important;
+  margin-bottom: 0;
+}
+
+html[data-skin="editorial"] .iris-segments button:hover {
+  background-color: var(--paper-wash) !important;
+  color: var(--foreground) !important;
+}
+
+html[data-skin="editorial"] .iris-segments [aria-checked="true"],
+html[data-skin="editorial"] .iris-segments [aria-pressed="true"] {
+  background-color: var(--card) !important;
+  background-image: none !important;
+  color: var(--foreground) !important;
+  border-color: var(--ink-frame) !important;
+  border-bottom-color: var(--card) !important;
+  margin-bottom: -1px;
+  box-shadow: inset 0 2px 0 var(--seal) !important;
+  font-weight: 600;
+}
+
+html.dark[data-skin="editorial"] .iris-segments {
+  background-color: transparent !important;
+}
+
+html.dark[data-skin="editorial"] .iris-segments [aria-checked="true"],
+html.dark[data-skin="editorial"] .iris-segments [aria-pressed="true"] {
+  background-color: var(--card) !important;
+  border-color: var(--ink-frame) !important;
+  border-bottom-color: var(--card) !important;
+  box-shadow: inset 0 2px 0 var(--seal) !important;
+}
+
+/* 智能体选择行：档案签条 */
+html[data-skin="editorial"] .agent-list button {
+  border-radius: 2px !important;
+  box-shadow: none !important;
+}
+
+html[data-skin="editorial"] .agent-list button:hover {
+  background-color: var(--paper-wash) !important;
+  background-image: none !important;
+}
+
+html[data-skin="editorial"] .agent-list [aria-pressed="true"] {
+  background-color: var(--card) !important;
+  background-image: none !important;
+  color: var(--foreground) !important;
+  box-shadow: inset 2px 0 0 var(--ink-strong), 0 0 0 1px var(--ink-rule) !important;
+}
+
+html[data-skin="editorial"] .agent-list [aria-pressed="true"] svg {
+  color: var(--seal);
+}
+
+/* 未选中会话行：细墨线下轻揭纸面 */
+html[data-skin="editorial"] .conv-row {
+  border-radius: 2px !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+}
+
+html[data-skin="editorial"] .conv-row:not(.conv-current):hover {
+  background-color: var(--paper-letter) !important;
+  border-color: var(--ink-rule) !important;
+  box-shadow: 1px 2px 0 var(--paper-shadow) !important;
+  transform: translateY(-0.5px);
+}
+
+html[data-skin="editorial"] .conv-row:not(.conv-current) > button {
+  border-radius: 2px !important;
+}
+
+/* 当前会话：书签纸块 + 3px 竖书签带 + 细下划线 + 左探三角旗标 */
+html[data-skin="editorial"] .conv-row.conv-current,
+html[data-skin="editorial"] .conv-row:has(> button[aria-current="page"]) {
+  background-color: var(--card) !important;
+  background-image: var(--paper-grain);
+  border: 1px solid var(--ink-frame) !important;
+  border-bottom-color: var(--ink-strong) !important;
+  border-radius: 2px !important;
+  box-shadow: inset 3px 0 0 var(--seal), 2px 3px 0 var(--paper-shadow) !important;
+}
+
+html[data-skin="editorial"] .conv-row.conv-current::after,
+html[data-skin="editorial"] .conv-row:has(> button[aria-current="page"])::after {
+  content: "";
+  position: absolute;
+  left: -7px;
+  top: 50%;
+  width: 7px;
+  height: 12px;
+  margin-top: -6px;
+  background-color: var(--seal);
+  clip-path: polygon(0 50%, 100% 0, 100% 100%);
+  pointer-events: none;
+}
+
+html[data-skin="editorial"] .conv-row.conv-current > button,
+html[data-skin="editorial"] .conv-row > button[aria-current="page"] {
+  border-radius: 1px !important;
+  padding-left: 11px !important;
+  background-color: transparent !important;
+  box-shadow: none !important;
+}
+
+html[data-skin="editorial"] .conv-row.conv-current > button > span:nth-child(2) {
+  color: var(--foreground);
+  font-weight: 600;
+}
+
+html[data-skin="editorial"] .conv-row-meta {
+  font-family: var(--editorial-mono);
+  font-size: 10px !important;
+  letter-spacing: 0.02em;
+}
+
+/* --------------------------------------------------------------------------
+   五、杂志正文排印：衬线、1.8 行高、书籍版心与三线表
+   -------------------------------------------------------------------------- */
+
+html[data-skin="editorial"] .iris-conversation {
+  background-color: transparent !important;
+  background-image: none;
+  font-family: var(--editorial-serif);
+}
+
+html[data-skin="editorial"] .iris-conversation .app-column-inner {
+  max-width: 740px;
+}
+
+html[data-skin="editorial"] .iris-conversation .is-assistant,
+html[data-skin="editorial"] .iris-conversation .is-assistant > div {
+  font-family: var(--editorial-serif);
+  color: var(--foreground);
+  font-size: 14.5px;
+  line-height: 1.8;
+  letter-spacing: 0.012em;
+}
+
+html[data-skin="editorial"] .iris-conversation .is-assistant p {
+  font-family: var(--editorial-serif);
+  font-size: 14.5px !important;
+  line-height: 1.8 !important;
+  letter-spacing: 0.012em;
+  margin-top: 0;
+  margin-bottom: 0.9em;
+  text-align: left;
+}
+
+html[data-skin="editorial"] .iris-conversation .is-assistant p:last-child {
+  margin-bottom: 0;
+}
+
+html[data-skin="editorial"] .iris-conversation .is-assistant strong {
+  font-weight: 700;
+  color: var(--foreground);
+}
+
+/* 标题：衬线排印 + 双线/细线墨栏与朱印方块题花 */
+html[data-skin="editorial"] .iris-conversation .is-assistant h1,
+html[data-skin="editorial"] .iris-conversation .is-assistant h2,
+html[data-skin="editorial"] .iris-conversation .is-assistant h3,
+html[data-skin="editorial"] .iris-conversation .is-assistant h4 {
+  font-family: var(--editorial-serif) !important;
+  color: var(--foreground) !important;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  text-align: left;
+}
+
+html[data-skin="editorial"] .iris-conversation .is-assistant h1 {
+  font-size: 23px !important;
+  line-height: 1.4 !important;
+  margin-top: 1.2em;
+  margin-bottom: 0.65em;
+  padding-bottom: 8px;
+  border-bottom: 3px double var(--ink-strong);
+}
+
+html[data-skin="editorial"] .iris-conversation .is-assistant h2 {
+  font-size: 18.5px !important;
+  line-height: 1.45 !important;
+  margin-top: 1.25em;
+  margin-bottom: 0.6em;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--ink-rule);
+}
+
+html[data-skin="editorial"] .iris-conversation .is-assistant h2::before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 9px;
+  vertical-align: 0.14em;
+  background-color: var(--seal);
+}
+
+html[data-skin="editorial"] .iris-conversation .is-assistant h3 {
+  font-size: 16px !important;
+  line-height: 1.5 !important;
+  margin-top: 1.15em;
+  margin-bottom: 0.5em;
+}
+
+html[data-skin="editorial"] .iris-conversation .is-assistant h4 {
+  font-size: 14.5px !important;
+  line-height: 1.55 !important;
+  margin-top: 1em;
+  margin-bottom: 0.4em;
+}
+
+/* 列表：方形铅字项目符号配朱印 */
+html[data-skin="editorial"] .iris-conversation .is-assistant ul {
+  list-style-type: square;
+  list-style-position: outside;
+  padding-inline-start: 1.45em !important;
+  margin-bottom: 0.9em;
+}
+
+html[data-skin="editorial"] .iris-conversation .is-assistant ol {
+  list-style-type: decimal;
+  list-style-position: outside;
+  padding-inline-start: 1.6em !important;
+  margin-bottom: 0.9em;
+}
+
+html[data-skin="editorial"] .iris-conversation .is-assistant li {
+  font-family: var(--editorial-serif);
+  font-size: 14.5px !important;
+  line-height: 1.8 !important;
+  margin-bottom: 0.32em;
+}
+
+html[data-skin="editorial"] .iris-conversation .is-assistant li > ul,
+html[data-skin="editorial"] .iris-conversation .is-assistant li > ol {
+  margin-top: 0.3em;
+  margin-bottom: 0.2em;
+}
+
+html[data-skin="editorial"] .iris-conversation .is-assistant li > p {
+  margin-bottom: 0.25em;
+}
+
+html[data-skin="editorial"] .iris-conversation .is-assistant li::marker {
+  color: var(--seal);
+  font-family: var(--editorial-sans);
+  font-size: 0.88em;
+}
+
+/* 引文：杂志拉页引句（粗朱印左栏，不做斜体伪斜） */
+html[data-skin="editorial"] .iris-conversation .is-assistant blockquote {
+  margin: 1.2em 0 !important;
+  padding: 10px 18px !important;
+  border: 0 !important;
+  border-left: 3px solid var(--seal) !important;
+  border-radius: 0 !important;
+  background-color: var(--paper-wash) !important;
+  background-image: none !important;
+  font-style: normal !important;
+  color: var(--foreground) !important;
+}
+
+html[data-skin="editorial"] .iris-conversation .is-assistant blockquote p {
+  font-size: 15px !important;
+  line-height: 1.8 !important;
+  letter-spacing: 0.02em;
+  color: var(--foreground) !important;
+  margin-bottom: 0.4em;
+}
+
+html[data-skin="editorial"] .iris-conversation .is-assistant blockquote p:last-child {
+  margin-bottom: 0;
+}
+
+/* 分隔线：居中双细墨线 */
+html[data-skin="editorial"] .iris-conversation .is-assistant hr {
+  border: 0 !important;
+  border-top: 1px solid var(--ink-strong) !important;
+  border-bottom: 1px solid var(--ink-frame) !important;
+  height: 4px !important;
+  background: transparent !important;
+  width: 68%;
+  margin: 26px auto !important;
+}
+
+/* 链接：墨色字 + 朱印下划线 */
+html[data-skin="editorial"] .iris-conversation .is-assistant a {
+  color: var(--foreground) !important;
+  text-decoration-line: underline !important;
+  text-decoration-style: solid !important;
+  text-decoration-color: var(--seal) !important;
+  text-decoration-thickness: 1px !important;
+  text-underline-offset: 4px !important;
+  font-weight: 500;
+}
+
+html[data-skin="editorial"] .iris-conversation .is-assistant a:hover {
+  color: var(--seal) !important;
+}
+
+/* 行内代码与代码块：暖纸衬底、等宽字、方角细框 */
+html[data-skin="editorial"] .iris-conversation :not(pre) > code {
+  background-color: var(--paper-code);
+  border: 1px solid var(--ink-rule);
+  border-radius: 2px !important;
+  padding: 1px 5px;
+  color: var(--foreground);
+  font-family: var(--editorial-mono) !important;
+  font-size: 0.86em;
+}
+
+html[data-skin="editorial"] .iris-conversation .is-assistant pre {
+  background-color: var(--paper-inset) !important;
+  background-image: var(--paper-grain) !important;
+  border: 1px solid var(--ink-rule) !important;
+  border-left: 3px solid var(--ink-frame) !important;
+  border-radius: 2px !important;
+  box-shadow: none !important;
+  padding: 12px 14px !important;
+  font-size: 12.5px !important;
+  line-height: 1.65 !important;
+  margin: 1em 0 !important;
+}
+
+html[data-skin="editorial"] .iris-conversation .is-assistant pre code {
+  background: transparent !important;
+  border: 0 !important;
+  padding: 0 !important;
+  font-family: var(--editorial-mono) !important;
+  font-size: inherit !important;
+  line-height: inherit !important;
+}
+
+/* 三线表：顶底粗墨线、表头细墨线、无竖线，典型书籍版式 */
+html[data-skin="editorial"] .iris-conversation .is-assistant table {
+  border-collapse: collapse !important;
+  border: 0 !important;
+  border-top: 2px solid var(--ink-strong) !important;
+  border-bottom: 2px solid var(--ink-strong) !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  font-family: var(--editorial-sans) !important;
+  font-size: 13px !important;
+  line-height: 1.65 !important;
+  margin: 1.1em 0 !important;
+}
+
+html[data-skin="editorial"] .iris-conversation .is-assistant th {
+  background-color: var(--paper-wash-strong) !important;
+  border: 0 !important;
+  border-bottom: 1px solid var(--ink-strong) !important;
+  padding: 8px 10px !important;
+  font-family: var(--editorial-sans) !important;
+  font-weight: 600 !important;
+  color: var(--foreground) !important;
+  text-align: left !important;
+}
+
+html[data-skin="editorial"] .iris-conversation .is-assistant td {
+  background: transparent !important;
+  border: 0 !important;
+  border-bottom: 1px solid var(--ink-rule) !important;
+  padding: 7px 10px !important;
+  color: var(--foreground) !important;
+}
+
+html[data-skin="editorial"] .iris-conversation .is-assistant tbody tr:last-child td {
+  border-bottom: 0 !important;
+}
+
+/* 去掉「正在思考」金属流光渐变，改为温润墨色字 */
+html[data-skin="editorial"] .iris-conversation .bg-clip-text {
+  background-image: none !important;
+  background-clip: border-box !important;
+  -webkit-background-clip: border-box !important;
+  color: var(--ink-soft) !important;
+  -webkit-text-fill-color: currentColor !important;
+  letter-spacing: 0.06em;
+}
+
+/* 回到底部按钮：方形纸片章钮替代圆形药丸 */
+html[data-skin="editorial"] .iris-conversation button[aria-label="回到底部"] {
+  border-radius: 2px !important;
+  background-color: var(--card) !important;
+  background-image: var(--paper-grain) !important;
+  border: 1px solid var(--ink-frame) !important;
+  color: var(--foreground) !important;
+  box-shadow: 2px 3px 0 var(--paper-shadow-strong) !important;
+  backdrop-filter: none !important;
+}
+
+/* --------------------------------------------------------------------------
+   六、过程分段、思考注记与档案卡式工具卡
+   -------------------------------------------------------------------------- */
+
+html[data-skin="editorial"] .process-segment {
+  border-bottom: 1px dashed var(--ink-rule);
+  padding-bottom: 7px;
+  margin-top: 4px;
+}
+
+html[data-skin="editorial"] .process-segment > button {
+  padding-inline: 0 !important;
+  font-family: var(--editorial-sans) !important;
+  font-size: 11.5px !important;
+  letter-spacing: 0.05em;
+  color: var(--ink-soft) !important;
+  border-radius: 0 !important;
+}
+
+html[data-skin="editorial"] .process-segment > button:hover {
+  background-color: transparent !important;
+  color: var(--foreground) !important;
+}
+
+html[data-skin="editorial"] .process-segment > button > span:first-child::before {
+  content: "§";
+  margin-right: 6px;
+  font-family: Georgia, "Times New Roman", serif;
+  font-size: 12px;
+  color: var(--seal);
+}
+
+html[data-skin="editorial"] .process-segment[data-live="true"] > button {
+  color: var(--foreground) !important;
+}
+
+/* 思考过程注记：细左墨线 + 衬线小字批注 */
+html[data-skin="editorial"] .is-assistant [data-slot="collapsible-content"] {
+  font-family: var(--editorial-serif);
+  font-size: 13px;
+  line-height: 1.78;
+  color: var(--ink-soft);
+  border-left: 1px solid var(--ink-rule);
+  padding-left: 12px !important;
+  margin-left: 2px;
+}
+
+html[data-skin="editorial"] .is-assistant [data-slot="collapsible-content"] p {
+  font-size: 13px !important;
+  line-height: 1.78 !important;
+}
+
+html[data-skin="editorial"] .tool-tile-grid {
+  gap: 8px !important;
+}
+
+/* 档案卡主体 */
+html[data-skin="editorial"] .term-tool-card {
+  background-color: var(--card) !important;
+  background-image: var(--paper-grain);
+  border: 1px solid var(--ink-frame) !important;
+  border-radius: 2px !important;
+  box-shadow: var(--card-shadow) !important;
+  backdrop-filter: none !important;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+html[data-skin="editorial"] .term-tool-card > div {
+  border-radius: 2px !important;
+}
+
+/* 运行态不用柔光圈，改用左侧朱印档签 */
+html[data-skin="editorial"] .term-tool-card[data-focus-active="true"] {
+  border-color: var(--ink-frame) !important;
+  box-shadow: inset 3px 0 0 var(--seal), var(--card-shadow) !important;
+  background-image: var(--paper-grain);
+}
+
+html[data-skin="editorial"] .term-tool-card[data-state="open"] {
+  box-shadow: 3px 4px 0 var(--paper-shadow) !important;
+}
+
+html[data-skin="editorial"] .term-tool-card[data-state="open"][data-focus-active="true"] {
+  box-shadow: inset 3px 0 0 var(--seal), 3px 4px 0 var(--paper-shadow) !important;
+}
+
+/* 头部与归档虚线分隔 */
+html[data-skin="editorial"] .term-head {
+  min-height: 34px;
+  padding-inline: 11px !important;
+  border-bottom: 1px dashed var(--ink-frame);
+  background-color: transparent !important;
+  font-family: var(--editorial-sans);
+}
+
+html[data-skin="editorial"] .term-tool-card[data-state="closed"] .term-head {
+  border-bottom-color: transparent;
+}
+
+html[data-skin="editorial"] .term-head:hover {
+  background-color: var(--paper-wash) !important;
+}
+
+html[data-skin="editorial"] .term-head > span.font-mono {
+  font-family: var(--editorial-mono);
+  font-size: 12px !important;
+  letter-spacing: 0.01em;
+}
+
+html[data-skin="editorial"] .term-prompt {
+  color: var(--seal) !important;
+}
+
+/* 印章 / 邮戳小标签：朱印细框、宽字距、微倾斜 -1.5deg */
+html[data-skin="editorial"] .term-tool-card .tool-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 5px;
+  border: 1px solid var(--seal) !important;
+  border-radius: 1px !important;
+  background-color: var(--seal-soft) !important;
+  color: var(--seal) !important;
+  font-family: var(--editorial-mono);
+  font-size: 10px !important;
+  font-weight: 600;
+  line-height: 16px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  transform: rotate(-1.5deg);
+  box-shadow: none !important;
+  opacity: 0.92;
+}
+
+html[data-skin="editorial"] .term-tool-card[data-compact="true"] .tool-tag {
+  display: none;
+}
+
+/* 状态文字：以 ● / ◌ 铅字符号替代软件图标 */
+html[data-skin="editorial"] .term-status {
+  font-family: var(--editorial-sans);
+  font-size: 11px !important;
+  font-weight: 500 !important;
+  letter-spacing: 0.06em;
+  white-space: nowrap;
+}
+
+html[data-skin="editorial"] .term-status > svg {
+  display: none;
+}
+
+html[data-skin="editorial"] .term-status::before {
+  content: "◌";
+  font-size: 11px;
+  line-height: 1;
+  color: var(--ink-soft);
+}
+
+html[data-skin="editorial"] .term-status.done {
+  color: var(--foreground) !important;
+}
+
+html[data-skin="editorial"] .term-status.done::before {
+  content: "●";
+  font-size: 8px;
+  color: var(--ink-strong);
+}
+
+html[data-skin="editorial"] .term-status.running {
+  color: var(--seal) !important;
+}
+
+html[data-skin="editorial"] .term-status.running::before {
+  content: "◌";
+  font-size: 12px;
+  color: var(--seal);
+  animation: editorial-ink-pulse 1.5s ease-in-out infinite;
+}
+
+html[data-skin="editorial"] .term-dur {
+  font-family: var(--editorial-mono) !important;
+  font-size: 10px !important;
+  color: var(--ink-soft) !important;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 档案卡正文与回执纸框 */
+html[data-skin="editorial"] .term-tool-card [data-slot="collapsible-content"] {
+  font-family: var(--editorial-mono);
+  font-size: 12px;
+  line-height: 1.65;
+  border-left: 0;
+  margin-left: 0;
+  padding-left: 0 !important;
+  color: var(--foreground);
+}
+
+html[data-skin="editorial"] .term-body {
+  font-family: var(--editorial-mono) !important;
+  padding: 6px 12px 9px !important;
+  color: var(--foreground) !important;
+}
+
+html[data-skin="editorial"] .term-body pre {
+  background-color: var(--paper-inset) !important;
+  border: 1px solid var(--ink-rule) !important;
+  border-left: 2px solid var(--ink-frame) !important;
+  border-radius: 2px !important;
+  box-shadow: none !important;
+  padding: 10px 12px !important;
+}
+
+html[data-skin="editorial"] .term-tool-card [data-slot="alert"] {
+  margin: 4px 10px 8px;
+  border: 1px dashed var(--ink-frame);
+  border-left: 3px solid var(--seal);
+  border-radius: 2px !important;
+  background-color: var(--seal-soft);
+  box-shadow: none !important;
+}
+
+/* --------------------------------------------------------------------------
+   七、用户信笺折角气泡
+   外框 drop-shadow 跟随 clip-path 折角轮廓，内伪元素画折回纸角与折痕细线。
+   -------------------------------------------------------------------------- */
+
+html[data-skin="editorial"] .iris-conversation .is-user {
+  max-width: min(86%, 540px) !important;
+  margin-left: auto !important;
+  filter: drop-shadow(2px 3px 0 var(--paper-shadow-strong));
+}
+
+html[data-skin="editorial"] .iris-conversation .is-user > div {
+  position: relative;
+  background-color: var(--paper-letter) !important;
+  background-image: var(--paper-grain) !important;
+  border: 1px solid var(--ink-strong) !important;
+  border-radius: 2px !important;
+  clip-path: polygon(0 0, calc(100% - 12px) 0, 100% 12px, 100% 100%, 0 100%);
+  box-shadow: none !important;
+  padding: 13px 18px 13px 16px !important;
+  font-family: var(--editorial-serif) !important;
+  font-size: 14.5px !important;
+  line-height: 1.8 !important;
+  letter-spacing: 0.012em !important;
+  color: var(--foreground) !important;
+  white-space: pre-wrap;
+}
+
+/* 折回内面的纸角三角形（位于折痕左下方，纯 CSS 几何形） */
+html[data-skin="editorial"] .iris-conversation .is-user > div::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 12px;
+  height: 12px;
+  background-color: var(--paper-fold);
+  clip-path: polygon(0 0, 100% 100%, 0 100%);
+  pointer-events: none;
+  z-index: 1;
+}
+
+/* 斜向折痕 1px 墨线（SVG 实线描边，非渐变） */
+html[data-skin="editorial"] .iris-conversation .is-user > div::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 12px;
+  height: 12px;
+  background-image: var(--crease-img);
+  background-repeat: no-repeat;
+  background-size: 12px 12px;
+  pointer-events: none;
+  z-index: 2;
+}
+
+/* --------------------------------------------------------------------------
+   八、稿纸信笺输入框、刊头欢迎页与纸片建议标签
+   -------------------------------------------------------------------------- */
+
+html[data-skin="editorial"] .composer-shell {
+  background-color: transparent !important;
+  background-image: none;
+  box-shadow: none;
+}
+
+html[data-skin="editorial"] .composer-shell [data-slot="input-group"] {
+  background-color: var(--paper-letter) !important;
+  background-image: var(--paper-grain) !important;
+  border: 1px solid var(--ink-strong) !important;
+  border-bottom: 2px solid var(--nib-line) !important;
+  border-radius: 2px !important;
+  box-shadow: 3px 4px 0 var(--paper-shadow) !important;
+  backdrop-filter: none !important;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+/* 钢笔落笔聚焦态：底部墨线加深加实，无蓝色模糊光圈 */
+html[data-skin="editorial"] .composer-shell [data-slot="input-group"]:focus-within,
+html[data-skin="editorial"] .composer-shell [data-slot="input-group"]:has([data-slot="input-group-control"]:focus-visible) {
+  background-color: var(--paper-raised) !important;
+  border-color: var(--ink-strong) !important;
+  border-bottom-color: var(--nib-line-focus) !important;
+  box-shadow: 3px 5px 0 var(--paper-shadow-strong) !important;
+}
+
+html[data-skin="editorial"] .composer-shell textarea {
+  font-family: var(--editorial-serif) !important;
+  font-size: 14.5px !important;
+  line-height: 1.75 !important;
+  letter-spacing: 0.012em;
+  color: var(--foreground) !important;
+  caret-color: var(--seal);
+  background-color: transparent !important;
+  padding: 10px 14px 6px !important;
+}
+
+html[data-skin="editorial"] .composer-shell textarea::placeholder {
+  color: var(--ink-soft) !important;
+  opacity: 0.8;
+  font-family: var(--editorial-serif);
+}
+
+html[data-skin="editorial"] .composer-shell textarea:focus-visible {
+  outline: none !important;
+  box-shadow: none !important;
+}
+
+/* 底部操作栏：信笺撕裂线式虚线分隔 */
+html[data-skin="editorial"] .composer-shell [data-slot="input-group-addon"][data-align="block-end"] {
+  border-top: 1px dashed var(--ink-rule);
+  padding-top: 4px !important;
+  font-family: var(--editorial-sans);
+}
+
+html[data-skin="editorial"] .composer-shell [data-slot="input-group-addon"] button:not([type="submit"]):not([aria-label="停止回复"]) {
+  font-family: var(--editorial-sans);
+  font-size: 11px !important;
+  letter-spacing: 0.03em;
+  color: var(--ink-soft) !important;
+  border-radius: 2px !important;
+  box-shadow: none !important;
+  background-color: transparent !important;
+}
+
+html[data-skin="editorial"] .composer-shell [data-slot="input-group-addon"] button:not([type="submit"]):not([aria-label="停止回复"]):hover {
+  color: var(--foreground) !important;
+  background-color: var(--paper-wash) !important;
+}
+
+html[data-skin="editorial"] .composer-hint {
+  font-family: var(--editorial-mono);
+  font-size: 10px !important;
+  letter-spacing: 0.04em;
+  color: var(--ink-soft) !important;
+}
+
+/* 发送按钮：墨色实心微圆角小章钮 */
+html[data-skin="editorial"] .composer-shell [data-slot="input-group"] button[type="submit"],
+html[data-skin="editorial"] .composer-shell [data-slot="input-group"] button[aria-label="发送消息"] {
+  width: 26px !important;
+  height: 24px !important;
+  border-radius: 2px !important;
+  background-color: var(--ink-btn) !important;
+  background-image: none !important;
+  border: 1px solid var(--ink-btn) !important;
+  color: var(--ink-btn-fg) !important;
+  box-shadow: 1px 2px 0 var(--btn-shadow) !important;
+}
+
+html[data-skin="editorial"] .composer-shell [data-slot="input-group"] button[type="submit"]:enabled:hover,
+html[data-skin="editorial"] .composer-shell [data-slot="input-group"] button[aria-label="发送消息"]:enabled:hover {
+  background-color: var(--ink-btn-hover) !important;
+  color: var(--ink-btn-fg) !important;
+  border-color: var(--ink-btn-hover) !important;
+  box-shadow: 2px 3px 0 var(--btn-shadow) !important;
+  transform: translate(-0.5px, -0.5px);
+}
+
+/* 停止回复：实心朱印章钮 */
+html[data-skin="editorial"] .composer-shell [data-slot="input-group"] button[aria-label="停止回复"] {
+  width: 26px !important;
+  height: 24px !important;
+  border-radius: 2px !important;
+  background-color: var(--seal) !important;
+  background-image: none !important;
+  border: 1px solid var(--seal) !important;
+  color: #fffaf3 !important;
+  box-shadow: 1px 2px 0 var(--paper-shadow-strong) !important;
+}
+
+/* 欢迎页：刊物扉页刊头 + 双线装饰 + 朱印章徽 + 大号衬线标题 */
+html[data-skin="editorial"] .welcome {
+  max-width: 460px;
+  margin: 0 auto 20px !important;
+  padding: 18px 8px 2px;
+  border-top: 3px double var(--ink-strong);
+  background: transparent !important;
+  text-align: center;
+}
+
+html[data-skin="editorial"] .welcome::before {
+  content: "IRIS JOURNAL  ·  今日稿纸";
+  display: block;
+  font-family: var(--editorial-sans);
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0.22em;
+  color: var(--ink-soft);
+  margin-bottom: 16px;
+  pointer-events: none;
+  user-select: none;
+}
+
+html[data-skin="editorial"] .welcome svg {
+  width: 50px !important;
+  height: 50px !important;
+  padding: 9px;
+  box-sizing: border-box;
+  border: 1.5px solid var(--seal);
+  border-radius: 2px !important;
+  background-color: var(--seal-soft);
+  color: var(--seal) !important;
+  transform: rotate(-3deg);
+}
+
+html[data-skin="editorial"] .welcome h1 {
+  font-family: var(--editorial-serif) !important;
+  font-size: clamp(25px, 3.3cqi, 32px) !important;
+  font-weight: 700 !important;
+  line-height: 1.38 !important;
+  letter-spacing: 0.05em !important;
+  color: var(--foreground) !important;
+  margin-top: 16px !important;
+  margin-bottom: 0 !important;
+  text-align: center;
+  text-wrap: balance;
+}
+
+html[data-skin="editorial"] .welcome h1::after {
+  content: "";
+  display: block;
+  width: 56px;
+  height: 4px;
+  margin: 14px auto 0;
+  border-top: 2px solid var(--seal);
+  border-bottom: 1px solid var(--ink-strong);
+  pointer-events: none;
+}
+
+/* 建议胶囊：细墨框小纸片 + 交叉参考角标，hover 纸面浮起 1px */
+html[data-skin="editorial"] .suggestions {
+  gap: 8px !important;
+  margin-top: 16px !important;
+}
+
+html[data-skin="editorial"] .suggestions button {
+  height: 30px !important;
+  padding-inline: 11px !important;
+  background-color: var(--card) !important;
+  background-image: var(--paper-grain) !important;
+  border: 1px solid var(--ink-frame) !important;
+  border-radius: 2px !important;
+  color: var(--foreground) !important;
+  font-family: var(--editorial-sans) !important;
+  font-size: 11.5px !important;
+  letter-spacing: 0.03em;
+  box-shadow: 1px 2px 0 var(--paper-shadow) !important;
+  transition: transform 0.14s ease, box-shadow 0.14s ease, border-color 0.14s ease, background-color 0.14s ease;
+}
+
+html[data-skin="editorial"] .suggestions button svg {
+  color: var(--seal) !important;
+}
+
+html[data-skin="editorial"] .suggestions button::after {
+  content: "↗";
+  font-family: Georgia, "Times New Roman", serif;
+  font-size: 10px;
+  line-height: 1;
+  color: var(--ink-soft);
+  margin-left: 2px;
+}
+
+html[data-skin="editorial"] .suggestions button:hover {
+  background-color: var(--paper-raised) !important;
+  border-color: var(--ink-strong) !important;
+  color: var(--foreground) !important;
+  box-shadow: 2px 4px 0 var(--paper-shadow-strong) !important;
+  transform: translateY(-1px) !important;
+}
+
+/* --------------------------------------------------------------------------
+   九、浮层与弹窗 portal：统一纸面、细墨框、无玻璃模糊
+   -------------------------------------------------------------------------- */
+
+html[data-skin="editorial"] [data-slot="dialog-overlay"] {
+  background-color: rgba(42, 35, 26, 0.3) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+html[data-skin="editorial"] [data-slot="dialog-content"],
+html[data-skin="editorial"] [data-slot="popover-content"],
+html[data-skin="editorial"] [data-slot="dropdown-menu-content"],
+html[data-skin="editorial"] [data-slot="select-content"],
+html[data-skin="editorial"] [data-slot="hover-card-content"] {
+  background-color: var(--popover) !important;
+  background-image: var(--paper-grain) !important;
+  color: var(--popover-foreground) !important;
+  border: 1px solid var(--ink-frame) !important;
+  border-radius: 2px !important;
+  box-shadow: 4px 5px 0 var(--paper-shadow-strong), 10px 20px 32px -16px rgba(30, 24, 16, 0.2) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+html[data-skin="editorial"] [data-slot="dialog-content"] {
+  padding: 18px !important;
+  box-shadow: 5px 6px 0 var(--paper-shadow-strong), 14px 28px 44px -18px rgba(30, 24, 16, 0.24) !important;
+}
+
+html[data-skin="editorial"] [data-slot="dialog-header"] {
+  border-bottom: 1px solid var(--ink-rule);
+  padding-bottom: 10px;
+  gap: 6px;
+}
+
+html[data-skin="editorial"] [data-slot="dialog-title"],
+html[data-skin="editorial"] [data-slot="dialog-content"] h2 {
+  font-family: var(--editorial-serif) !important;
+  font-size: 19px !important;
+  font-weight: 700 !important;
+  line-height: 1.4 !important;
+  letter-spacing: 0.03em !important;
+  color: var(--foreground) !important;
+}
+
+html[data-skin="editorial"] [data-slot="dialog-description"] {
+  font-family: var(--editorial-sans);
+  color: var(--ink-soft) !important;
+  line-height: 1.65;
+}
+
+html[data-skin="editorial"] [data-slot="dialog-footer"] {
+  border-top: 1px dashed var(--ink-rule);
+  padding-top: 12px;
+}
+
+html[data-skin="editorial"] [data-slot="dialog-close"] {
+  border-radius: 2px !important;
+  box-shadow: none !important;
+}
+
+/* 提示气泡也做成墨框小纸签 */
+html[data-skin="editorial"] [data-slot="tooltip-content"] {
+  background-color: var(--popover) !important;
+  background-image: var(--paper-grain) !important;
+  color: var(--foreground) !important;
+  border: 1px solid var(--ink-strong) !important;
+  border-radius: 2px !important;
+  box-shadow: 2px 3px 0 var(--paper-shadow-strong) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  font-family: var(--editorial-sans);
+  letter-spacing: 0.02em;
+}
+
+html[data-skin="editorial"] [data-slot="tooltip-content"] svg {
+  fill: var(--popover) !important;
+  background-color: transparent !important;
+}
+
+/* 菜单项与下拉项：索引行式选中 */
+html[data-skin="editorial"] [data-slot="dropdown-menu-item"],
+html[data-skin="editorial"] [data-slot="select-item"] {
+  border-radius: 1px !important;
+  font-family: var(--editorial-sans);
+  letter-spacing: 0.02em;
+}
+
+html[data-skin="editorial"] [data-slot="dropdown-menu-item"]:focus,
+html[data-skin="editorial"] [data-slot="dropdown-menu-item"][data-highlighted],
+html[data-skin="editorial"] [data-slot="select-item"]:focus,
+html[data-skin="editorial"] [data-slot="select-item"][data-highlighted] {
+  background-color: var(--paper-wash-strong) !important;
+  color: var(--foreground) !important;
+  box-shadow: inset 2px 0 0 var(--seal);
+}
+
+html[data-skin="editorial"] [data-slot="dropdown-menu-label"] {
+  font-family: var(--editorial-sans);
+  font-size: 10px;
+  letter-spacing: 0.12em;
+  color: var(--ink-soft);
+}
+
+html[data-skin="editorial"] [data-slot="dropdown-menu-separator"],
+html[data-skin="editorial"] [data-slot="select-separator"] {
+  height: 0 !important;
+  background-color: transparent !important;
+  border-top: 1px dashed var(--ink-rule) !important;
+}
+
+/* 弹窗内普通输入控件：方角纸框 + 钢笔底线聚焦 */
+html[data-skin="editorial"] [data-slot="dialog-content"] [data-slot="input"],
+html[data-skin="editorial"] [data-slot="dialog-content"] input[type="text"],
+html[data-skin="editorial"] [data-slot="dialog-content"] input[type="password"],
+html[data-skin="editorial"] [data-slot="dialog-content"] select,
+html[data-skin="editorial"] [data-slot="dialog-content"] textarea,
+html[data-skin="editorial"] [data-slot="popover-content"] input,
+html[data-skin="editorial"] [data-slot="popover-content"] textarea {
+  background-color: var(--card) !important;
+  border-color: var(--ink-frame) !important;
+  border-radius: 2px !important;
+  box-shadow: none !important;
+  font-family: var(--editorial-sans);
+}
+
+html[data-skin="editorial"] [data-slot="dialog-content"] input:focus-visible,
+html[data-skin="editorial"] [data-slot="dialog-content"] select:focus-visible,
+html[data-skin="editorial"] [data-slot="dialog-content"] textarea:focus-visible,
+html[data-skin="editorial"] [data-slot="popover-content"] input:focus-visible {
+  border-color: var(--ink-strong) !important;
+  box-shadow: 0 1px 0 var(--ink-strong) !important;
+  outline: none !important;
+}
+
+/* 暗色下弹窗投影与遮罩微调，保持夜读纸本的低反光 */
+html.dark[data-skin="editorial"] [data-slot="dialog-overlay"] {
+  background-color: rgba(12, 10, 8, 0.52) !important;
+}
+
+html.dark[data-skin="editorial"] [data-slot="dialog-content"],
+html.dark[data-skin="editorial"] [data-slot="popover-content"],
+html.dark[data-skin="editorial"] [data-slot="dropdown-menu-content"],
+html.dark[data-skin="editorial"] [data-slot="select-content"],
+html.dark[data-skin="editorial"] [data-slot="hover-card-content"] {
+  border-color: var(--ink-frame) !important;
+  box-shadow: 4px 5px 0 rgba(0, 0, 0, 0.34), 12px 24px 40px -16px rgba(0, 0, 0, 0.55) !important;
+}
+
+html.dark[data-skin="editorial"] .composer-shell [data-slot="input-group"] {
+  box-shadow: 3px 4px 0 rgba(0, 0, 0, 0.28) !important;
+}
+
+html.dark[data-skin="editorial"] .composer-shell [data-slot="input-group"]:focus-within,
+html.dark[data-skin="editorial"] .composer-shell [data-slot="input-group"]:has([data-slot="input-group-control"]:focus-visible) {
+  box-shadow: 3px 5px 0 rgba(0, 0, 0, 0.4) !important;
+}
+
+/* --------------------------------------------------------------------------
+   十、关键帧：运行态小圆圈呼吸（仅透明度，不发光、不移位）
+   -------------------------------------------------------------------------- */
+
+@keyframes editorial-ink-pulse {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}

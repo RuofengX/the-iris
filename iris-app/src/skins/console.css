@@ -1,0 +1,1537 @@
+/* Iris 皮肤：机械硬件控制台 / 机架按键（console）
+ * 全部规则以 html[data-skin="console"]（暗色为 html.dark[data-skin="console"]）开头，
+ * 在 index.css 之后加载。核心语言：冲压金属机架、实体键帽键程、LED 金属灯座与工业铭牌。 */
+
+/* --------------------------------------------------------------------------
+ * 1. 材质令牌与基础色板（亮色：暖冷灰铝合金机箱 + 工业橙 / 安全蓝）
+ * ------------------------------------------------------------------------ */
+html[data-skin="console"] {
+  color-scheme: light;
+  --radius: 4px;
+  --control-radius: 4px;
+  --frost: none;
+  --background: #f2f3f5;
+  --foreground: #1f242b;
+  --sidebar: #d9dde3;
+  --card: #f4f5f7;
+  --card-foreground: #1f242b;
+  --popover: #e4e7ec;
+  --popover-foreground: #1f242b;
+  --muted: #e2e6ec;
+  --muted-foreground: #525c69;
+  --border: #a8b0bc;
+  --input: #8d96a3;
+  --primary: #2f5f8f;
+  --primary-foreground: #ffffff;
+  --accent: rgba(47, 95, 143, .12);
+  --accent-foreground: #1e4b78;
+  --secondary: #dde2e9;
+  --secondary-foreground: #1f242b;
+  --destructive: #b92b27;
+  --destructive-foreground: #ffffff;
+  --ring: #2f5f8f;
+  --highlight: rgba(255, 255, 255, .85);
+  --edge: inset 0 1px 0 rgba(255, 255, 255, .85);
+  --shadow: 0 3px 0 rgba(35, 42, 52, .2), 0 10px 24px -8px rgba(20, 26, 34, .24);
+  --shade: rgba(20, 26, 34, .14);
+  --glow: rgba(47, 95, 143, .14);
+
+  /* 机架面板、冲压折边与拉丝纹理（1px 极淡纹，不产生色阶） */
+  --console-panel: #d9dde3;
+  --console-panel-raised: #e4e7ec;
+  --console-panel-deep: #cfd4dc;
+  --console-workbay: #f2f3f5;
+  --console-fold-dark: #a2aab6;
+  --console-fold-bright: rgba(255, 255, 255, .88);
+  --console-brush: repeating-linear-gradient(0deg, rgba(20, 28, 38, .016) 0px, rgba(20, 28, 38, .016) 1px, transparent 1px, transparent 3px);
+  --console-scrollbar: #8d96a3;
+  --console-scrollbar-track: #d4d9e1;
+
+  /* 凹槽与沟槽 */
+  --console-groove-bg: #e9ecf0;
+  --console-groove-border: #858e9b;
+  --console-groove-shadow: inset 0 2px 5px rgba(20, 28, 38, .14), inset 0 1px 1px rgba(20, 28, 38, .06), 0 1px 0 rgba(255, 255, 255, .85);
+  --console-well-shadow: inset 0 2px 4px rgba(20, 28, 38, .13), inset 0 0 0 1px rgba(20, 28, 38, .05), 0 1px 0 rgba(255, 255, 255, .72);
+  --console-strip-bg: #e1e5eb;
+  --console-focus: #2f5f8f;
+  --console-focus-ring: rgba(47, 95, 143, .2);
+
+  /* 实体键帽 */
+  --console-key-solid: #f7f8fa;
+  --console-key-face: linear-gradient(180deg, #ffffff 0%, #f1f3f6 100%);
+  --console-key-hover: linear-gradient(180deg, #ffffff 0%, #f8fafc 100%);
+  --console-key-active: linear-gradient(180deg, #e4e8ee 0%, #eef1f5 100%);
+  --console-key-edge: #9aa2ad;
+  --console-key-border: #8b94a1;
+  --console-key-border-hover: #6b7583;
+  --console-key-hi: rgba(255, 255, 255, .95);
+  --console-key-text: #1f242b;
+
+  /* 主键帽（安全蓝）与主执行键（工业橙） */
+  --console-primary-face: linear-gradient(180deg, #3a73a8 0%, #2a5887 100%);
+  --console-primary-hover: linear-gradient(180deg, #447fb8 0%, #2f6294 100%);
+  --console-primary-edge: #173a5c;
+  --console-primary-border: #1b436b;
+  --console-orange: #d95d1e;
+  --console-orange-face: linear-gradient(180deg, #e86b2b 0%, #d45518 100%);
+  --console-orange-hover: linear-gradient(180deg, #f07535 0%, #dd5c1d 100%);
+  --console-orange-edge: #8f350c;
+  --console-orange-border: #a13e12;
+
+  /* 危险键帽 */
+  --console-danger-face: linear-gradient(180deg, #fff5f4 0%, #fbe6e4 100%);
+  --console-danger-hover: linear-gradient(180deg, #ffebe9 0%, #f8d8d4 100%);
+  --console-danger-edge: #d48f89;
+  --console-danger-border: #c46963;
+  --console-danger-text: #a82320;
+  --console-stop-face: linear-gradient(180deg, #d84840 0%, #b92b27 100%);
+  --console-stop-hover: linear-gradient(180deg, #e3554d 0%, #c4322d 100%);
+  --console-stop-edge: #6d1412;
+
+  /* LED 金属灯座与灯珠 */
+  --console-bezel: #6e7682;
+  --console-bezel-rim: rgba(255, 255, 255, .78);
+  --console-led-off: radial-gradient(circle at 35% 30%, #b5bcc6 0%, #7d8591 55%, #5b626d 100%);
+  --console-led-green: radial-gradient(circle at 35% 30%, #dcffe9 0%, #3fbf73 46%, #1c7a41 100%);
+  --console-led-green-glow: rgba(46, 175, 98, .62);
+  --console-led-amber: radial-gradient(circle at 35% 30%, #fff7d8 0%, #f2a61f 48%, #b56b08 100%);
+  --console-led-amber-glow: rgba(230, 152, 24, .7);
+  --console-led-blue: radial-gradient(circle at 35% 30%, #e2f5ff 0%, #38a1db 48%, #1c649b 100%);
+  --console-led-blue-glow: rgba(56, 161, 219, .68);
+  --console-led-red: radial-gradient(circle at 35% 30%, #ffdeda 0%, #e5483f 46%, #9e1c17 100%);
+  --console-led-red-glow: rgba(210, 45, 38, .6);
+  --console-led-text-done: #267546;
+  --console-led-text-run: #1e6096;
+  --console-amber-text: #8f5606;
+  --console-led-text-error: #b32723;
+
+  /* 模块面板、铭牌与显示屏 */
+  --console-module-bg: #f4f5f7;
+  --console-module-head-bg: #dfe3e9;
+  --console-module-head-hover: #e8ecf1;
+  --console-module-border: #8d96a3;
+  --console-module-edge: rgba(105, 114, 126, .5);
+  --console-user-bg: #e4e8ee;
+  --console-user-border: #939ca9;
+  --console-user-edge: rgba(120, 130, 145, .42);
+  --console-tag-bg: #d5dae2;
+  --console-tag-border: #9aa3af;
+  --console-tag-text: #3c4552;
+  --console-lcd-bg: #dde2dc;
+  --console-lcd-fg: #25312a;
+  --console-lcd-border: #8e9892;
+  --console-silkscreen: #5a6472;
+  --console-silkscreen-hi: rgba(255, 255, 255, .78);
+  --console-popup-bg: #e4e7ec;
+  --console-popup-border: #6f7885;
+  --console-popup-edge: rgba(35, 42, 52, .24);
+  --console-menu-active: #d1d7e0;
+  --console-approval-bg: #eee5d3;
+  --console-seg-track: #c4cad3;
+  --console-seg-text: #4a5462;
+  --console-grip: rgba(0, 0, 0, .26);
+  --console-switch-track: #bcc3cd;
+  --console-switch-border: #7d8693;
+}
+
+/* --------------------------------------------------------------------------
+ * 2. 材质令牌（暗色：深铁灰机箱 + 琥珀 / 青色 LED）
+ * ------------------------------------------------------------------------ */
+html.dark[data-skin="console"] {
+  color-scheme: dark;
+  --background: #202328;
+  --foreground: #e6e9ee;
+  --sidebar: #26292e;
+  --card: #2a2e34;
+  --card-foreground: #e6e9ee;
+  --popover: #282c32;
+  --popover-foreground: #e6e9ee;
+  --muted: #2f343c;
+  --muted-foreground: #a4adba;
+  --border: #484f5b;
+  --input: #586170;
+  --primary: #5aa9e6;
+  --primary-foreground: #101820;
+  --accent: rgba(90, 169, 230, .16);
+  --accent-foreground: #8ec7ff;
+  --secondary: #313640;
+  --secondary-foreground: #e6e9ee;
+  --destructive: #f06a63;
+  --destructive-foreground: #1a0f0e;
+  --ring: #5aa9e6;
+  --highlight: rgba(255, 255, 255, .08);
+  --edge: inset 0 1px 0 rgba(255, 255, 255, .08);
+  --shadow: 0 4px 0 rgba(10, 12, 15, .55), 0 14px 28px -8px rgba(0, 0, 0, .5);
+  --shade: rgba(0, 0, 0, .45);
+  --glow: rgba(90, 169, 230, .18);
+
+  --console-panel: #26292e;
+  --console-panel-raised: #2c3036;
+  --console-panel-deep: #202328;
+  --console-workbay: #202328;
+  --console-fold-dark: #141619;
+  --console-fold-bright: rgba(255, 255, 255, .08);
+  --console-brush: repeating-linear-gradient(0deg, rgba(255, 255, 255, .012) 0px, rgba(255, 255, 255, .012) 1px, transparent 1px, transparent 3px);
+  --console-scrollbar: #535c68;
+  --console-scrollbar-track: #1d2024;
+
+  --console-groove-bg: #1d2024;
+  --console-groove-border: #111317;
+  --console-groove-shadow: inset 0 2px 6px rgba(0, 0, 0, .5), inset 0 0 0 1px rgba(0, 0, 0, .3), 0 1px 0 rgba(255, 255, 255, .07);
+  --console-well-shadow: inset 0 2px 5px rgba(0, 0, 0, .44), inset 0 0 0 1px rgba(0, 0, 0, .25), 0 1px 0 rgba(255, 255, 255, .06);
+  --console-strip-bg: #21252b;
+  --console-focus: #4cc3ff;
+  --console-focus-ring: rgba(76, 195, 255, .2);
+
+  --console-key-solid: #32363d;
+  --console-key-face: linear-gradient(180deg, #3a3f47 0%, #30343b 100%);
+  --console-key-hover: linear-gradient(180deg, #454b55 0%, #383d45 100%);
+  --console-key-active: linear-gradient(180deg, #282c32 0%, #2e333b 100%);
+  --console-key-edge: #121417;
+  --console-key-border: #4d5561;
+  --console-key-border-hover: #6e7988;
+  --console-key-hi: rgba(255, 255, 255, .12);
+  --console-key-text: #e8ecf1;
+
+  --console-primary-face: linear-gradient(180deg, #3d78b0 0%, #2d6094 100%);
+  --console-primary-hover: linear-gradient(180deg, #4a88c2 0%, #346ca3 100%);
+  --console-primary-edge: #102940;
+  --console-primary-border: #5b9bd8;
+  --console-orange: #e86b2b;
+  --console-orange-face: linear-gradient(180deg, #ee7230 0%, #d45617 100%);
+  --console-orange-hover: linear-gradient(180deg, #f67e3d 0%, #df5e1d 100%);
+  --console-orange-edge: #5c1f03;
+  --console-orange-border: #b54c19;
+
+  --console-danger-face: linear-gradient(180deg, #422829 0%, #362021 100%);
+  --console-danger-hover: linear-gradient(180deg, #4f2e2f 0%, #3f2526 100%);
+  --console-danger-edge: #160d0d;
+  --console-danger-border: #8a433f;
+  --console-danger-text: #ff9d96;
+  --console-stop-face: linear-gradient(180deg, #d6453d 0%, #ad2723 100%);
+  --console-stop-hover: linear-gradient(180deg, #e3564e 0%, #bd2e29 100%);
+  --console-stop-edge: #480b09;
+
+  --console-bezel: #535b67;
+  --console-bezel-rim: rgba(255, 255, 255, .12);
+  --console-led-off: radial-gradient(circle at 35% 30%, #454c57 0%, #2b3038 58%, #1c2026 100%);
+  --console-led-green: radial-gradient(circle at 35% 30%, #e0ffec 0%, #46d488 45%, #1f8f52 100%);
+  --console-led-green-glow: rgba(70, 212, 136, .65);
+  --console-led-amber: radial-gradient(circle at 35% 30%, #fff8dc 0%, #ffb020 48%, #c97a08 100%);
+  --console-led-amber-glow: rgba(255, 176, 32, .72);
+  --console-led-blue: radial-gradient(circle at 35% 30%, #e8f7ff 0%, #4cc3ff 48%, #1d7fc2 100%);
+  --console-led-blue-glow: rgba(76, 195, 255, .75);
+  --console-led-red: radial-gradient(circle at 35% 30%, #ffe2de 0%, #ff5b52 46%, #b5231d 100%);
+  --console-led-red-glow: rgba(255, 82, 72, .65);
+  --console-led-text-done: #5be395;
+  --console-led-text-run: #5cc8ff;
+  --console-amber-text: #ffbe45;
+  --console-led-text-error: #ff7b74;
+
+  --console-module-bg: #2a2e34;
+  --console-module-head-bg: #23272d;
+  --console-module-head-hover: #2c323a;
+  --console-module-border: #4a525e;
+  --console-module-edge: #13161a;
+  --console-user-bg: #2b313a;
+  --console-user-border: #515b69;
+  --console-user-edge: rgba(0, 0, 0, .5);
+  --console-tag-bg: #333943;
+  --console-tag-border: #525c69;
+  --console-tag-text: #cfd7e2;
+  --console-lcd-bg: #171c19;
+  --console-lcd-fg: #a8f0c0;
+  --console-lcd-border: #3d4750;
+  --console-silkscreen: #9aa4b2;
+  --console-silkscreen-hi: rgba(0, 0, 0, .65);
+  --console-popup-bg: #282c32;
+  --console-popup-border: #5b6470;
+  --console-popup-edge: rgba(8, 10, 13, .65);
+  --console-menu-active: #353c47;
+  --console-approval-bg: #2e281d;
+  --console-seg-track: #191c20;
+  --console-seg-text: #a6afbc;
+  --console-grip: rgba(0, 0, 0, .5);
+  --console-switch-track: #181b20;
+  --console-switch-border: #0f1114;
+}
+
+/* --------------------------------------------------------------------------
+ * 3. 全局工作台与文字铭牌基调
+ * ------------------------------------------------------------------------ */
+html[data-skin="console"] * {
+  scrollbar-color: var(--console-scrollbar) var(--console-scrollbar-track);
+}
+
+html[data-skin="console"] *::selection {
+  background-color: rgba(47, 95, 143, .24);
+  color: var(--foreground);
+}
+
+html[data-skin="console"] body {
+  background-color: var(--console-workbay);
+  color: var(--foreground);
+  font-family: "PingFang SC", "Noto Sans SC", "Noto Sans CJK SC", "Microsoft YaHei", system-ui, sans-serif;
+}
+
+html[data-skin="console"] .iris-shell {
+  background-color: var(--console-workbay) !important;
+  background-image: none !important;
+}
+
+html[data-skin="console"] .iris-conversation {
+  background-color: var(--console-workbay) !important;
+}
+
+html[data-skin="console"] .workspace {
+  box-shadow: inset 0 2px 4px rgba(20, 28, 38, .05);
+}
+
+/* 用户消息：铆在面板上的指令铭牌，左侧工业橙色标 */
+html[data-skin="console"] .iris-conversation .is-user > div {
+  border: 1px solid var(--console-user-border) !important;
+  border-left: 3px solid var(--console-orange) !important;
+  border-radius: 4px !important;
+  background-color: var(--console-user-bg) !important;
+  background-image: var(--console-brush) !important;
+  color: var(--foreground) !important;
+  box-shadow: inset 0 1px 0 var(--console-fold-bright), 0 2px 0 var(--console-user-edge) !important;
+}
+
+html[data-skin="console"] .iris-conversation :not(pre) > code {
+  border: 1px solid var(--console-key-border) !important;
+  border-radius: 3px !important;
+  background-color: var(--console-panel-deep) !important;
+  color: var(--foreground) !important;
+  box-shadow: inset 0 1px 2px rgba(20, 28, 38, .12);
+  font-family: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace !important;
+  padding: 1px 5px !important;
+}
+
+html[data-skin="console"] .iris-conversation pre {
+  border: 1px solid var(--console-groove-border) !important;
+  border-radius: 3px !important;
+  box-shadow: var(--console-well-shadow) !important;
+}
+
+html[data-skin="console"] .iris-surface,
+html[data-skin="console"] .iris-artifact {
+  border: 1px solid var(--console-module-border) !important;
+  border-radius: 4px !important;
+  background-color: var(--console-module-bg) !important;
+  box-shadow: inset 0 1px 0 var(--console-fold-bright), 0 2px 0 var(--console-module-edge) !important;
+}
+
+html[data-skin="console"] .iris-error {
+  border: 1px solid var(--console-danger-border) !important;
+  border-radius: 3px !important;
+  background-color: var(--console-danger-face) !important;
+  box-shadow: inset 0 1px 3px rgba(185, 43, 39, .14) !important;
+  color: var(--console-danger-text) !important;
+}
+
+/* 折叠过程展开时左侧的走线槽 */
+html[data-skin="console"] .process-segment[data-open="true"] {
+  border-left: 2px solid var(--console-fold-dark);
+  padding-left: 8px;
+}
+
+/* --------------------------------------------------------------------------
+ * 4. 机架式面板：顶栏、左侧机架栏、浏览器机架栏（冲压折边双线）
+ * ------------------------------------------------------------------------ */
+html[data-skin="console"] .app-header {
+  border-bottom: 1px solid var(--console-fold-dark) !important;
+  border-radius: 0 !important;
+  background-color: var(--console-panel) !important;
+  background-image: var(--console-brush), linear-gradient(180deg, rgba(255, 255, 255, .22) 0%, rgba(255, 255, 255, 0) 100%) !important;
+  box-shadow: inset 0 -1px 0 var(--console-fold-bright), inset 0 1px 0 var(--console-fold-bright), 0 2px 3px rgba(20, 26, 34, .1) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+html.dark[data-skin="console"] .app-header {
+  background-image: var(--console-brush), linear-gradient(180deg, rgba(255, 255, 255, .03) 0%, rgba(255, 255, 255, 0) 100%) !important;
+}
+
+html[data-skin="console"] .wordmark {
+  font-family: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace !important;
+  font-size: 14px !important;
+  font-weight: 700 !important;
+  letter-spacing: .12em !important;
+  text-transform: uppercase !important;
+  color: var(--foreground) !important;
+}
+
+html[data-skin="console"] .wordmark > svg {
+  color: var(--console-orange) !important;
+}
+
+html[data-skin="console"] .app-header span[aria-label] {
+  font-family: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace !important;
+  font-size: 10px !important;
+  letter-spacing: .06em;
+  color: var(--muted-foreground) !important;
+}
+
+html[data-skin="console"] .app-header span[aria-hidden="true"] {
+  width: 2px !important;
+  background-color: var(--console-fold-dark) !important;
+  border-radius: 0 !important;
+  box-shadow: 1px 0 0 var(--console-fold-bright) !important;
+}
+
+html[data-skin="console"] .session-rail {
+  border-right: 1px solid var(--console-fold-dark) !important;
+  border-radius: 0 !important;
+  background-color: var(--console-panel) !important;
+  background-image: var(--console-brush) !important;
+  box-shadow: inset -1px 0 0 var(--console-fold-bright), 2px 0 4px rgba(20, 26, 34, .06) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+html[data-skin="console"] .session-rail p {
+  font-family: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace !important;
+  font-size: 10px !important;
+  letter-spacing: .1em;
+  text-transform: uppercase;
+  color: var(--console-silkscreen) !important;
+  text-shadow: 0 1px 0 var(--console-silkscreen-hi);
+}
+
+html[data-skin="console"] .session-rail > div > div:nth-child(2) > div:first-child {
+  height: 26px !important;
+  margin: 0 8px 5px;
+  padding-inline: 4px;
+  border-bottom: 1px solid var(--console-fold-dark);
+  box-shadow: 0 1px 0 var(--console-fold-bright);
+  font-family: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10px;
+  letter-spacing: .1em;
+  color: var(--console-silkscreen);
+}
+
+html[data-skin="console"] .session-rail > div > div:nth-child(2) > div:first-child span:last-child {
+  border: 1px solid var(--console-tag-border);
+  border-radius: 2px;
+  background-color: var(--console-tag-bg);
+  padding: 0 4px;
+  line-height: 14px;
+  color: var(--console-tag-text);
+  box-shadow: inset 0 1px 0 var(--console-fold-bright);
+}
+
+html[data-skin="console"] .session-rail .border-dashed {
+  border-style: dashed !important;
+  border-color: var(--console-key-border) !important;
+  border-radius: 3px !important;
+  background-color: rgba(255, 255, 255, .18) !important;
+  box-shadow: inset 0 1px 3px rgba(20, 28, 38, .08) !important;
+}
+
+/* 浏览器侧栏机架面板 */
+html[data-skin="console"] .browser-pane > aside,
+html[data-skin="console"] [data-browser-panel] {
+  border-left: 1px solid var(--console-fold-dark) !important;
+  background-color: var(--console-panel) !important;
+  background-image: var(--console-brush) !important;
+  box-shadow: inset 1px 0 0 var(--console-fold-bright) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+/* --------------------------------------------------------------------------
+ * 5. 会话行：机架通道条与选中卡槽模块
+ * ------------------------------------------------------------------------ */
+html[data-skin="console"] .conv-row {
+  border: 1px solid transparent !important;
+  border-radius: 3px !important;
+  background-image: none !important;
+  transition: background-color .12s ease, border-color .12s ease, box-shadow .12s ease !important;
+}
+
+html[data-skin="console"] .conv-row:hover:not(.conv-current) {
+  border-color: rgba(140, 148, 160, .5) !important;
+  background-color: rgba(255, 255, 255, .28) !important;
+  box-shadow: 0 1px 0 rgba(130, 140, 154, .35) !important;
+}
+
+html.dark[data-skin="console"] .conv-row:hover:not(.conv-current) {
+  background-color: rgba(255, 255, 255, .04) !important;
+  box-shadow: 0 1px 0 rgba(0, 0, 0, .3) !important;
+}
+
+html[data-skin="console"] .conv-row.conv-current {
+  border-color: var(--console-key-border) !important;
+  background-color: var(--console-key-solid) !important;
+  background-image: var(--console-key-face) !important;
+  box-shadow: inset 3px 0 0 var(--console-orange), inset 0 1px 0 var(--console-key-hi), 0 2px 0 var(--console-key-edge) !important;
+}
+
+html[data-skin="console"] .conv-row > button.flex-1 {
+  border-color: transparent !important;
+  border-radius: 3px !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  color: var(--foreground) !important;
+}
+
+html[data-skin="console"] .conv-row > button.flex-1:enabled:active {
+  transform: none !important;
+  background-color: rgba(20, 28, 38, .05) !important;
+}
+
+html[data-skin="console"] .conv-row-trash {
+  border: 1px solid var(--console-key-border) !important;
+  border-radius: 3px !important;
+  background-color: var(--console-key-solid) !important;
+  background-image: var(--console-key-face) !important;
+  box-shadow: 0 1px 0 var(--console-key-edge) !important;
+  color: var(--muted-foreground) !important;
+}
+
+html[data-skin="console"] .conv-row-trash:enabled:hover {
+  border-color: var(--console-danger-border) !important;
+  color: var(--console-danger-text) !important;
+}
+
+html[data-skin="console"] .conv-row-trash:enabled:active {
+  transform: none !important;
+  box-shadow: inset 0 1px 2px rgba(20, 28, 38, .24) !important;
+}
+
+/* 删除确认行里的两枚迷你实体键 */
+html[data-skin="console"] .conv-row > div button[data-slot="button"] {
+  border: 1px solid var(--console-key-border) !important;
+  border-radius: 3px !important;
+  background-color: var(--console-key-solid) !important;
+  background-image: var(--console-key-face) !important;
+  box-shadow: 0 1px 0 var(--console-key-edge) !important;
+  color: var(--foreground) !important;
+}
+
+html[data-skin="console"] .conv-row > div button[data-slot="button"].text-destructive {
+  color: var(--console-danger-text) !important;
+}
+
+html[data-skin="console"] .conv-row > div button[data-slot="button"]:enabled:active {
+  transform: translateY(1px) !important;
+  box-shadow: 0 0 0 var(--console-key-edge) !important;
+}
+
+html[data-skin="console"] .conv-row span[class*="4f9478"],
+html[data-skin="console"] .conv-row span[class*="c28b45"] {
+  width: 6px !important;
+  height: 6px !important;
+  border-radius: 50% !important;
+}
+
+html[data-skin="console"] .conv-row span[class*="4f9478"] {
+  background: var(--console-led-blue) !important;
+  box-shadow: 0 0 0 2px var(--console-bezel), 0 0 0 3px var(--console-bezel-rim), 0 0 6px var(--console-led-blue-glow) !important;
+  animation: console-led-breathe 1.8s ease-in-out infinite;
+}
+
+html[data-skin="console"] .conv-row span[class*="c28b45"] {
+  background: var(--console-led-amber) !important;
+  box-shadow: 0 0 0 2px var(--console-bezel), 0 0 0 3px var(--console-bezel-rim), 0 0 5px var(--console-led-amber-glow) !important;
+}
+
+/* 智能体选择列表：低型插槽按钮，选中项带蓝色卡槽标 */
+html[data-skin="console"] .agent-list button {
+  border: 1px solid rgba(140, 148, 160, .35) !important;
+  border-radius: 3px !important;
+  background-color: rgba(247, 248, 250, .42) !important;
+  background-image: none !important;
+  box-shadow: 0 1px 0 rgba(130, 138, 150, .3) !important;
+  color: var(--foreground) !important;
+}
+
+html.dark[data-skin="console"] .agent-list button {
+  background-color: rgba(255, 255, 255, .025) !important;
+  box-shadow: 0 1px 0 rgba(0, 0, 0, .25) !important;
+}
+
+html[data-skin="console"] .agent-list button:enabled:hover {
+  border-color: var(--console-key-border) !important;
+  background-color: var(--console-key-solid) !important;
+}
+
+html[data-skin="console"] .agent-list button[aria-pressed="true"] {
+  border-color: var(--console-key-border) !important;
+  background-color: var(--console-key-solid) !important;
+  background-image: var(--console-key-face) !important;
+  box-shadow: inset 3px 0 0 var(--primary), inset 0 1px 0 var(--console-key-hi), 0 2px 0 var(--console-key-edge) !important;
+  color: var(--foreground) !important;
+}
+
+html[data-skin="console"] .agent-list button[aria-pressed="true"] svg {
+  color: var(--primary) !important;
+}
+
+html[data-skin="console"] .agent-list button:enabled:active {
+  transform: translateY(1px) !important;
+}
+
+/* --------------------------------------------------------------------------
+ * 6. 实体键帽 3D 键程系统：底部实色侧壁 + 按下下沉 2px
+ *    :where() 承载排除项以保持低且可预测的特异性，具体变体在其后覆盖。
+ * ------------------------------------------------------------------------ */
+html[data-skin="console"] button[data-slot="button"]:not(:where([role="radio"], .iris-primary, [data-variant="destructive"], .flex-1, .conv-row button, .browser-tab button, .browser-tab-close, .process-segment button, .agent-list button, [data-slot="input-group"] button, div[role="group"][aria-label$="状态"] button)) {
+  border: 1px solid var(--console-key-border) !important;
+  border-radius: 4px !important;
+  background-color: var(--console-key-solid) !important;
+  background-image: var(--console-key-face) !important;
+  color: var(--console-key-text) !important;
+  box-shadow: inset 0 1px 0 var(--console-key-hi), 0 2px 0 var(--console-key-edge), 0 3px 4px rgba(0, 0, 0, .13) !important;
+  transform: none;
+  transition: transform .08s ease-out, box-shadow .08s ease-out, border-color .12s ease, background-color .12s ease !important;
+}
+
+html[data-skin="console"] button[data-slot="button"]:not(:where([role="radio"], .iris-primary, [data-variant="destructive"], .flex-1, .conv-row button, .browser-tab button, .browser-tab-close, .process-segment button, .agent-list button, [data-slot="input-group"] button, div[role="group"][aria-label$="状态"] button)):enabled:hover {
+  border-color: var(--console-key-border-hover) !important;
+  background-color: var(--console-key-solid) !important;
+  background-image: var(--console-key-hover) !important;
+  color: var(--console-key-text) !important;
+  box-shadow: inset 0 1px 0 var(--console-key-hi), 0 2px 0 var(--console-key-edge), 0 4px 6px rgba(0, 0, 0, .15) !important;
+}
+
+html[data-skin="console"] button[data-slot="button"]:not(:where([role="radio"], .iris-primary, [data-variant="destructive"], .flex-1, .conv-row button, .browser-tab button, .browser-tab-close, .process-segment button, .agent-list button, [data-slot="input-group"] button, div[role="group"][aria-label$="状态"] button)):enabled:active {
+  transform: translateY(2px) !important;
+  background-image: var(--console-key-active) !important;
+  box-shadow: 0 0 0 var(--console-key-edge), inset 0 1px 2px rgba(0, 0, 0, .14) !important;
+}
+
+html[data-skin="console"] button[data-slot="button"]:not(:where([role="radio"], .iris-primary, [data-variant="destructive"], .flex-1, .conv-row button, .browser-tab button, .browser-tab-close, .process-segment button, .agent-list button, [data-slot="input-group"] button, div[role="group"][aria-label$="状态"] button)):disabled {
+  transform: none !important;
+  box-shadow: 0 1px 0 var(--console-key-edge) !important;
+}
+
+html[data-skin="console"] button[data-slot="button"]:focus-visible {
+  outline: 2px solid var(--console-focus) !important;
+  outline-offset: 2px !important;
+}
+
+/* 图标按钮内的图形保持硬朗墨色 */
+html[data-skin="console"] .app-header button[data-size="icon-sm"] svg {
+  color: inherit;
+}
+
+/* 顶栏自锁式开关：激活或菜单展开时呈现「被按下并卡住」的内凹态 + 橙色锁定位 */
+html[data-skin="console"] .app-header button.top-icon-active,
+html[data-skin="console"] .app-header button.top-icon-active:hover,
+html[data-skin="console"] .app-header button[data-state="open"],
+html[data-skin="console"] .app-header button[data-state="open"]:hover {
+  border-color: var(--console-key-border) !important;
+  background-color: var(--console-panel-deep) !important;
+  background-image: var(--console-key-active) !important;
+  box-shadow: inset 0 2px 3px rgba(20, 28, 38, .22), inset 0 -2px 0 var(--console-orange), 0 1px 0 var(--console-key-edge) !important;
+  color: var(--foreground) !important;
+}
+
+html[data-skin="console"] .app-header button.top-icon-active:enabled:active {
+  transform: translateY(1px) !important;
+  box-shadow: inset 0 2px 4px rgba(20, 28, 38, .26), inset 0 -2px 0 var(--console-orange), 0 0 0 var(--console-key-edge) !important;
+}
+
+/* 关闭窗口键悬停：红色警示键帽 */
+html[data-skin="console"] .app-header button[aria-label="关闭"]:enabled:hover {
+  border-color: var(--console-stop-edge) !important;
+  background-image: var(--console-stop-face) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .3), 0 2px 0 var(--console-stop-edge) !important;
+  color: #ffffff !important;
+}
+
+/* 带危险文字的普通幽灵键仍保留红字 */
+html[data-skin="console"] button[data-slot="button"].text-destructive,
+html[data-skin="console"] button[data-slot="button"].text-destructive:enabled:hover {
+  color: var(--console-danger-text) !important;
+}
+
+/* 建议胶囊：独立写全键帽参数，悬停图标染工业橙 */
+html[data-skin="console"] .suggestions button {
+  border: 1px solid var(--console-key-border) !important;
+  border-radius: 4px !important;
+  background-color: var(--console-key-solid) !important;
+  background-image: var(--console-key-face) !important;
+  box-shadow: inset 0 1px 0 var(--console-key-hi), 0 2px 0 var(--console-key-edge), 0 3px 5px rgba(0, 0, 0, .13) !important;
+  color: var(--console-key-text) !important;
+  font-weight: 500 !important;
+}
+
+html[data-skin="console"] .suggestions button svg {
+  color: var(--primary) !important;
+  transition: color .12s ease;
+}
+
+html[data-skin="console"] .suggestions button:enabled:hover {
+  border-color: var(--console-key-border-hover) !important;
+  background-color: var(--console-key-solid) !important;
+  background-image: var(--console-key-hover) !important;
+  box-shadow: inset 0 1px 0 var(--console-key-hi), 0 2px 0 var(--console-key-edge), 0 4px 7px rgba(0, 0, 0, .15) !important;
+  color: var(--foreground) !important;
+}
+
+html[data-skin="console"] .suggestions button:enabled:hover svg {
+  color: var(--console-orange) !important;
+}
+
+html[data-skin="console"] .suggestions button:enabled:active {
+  transform: translateY(2px) !important;
+  background-image: var(--console-key-active) !important;
+  box-shadow: 0 0 0 var(--console-key-edge), inset 0 1px 2px rgba(0, 0, 0, .14) !important;
+}
+
+/* 安全蓝主键帽（新建会话、允许执行等主要动作），底部 2px 深蓝侧壁 */
+html[data-skin="console"] button.iris-primary {
+  border: 1px solid var(--console-primary-border) !important;
+  border-radius: 4px !important;
+  background-color: #2f5f8f !important;
+  background-image: var(--console-primary-face) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .32), 0 2px 0 var(--console-primary-edge), 0 4px 7px rgba(20, 40, 65, .2) !important;
+  color: #ffffff !important;
+}
+
+html[data-skin="console"] button.iris-primary svg {
+  color: #ffffff !important;
+}
+
+html[data-skin="console"] button.iris-primary:enabled:hover {
+  border-color: var(--console-primary-border) !important;
+  background-color: #356fa4 !important;
+  background-image: var(--console-primary-hover) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .38), 0 2px 0 var(--console-primary-edge), 0 4px 8px rgba(20, 40, 65, .24) !important;
+  color: #ffffff !important;
+}
+
+html[data-skin="console"] button.iris-primary:enabled:active {
+  transform: translateY(2px) !important;
+  background-image: var(--console-primary-face) !important;
+  box-shadow: 0 0 0 var(--console-primary-edge), inset 0 2px 3px rgba(0, 0, 0, .28) !important;
+}
+
+html[data-skin="console"] button.iris-primary:disabled {
+  transform: none !important;
+  box-shadow: 0 1px 0 var(--console-primary-edge) !important;
+}
+
+/* 危险按钮键帽：浅红键面 + 深红侧壁 + 红字 */
+html[data-skin="console"] button[data-variant="destructive"] {
+  border: 1px solid var(--console-danger-border) !important;
+  border-radius: 4px !important;
+  background-color: var(--console-key-solid) !important;
+  background-image: var(--console-danger-face) !important;
+  box-shadow: inset 0 1px 0 var(--console-key-hi), 0 2px 0 var(--console-danger-edge), 0 3px 5px rgba(0, 0, 0, .12) !important;
+  color: var(--console-danger-text) !important;
+}
+
+html[data-skin="console"] button[data-variant="destructive"] svg {
+  color: var(--console-danger-text) !important;
+}
+
+html[data-skin="console"] button[data-variant="destructive"]:enabled:hover {
+  background-image: var(--console-danger-hover) !important;
+  box-shadow: inset 0 1px 0 var(--console-key-hi), 0 2px 0 var(--console-danger-edge), 0 4px 7px rgba(0, 0, 0, .16) !important;
+  color: var(--console-danger-text) !important;
+}
+
+html[data-skin="console"] button[data-variant="destructive"]:enabled:active {
+  transform: translateY(2px) !important;
+  box-shadow: 0 0 0 var(--console-danger-edge), inset 0 2px 3px rgba(120, 20, 16, .16) !important;
+}
+
+/* 发送主执行键：工业橙实心加宽键块 + 3px 深侧壁 + 白字，active 下沉 3px */
+html[data-skin="console"] .composer-shell [data-slot="input-group"] button[type="submit"],
+html[data-skin="console"] .composer-shell [data-slot="input-group"] button[aria-label="发送消息"] {
+  width: 34px !important;
+  min-width: 34px !important;
+  height: 26px !important;
+  padding: 0 !important;
+  border: 1px solid var(--console-orange-border) !important;
+  border-radius: 4px !important;
+  background-color: var(--console-orange) !important;
+  background-image: var(--console-orange-face) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .38), 0 3px 0 var(--console-orange-edge), 0 5px 8px rgba(80, 32, 8, .24) !important;
+  color: #ffffff !important;
+}
+
+html[data-skin="console"] .composer-shell [data-slot="input-group"] button[type="submit"] svg,
+html[data-skin="console"] .composer-shell [data-slot="input-group"] button[aria-label="发送消息"] svg {
+  color: #ffffff !important;
+  stroke-width: 2.2px;
+}
+
+html[data-skin="console"] .composer-shell [data-slot="input-group"] button[type="submit"]:enabled:hover,
+html[data-skin="console"] .composer-shell [data-slot="input-group"] button[aria-label="发送消息"]:enabled:hover {
+  background-image: var(--console-orange-hover) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .45), 0 3px 0 var(--console-orange-edge), 0 6px 10px rgba(80, 32, 8, .28) !important;
+  color: #ffffff !important;
+}
+
+html[data-skin="console"] .composer-shell [data-slot="input-group"] button[type="submit"]:enabled:active,
+html[data-skin="console"] .composer-shell [data-slot="input-group"] button[aria-label="发送消息"]:enabled:active {
+  transform: translateY(3px) !important;
+  background-image: var(--console-orange-face) !important;
+  box-shadow: 0 0 0 var(--console-orange-edge), inset 0 2px 4px rgba(0, 0, 0, .3) !important;
+}
+
+/* 停止回复键：与发送键同规格的红色急停主键帽 */
+html[data-skin="console"] .composer-shell [data-slot="input-group"] button[aria-label="停止回复"],
+html[data-skin="console"] .composer-shell [data-slot="input-group"] button[data-variant="destructive"] {
+  width: 34px !important;
+  min-width: 34px !important;
+  height: 26px !important;
+  padding: 0 !important;
+  border: 1px solid var(--console-stop-edge) !important;
+  border-radius: 4px !important;
+  background-color: #c4322d !important;
+  background-image: var(--console-stop-face) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .32), 0 3px 0 var(--console-stop-edge), 0 5px 8px rgba(60, 10, 8, .24) !important;
+  color: #ffffff !important;
+}
+
+html[data-skin="console"] .composer-shell [data-slot="input-group"] button[aria-label="停止回复"] svg,
+html[data-skin="console"] .composer-shell [data-slot="input-group"] button[data-variant="destructive"] svg {
+  color: #ffffff !important;
+}
+
+html[data-skin="console"] .composer-shell [data-slot="input-group"] button[aria-label="停止回复"]:enabled:hover,
+html[data-skin="console"] .composer-shell [data-slot="input-group"] button[data-variant="destructive"]:enabled:hover {
+  background-image: var(--console-stop-hover) !important;
+  color: #ffffff !important;
+}
+
+html[data-skin="console"] .composer-shell [data-slot="input-group"] button[aria-label="停止回复"]:enabled:active,
+html[data-skin="console"] .composer-shell [data-slot="input-group"] button[data-variant="destructive"]:enabled:active {
+  transform: translateY(3px) !important;
+  box-shadow: 0 0 0 var(--console-stop-edge), inset 0 2px 4px rgba(0, 0, 0, .3) !important;
+}
+
+/* 输入框底部控制条里的模型选择小键 */
+html[data-skin="console"] .composer-shell [data-slot="input-group"] [data-variant="ghost"] {
+  border: 1px solid var(--console-key-border) !important;
+  border-radius: 3px !important;
+  background-color: var(--console-key-solid) !important;
+  background-image: var(--console-key-face) !important;
+  box-shadow: 0 1px 0 var(--console-key-edge) !important;
+  color: var(--foreground) !important;
+  font-family: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace !important;
+  max-width: 210px;
+}
+
+html[data-skin="console"] .composer-shell [data-slot="input-group"] [data-variant="ghost"]:enabled:hover {
+  border-color: var(--console-key-border-hover) !important;
+  background-image: var(--console-key-hover) !important;
+}
+
+html[data-skin="console"] .composer-shell [data-slot="input-group"] [data-variant="ghost"]:enabled:active {
+  transform: translateY(1px) !important;
+  box-shadow: 0 0 0 var(--console-key-edge) !important;
+}
+
+/* 下拉选择触发器也是实体键帽 */
+html[data-skin="console"] [data-slot="select-trigger"] {
+  border: 1px solid var(--console-key-border) !important;
+  border-radius: 4px !important;
+  background-color: var(--console-key-solid) !important;
+  background-image: var(--console-key-face) !important;
+  box-shadow: inset 0 1px 0 var(--console-key-hi), 0 2px 0 var(--console-key-edge) !important;
+  color: var(--foreground) !important;
+}
+
+html[data-skin="console"] [data-slot="select-trigger"]:enabled:hover {
+  border-color: var(--console-key-border-hover) !important;
+  background-image: var(--console-key-hover) !important;
+}
+
+html[data-skin="console"] [data-slot="select-trigger"]:enabled:active,
+html[data-skin="console"] [data-slot="select-trigger"][data-state="open"] {
+  transform: translateY(2px) !important;
+  background-image: var(--console-key-active) !important;
+  box-shadow: 0 0 0 var(--console-key-edge), inset 0 1px 2px rgba(0, 0, 0, .14) !important;
+}
+
+/* 弹窗右上角关闭键 */
+html[data-skin="console"] [data-slot="dialog-close"] {
+  border: 1px solid var(--console-key-border) !important;
+  border-radius: 4px !important;
+  background-color: var(--console-key-solid) !important;
+  background-image: var(--console-key-face) !important;
+  box-shadow: inset 0 1px 0 var(--console-key-hi), 0 2px 0 var(--console-key-edge) !important;
+  color: var(--foreground) !important;
+}
+
+html[data-skin="console"] [data-slot="dialog-close"]:enabled:active {
+  transform: translateY(2px) !important;
+  box-shadow: 0 0 0 var(--console-key-edge) !important;
+}
+
+/* 过程摘要折叠钮：保持文字流干净的薄铭牌拨片，不做外凸键墙 */
+html[data-skin="console"] .process-segment > button {
+  border-color: transparent !important;
+  border-radius: 3px !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  color: var(--muted-foreground) !important;
+  transform: none !important;
+}
+
+html[data-skin="console"] .process-segment > button:enabled:hover {
+  background-color: rgba(127, 138, 152, .1) !important;
+  color: var(--foreground) !important;
+}
+
+html[data-skin="console"] .process-segment > button:enabled:active {
+  background-color: rgba(127, 138, 152, .16) !important;
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, .08) !important;
+}
+
+/* 策略 DIP 拨码排：内凹槽 + 凸起拨块 */
+html[data-skin="console"] div[role="group"][aria-label$="状态"] {
+  border: 1px solid var(--console-key-border) !important;
+  border-radius: 4px !important;
+  background-color: var(--console-seg-track) !important;
+  box-shadow: inset 0 2px 3px rgba(20, 28, 38, .2), 0 1px 0 var(--console-fold-bright) !important;
+  padding: 2px !important;
+  gap: 2px !important;
+}
+
+html[data-skin="console"] div[role="group"][aria-label$="状态"] button {
+  border: 1px solid transparent !important;
+  border-radius: 3px !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  color: var(--console-seg-text) !important;
+  transform: none !important;
+}
+
+html[data-skin="console"] div[role="group"][aria-label$="状态"] button[aria-pressed="true"] {
+  border-color: var(--console-key-border) !important;
+  background-color: var(--console-key-solid) !important;
+  background-image: var(--console-key-face) !important;
+  box-shadow: 0 2px 0 var(--console-key-edge), inset 0 1px 0 var(--console-key-hi) !important;
+  color: var(--console-key-text) !important;
+  font-weight: 600 !important;
+}
+
+/* --------------------------------------------------------------------------
+ * 7. 拨动开关槽分段器：内凹金属槽 + 凸起拨块 + 中心防滑竖纹
+ * ------------------------------------------------------------------------ */
+html[data-skin="console"] .iris-segments {
+  gap: 3px;
+  padding: 3px !important;
+  border: 1px solid var(--console-key-border) !important;
+  border-radius: 4px !important;
+  background-color: var(--console-seg-track) !important;
+  background-image: none !important;
+  box-shadow: inset 0 2px 4px rgba(20, 28, 38, .24), inset 0 0 0 1px rgba(20, 28, 38, .1), 0 1px 0 var(--console-fold-bright) !important;
+}
+
+html[data-skin="console"] .iris-segments button {
+  position: relative !important;
+  height: 24px !important;
+  border: 1px solid transparent !important;
+  border-radius: 3px !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  color: var(--console-seg-text) !important;
+  transform: none !important;
+  transition: background-color .12s ease, box-shadow .1s ease, color .12s ease, transform .08s ease !important;
+}
+
+html[data-skin="console"] .iris-segments button:enabled:hover {
+  background-color: rgba(255, 255, 255, .22) !important;
+  color: var(--foreground) !important;
+}
+
+html.dark[data-skin="console"] .iris-segments button:enabled:hover {
+  background-color: rgba(255, 255, 255, .05) !important;
+}
+
+html[data-skin="console"] .iris-segments button[aria-checked="true"],
+html[data-skin="console"] .iris-segments button[aria-pressed="true"] {
+  border-color: var(--console-key-border) !important;
+  background-color: var(--console-key-solid) !important;
+  background-image: var(--console-key-face) !important;
+  box-shadow: 0 2px 0 var(--console-key-edge), 0 3px 4px rgba(0, 0, 0, .2), inset 0 1px 0 var(--console-key-hi) !important;
+  color: var(--foreground) !important;
+  font-weight: 600 !important;
+}
+
+html[data-skin="console"] .iris-segments button[aria-checked="true"]::after,
+html[data-skin="console"] .iris-segments button[aria-pressed="true"]::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  bottom: 1px;
+  width: 24px;
+  height: 2px;
+  transform: translateX(-50%);
+  border-radius: 1px;
+  background: repeating-linear-gradient(90deg, transparent 0 2px, var(--console-grip) 2px 3px);
+  pointer-events: none;
+}
+
+html[data-skin="console"] .iris-segments button:enabled:active {
+  transform: translateY(1px) !important;
+}
+
+html[data-skin="console"] .iris-segments button:focus-visible {
+  outline: 2px solid var(--console-focus) !important;
+  outline-offset: 1px !important;
+}
+
+/* 表单拨动开关：内嵌滑槽 + 金属拨片（用 inset 阴影画边框，不改轨道内宽与滑块行程） */
+html[data-skin="console"] [data-slot="switch"] {
+  border: 0 !important;
+  border-radius: 3px !important;
+  background-color: var(--console-switch-track) !important;
+  background-image: none !important;
+  box-shadow: inset 0 0 0 1px var(--console-switch-border), inset 0 2px 3px rgba(0, 0, 0, .26), 0 1px 0 var(--console-fold-bright) !important;
+}
+
+html[data-skin="console"] [data-slot="switch"][data-state="checked"] {
+  background-color: var(--primary) !important;
+  box-shadow: inset 0 0 0 1px var(--console-primary-border), inset 0 2px 3px rgba(0, 0, 0, .3), 0 1px 0 var(--console-fold-bright) !important;
+}
+
+html[data-skin="console"] [data-slot="switch-thumb"] {
+  border: 1px solid var(--console-key-border) !important;
+  border-radius: 2px !important;
+  background-color: var(--console-key-solid) !important;
+  background-image: linear-gradient(90deg, transparent 0 3px, var(--console-grip) 3px 4px, transparent 4px 6px, var(--console-grip) 6px 7px, transparent 7px 10px) !important;
+  box-shadow: 0 1px 0 rgba(0, 0, 0, .28), 0 2px 3px rgba(0, 0, 0, .22) !important;
+}
+
+/* --------------------------------------------------------------------------
+ * 8. 嵌入式工具机架模块：硬外框 + 冲压槽头 + 螺丝 + LCD 计时窗 + LED 状态灯
+ *    DOM 确认：.term-status 首个子节点是状态 SVG 图标而非圆点 DOM，
+ *    为避免「圆点 + 图标」双重指示，隐藏该 SVG，由单颗 LED 灯珠伪元素替代。
+ * ------------------------------------------------------------------------ */
+html[data-skin="console"] .term-tool-card {
+  border: 1px solid var(--console-module-border) !important;
+  border-radius: 4px !important;
+  background-color: var(--console-module-bg) !important;
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, .35) 0%, rgba(255, 255, 255, 0) 36px) !important;
+  box-shadow: inset 0 1px 0 var(--console-fold-bright), 0 2px 0 var(--console-module-edge), 0 4px 8px rgba(20, 26, 34, .08) !important;
+  transition: border-color .15s ease, box-shadow .15s ease !important;
+}
+
+html.dark[data-skin="console"] .term-tool-card {
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, .03) 0%, rgba(255, 255, 255, 0) 36px) !important;
+}
+
+html[data-skin="console"] .term-tool-card > div {
+  border-radius: 3px !important;
+}
+
+html[data-skin="console"] .term-head {
+  border-bottom: 1px solid var(--console-fold-dark) !important;
+  border-radius: 0 !important;
+  background-color: var(--console-module-head-bg) !important;
+  background-image: var(--console-brush) !important;
+  box-shadow: inset 0 -1px 0 var(--console-fold-bright) !important;
+  color: var(--foreground) !important;
+}
+
+html[data-skin="console"] .term-head:hover {
+  background-color: var(--console-module-head-hover) !important;
+}
+
+html[data-skin="console"] .term-head:active {
+  box-shadow: inset 0 2px 3px rgba(20, 28, 38, .12) !important;
+}
+
+html[data-skin="console"] .term-head:focus-visible {
+  outline: 2px solid var(--console-focus) !important;
+  outline-offset: -2px !important;
+}
+
+/* 流内十字螺丝：位于命令提示符左侧，不覆盖任何文字或按钮 */
+html[data-skin="console"] .term-head::before {
+  content: "";
+  flex: 0 0 7px;
+  width: 7px;
+  height: 7px;
+  margin-left: -4px;
+  border-radius: 50%;
+  background-image: linear-gradient(0deg, transparent 42%, var(--console-grip) 42% 58%, transparent 58%), linear-gradient(90deg, transparent 42%, var(--console-grip) 42% 58%, transparent 58%), radial-gradient(circle at 35% 30%, var(--console-key-solid) 0%, var(--console-module-border) 100%);
+  box-shadow: inset 0 1px 1px rgba(0, 0, 0, .38), 0 1px 0 var(--console-fold-bright);
+  pointer-events: none;
+}
+
+/* 紧凑卡片保留原有折行对齐几何，不插入螺丝 */
+html[data-skin="console"] .term-tool-card[data-compact="true"] .term-head::before {
+  content: none;
+}
+
+html[data-skin="console"] .term-prompt {
+  color: var(--primary) !important;
+}
+
+html[data-skin="console"] .tool-tag {
+  border: 1px solid var(--console-tag-border);
+  border-radius: 2px;
+  background-color: var(--console-tag-bg);
+  padding: 1px 5px;
+  box-shadow: inset 0 1px 0 var(--console-fold-bright);
+  font-family: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace !important;
+  font-size: 10px;
+  line-height: 14px;
+  color: var(--console-tag-text) !important;
+}
+
+html[data-skin="console"] .term-body {
+  color: var(--foreground) !important;
+}
+
+html[data-skin="console"] .term-body pre,
+html[data-skin="console"] .tool-extra-input pre {
+  border: 1px solid var(--console-groove-border) !important;
+  border-radius: 3px !important;
+  background-color: var(--console-groove-bg) !important;
+  background-image: none !important;
+  box-shadow: var(--console-well-shadow) !important;
+  color: var(--foreground) !important;
+}
+
+html[data-skin="console"] .term-body > div[title],
+html[data-skin="console"] .tool-input-pad {
+  font-family: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace !important;
+}
+
+/* 参数展开区分隔线改为冲压折边 */
+html[data-skin="console"] .term-tool-card .smooth-disclosure-inner > .border-t {
+  border-top: 1px solid var(--console-fold-dark) !important;
+  box-shadow: inset 0 1px 0 var(--console-fold-bright);
+}
+
+/* 待审批操作舱：浅琥珀色警示凹槽 */
+html[data-skin="console"] .term-tool-card [class*="border-amber-500"] {
+  border-top: 1px solid var(--console-module-border) !important;
+  background-color: var(--console-approval-bg) !important;
+  background-image: none !important;
+  box-shadow: inset 0 2px 4px rgba(20, 28, 38, .08) !important;
+}
+
+/* LCD 计时窗：内凹液晶屏配等宽数字 */
+html[data-skin="console"] .term-dur {
+  border: 1px solid var(--console-lcd-border);
+  border-radius: 2px;
+  background-color: var(--console-lcd-bg);
+  padding: 0 5px;
+  line-height: 16px;
+  box-shadow: inset 0 1px 2px rgba(20, 28, 38, .2), 0 1px 0 var(--console-fold-bright);
+  font-family: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace !important;
+  font-size: 10px !important;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: .06em;
+  color: var(--console-lcd-fg) !important;
+}
+
+/* 工具状态 LED：文字前单颗灯珠 + 2px 金属灯座环 + 1px 倒角亮边 */
+html[data-skin="console"] .term-status {
+  gap: 6px !important;
+  font-family: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace !important;
+  font-size: 11px !important;
+  letter-spacing: .02em;
+  color: var(--muted-foreground) !important;
+}
+
+html[data-skin="console"] .term-status > svg {
+  display: none !important;
+}
+
+html[data-skin="console"] .term-status::before {
+  content: "";
+  display: inline-block;
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--console-led-off);
+  box-shadow: 0 0 0 2px var(--console-bezel), 0 0 0 3px var(--console-bezel-rim), inset 0 1px 1px rgba(0, 0, 0, .35) !important;
+  pointer-events: none;
+}
+
+html[data-skin="console"] .term-status.done {
+  color: var(--console-led-text-done) !important;
+}
+
+html[data-skin="console"] .term-status.done::before {
+  background: var(--console-led-green);
+  box-shadow: 0 0 0 2px var(--console-bezel), 0 0 0 3px var(--console-bezel-rim), 0 0 7px var(--console-led-green-glow), inset 0 0 2px rgba(255, 255, 255, .65) !important;
+}
+
+html[data-skin="console"] .term-status.running {
+  color: var(--console-led-text-run) !important;
+}
+
+html[data-skin="console"] .term-status.running::before {
+  background: var(--console-led-blue);
+  box-shadow: 0 0 0 2px var(--console-bezel), 0 0 0 3px var(--console-bezel-rim), 0 0 8px var(--console-led-blue-glow) !important;
+  animation: console-led-breathe 1.8s ease-in-out infinite;
+}
+
+html[data-skin="console"] .term-status.text-destructive {
+  color: var(--console-led-text-error) !important;
+}
+
+html[data-skin="console"] .term-status.text-destructive::before {
+  background: var(--console-led-red);
+  box-shadow: 0 0 0 2px var(--console-bezel), 0 0 0 3px var(--console-bezel-rim), 0 0 7px var(--console-led-red-glow), inset 0 0 2px rgba(255, 255, 255, .5) !important;
+}
+
+html[data-skin="console"] .term-status.text-amber-700 {
+  color: var(--console-amber-text) !important;
+}
+
+html[data-skin="console"] .term-status.text-amber-700::before {
+  background: var(--console-led-amber);
+  box-shadow: 0 0 0 2px var(--console-bezel), 0 0 0 3px var(--console-bezel-rim), 0 0 7px var(--console-led-amber-glow), inset 0 0 2px rgba(255, 255, 255, .55) !important;
+}
+
+/* 运行中的工具卡外框：琥珀色卡槽锁定边，替换原本的柔和蓝光圈 */
+html[data-skin="console"] .term-tool-card[data-focus-active="true"] {
+  border-color: #c9821b !important;
+  box-shadow: inset 0 1px 0 var(--console-fold-bright), inset 0 0 0 1px rgba(230, 152, 24, .22), 0 2px 0 rgba(160, 105, 20, .5), 0 0 0 2px rgba(230, 152, 24, .14) !important;
+}
+
+html.dark[data-skin="console"] .term-tool-card[data-focus-active="true"] {
+  border-color: #ffb020 !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .1), 0 2px 0 #0d0f12, 0 0 0 2px rgba(255, 176, 32, .18) !important;
+}
+
+/* --------------------------------------------------------------------------
+ * 9. 顶栏电源 / 链路状态 LED 灯座
+ *    就绪绿常亮、推流青蓝呼吸、未配置琥珀、故障红、连接中暗灰
+ * ------------------------------------------------------------------------ */
+html[data-skin="console"] .status-light {
+  width: 7px !important;
+  height: 7px !important;
+  border-radius: 50% !important;
+  background: var(--console-led-off) !important;
+  box-shadow: 0 0 0 2px var(--console-bezel), 0 0 0 3px var(--console-bezel-rim) !important;
+}
+
+html[data-skin="console"] .status-light[class*="4f9478"] {
+  background: var(--console-led-green) !important;
+  box-shadow: 0 0 0 2px var(--console-bezel), 0 0 0 3px var(--console-bezel-rim), 0 0 7px var(--console-led-green-glow) !important;
+}
+
+html[data-skin="console"] .status-light[class*="bg-primary"] {
+  background: var(--console-led-blue) !important;
+  box-shadow: 0 0 0 2px var(--console-bezel), 0 0 0 3px var(--console-bezel-rim), 0 0 8px var(--console-led-blue-glow) !important;
+  animation: console-led-breathe 1.8s ease-in-out infinite;
+}
+
+html[data-skin="console"] .status-light[class*="c28b45"] {
+  background: var(--console-led-amber) !important;
+  box-shadow: 0 0 0 2px var(--console-bezel), 0 0 0 3px var(--console-bezel-rim), 0 0 7px var(--console-led-amber-glow) !important;
+}
+
+html[data-skin="console"] .status-light[class*="bg-destructive"] {
+  background: var(--console-led-red) !important;
+  box-shadow: 0 0 0 2px var(--console-bezel), 0 0 0 3px var(--console-bezel-rim), 0 0 7px var(--console-led-red-glow) !important;
+}
+
+html[data-skin="console"] .app-header button span[class*="c28b45"] {
+  width: 6px !important;
+  height: 6px !important;
+  border-radius: 50% !important;
+  background: var(--console-led-amber) !important;
+  box-shadow: 0 0 0 2px var(--console-bezel), 0 0 0 3px var(--console-bezel-rim), 0 0 6px var(--console-led-amber-glow) !important;
+}
+
+/* 慢速呼吸只改变灯珠光晕强度，金属灯座环保持不变；
+   不加 !important 以保证 index.css 的 prefers-reduced-motion 规则正常生效。 */
+@keyframes console-led-breathe {
+  0%, 100% {
+    box-shadow: 0 0 0 2px var(--console-bezel), 0 0 0 3px var(--console-bezel-rim), 0 0 2px rgba(76, 195, 255, .2);
+  }
+  50% {
+    box-shadow: 0 0 0 2px var(--console-bezel), 0 0 0 3px var(--console-bezel-rim), 0 0 9px rgba(76, 195, 255, .9);
+  }
+}
+
+/* --------------------------------------------------------------------------
+ * 10. 工业铭牌凹槽输入区与丝印铭牌字
+ * ------------------------------------------------------------------------ */
+html[data-skin="console"] .composer-shell {
+  border-top: 1px solid var(--console-fold-dark) !important;
+  background-color: var(--console-panel) !important;
+  background-image: var(--console-brush) !important;
+  box-shadow: inset 0 1px 0 var(--console-fold-bright), 0 -2px 5px rgba(20, 26, 34, .06) !important;
+}
+
+html[data-skin="console"] .composer-shell[data-empty="true"] {
+  border-top-color: transparent !important;
+  background-color: var(--console-panel) !important;
+  background-image: var(--console-brush) !important;
+  box-shadow: none !important;
+}
+
+html[data-skin="console"] .composer-shell [data-slot="input-group"] {
+  border: 1px solid var(--console-groove-border) !important;
+  border-radius: 4px !important;
+  background-color: var(--console-groove-bg) !important;
+  background-image: none !important;
+  box-shadow: var(--console-groove-shadow) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  transition: border-color .14s ease, box-shadow .14s ease !important;
+}
+
+html[data-skin="console"] .composer-shell [data-slot="input-group"]:focus-within,
+html[data-skin="console"] .composer-shell [data-slot="input-group"]:has([data-slot="input-group-control"]:focus-visible) {
+  border-color: var(--console-focus) !important;
+  box-shadow: inset 0 2px 4px rgba(20, 28, 38, .1), inset 0 0 0 1px var(--console-focus), 0 0 0 2px var(--console-focus-ring), 0 1px 0 var(--console-fold-bright) !important;
+}
+
+html[data-skin="console"] .composer-shell textarea {
+  border: 0 !important;
+  border-radius: 0 !important;
+  background-color: transparent !important;
+  background-image: none !important;
+  box-shadow: none !important;
+  outline: none !important;
+  color: var(--foreground) !important;
+  caret-color: var(--console-orange) !important;
+}
+
+html[data-skin="console"] .composer-shell textarea::placeholder {
+  color: var(--muted-foreground) !important;
+  opacity: .82;
+}
+
+html[data-skin="console"] .composer-shell [data-slot="input-group"] [data-slot="input-group-addon"] {
+  padding-top: 4px !important;
+  border-top: 1px solid var(--console-fold-dark) !important;
+  border-radius: 0 !important;
+  background-color: var(--console-strip-bg) !important;
+  box-shadow: inset 0 1px 0 var(--console-fold-bright) !important;
+}
+
+html[data-skin="console"] .composer-hint {
+  font-family: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace !important;
+  font-size: 10px !important;
+  font-weight: 500;
+  letter-spacing: .1em;
+  text-transform: uppercase;
+  color: var(--console-silkscreen) !important;
+  text-shadow: 0 1px 0 var(--console-silkscreen-hi);
+  user-select: none;
+}
+
+/* 欢迎态：带两颗十字螺丝的设备铭牌 */
+html[data-skin="console"] .welcome {
+  position: relative !important;
+  width: fit-content !important;
+  margin-inline: auto !important;
+  padding: 16px 40px 14px !important;
+  border: 1px solid var(--console-module-border) !important;
+  border-radius: 4px !important;
+  background-color: var(--console-panel-raised) !important;
+  background-image: var(--console-brush) !important;
+  box-shadow: inset 0 1px 0 var(--console-fold-bright), 0 3px 0 var(--console-module-edge), 0 10px 20px rgba(20, 26, 34, .1) !important;
+}
+
+html[data-skin="console"] .welcome::before,
+html[data-skin="console"] .welcome::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  width: 8px;
+  height: 8px;
+  margin-top: -4px;
+  border-radius: 50%;
+  background-image: linear-gradient(0deg, transparent 42%, var(--console-grip) 42% 58%, transparent 58%), linear-gradient(90deg, transparent 42%, var(--console-grip) 42% 58%, transparent 58%), radial-gradient(circle at 35% 30%, var(--console-key-solid) 0%, var(--console-module-border) 100%);
+  box-shadow: inset 0 1px 1px rgba(0, 0, 0, .4), 0 1px 0 var(--console-fold-bright);
+  pointer-events: none;
+}
+
+html[data-skin="console"] .welcome::before {
+  left: 11px;
+}
+
+html[data-skin="console"] .welcome::after {
+  right: 11px;
+}
+
+html[data-skin="console"] .welcome svg {
+  color: var(--console-orange) !important;
+}
+
+html[data-skin="console"] .welcome h1 {
+  margin-top: 10px;
+  font-weight: 650 !important;
+  letter-spacing: .06em !important;
+  color: var(--foreground) !important;
+}
+
+/* --------------------------------------------------------------------------
+ * 11. 浮层 portal 机箱弹板：硬边、深侧壁投影、4px 小圆角、去模糊与半透明
+ * ------------------------------------------------------------------------ */
+html[data-skin="console"] [data-slot="dialog-content"],
+html[data-skin="console"] [data-slot="popover-content"],
+html[data-skin="console"] [data-slot="dropdown-menu-content"],
+html[data-skin="console"] [data-slot="select-content"],
+html[data-skin="console"] [data-slot="hover-card-content"] {
+  border: 1px solid var(--console-popup-border) !important;
+  border-radius: 4px !important;
+  background-color: var(--console-popup-bg) !important;
+  background-image: var(--console-brush) !important;
+  box-shadow: inset 0 1px 0 var(--console-fold-bright), 0 4px 0 var(--console-popup-edge), 0 18px 36px -10px rgba(10, 14, 20, .38) !important;
+  color: var(--foreground) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+html[data-skin="console"] [data-slot="dialog-overlay"] {
+  background-color: rgba(20, 25, 32, .44) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+html[data-skin="console"] [data-slot="dialog-title"] {
+  font-weight: 650 !important;
+  letter-spacing: .04em;
+  color: var(--foreground) !important;
+}
+
+html[data-skin="console"] [data-slot="dialog-footer"] {
+  padding-top: 10px !important;
+  border-top: 1px solid var(--console-fold-dark) !important;
+  box-shadow: inset 0 1px 0 var(--console-fold-bright) !important;
+}
+
+html[data-skin="console"] [data-slot="command"] {
+  border-radius: 3px !important;
+  background-color: transparent !important;
+}
+
+html[data-skin="console"] [data-slot="dropdown-menu-item"],
+html[data-skin="console"] [data-slot="select-item"],
+html[data-skin="console"] [role="menuitem"] {
+  border-radius: 3px !important;
+}
+
+html[data-skin="console"] [data-slot="dropdown-menu-item"]:focus,
+html[data-skin="console"] [data-slot="select-item"]:focus,
+html[data-skin="console"] [role="menuitem"]:focus {
+  background-color: var(--console-menu-active) !important;
+  box-shadow: inset 0 1px 2px rgba(20, 28, 38, .16), inset 0 0 0 1px var(--console-module-border) !important;
+  color: var(--foreground) !important;
+}
+
+html[data-skin="console"] [data-slot="dropdown-menu-item"][data-variant="destructive"],
+html[data-skin="console"] [data-slot="dropdown-menu-item"][data-variant="destructive"]:focus {
+  color: var(--console-danger-text) !important;
+}
+
+/* 工具策略弹窗内的吸顶分组条：改为不透光冲压横梁 */
+html[data-skin="console"] [data-slot="dialog-content"] .sticky {
+  border-bottom: 1px solid var(--console-fold-dark) !important;
+  background-color: var(--console-panel-raised) !important;
+  background-image: var(--console-brush) !important;
+  box-shadow: 0 1px 0 var(--console-fold-bright) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+/* 提示气泡：深色阳极氧化金属标签，箭头同色 */
+html[data-skin="console"] [data-slot="tooltip-content"] {
+  border: 1px solid #5e6774 !important;
+  border-radius: 3px !important;
+  background-color: #232830 !important;
+  background-image: none !important;
+  box-shadow: 0 2px 0 rgba(0, 0, 0, .35), 0 6px 12px rgba(0, 0, 0, .22) !important;
+  color: #f4f6f9 !important;
+  font-family: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+html[data-skin="console"] [data-slot="tooltip-content"] svg {
+  fill: #232830 !important;
+  background-color: #232830 !important;
+}
+
+/* 全局轻提示条：小机箱铭牌块 */
+html[data-skin="console"] .iris-notice {
+  border: 1px solid var(--console-popup-border) !important;
+  border-radius: 4px !important;
+  background-color: var(--console-popup-bg) !important;
+  background-image: var(--console-brush) !important;
+  box-shadow: inset 0 1px 0 var(--console-fold-bright), 0 3px 0 var(--console-popup-edge), 0 8px 18px rgba(10, 14, 20, .22) !important;
+  color: var(--foreground) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+/* --------------------------------------------------------------------------
+ * 12. 表单凹槽、金属铭牌徽章与浏览器标签卡
+ * ------------------------------------------------------------------------ */
+html[data-skin="console"] input[data-slot="input"]:not([data-slot="input-group-control"]),
+html[data-skin="console"] textarea:not([data-slot="input-group-control"]) {
+  border: 1px solid var(--console-groove-border) !important;
+  border-radius: 3px !important;
+  background-color: var(--console-groove-bg) !important;
+  background-image: none !important;
+  box-shadow: var(--console-well-shadow) !important;
+  color: var(--foreground) !important;
+}
+
+html[data-skin="console"] input[data-slot="input"]:not([data-slot="input-group-control"]):focus-visible,
+html[data-skin="console"] textarea:not([data-slot="input-group-control"]):focus-visible {
+  border-color: var(--console-focus) !important;
+  outline: none !important;
+  box-shadow: inset 0 2px 4px rgba(20, 28, 38, .1), inset 0 0 0 1px var(--console-focus), 0 0 0 2px var(--console-focus-ring) !important;
+}
+
+html[data-skin="console"] [data-slot="badge"] {
+  border: 1px solid var(--console-tag-border) !important;
+  border-radius: 2px !important;
+  background-color: var(--console-tag-bg) !important;
+  background-image: none !important;
+  box-shadow: inset 0 1px 0 var(--console-fold-bright);
+  font-family: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace !important;
+  font-size: 10px !important;
+  letter-spacing: .04em;
+  color: var(--console-tag-text) !important;
+}
+
+html[data-skin="console"] .browser-tab {
+  border: 1px solid transparent !important;
+  border-radius: 3px !important;
+}
+
+html[data-skin="console"] .browser-tab:hover:not(.selected) {
+  background-color: rgba(255, 255, 255, .26) !important;
+  border-color: rgba(140, 148, 160, .4) !important;
+}
+
+html[data-skin="console"] .browser-tab.selected {
+  border: 1px solid var(--console-key-border) !important;
+  border-radius: 3px !important;
+  background-color: var(--console-key-solid) !important;
+  background-image: var(--console-key-face) !important;
+  box-shadow: inset 3px 0 0 var(--primary), inset 0 1px 0 var(--console-key-hi), 0 2px 0 var(--console-key-edge) !important;
+  color: var(--foreground) !important;
+}
+
+html[data-skin="console"] .browser-tab button,
+html[data-skin="console"] .browser-tab-close {
+  border-color: transparent !important;
+  box-shadow: none !important;
+  background-color: transparent !important;
+  background-image: none !important;
+  transform: none !important;
+  color: inherit !important;
+}
+
+html[data-skin="console"] .browser-tab-close:enabled:hover {
+  border-color: var(--console-key-border) !important;
+  background-color: var(--console-key-solid) !important;
+  color: var(--console-danger-text) !important;
+}
