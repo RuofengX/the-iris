@@ -4,7 +4,7 @@
 //! 这层是自研的：`rmcp::SkillCatalog` 是单根、跳过隐藏目录、拒绝 symlink、
 //! 有 512 文件 / 16 MiB 硬限且把全部内容加载进内存，与多根真实语料不兼容。
 //!
-//! 扫描全程从可信根目录 FD 出发（经 [`core::safe_fs`]）：目录与文件都用
+//! 扫描全程从可信根目录 FD 出发（经 [`core::dir_ops`]）：目录与文件都用
 //! `openat2` 相对已打开的 FD 解析，实际读取都作用在 FD 上，不在检查后按路径
 //! 重开。根级别允许 symlink 指向别的已配置根（真实语料里 `~/.pi/agent/skills`
 //! 的 symlink 指向其它根或仓库），但解析后的真实路径必须落在所有已配置根的
@@ -15,8 +15,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
-use std::os::fd::OwnedFd;
-use std::os::unix::fs::MetadataExt;
+
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -27,7 +26,7 @@ use crate::config::Root;
 use crate::frontmatter::parse_skill_md;
 use crate::model::{Diagnostic, RootRow, SkillDir, SkillFile};
 use crate::uri::{build_base_uri, skill_md_uri};
-use core::safe_fs::{self, EntryKind, SafeError};
+use core::dir_ops::{self, DirError, EntryKind};
 
 /// 同一扫描内按 `(设备号, inode)` 缓存文件摘要。
 type DigestCache = HashMap<(u64, u64), (u64, i64, String)>;
@@ -94,9 +93,9 @@ impl RootScope {
     pub fn from_roots(roots: &[Root]) -> Self {
         let mut canonical_roots: Vec<PathBuf> = Vec::new();
         for root in roots {
-            let canonical = safe_fs::open_root(&root.path)
+            let canonical = dir_ops::open_root(&root.path)
                 .ok()
-                .and_then(|fd| safe_fs::fd_path(&fd))
+                .and_then(|fd| dir_ops::fd_path(&fd))
                 .or_else(|| fs::canonicalize(&root.path).ok());
             if let Some(path) = canonical
                 && !canonical_roots.contains(&path)
@@ -115,8 +114,8 @@ impl RootScope {
     }
 
     /// 已打开目录 FD 的真实路径是否落在集合内；读不到真实路径时按集合外处理。
-    pub fn contains_fd(&self, fd: &OwnedFd) -> bool {
-        safe_fs::fd_path(fd).is_some_and(|path| self.contains(&path))
+    pub fn contains_fd(&self, fd: &core::dir_ops::DirHandle) -> bool {
+        dir_ops::fd_path(fd).is_some_and(|path| self.contains(&path))
     }
 }
 
@@ -147,10 +146,10 @@ pub fn scan_single(
     nested: bool,
 ) -> Result<ScannedSkill, String> {
     let mut cache: DigestCache = HashMap::new();
-    let root_fd = safe_fs::open_root(&root.path)
+    let root_fd = dir_ops::open_root(&root.path)
         .map_err(|error| format!("无法打开根目录 {}：{error}", root.path.display()))?;
     let dir_fd = open_skill_dir(&root_fd, dir_rel, scope)?;
-    let resolved = safe_fs::fd_path(&dir_fd).unwrap_or_else(|| dir_path.to_path_buf());
+    let resolved = dir_ops::fd_path(&dir_fd).unwrap_or_else(|| dir_path.to_path_buf());
     build_skill_at(
         root,
         root_index,
@@ -168,14 +167,18 @@ pub fn scan_single(
 /// 与全量扫描同一规则：技能目录内的组件用 `RESOLVE_BENEATH` 限定；根下指向
 /// 另一个已配置根的 symlink（例如 `~/.pi/agent/skills/x -> ~/.agents/skills/x`）
 /// 照旧跟随，但跟随后的真实路径必须落在 `scope` 内，否则拒绝。
-fn open_skill_dir(root_fd: &OwnedFd, dir_rel: &str, scope: &RootScope) -> Result<OwnedFd, String> {
+fn open_skill_dir(
+    root_fd: &core::dir_ops::DirHandle,
+    dir_rel: &str,
+    scope: &RootScope,
+) -> Result<core::dir_ops::DirHandle, String> {
     let mut current =
-        safe_fs::open_dir(root_fd, "").map_err(|error| format!("无法打开根目录：{error}"))?;
+        dir_ops::open_dir(root_fd, "").map_err(|error| format!("无法打开根目录：{error}"))?;
     for part in dir_rel.split('/').filter(|part| !part.is_empty()) {
-        current = match safe_fs::open_dir(&current, part) {
+        current = match dir_ops::open_dir(&current, part) {
             Ok(fd) => fd,
-            Err(SafeError::Escape | SafeError::Symlink | SafeError::NotDir) => {
-                let fd = safe_fs::open_child_dir_follow(&current, part)
+            Err(DirError::Escape | DirError::Symlink | DirError::NotDir) => {
+                let fd = dir_ops::open_child_dir_follow(&current, part)
                     .map_err(|error| format!("无法打开技能目录 {dir_rel}：{error}"))?;
                 if !scope.contains_fd(&fd) {
                     return Err(format!(
@@ -210,9 +213,9 @@ fn scan_root(
     };
     let mut skills = Vec::new();
 
-    let root_fd = match safe_fs::open_root(&root.path) {
+    let root_fd = match dir_ops::open_root(&root.path) {
         Ok(fd) => fd,
-        Err(SafeError::NotFound) => {
+        Err(DirError::NotFound) => {
             diagnostics.push(
                 Diagnostic::warning(
                     "root_missing",
@@ -227,7 +230,7 @@ fn scan_root(
                 diagnostics,
             };
         }
-        Err(SafeError::NotDir) => {
+        Err(DirError::NotDir) => {
             diagnostics.push(
                 Diagnostic::warning(
                     "root_not_dir",
@@ -258,7 +261,7 @@ fn scan_root(
             };
         }
     };
-    let meta = match safe_fs::fd_meta(&root_fd) {
+    let meta = match dir_ops::fd_meta(&root_fd) {
         Ok(meta) => meta,
         Err(error) => {
             diagnostics.push(
@@ -277,7 +280,7 @@ fn scan_root(
         }
     };
     row.dir_mtime_ns = Some(meta.mtime_ns);
-    let canonical_root = safe_fs::fd_path(&root_fd)
+    let canonical_root = dir_ops::fd_path(&root_fd)
         .or_else(|| fs::canonicalize(&root.path).ok())
         .unwrap_or_else(|| root.path.clone());
     row.canonical_path = Some(canonical_root.clone());
@@ -327,10 +330,10 @@ impl WalkCtx<'_> {
     /// `RESOLVE_BENEATH` 解析，逃不出技能目录。
     fn visit_dir(
         &mut self,
-        dir: &OwnedFd,
+        dir: &core::dir_ops::DirHandle,
         dir_rel: &str,
         inside_skill: bool,
-        containment: Option<(&OwnedFd, &str)>,
+        containment: Option<(&core::dir_ops::DirHandle, &str)>,
     ) {
         let mut is_skill = false;
         if has_skill_md(dir) {
@@ -345,7 +348,7 @@ impl WalkCtx<'_> {
                 );
             } else {
                 let dir_path =
-                    safe_fs::fd_path(dir).unwrap_or_else(|| self.canonical_root.join(dir_rel));
+                    dir_ops::fd_path(dir).unwrap_or_else(|| self.canonical_root.join(dir_rel));
                 match build_skill_at(
                     self.root,
                     self.root_index,
@@ -379,7 +382,7 @@ impl WalkCtx<'_> {
             containment
         };
 
-        let names = match safe_fs::dir_entry_names(dir) {
+        let names = match dir_ops::dir_entry_names(dir) {
             Ok(names) => names,
             Err(error) => {
                 self.diagnostics.push(
@@ -407,7 +410,7 @@ impl WalkCtx<'_> {
                 continue;
             }
             let rel = join_rel(dir_rel, name_str);
-            let kind = match safe_fs::stat_named_nofollow(dir, name_str) {
+            let kind = match dir_ops::stat_named_nofollow(dir, name_str) {
                 Ok((kind, _)) => kind,
                 Err(error) => {
                     self.diagnostics.push(
@@ -420,21 +423,21 @@ impl WalkCtx<'_> {
             };
             let opened = match (kind, next_containment) {
                 // 真实子目录：相对当前目录 FD 打开（不跟随 symlink）。
-                (EntryKind::Dir, _) => safe_fs::open_dir(dir, name_str),
+                (EntryKind::Dir, _) => dir_ops::open_dir(dir, name_str),
                 // 技能内的 symlink：相对技能目录 FD 解析，逃不出去。
                 (EntryKind::Symlink, Some((skill_dir, prefix))) => {
                     let child_rel = join_rel(prefix, name_str);
-                    safe_fs::open_dir(skill_dir, &child_rel)
+                    dir_ops::open_dir(skill_dir, &child_rel)
                 }
                 // 根级别的 symlink：允许指向别的已配置根；解析结果在下面校验。
-                (EntryKind::Symlink, None) => safe_fs::open_child_dir_follow(dir, name_str),
+                (EntryKind::Symlink, None) => dir_ops::open_child_dir_follow(dir, name_str),
                 // 根下的普通文件与特殊文件不参与技能发现；支持文件在 build_skill_at 里扫描。
                 _ => continue,
             };
             let child = match opened {
                 Ok(child) => child,
-                Err(SafeError::NotDir) => continue,
-                Err(SafeError::Escape) => {
+                Err(DirError::NotDir) => continue,
+                Err(DirError::Escape) => {
                     self.diagnostics.push(
                         Diagnostic::warning(
                             "symlink_escape",
@@ -445,7 +448,7 @@ impl WalkCtx<'_> {
                     );
                     continue;
                 }
-                Err(SafeError::NotFound) => {
+                Err(DirError::NotFound) => {
                     let (code, message) = if kind == EntryKind::Symlink {
                         ("dangling_symlink", format!("跳过断链 {rel}"))
                     } else {
@@ -485,7 +488,7 @@ impl WalkCtx<'_> {
                 );
                 continue;
             }
-            let meta = match safe_fs::fd_meta(&child) {
+            let meta = match dir_ops::fd_meta(&child) {
                 Ok(meta) => meta,
                 Err(error) => {
                     self.diagnostics.push(
@@ -519,12 +522,12 @@ impl WalkCtx<'_> {
 ///
 /// 断链、指向目录或特殊文件都不算技能；逃逸或成环留给 `build_skill_at`
 /// 报 `unreadable_skill_md` 诊断。
-fn has_skill_md(dir: &OwnedFd) -> bool {
-    match safe_fs::stat_named_nofollow(dir, SKILL_MD) {
+fn has_skill_md(dir: &core::dir_ops::DirHandle) -> bool {
+    match dir_ops::stat_named_nofollow(dir, SKILL_MD) {
         Ok((EntryKind::File, _)) => true,
-        Ok((EntryKind::Symlink, _)) => match safe_fs::open_file_read(dir, SKILL_MD) {
+        Ok((EntryKind::Symlink, _)) => match dir_ops::open_file_read(dir, SKILL_MD) {
             Ok(_) => true,
-            Err(SafeError::NotFound | SafeError::IsDir | SafeError::NotRegular) => false,
+            Err(DirError::NotFound | DirError::IsDir | DirError::NotRegular) => false,
             Err(_) => true,
         },
         _ => false,
@@ -538,14 +541,14 @@ fn build_skill_at(
     root_index: usize,
     root_priority: usize,
     dir_rel: &str,
-    dir: &OwnedFd,
+    dir: &core::dir_ops::DirHandle,
     dir_path: PathBuf,
     nested: bool,
     cache: &mut DigestCache,
 ) -> Result<ScannedSkill, String> {
-    let dir_meta = safe_fs::fd_meta(dir).map_err(|error| format!("无法访问技能目录：{error}"))?;
-    let mut file = safe_fs::open_file_read(dir, SKILL_MD).map_err(|error| match error {
-        SafeError::Escape | SafeError::Symlink => "SKILL.md 指向技能目录外".to_string(),
+    let dir_meta = dir_ops::fd_meta(dir).map_err(|error| format!("无法访问技能目录：{error}"))?;
+    let mut file = dir_ops::open_file_read(dir, SKILL_MD).map_err(|error| match error {
+        DirError::Escape | DirError::Symlink => "SKILL.md 指向技能目录外".to_string(),
         other => format!("无法读取 SKILL.md：{other}"),
     })?;
     let file_meta = file
@@ -560,10 +563,7 @@ fn build_skill_at(
         .map_err(|error| format!("无法读取 SKILL.md：{error}"))?;
     let digest = sha256_digest(&bytes);
     let size = bytes.len() as u64;
-    cache.insert(
-        (file_meta.dev(), file_meta.ino()),
-        (size, mtime, digest.clone()),
-    );
+    cache.insert(dev_ino(&file_meta), (size, mtime, digest.clone()));
 
     let dir_name = dir_rel.rsplit('/').next().unwrap_or(dir_rel).to_string();
     let parsed = parse_skill_md(&bytes, &dir_name);
@@ -618,7 +618,7 @@ fn join_rel(prefix: &str, name: &str) -> String {
 /// 同时返回扫描到的目录及其 mtime：子目录里新增/删除/改名文件只改子目录 mtime，
 /// 不改技能目录 mtime，刷新时靠这份记录发现变化。
 fn scan_skill_files(
-    dir: &OwnedFd,
+    dir: &core::dir_ops::DirHandle,
     include_hidden: bool,
     cache: &mut DigestCache,
 ) -> (Vec<SkillFile>, Vec<SkillDir>, Vec<Diagnostic>) {
@@ -626,7 +626,7 @@ fn scan_skill_files(
     let mut dirs = Vec::new();
     let mut diagnostics = Vec::new();
     let mut visited = HashSet::new();
-    if let Ok(meta) = safe_fs::fd_meta(dir) {
+    if let Ok(meta) = dir_ops::fd_meta(dir) {
         visited.insert((meta.dev, meta.ino));
         dirs.push(SkillDir {
             path: String::new(),
@@ -650,15 +650,15 @@ fn scan_skill_files(
 }
 
 /// 技能内 symlink 解析失败时的诊断码与说明。
-fn link_failure(rel: &str, error: SafeError) -> (&'static str, String) {
+fn link_failure(rel: &str, error: DirError) -> (&'static str, String) {
     match error {
-        SafeError::Escape => (
+        DirError::Escape => (
             "symlink_escape",
             format!("跳过指向技能目录外的 symlink {rel}"),
         ),
-        SafeError::Symlink => ("symlink_escape", format!("跳过成环或越界的 symlink {rel}")),
-        SafeError::NotFound => ("dangling_symlink", format!("跳过断链 {rel}")),
-        SafeError::NotRegular | SafeError::IsDir => {
+        DirError::Symlink => ("symlink_escape", format!("跳过成环或越界的 symlink {rel}")),
+        DirError::NotFound => ("dangling_symlink", format!("跳过断链 {rel}")),
+        DirError::NotRegular | DirError::IsDir => {
             ("unsupported_file", format!("跳过特殊文件 {rel}"))
         }
         other => ("unreadable_file", format!("无法解析文件 {rel}：{other}")),
@@ -672,8 +672,8 @@ fn link_failure(rel: &str, error: SafeError) -> (&'static str, String) {
 /// 记 `symlink_escape` 后跳过。
 #[allow(clippy::too_many_arguments)]
 fn walk_files(
-    dir: &OwnedFd,
-    skill_dir: &OwnedFd,
+    dir: &core::dir_ops::DirHandle,
+    skill_dir: &core::dir_ops::DirHandle,
     prefix: &str,
     include_hidden: bool,
     visited: &mut HashSet<(u64, u64)>,
@@ -682,7 +682,7 @@ fn walk_files(
     diagnostics: &mut Vec<Diagnostic>,
     cache: &mut DigestCache,
 ) {
-    let names = match safe_fs::dir_entry_names(dir) {
+    let names = match dir_ops::dir_entry_names(dir) {
         Ok(names) => names,
         Err(error) => {
             diagnostics.push(
@@ -707,7 +707,7 @@ fn walk_files(
             continue;
         }
         let rel = join_rel(prefix, name_str);
-        let kind = match safe_fs::stat_named_nofollow(dir, name_str) {
+        let kind = match dir_ops::stat_named_nofollow(dir, name_str) {
             Ok((kind, _)) => kind,
             Err(error) => {
                 diagnostics.push(
@@ -719,7 +719,7 @@ fn walk_files(
         };
         // 先当目录再当文件；symlink 一律相对技能目录 FD 解析（逃不出去）。
         let (child_dir, file) = match kind {
-            EntryKind::Dir => match safe_fs::open_dir(dir, name_str) {
+            EntryKind::Dir => match dir_ops::open_dir(dir, name_str) {
                 Ok(child) => (Some(child), None),
                 Err(error) => {
                     diagnostics.push(
@@ -732,7 +732,7 @@ fn walk_files(
                     continue;
                 }
             },
-            EntryKind::File => match safe_fs::open_file_nofollow(dir, name_str) {
+            EntryKind::File => match dir_ops::open_file_nofollow(dir, name_str) {
                 Ok(file) => (None, Some(file)),
                 Err(error) => {
                     diagnostics.push(
@@ -745,9 +745,9 @@ fn walk_files(
                     continue;
                 }
             },
-            EntryKind::Symlink => match safe_fs::open_dir(skill_dir, &rel) {
+            EntryKind::Symlink => match dir_ops::open_dir(skill_dir, &rel) {
                 Ok(child) => (Some(child), None),
-                Err(SafeError::NotDir) => match safe_fs::open_file_read(skill_dir, &rel) {
+                Err(DirError::NotDir) => match dir_ops::open_file_read(skill_dir, &rel) {
                     Ok(file) => (None, Some(file)),
                     Err(error) => {
                         let (code, message) = link_failure(&rel, error);
@@ -771,7 +771,7 @@ fn walk_files(
         };
 
         if let Some(child) = child_dir {
-            let meta = match safe_fs::fd_meta(&child) {
+            let meta = match dir_ops::fd_meta(&child) {
                 Ok(meta) => meta,
                 Err(error) => {
                     diagnostics.push(
@@ -834,7 +834,7 @@ fn walk_files(
         }
         let size = meta.len();
         let mtime = mtime_ns(&meta);
-        match file_digest(&file, (meta.dev(), meta.ino()), size, mtime, cache) {
+        match file_digest(&file, dev_ino(&meta), size, mtime, cache) {
             Ok(digest) => files.push(SkillFile {
                 path: rel,
                 size,
@@ -1014,6 +1014,7 @@ mod tests {
         }
     }
 
+    #[allow(dead_code)]
     fn write_skill(root: &Path, rel: &str, name: &str) {
         let dir = root.join(rel);
         fs::create_dir_all(&dir).unwrap();
@@ -1033,6 +1034,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn 多根扫描_去重_隐藏目录_嵌套与断链() {
         let tmp = TempDir::new("multi");
@@ -1142,6 +1144,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn symlink_文件逃逸不会进入清单() {
         let tmp = TempDir::new("escape");
@@ -1162,6 +1165,7 @@ mod tests {
         assert!(skill.diagnostics.iter().any(|d| d.code == "symlink_escape"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn 扫描不跟随逃逸的目录_symlink() {
         let tmp = TempDir::new("dir-escape");
@@ -1200,6 +1204,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn 技能目录的_skill_md_symlink_逃逸被拒绝() {
         let tmp = TempDir::new("skill-md-escape");
@@ -1216,6 +1221,7 @@ mod tests {
         assert!(codes.contains(&"unreadable_skill_md"), "{codes:?}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn 根下的_symlink_指向另一个已配置根时仍被跟随() {
         let tmp = TempDir::new("root-link");
@@ -1247,6 +1253,7 @@ mod tests {
         assert_eq!(rescan.dir_id, linked.dir_id);
     }
 
+    #[cfg(unix)]
     #[test]
     fn 根下的_symlink_越出已配置根被拒绝() {
         let tmp = TempDir::new("root-link-outside");
@@ -1278,5 +1285,17 @@ mod tests {
         let error = scan_single(&root_cfg, 0, 0, &scope, "out", &outside, false)
             .expect_err("越界的 symlink 技能目录不应重扫成功");
         assert!(error.contains("已配置根之外"), "{error}");
+    }
+}
+
+fn dev_ino(meta: &std::fs::Metadata) -> (u64, u64) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        (0, meta.len())
     }
 }

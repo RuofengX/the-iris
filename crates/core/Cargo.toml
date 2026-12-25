@@ -20,6 +20,7 @@ serde_json.workspace = true
 schemars.workspace = true
 thiserror.workspace = true
 futures.workspace = true
+async-trait.workspace = true
 figment.workspace = true
 shellexpand.workspace = true
 tokio-rusqlite = { workspace = true, optional = true }
@@ -31,6 +32,9 @@ sha2.workspace = true
 hex.workspace = true
 # A2A 自调用判定按 URL 语义比较（origin、默认端口、大小写）。
 url.workspace = true
+cap-std = "4"
+cap-fs-ext = "4"
+libc.workspace = true
 
 [features]
 # 会话存储：`store` 是 SQLite（rig-sqlite + tokio-rusqlite），服务端与 irish 用默认特征；

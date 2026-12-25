@@ -66,6 +66,8 @@ pub struct HostState {
     pub boxes_token: String,
     /// boxes 沙箱服务（沙箱管理用）。
     pub boxes_service: Arc<boxes::service::Service>,
+    /// 统一寻址规则实例（沙箱写入委托给 boxes 连接器）。
+    pub save_space: std::sync::RwLock<core::save_space::SaveSpace>,
     /// 上游 MCP 工具缓存：服务器名 → 工具定义（rmcp 原始定义）。
     pub upstream_defs: Mutex<BTreeMap<String, Vec<UpstreamTool>>>,
     /// 宿主聚合 MCP 端点的 service（只建一次，会话留在它的 `LocalSessionManager` 里）。
@@ -111,6 +113,7 @@ impl HostState {
         } else {
             core::config::expand_home(&config.workspace_root)
         };
+        let default_save_space = core::save_space::SaveSpace::new(workspace_root.clone());
         let config = Arc::new(Mutex::new(config));
         let conversations = ConversationStore::open(&dir);
         let scope_registry = ScopeRegistry::new(Arc::clone(&config));
@@ -134,6 +137,7 @@ impl HostState {
             khala_read_token: tokens.khala_read,
             khala_write_token: tokens.khala_write,
             boxes_token: tokens.boxes,
+            save_space: std::sync::RwLock::new(default_save_space),
             boxes_service,
             upstream_defs: Mutex::new(BTreeMap::new()),
             host_mcp: std::sync::OnceLock::new(),
@@ -141,6 +145,21 @@ impl HostState {
             peer: std::sync::OnceLock::new(),
             peer_directory: std::sync::OnceLock::new(),
         })
+    }
+
+    /// 注入统一寻址规则实例（含 boxes 写入器）。
+    pub fn set_save_space(&self, space: core::save_space::SaveSpace) {
+        if let Ok(mut g) = self.save_space.write() {
+            *g = space;
+        }
+    }
+
+    /// 读统一寻址规则实例。
+    pub fn save_space(&self) -> core::save_space::SaveSpace {
+        self.save_space
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| core::save_space::SaveSpace::new(&self.workspace_root))
     }
 
     /// 读一份配置快照。

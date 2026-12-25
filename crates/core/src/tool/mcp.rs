@@ -491,6 +491,7 @@ fn server_name(config: &McpConfig) -> String {
 /// 跨 origin 重定向会把 Authorization 等敏感头带到别的主机；直接拿原响应，
 /// 让上层按失败处理。
 fn http_client(config: &McpConfig) -> Result<reqwest::Client, McpError> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
     if let Some(socket) = config
         .socket

@@ -109,7 +109,7 @@ Tab 生命周期规则：
 | `browser_type` | `instance_id*`, `text*`, `tab_id?`, `ref?`, `clear?`（默认 false） | 可选先聚焦 `ref` 元素并按需清空，再用 CDP `Input.insertText` 输入文本（中文直接可用，无需容器装输入法）；目标为 password 字段时返回值只含 `{typed: true}` 不回显原文 |
 | `browser_press` | `instance_id*`, `keys*`, `tab_id?` | `keys` 为字符串数组（如 `["ENTER"]`、`["CTRL","A"]` 或单个组合），映射 CDP `Input.dispatchKeyEvent`；Enter 提交等 |
 | `browser_screenshot` | `instance_id*`, `tab_id?`, `full_page?`（默认 false）, `save_as?` | 调 CDP `Page.captureScreenshot` 返回图像内容块 + 文本摘要（URL/title）；工具描述与文本里注明「截图只含网页区，原生证书/PIN 弹窗不在图中」 |（传 `save_as` 时额外写入文件：`local/<路径>` 存本机工作目录，`sandbox/<沙箱名>/<路径>` 存指定沙箱 `/workspace`）
-| `browser_save` | `instance_id*`, `selector*`, `save_as*`, `tab_id?` | 按 CSS 选择器定位元素并由宿主保存文件：`<img>` 优先取原图字节（页面内 fetch 失败/跨域无 CORS 时回退元素区域截图 PNG），非图片元素直接回退元素区域截图 PNG；`save_as` 使用统一拉平前缀 `local/<路径>`（本机工作目录根）或 `sandbox/<沙箱名>/<路径>`（指定沙箱容器 `/workspace`，权限打开时可写宿主或任意沙箱），经 `core::safe_fs` 防逃逸写入，返回保存路径与大小；锁定态报 `目前用户正在操作，请稍等` |
+| `browser_save` | `instance_id*`, `selector*`, `save_as*`, `tab_id?` | 按 CSS 选择器定位元素并由宿主保存文件：`<img>` 优先取原图字节（页面内 fetch 失败/跨域无 CORS 时回退元素区域截图 PNG），非图片元素直接回退元素区域截图 PNG；`save_as` 使用统一拉平前缀 `local/<路径>`（本机工作目录根）或 `sandbox/<沙箱名>/<路径>`（指定沙箱的默认工作目录，权限打开时可写宿主或任意沙箱），经 `core::SaveSpace`/`core::save_space::SaveSpace` 寻址规则写入（沙箱部分由 boxes 连接器流式写入目标），返回保存路径与大小；锁定态报 `目前用户正在操作，请稍等` |
 | `browser_handoff` | `instance_id*`, `reason*`, `message?` | `reason` 枚举：`pin` / `certificate` / `face` / `password` / `captcha` / `confirm` / `other`。**模型主动请用户帮忙的入口**：若目标实例当前为 `locked`，宿主把它切到 **`unlocked`（解锁态）**，必要时把 Chrome 原生弹窗/原生窗口浮到 Iris 上方（headless 实例按 6.3 先切 headed），并在面板顶部显示请求原因（`message`）与「请完成后点『重新锁定并交还模型』」提示；本工具**立即返回不挂起**：`{"status":"unlocked_for_user","message":"浏览器已解锁交给用户操作。用户锁定交还前，你的浏览器工具调用会返回稍等。请结束本轮浏览器操作并等待用户交还。"}`。若调用时实例已处于 `unlocked`，按 6.4 统一规则立即报错「目前用户正在操作，请稍等」。 |
 | `browser_fill_password` | `instance_id*`, `tab_id?`, `ref?`, `origin?`（默认当前 tab origin） | 宿主按当前页面 origin 在密码库精确匹配密码条目（多条匹配弹回环选择框让用户选；origin 不匹配绝不填），由宿主直接经 CDP 注入输入框，**返回与日志绝不包含明文**；策略默认 `ask`（见第 8 节说明） |
 | `browser_cdp` | `instance_id*`, `method*`, `params?`, `tab_id?` | 受限 CDP 直通（满足高级调试/特殊控件需求）：**默认策略在所有预设中为 `off`**（需用户在工具弹窗手动开启）。即使开启，宿主也维护方法黑名单：`Runtime.evaluate`、`Runtime.callFunctionOn`、`Runtime.getProperties`（防读页面密码框值/执行任意脚本）、`Browser.close`（防绕过关闭语义）默认一律拒绝执行并提示用专门工具；其他 CDP 方法透传给 `chromiumoxide` 底层 `execute` 并回传 JSON 结果 |
@@ -121,7 +121,7 @@ Tab 生命周期规则：
 - `local/<相对路径>`：宿主本机工作目录（`workspace_root`，与 `local_fs_*` 同一根）下的 `<相对路径>`。
 - `sandbox/<沙箱名>/<相对路径>`：指定名称沙箱容器 `/workspace/<相对路径>`。`<沙箱名>` 即 boxes 租户名（校验规则同 `validate_tenant`），宿主侧对应 `<data_dir>/boxes/workspaces/<沙箱名>/<相对路径>`（bind 挂载，宿主写入容器立即可见，**沙箱断网 `network_mode=none` 也不受影响**）。
 - **权限控制**：空间对象带 `allow_local` / `allow_sandbox` 权限开关，权限关闭时对应前缀一律拒绝；权限打开时可同时写入宿主与任意沙箱。各工具仍先过自身策略（`off`/`ask`/`allow`）门控。
-- **路径安全**：落盘统一走 `core::safe_fs`（目录 FD + `openat2` 的 `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`），拒绝 `..`、绝对路径越界与符号链接逃逸；A2A 产物文件名只取纯文件名部分（剥掉远端给的 `../` 目录段）。
+- **路径安全**：落盘统一走 `core::dir_ops`（基于 `cap-std` 的跨平台目录能力句柄），拒绝 `..`、绝对路径越界与符号链接逃逸；A2A 产物文件名只取纯文件名部分（剥掉远端给的 `../` 目录段）。
 - **覆盖工具**：
   - `browser_save`（`save_as` 必填）与 `browser_screenshot`（`save_as?` 可选）：写 PNG/原图字节。
   - A2A 调用工具（`a2a_*`）与 `delegate`（`save_dir?` 可选）：把返回的文件产物（`Raw` 直接写，`Url` 仅下载 http/https 后写，上限 50MB）保存到 `save_dir` 指定目录，返回 JSON 的 `files[].saved_path` 给出逻辑保存路径；远端对端主体（`peer:`）默认禁止借产物保存写 `local/` 宿主目录。

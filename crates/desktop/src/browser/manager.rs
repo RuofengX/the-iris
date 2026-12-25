@@ -424,10 +424,7 @@ impl BrowserManager {
         {
             return space;
         }
-        core::save_space::SaveSpace::new(
-            self.options.data_dir.join("workspace"),
-            self.options.data_dir.join("boxes").join("workspaces"),
-        )
+        core::save_space::SaveSpace::new(self.options.data_dir.join("workspace"))
     }
 
     /// 所有实例的快照（按实例 id 排序）。

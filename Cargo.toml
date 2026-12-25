@@ -52,7 +52,6 @@ rig-rmcp = "0.47.2"
 # 与 rig-sqlite 0.47.2 使用同一套 SQLite 依赖链，避免 libsqlite3-sys links 冲突。
 rusqlite = { version = "0.32", features = ["bundled"] }
 tokio-rusqlite = { version = "0.6", features = ["bundled"] }
-bollard = "0.22"
 getrandom = "0.3"
 # POSIX/bash 外壳内核，irish 直接复用，不自己写最小 shell。
 brush-core = "0.6"

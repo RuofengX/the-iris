@@ -920,13 +920,11 @@ impl BrowserMcp {
         );
         if let Some(save_as) = args.save_as.as_deref().filter(|s| !s.trim().is_empty()) {
             let space = self.manager.save_space();
-            match space.write_file(save_as, &bytes) {
+            match space.write_file(save_as, &bytes).await {
                 Ok(saved) => {
                     summary.push_str(&format!(
-                        "\n已保存到 {}（{} 字节，宿主位置 {}）",
-                        saved.logical_path,
-                        saved.size,
-                        saved.host_path.display()
+                        "\n已保存到 {}（{} 字节）",
+                        saved.logical_path, saved.size
                     ));
                 }
                 Err(message) => {
@@ -968,13 +966,13 @@ impl BrowserMcp {
             Ok(pair) => pair,
             Err(message) => return Self::error_result(message),
         };
-        match space.write_file(&args.save_as, &bytes) {
+        match space.write_file(&args.save_as, &bytes).await {
             Ok(saved) => Self::json_result(json!({
                 "save_as": saved.logical_path,
                 "target": saved.target,
                 "bytes": saved.size,
                 "source": source,
-                "host_path": saved.host_path.to_string_lossy(),
+                "target_path": saved.target_path,
             })),
             Err(message) => {
                 Self::error_result(format!("元素已抓取，但写入目标位置失败：{message}"))

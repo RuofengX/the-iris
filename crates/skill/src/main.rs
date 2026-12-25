@@ -13,6 +13,7 @@
 //! 标量按 `__` 分层，`IRIS_SKILL__ROOTS` 是装 JSON 的根列表。没有配置文件、
 //! 没有 `--config`，也不生成默认配置。
 
+#[cfg(unix)]
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
@@ -49,110 +50,119 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let config = Config::load()?;
 
     match args.command {
-        Command::Serve => {
-            let read_socket = config.socket_path();
-            let write_socket = daemon::write_socket_path(&read_socket);
-            let dangerous_socket = daemon::dangerous_socket_path(&read_socket);
-            let options = daemon::SocketOptions {
-                mode: 0o660,
-                group: None,
-            };
-            let read_only = config.read_only;
-            let dangerous = config.dangerous;
-            let library = Arc::new(Library::open(config).await?);
-            let summary = library.scan_all().await?;
-            eprintln!(
-                "skill：已索引 {} 个技能，{} 条诊断",
-                summary.skill_count,
-                summary.diagnostics.len()
-            );
-            for diagnostic in &summary.diagnostics {
-                if diagnostic.severity != skill::model::Severity::Info {
-                    let path = diagnostic
-                        .path
-                        .as_deref()
-                        .map(|path| format!(" ({path})"))
-                        .unwrap_or_default();
-                    eprintln!(
-                        "skill：[{}] {}{}",
-                        diagnostic.code, diagnostic.message, path
-                    );
-                }
-            }
-
-            // 读端点总是绑定；写端点与 dangerous 端点按配置裁剪。
-            let mut endpoints = vec![(read_socket.clone(), ToolSurface::Read, "读")];
-            if !read_only {
-                endpoints.push((write_socket.clone(), ToolSurface::Write, "写"));
-                if dangerous {
-                    endpoints.push((
-                        dangerous_socket.clone(),
-                        ToolSurface::Dangerous,
-                        "dangerous",
-                    ));
-                }
-            }
-            let mut listeners = Vec::with_capacity(endpoints.len());
-            let mut sockets = Vec::with_capacity(endpoints.len());
-            for (socket, _, _) in &endpoints {
-                match daemon::bind_unix_with(socket, options).await {
-                    Ok(listener) => {
-                        listeners.push(listener);
-                        sockets.push(socket.clone());
-                    }
-                    Err(error) => {
-                        // 后面的端点绑不上就把已经绑上的套接字文件也清掉。
-                        for bound in &sockets {
-                            let _ = tokio::fs::remove_file(bound).await;
-                        }
-                        return Err(error.into());
-                    }
-                }
-            }
-            for (socket, _, label) in &endpoints {
-                eprintln!("skill 正在监听 {}（{label}）", socket.display());
-            }
-            if read_only {
-                eprintln!("skill：只读模式（IRIS_SKILL__READ_ONLY=true），只提供读端点");
-            }
-
-            // 每个端点一个服务任务；任何一个结束或收到退出信号就整体收手。
-            let (done_tx, mut done_rx) = tokio::sync::mpsc::channel(endpoints.len());
-            let mut tasks = Vec::with_capacity(endpoints.len());
-            for (listener, (_, surface, _)) in listeners.into_iter().zip(endpoints) {
-                let handler = SkillHandler::with_surface(Arc::clone(&library), surface);
-                let done_tx = done_tx.clone();
-                tasks.push(tokio::spawn(async move {
-                    let served = daemon::serve_unix(listener, handler).await;
-                    let _ = done_tx.send(served).await;
-                }));
-            }
-            drop(done_tx);
-            let mut result: Result<(), Box<dyn std::error::Error>> = Ok(());
-            tokio::select! {
-                _ = core::daemon::shutdown_signal("skill") => {
-                    eprintln!("skill 收到退出信号，正在关闭");
-                }
-                served = done_rx.recv() => {
-                    if let Some(served) = served {
-                        result = served.map_err(Into::into);
-                    }
-                }
-            }
-            for task in &tasks {
-                task.abort();
-            }
-            for socket in &sockets {
-                match tokio::fs::remove_file(socket).await {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => {
-                        eprintln!("skill：删除套接字 {} 失败：{error}", socket.display())
-                    }
-                }
-            }
-            result?;
-        }
+        Command::Serve => run_serve_command(config).await?,
     }
     Ok(())
+}
+
+#[cfg(unix)]
+async fn run_serve_command(config: Config) -> Result<(), Box<dyn std::error::Error>> {
+    let read_socket = config.socket_path();
+    let write_socket = daemon::write_socket_path(&read_socket);
+    let dangerous_socket = daemon::dangerous_socket_path(&read_socket);
+    let options = daemon::SocketOptions {
+        mode: 0o660,
+        group: None,
+    };
+    let read_only = config.read_only;
+    let dangerous = config.dangerous;
+    let library = Arc::new(Library::open(config).await?);
+    let summary = library.scan_all().await?;
+    eprintln!(
+        "skill：已索引 {} 个技能，{} 条诊断",
+        summary.skill_count,
+        summary.diagnostics.len()
+    );
+    for diagnostic in &summary.diagnostics {
+        if diagnostic.severity != skill::model::Severity::Info {
+            let path = diagnostic
+                .path
+                .as_deref()
+                .map(|path| format!(" ({path})"))
+                .unwrap_or_default();
+            eprintln!(
+                "skill：[{}] {}{}",
+                diagnostic.code, diagnostic.message, path
+            );
+        }
+    }
+
+    // 读端点总是绑定；写端点与 dangerous 端点按配置裁剪。
+    let mut endpoints = vec![(read_socket.clone(), ToolSurface::Read, "读")];
+    if !read_only {
+        endpoints.push((write_socket.clone(), ToolSurface::Write, "写"));
+        if dangerous {
+            endpoints.push((
+                dangerous_socket.clone(),
+                ToolSurface::Dangerous,
+                "dangerous",
+            ));
+        }
+    }
+    let mut listeners = Vec::with_capacity(endpoints.len());
+    let mut sockets = Vec::with_capacity(endpoints.len());
+    for (socket, _, _) in &endpoints {
+        match daemon::bind_unix_with(socket, options).await {
+            Ok(listener) => {
+                listeners.push(listener);
+                sockets.push(socket.clone());
+            }
+            Err(error) => {
+                // 后面的端点绑不上就把已经绑上的套接字文件也清掉。
+                for bound in &sockets {
+                    let _ = tokio::fs::remove_file(bound).await;
+                }
+                return Err(error.into());
+            }
+        }
+    }
+    for (socket, _, label) in &endpoints {
+        eprintln!("skill 正在监听 {}（{label}）", socket.display());
+    }
+    if read_only {
+        eprintln!("skill：只读模式（IRIS_SKILL__READ_ONLY=true），只提供读端点");
+    }
+
+    // 每个端点一个服务任务；任何一个结束或收到退出信号就整体收手。
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::channel(endpoints.len());
+    let mut tasks = Vec::with_capacity(endpoints.len());
+    for (listener, (_, surface, _)) in listeners.into_iter().zip(endpoints) {
+        let handler = SkillHandler::with_surface(Arc::clone(&library), surface);
+        let done_tx = done_tx.clone();
+        tasks.push(tokio::spawn(async move {
+            let served = daemon::serve_unix(listener, handler).await;
+            let _ = done_tx.send(served).await;
+        }));
+    }
+    drop(done_tx);
+    let mut result: Result<(), Box<dyn std::error::Error>> = Ok(());
+    tokio::select! {
+        _ = core::daemon::shutdown_signal("skill") => {
+            eprintln!("skill 收到退出信号，正在关闭");
+        }
+        served = done_rx.recv() => {
+            if let Some(served) = served {
+                result = served.map_err(Into::into);
+            }
+        }
+    }
+    for task in &tasks {
+        task.abort();
+    }
+    for socket in &sockets {
+        match tokio::fs::remove_file(socket).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                eprintln!("skill：删除套接字 {} 失败：{error}", socket.display())
+            }
+        }
+    }
+    result?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+async fn run_serve_command(_config: Config) -> Result<(), Box<dyn std::error::Error>> {
+    Err("skill 独立 UDS 守护进程仅支持 Unix 平台；Windows/macOS 请使用宿主内嵌 skill 路由".into())
 }

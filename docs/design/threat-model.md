@@ -19,7 +19,7 @@
 | provider API key | 密文 `/var/lib/iris/credstore/iris-infer-api-key`（root:root 0600，目录 0700）；明文只在 `iris-infer.service` 的 `$CREDENTIALS_DIRECTORY` | systemd `LoadCredentialEncrypted=` + `IRIS_API_KEY_FILE=%d/iris-infer-api-key`（`irisos/systemd/system/iris-infer.service`）；`irisos/tmpfiles/iris.conf`、`irisos/provision.sh:229-233,544-548`；查找顺序 `api_key_file` → `IRIS_API_KEY_FILE` → `$CREDENTIALS_DIRECTORY/iris-infer-api-key` → `api_key_env`（`irisos/README.md` §6） |
 | 对话内容与上下文 | infer 的 `infer.db`（SQLite，rig-memory/rig-sqlite）与任务库 `tasks.db`（SQLite；默认与 `cards_db` 同目录，可由 `IRIS_INFER__TASKS_DB` 指定） | `core::SessionStore::open` 新目录 0700、新库文件 0600（`crates/core/src/store.rs:11-15,60-85`）；卡片库与任务库共用 `open_private`（`crates/infer/src/tasks.rs`，新目录 0700、新库文件 0600）；单元 `StateDirectoryMode=0750` 与 `UMask=0077`；`SanitizingTaskStore` 落盘/读出前清敏感 metadata（`crates/infer/src/executor.rs`） |
 | 卡片（智能体定义） | `cards_db`（SQLite） | 只能经对外 HTTP `/cards` 增删改查（Bearer）；本机 UDS 无 CRUD（`crates/infer/src/server.rs` 模块注释、`docs/design/config.md`）。卡片自带的 `mcp`（`McpConfig` 数组）随卡片存 `cards_db`，`GET /cards` 会原样返回（可能包含 `authorization`/`headers`，与 Bearer token 同一主体可见） |
-| boxes 租户宿主工作目录 | `IRIS_BOXES__WORKSPACE_ROOT/<tenant>`，挂载进容器 `/workspace` | 工作目录 0700（`crates/boxes/src/service.rs:353-374`）；目录内文件操作走 `core::safe_fs`（`openat2` + `RESOLVE_BENEATH`），新建目录 0755/文件 0644（`crates/core/src/safe_fs.rs:1-40,59`）；容器默认只读根、`SELinux` 重标、网络 `none`（`crates/boxes/src/config.rs`、`service.rs:204-235`） |
+| boxes 租户宿主工作目录 | `IRIS_BOXES__WORKSPACE_ROOT/<tenant>`，挂载进容器 `/workspace` | 工作目录 0700（`crates/boxes/src/service.rs:353-374`）；目录内文件操作走 `core::rooted_fs`（`openat2` + `RESOLVE_BENEATH`），新建目录 0755/文件 0644（`crates/core/src/rooted_fs.rs:1-40,59`）；容器默认只读根、`SELinux` 重标、网络 `none`（`crates/boxes/src/config.rs`、`service.rs:204-235`） |
 | khala 图 id与图谱/经验库 | `~/.agents/khala` 三库；读端点 `*.sock`、写端点 `*.write` | 读写套接字都是 0660（`crates/khala/src/main.rs`）；配置 `IRIS_KHALA__WRITE_TOKEN_FILE` 后写端点要求 `Authorization: Bearer <写凭据>`（0600/0400 普通文件、常量时间比较，不写进环境变量值/日志/镜像）；未配置时向前兼容不鉴权并启动警告；图 id 由 `create_graph` 随机生成不可枚举，读端点 `source_runs` 与回放图 id 打码；节点作用域套接字目录 2710、套接字 0660 |
 | skill 文件 | `IRIS_SKILL__ROOTS` 下的技能目录与 `SKILL.md` | 根级 symlink 只允许落在已配置根的规范路径集合内（`crates/skill/src/scanner.rs:1-13,82-113`）；技能目录内部 `RESOLVE_BENEATH`；写只限可写根，原子替换与 `expected_digest` 乐观并发（`crates/skill/src/daemon/mcp.rs:300-360`）；`skill_delete` 只在危险的 `.dangerous` 端点 |
 | 本机 shell 执行能力 | irish 的临时本机 MCP（可执行命令） | 随机目录/随机套接字名；共享目录 `2710` / 套接字 `0660`，回退 `0700` / `0600`（`crates/irish/src/host_mcp.rs:69-78,102-196`）；路径只经本轮 A2A metadata 传递（`crates/irish/src/chat.rs:242-256`） |
@@ -89,14 +89,14 @@
 | S-4 | tmpfiles 删除不存在的 `khala-nodes` 行，改由 `ensure_khala_node_socket_dir` 创建（`tmpfiles/iris.conf`、`provision.sh:294-301`） |
 | S-5 | 根级 symlink 限制在已配置根规范集合（`skill/src/scanner.rs:82-113`） |
 | S-6 | khala 节点目录只在新建时在 FD 上 `fchown`/`fchmod`，只校验不改已有目录（`daemon/attempts.rs:159-250`） |
-| S-8 / S-9 | boxes 有界输出与 `fs_read`/`fs_edit` 按 FD 区间读；杀进程组 pid 文件有限重试（审计第二批记录；`boxes/src/fs.rs:247,589,648` 使用 `safe_fs`） |
+| S-8 / S-9 | boxes 有界输出与 `fs_read`/`fs_edit` 按 FD 区间读；杀进程组 pid 文件有限重试（审计第二批记录；`boxes/src/fs.rs:247,589,648` 使用 `rooted_fs`） |
 | S-10 / S-11 / S-12 | core shell 锁外写、日志目录按 uid 隔离与 `O_NOFOLLOW`；套接字权限用 `O_PATH` FD 作用（`core/src/daemon.rs:104-135`） |
 | S-14 | infer 真加主体：UDS `SO_PEERCRED` uid / HTTP token 摘要（`infer/src/server.rs:110-146,373-444`） |
 | S-15 | boxes 快路径校验 managed/tenant/spec 标签（`boxes/src/service.rs:322-325`） |
 | S-16 | skill 读写分锁、`ToolRouter` 缓存（审计第二批记录，未逐行复核） |
 | S-17 | khala 读端点对 `source_runs` 打码（`khala/src/daemon/ops.rs:944-955`） |
 | S-18 | `McpConfig` 的 `Debug` 脱敏（未逐行复核）；A2A 自调用判定改用 URL 规范化（未逐行复核） |
-| S-19 | `safe_fs` 新建目录 0755 / 文件 0644，`SessionStore` 目录 0700 / 文件 0600（`core/src/safe_fs.rs:30-40,59`、`core/src/store.rs:11-15`） |
+| S-19 | `rooted_fs` 新建目录 0755 / 文件 0644，`SessionStore` 目录 0700 / 文件 0600（`core/src/rooted_fs.rs:30-40,59`、`core/src/store.rs:11-15`） |
 | C-1..C-18 | 审计第二批逐项修复：核心推理失败/截断语义（C-1/C-2）、`bind_unix_with` flock（C-3）、infer 取消窗口/流断开（C-4）、history 续接（C-8）、先发答案再落库（C-9）、会话键转义（C-10）、boxes 先绑套接字再对账（C-7）、khala 取消未确认/关闭宽限/结束图（C-5/C-6/C-11）、irish `Emitter` 增量与 `contextId` 保留（C-17）、`:：` 回退提示（C-18）；C-12/C-13/C-14 同类修复 |
 | C-15 | 取消确认仍为 Drop guard 的尽力而为（无 runtime 时降级为 fire-and-forget），已写入文档；不是硬保证 |
 

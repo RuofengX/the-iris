@@ -5,11 +5,11 @@
 
 ## 1. 定位与不变量
 
-1. **索引库只存元数据，正文永远以磁盘为准**：`skill.db` 不存 `SKILL.md` 正文本体；读取时通过 `core::safe_fs` 打开原目录文件读取。`frontmatter`/`raw_frontmatter`/`digest`/`size` 属于索引元数据。
+1. **索引库只存元数据，正文永远以磁盘为准**：`skill.db` 不存 `SKILL.md` 正文本体；读取时通过 `core::dir_ops` 打开原目录文件读取。`frontmatter`/`raw_frontmatter`/`digest`/`size` 属于索引元数据。
 2. **默认根全部只读**：内置 `agents`、`claude`、`pi`、`codex` 四个根默认 `writable: false`；只有调用方在 `roots` 中显式配置 `writable: true` 的根才允许写/删。
 3. **工具面裁剪必须在服务端执行**：面外的工具不仅不出现在 `tools/list`，直接 `call_tool` 也返回工具错误（`unknown_tool`），不能只在 schema 隐藏。
 4. **乐观并发防覆盖**：写 `SKILL.md` 和删技能必须带 `expected_digest`（当前内容 SHA-256）；不匹配返回 `digest_mismatch`（附 expected 与 actual），绝不盲目覆盖。
-5. **路径与符号链接硬边界**：文件系统操作走目录 FD + `openat2`/`RESOLVE_BENEATH`/`safe_fs`，禁止 `..`、绝对路径与 symlink 逃逸。
+5. **路径与符号链接硬边界**：文件系统操作走目录 FD + `openat2`/`RESOLVE_BENEATH`/`dir_ops`，禁止 `..`、绝对路径与 symlink 逃逸。
 
 ## 2. `Library` 与索引刷新契约
 

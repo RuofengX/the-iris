@@ -1,8 +1,8 @@
 //! 本机层工具（`local_*`）：`local_shell` 与 `local_fs_*`，限定在本机工作目录根下。
 //!
-//! - `local_fs_*` 直接用 `core::safe_fs`（目录 FD + openat2）作用在工作目录根；
-//! - `local_shell` 在 `landlock` 限制下跑 `/bin/bash -lc`，只允许写工作目录与
-//!   `/tmp`；内核不支持 Landlock 时直接拒绝执行（不静默降级）。
+//! - `local_fs_*` 直接用 `core::dir_ops`（目录 FD + openat2）作用在工作目录根；
+//! - `local_shell`：Linux 在 Landlock 限制下跑 `/bin/bash`；macOS/其他 Unix 跑本地
+//!   bash/sh；Windows 跑 PowerShell（非 Landlock 环境，权限由策略审批控制）。
 //!
 //! 这些工具按策略集逐条 `allow / ask / deny`，默认 `standard` 下是 `ask`。
 
@@ -34,13 +34,39 @@ impl LocalTools {
         use tokio::io::AsyncReadExt;
 
         let root = self.root.clone();
+        #[allow(unused_variables)]
         let root_for_child = root.clone();
-        let mut cmd = tokio::process::Command::new("/bin/bash");
-        cmd.arg("--noprofile")
-            .arg("--norc")
-            .arg("-c")
-            .arg(command)
-            .current_dir(&root)
+        #[cfg(target_os = "linux")]
+        let mut cmd = {
+            let mut c = tokio::process::Command::new("/bin/bash");
+            c.arg("--noprofile").arg("--norc").arg("-c").arg(command);
+            unsafe {
+                c.pre_exec(move || {
+                    let write_roots: Vec<&std::path::Path> =
+                        vec![root_for_child.as_path(), std::path::Path::new("/tmp")];
+                    crate::landlock::restrict(&write_roots).map_err(std::io::Error::other)
+                });
+            }
+            c
+        };
+        #[cfg(all(unix, not(target_os = "linux")))]
+        let mut cmd = {
+            let shell = if std::path::Path::new("/bin/bash").exists() {
+                "/bin/bash"
+            } else {
+                "/bin/sh"
+            };
+            let mut c = tokio::process::Command::new(shell);
+            c.arg("-c").arg(command);
+            c
+        };
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = tokio::process::Command::new("powershell");
+            c.arg("-NoProfile").arg("-Command").arg(command);
+            c
+        };
+        cmd.current_dir(&root)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -48,18 +74,26 @@ impl LocalTools {
             .env(
                 "PATH",
                 std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string()),
-            )
-            .env("HOME", std::env::var("HOME").unwrap_or_default())
+            );
+        #[cfg(not(windows))]
+        cmd.env("HOME", std::env::var("HOME").unwrap_or_default())
             .env("TERM", "dumb");
-        // 独立进程组：超时或取消时可整组杀掉，不留孙进程。
-        cmd.process_group(0);
-        unsafe {
-            cmd.pre_exec(move || {
-                let mut write_roots: Vec<&std::path::Path> = vec![root_for_child.as_path()];
-                write_roots.push(std::path::Path::new("/tmp"));
-                crate::landlock::restrict(&write_roots).map_err(std::io::Error::other)
-            });
+        #[cfg(windows)]
+        {
+            cmd.env(
+                "USERPROFILE",
+                std::env::var("USERPROFILE").unwrap_or_default(),
+            )
+            .env("TEMP", std::env::var("TEMP").unwrap_or_default())
+            .env("TMP", std::env::var("TMP").unwrap_or_default())
+            .env(
+                "SystemRoot",
+                std::env::var("SystemRoot").unwrap_or_default(),
+            )
+            .env("ComSpec", std::env::var("ComSpec").unwrap_or_default());
         }
+        #[cfg(unix)]
+        cmd.process_group(0);
         let mut child = cmd
             .spawn()
             .map_err(|error| format!("启动本机命令失败: {error}"))?;
@@ -140,8 +174,8 @@ impl LocalTools {
         .to_string())
     }
 
-    fn root_fd(&self) -> Result<std::os::fd::OwnedFd, String> {
-        core::safe_fs::open_root(&self.root).map_err(|error| format!("打开工作目录失败: {error}"))
+    fn root_fd(&self) -> Result<core::dir_ops::DirHandle, String> {
+        core::dir_ops::open_root(&self.root).map_err(|error| format!("打开工作目录失败: {error}"))
     }
 
     /// `local_fs_read`：读工作目录内文件的一段。
@@ -152,7 +186,7 @@ impl LocalTools {
         limit: Option<usize>,
     ) -> Result<String, String> {
         let root = self.root_fd()?;
-        let file = core::safe_fs::open_file_read(&root, path)
+        let file = core::dir_ops::open_file_read(&root, path)
             .map_err(|error| format!("读取失败: {error}"))?;
         use std::io::Read;
         let mut text = String::new();
@@ -172,7 +206,7 @@ impl LocalTools {
     /// `local_fs_write`：覆盖写工作目录内文件。
     pub fn fs_write(&self, path: &str, content: &str) -> Result<String, String> {
         let root = self.root_fd()?;
-        let mut file = core::safe_fs::open_file_write(&root, path)
+        let mut file = core::dir_ops::open_file_write(&root, path)
             .map_err(|error| format!("写入失败: {error}"))?;
         use std::io::Write;
         file.write_all(content.as_bytes())
@@ -189,7 +223,7 @@ impl LocalTools {
         replace_all: bool,
     ) -> Result<String, String> {
         let root = self.root_fd()?;
-        let file = core::safe_fs::open_file_read(&root, path)
+        let file = core::dir_ops::open_file_read(&root, path)
             .map_err(|error| format!("读取失败: {error}"))?;
         use std::io::Read;
         let mut text = String::new();
@@ -209,7 +243,7 @@ impl LocalTools {
         } else {
             text.replacen(old_string, new_string, 1)
         };
-        let mut file = core::safe_fs::open_file_write(&root, path)
+        let mut file = core::dir_ops::open_file_write(&root, path)
             .map_err(|error| format!("写入失败: {error}"))?;
         use std::io::Write;
         file.write_all(next.as_bytes())
@@ -225,7 +259,7 @@ impl LocalTools {
         max_depth: Option<usize>,
     ) -> Result<String, String> {
         let root = self.root_fd()?;
-        let dir = core::safe_fs::open_dir(
+        let dir = core::dir_ops::open_dir(
             &root,
             if path.trim().is_empty() || path == "." {
                 ""
@@ -256,7 +290,7 @@ impl LocalTools {
     pub fn fs_stat(&self, path: &str) -> Result<String, String> {
         let root = self.root_fd()?;
         let info =
-            core::safe_fs::stat(&root, path).map_err(|error| format!("查看失败: {error}"))?;
+            core::dir_ops::stat(&root, path).map_err(|error| format!("查看失败: {error}"))?;
         Ok(json!({
             "kind": format!("{:?}", info.kind),
             "size": info.size,
@@ -268,26 +302,26 @@ impl LocalTools {
     /// `local_fs_mkdir`：建目录。
     pub fn fs_mkdir(&self, path: &str) -> Result<String, String> {
         let root = self.root_fd()?;
-        core::safe_fs::mkdir_all(&root, path).map_err(|error| format!("建目录失败: {error}"))?;
+        core::dir_ops::mkdir_all(&root, path).map_err(|error| format!("建目录失败: {error}"))?;
         Ok(format!("已建目录 {path}"))
     }
 
     /// `local_fs_remove`：删文件或目录。
     pub fn fs_remove(&self, path: &str, recursive: bool) -> Result<String, String> {
         let root = self.root_fd()?;
-        core::safe_fs::remove(&root, path, recursive)
+        core::dir_ops::remove(&root, path, recursive)
             .map_err(|error| format!("删除失败: {error}"))?;
         Ok(format!("已删除 {path}"))
     }
 }
 
 fn list_recursive(
-    dir: &std::os::fd::OwnedFd,
+    dir: &core::dir_ops::DirHandle,
     prefix: &str,
     depth: usize,
     out: &mut Vec<String>,
 ) -> Result<(), String> {
-    let entries = core::safe_fs::list_dir(dir).map_err(|error| error.to_string())?;
+    let entries = core::dir_ops::list_dir(dir).map_err(|error| error.to_string())?;
     for entry in entries {
         let path = if prefix.is_empty() {
             entry.name.clone()
@@ -295,13 +329,13 @@ fn list_recursive(
             format!("{prefix}/{}", entry.name)
         };
         let suffix = match entry.kind {
-            core::safe_fs::EntryKind::Dir => "/",
-            core::safe_fs::EntryKind::Symlink => "@",
+            core::dir_ops::EntryKind::Dir => "/",
+            core::dir_ops::EntryKind::Symlink => "@",
             _ => "",
         };
         out.push(format!("{path}{suffix}"));
-        if entry.kind == core::safe_fs::EntryKind::Dir && depth > 0 {
-            let child = core::safe_fs::open_child_dir(dir, &entry.name)
+        if entry.kind == core::dir_ops::EntryKind::Dir && depth > 0 {
+            let child = core::dir_ops::open_child_dir(dir, &entry.name)
                 .map_err(|error| error.to_string())?;
             list_recursive(&child, &path, depth - 1, out)?;
         }
@@ -349,17 +383,27 @@ pub fn option_value(value: Option<usize>) -> Value {
 }
 
 async fn kill_and_reap(child: &mut tokio::process::Child) {
+    #[cfg(unix)]
     if let Some(pid) = child.id()
         && pid > 0
         && let Some(raw) = rustix::process::Pid::from_raw(pid as i32)
     {
         let _ = rustix::process::kill_process_group(raw, rustix::process::Signal::KILL);
     }
+    #[cfg(windows)]
+    if let Some(pid) = child.id() {
+        let _ = tokio::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await;
+    }
     let _ = child.start_kill();
     let _ = child.wait().await;
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod shell_tests {
     #[tokio::test]
     async fn timeout_and_cancel_kill_process_group() {

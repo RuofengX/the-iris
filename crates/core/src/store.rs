@@ -25,7 +25,7 @@
 use std::io;
 #[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt;
-#[cfg(feature = "store")]
+#[cfg(all(feature = "store", unix))]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 

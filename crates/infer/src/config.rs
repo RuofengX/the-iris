@@ -111,8 +111,8 @@ pub struct BoxesConfig {
 impl Default for BoxesConfig {
     fn default() -> Self {
         Self {
-            socket: "/run/iris/sockets/boxes.sock".to_string(),
-            tenant: "iris".to_string(),
+            socket: String::new(),
+            tenant: String::new(),
         }
     }
 }
@@ -392,18 +392,10 @@ mod tests {
         assert!(config.default_mcp.is_empty());
         assert!(InferAgent::default().mcp.is_empty());
         assert_eq!(config.provider.timeout_secs, 0);
-        // 对外 HTTP 默认不开；boxes 默认指向本机共享目录里的 boxes 租户 iris。
+        // 对外 HTTP 默认不开，boxes 套接字默认不注入。
         assert!(config.http.listen.is_empty());
-        let boxes = config.boxes_mcp().expect("默认配置给 boxes MCP");
-        assert_eq!(boxes.name, "boxes");
-        assert_eq!(
-            boxes.url.as_deref(),
-            Some("http://localhost/tenants/iris/mcp")
-        );
-        assert_eq!(
-            boxes.socket.as_deref(),
-            Some("/run/iris/sockets/boxes.sock")
-        );
+        // irisOS 暂缓实现后不再默认注入系统级 boxes UDS；显式配置 socket+tenant 时仍可注入。
+        assert!(config.boxes_mcp().is_none());
         clear();
     }
 
@@ -463,7 +455,7 @@ mod tests {
 
     #[test]
     fn 嵌入模式不注入_boxes_时不回落到默认套接字() {
-        // 否则 `None` 会被读成「用默认的 /run/iris/sockets/boxes.sock」。
+        // 嵌入模式未给内存 boxes 配置时不回落到套接字注入。
         let config = Config::default().into_embedded(EmbeddedConfig {
             token: "memory-token".to_string(),
             boxes_mcp: None,

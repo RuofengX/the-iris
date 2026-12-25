@@ -22,10 +22,9 @@ pub mod context;
 /// 其余模块（A2A、MCP、会话存储、配置）在 Windows 客户端里同样可用。
 #[cfg(unix)]
 pub mod daemon;
+pub mod dir_ops;
 pub mod infer;
 pub mod protocol;
-#[cfg(unix)]
-pub mod safe_fs;
 pub mod save_space;
 #[cfg(any(feature = "store", feature = "store-dir"))]
 pub mod store;
@@ -35,10 +34,9 @@ pub use config::ConfigError;
 pub use context::{Context, ContextError};
 #[cfg(unix)]
 pub use daemon::{DaemonError, SocketOptions};
+pub use dir_ops::DirError;
 pub use infer::{Cancel, End, InferError, Inference, Run, Step, TaskScope};
 pub use rig_core::streaming::{Item, PartKind, StreamEvent};
-#[cfg(unix)]
-pub use safe_fs::SafeError;
 #[cfg(any(feature = "store", feature = "store-dir"))]
 pub use store::{SessionStore, StoreError};
 pub use tool::{

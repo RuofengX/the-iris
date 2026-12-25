@@ -108,9 +108,8 @@ where
     } else {
         core::config::expand_home(&app_cfg.workspace_root)
     };
-    let save_space = core::save_space::SaveSpace::new(local_root, dir.join("boxes/workspaces"));
-    let (infer_registry, infer_router, infer_uds) =
-        build_infer(&infer_cfg, &tokens, save_space.clone()).await?;
+    // boxes 在下方构建后会注入 sandbox_writer 到 save_space；这里先建占位变量名以便后续统一替换。
+
     eprintln!("infer 已装配（/infer 前缀 + 本机 UDS）");
 
     // ---- khala：读/写 MCP 路由（/khala/mcp、/khala/write/mcp） ----
@@ -157,72 +156,12 @@ where
     )?));
     let skill_router = skill::daemon::mcp_router(skill_handler, skill_auth);
 
-    // ---- boxes：租户 MCP + 沙箱管理路由（/boxes/tenants/<t>/mcp、/boxes/sandboxes*） ----
-    let mut boxes_cfg = boxes::config::Config {
-        workspace_root: dir.join("boxes/workspaces").display().to_string(),
-        image: std::env::var("IRIS_APP__SANDBOX_IMAGE")
-            .unwrap_or_else(|_| "docker.io/library/debian:12-slim".to_string()),
-        ..Default::default()
-    };
-    // 引擎接线：环境变量显式给了就照用；否则套接字在就用套接字，不在就调 `podman` 命令行。
-    let explicit_engine = std::env::var("IRIS_BOXES__ENGINE_ENDPOINT").is_ok()
-        || std::env::var("IRIS_BOXES__ENGINE_CLI").is_ok()
-        || std::env::var("IRIS_APP__SANDBOX_ENGINE").is_ok();
-    if let Ok(value) = std::env::var("IRIS_APP__SANDBOX_ENGINE") {
-        if value.starts_with("unix://")
-            || value.starts_with("npipe://")
-            || value.starts_with("ssh://")
-        {
-            boxes_cfg.engine_endpoint = value;
-        } else {
-            boxes_cfg.engine_cli = value;
-        }
-    } else if !explicit_engine {
-        let default_socket = boxes::config::default_engine_endpoint();
-        let socket_path = default_socket.trim_start_matches("unix://");
-        if std::path::Path::new(socket_path).exists() {
-            boxes_cfg.engine_endpoint = default_socket;
-        } else {
-            boxes_cfg.engine_cli = "podman".to_string();
-        }
-    }
-    let boxes_backend: Arc<dyn boxes::backend::ContainerBackend> = {
-        use boxes::backend::EngineTarget;
-        match boxes_cfg.engine_target()? {
-            EngineTarget::Cli(command) => Arc::new(
-                boxes::backend::cli::CliBackend::connect(
-                    command,
-                    boxes_cfg.engine_timeout_secs,
-                    boxes_cfg.engine_choice()?,
-                )
-                .await?,
-            ),
-            EngineTarget::Endpoint(endpoint) => Arc::new(
-                boxes::backend::engine::EngineBackend::connect(
-                    &format_box_endpoint(&endpoint),
-                    boxes_cfg.engine_timeout_secs,
-                    boxes_cfg.engine_choice()?,
-                )
-                .await?,
-            ),
-        }
-    };
-    let boxes_service = Arc::new(boxes::service::Service::new(
-        boxes_cfg.clone(),
-        Arc::clone(&boxes_backend),
-    )?);
-    let report = boxes_service.reconcile().await?;
-    eprintln!(
-        "boxes：接管 {} 个容器，清理 {} 个孤儿容器",
-        report.adopted, report.removed
-    );
-    // 默认沙箱始终存在：启动时准备好它的容器。
-    match boxes_service.create_sandbox("default").await {
-        Ok(_) => {}
-        Err(error) => eprintln!("boxes：准备 default 沙箱失败：{error}"),
-    }
-    let reaper =
-        boxes::daemon::spawn_reaper(Arc::clone(&boxes_service), boxes_cfg.reaper_interval());
+    // ---- boxes：薄沙箱连接器（按 command 连接沙箱，不管容器生命周期） ----
+    let mut boxes_cfg = boxes::config::Config::load().map_err(std::io::Error::other)?;
+    boxes_cfg.local_root = Some(local_root.clone());
+    boxes_cfg.state_dir = Some(dir.join("boxes"));
+    let boxes_service =
+        Arc::new(boxes::service::Service::new(boxes_cfg).map_err(std::io::Error::other)?);
     let boxes_tenants = boxes::daemon::HttpTenants::new(Vec::<String>::new(), true);
     let boxes_token =
         boxes::daemon::HttpToken::memory(tokens.boxes.clone()).map_err(std::io::Error::other)?;
@@ -231,6 +170,11 @@ where
         boxes_tenants,
         boxes_token,
     );
+
+    let save_space = core::save_space::SaveSpace::new(local_root.clone())
+        .with_sandbox_writer(boxes_service.clone());
+    let (infer_registry, infer_router, infer_uds) =
+        build_infer(&infer_cfg, &tokens, save_space.clone()).await?;
 
     // ---- 共享状态 ----
     let peer_listen = resolve_peer_listen(&options, &crate::config::load(&dir));
@@ -247,10 +191,12 @@ where
         },
         Arc::clone(&boxes_service),
     );
+    state.set_save_space(save_space.clone());
     state.set_runtime(true, None);
     let _ = state.infer_registry.set(Arc::clone(&infer_registry));
 
     // ---- infer 本机 UDS：卡片自调用 / allow_self / 内部委派 / khala 节点派发 ----
+    #[cfg(unix)]
     {
         let socket = infer_cfg.socket_path();
         let uds_shutdown = shutdown.clone();
@@ -462,7 +408,6 @@ where
         }
         _ = shutdown.cancelled() => {}
     }
-    reaper.abort();
     state.pending.deny_all();
     browser_manager.shutdown().await;
     if let Some(handle) = peer_handle {
@@ -597,6 +542,7 @@ async fn start_peer_https(
 }
 
 /// 把 infer 的本机 UDS 路由跑起来（绑定与删除套接字）。
+#[cfg(unix)]
 async fn serve_infer_uds(
     socket: std::path::PathBuf,
     router: Router,
@@ -667,15 +613,6 @@ pub async fn open_test_registry(dir: &std::path::Path) -> Arc<infer::Registry> {
     )
     .await
     .expect("打开 infer Registry")
-}
-
-/// 把 `EngineEndpoint` 还原成配置字符串给 `EngineBackend::connect`。
-fn format_box_endpoint(endpoint: &boxes::backend::EngineEndpoint) -> String {
-    match endpoint {
-        boxes::backend::EngineEndpoint::Unix(value) => value.clone(),
-        boxes::backend::EngineEndpoint::NamedPipe(value) => format!("npipe://{value}"),
-        boxes::backend::EngineEndpoint::Ssh(value) => format!("ssh://{value}"),
-    }
 }
 
 /// 宿主自己装配 infer：用 infer 公开 API 建出同一份 `Registry`，

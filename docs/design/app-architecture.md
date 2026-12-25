@@ -16,7 +16,7 @@
 | `skill` | `crates/skill` | 二进制 `skill` 或内嵌：技能库（`SKILL.md`）索引与 MCP 服务 |
 | `boxes` | `crates/boxes` | 二进制 `boxes` 或内嵌：容器沙箱执行与管理 MCP 服务 |
 
-公共底座 `core`（`crates/core`）提供 `Context`、`Inference` 推理循环、MCP 客户端 `McpServer`/`McpConfig`、A2A 调用助手、`safe_fs` 安全文件、`Cancel` 协作取消。各功能 crate 编译期只依赖 `core`，彼此不直接依赖；组合全部发生在 `app`（`crates/desktop`，编译期依赖四个组件库）与 A2A/MCP 协议（运行期）。
+公共底座 `core`（`crates/core`）提供 `Context`、`Inference` 推理循环、MCP 客户端 `McpServer`/`McpConfig`、A2A 调用助手、`dir_ops` 安全文件、`Cancel` 协作取消。各功能 crate 编译期只依赖 `core`，彼此不直接依赖；组合全部发生在 `app`（`crates/desktop`，编译期依赖四个组件库）与 A2A/MCP 协议（运行期）。
 
 ### 两种部署形态对比
 
@@ -52,7 +52,7 @@ flowchart TB
     API["/api/* 与 SSE：会话门面、策略审批、归档、模型配置转发"]
     AMCP["/api/mcp 聚合 MCP（HostHandler）"]
     subgraph BUILTIN["宿主内置工具层"]
-      LOCAL["local_* 本机工具（Landlock + safe_fs）"]
+      LOCAL["local_* 本机工具（Landlock + dir_ops）"]
       MEM["memory_* 归档读写"]
       SET["settings_* / policy_* 配置与策略集"]
       SBOX["sandbox_* 沙箱生命周期管理"]
@@ -96,7 +96,7 @@ flowchart TB
 5. 工具真正执行发生在宿主的 `/api/mcp`（`agent_mcp.rs`）：
    - 先查当前策略集 `allow / ask / off`（共用 `requires_approval` 判定）：`off` 不执行并直接报错；`ask` 且本会话未放行时**只推 `approval-requested`（带 `approval.id`）与 `approval` 事件**，不预先推 `input-available`（避免先亮运行灯膜再跳审批）。阻塞等待 `POST /api/approval/{id}`（`once` / `session` / `deny`），批准后立刻推 `input-available` 再执行；拒绝返回 `output-denied`（errorText `用户拒绝`），前端显示 `已拒绝`。
    - 不需要审批的工具一进来就推 `input-available` 并写入 `session.json`。
-   - 执行分发：`local_*` -> `local_tools`（子进程预执行设 Landlock 只读根+可写工作目录与 `/tmp`，文件操作用 `safe_fs` openat2）；`memory_*` -> `memory/`；`settings_*`/`policy_*` -> 宿主 `config.json`（模型 `policy_create` 只能新建策略集，不能改 `active`）；`sandbox_*` -> 直接调内存中的 `boxes_service`；其余上游工具 -> `call_upstream` 按工具所属上游服务器拼 URL 与 token，**每次新建一次 MCP 客户端连接**，调用后取文本内容并关闭连接。
+   - 执行分发：`local_*` -> `local_tools`（子进程预执行设 Landlock 只读根+可写工作目录与 `/tmp`，文件操作用 `dir_ops` openat2）；`memory_*` -> `memory/`；`settings_*`/`policy_*` -> 宿主 `config.json`（模型 `policy_create` 只能新建策略集，不能改 `active`）；`sandbox_*` -> 直接调内存中的 `boxes_service`；其余上游工具 -> `call_upstream` 按工具所属上游服务器拼 URL 与 token，**每次新建一次 MCP 客户端连接**，调用后取文本内容并关闭连接。
    - 执行结果或错误直接由宿主推 SSE `tool`（`output-available` / `output-error`）给前端，同时把文本结果作为 MCP 结果返回给 `infer`。
 6. `infer` 的 A2A 流式事件经 `core::a2a::Emitter` 折叠为 `text` / `reasoning` SSE 发给前端；回合结束后宿主把界面消息与 `contextId` 写入 `session.json` 并推 `done`。
 7. 策略集默认有四套（`strict` / `standard` / `relaxed` / `open`），默认激活 `standard`：`local_*` 与 `settings_set` 为 `Ask`，其余未列名工具按 `"*"` 为 `Allow`。因此沙箱 `shell`/`fs_*`、skill 全部工具（含内嵌 Dangerous 面）、khala 写工具在 `standard` 下默认直接放行。
@@ -127,7 +127,7 @@ flowchart TB
 ### app（`crates/desktop`：单一 Tauri 应用 = 宿主 + 集成组件 + 前端）
 - `host.rs`：唯一组合根，负责端口、内存 token、四个模块路由合并、上游工具预拉取缓存（`refresh_upstream` 把 skill/khala/boxes 工具定义拉入 `upstream_defs`）与关闭清理。
 - `agent_mcp.rs`：对模型暴露聚合 MCP，统一施加 `allow/ask/off` 策略、审批等待、事件推送与上游转发。工具目录去重注意：同名工具重名时 `infer` 侧会报 `DuplicateTool`（内置与上游名字按命名规则分开：`local_*` 本机前缀，裸 `shell`/`fs_*` 沙箱层）。
-- `local_tools.rs` / `landlock.rs` / `safe_fs`：本机层在 `<data_dir>/workspace` 下执行，Landlock 限制子进程写权限，`safe_fs` 用 `openat2`/`RESOLVE_BENEATH` 防路径逃逸。Windows 无 Landlock，属 Linux 平台特性（PRD 不变量 11 明确 Linux 原型）。
+- `local_tools.rs` / `landlock.rs` / `dir_ops`：本机层在 `<data_dir>/workspace` 下执行，Landlock 限制子进程写权限，`dir_ops` 用 `openat2`/`RESOLVE_BENEATH` 防路径逃逸。`local_shell` 在 Linux 用 Landlock，macOS 用本地 bash/sh，Windows 用 PowerShell；`local_fs_*` 与 `dir_ops` 全平台通用。
 - `desktop.rs`（`src/main.rs` 只做入口调用）：后台线程建 Tokio 运行时跑 `host::run`（默认 `127.0.0.1:0`），拿到 `base_url` 后用 Tauri 打开 `WebviewUrl::External`（无 Tauri IPC 命令）；有 X11 显示且未设 `GDK_BACKEND` 时强制 `x11`（规避 WebKitGTK 2.54 Wayland 分数缩放 bug）；macOS 用 Overlay 标题栏，其余平台自绘窗口按钮。打包配置：Linux AppImage，macOS app/dmg，Windows nsis/msi。
 
 ## 6. 状态与文件存储对照

@@ -1013,8 +1013,31 @@ async fn browser_save_与_screenshot_save_as_写入统一目录空间() {
 
     let env = TestEnv::start("save-tools").await;
     let local_root = env.dir.join("local-ws");
-    let sb_root = env.dir.join("boxes/workspaces");
-    let base_space = core::save_space::SaveSpace::new(local_root.clone(), sb_root.clone());
+    let sb_root = env.dir.join("sim-target-fs");
+    struct SimTargetWriter {
+        root: std::path::PathBuf,
+    }
+    #[async_trait::async_trait]
+    impl core::save_space::SandboxWriter for SimTargetWriter {
+        async fn write_sandbox_file(
+            &self,
+            name: &str,
+            rel: &std::path::Path,
+            bytes: &[u8],
+        ) -> Result<String, String> {
+            let dest = self.root.join(name).join(rel);
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            std::fs::write(&dest, bytes).map_err(|e| e.to_string())?;
+            Ok(dest.to_string_lossy().into_owned())
+        }
+    }
+    let base_space = core::save_space::SaveSpace::new(local_root.clone()).with_sandbox_writer(
+        std::sync::Arc::new(SimTargetWriter {
+            root: sb_root.clone(),
+        }),
+    );
     env.manager.set_save_space(base_space.clone());
 
     let png_for_route = png_bytes.clone();
