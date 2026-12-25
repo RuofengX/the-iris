@@ -43,6 +43,7 @@ import {
 import {
   applyChatEvent,
   normalizeRestoredMessages,
+  provisionalTitle,
   setApprovalDecision,
   settleStreamingParts,
 } from "@/lib/stream"
@@ -374,6 +375,20 @@ export default function App() {
         return
       }
 
+      // 第一条消息点发送：侧栏先立刻把「新对话」换成临时短标题，后台 SSE `title` 再补精炼标题。
+      const currentSummary = conversationsRef.current.find((c) => c.id === conversationId)
+      const currentTitle = currentSummary?.title ?? runtime.title
+      if (
+        !legacyMode &&
+        !runtime.messages.some((m) => m.role === "user") &&
+        (!currentTitle || currentTitle === "新对话")
+      ) {
+        const optimisticTitle = provisionalTitle(text)
+        setConversations((prev) =>
+          prev.map((c) => (c.id === conversationId ? { ...c, title: optimisticTitle } : c))
+        )
+      }
+
       const userMessage: UiMessage = {
         id: crypto.randomUUID(),
         role: "user",
@@ -403,6 +418,20 @@ export default function App() {
           legacyMode ? undefined : conversationId
         )) {
           if (event.event === "done") {
+            continue
+          }
+          if (event.event === "title") {
+            try {
+              const payload = JSON.parse(event.data) as { title?: unknown }
+              if (typeof payload?.title === "string" && payload.title.trim()) {
+                const nextTitle = payload.title.trim()
+                setConversations((prev) =>
+                  prev.map((c) => (c.id === conversationId ? { ...c, title: nextTitle } : c))
+                )
+              }
+            } catch {
+              // 忽略坏帧，不阻塞正文流。
+            }
             continue
           }
           let payload: unknown = null

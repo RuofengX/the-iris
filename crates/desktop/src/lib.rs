@@ -18,5 +18,6 @@ pub mod policy;
 pub mod scope;
 pub mod session;
 pub mod state;
+pub mod title;
 pub mod tools;
 pub mod turn;

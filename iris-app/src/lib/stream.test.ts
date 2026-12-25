@@ -3,6 +3,7 @@ import test from "node:test"
 import {
   applyToolEvent,
   normalizeRestoredMessages,
+  provisionalTitle,
   setApprovalDecision,
   settleStreamingParts,
 } from "./stream.ts"
@@ -71,4 +72,11 @@ test("审批决定：允许立即转执行态、拒绝转 output-denied，后续
   const legacy = applyToolEvent([tool("t1", "input-available")], { id: "t1", state: "output-error", errorText: "用户拒绝" }) as ToolPart[]
   assert.equal(legacy[0].state, "output-denied")
   assert.equal(legacy[0].errorText, "已拒绝")
+})
+
+test("即时临时标题：跳过代码围栏行、去装饰并限长", () => {
+  assert.equal(provisionalTitle("# 帮我写一个测试\n第二行"), "帮我写一个测试")
+  assert.equal(provisionalTitle("```json\n{"), "{")
+  assert.equal(provisionalTitle("   "), "新对话")
+  assert.equal(Array.from(provisionalTitle("字".repeat(40))).length, 20)
 })

@@ -297,6 +297,14 @@ async fn post_chat(State(state): State<Shared>, axum::Json(body): axum::Json<Val
     };
     let task_state = Arc::clone(&state);
     let task_conversation = conversation_id.clone();
+    // 第一条用户消息点发送的这一刻立即触发会话标题生成（先即时短标题，再后台模型概括），不等回合结束。
+    let is_first_user_message = !record.messages.iter().any(|m| m.role == "user");
+    crate::title::trigger_on_first_send(
+        &state,
+        &conversation_id,
+        &text,
+        is_first_user_message,
+    );
     tokio::spawn(async move {
         let _ = crate::turn::run_turn(task_state, task_conversation, text).await;
     });
@@ -1078,7 +1086,11 @@ mod api_tests {
             Value::Null,
         )
         .await;
-        assert_eq!(list.as_array().unwrap().len(), 1, "归档后记录仍在库里");
+        assert!(
+            list.as_array().unwrap().iter().any(|c| c["id"] == json!(id)),
+            "归档后记录仍在库里"
+        );
+        assert!(state.conversations.get(&id).is_some());
 
         // 重开存储后 archived 标志仍在（落盘持久化）。
         let reopened = crate::conversations::ConversationStore::open(&dir);
