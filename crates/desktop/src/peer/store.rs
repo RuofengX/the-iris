@@ -608,6 +608,7 @@ pub fn is_loopback_addr(addr: &str) -> bool {
 
 /// 建私有目录（已存在不报错），Unix 上收紧到 0700。
 pub fn create_private_dir(dir: &Path) -> io::Result<()> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     builder.recursive(true).mode(0o700);

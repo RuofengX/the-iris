@@ -20,7 +20,9 @@
 
 use std::future::Future;
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::fd::{AsFd, OwnedFd};
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream};
 use std::path::{Path, PathBuf};
@@ -30,7 +32,9 @@ use rmcp::service::ServiceExt;
 use rmcp::transport::async_rw::AsyncRwTransport;
 use rmcp::transport::stdio_pipes;
 use rmcp::{RoleServer, ServerHandler};
-use rustix::fs::{AtFlags, FlockOperation, Mode, OFlags};
+use rustix::fs::{FlockOperation, Mode, OFlags};
+#[cfg(target_os = "linux")]
+use rustix::fs::AtFlags;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
@@ -105,8 +109,28 @@ impl Default for SocketOptions {
 /// 再作用到该 FD 上（与 [`apply_socket_permissions_fd`] 同一套逻辑）：不跟随
 /// 符号链接，也不会误改被替换成普通文件的路径。语义与旧实现一致。
 pub fn apply_socket_permissions(path: &Path, options: &SocketOptions) -> io::Result<()> {
-    let fd = open_socket_file(path)?;
-    apply_socket_permissions_fd(&fd, options)
+    #[cfg(target_os = "linux")]
+    {
+        let fd = open_socket_file(path)?;
+        apply_socket_permissions_fd(&fd, options)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // macOS 等 BSD Unix 没有 `O_PATH` 与 `AT_EMPTY_PATH`：先用 symlink_metadata
+        // 拒绝符号链接与普通文件，再对套接字路径做 chown/chmod。
+        let meta = std::fs::symlink_metadata(path)?;
+        if !meta.file_type().is_socket() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} 不是套接字文件", path.display()),
+            ));
+        }
+        if let Some(gid) = options.group {
+            std::os::unix::fs::chown(path, None, Some(gid))?;
+        }
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(options.mode))
+    }
 }
 
 /// 对打开的文件系统套接字条目 FD 设置所属组与权限（先 chown 再 chmod）。
@@ -114,27 +138,39 @@ pub fn apply_socket_permissions(path: &Path, options: &SocketOptions) -> io::Res
 /// 要传的是文件系统里套接字文件的 FD（例如 `O_PATH|O_NOFOLLOW` 打开它），
 /// **不是**监听用的 socket fd：Linux 上监听 socket fd 的 `fchmod`/`fchown`
 /// 只改 sockfs inode，不改文件系统里的套接字文件（`fstat(listener)` 与
-/// `stat(path)` 看到的不是同一个 inode）。这里用 `chownat(..., AT_EMPTY_PATH)`
-/// 与 `/proc/self/fd/<fd>` 作用在已打开的那个 inode 上，绑定后路径被同目录
-/// 进程替换也影响不到它。
+/// `stat(path)` 看到的不是同一个 inode）。Linux 下用 `chownat(..., AT_EMPTY_PATH)`
+/// 与 `/proc/self/fd/<fd>`；其他 Unix 下用标准 `fchown`/`fchmod`。
 pub fn apply_socket_permissions_fd(fd: impl AsFd, options: &SocketOptions) -> io::Result<()> {
-    let fd = fd.as_fd();
-    if let Some(gid) = options.group {
-        rustix::fs::chownat(
-            fd,
-            "",
-            None,
-            Some(rustix::fs::Gid::from_raw(gid)),
-            AtFlags::EMPTY_PATH,
-        )
-        .map_err(errno_to_io)?;
+    #[cfg(target_os = "linux")]
+    {
+        let fd = fd.as_fd();
+        if let Some(gid) = options.group {
+            rustix::fs::chownat(
+                fd,
+                "",
+                None,
+                Some(rustix::fs::Gid::from_raw(gid)),
+                AtFlags::EMPTY_PATH,
+            )
+            .map_err(errno_to_io)?;
+        }
+        let proc_path = format!("/proc/self/fd/{}", fd.as_raw_fd());
+        rustix::fs::chmod(proc_path.as_str(), Mode::from_bits_truncate(options.mode))
+            .map_err(errno_to_io)
     }
-    let proc_path = format!("/proc/self/fd/{}", fd.as_raw_fd());
-    rustix::fs::chmod(proc_path.as_str(), Mode::from_bits_truncate(options.mode))
-        .map_err(errno_to_io)
+    #[cfg(not(target_os = "linux"))]
+    {
+        let fd = fd.as_fd();
+        if let Some(gid) = options.group {
+            rustix::fs::fchown(fd, None, Some(rustix::fs::Gid::from_raw(gid)))
+                .map_err(errno_to_io)?;
+        }
+        rustix::fs::fchmod(fd, Mode::from_bits_truncate(options.mode)).map_err(errno_to_io)
+    }
 }
 
 /// 以 `O_PATH|O_NOFOLLOW` 打开套接字文件本身，并确认它确实是套接字。
+#[cfg(target_os = "linux")]
 fn open_socket_file(path: &Path) -> io::Result<OwnedFd> {
     let fd = rustix::fs::open(
         path,
@@ -250,8 +286,7 @@ fn bind_unix_blocking(path: &Path, options: SocketOptions) -> Result<StdUnixList
     }
 
     let listener = StdUnixListener::bind(path).map_err(|source| bind_error(path, source))?;
-    let permissions =
-        open_socket_file(path).and_then(|fd| apply_socket_permissions_fd(&fd, &options));
+    let permissions = apply_socket_permissions(path, &options);
     if let Err(source) = permissions {
         let _ = std::fs::remove_file(path);
         return Err(bind_error(path, source));

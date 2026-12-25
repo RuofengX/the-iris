@@ -108,6 +108,7 @@ pub struct A2aCardBuilder {
     bearer: Option<String>,
     allow_self: bool,
     self_url: Option<String>,
+    #[cfg_attr(not(unix), allow(dead_code))]
     socket: Option<PathBuf>,
     cancel: Option<Cancel>,
     /// 宿主配置好的 reqwest 客户端（钉证书、禁重定向）：给了就走官方传输工厂。
