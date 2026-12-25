@@ -53,22 +53,32 @@ CREATE INDEX IF NOT EXISTS tasks_card_view
     ON tasks (agent_id, card_instance, terminal_seq);
 ";
 
-/// 打开 SQLite 库：父目录不存在时按 0700 创建，新建的库文件收紧到 0600（均受
-/// umask 再收紧）；已存在的目录与文件不改。卡片库与任务库共用这一处。
+/// 打开 SQLite 库：父目录不存在时创建（Unix 按 0700），新建的库文件在 Unix 上
+/// 收紧到 0600（均受 umask 再收紧）；已存在的目录与文件不改。卡片库与任务库共用
+/// 这一处。非 Unix（Windows）不设 POSIX 权限位：用户目录的 ACL 已经把数据隔到
+/// 当前用户。
 pub(crate) fn open_private(path: &Path) -> Result<Connection, String> {
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
     {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(parent)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)
+                .map_err(|error| format!("创建数据库目录失败: {error}"))?;
+        }
+        #[cfg(not(unix))]
+        std::fs::create_dir_all(parent)
             .map_err(|error| format!("创建数据库目录失败: {error}"))?;
     }
+    #[cfg(unix)]
     let existed = path.exists();
     let conn = Connection::open(path).map_err(|error| error.to_string())?;
+    #[cfg(unix)]
     if !existed {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
@@ -1214,6 +1224,7 @@ mod tests {
     }
 
     /// 新建任务库目录 0700、库文件 0600（与卡片库/会话库一致）。
+    #[cfg(unix)]
     #[tokio::test]
     async fn 任务库目录与文件权限收紧() {
         use std::os::unix::fs::PermissionsExt;

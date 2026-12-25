@@ -1380,7 +1380,38 @@ async fn 跨主体不能读取或取消别人的任务() {
     );
 }
 
-/// `allow_self` 自调用：调用方是外部 token 主体 A（不是 infer 自己的 uid），子任务
+/// 起本机内部入口：Unix 是 UDS（peer uid 即本进程 euid），非 Unix 是宿主回环
+/// TCP 并写回注册表基址。
+async fn serve_local(
+    registry: &Arc<Registry>,
+    socket: &Path,
+) -> tokio::task::JoinHandle<()> {
+    let service = infer::server::uds_router(Arc::clone(registry));
+    #[cfg(unix)]
+    {
+        let listener = tokio::net::UnixListener::bind(socket).expect("绑定 UDS");
+        let service = service.into_make_service_with_connect_info::<infer::server::PeerUid>();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, service).await;
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = socket;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("绑回环端口");
+        let addr = listener.local_addr().expect("本机地址");
+        registry.set_local_tcp_url(format!("http://{addr}"));
+        let service = service.into_make_service_with_connect_info::<infer::server::PeerUid>();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, service).await;
+        })
+    }
+}
+
+/// `allow_self` 自调用：调用方是外部 token 主体 A（不是 infer 自己的 uid），子
+/// 任务
 /// 仍能跑通且主体继承父任务主体；B 读不到 A 的任务。
 #[tokio::test]
 async fn 自调用子任务继承父任务主体() {
@@ -1412,13 +1443,9 @@ async fn 自调用子任务继承父任务主体() {
     )
     .await;
 
-    // 本机 UDS 入口：真实套接字，peer uid 就是本进程的 uid，对执行器是「内部调用」。
-    let listener = tokio::net::UnixListener::bind(&socket).expect("绑定 UDS");
-    let service = infer::server::uds_router(Arc::clone(&registry))
-        .into_make_service_with_connect_info::<infer::server::PeerUid>();
-    let uds = tokio::spawn(async move {
-        let _ = axum::serve(listener, service).await;
-    });
+    // 本机入口：Unix 是真实 UDS（peer uid 就是本进程的 uid，对执行器是「内部调用」）；
+    // 非 Unix 是宿主回环 TCP 并写回基址。
+    let uds = serve_local(&registry, &socket).await;
 
     // 对外 HTTP 入口：A 有自己的 token，B 是另一个 token 主体。
     let auth_a = Arc::new(ExternalAuth::new(TOKEN, None));

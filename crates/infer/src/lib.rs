@@ -13,9 +13,10 @@
 //!   `mcp` 与所有卡片共享的 `default_mcp`。每张卡片对外同时提供 JSON-RPC
 //!   （`/agents/<id>/jsonrpc`）与官方 HTTP+JSON / REST（`/agents/<id>/rest`）两个
 //!   绑定，卡片的 `supportedInterfaces` 都列出。infer 自己不实现沙箱。
-//! - 两套入口：本机 Unix 套接字免鉴权；配置了 `http.listen` 时另开一个对外
-//!   HTTP 入口，带 Bearer 鉴权、卡片增删改查，并给没自带 `iris.mcp` 的推理请求
-//!   注入 boxes 沙箱工具。
+//! - 两套入口：本机入口免鉴权（Unix 是 Unix 域套接字，Windows 是宿主在
+//!   `127.0.0.1` 上的回环 TCP，见 [`Registry::set_local_tcp_url`]）；配置了
+//!   `http.listen` 时另开一个对外 HTTP 入口，带 Bearer 鉴权、卡片增删改查，并
+//!   给没自带 `iris.mcp` 的推理请求注入 boxes 沙箱工具。
 //! - 嵌入模式（宿主进程在自己的 tokio 运行时里跑 infer，例如 `iris-app`）：
 //!   用 [`config::Config::into_embedded`] 注入内存里的 token 与 boxes MCP 配置
 //!   （不落盘 token 文件、不用 boxes 套接字拼装），[`build`] 照常建服务，然后
