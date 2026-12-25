@@ -132,9 +132,10 @@ fn main() {
                 .title("Iris")
                 .inner_size(1180.0, 820.0)
                 .min_inner_size(720.0, 520.0);
-            // 所有平台都不用原生窗体边框与原生标题栏：边框、圆角、拖拽区与窗口按钮全部由前端自绘。
-            // macOS 也不用原生 Overlay 外框（避免在自绘窗体外再叠一层原生框），左上角红黄绿按钮同样自绘。
-            let builder = builder.decorations(false).transparent(true);
+            // 所有平台都不用原生窗体边框与原生标题栏：边框、拖拽区与窗口按钮全部由前端自绘。
+            // 不开 transparent：WebKitGTK 在透明窗口 + backdrop-filter 下会出现顶部白条与视口错位；
+            // 改为不透明窗口 + 自绘 1px 外框线（外角为直角），macOS 左上角红黄绿同样自绘。
+            let builder = builder.decorations(false);
             builder.build()?;
             Ok(())
         })
