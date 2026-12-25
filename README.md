@@ -3,6 +3,13 @@
 the-iris 项目的 Rust 工作区：以上下文为中心的 agent 基础件，分成七个 crate（六个服务/库 crate 加一个端到端测试 crate）。
 桌面端 `iris-app/` 正在按 React 重构（只有一个会话的极简前端，接入 infer / khala / boxes / skill），PRD 见 [`docs/prd/iris-app.md`](docs/prd/iris-app.md)。桌面应用 `app` 在 `crates/desktop`（Tauri 2，包名与二进制 `iris-app`，内含宿主与四个集成组件）：Linux 打 AppImage（`bash scripts/package-appimage.sh`），macOS 打 app/dmg，Windows 打 nsis/msi。
 
+## 三端打包 CI
+
+`.github/workflows/desktop-build.yml` 在 Linux、Windows、macOS 各自的 GitHub runner 上原生构建安装包（不在 Linux 交叉编 macOS / MinGW）：
+
+- **手动触发**：GitHub → Actions → `desktop-build` → Run workflow；三端产物以 Artifacts 形式下载（保留 30 天），不创建 Release。
+- **标签发布**：推送 `v*` 标签（如 `git tag v0.1.0 && git push origin v0.1.0`），除 Artifacts 外还会自动创建同名草稿 GitHub Release 并上传安装包（Linux AppImage、Windows NSIS `.exe` 与 MSI `.msi`、macOS arm64 DMG）。
+
 ## 工作区结构
 
 ```text
