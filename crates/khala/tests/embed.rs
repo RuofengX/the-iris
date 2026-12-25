@@ -40,14 +40,16 @@ impl Drop for TempDir {
 
 /// 嵌入模式的配置：不靠环境变量，所有路径在临时目录下。
 fn embedded_config(dir: &Path) -> KhalaConfig {
+    let a2a = A2aConfig {
+        socket: dir.join("infer.sock").display().to_string(),
+        ..A2aConfig::default()
+    };
     KhalaConfig {
         socket: dir.join("khala.sock").display().to_string(),
         db_dir: dir.join("db").display().to_string(),
         node_socket_dir: dir.join("node-sockets").display().to_string(),
         retries: 0,
-        a2a: A2aConfig {
-            socket: dir.join("infer.sock").display().to_string(),
-        },
+        a2a,
         ..KhalaConfig::default()
     }
 }

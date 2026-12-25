@@ -10,10 +10,11 @@
 //! - `http.listen` / `http.write_listen` 在嵌入模式下不生效，也不走
 //!   `KhalaConfig::load` 的 `validate_http` 校验（listener 来自宿主，凭据来自内存）。
 //!
-//! 不变的部分：[`App::from_config`] 照旧按 `node_socket_dir()` 起节点作用域 UDS
-//! 端点（infer 经它回调提交节点结果，是进程内部通路），A2A 派发器照旧按
-//! `a2a.socket_path()` 连 infer。不装信号处理：退出时机由宿主的 `shutdown` future
-//! 决定。
+//! 不变的部分：[`App::from_config`] 照旧按 `node_socket_dir()` 起节点作用域端点
+//! （infer 经它回调提交节点结果，是进程内部通路；Unix 走 UDS，非 Unix 走回环 TCP
+//! + 一次尝试专用的 Bearer 凭据），A2A 派发器照旧按 `a2a.socket_path()`（Unix）或
+//! `a2a.base_url()`（非 Unix）连 infer。不装信号处理：退出时机由宿主的 `shutdown`
+//! future 决定。
 
 use std::fmt;
 use std::sync::Arc;
@@ -72,8 +73,8 @@ pub enum EmbedError {
 /// TCP 监听上 → 等 `shutdown`；退出时 `app.shutdown_all()`。
 ///
 /// 不装信号处理、不绑 UDS 读/写套接字（节点作用域端点仍按 `node_socket_dir` 走
-/// UDS，那是进程内部通路）。`shutdown` 完成后返回 `Ok(())`；任一端点监听出错返回
-/// [`EmbedError::Serve`]，同样先 `shutdown_all` 再返回。
+/// UDS，非 Unix 下走回环 TCP，那是进程内部通路）。`shutdown` 完成后返回 `Ok(())`；
+/// 任一端点监听出错返回 [`EmbedError::Serve`]，同样先 `shutdown_all` 再返回。
 pub async fn serve_embedded(
     config: KhalaConfig,
     serve: EmbeddedServe,

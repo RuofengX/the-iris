@@ -2,6 +2,9 @@
 //!
 //! 用 rmcp 自己的 Streamable HTTP 客户端经 Unix 域套接字连真实 `khala serve`，
 //! 不手写 JSON-RPC；节点推理不调用真实 infer。
+//!
+//! 整个文件只在 Unix 上编译：`khala serve` 子进程的读/写端点是 Unix 域套接字。
+#![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};

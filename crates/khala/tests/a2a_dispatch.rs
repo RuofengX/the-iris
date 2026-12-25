@@ -3,6 +3,9 @@
 //! 用官方 `a2a-server-lf` 在 Unix 套接字上起假 infer，用真实的 `A2aDispatcher`
 //! （[`App::from_config`] 自己建的那个）走完整的「调度 → 取卡片 → 发任务 →
 //! 结果与用量写回图」。协议类型、传输与服务端全部复用上游，不手写 JSON-RPC。
+//!
+//! 整个文件只在 Unix 上编译：假 infer 挂在 Unix 域套接字上（Windows 没有 UDS）。
+#![cfg(unix)]
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -268,14 +271,16 @@ async fn start_fake_infer(
 }
 
 fn khala_config(dir: &Path, infer_socket: &Path) -> KhalaConfig {
+    let a2a = A2aConfig {
+        socket: infer_socket.display().to_string(),
+        ..A2aConfig::default()
+    };
     KhalaConfig {
         socket: dir.join("khala.sock").display().to_string(),
         db_dir: dir.join("db").display().to_string(),
         node_socket_dir: dir.join("node-sockets").display().to_string(),
         retries: 0,
-        a2a: A2aConfig {
-            socket: infer_socket.display().to_string(),
-        },
+        a2a,
         ..KhalaConfig::default()
     }
 }
