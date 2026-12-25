@@ -25,12 +25,13 @@ import {
 } from "@/components/ui/tooltip"
 import {
   closeWindow,
+  drawsMacTrafficLights,
   drawsWindowControls,
   inDesktop,
-  isMac,
   minimizeWindow,
   startWindowDrag,
   toggleMaximizeWindow,
+  toggleWindowFullscreen,
 } from "@/lib/desktop"
 import { toggleThemeMode } from "@/lib/theme"
 import { cn } from "@/lib/utils"
@@ -141,28 +142,63 @@ export function TopBar({
 
   const desktop = inDesktop()
   const customControls = drawsWindowControls()
-  // macOS 的系统红绿灯叠在顶栏左侧，要留出位置。
-  const macLeftPadding = desktop && isMac()
+  const macLights = drawsMacTrafficLights()
+
+  const onTitleBarBlank = (target: EventTarget | null) => {
+    const el = target as HTMLElement | null
+    return !el?.closest("button, input, select, textarea, a, [role='button'], [role='switch']")
+  }
 
   return (
     <header
       className="app-header relative z-20 h-10 shrink-0 select-none border-b bg-sidebar"
-      // 桌面壳没有原生标题栏：顶栏非交互空白处按下即拖窗口。
+      // 桌面壳没有原生标题栏：顶栏非交互空白处按下即拖窗口，双击切换最大化。
       onMouseDown={(event) => {
-        if (!desktop || event.button !== 0) {
-          return
-        }
-        const target = event.target as HTMLElement | null
-        if (target?.closest("button, input, select, textarea, a, [role='button'], [role='switch']")) {
+        if (!desktop || event.button !== 0 || !onTitleBarBlank(event.target)) {
           return
         }
         startWindowDrag()
       }}
+      onDoubleClick={(event) => {
+        if (!desktop || !onTitleBarBlank(event.target)) return
+        toggleMaximizeWindow()
+      }}
     >
       <div
-        className={cn("flex h-full w-full items-center justify-between gap-2 px-4", macLeftPadding && "!pl-[76px]")}
+        className={cn("flex h-full w-full items-center justify-between gap-2 px-4", desktop && "px-3")}
       >
       <div className="topbar-left flex min-w-0 items-center gap-2">
+        {macLights && (
+          <div className="mac-traffic-lights group flex shrink-0 items-center gap-2 pr-1" aria-label="窗口控制">
+            <button
+              aria-label="关闭窗口"
+              className="flex size-3 items-center justify-center rounded-full border border-black/15 bg-[#ff5f57] text-[#5b1d18]"
+              onClick={closeWindow}
+              title="关闭"
+              type="button"
+            >
+              <svg className="size-2 opacity-0 group-hover:opacity-100" viewBox="0 0 8 8"><path d="M1.5 1.5l5 5m0-5l-5 5" stroke="currentColor" strokeWidth="1.3" /></svg>
+            </button>
+            <button
+              aria-label="最小化窗口"
+              className="flex size-3 items-center justify-center rounded-full border border-black/15 bg-[#febc2e] text-[#5c3f0b]"
+              onClick={minimizeWindow}
+              title="最小化"
+              type="button"
+            >
+              <svg className="size-2 opacity-0 group-hover:opacity-100" viewBox="0 0 8 8"><path d="M1.5 4h5" stroke="currentColor" strokeWidth="1.3" /></svg>
+            </button>
+            <button
+              aria-label="切换全屏"
+              className="flex size-3 items-center justify-center rounded-full border border-black/15 bg-[#28c840] text-[#0e4918]"
+              onClick={toggleWindowFullscreen}
+              title="全屏"
+              type="button"
+            >
+              <svg className="size-2 opacity-0 group-hover:opacity-100" viewBox="0 0 8 8"><path d="M2 2h4v4" fill="none" stroke="currentColor" strokeWidth="1.2" /></svg>
+            </button>
+          </div>
+        )}
         <span className="wordmark flex shrink-0 items-center gap-2 text-foreground"><IrisMark className="size-[18px] shrink-0 text-foreground" />智瞳</span>
         <span
           className="topbar-status flex h-6 shrink-0 items-center gap-1.5 text-caption leading-4 text-muted-foreground"

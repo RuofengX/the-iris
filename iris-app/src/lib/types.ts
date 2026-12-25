@@ -30,6 +30,8 @@ export type AppState = {
 export type AgentInfo = {
   ref: string
   name: string
+  /** 头像图标：emoji 或短符号；空/缺省用默认机器人符号。 */
+  icon?: string
   description?: string
   kind: "local" | "peer"
   card_id: string
@@ -50,8 +52,10 @@ export type ConversationSummary = {
   created_at?: number
   updated_at?: number
   message_count?: number
-  /** 会话归属：local（缺省）= 我发起的会话；peer = 对端通过 A2A 调进来产生的会话。 */
+  /** 归属：local（缺省）= 我发起的会话；peer = 对端通过 A2A 调进来产生的会话。 */
   origin?: "local" | "peer"
+  /** 是否已归档：归档会话从主列表收起，在「归档会话」里查看，不会被删除。 */
+  archived?: boolean
   peer_id?: string | null
   peer_name?: string | null
   /** 该会话内未决 ask 审批数量（对端会话在会话列表显示角标）。 */

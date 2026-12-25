@@ -91,7 +91,7 @@ function safeCssValue(raw: string): string {
 const BASE_CARD_CSS = `
 *, *::before, *::after { box-sizing: border-box; }
 :root { color-scheme: var(--card-scheme, light); }
-html, body { margin: 0; padding: 0; background: transparent; color: var(--foreground, #152136); font-family: "PingFang SC", "Noto Sans SC", "Noto Sans CJK SC", "Microsoft YaHei", system-ui, sans-serif; font-size: 12px; line-height: 1.55; -webkit-font-smoothing: antialiased; }
+html, body { margin: 0; padding: 0; background: transparent; color: var(--foreground, #152136); font-family: "PingFang SC", "Noto Sans SC", "Noto Sans CJK SC", "Microsoft YaHei", system-ui, "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif; font-size: 12px; line-height: 1.55; -webkit-font-smoothing: antialiased; }
 body { padding: 6px 0; display: flow-root; overflow-wrap: anywhere; }
 h1, h2, h3, h4 { margin: 0 0 5px; font-weight: 600; line-height: 1.35; color: var(--foreground, #152136); }
 h1 { font-size: 16px; } h2 { font-size: 13px; } h3, h4 { font-size: 12px; }
@@ -113,18 +113,18 @@ th { font-weight: 500; color: var(--muted-foreground, #53647c); font-size: 11px;
 .tiny { font-size: 11px; }
 .mono { font-family: "Geist Mono", ui-monospace, monospace; }
 .card, .box, .metric { box-shadow: inset 0 1px var(--highlight, rgba(255,255,255,0.5)); }
-.card, .box { background: var(--card); border: 1px solid var(--border, #cad6e7); border-radius: 8px; padding: 10px 12px; }
+.card, .box { background: var(--card); border: 1px solid var(--border, #cad6e7); border-radius: var(--radius, 6px); padding: 10px 12px; }
 .glow { background: var(--accent); border-color: transparent; }
 .grid { display: grid; gap: 10px; }
 .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
-.metric { display: flex; flex-direction: column; gap: 2px; padding: 10px 12px; border-radius: 8px; background: var(--muted, #ebf1fa); border: 1px solid var(--border, #cad6e7); }
+.metric { display: flex; flex-direction: column; gap: 2px; padding: 10px 12px; border-radius: var(--radius, 6px); background: var(--muted, #ebf1fa); border: 1px solid var(--border, #cad6e7); }
 .metric b, .metric .value { font-size: 20px; line-height: 1.2; font-weight: 600; letter-spacing: -0.01em; }
 .badge { display: inline-flex; align-items: center; height: 20px; padding: 0 6px; border-radius: 5px; font-size: 11px; line-height: 1; border: 1px solid var(--border, #cad6e7); color: var(--muted-foreground, #53647c); background: transparent; white-space: nowrap; }
 .badge-blue, .badge.primary { color: var(--primary); background: color-mix(in srgb, var(--primary) 10%, transparent); border-color: color-mix(in srgb, var(--primary) 22%, transparent); }
 .badge-green { color: #4a6e5d; border-color: rgba(74,110,93,.22); background: rgba(74,110,93,.08); }
 .badge-amber { color: #7d6440; border-color: rgba(125,100,64,.24); background: rgba(125,100,64,.08); }
-.btn { display: inline-flex; align-items: center; justify-content: center; gap: 5px; height: 28px; padding: 0 10px; border-radius: 6px; font-size: 12px; font-family: inherit; cursor: pointer; border: 1px solid var(--border, #cad6e7); background: var(--card, #fff); color: var(--foreground, #152136); transition: background-color .15s, border-color .15s, color .15s; }
+.btn { display: inline-flex; align-items: center; justify-content: center; gap: 5px; height: 28px; padding: 0 10px; border-radius: var(--control-radius, 4px); font-size: 12px; font-family: inherit; cursor: pointer; border: 1px solid var(--border, #cad6e7); background: var(--card, #fff); color: var(--foreground, #152136); transition: background-color .15s, border-color .15s, color .15s; }
 .btn:hover { background: var(--muted, #ebf1fa); }
 .btn-primary, .btn.primary { background-color: #2d3c4a; background-image: linear-gradient(180deg, #364757, #293743); color: #f4f7fa; border-color: transparent; box-shadow: inset 0 1px 0 rgba(255,255,255,.22), 0 2px 8px rgba(30,45,60,.16); }
 .btn-primary:hover, .btn.primary:hover { background-color: #35485a; background-image: linear-gradient(180deg, #3f5366, #2e3f4e); color: #ffffff; }
@@ -132,7 +132,7 @@ th { font-weight: 500; color: var(--muted-foreground, #53647c); font-size: 11px;
 .kv > :nth-child(odd) { color: var(--muted-foreground, #53647c); }
 .bar { height: 4px; border-radius: 99px; background: var(--muted, #cad6e7); overflow: hidden; }
 .bar > i { display: block; height: 100%; border-radius: inherit; background: var(--primary); }
-input, select, textarea { font: inherit; font-size: 12px; color: var(--foreground); background: var(--card); border: 1px solid var(--border); border-radius: 6px; padding: 4px 8px; outline: none; }
+input, select, textarea { font: inherit; font-size: 12px; color: var(--foreground); background: var(--card); border: 1px solid var(--border); border-radius: var(--control-radius, 4px); padding: 4px 8px; outline: none; }
 :is(button, a, input, textarea):focus-visible { outline: 2px solid color-mix(in srgb, var(--primary) 45%, transparent); outline-offset: 1px; }
 @media (max-width: 380px) { .grid-3 { grid-template-columns: 1fr; } .row { flex-wrap: wrap; } }
 @media (prefers-reduced-motion: reduce) { .btn { transition: none; } }

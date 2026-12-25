@@ -128,7 +128,7 @@ flowchart TB
 - `host.rs`：唯一组合根，负责端口、内存 token、四个模块路由合并、上游工具预拉取缓存（`refresh_upstream` 把 skill/khala/boxes 工具定义拉入 `upstream_defs`）与关闭清理。
 - `agent_mcp.rs`：对模型暴露聚合 MCP，统一施加 `allow/ask/off` 策略、审批等待、事件推送与上游转发。工具目录去重注意：同名工具重名时 `infer` 侧会报 `DuplicateTool`（内置与上游名字按命名规则分开：`local_*` 本机前缀，裸 `shell`/`fs_*` 沙箱层）。
 - `local_tools.rs` / `landlock.rs` / `dir_ops`：本机层在 `<data_dir>/workspace` 下执行，Landlock 限制子进程写权限，`dir_ops` 用 `openat2`/`RESOLVE_BENEATH` 防路径逃逸。`local_shell` 在 Linux 用 Landlock，macOS 用本地 bash/sh，Windows 用 PowerShell；`local_fs_*` 与 `dir_ops` 全平台通用。
-- `desktop.rs`（`src/main.rs` 只做入口调用）：后台线程建 Tokio 运行时跑 `host::run`（默认 `127.0.0.1:0`），拿到 `base_url` 后用 Tauri 打开 `WebviewUrl::External`（无 Tauri IPC 命令）；有 X11 显示且未设 `GDK_BACKEND` 时强制 `x11`（规避 WebKitGTK 2.54 Wayland 分数缩放 bug）；macOS 用 Overlay 标题栏，其余平台自绘窗口按钮。打包配置：Linux AppImage，macOS app/dmg，Windows nsis/msi。
+- `desktop.rs`（`src/main.rs` 只做入口调用）：后台线程建 Tokio 运行时跑 `host::run`（默认 `127.0.0.1:0`），拿到 `base_url` 后用 Tauri 打开 `WebviewUrl::External`（无 Tauri IPC 命令）；有 X11 显示且未设 `GDK_BACKEND` 时强制 `x11`（规避 WebKitGTK 2.54 Wayland 分数缩放 bug）；所有平台 `decorations(false)` + `transparent(true)` 不使用原生窗框与标题栏：自绘 1px 外框与 `--radius` 圆角（最大化/全屏时撤掉）、边缘拖拽缩放、右上角窗口按钮；macOS 在自绘顶栏左上角自绘红黄绿窗口灯，不在自绘窗体外再叠原生框。打包配置：Linux AppImage，macOS app/dmg，Windows nsis/msi。
 
 ## 6. 状态与文件存储对照
 

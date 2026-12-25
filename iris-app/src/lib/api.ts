@@ -140,6 +140,38 @@ export async function getAgents(): Promise<AgentInfo[] | null> {
   return asArray<AgentInfo>(res.agents)
 }
 
+export type AgentCardDraft = {
+  id: string
+  name: string
+  icon?: string
+  description?: string
+  system_prompt?: string
+  model?: string
+}
+
+/** POST /api/cards：新建本机智能体卡（infer Registry::create 落库）。 */
+export async function createAgentCard(input: AgentCardDraft): Promise<{ id: string }> {
+  const res = await request<unknown>("/api/cards", {
+    method: "POST",
+    body: JSON.stringify(input),
+  })
+  if (!isRecord(res) || typeof res.id !== "string" || !res.id) {
+    throw new Error("创建智能体卡返回格式异常")
+  }
+  return { id: res.id }
+}
+
+/** PATCH /api/cards/{id}：局部更新卡片字段（例如只改头像 icon）。 */
+export async function patchAgentCard(
+  id: string,
+  patch: Record<string, unknown>
+): Promise<void> {
+  await request<unknown>(`/api/cards/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: JSON.stringify({ patch }),
+  })
+}
+
 /** GET /api/conversations：会话摘要列表。接口未上线时返回 null，调用方降级单会话。 */
 export async function listConversations(): Promise<ConversationSummary[] | null> {
   const res = await requestOr<unknown>("/api/conversations", null)
@@ -178,10 +210,10 @@ export function getConversation(id: string): Promise<ConversationSnapshot> {
   return request<ConversationSnapshot>(`/api/conversations/${encodeURIComponent(id)}`)
 }
 
-/** PATCH /api/conversations/{id}：改会话元数据（标题）。 */
+/** PATCH /api/conversations/{id}：改会话元数据（标题、归档状态）。 */
 export function patchConversation(
   id: string,
-  input: { title: string }
+  input: { title?: string; archived?: boolean }
 ): Promise<ConversationSummary> {
   return request(`/api/conversations/${encodeURIComponent(id)}`, {
     method: "PATCH",
@@ -189,7 +221,7 @@ export function patchConversation(
   })
 }
 
-/** DELETE /api/conversations/{id}：删除会话记录（不影响卡片本身）。 */
+/** DELETE /api/conversations/{id}：底层接口保留兼容；界面统一走归档，不再调用删除。 */
 export function deleteConversation(id: string): Promise<{ ok: true }> {
   return request(`/api/conversations/${encodeURIComponent(id)}`, {
     method: "DELETE",

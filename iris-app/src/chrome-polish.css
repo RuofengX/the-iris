@@ -394,9 +394,9 @@ html[data-ui-skin="1"] .session-rail .conv-row .conv-row-meta {
   transition: opacity 0.08s ease, visibility 0s linear 0s;
 }
 
-/* 垃圾桶覆盖在右侧固定槽位：不占文档流宽度（标题与 meta 永不重排）。
-   meta 先淡出并 visibility:hidden 保留占位，垃圾桶随后淡入，杜绝交叉淡化重影与跳位。 */
-html[data-ui-skin="1"] .session-rail .rail-conversations .conv-row .conv-row-trash {
+/* 归档按钮覆盖在右侧固定槽位：不占文档流宽度（标题与 meta 永不重排）。
+   meta 先淡出并 visibility:hidden 保留占位，归档按钮随后淡入，杜绝交叉淡化重影与跳位。 */
+html[data-ui-skin="1"] .session-rail .rail-conversations .conv-row .conv-row-archive {
   top: 50% !important;
   right: 5px !important;
   width: 20px !important;
@@ -422,20 +422,20 @@ html[data-ui-skin="1"] .session-rail .rail-conversations .conv-row:is(:hover, :f
   transition: opacity 0.08s ease, visibility 0s linear 0.08s;
 }
 
-html[data-ui-skin="1"] .session-rail .rail-conversations .conv-row:is(:hover, :focus-within) .conv-row-trash {
+html[data-ui-skin="1"] .session-rail .rail-conversations .conv-row:is(:hover, :focus-within) .conv-row-archive {
   opacity: 1 !important;
   visibility: visible;
   pointer-events: auto;
   transition: opacity 0.12s ease 0.05s, visibility 0s linear 0.05s, background-color 0.12s ease, color 0.12s ease;
 }
 
-html[data-ui-skin="1"] .session-rail .rail-conversations .conv-row .conv-row-trash:hover {
+html[data-ui-skin="1"] .session-rail .rail-conversations .conv-row .conv-row-archive:hover {
   background: rgba(110, 125, 145, 0.10) !important;
-  color: var(--destructive) !important;
+  color: var(--foreground) !important;
   box-shadow: none !important;
 }
 
-html[data-ui-skin="1"] .session-rail .conv-row .conv-row-trash > svg {
+html[data-ui-skin="1"] .session-rail .conv-row .conv-row-archive > svg {
   width: 13px !important;
   height: 13px !important;
 }

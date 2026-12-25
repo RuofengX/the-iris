@@ -47,6 +47,8 @@ const THEME_VARS = [
   "--glow-a",
   "--highlight",
   "--glow",
+  "--radius",
+  "--control-radius",
 ]
 
 /** 读取宿主当前主题的真实 CSS 变量值，注入 iframe 保证卡片与 Iris 原生配色一致。 */
@@ -108,7 +110,7 @@ function AiGeneratedCard({ doc }: { doc: UiCardDoc }) {
   }, [doc.html, doc.title])
 
   return (
-    <div className="my-1 w-full" data-generative-ui="ai-card">
+    <div className="my-1 w-full overflow-hidden rounded-[var(--radius)]" data-generative-ui="ai-card">
       <iframe
         ref={iframeRef}
         title={doc.title || "AI 生成卡片"}

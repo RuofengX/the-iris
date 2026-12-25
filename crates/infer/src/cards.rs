@@ -445,6 +445,7 @@ impl Registry {
             )));
         }
         let mut spec = spec;
+        spec.icon = clean_icon(&spec.icon);
         if id == DEFAULT_CARD_ID {
             if !spec.default {
                 return Err(CardError::Conflict(
@@ -976,7 +977,13 @@ fn check_spec(mut spec: InferAgent) -> Result<InferAgent, CardError> {
     let id = spec.id.trim().to_string();
     validate_agent_id(&id).map_err(CardError::Invalid)?;
     spec.id = id;
+    spec.icon = clean_icon(&spec.icon);
     Ok(spec)
+}
+
+/// 头像只保留 trim 后的前 16 个字符，避免超长文本撑坏侧边栏与选择网格。
+fn clean_icon(raw: &str) -> String {
+    raw.trim().chars().take(16).collect()
 }
 
 /// 最多一张卡片可以标 `default`。
@@ -1222,6 +1229,16 @@ fn default_prompt(spec: &InferAgent, id: &str, tools: &[DynamicTool]) -> String 
 #[cfg(test)]
 mod tests {
     use super::validate_agent_id;
+
+    #[test]
+    fn 卡片头像_icon_兼容旧数据并截断超长文本() {
+        let legacy: crate::config::InferAgent =
+            serde_json::from_value(serde_json::json!({"id": "a", "name": "A"})).expect("旧卡片 JSON");
+        assert_eq!(legacy.icon, "");
+        assert_eq!(super::clean_icon("  🦊  "), "🦊");
+        assert_eq!(super::clean_icon("abcdef").chars().count(), 6);
+        assert_eq!(super::clean_icon(&"🦊".repeat(30)).chars().count(), 16);
+    }
 
     #[test]
     fn 智能体_id_只收小写字母数字与连字符() {

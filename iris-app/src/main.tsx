@@ -8,6 +8,7 @@ import "./markdown-polish.css"
 import "./skins/lumon-flat.css"
 import "./skins/lumon-palettes.css"
 import App from "./App"
+import { WindowFrame } from "./components/window-frame"
 import { initTheme } from "./lib/theme"
 import { initLumon } from "./lib/lumon"
 
@@ -19,6 +20,8 @@ initTheme()
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
-    <App />
+    <WindowFrame>
+      <App />
+    </WindowFrame>
   </StrictMode>
 )

@@ -8,6 +8,7 @@ use std::convert::Infallible;
 use std::sync::Arc;
 
 use axum::Router;
+use axum::Json;
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, Sse};
@@ -37,6 +38,8 @@ pub fn router(state: Shared) -> Router {
         .route("/api/archive", post(post_archive))
         .route("/api/mcp", any(handle_mcp))
         .route("/api/agents", get(get_agents))
+        .route("/api/cards", post(create_card))
+        .route("/api/cards/{id}", axum::routing::patch(patch_card))
         .route(
             "/api/conversations",
             get(list_conversations).post(create_conversation),
@@ -687,14 +690,27 @@ async fn get_conversation(State(state): State<Shared>, Path(id): Path<String>) -
     axum::Json(snapshot).into_response()
 }
 
-/// `PATCH /api/conversations/{id}`：改标题。
+/// `PATCH /api/conversations/{id}`：改会话元数据（可选 `title`、`archived`）。
+/// 归档只是从主列表收起并放进「归档会话」，不删除记录、不清空消息、不撤销会话权限。
 async fn patch_conversation(
     State(state): State<Shared>,
     Path(id): Path<String>,
     axum::Json(body): axum::Json<Value>,
 ) -> Response {
-    let title = body.get("title").and_then(Value::as_str).unwrap_or("");
-    match state.conversations.set_title(&id, title) {
+    if state.conversations.get(&id).is_none() {
+        return (
+            StatusCode::NOT_FOUND,
+            axum::Json(json!({"error": format!("会话不存在：{id}")})),
+        )
+            .into_response();
+    }
+    if let Some(title) = body.get("title").and_then(Value::as_str) {
+        state.conversations.set_title(&id, title);
+    }
+    if let Some(archived) = body.get("archived").and_then(Value::as_bool) {
+        state.conversations.set_archived(&id, archived);
+    }
+    match state.conversations.get(&id) {
         Some(record) => axum::Json(conversation_json(&state, &record)).into_response(),
         None => (
             StatusCode::NOT_FOUND,
@@ -746,6 +762,7 @@ async fn get_agents(State(state): State<Shared>) -> axum::Json<Value> {
             agents.push(json!({
                 "ref": format!("local:{}", spec.id),
                 "name": spec.name,
+                "icon": spec.icon,
                 "description": spec.description,
                 "kind": "local",
                 "card_id": spec.id,
@@ -781,6 +798,67 @@ async fn get_agents(State(state): State<Shared>) -> axum::Json<Value> {
         let _ = peer;
     }
     axum::Json(json!({"agents": agents}))
+}
+
+/// 卡片错误映射：与 infer `/infer/cards` 的 HTTP 状态码与 `{error}` 信封一致。
+fn card_api_error(error: infer::CardError) -> Response {
+    use infer::CardError;
+    let status = match &error {
+        CardError::Invalid(_) => StatusCode::BAD_REQUEST,
+        CardError::NotFound(_) => StatusCode::NOT_FOUND,
+        CardError::Conflict(_) => StatusCode::CONFLICT,
+        CardError::Build(_) | CardError::Store(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (status, axum::Json(json!({ "error": error.to_string() }))).into_response()
+}
+
+/// `POST /api/cards`：宿主内直接调 `Registry::create` 建卡（界面「新建会话 → 新建卡片」用）。
+/// 不接受 `default=true`（与 `card_create` 工具一致：默认卡只有 iris）。
+async fn create_card(State(state): State<Shared>, Json(body): Json<Value>) -> Response {
+    let Some(registry) = state.infer_registry.get() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(json!({"error": "推理服务尚未就绪，请稍后重试"})),
+        )
+            .into_response();
+    };
+    let mut spec: infer::config::InferAgent = match serde_json::from_value(body) {
+        Ok(spec) => spec,
+        Err(error) => {
+            return card_api_error(infer::CardError::Invalid(format!("卡片字段不合法：{error}")));
+        }
+    };
+    if spec.default && spec.id.trim() != infer::DEFAULT_CARD_ID {
+        return card_api_error(infer::CardError::Conflict(
+            "只有默认卡 iris 能标 default = true".to_string(),
+        ));
+    }
+    spec.default = spec.id.trim() == infer::DEFAULT_CARD_ID;
+    match registry.create(spec).await {
+        Ok(created) => axum::Json(serde_json::to_value(created).unwrap_or(Value::Null)).into_response(),
+        Err(error) => card_api_error(error),
+    }
+}
+
+/// `PATCH /api/cards/{id}`：局部更新卡片（如只改头像 `{ "patch": { "icon": "🦊" } }`）。
+async fn patch_card(
+    State(state): State<Shared>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let Some(registry) = state.infer_registry.get() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(json!({"error": "推理服务尚未就绪，请稍后重试"})),
+        )
+            .into_response();
+    };
+    let patch = body.get("patch").cloned().unwrap_or_else(|| body.clone());
+    let expected = body.get("expected_revision").and_then(Value::as_u64);
+    match registry.patch(&id, patch, expected).await {
+        Ok(updated) => axum::Json(serde_json::to_value(updated).unwrap_or(Value::Null)).into_response(),
+        Err(error) => card_api_error(error),
+    }
 }
 
 /// `/api/mcp`：宿主聚合 MCP 端点。
@@ -828,4 +906,202 @@ async fn handle_mcp(State(state): State<Shared>, request: Request) -> Response {
         eprintln!("api/mcp 返回 {}", response.status());
     }
     response
+}
+
+#[cfg(test)]
+mod api_tests {
+    use super::*;
+    use tower::ServiceExt;
+
+    async fn test_state() -> (std::path::PathBuf, Arc<HostState>) {
+        let dir = std::env::temp_dir().join(format!(
+            "iris-api-card-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = boxes::backend::cli::CliBackend::connect(
+            vec!["/bin/true".to_string()],
+            5,
+            boxes::backend::EngineChoice::Podman,
+        )
+        .await
+        .unwrap();
+        let backend: Arc<dyn boxes::backend::ContainerBackend> = Arc::new(backend);
+        let config = boxes::config::Config {
+            workspace_root: dir.join("boxes-ws").display().to_string(),
+            ..Default::default()
+        };
+        let boxes_service =
+            Arc::new(boxes::service::Service::new(config, backend).unwrap());
+        let state = HostState::new(
+            dir.clone(),
+            "http://127.0.0.1:9".to_string(),
+            crate::state::Tokens {
+                infer: "infer-token".to_string(),
+                host: "host-token".to_string(),
+                skill: "skill-token".to_string(),
+                khala_read: "kr".to_string(),
+                khala_write: "kw".to_string(),
+                boxes: "boxes-token".to_string(),
+            },
+            boxes_service,
+        );
+
+        let store = core::SessionStore::open(dir.join("infer.db")).await.unwrap();
+        let shared = Arc::new(infer::executor::Shared::new(store, Some(256)));
+        let key_file = dir.join("test-provider.key");
+        std::fs::write(&key_file, "sk-test-only").unwrap();
+        let provider = core::config::Provider {
+            model: "deepseek-chat".to_string(),
+            base_url: Some("http://127.0.0.1:1/v1".to_string()),
+            api_key_file: Some(key_file.display().to_string()),
+            ..Default::default()
+        };
+        let registry = infer::Registry::open(infer::cards::RegistryOptions {
+            store_path: dir.join("cards.db"),
+            seed: Vec::new(),
+            base: "http://localhost".to_string(),
+            socket: dir.join("infer.sock"),
+            tools: Vec::new(),
+            model: Arc::new(move |reference| {
+                core::config::build_model(&provider, &BTreeMap::new(), reference)
+                    .map_err(|error| error.to_string())
+            }),
+            shared,
+            provider_key_file: dir.join("provider.key"),
+            runtime_provider: Arc::new(std::sync::RwLock::new(None)),
+        })
+        .await
+        .unwrap();
+        let _ = state.infer_registry.set(registry);
+        (dir, state)
+    }
+
+    async fn call_json(
+        state: Arc<HostState>,
+        method: axum::http::Method,
+        uri: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let app = router(state);
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), 1024 * 1024).await.unwrap();
+        let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, value)
+    }
+
+    #[tokio::test]
+    async fn 卡片_api_建卡改头像并在_agents_目录返回_icon() {
+        let (dir, state) = test_state().await;
+        let (status, created) = call_json(
+            Arc::clone(&state),
+            axum::http::Method::POST,
+            "/api/cards",
+            json!({"id": "fox-writer", "name": "狐狸写手", "icon": "  🦊  ", "description": "写推文"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "建卡响应：{created}");
+        assert_eq!(created.get("icon").and_then(Value::as_str), Some("🦊"));
+
+        let (status, agents) = call_json(
+            Arc::clone(&state),
+            axum::http::Method::GET,
+            "/api/agents",
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let fox = agents["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["ref"] == "local:fox-writer")
+            .cloned()
+            .expect("新卡出现在 /api/agents");
+        assert_eq!(fox["icon"], "🦊");
+
+        let (status, patched) = call_json(
+            Arc::clone(&state),
+            axum::http::Method::PATCH,
+            "/api/cards/fox-writer",
+            json!({"patch": {"icon": "✨"}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(patched["icon"], "✨");
+
+        let (status, conflict) = call_json(
+            Arc::clone(&state),
+            axum::http::Method::POST,
+            "/api/cards",
+            json!({"id": "bad-default", "name": "x", "default": true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(conflict["error"].is_string());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn 会话归档_patch_只改归档标志不删除会话也不改时间() {
+        let (dir, state) = test_state().await;
+        let (status, created) = call_json(
+            Arc::clone(&state),
+            axum::http::Method::POST,
+            "/api/conversations",
+            json!({"agent_ref": "local:iris", "title": "保留我"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let id = created["id"].as_str().unwrap().to_string();
+        let updated_before = state.conversations.get(&id).unwrap().updated_at;
+
+        let (status, patched) = call_json(
+            Arc::clone(&state),
+            axum::http::Method::PATCH,
+            &format!("/api/conversations/{id}"),
+            json!({"archived": true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "归档响应：{patched}");
+        assert_eq!(patched["archived"], json!(true));
+        assert_eq!(patched["title"], json!("保留我"), "只传 archived 不能把标题清空");
+        assert_eq!(patched["updated_at"], json!(updated_before), "归档不改会话时间");
+
+        let (_, list) = call_json(
+            Arc::clone(&state),
+            axum::http::Method::GET,
+            "/api/conversations",
+            Value::Null,
+        )
+        .await;
+        assert_eq!(list.as_array().unwrap().len(), 1, "归档后记录仍在库里");
+
+        // 重开存储后 archived 标志仍在（落盘持久化）。
+        let reopened = crate::conversations::ConversationStore::open(&dir);
+        assert_eq!(reopened.get(&id).map(|r| r.archived), Some(true));
+
+        let (_, unarchived) = call_json(
+            Arc::clone(&state),
+            axum::http::Method::PATCH,
+            &format!("/api/conversations/{id}"),
+            json!({"archived": false}),
+        )
+        .await;
+        assert_eq!(unarchived["archived"], json!(false));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

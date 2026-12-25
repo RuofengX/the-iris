@@ -139,12 +139,12 @@ pub fn builtin_specs() -> Vec<(&'static str, &'static str, Value)> {
         ),
         (
             "card_create",
-            "新建一张智能体卡片（字段对齐 infer 卡片定义）",
-            json!({"type": "object", "properties": {"id": {"type": "string"}, "name": {"type": "string"}, "description": {"type": "string"}, "system_prompt": {"type": "string"}, "model": {"type": "string"}, "temperature": {"type": "number"}, "shared": {"type": "boolean"}, "allow_delegate": {"type": "boolean"}, "allow_self": {"type": "boolean"}, "default": {"type": "boolean"}}, "required": ["id", "name"]}),
+            "新建一张智能体卡片（字段对齐 infer 卡片定义；icon 优先用内置图标 key：bot/cat/code/flask/palette/rocket/sparkles/pen 等，也可填 emoji）",
+            json!({"type": "object", "properties": {"id": {"type": "string"}, "name": {"type": "string"}, "icon": {"type": "string", "description": "头像图标：内置图标 key（如 bot、cat、code、flask、palette、rocket、pen）或 emoji，留空用默认机器人图标"}, "description": {"type": "string"}, "system_prompt": {"type": "string"}, "model": {"type": "string"}, "temperature": {"type": "number"}, "shared": {"type": "boolean"}, "allow_delegate": {"type": "boolean"}, "allow_self": {"type": "boolean"}, "default": {"type": "boolean"}}, "required": ["id", "name"]}),
         ),
         (
             "card_update",
-            "局部修改一张智能体卡片（patch 为 JSON 对象；可带 revision 防并发覆盖）",
+            "局部修改一张智能体卡片（patch 为 JSON 对象，可改 icon 头像、name、system_prompt 等；可带 revision 防并发覆盖）",
             json!({"type": "object", "properties": {"id": {"type": "string"}, "patch": {"type": "object"}, "revision": {"type": "number"}}, "required": ["id", "patch"]}),
         ),
         (

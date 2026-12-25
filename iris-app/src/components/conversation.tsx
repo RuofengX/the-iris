@@ -46,6 +46,7 @@ import {
   isReasoningTempOpen,
   segmentRenderBlocks,
   isSegmentLive,
+  rejoinSplitFencedCode,
   summarizeProcessSegment,
   type ProcessItem,
 } from "@/lib/process-segments"
@@ -71,16 +72,18 @@ function buildAssistantBlocks(
     part.type === "tool" &&
     resolveGenerativeToolName({ type: part.type, name: part.name }) === "render_ui"
 
+  // 先修复被工具调用截断的未闭合代码围栏，避免拆段后闭合围栏错位成新开围栏吞掉正文。
+  const balancedParts = rejoinSplitFencedCode(parts)
   const groups: Array<{ items: MessagePart[]; isTail: boolean }> = []
   let current: MessagePart[] = []
-  for (let i = 0; i < parts.length; i += 1) {
-    const part = parts[i]
+  for (let i = 0; i < balancedParts.length; i += 1) {
+    const part = balancedParts[i]
     if (isGenPart(part)) {
       if (current.length) {
         groups.push({ items: current, isTail: false })
         current = []
       }
-      groups.push({ items: [part], isTail: i === parts.length - 1 })
+      groups.push({ items: [part], isTail: i === balancedParts.length - 1 })
     } else {
       current.push(part)
     }
