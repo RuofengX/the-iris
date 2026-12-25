@@ -14,6 +14,9 @@
 //! - 每个端点一套 `StreamableHttpService` 与 `LocalSessionManager`，会话与
 //!   HTTP 协议全部复用上游 `rmcp` 与 `axum`；这里只保留 skill 的三套工具面
 //!   与端点命名（`.write`、`.dangerous`）。
+//! - 宿主嵌入模式用 [`mcp_router`] 直接挂到自己的回环路由，或用
+//!   [`serve_mcp_tcp`] 在回环 TCP 上监听；这部分全平台可用（Windows 不提供
+//!   UDS 守护进程，`serve_unix` 只在 Unix 编译）。
 //!
 //! SEP-2640 的 `skills/list`、`resources/list` 与 `resources/directory/read` 都
 //! 按配置的 `page_size` 分页，游标是偏移量字符串：非数字游标是 `-32602`
@@ -37,29 +40,14 @@ use tokio::net::UnixListener;
 #[cfg(unix)]
 pub use core::daemon::{SocketOptions, bind_unix, bind_unix_with};
 
+/// Unix 下与 UDS 脚手架共用错误类型。
 #[cfg(unix)]
 pub use core::daemon::DaemonError;
 
-/// 非 Unix 平台的守护进程错误占位类型（非 Unix 不提供 UDS 守护进程）。
+/// 非 Unix 平台没有 UDS 脚手架，只剩回环 TCP 监听的 IO 错误，直接复用 `std::io::Error`，
+/// 不另造同名包装类型。
 #[cfg(not(unix))]
-mod non_unix_err {
-    /// 守护进程错误。
-    #[derive(Debug)]
-    pub struct DaemonError(pub std::io::Error);
-    impl From<std::io::Error> for DaemonError {
-        fn from(e: std::io::Error) -> Self {
-            Self(e)
-        }
-    }
-    impl std::fmt::Display for DaemonError {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "{}", self.0)
-        }
-    }
-    impl std::error::Error for DaemonError {}
-}
-#[cfg(not(unix))]
-pub use non_unix_err::DaemonError;
+pub use std::io::Error as DaemonError;
 
 pub mod mcp;
 
