@@ -55,6 +55,102 @@ fn default_dist() -> std::path::PathBuf {
     std::path::PathBuf::from("iris-app/dist")
 }
 
+/// Linux 输入法自配置：Nix devShell / 直接运行二进制时 GTK 默认 immodule 目录里没有 `im-ibus.so`，
+/// 且 Wayland 下宿主 ibus-daemon 只在 `~/.config/ibus/bus/` 写地址文件、不写 X11 `_IBUS_ADDRESS` 根属性，
+/// 不补这几个环境变量中文输入法会完全没反应。只在用户未显式设 `GTK_IM_MODULE` 且本机确有 ibus-daemon 时设置。
+// SAFETY: 仅在 main 最开头、任何工作线程与 GTK 初始化之前调用，此时环境变量无并发访问。
+#[cfg(target_os = "linux")]
+fn set_env(k: &str, v: impl AsRef<std::ffi::OsStr>) {
+    unsafe { std::env::set_var(k, v) }
+}
+
+#[cfg(target_os = "linux")]
+fn setup_linux_ime() {
+    if std::env::var_os("GTK_IM_MODULE").is_some() || std::env::var_os("IRIS_APP_DISABLE_IME_AUTO").is_some() {
+        return;
+    }
+    // 确认本机确有 ibus-daemon 在跑，避免在非 IBus 环境硬开 ibus。
+    let mut daemon_pid = None;
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let Some(pid_str) = entry.file_name().to_str().map(str::to_string) else { continue };
+            if pid_str.chars().all(|c| c.is_ascii_digit())
+                && std::fs::read_to_string(entry.path().join("comm")).ok().as_deref()
+                    == Some("ibus-daemon\n")
+            {
+                daemon_pid = pid_str.parse::<u32>().ok();
+                break;
+            }
+        }
+    }
+    let Some(pid) = daemon_pid else {
+        return;
+    };
+
+    if std::env::var_os("IBUS_ADDRESS").is_none() {
+        if let Some(home) = std::env::var_os("HOME") {
+            let bus_dir = std::path::PathBuf::from(home).join(".config/ibus/bus");
+            if let Ok(entries) = std::fs::read_dir(bus_dir) {
+                for path in entries.flatten().map(|e| e.path()).filter(|p| p.is_file()) {
+                    if let Ok(text) = std::fs::read_to_string(path) {
+                        let addr = text.lines().find_map(|l| l.strip_prefix("IBUS_ADDRESS="));
+                        let file_pid = text.lines().find_map(|l| l.strip_prefix("IBUS_DAEMON_PID=")).and_then(|s| s.trim().parse::<u32>().ok());
+                        if let Some(addr) = addr.filter(|a| !a.trim().is_empty()) {
+                            if file_pid.is_none() || file_pid == Some(pid) {
+                                set_env("IBUS_ADDRESS", addr.trim());
+                                if file_pid == Some(pid) {
+                                    set_env("IBUS_DAEMON_PID", pid.to_string());
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // GTK 找不到 ibus 模块文件时，在 nix store 里找 im-ibus.so 并写一份单模块 cache 指给 GTK。
+    if std::env::var_os("GTK_IM_MODULE_FILE").is_none() {
+        if let Ok(entries) = std::fs::read_dir("/nix/store") {
+            let mut candidates: Vec<std::path::PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter_map(|p| {
+                    let name = p.file_name()?.to_str()?.to_string();
+                    if name.contains("-ibus-") && !name.ends_with(".drv") {
+                        let so = p.join("lib/gtk-3.0/3.0.0/immodules/im-ibus.so");
+                        return so.is_file().then_some(so);
+                    }
+                    None
+                })
+                .collect();
+            candidates.sort();
+            if let Some(so) = candidates.last() {
+                let cache_path = iris_app::config::data_dir().join("immodules-ibus.cache");
+                if let Some(parent) = cache_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let content = format!(
+                    "# GTK+ Input Method Modules file\n\"{}\" \n\"ibus\" \"IBus (Intelligent Input Bus)\" \"ibus\" \"\" \"ja:ko:zh:*\" \n\n",
+                    so.display()
+                );
+                if std::fs::write(&cache_path, content).is_ok() {
+                    set_env("GTK_IM_MODULE_FILE", cache_path);
+                }
+            }
+        }
+    }
+
+    set_env("GTK_IM_MODULE", "ibus");
+    if std::env::var_os("XMODIFIERS").is_none() {
+        set_env("XMODIFIERS", "@im=ibus");
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn setup_linux_ime() {}
+
 /// 优先走 X11 后端（XWayland）。
 ///
 /// WebKitGTK 2.54 在 GNOME Wayland 的分数缩放（1.5x）下会把视口尺寸算成非法值
@@ -78,6 +174,7 @@ fn prefer_x11_backend() {
 
 fn main() {
     prefer_x11_backend();
+    setup_linux_ime();
     let options = DesktopOptions::from_env();
     let shutdown = core::Cancel::new();
     let base_url_slot: Arc<std::sync::Mutex<Option<String>>> =
