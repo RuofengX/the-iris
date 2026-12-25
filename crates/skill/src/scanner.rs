@@ -985,6 +985,30 @@ fn finalize(scans: Vec<RootScan>) -> ScanOutput {
     }
 }
 
+/// 文件摘要缓存的键：`(设备号, inode)`，同一文件经不同路径/symlink 进入也相同。
+///
+/// 目录环检测用的是 `core::dir_ops::fd_meta`；这里只管文件摘要缓存。
+/// Unix 用真的 `dev`/`ino`；Windows 没有已稳定的等价 API（`file_index` 还属
+/// unstable），改用「最后写入时间 + 创建时间」作近似键。它只影响缓存能否命中：
+/// 键不同的文件各自重算摘要（不串内容），键相同但 size/mtime 不同也会重算，
+/// 只有三者全同才会复用已算摘要。
+fn dev_ino(meta: &std::fs::Metadata) -> (u64, u64) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        (meta.last_write_time(), meta.creation_time())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        (0, meta.len())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1285,17 +1309,5 @@ mod tests {
         let error = scan_single(&root_cfg, 0, 0, &scope, "out", &outside, false)
             .expect_err("越界的 symlink 技能目录不应重扫成功");
         assert!(error.contains("已配置根之外"), "{error}");
-    }
-}
-
-fn dev_ino(meta: &std::fs::Metadata) -> (u64, u64) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        (meta.dev(), meta.ino())
-    }
-    #[cfg(not(unix))]
-    {
-        (0, meta.len())
     }
 }

@@ -12,14 +12,21 @@
 //! 配置只从 `IRIS_SKILL__*` 环境变量读（变量表见 `docs/design/config.md`）：
 //! 标量按 `__` 分层，`IRIS_SKILL__ROOTS` 是装 JSON 的根列表。没有配置文件、
 //! 没有 `--config`，也不生成默认配置。
+//!
+//! 非 Unix 平台（Windows）不提供独立 UDS 守护进程，`serve` 直接返回明确错误；
+//! 那里由宿主内嵌 [`skill::daemon::mcp_router`] / [`skill::daemon::serve_mcp_tcp`]
+//! 在回环端口上提供同一套 `/mcp` 路由。
 
 #[cfg(unix)]
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
+#[cfg(unix)]
 use skill::Library;
 use skill::config::Config;
+#[cfg(unix)]
 use skill::daemon::{self, SkillHandler};
+#[cfg(unix)]
 use skill::tools::ToolSurface;
 
 /// 命令行参数。
@@ -33,7 +40,7 @@ struct Args {
 /// 子命令。
 #[derive(Subcommand)]
 enum Command {
-    /// 监听 Unix 域套接字，提供 Streamable HTTP MCP 技能库服务。
+    /// 监听 Unix 域套接字，提供 Streamable HTTP MCP 技能库服务（仅 Unix）。
     Serve,
 }
 

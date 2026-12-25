@@ -419,6 +419,7 @@ mod tests {
         assert!(dangerous.dangerous);
     }
 
+    #[cfg(unix)]
     #[test]
     fn 套接字目录配置() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
