@@ -2,17 +2,18 @@ name: desktop-build
 
 # 三端原生构建：Linux / Windows / macOS 各自在对应系统的 GitHub runner 上原生编译 Tauri 安装包，
 # 不在 Linux 上交叉编译 macOS 或 MinGW Tauri（macOS 必须 Apple SDK，MinGW 下 aws-lc-sys 无法过 C 编译）。
-# 只编译并通过 upload-artifact 交付产物，不自动创建 GitHub Release（避免 Actions token 权限差异导致建 Release 失败）。
-# 三端都必须成功才会上传对应平台的产物并判定该 job 成功。
+# 三端原生构建：Linux / Windows 必过出包，macOS 允许失败（experimental: true）。
+# 通过 upload-artifact 上传构建产物；tag 推送触发时额外建 GitHub Release 并挂上三端安装包（有哪个传哪个，但 Linux 与 Windows 必须齐全）。
 
 on:
   workflow_dispatch:
   push:
     tags:
       - "v*"
+      - "0.*"
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: desktop-build-${{ github.ref }}
@@ -27,16 +28,20 @@ jobs:
           - platform: ubuntu-22.04
             artifact-name: iris-linux-x64-appimage
             upload-paths: target/release/bundle/appimage/*.AppImage
+            experimental: false
           - platform: windows-latest
             artifact-name: iris-windows-x64
             upload-paths: |
               target/release/bundle/nsis/*.exe
               target/release/bundle/msi/*.msi
+            experimental: false
           - platform: macos-latest
             artifact-name: iris-macos-arm64
             upload-paths: target/release/bundle/dmg/*.dmg
+            experimental: true
 
     runs-on: ${{ matrix.platform }}
+    continue-on-error: ${{ matrix.experimental }}
     timeout-minutes: 60
 
     steps:
@@ -90,7 +95,11 @@ jobs:
         with:
           tool: tauri-cli@2.11.0
 
-      - name: cargo tauri build（按平台配置生成安装包，不调用 GitHub Release API）
+      - name: Linux 宿主核心单测（确保 Linux 产物逻辑可用）
+        if: matrix.platform == 'ubuntu-22.04'
+        run: cargo test -p iris-app --lib
+
+      - name: cargo tauri build（按平台配置生成安装包）
         working-directory: crates/desktop
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
@@ -104,3 +113,28 @@ jobs:
           path: ${{ matrix.upload-paths }}
           if-no-files-found: error
           retention-days: 30
+
+  release:
+    name: 创建 GitHub Release 并上传安装包
+    needs: tauri
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: 下载三端构建产物
+        uses: actions/download-artifact@v7.0.0
+        with:
+          path: release-artifacts
+
+      - name: 校验 Linux 与 Windows 安装包并发布 Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mapfile -t FILES < <(find release-artifacts -type f \( -name "*.AppImage" -o -name "*.exe" -o -name "*.msi" -o -name "*.dmg" \))
+          printf '%s\n' "${FILES[@]}" | grep -q '\.AppImage$'
+          printf '%s\n' "${FILES[@]}" | grep -qE '\.(exe|msi)$'
+          if gh release view "$GITHUB_REF_NAME" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "${FILES[@]}" --repo "${{ github.repository }}" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "${FILES[@]}" --repo "${{ github.repository }}" --title "Iris $GITHUB_REF_NAME" --generate-notes
+          fi
