@@ -9,6 +9,93 @@
 
 import type { MessagePart, ReasoningPart, TextPart, ToolPart } from "./types.ts"
 
+type FenceMarker = { char: "`" | "~"; len: number }
+
+function isFenceCloseLine(line: string, fence: FenceMarker): boolean {
+  const m = line.match(/^ {0,3}(`+|~+)[ \t\r]*$/)
+  return Boolean(m && m[1][0] === fence.char && m[1].length >= fence.len)
+}
+
+function fenceOpenOnLine(line: string): FenceMarker | null {
+  const m = line.match(/^ {0,3}(`{3,}|~{3,})/)
+  if (!m) return null
+  const run = m[1]
+  const char = run[0] as "`" | "~"
+  // CommonMark：反引号围栏的信息串里不能再出现反引号，避免把行内代码当成开围栏。
+  if (char === "`" && line.slice(line.indexOf(run) + run.length).includes("`")) return null
+  return { char, len: run.length }
+}
+
+/** 扫描一段 Markdown 末尾是否仍处于未闭合的代码围栏内。 */
+function openFenceAtEnd(text: string): FenceMarker | null {
+  let open: FenceMarker | null = null
+  for (const line of text.split("\n")) {
+    if (open) {
+      if (isFenceCloseLine(line, open)) open = null
+    } else {
+      open = fenceOpenOnLine(line)
+    }
+  }
+  return open
+}
+
+/** 找到 text 中闭合指定围栏的位置：返回拼回原块的 head 与围栏后的剩余正文 rest。 */
+function splitAtClosingFence(text: string, fence: FenceMarker): { head: string; rest: string } | null {
+  const lines = text.split("\n")
+  for (let i = 0; i < lines.length; i += 1) {
+    if (isFenceCloseLine(lines[i], fence)) {
+      const head = lines.slice(0, i + 1).join("\n") + (i < lines.length - 1 ? "\n" : "")
+      const rest = lines.slice(i + 1).join("\n").replace(/^(?:[ \t]*\n)+/, "")
+      return { head, rest }
+    }
+  }
+  return null
+}
+
+/**
+ * 修复「代码块被工具调用拦腰截断」后的 Markdown 崩裂：
+ * 模型在正文里写 ```json 写到一半就去调工具（如 render_ui），工具返回后接着输出 `"default` 的残尾与闭合 ```。
+ * 若把工具前后的 text 分别交给 Streamdown 解析：前半段被强制闭合，后半段开头的闭合围栏反而变成新开围栏，
+ * 把后面的中文说明整段吞进带行号的代码框里。
+ *
+ * 这里把「后续 text 开头到闭合围栏之间的代码残片」直接拼回前面未闭合的代码块，
+ * 让代码块在工具/卡片之前完整闭合，后续正文以干净 Markdown 另起一段。
+ */
+export function rejoinSplitFencedCode(parts: MessagePart[]): MessagePart[] {
+  const result: MessagePart[] = parts.map((part) => (part.type === "text" ? { ...part } : part))
+  let openIdx: number | null = null
+
+  for (let i = 0; i < result.length; i += 1) {
+    const part = result[i]
+    if (part.type !== "text") continue
+
+    if (openIdx !== null) {
+      const openPart = result[openIdx]
+      const openFence = openPart.type === "text" ? openFenceAtEnd(openPart.text) : null
+      if (openFence && openPart.type === "text") {
+        const found = splitAtClosingFence(part.text, openFence)
+        if (found) {
+          openPart.text += found.head
+          if (found.rest.trim()) {
+            part.text = found.rest
+            openIdx = openFenceAtEnd(part.text) ? i : null
+          } else {
+            part.text = ""
+            openIdx = null
+          }
+          continue
+        }
+      }
+      openIdx = openFenceAtEnd(part.text) ? i : null
+      continue
+    }
+
+    if (openFenceAtEnd(part.text)) openIdx = i
+  }
+
+  return result.filter((part) => !(part.type === "text" && part.text.length === 0))
+}
+
 export type ProcessItem = ReasoningPart | ToolPart
 
 export type TurnSegment =

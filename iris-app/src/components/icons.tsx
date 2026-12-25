@@ -36,6 +36,7 @@ function createSolidIcon(exportName: string) {
 
 export const AlertTriangleIcon = createSolidIcon("AlertTriangleIcon")
 export const ArchiveIcon = createSolidIcon("ArchiveIcon")
+export const UnarchiveIcon = createSolidIcon("UnarchiveIcon")
 export const ArrowDownIcon = createSolidIcon("ArrowDownIcon")
 export const ArrowRightIcon = createSolidIcon("ArrowRightIcon")
 export const BlocksIcon = createSolidIcon("BlocksIcon")

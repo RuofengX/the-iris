@@ -5,6 +5,7 @@ import {
   hasPendingApprovalIn,
   isReasoningTempOpen,
   isSegmentLive,
+  rejoinSplitFencedCode,
   summarizeProcessSegment,
   segmentRenderBlocks,
   shouldExpandProcessSegment,
@@ -88,4 +89,52 @@ test("连续工具合并成横向平铺块，思考保持独立行并保留原�
   assert.equal(blocks[1].kind === "tools" && blocks[1].tools.length, 2)
   assert.equal(blocks[2].kind === "reasoning" && blocks[2].itemIndex, 3)
   assert.equal(blocks[3].kind === "tools" && blocks[3].tools.length, 2)
+})
+
+test("未闭合代码围栏被工具调用截断时，把闭合围栏前的代码残片拼回原代码块，后续正文不被吞进代码框", () => {
+  const head = "```json\n{\n  \"id\": \"tweet-writer\",\n  \"default"
+  const tail = '": false }\n```\n\n如果你说的“卡片”是推文样式 UI，卡片已经直接渲染在对话里了 👆\n\n（另外可以用 `card_create` 建出来。）'
+  const parts: MessagePart[] = [
+    { type: "text", text: head },
+    { ...tool("call_6", "output-available"), name: "render_ui" },
+    { type: "text", text: tail },
+  ]
+  const fixed = rejoinSplitFencedCode(parts)
+  assert.equal(fixed.length, 3)
+  assert.equal(fixed[0].type, "text")
+  assert.equal(fixed[0].type === "text" && fixed[0].text, head + '": false }\n```\n')
+  assert.equal(fixed[1].type, "tool")
+  assert.equal(fixed[2].type, "text")
+  assert.equal(
+    fixed[2].type === "text" && fixed[2].text.startsWith("如果你说的“卡片”"),
+    true
+  )
+  assert.equal(fixed[2].type === "text" && fixed[2].text.includes("```"), false)
+})
+
+test("代码围栏拼合：仅闭合残片无后续正文时不留空 text；无闭合围栏时保持原样交给 Streamdown 自动闭合", () => {
+  const onlyFence: MessagePart[] = [
+    { type: "text", text: "```json\n{\"a\":" },
+    { ...tool("c1", "output-available"), name: "render_ui" },
+    { type: "text", text: "1\n```\n" },
+  ]
+  const fixedOnlyFence = rejoinSplitFencedCode(onlyFence)
+  assert.equal(fixedOnlyFence.length, 2)
+  assert.equal(fixedOnlyFence[0].type === "text" && fixedOnlyFence[0].text, '```json\n{"a":1\n```\n')
+
+  const noClose: MessagePart[] = [
+    { type: "text", text: "```json\n{" },
+    { ...tool("c2", "output-available"), name: "shell" },
+    { type: "text", text: "这是工具后的正常说明" },
+  ]
+  const fixedNoClose = rejoinSplitFencedCode(noClose)
+  assert.equal(fixedNoClose[2].type === "text" && fixedNoClose[2].text, "这是工具后的正常说明")
+
+  const normalClosed: MessagePart[] = [
+    { type: "text", text: "```ts\nconst a = 1\n```" },
+    { ...tool("c3", "output-available"), name: "shell" },
+    { type: "text", text: "\n\n```bash\necho hi\n```\n收尾" },
+  ]
+  const fixedNormal = rejoinSplitFencedCode(normalClosed)
+  assert.deepEqual(fixedNormal, normalClosed)
 })

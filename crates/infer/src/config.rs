@@ -158,6 +158,8 @@ pub struct InferAgent {
     pub id: String,
     /// 卡片名。
     pub name: String,
+    /// 头像图标：emoji 或短符号（如 `🦊`、`✨`），留空由界面用默认机器人图标。
+    pub icon: String,
     /// 卡片描述。
     pub description: String,
     /// 卡片版本。
@@ -190,6 +192,7 @@ impl Default for InferAgent {
         Self {
             id: String::new(),
             name: String::new(),
+            icon: String::new(),
             description: String::new(),
             version: String::new(),
             model: String::new(),

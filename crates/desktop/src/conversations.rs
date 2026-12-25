@@ -36,6 +36,8 @@ pub struct ConversationRecord {
     pub task_id: Option<String>,
     /// 归属：`local`（我发起的）或 `peer`（对端调进来产生的）。
     pub origin: String,
+    /// 是否已归档（归档的会话不删除，收进「归档会话」列表，可取消归档恢复）。
+    pub archived: bool,
     /// 对端的 peer_id（`origin=peer` 或有对端卡引用时）。
     pub peer_id: Option<String>,
     /// 对端名称。
@@ -57,6 +59,7 @@ impl Default for ConversationRecord {
             context_id: None,
             task_id: None,
             origin: "local".to_string(),
+            archived: false,
             peer_id: None,
             peer_name: None,
             messages: Vec::new(),
@@ -86,6 +89,7 @@ impl ConversationRecord {
             "context_id": self.context_id,
             "task_id": self.task_id,
             "origin": self.origin,
+            "archived": self.archived,
             "peer_id": self.peer_id,
             "peer_name": self.peer_name,
             "pending_approvals": pending_approvals,
@@ -236,6 +240,7 @@ impl ConversationStore {
             context_id: file.context_id,
             task_id: file.task_id,
             origin: "local".to_string(),
+            archived: false,
             peer_id: None,
             peer_name: None,
             messages: file.messages,
@@ -279,6 +284,7 @@ impl ConversationStore {
             context_id: None,
             task_id: None,
             origin: "local".to_string(),
+            archived: false,
             peer_id: None,
             peer_name: None,
             messages: Vec::new(),
@@ -332,6 +338,7 @@ impl ConversationStore {
             context_id: Some(context_id.to_string()),
             task_id: None,
             origin: "peer".to_string(),
+            archived: false,
             peer_id: Some(peer_id.to_string()),
             peer_name: peer_name.map(str::to_string),
             messages: Vec::new(),
@@ -391,6 +398,17 @@ impl ConversationStore {
         let record = inner.records.get_mut(id)?;
         record.title = title.trim().to_string();
         record.updated_at = now_secs();
+        let cloned = record.clone();
+        drop(inner);
+        self.persist_record(&cloned);
+        Some(cloned)
+    }
+
+    /// 归档或取消归档一条会话：保留全部消息与上下文，不改动原 `updated_at`（不打乱列表时间排序）。
+    pub fn set_archived(&self, id: &str, archived: bool) -> Option<ConversationRecord> {
+        let mut inner = self.lock();
+        let record = inner.records.get_mut(id)?;
+        record.archived = archived;
         let cloned = record.clone();
         drop(inner);
         self.persist_record(&cloned);

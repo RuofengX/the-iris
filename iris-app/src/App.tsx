@@ -3,6 +3,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { AgentSidebar, describeAgent } from "@/components/sidebar"
+import { AgentAvatar } from "@/components/agent-avatar"
 import { PanelLeft } from "@/components/icons"
 import { BrowserPanel } from "@/components/browser-panel"
 import { ChatConversation } from "@/components/conversation"
@@ -26,12 +27,12 @@ import {
   archiveTopic,
   cancelChat,
   createConversation,
-  deleteConversation,
   getAgents,
   getConversation,
   getPairingSessions,
   getState,
   listConversations,
+  patchConversation,
   postApproval,
   putPolicyActive,
   putPolicySet,
@@ -45,6 +46,7 @@ import {
   setApprovalDecision,
   settleStreamingParts,
 } from "@/lib/stream"
+import { nextUnarchivedConversationId } from "@/lib/conversation-archive"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
@@ -150,6 +152,11 @@ export default function App() {
     return null
   }, [])
 
+  const refreshAgents = useCallback(async () => {
+    const agentList = await getAgents()
+    if (agentList) setAgents(agentList)
+  }, [])
+
   const reload = useCallback(async () => {
     try {
       setLoadFailed(false)
@@ -162,8 +169,11 @@ export default function App() {
       if (!initialised.current) {
         initialised.current = true
         if (convList && convList.length > 0) {
-          // 默认落在「我的会话」，避免一进来跳到别人发起的会话。
-          const first = convList.find((c) => c.origin !== "peer") ?? convList[0]
+          // 默认落在「我的会话」里未归档的最近会话，避免一进来跳到已归档或别人发起的会话。
+          const first =
+            convList.find((c) => !c.archived && c.origin !== "peer") ??
+            convList.find((c) => !c.archived) ??
+            convList[0]
           let firstMessages = normalizeRestoredMessages(next.session.messages ?? [])
           try {
             const snapshot = await getConversation(first.id)
@@ -512,45 +522,29 @@ export default function App() {
     [flash, refreshConversationList]
   )
 
-  const handleDeleteConversation = useCallback(
-    async (id: string) => {
+  const handleSetArchived = useCallback(
+    async (id: string, archived: boolean) => {
+      // 乐观更新列表，归档立即生效、无二次确认。
+      setConversations((prev) => prev.map((c) => (c.id === id ? { ...c, archived } : c)))
       try {
-        await deleteConversation(id)
-        abortRef.current[id]?.abort()
-        delete abortRef.current[id]
-        setRuntimes((prev) => {
-          const nextMap = { ...prev }
-          delete nextMap[id]
-          return nextMap
-        })
-        if (currentIdRef.current === id) {
-          const rest = conversations.filter((c) => c.id !== id)
-          if (rest.length > 0) {
-            // 下一条可能没有本地缓存，和直接点选一样载入快照。
-            await switchConversation(rest[0].id)
+        await patchConversation(id, { archived })
+        void refreshConversationList()
+        if (archived && currentIdRef.current === id) {
+          const nextId = nextUnarchivedConversationId(conversationsRef.current, id)
+          if (nextId) {
+            await switchConversation(nextId)
           } else {
-            setCurrentId(LEGACY_CONVERSATION_ID)
-            setRuntimes((prev) =>
-              prev[LEGACY_CONVERSATION_ID]
-                ? prev
-                : {
-                    ...prev,
-                    [LEGACY_CONVERSATION_ID]: emptyRuntime(
-                      LEGACY_CONVERSATION_ID,
-                      LOCAL_IRIS_REF,
-                      "当前会话"
-                    ),
-                  }
-            )
+            // 所有会话都被归档时，开一条干净的新会话承接主界面。
+            await newConversation(LOCAL_IRIS_REF)
           }
         }
-        flash("会话已删除")
-        await refreshConversationList()
+        flash(archived ? "会话已归档，可在左下角「归档会话」查看" : "已取消归档")
       } catch (err) {
-        flash(err instanceof Error ? err.message : "删除会话失败。")
+        await refreshConversationList()
+        flash(err instanceof Error ? err.message : "归档操作失败。")
       }
     },
-    [conversations, flash, refreshConversationList, switchConversation]
+    [flash, newConversation, refreshConversationList, switchConversation]
   )
 
   // ---- 取消 / 审批 / 清空 / 归档 / 策略 ------------------------------------
@@ -763,6 +757,7 @@ export default function App() {
                 type="button"
                 variant="ghost"
               >
+                <AgentAvatar icon={currentAgentLabel.agent?.icon} size="xs" />
                 <span className="truncate leading-none">{currentAgentLabel.name}</span>
                 <Badge className="h-[18px] shrink-0 rounded-[4px] border-border/50 bg-muted/60 px-1.5 text-[10px] font-normal leading-none text-muted-foreground" variant="outline">
                   {currentAgentLabel.badge}
@@ -809,9 +804,10 @@ export default function App() {
                 streamingIds={streamingIds}
                 currentAgentRef={currentAgentRef}
                 currentConversationId={currentId}
-                onDeleteConversation={handleDeleteConversation}
                 onNewConversation={newConversation}
+                onRefreshAgents={refreshAgents}
                 onSelectConversation={switchConversation}
+                onSetArchived={handleSetArchived}
               />
             </aside>
           )}

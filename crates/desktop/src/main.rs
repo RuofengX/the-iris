@@ -132,14 +132,9 @@ fn main() {
                 .title("Iris")
                 .inner_size(1180.0, 820.0)
                 .min_inner_size(720.0, 520.0);
-            // macOS 保留系统红绿灯（透明标题栏叠在内容上），顶栏左侧留出位置；
-            // Linux / Windows 去掉原生标题栏，顶栏自己画拖拽区与窗口按钮。
-            #[cfg(target_os = "macos")]
-            let builder = builder
-                .title_bar_style(tauri::TitleBarStyle::Overlay)
-                .hidden_title(true);
-            #[cfg(not(target_os = "macos"))]
-            let builder = builder.decorations(false);
+            // 所有平台都不用原生窗体边框与原生标题栏：边框、圆角、拖拽区与窗口按钮全部由前端自绘。
+            // macOS 也不用原生 Overlay 外框（避免在自绘窗体外再叠一层原生框），左上角红黄绿按钮同样自绘。
+            let builder = builder.decorations(false).transparent(true);
             builder.build()?;
             Ok(())
         })

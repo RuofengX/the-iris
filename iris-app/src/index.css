@@ -67,7 +67,7 @@
 }
 
 @theme inline {
-  --font-sans: "PingFang SC", "Noto Sans SC", "Noto Sans CJK SC", "Microsoft YaHei", system-ui, sans-serif;
+  --font-sans: "PingFang SC", "Noto Sans SC", "Noto Sans CJK SC", "Microsoft YaHei", system-ui, "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif;
   --font-mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   --radius-sm: var(--control-radius);
   --radius-md: var(--control-radius);
@@ -148,6 +148,22 @@ button:focus-visible {
 /* 背景只用纯净中性面，不铺大面积径向渐变，避免屏幕上出现环状色阶。 */
 .iris-shell {
   background: var(--background);
+}
+
+/* 自绘窗体边框（桌面壳 transparent + 无原生 decorations）：外框线、圆角全部由前端画；
+   不用任何额外外层框，边框直接贴在窗口最外缘；最大化/全屏时撤掉圆角与外框线。 */
+html[data-desktop-window="1"],
+html[data-desktop-window="1"] body,
+html[data-desktop-window="1"] #root {
+  background: transparent !important;
+}
+html[data-desktop-window="1"] .iris-shell {
+  border: 1px solid var(--border);
+  border-radius: var(--radius, 6px);
+}
+html[data-desktop-window="1"][data-window-unbordered="1"] .iris-shell {
+  border-width: 0;
+  border-radius: 0;
 }
 /* 只在静态壳层与弹层保留轻模糊（12px）；工具卡、产物卡、输入框与建议胶囊不做背景模糊，减少重排重绘。 */
 .app-header, .session-rail, .browser-pane > aside,
@@ -255,9 +271,9 @@ button:focus-visible {
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--primary) 28%, transparent);
 }
 .conv-row .conv-row-meta { transition: opacity .12s ease; }
-.conv-row .conv-row-trash { opacity: 0; transition: opacity .15s ease, color .15s ease, background-color .15s ease; }
+.conv-row .conv-row-archive { opacity: 0; transition: opacity .15s ease, color .15s ease, background-color .15s ease; }
 .conv-row:is(:hover,:focus-within) .conv-row-meta { opacity: 0; }
-.conv-row:is(:hover,:focus-within) .conv-row-trash,
+.conv-row:is(:hover,:focus-within) .conv-row-archive,
 .browser-tab:is(:hover,:focus-within) .browser-tab-close { opacity: 1; }
 .browser-tab-close { transition: opacity .15s ease, color .15s ease; }
 
@@ -417,7 +433,7 @@ body:has([data-slot=dialog-content], .browser-pane) .iris-notice { bottom: 16px;
   .app-header > div { flex-wrap: wrap; padding-block: 4px; }
   .app-header > div > div:last-child { flex-wrap: wrap; margin-left: auto; }
   .session-rail > div > div { padding-inline: 6px; }
-  .session-rail .iris-segments svg, .conv-row svg:not(.conv-row-trash svg) { display: none; }
+  .session-rail .iris-segments svg, .conv-row svg:not(.conv-row-archive svg) { display: none; }
   .conv-row-meta { font-size: 10px; }
 }
 @media (max-height: 620px) {
