@@ -150,20 +150,15 @@ button:focus-visible {
   background: var(--background);
 }
 
-/* 自绘窗体边框（桌面壳 transparent + 无原生 decorations）：外框线、圆角全部由前端画；
-   不用任何额外外层框，边框直接贴在窗口最外缘；最大化/全屏时撤掉圆角与外框线。 */
-html[data-desktop-window="1"],
-html[data-desktop-window="1"] body,
-html[data-desktop-window="1"] #root {
-  background: transparent !important;
-}
+/* 自绘窗体边框（桌面壳无原生 decorations、不透明窗口）：只画一条 1px 外框线贴在窗口最外缘，
+   不额外包外层框，也不开透明圆角窗（透明窗在 WebKitGTK 下会产生顶部白条与视口错位）；
+   最大化/全屏时撤掉外框线。 */
 html[data-desktop-window="1"] .iris-shell {
   border: 1px solid var(--border);
-  border-radius: var(--radius, 6px);
+  border-radius: 0;
 }
 html[data-desktop-window="1"][data-window-unbordered="1"] .iris-shell {
   border-width: 0;
-  border-radius: 0;
 }
 /* 只在静态壳层与弹层保留轻模糊（12px）；工具卡、产物卡、输入框与建议胶囊不做背景模糊，减少重排重绘。 */
 .app-header, .session-rail, .browser-pane > aside,
