@@ -7,8 +7,9 @@ the-iris 项目的 Rust 工作区：以上下文为中心的 agent 基础件，�
 
 `.github/workflows/desktop-build.yml` 在 Linux、Windows、macOS 各自的 GitHub runner 上原生构建安装包（不在 Linux 交叉编 macOS / MinGW）：
 
-- **手动触发**：GitHub → Actions → `desktop-build` → Run workflow；三端产物以 Artifacts 形式下载（保留 30 天），不创建 Release。
-- **标签发布**：推送 `v*` 标签（如 `git tag v0.1.0 && git push origin v0.1.0`），除 Artifacts 外还会自动创建同名草稿 GitHub Release 并上传安装包（Linux AppImage、Windows NSIS `.exe` 与 MSI `.msi`、macOS arm64 DMG）。
+- **触发**：手动在 Actions → `desktop-build` → Run workflow，或推送 `v*` 标签（如 `git tag v0.1.0 && git push origin v0.1.0`）。
+- **产物下载**：构建只调 `cargo tauri build` 并用 `upload-artifact` 交付（不自动创建 GitHub Release），产物挂在该次 Actions 运行页的 Artifacts 里（保留 30 天）：Linux `AppImage`、macOS arm64 `DMG`、Windows NSIS `.exe` 与 MSI `.msi`。发版时下载对应安装包手动发到 Release 即可。
+- **Windows 状态**：当前 `khala` / `infer` 仍含 Unix socket 与 Unix 权限 API，Windows 源码适配完成前矩阵里标记为 `experimental`（`continue-on-error`），允许失败但不影响 Linux 与 macOS 正常出包。
 
 ## 工作区结构
 
