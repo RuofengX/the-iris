@@ -198,7 +198,7 @@ fn ensure_socket_dir(dir: &Path, mode: u32, group: Option<u32>) -> Result<(), St
         if created {
             rustix::fs::fchown(&file, None, group.map(rustix::process::Gid::from_raw))
                 .map_err(|error| format!("设置节点套接字目录属组失败：{error}"))?;
-            rustix::fs::fchmod(&file, rustix::fs::Mode::from_raw_mode(mode))
+            rustix::fs::fchmod(&file, rustix::fs::Mode::from_raw_mode(mode.try_into().unwrap()))
                 .map_err(|error| format!("设置节点套接字目录权限失败：{error}"))?;
             return Ok(());
         }
