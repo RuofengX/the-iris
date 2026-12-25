@@ -1,4 +1,9 @@
 //! 薄沙箱连接器的端到端测试（使用真实本地 POSIX shell，不依赖容器引擎）。
+//!
+//! 全部用例都靠本机 `sh`/`bash` 与 POSIX 命令（`printf`/`find`/`cp`）验证，
+//! 所以只在 Unix 跑；Windows 上的连接器测试待补 PowerShell 版本。
+
+#![cfg(unix)]
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
