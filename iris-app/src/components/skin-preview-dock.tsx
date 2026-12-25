@@ -1,326 +1,218 @@
-import { useEffect, useState } from "react"
+// Lumon 外观方案工坊：在浏览器里实时点选方案、微调四个细节，并一键应用到桌面窗口。
+// 仅在 URL 带 ?studio=1（或用户点顶栏外观按钮打开）时显示，正式桌面默认隐藏。
 
-import { applyThemeMode } from "@/lib/theme"
+import { useCallback, useEffect, useState } from "react"
 
-type LegacySkin = "default" | "precision" | "swiss" | "editorial" | "terminal" | "spatial" | "console"
+import {
+  applyLumon,
+  configFromSearch,
+  LUMON_DIMENSIONS,
+  LUMON_PRESETS,
+  saveServerLumon,
+  type LumonConfig,
+} from "@/lib/lumon"
+import { applyThemeMode, type ThemeMode } from "@/lib/theme"
+import { CheckIcon, CopyIcon, SunIcon, MoonIcon } from "@/components/icons"
 
-const LEGACY_OPTIONS: Array<{ id: LegacySkin; label: string }> = [
-  { id: "default", label: "原版扁平风" },
-  { id: "precision", label: "旧 1 · 精密仪器" },
-  { id: "swiss", label: "旧 2 · 瑞士网格" },
-  { id: "editorial", label: "旧 3 · 纸感杂志" },
-  { id: "terminal", label: "旧 4 · 字符终端" },
-  { id: "spatial", label: "旧 5 · 浮岛空间" },
-  { id: "console", label: "旧 6 · 机械按键" },
-]
-
-type MatKey = "soft" | "pure" | "bevel"
-type FeelKey = "press" | "soft" | "inset"
-type LedKey = "dot" | "film" | "off"
-type RadKey = "calm" | "tight" | "soft"
-
-interface Recipe {
-  mat: MatKey
-  key: FeelKey
-  led: LedKey
-  rad: RadKey
-}
-
-const DEFAULT_RECIPE: Recipe = { mat: "soft", key: "press", led: "dot", rad: "calm" }
-
-const GROUPS = [
-  {
-    label: "表面层次",
-    field: "mat" as const,
-    options: [
-      { id: "soft", label: "温润分层" },
-      { id: "pure", label: "纯净哑光" },
-      { id: "bevel", label: "铝面倒角" },
-    ],
-  },
-  {
-    label: "按键手感",
-    field: "key" as const,
-    options: [
-      { id: "press", label: "按压凹陷" },
-      { id: "soft", label: "半平微凸" },
-      { id: "inset", label: "内嵌键槽" },
-    ],
-  },
-  {
-    label: "LED 灯膜",
-    field: "led" as const,
-    options: [
-      { id: "dot", label: "微光灯珠" },
-      { id: "film", label: "接缝灯丝" },
-      { id: "off", label: "极静无光" },
-    ],
-  },
-  {
-    label: "圆角尺度",
-    field: "rad" as const,
-    options: [
-      { id: "calm", label: "舒展 8px" },
-      { id: "tight", label: "收敛 5px" },
-      { id: "soft", label: "圆润 12px" },
-    ],
-  },
-] as const
-
-const CACHE_BUST = "v7"
-const cssCache = new Map<string, string>()
-
-async function fetchSkinCss(id: string): Promise<string | null> {
-  const key = `${id}:${CACHE_BUST}`
-  if (cssCache.has(key)) return cssCache.get(key)!
-  try {
-    const res = await fetch(`/skins/${id}.css?v=${CACHE_BUST}`, { cache: "no-store" })
-    if (!res.ok) return null
-    const text = await res.text()
-    const trimmed = text.trimStart().toLowerCase()
-    if (!text.trim() || trimmed.startsWith("<!doctype") || trimmed.startsWith("<html")) {
-      return null
-    }
-    cssCache.set(key, text)
-    return text
-  } catch {
-    return null
-  }
-}
-
-function readInitial() {
-  const q = new URLSearchParams(window.location.search)
-  const skinParam = q.get("skin")
-  const isLegacy = LEGACY_OPTIONS.some((o) => o.id === skinParam) && skinParam !== null
-  const skin: "lumen" | LegacySkin = isLegacy ? (skinParam as LegacySkin) : "lumen"
-  const pick = <T extends string>(name: string, allowed: readonly T[], fallback: T): T => {
-    const v = q.get(name) as T | null
-    return v && (allowed as readonly string[]).includes(v) ? v : fallback
-  }
-  const recipe: Recipe = {
-    mat: pick("mat", ["soft", "pure", "bevel"], DEFAULT_RECIPE.mat),
-    key: pick("key", ["press", "soft", "inset"], DEFAULT_RECIPE.key),
-    led: pick("led", ["dot", "film", "off"], DEFAULT_RECIPE.led),
-    rad: pick("rad", ["calm", "tight", "soft"], DEFAULT_RECIPE.rad),
-  }
-  return { skin, recipe, dark: q.get("dark") === "1" || (q.get("dark") === null && window.localStorage.getItem("iris-theme-mode") === "dark") }
+function currentDark(): boolean {
+  if (typeof document === "undefined") return false
+  return document.documentElement.classList.contains("dark")
 }
 
 export function SkinPreviewDock() {
-  const [initial] = useState(readInitial)
-  const [mode, setMode] = useState<"lumen" | LegacySkin>(initial.skin)
-  const [recipe, setRecipe] = useState<Recipe>(initial.recipe)
-  const [dark, setDark] = useState(initial.dark)
+  const [open, setOpen] = useState(
+    () => new URLSearchParams(window.location.search).get("studio") === "1",
+  )
+  const [config, setConfig] = useState<LumonConfig>(() => readInitialConfig())
+  const [dark, setDark] = useState(currentDark)
+  const [savedState, setSavedState] = useState<"idle" | "saving" | "done" | "error">("idle")
+  const [copied, setCopied] = useState(false)
 
-  useEffect(() => {
-    let active = true
-    const html = document.documentElement
-
-    if (mode === "default") {
-      html.removeAttribute("data-skin")
-      html.removeAttribute("data-mat")
-      html.removeAttribute("data-key")
-      html.removeAttribute("data-led")
-      html.removeAttribute("data-rad")
-      document.getElementById("skin-preview-style")?.remove()
-    } else {
-      const cssId = mode === "lumen" ? "lumen" : mode
-      const apply = (css: string) => {
-        if (!active) return
-        let tag = document.getElementById("skin-preview-style") as HTMLStyleElement | null
-        if (!tag) {
-          tag = document.createElement("style")
-          tag.id = "skin-preview-style"
-          document.head.appendChild(tag)
-        }
-        tag.textContent = css
-        html.dataset.skin = cssId
-        if (mode === "lumen") {
-          html.dataset.mat = recipe.mat
-          html.dataset.key = recipe.key
-          html.dataset.led = recipe.led
-          html.dataset.rad = recipe.rad
-        } else {
-          html.removeAttribute("data-mat")
-          html.removeAttribute("data-key")
-          html.removeAttribute("data-led")
-          html.removeAttribute("data-rad")
-        }
-      }
-      if (cssCache.has(`${cssId}:${CACHE_BUST}`)) {
-        apply(cssCache.get(`${cssId}:${CACHE_BUST}`)!)
-      } else {
-        void fetchSkinCss(cssId).then((css) => {
-          if (css) apply(css)
-        })
-      }
-    }
-
+  const update = useCallback((next: LumonConfig) => {
+    setConfig(next)
+    applyLumon(next)
+    setSavedState("idle")
     const url = new URL(window.location.href)
-    if (mode === "lumen") {
-      url.searchParams.set("skin", "lumen")
-      url.searchParams.set("mat", recipe.mat)
-      url.searchParams.set("key", recipe.key)
-      url.searchParams.set("led", recipe.led)
-      url.searchParams.set("rad", recipe.rad)
-    } else {
-      url.searchParams.set("skin", mode)
-      url.searchParams.delete("mat")
-      url.searchParams.delete("key")
-      url.searchParams.delete("led")
-      url.searchParams.delete("rad")
-    }
-    if (dark) url.searchParams.set("dark", "1")
-    else url.searchParams.delete("dark")
+    url.searchParams.set("studio", "1")
+    url.searchParams.delete("preset")
+    for (const [k, v] of Object.entries(next)) if (v) url.searchParams.set(k, v)
+    url.searchParams.set("dark", document.documentElement.classList.contains("dark") ? "1" : "0")
     window.history.replaceState(null, "", url)
-
-    return () => {
-      active = false
-    }
-  }, [mode, recipe, dark])
+  }, [])
 
   useEffect(() => {
-    const modeStr = dark ? "dark" : "light"
-    window.localStorage.setItem("iris-theme-mode", modeStr)
-    applyThemeMode(modeStr)
-    const t = window.setTimeout(() => applyThemeMode(modeStr), 80)
-    return () => window.clearTimeout(t)
-  }, [dark])
+    const handler = () => setOpen(true)
+    window.addEventListener("iris-open-skin-studio", handler)
+    return () => window.removeEventListener("iris-open-skin-studio", handler)
+  }, [])
 
-  const updatePart = (field: keyof Recipe, value: string) => {
-    setMode("lumen")
-    setRecipe((prev) => ({ ...prev, [field]: value }))
+  if (!open) return null
+
+  const applyPreset = (id: string) => {
+    const preset = LUMON_PRESETS.find((p) => p.id === id)
+    if (preset) update({ ...preset.config })
+  }
+
+  const toggleDark = () => {
+    const next: ThemeMode = dark ? "light" : "dark"
+    setDark(!dark)
+    applyThemeMode(next)
+    try { window.localStorage.setItem("iris-theme-mode", next) } catch { /* ignore */ }
+    update({ ...config, theme: next })
+  }
+
+  const handleSaveToDesktop = async () => {
+    setSavedState("saving")
+    try {
+      await saveServerLumon({ ...config, theme: currentDark() ? "dark" : "light" })
+      setSavedState("done")
+      window.setTimeout(() => setSavedState("idle"), 3000)
+    } catch {
+      setSavedState("error")
+    }
+  }
+
+  const handleCopyLink = async () => {
+    try {
+      const url = new URL(window.location.href)
+      url.searchParams.set("studio", "1")
+      for (const [k, v] of Object.entries(config)) url.searchParams.set(k, v)
+      await navigator.clipboard.writeText(url.toString())
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 1800)
+    } catch { /* ignore */ }
   }
 
   return (
-    <div id="skin-preview-dock" style={{ flexShrink: 0, position: "relative", zIndex: 60 }}>
-      {/* 第一行：模式与工具 */}
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          gap: 10,
-          padding: "4px 12px",
-          background: "#191c22",
-          color: "#e5e7eb",
-          borderBottom: "1px solid #2c313b",
-          fontFamily: '"Inter", "PingFang SC", system-ui, sans-serif',
-          fontSize: 12,
-        }}
-      >
-        <button
-          type="button"
-          onClick={() => setMode("lumen")}
-          style={{
-            cursor: "pointer",
-            border: mode === "lumen" ? "1px solid #7d93ad" : "1px solid #3a414e",
-            background: mode === "lumen" ? "#33475c" : "#252a33",
-            color: "#eef3f8",
-            borderRadius: 4,
-            padding: "2px 9px",
-            fontSize: 12,
-            fontWeight: 600,
-          }}
-        >
-          主推融合 · iOS6拟物 × LED灯膜 × 极简
-        </button>
-
-        <label style={{ display: "flex", alignItems: "center", gap: 6, color: "#9ca3af", fontSize: 11 }}>
-          旧方案对照：
-          <select
-            value={mode === "lumen" ? "" : mode}
-            onChange={(e) => {
-              if (e.target.value) setMode(e.target.value as LegacySkin)
-            }}
-            style={{
-              background: "#242830",
-              color: "#d1d5db",
-              border: "1px solid #383e4a",
-              borderRadius: 4,
-              padding: "2px 6px",
-              fontSize: 11,
-            }}
+    <div className="relative z-30 shrink-0 border-b border-border bg-card px-4 py-2.5 text-foreground">
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-baseline gap-2.5">
+          <span className="text-xs font-semibold tracking-tight">Lumon 扁平 · 外观方案</span>
+          <span className="text-caption text-muted-foreground">点方案实时预览，可单独微调细节；点「应用到桌面」桌面窗口 2 秒内自动换肤</span>
+        </div>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={toggleDark}
+            className="inline-flex h-7 items-center gap-1.5 rounded-md border border-border/70 bg-background px-2.5 text-xs text-foreground/85 transition-colors hover:bg-muted"
           >
-            {mode === "lumen" && <option value="">（未选择）</option>}
-            {LEGACY_OPTIONS.map((o) => (
-              <option key={o.id} value={o.id}>
-                {o.label}
-              </option>
-            ))}
-          </select>
-        </label>
-
-        <button
-          type="button"
-          onClick={() => setDark((d) => !d)}
-          style={{
-            marginLeft: "auto",
-            cursor: "pointer",
-            border: "1px solid #4b5563",
-            background: "#111318",
-            color: "#e5e7eb",
-            borderRadius: 4,
-            padding: "2px 10px",
-            fontSize: 11,
-          }}
-        >
-          {dark ? "暗色中 · 切亮色" : "亮色中 · 切暗色"}
-        </button>
+            {dark ? <MoonIcon className="size-3.5" /> : <SunIcon className="size-3.5" />}
+            {dark ? "暗色" : "亮色"}
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleCopyLink()}
+            className="inline-flex h-7 items-center gap-1.5 rounded-md border border-border/70 bg-background px-2.5 text-xs text-foreground/85 transition-colors hover:bg-muted"
+          >
+            {copied ? <CheckIcon className="size-3.5" /> : <CopyIcon className="size-3.5" />}
+            {copied ? "已复制链接" : "复制链接"}
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleSaveToDesktop()}
+            disabled={savedState === "saving"}
+            className="inline-flex h-7 items-center gap-1.5 rounded-md bg-primary px-3 text-xs font-medium text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-60"
+          >
+            {savedState === "saving"
+              ? "应用中…"
+              : savedState === "done"
+                ? "已应用到桌面 ✓"
+                : savedState === "error"
+                  ? "保存失败，重试"
+                  : "应用到桌面"}
+          </button>
+          <button
+            type="button"
+            aria-label="收起方案工坊"
+            onClick={() => {
+              setOpen(false)
+              const url = new URL(window.location.href)
+              url.searchParams.delete("studio")
+              window.history.replaceState(null, "", url)
+            }}
+            className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+          >
+            ×
+          </button>
+        </div>
       </div>
 
-      {/* 第二行：4 组元素实时选择（只在主推融合方案下显示） */}
-      {mode === "lumen" && (
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            flexWrap: "wrap",
-            gap: "6px 18px",
-            padding: "5px 14px",
-            background: dark ? "#262a32" : "#f5f6f8",
-            color: dark ? "#d1d5db" : "#3a4150",
-            borderBottom: "1px solid rgba(80,95,120,0.14)",
-            fontFamily: '"Inter", "PingFang SC", system-ui, sans-serif',
-            fontSize: 11,
-          }}
-        >
-          {GROUPS.map((g) => (
-            <div key={g.field} style={{ display: "flex", alignItems: "center", gap: 6 }}>
-              <span style={{ color: dark ? "#9ca3af" : "#6b7280", fontWeight: 500 }}>{g.label}</span>
-              <div style={{ display: "flex", gap: 2, background: dark ? "#1b1e24" : "#e7eaef", padding: 2, borderRadius: 5 }}>
-                {g.options.map((o) => {
-                  const selected = recipe[g.field] === o.id
-                  return (
-                    <button
-                      key={o.id}
-                      type="button"
-                      data-part-btn={`${g.field}-${o.id}`}
-                      onClick={() => updatePart(g.field, o.id)}
-                      style={{
-                        cursor: "pointer",
-                        border: "none",
-                        background: selected ? (dark ? "#3b4759" : "#ffffff") : "transparent",
-                        color: selected ? (dark ? "#ffffff" : "#243b53") : dark ? "#9ca3af" : "#5b6472",
-                        boxShadow: selected ? "0 1px 2px rgba(0,0,0,0.12)" : "none",
-                        borderRadius: 4,
-                        padding: "2px 7px",
-                        fontSize: 11,
-                        fontWeight: selected ? 600 : 400,
-                        lineHeight: 1.45,
-                      }}
-                    >
-                      {o.label}
-                    </button>
-                  )
-                })}
-              </div>
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 xl:grid-cols-8">
+        {LUMON_PRESETS.map((preset) => {
+          const selected =
+            config.palette === preset.config.palette &&
+            config.mat === preset.config.mat &&
+            config.key === preset.config.key &&
+            config.led === preset.config.led &&
+            config.rad === preset.config.rad
+          const [bg, side, card, accent, line] = preset.swatch
+          return (
+            <button
+              key={preset.id}
+              type="button"
+              onClick={() => applyPreset(preset.id)}
+              className={`rounded-md border p-2 text-left transition-colors ${
+                selected
+                  ? "border-primary bg-accent/35 ring-1 ring-primary/25"
+                  : "border-border/70 bg-background hover:border-border hover:bg-muted/35"
+              }`}
+            >
+              <span
+                className="mb-1.5 flex h-9 w-full overflow-hidden rounded-[4px] border"
+                style={{ background: bg, borderColor: line }}
+              >
+                <span className="h-full w-[26%] shrink-0 border-r" style={{ background: side, borderColor: line }} />
+                <span className="flex flex-1 flex-col justify-center gap-1 px-1.5">
+                  <span className="h-1.5 w-[72%] rounded-full" style={{ background: accent, opacity: 0.85 }} />
+                  <span className="h-2.5 w-full rounded-[2px] border" style={{ background: card, borderColor: line }} />
+                </span>
+              </span>
+              <span className="block truncate text-xs font-medium leading-4 text-foreground">{preset.name}</span>
+              <span className="mt-0.5 block truncate text-[10px] leading-4 text-muted-foreground">{preset.subtitle}</span>
+            </button>
+          )
+        })}
+      </div>
+
+      <div className="mt-2.5 flex flex-wrap items-center gap-x-5 gap-y-1.5 border-t border-border/50 pt-2">
+        {LUMON_DIMENSIONS.map((dim) => (
+          <div key={dim.field} className="flex items-center gap-1.5">
+            <span className="text-caption text-muted-foreground">{dim.label}</span>
+            <div className="flex items-center gap-0.5 rounded-md bg-muted/45 p-0.5">
+              {dim.options.map((opt) => {
+                const active = config[dim.field] === opt.id
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => update({ ...config, [dim.field]: opt.id })}
+                    className={`h-5.5 rounded-[4px] px-2 text-[11px] leading-none transition-colors ${
+                      active ? "bg-background font-medium text-foreground shadow-none ring-1 ring-border/80" : "text-muted-foreground hover:text-foreground"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                )
+              })}
             </div>
-          ))}
-          <span style={{ marginLeft: "auto", color: dark ? "#8b95a5" : "#8a93a3", fontSize: 10 }}>
-            调好元素后，直接复制浏览器地址栏链接发我即可定稿
-          </span>
-        </div>
-      )}
+          </div>
+        ))}
+      </div>
     </div>
   )
+}
+
+function readInitialConfig(): LumonConfig {
+  return configFromSearch(currentFromDom())
+}
+
+function currentFromDom(): LumonConfig {
+  const d = document.documentElement.dataset
+  return {
+    palette: d.palette || "lumen",
+    mat: d.mat || "soft",
+    key: d.key || "soft",
+    led: d.led || "off",
+    rad: d.rad || "calm",
+  }
 }

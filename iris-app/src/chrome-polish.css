@@ -1,16 +1,16 @@
 /* Lumen 皮肤壳层精修：顶栏、左侧栏、底部输入框的尺寸、留白与对齐。
    约定：
-   - 所有规则以 html[data-skin="lumen"] 开头，并依靠稳定容器类提高特异性压过 index.css 与 lumen.css。
+   - 所有规则以 html[data-ui-skin="1"] 开头，并依靠稳定容器类提高特异性压过 index.css 与 lumen.css。
    - 本文件只做布局与尺寸对齐，不新增 LED 发光；lumen.css 里 [data-led="film"] 等高优先级灯膜规则保持生效。 */
 
 /* ==================== 1. 顶栏 ==================== */
 
 /* 顶栏左侧分段：去掉容器统一 gap 造成的叠加间距，改用明确的外边距节奏 */
-html[data-skin="lumen"] .app-header .topbar-left {
+html[data-ui-skin="1"] .app-header .topbar-left {
   column-gap: 0 !important;
 }
 
-html[data-skin="lumen"] .app-header .topbar-left .wordmark {
+html[data-ui-skin="1"] .app-header .topbar-left .wordmark {
   display: inline-flex !important;
   align-items: center !important;
   gap: 7px !important;
@@ -21,14 +21,14 @@ html[data-skin="lumen"] .app-header .topbar-left .wordmark {
   letter-spacing: 0.02em !important;
 }
 
-html[data-skin="lumen"] .app-header .topbar-left .wordmark > svg {
+html[data-ui-skin="1"] .app-header .topbar-left .wordmark > svg {
   width: 18px !important;
   height: 18px !important;
   flex: none;
 }
 
 /* 状态灯与状态文字：同一 24px 行盒内严格垂直居中（不改动灯珠颜色与光效，归灯膜模块负责） */
-html[data-skin="lumen"] .app-header .topbar-left .topbar-status {
+html[data-ui-skin="1"] .app-header .topbar-left .topbar-status {
   display: inline-flex !important;
   align-items: center !important;
   height: 24px !important;
@@ -39,19 +39,19 @@ html[data-skin="lumen"] .app-header .topbar-left .topbar-status {
   white-space: nowrap;
 }
 
-html[data-skin="lumen"] .app-header .topbar-status .status-light {
+html[data-ui-skin="1"] .app-header .topbar-status .status-light {
   width: 6px !important;
   height: 6px !important;
   flex: none;
 }
 
-html[data-skin="lumen"] .app-header .topbar-status .topbar-status-label {
+html[data-ui-skin="1"] .app-header .topbar-status .topbar-status-label {
   align-items: center;
   line-height: 16px !important;
 }
 
 /* 分隔细线：14px 高、1px 宽，左右各 8px 外边距 */
-html[data-skin="lumen"] .app-header .topbar-left .topbar-divider {
+html[data-ui-skin="1"] .app-header .topbar-left .topbar-divider {
   width: 1px !important;
   height: 14px !important;
   margin: 0 8px !important;
@@ -59,7 +59,7 @@ html[data-skin="lumen"] .app-header .topbar-left .topbar-divider {
 }
 
 /* agentSlot 包裹层：最小宽度可收缩，与分隔线及右侧保持清晰间距，不改动其内部文字/徽标间距 */
-html[data-skin="lumen"] .app-header .topbar-left .topbar-agent-slot {
+html[data-ui-skin="1"] .app-header .topbar-left .topbar-agent-slot {
   display: flex;
   align-items: center;
   flex: 0 1 auto;
@@ -68,7 +68,7 @@ html[data-skin="lumen"] .app-header .topbar-left .topbar-agent-slot {
 }
 
 /* 右侧图标按钮组：按钮间距收紧到 3px */
-html[data-skin="lumen"] .app-header .topbar-right .topbar-icon-group {
+html[data-ui-skin="1"] .app-header .topbar-right .topbar-icon-group {
   display: flex;
   align-items: center;
   gap: 3px !important;
@@ -77,8 +77,8 @@ html[data-skin="lumen"] .app-header .topbar-right .topbar-icon-group {
 /* 右侧图标按钮与 agentSlot 内侧栏开关统一为 26×26、圆角 5px、图标 15px 居中。
    IconAction 与下拉触发器本身已传 size="icon-sm"（data-size="icon-sm"），
    这里同时清掉 index.css 在 hover / top-icon-active 上残留的 inset 描边阴影。 */
-html[data-skin="lumen"] .app-header button.top-icon-btn,
-html[data-skin="lumen"] .topbar-agent-slot button[data-size="icon-sm"] {
+html[data-ui-skin="1"] .app-header button.top-icon-btn,
+html[data-ui-skin="1"] .topbar-agent-slot button[data-size="icon-sm"] {
   display: inline-flex !important;
   align-items: center !important;
   justify-content: center !important;
@@ -93,36 +93,36 @@ html[data-skin="lumen"] .topbar-agent-slot button[data-size="icon-sm"] {
   transform: none !important;
 }
 
-html[data-skin="lumen"] .app-header button.top-icon-btn > svg,
-html[data-skin="lumen"] .topbar-agent-slot button[data-size="icon-sm"] > svg {
+html[data-ui-skin="1"] .app-header button.top-icon-btn > svg,
+html[data-ui-skin="1"] .topbar-agent-slot button[data-size="icon-sm"] > svg {
   width: 15px !important;
   height: 15px !important;
   flex: none;
 }
 
-html[data-skin="lumen"] .app-header button.top-icon-btn:hover,
-html[data-skin="lumen"] .app-header button.top-icon-btn[data-size="icon-sm"]:hover,
-html[data-skin="lumen"] .topbar-agent-slot button[data-size="icon-sm"]:hover {
+html[data-ui-skin="1"] .app-header button.top-icon-btn:hover,
+html[data-ui-skin="1"] .app-header button.top-icon-btn[data-size="icon-sm"]:hover,
+html[data-ui-skin="1"] .topbar-agent-slot button[data-size="icon-sm"]:hover {
   background: rgba(110, 125, 145, 0.10) !important;
   color: var(--foreground) !important;
   box-shadow: none !important;
 }
 
-html[data-skin="lumen"] .app-header button.top-icon-btn:active,
-html[data-skin="lumen"] .app-header button.top-icon-btn[data-size="icon-sm"]:active,
-html[data-skin="lumen"] .topbar-agent-slot button[data-size="icon-sm"]:active {
+html[data-ui-skin="1"] .app-header button.top-icon-btn:active,
+html[data-ui-skin="1"] .app-header button.top-icon-btn[data-size="icon-sm"]:active,
+html[data-ui-skin="1"] .topbar-agent-slot button[data-size="icon-sm"]:active {
   background: rgba(110, 125, 145, 0.14) !important;
   box-shadow: var(--ln-btn-active) !important;
   transform: none !important;
 }
 
 /* 顶栏当前智能体切换按钮：名称与徽标胶囊保持明确间距与视觉分层 */
-html[data-skin="lumen"] .app-header .topbar-agent-slot .agent-slot {
+html[data-ui-skin="1"] .app-header .topbar-agent-slot .agent-slot {
   display: flex;
   align-items: center;
   gap: 6px !important;
 }
-html[data-skin="lumen"] .app-header .topbar-agent-slot .agent-slot > button:not([data-size="icon-sm"]) {
+html[data-ui-skin="1"] .app-header .topbar-agent-slot .agent-slot > button:not([data-size="icon-sm"]) {
   display: inline-flex !important;
   align-items: center !important;
   height: 26px !important;
@@ -130,7 +130,7 @@ html[data-skin="lumen"] .app-header .topbar-agent-slot .agent-slot > button:not(
   gap: 7px !important;
   border-radius: 5px !important;
 }
-html[data-skin="lumen"] .app-header .topbar-agent-slot .agent-slot [data-slot="badge"] {
+html[data-ui-skin="1"] .app-header .topbar-agent-slot .agent-slot [data-slot="badge"] {
   display: inline-flex !important;
   align-items: center !important;
   justify-content: center !important;
@@ -145,23 +145,23 @@ html[data-skin="lumen"] .app-header .topbar-agent-slot .agent-slot [data-slot="b
   border-radius: 4px !important;
 }
 
-html[data-skin="lumen"] .app-header button.top-icon-btn.top-icon-active,
-html[data-skin="lumen"] .app-header button.top-icon-btn.top-icon-active:hover,
-html[data-skin="lumen"] .app-header button.top-icon-btn[data-state="open"],
-html[data-skin="lumen"] .app-header button.top-icon-btn[data-state="open"]:hover {
+html[data-ui-skin="1"] .app-header button.top-icon-btn.top-icon-active,
+html[data-ui-skin="1"] .app-header button.top-icon-btn.top-icon-active:hover,
+html[data-ui-skin="1"] .app-header button.top-icon-btn[data-state="open"],
+html[data-ui-skin="1"] .app-header button.top-icon-btn[data-state="open"]:hover {
   background: var(--ln-sel-bg) !important;
   color: var(--accent-foreground) !important;
   box-shadow: none !important;
 }
 
 /* 桌面自绘窗口按钮与图标按钮同高对齐，保留关闭按钮悬停变红 */
-html[data-skin="lumen"] .app-header .topbar-window-controls {
+html[data-ui-skin="1"] .app-header .topbar-window-controls {
   gap: 2px !important;
   margin-left: 4px !important;
   padding-left: 6px !important;
 }
 
-html[data-skin="lumen"] .app-header button.top-window-btn {
+html[data-ui-skin="1"] .app-header button.top-window-btn {
   width: 26px !important;
   height: 26px !important;
   padding: 0 !important;
@@ -169,27 +169,27 @@ html[data-skin="lumen"] .app-header button.top-window-btn {
   box-shadow: none !important;
 }
 
-html[data-skin="lumen"] .app-header button.top-window-btn:hover {
+html[data-ui-skin="1"] .app-header button.top-window-btn:hover {
   box-shadow: none !important;
 }
 
 /* ==================== 2. 左侧栏 ==================== */
 
 /* 顶部控件与下方会话行统一 10px 外缩进（在 sidebar.tsx 中已对齐 p-2.5 / px-2.5），此处兜底 */
-html[data-skin="lumen"] .session-rail .rail-conversations > div:last-child {
+html[data-ui-skin="1"] .session-rail .rail-conversations > div:last-child {
   padding-left: 10px;
   padding-right: 10px;
 }
 
 /* 本机/远程分段器：外层圆角 6px、内按钮圆角 4px，内按钮高 24px（外框总高 30px）。
    选中滑块底色与阴影沿用 lumen.css（含 film 接缝灯丝），此处只校准几何尺寸。 */
-html[data-skin="lumen"] .session-rail .rail-top .iris-segments {
+html[data-ui-skin="1"] .session-rail .rail-top .iris-segments {
   padding: 2px !important;
   gap: 2px !important;
   border-radius: 6px !important;
 }
 
-html[data-skin="lumen"] .session-rail .rail-top .iris-segments button {
+html[data-ui-skin="1"] .session-rail .rail-top .iris-segments button {
   display: inline-flex !important;
   align-items: center !important;
   justify-content: center !important;
@@ -202,17 +202,17 @@ html[data-skin="lumen"] .session-rail .rail-top .iris-segments button {
   line-height: 16px !important;
 }
 
-html[data-skin="lumen"] .session-rail .rail-top .iris-segments button > svg {
+html[data-ui-skin="1"] .session-rail .rail-top .iris-segments button > svg {
   width: 12px !important;
   height: 12px !important;
   flex: none;
 }
 
-html[data-skin="lumen"] .session-rail .agent-list {
+html[data-ui-skin="1"] .session-rail .agent-list {
   gap: 4px;
 }
 
-html[data-skin="lumen"] .session-rail .agent-list .agent-list-label {
+html[data-ui-skin="1"] .session-rail .agent-list .agent-list-label {
   margin-bottom: 4px;
   padding-inline: 8px;
   font-size: 11px;
@@ -221,7 +221,7 @@ html[data-skin="lumen"] .session-rail .agent-list .agent-list-label {
 
 /* 智能体按钮：补齐 lumen 按键质感（lumen.css 只匹配 h-7，原 h-8 完全漏匹配）。
    统一高 30px、圆角 5px、左右内边距 8px、图标 14px，1px 透明边框在选中态保留以免高度跳动。 */
-html[data-skin="lumen"] .session-rail .agent-list button.agent-option-btn {
+html[data-ui-skin="1"] .session-rail .agent-list button.agent-option-btn {
   display: flex !important;
   align-items: center !important;
   justify-content: flex-start !important;
@@ -241,60 +241,60 @@ html[data-skin="lumen"] .session-rail .agent-list button.agent-option-btn {
   transform: none !important;
 }
 
-html[data-skin="lumen"] .session-rail .agent-list button.agent-option-btn:hover {
+html[data-ui-skin="1"] .session-rail .agent-list button.agent-option-btn:hover {
   background: var(--ln-btn-hover) !important;
   border-color: var(--ln-btn-border) !important;
   box-shadow: var(--ln-btn-shadow) !important;
   color: var(--foreground) !important;
 }
 
-html[data-skin="lumen"] .session-rail .agent-list button.agent-option-btn:active {
+html[data-ui-skin="1"] .session-rail .agent-list button.agent-option-btn:active {
   background: var(--ln-btn-bg) !important;
   box-shadow: var(--ln-btn-active) !important;
   transform: none !important;
 }
 
 /* 选中态：柔和 --ln-sel-bg 底色，不要生硬边框 */
-html[data-skin="lumen"] .session-rail .agent-list button.agent-option-btn[aria-pressed="true"],
-html[data-skin="lumen"] .session-rail .agent-list button.agent-option-btn[aria-pressed="true"]:hover {
+html[data-ui-skin="1"] .session-rail .agent-list button.agent-option-btn[aria-pressed="true"],
+html[data-ui-skin="1"] .session-rail .agent-list button.agent-option-btn[aria-pressed="true"]:hover {
   background: var(--ln-sel-bg) !important;
   color: var(--foreground) !important;
   border-color: transparent !important;
   box-shadow: none !important;
 }
 
-html[data-skin="lumen"] .session-rail .agent-list button.agent-option-btn[aria-pressed="true"]:active {
+html[data-ui-skin="1"] .session-rail .agent-list button.agent-option-btn[aria-pressed="true"]:active {
   background: var(--ln-sel-bg) !important;
   box-shadow: var(--ln-btn-active) !important;
 }
 
-html[data-skin="lumen"] .agent-list button.agent-option-btn .agent-option-icon {
+html[data-ui-skin="1"] .agent-list button.agent-option-btn .agent-option-icon {
   width: 14px !important;
   height: 14px !important;
   flex: none;
   color: var(--muted-foreground);
 }
 
-html[data-skin="lumen"] .agent-list button.agent-option-btn[aria-pressed="true"] .agent-option-icon,
-html[data-skin="lumen"] .agent-list button.agent-option-btn .agent-option-check {
+html[data-ui-skin="1"] .agent-list button.agent-option-btn[aria-pressed="true"] .agent-option-icon,
+html[data-ui-skin="1"] .agent-list button.agent-option-btn .agent-option-check {
   color: var(--primary) !important;
 }
 
-html[data-skin="lumen"] .agent-list button.agent-option-btn .agent-option-check {
+html[data-ui-skin="1"] .agent-list button.agent-option-btn .agent-option-check {
   width: 12px !important;
   height: 12px !important;
   flex: none;
 }
 
 /* 名字与右侧副标签：flex gap 保底 8px 间距，副标签 ml-auto 右对齐不挤名字 */
-html[data-skin="lumen"] .agent-list button.agent-option-btn .agent-option-name {
+html[data-ui-skin="1"] .agent-list button.agent-option-btn .agent-option-name {
   min-width: 0;
   flex: 1 1 0;
   font-size: 12px;
   line-height: 16px;
 }
 
-html[data-skin="lumen"] .agent-list button.agent-option-btn .agent-option-sub {
+html[data-ui-skin="1"] .agent-list button.agent-option-btn .agent-option-sub {
   margin-left: auto !important;
   flex: none;
   max-width: 44%;
@@ -305,7 +305,7 @@ html[data-skin="lumen"] .agent-list button.agent-option-btn .agent-option-sub {
 
 /* 新建会话：与智能体行同宽（左右各 10px 外缩进）、高 30px、圆角 5px，
    + 图标与文字左缘与上方 Bot 图标 / 智能体名称精确对齐（1px 边框 + 8px 内边距 + 14px 图标 + 8px 间距）。 */
-html[data-skin="lumen"] .session-rail .rail-top button.new-session-btn {
+html[data-ui-skin="1"] .session-rail .rail-top button.new-session-btn {
   display: flex !important;
   align-items: center !important;
   justify-content: flex-start !important;
@@ -325,20 +325,20 @@ html[data-skin="lumen"] .session-rail .rail-top button.new-session-btn {
   transform: none !important;
 }
 
-html[data-skin="lumen"] .session-rail .rail-top button.new-session-btn:hover {
+html[data-ui-skin="1"] .session-rail .rail-top button.new-session-btn:hover {
   background: var(--ln-btn-hover) !important;
   border-color: var(--ln-btn-border) !important;
   color: var(--foreground) !important;
   box-shadow: var(--ln-btn-shadow) !important;
 }
 
-html[data-skin="lumen"] .session-rail .rail-top button.new-session-btn:active:not(:disabled) {
+html[data-ui-skin="1"] .session-rail .rail-top button.new-session-btn:active:not(:disabled) {
   background: var(--ln-btn-bg) !important;
   box-shadow: var(--ln-btn-active) !important;
   transform: none !important;
 }
 
-html[data-skin="lumen"] .session-rail .rail-top button.new-session-btn .new-session-icon {
+html[data-ui-skin="1"] .session-rail .rail-top button.new-session-btn .new-session-icon {
   width: 14px !important;
   height: 14px !important;
   flex: none;
@@ -346,7 +346,7 @@ html[data-skin="lumen"] .session-rail .rail-top button.new-session-btn .new-sess
 }
 
 /* 我的会话标题行与行内文字左右网格对齐 */
-html[data-skin="lumen"] .session-rail .rail-conversations > div:first-child {
+html[data-ui-skin="1"] .session-rail .rail-conversations > div:first-child {
   height: 28px;
   font-size: 11px;
   line-height: 16px;
@@ -354,15 +354,15 @@ html[data-skin="lumen"] .session-rail .rail-conversations > div:first-child {
 
 /* 会话行：行高 30px、圆角 5px；外层保留 1px 透明边框与上方按钮对齐网格，
    内按钮左右内边距 8px，图标 14px 与标题垂直居中。 */
-html[data-skin="lumen"] .session-rail .rail-conversations .conv-row {
+html[data-ui-skin="1"] .session-rail .rail-conversations .conv-row {
   min-height: 30px !important;
   border: 1px solid transparent !important;
   border-radius: 5px !important;
   box-shadow: none !important;
 }
 
-html[data-skin="lumen"] .session-rail .rail-conversations .conv-row .conv-row-main,
-html[data-skin="lumen"] .session-rail .rail-conversations .conv-row .conv-row-main:hover {
+html[data-ui-skin="1"] .session-rail .rail-conversations .conv-row .conv-row-main,
+html[data-ui-skin="1"] .session-rail .rail-conversations .conv-row .conv-row-main:hover {
   min-height: 28px !important;
   height: auto;
   padding: 4px 8px !important;
@@ -376,13 +376,13 @@ html[data-skin="lumen"] .session-rail .rail-conversations .conv-row .conv-row-ma
   transform: none !important;
 }
 
-html[data-skin="lumen"] .session-rail .conv-row .conv-row-icon {
+html[data-ui-skin="1"] .session-rail .conv-row .conv-row-icon {
   width: 14px !important;
   height: 14px !important;
   flex: none;
 }
 
-html[data-skin="lumen"] .session-rail .conv-row .conv-row-meta {
+html[data-ui-skin="1"] .session-rail .conv-row .conv-row-meta {
   margin-left: auto;
   flex: none;
   font-size: 11px !important;
@@ -396,7 +396,7 @@ html[data-skin="lumen"] .session-rail .conv-row .conv-row-meta {
 
 /* 垃圾桶覆盖在右侧固定槽位：不占文档流宽度（标题与 meta 永不重排）。
    meta 先淡出并 visibility:hidden 保留占位，垃圾桶随后淡入，杜绝交叉淡化重影与跳位。 */
-html[data-skin="lumen"] .session-rail .rail-conversations .conv-row .conv-row-trash {
+html[data-ui-skin="1"] .session-rail .rail-conversations .conv-row .conv-row-trash {
   top: 50% !important;
   right: 5px !important;
   width: 20px !important;
@@ -416,59 +416,59 @@ html[data-skin="lumen"] .session-rail .rail-conversations .conv-row .conv-row-tr
   transition: opacity 0.1s ease, visibility 0s linear 0.12s, background-color 0.12s ease, color 0.12s ease;
 }
 
-html[data-skin="lumen"] .session-rail .rail-conversations .conv-row:is(:hover, :focus-within) .conv-row-meta {
+html[data-ui-skin="1"] .session-rail .rail-conversations .conv-row:is(:hover, :focus-within) .conv-row-meta {
   opacity: 0 !important;
   visibility: hidden;
   transition: opacity 0.08s ease, visibility 0s linear 0.08s;
 }
 
-html[data-skin="lumen"] .session-rail .rail-conversations .conv-row:is(:hover, :focus-within) .conv-row-trash {
+html[data-ui-skin="1"] .session-rail .rail-conversations .conv-row:is(:hover, :focus-within) .conv-row-trash {
   opacity: 1 !important;
   visibility: visible;
   pointer-events: auto;
   transition: opacity 0.12s ease 0.05s, visibility 0s linear 0.05s, background-color 0.12s ease, color 0.12s ease;
 }
 
-html[data-skin="lumen"] .session-rail .rail-conversations .conv-row .conv-row-trash:hover {
+html[data-ui-skin="1"] .session-rail .rail-conversations .conv-row .conv-row-trash:hover {
   background: rgba(110, 125, 145, 0.10) !important;
   color: var(--destructive) !important;
   box-shadow: none !important;
 }
 
-html[data-skin="lumen"] .session-rail .conv-row .conv-row-trash > svg {
+html[data-ui-skin="1"] .session-rail .conv-row .conv-row-trash > svg {
   width: 13px !important;
   height: 13px !important;
 }
 
 /* ==================== 3. 底部输入框 ==================== */
 
-html[data-skin="lumen"] .composer-shell:not([data-empty="true"]) {
+html[data-ui-skin="1"] .composer-shell:not([data-empty="true"]) {
   padding-block: 8px 12px;
 }
 
 /* 外框：圆角 6px，单层细边框；box-shadow 只保留材质内凹感，不叠外发光圈。
    注意特意不把特异性写到 film 之上：data-led="film" 的灯丝 box-shadow 仍由 lumen.css / 灯膜模块接管。 */
-html[data-skin="lumen"] .composer-shell form [data-slot="input-group"] {
+html[data-ui-skin="1"] .composer-shell form [data-slot="input-group"] {
   border-radius: 6px !important;
   border: 1px solid var(--input) !important;
   background: var(--ln-card-bg) !important;
   box-shadow: var(--ln-input-inset) !important;
 }
 
-html[data-skin="lumen"] .composer-shell [data-slot="input-group"]:focus-within {
+html[data-ui-skin="1"] .composer-shell [data-slot="input-group"]:focus-within {
   border-color: rgba(70, 104, 134, 0.42) !important;
   box-shadow: var(--ln-input-inset) !important;
 }
 
-html.dark[data-skin="lumen"] .composer-shell [data-slot="input-group"]:focus-within {
+html.dark[data-ui-skin="1"] .composer-shell [data-slot="input-group"]:focus-within {
   border-color: rgba(141, 176, 210, 0.40) !important;
 }
 
 /* 文字区域：上、下、左、右内边距统一 10px，自身零边框零阴影零焦点环，杜绝双边框 */
-html[data-skin="lumen"] .composer-shell textarea[data-slot="input-group-control"],
-html[data-skin="lumen"] .composer-shell textarea[data-slot="input-group-control"]:hover,
-html[data-skin="lumen"] .composer-shell textarea[data-slot="input-group-control"]:focus,
-html[data-skin="lumen"] .composer-shell textarea[data-slot="input-group-control"]:focus-visible {
+html[data-ui-skin="1"] .composer-shell textarea[data-slot="input-group-control"],
+html[data-ui-skin="1"] .composer-shell textarea[data-slot="input-group-control"]:hover,
+html[data-ui-skin="1"] .composer-shell textarea[data-slot="input-group-control"]:focus,
+html[data-ui-skin="1"] .composer-shell textarea[data-slot="input-group-control"]:focus-visible {
   min-height: 40px !important;
   max-height: 144px !important;
   padding: 10px !important;
@@ -482,7 +482,7 @@ html[data-skin="lumen"] .composer-shell textarea[data-slot="input-group-control"
 
 /* 底部工具栏：左右内边距精确补偿模型按钮自身 6px 左内边距（4 + 6 = 10px，与文字左缘对齐），
    右侧与底部同为 10px（发送按钮距右缘 = 距下缘 = 10px），顶部内边距 0 让文字区 10px 下留白成为统一间距。 */
-html[data-skin="lumen"] .composer-shell .composer-footer[data-align="block-end"] {
+html[data-ui-skin="1"] .composer-shell .composer-footer[data-align="block-end"] {
   display: flex !important;
   align-items: center !important;
   justify-content: space-between;
@@ -491,7 +491,7 @@ html[data-skin="lumen"] .composer-shell .composer-footer[data-align="block-end"]
 }
 
 /* 模型选择器：高 24px，与提示文字、发送按钮在同一 24px 行高内垂直居中 */
-html[data-skin="lumen"] .composer-shell .composer-footer button.composer-model-btn {
+html[data-ui-skin="1"] .composer-shell .composer-footer button.composer-model-btn {
   display: inline-flex !important;
   align-items: center !important;
   justify-content: flex-start !important;
@@ -509,31 +509,31 @@ html[data-skin="lumen"] .composer-shell .composer-footer button.composer-model-b
   transform: none !important;
 }
 
-html[data-skin="lumen"] .composer-shell .composer-footer button.composer-model-btn:hover {
+html[data-ui-skin="1"] .composer-shell .composer-footer button.composer-model-btn:hover {
   background: rgba(110, 125, 145, 0.09) !important;
   color: var(--foreground) !important;
   box-shadow: none !important;
 }
 
-html[data-skin="lumen"] .composer-shell .composer-footer button.composer-model-btn:active {
+html[data-ui-skin="1"] .composer-shell .composer-footer button.composer-model-btn:active {
   transform: none !important;
   box-shadow: none !important;
 }
 
-html[data-skin="lumen"] .composer-shell .composer-footer button.composer-model-btn svg:first-child {
+html[data-ui-skin="1"] .composer-shell .composer-footer button.composer-model-btn svg:first-child {
   width: 14px !important;
   height: 14px !important;
   flex: none;
 }
 
-html[data-skin="lumen"] .composer-shell .composer-footer button.composer-model-btn svg:last-child {
+html[data-ui-skin="1"] .composer-shell .composer-footer button.composer-model-btn svg:last-child {
   width: 12px !important;
   height: 12px !important;
   flex: none;
 }
 
 /* 提示文字：去掉原先 mr-2.5 与 gap 叠加出的 14px 大缝，统一用工具栏 8px 间距；保留窄容器隐藏规则 */
-html[data-skin="lumen"] .composer-shell .composer-hint {
+html[data-ui-skin="1"] .composer-shell .composer-hint {
   margin-left: auto !important;
   margin-right: 0 !important;
   font-size: 11px;
@@ -543,7 +543,7 @@ html[data-skin="lumen"] .composer-shell .composer-hint {
 }
 
 /* 发送 / 停止按钮：严格 24×24 正方形、圆角 5px、无内边距偏移，使用 lumen 发送色变量 */
-html[data-skin="lumen"] .composer-shell .composer-footer button.composer-send-btn {
+html[data-ui-skin="1"] .composer-shell .composer-footer button.composer-send-btn {
   display: inline-flex !important;
   align-items: center !important;
   justify-content: center !important;
@@ -561,24 +561,24 @@ html[data-skin="lumen"] .composer-shell .composer-footer button.composer-send-bt
   box-shadow: var(--ln-btn-shadow) !important;
 }
 
-html[data-skin="lumen"] .composer-shell .composer-footer button.composer-send-btn:hover {
+html[data-ui-skin="1"] .composer-shell .composer-footer button.composer-send-btn:hover {
   background: var(--ln-send-hover) !important;
   box-shadow: var(--ln-btn-shadow) !important;
 }
 
-html[data-skin="lumen"] .composer-shell .composer-footer button.composer-send-btn:active:not(:disabled) {
+html[data-ui-skin="1"] .composer-shell .composer-footer button.composer-send-btn:active:not(:disabled) {
   background: var(--ln-send-bg) !important;
   box-shadow: var(--ln-btn-active) !important;
   transform: none !important;
 }
 
-html[data-skin="lumen"] .composer-shell .composer-footer button.composer-send-btn > svg {
+html[data-ui-skin="1"] .composer-shell .composer-footer button.composer-send-btn > svg {
   width: 14px !important;
   height: 14px !important;
   margin: 0 !important;
 }
 
-html[data-skin="lumen"] .composer-shell .composer-footer button.composer-send-btn[aria-label="停止回复"] > svg {
+html[data-ui-skin="1"] .composer-shell .composer-footer button.composer-send-btn[aria-label="停止回复"] > svg {
   width: 11px !important;
   height: 11px !important;
 }

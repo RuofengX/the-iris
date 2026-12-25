@@ -21,6 +21,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog"
 import { TopBar } from "@/components/top-bar"
+import { SkinPreviewDock } from "@/components/skin-preview-dock"
 import {
   archiveTopic,
   cancelChat,
@@ -794,6 +795,7 @@ export default function App() {
           state={state}
           streaming={streaming}
         />
+        <SkinPreviewDock />
 
         <div
           className="relative z-10 flex min-h-0 flex-1 overflow-hidden"

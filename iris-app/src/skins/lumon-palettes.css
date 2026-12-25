@@ -1,0 +1,601 @@
+/* Lumon 配色方案集（data-palette）
+   配合 data-skin="lumen" 与 data-flat="1" 使用，只覆盖色彩与表面变量；
+   阴影、圆角与扁平结构变量统一交给扁平层处理。
+
+   选择器特异性说明：
+   - 亮色 html[data-skin="lumen"][data-palette="..."] 稳压 lumen.css 的 html[data-skin="lumen"]；
+   - 暗色 html.dark[data-skin="lumen"][data-palette="..."] 稳压 html.dark[data-skin="lumen"]。
+
+   支持方案：lumen | alabaster | mist-blue | graphite | nordic-teal | warm-stone | mono | iris-violet */
+
+/* ==================== 1. lumen：经典 Lumon 灰蓝 ==================== */
+
+html[data-skin="lumen"][data-palette="lumen"] {
+  --background: #f4f6f8;
+  --foreground: #252a32;
+  --sidebar: #e9edf1;
+  --card: #fbfcfd;
+  --popover: #ffffff;
+  --popover-foreground: #252a32;
+  --muted: #e5eaf0;
+  --muted-foreground: #5b6673;
+  --border: #dbe1e8;
+  --input: #cbd4de;
+  --primary: #466886;
+  --primary-foreground: #ffffff;
+  --accent: rgba(70, 104, 134, 0.10);
+  --accent-foreground: #2c4b67;
+  --ring: rgba(70, 104, 134, 0.42);
+  --secondary: #e6ebf1;
+  --secondary-foreground: #2f3b48;
+
+  --ln-side-bg: #e9edf1;
+  --ln-main-bg: #f4f6f8;
+  --ln-card-bg: #fbfcfd;
+  --ln-sel-bg: #dde6ef;
+  --ln-user-bg: #e6edf4;
+  --ln-btn-bg: #f8fafc;
+  --ln-btn-hover: #ffffff;
+  --ln-btn-border: #d8e0e8;
+  --ln-seg-track: #e1e7ee;
+  --ln-seg-thumb: #ffffff;
+  --ln-send-bg: #466886;
+  --ln-send-hover: #3b5975;
+  --ln-led: #7fa9cf;
+  --ln-led-soft: rgba(110, 160, 205, 0.42);
+  --ln-dot-glow: 0 0 3px 0 rgba(105, 185, 125, 0.38);
+}
+
+html.dark[data-skin="lumen"][data-palette="lumen"] {
+  --background: #1e2127;
+  --foreground: #e2e6ec;
+  --sidebar: #252931;
+  --card: #2a2f38;
+  --popover: #2e343e;
+  --popover-foreground: #e2e6ec;
+  --muted: #313844;
+  --muted-foreground: #9fa9b7;
+  --border: #343b47;
+  --input: #424b59;
+  --primary: #8db0d2;
+  --primary-foreground: #16222f;
+  --accent: rgba(141, 176, 210, 0.14);
+  --accent-foreground: #c6def5;
+  --ring: rgba(141, 176, 210, 0.45);
+  --secondary: #2e3540;
+  --secondary-foreground: #d5dde8;
+
+  --ln-side-bg: #252931;
+  --ln-main-bg: #1e2127;
+  --ln-card-bg: #2a2f38;
+  --ln-sel-bg: #313c4b;
+  --ln-user-bg: #2f3947;
+  --ln-btn-bg: #2d333d;
+  --ln-btn-hover: #353d49;
+  --ln-btn-border: #3a424f;
+  --ln-seg-track: #1b1e24;
+  --ln-seg-thumb: #333b47;
+  --ln-send-bg: #8db0d2;
+  --ln-send-hover: #9cbddc;
+  --ln-led: #9cc5e8;
+  --ln-led-soft: rgba(140, 190, 235, 0.38);
+  --ln-dot-glow: 0 0 4px 0 rgba(125, 205, 145, 0.36);
+}
+
+/* ==================== 2. alabaster：极简净白 · 墨蓝 ==================== */
+
+html[data-skin="lumen"][data-palette="alabaster"] {
+  --background: #ffffff;
+  --foreground: #1b2430;
+  --sidebar: #f4f5f7;
+  --card: #fafbfc;
+  --popover: #ffffff;
+  --popover-foreground: #1b2430;
+  --muted: #f0f2f5;
+  --muted-foreground: #606b78;
+  --border: #e6e8ec;
+  --input: #d4d9e1;
+  --primary: #2f4b6e;
+  --primary-foreground: #ffffff;
+  --accent: rgba(47, 75, 110, 0.08);
+  --accent-foreground: #234064;
+  --ring: rgba(47, 75, 110, 0.38);
+  --secondary: #f0f2f5;
+  --secondary-foreground: #263342;
+
+  --ln-side-bg: #f4f5f7;
+  --ln-main-bg: #ffffff;
+  --ln-card-bg: #fafbfc;
+  --ln-sel-bg: #e7edf4;
+  --ln-user-bg: #f0f4f8;
+  --ln-btn-bg: #ffffff;
+  --ln-btn-hover: #f4f6f9;
+  --ln-btn-border: #e2e6ec;
+  --ln-seg-track: #eceef3;
+  --ln-seg-thumb: #ffffff;
+  --ln-send-bg: #2f4b6e;
+  --ln-send-hover: #243d5b;
+  --ln-led: #5b82b0;
+  --ln-led-soft: rgba(47, 75, 110, 0.32);
+  --ln-dot-glow: 0 0 3px 0 rgba(101, 182, 124, 0.32);
+}
+
+html.dark[data-skin="lumen"][data-palette="alabaster"] {
+  --background: #14171c;
+  --foreground: #e6eaf0;
+  --sidebar: #1b1f26;
+  --card: #1e232c;
+  --popover: #222832;
+  --popover-foreground: #e6eaf0;
+  --muted: #262c37;
+  --muted-foreground: #9aa5b4;
+  --border: #2b323e;
+  --input: #3a4350;
+  --primary: #96b8de;
+  --primary-foreground: #111c2b;
+  --accent: rgba(150, 184, 222, 0.13);
+  --accent-foreground: #c2d8f2;
+  --ring: rgba(150, 184, 222, 0.42);
+  --secondary: #252b35;
+  --secondary-foreground: #d8e0eb;
+
+  --ln-side-bg: #1b1f26;
+  --ln-main-bg: #14171c;
+  --ln-card-bg: #1e232c;
+  --ln-sel-bg: #253244;
+  --ln-user-bg: #222c3a;
+  --ln-btn-bg: #20252e;
+  --ln-btn-hover: #28303c;
+  --ln-btn-border: #323b48;
+  --ln-seg-track: #101318;
+  --ln-seg-thumb: #252c37;
+  --ln-send-bg: #96b8de;
+  --ln-send-hover: #abcae9;
+  --ln-led: #a8c9ee;
+  --ln-led-soft: rgba(150, 184, 222, 0.34);
+  --ln-dot-glow: 0 0 4px 0 rgba(120, 195, 140, 0.35);
+}
+
+/* ==================== 3. mist-blue：雾蓝清透 ==================== */
+
+html[data-skin="lumen"][data-palette="mist-blue"] {
+  --background: #f2f6fa;
+  --foreground: #1f2f42;
+  --sidebar: #e6eef6;
+  --card: #ffffff;
+  --popover: #ffffff;
+  --popover-foreground: #1f2f42;
+  --muted: #e3edf7;
+  --muted-foreground: #536880;
+  --border: #d6e3f0;
+  --input: #c1d3e5;
+  --primary: #3a76b8;
+  --primary-foreground: #ffffff;
+  --accent: rgba(58, 118, 184, 0.10);
+  --accent-foreground: #245a94;
+  --ring: rgba(58, 118, 184, 0.40);
+  --secondary: #e3edf7;
+  --secondary-foreground: #28476b;
+
+  --ln-side-bg: #e6eef6;
+  --ln-main-bg: #f2f6fa;
+  --ln-card-bg: #ffffff;
+  --ln-sel-bg: #d9e8f7;
+  --ln-user-bg: #e4effa;
+  --ln-btn-bg: #f8fbfe;
+  --ln-btn-hover: #ffffff;
+  --ln-btn-border: #d3e1ef;
+  --ln-seg-track: #dfeaf5;
+  --ln-seg-thumb: #ffffff;
+  --ln-send-bg: #3a76b8;
+  --ln-send-hover: #3168a5;
+  --ln-led: #5ea0e0;
+  --ln-led-soft: rgba(74, 144, 214, 0.40);
+  --ln-dot-glow: 0 0 3px 0 rgba(101, 182, 124, 0.36);
+}
+
+html.dark[data-skin="lumen"][data-palette="mist-blue"] {
+  --background: #1b2430;
+  --foreground: #e4eef8;
+  --sidebar: #233040;
+  --card: #283648;
+  --popover: #2d3c50;
+  --popover-foreground: #e4eef8;
+  --muted: #2d3c50;
+  --muted-foreground: #9fb4cb;
+  --border: #32445a;
+  --input: #425a77;
+  --primary: #7cb8f0;
+  --primary-foreground: #102338;
+  --accent: rgba(124, 184, 240, 0.15);
+  --accent-foreground: #bfe0ff;
+  --ring: rgba(124, 184, 240, 0.45);
+  --secondary: #2c3b4f;
+  --secondary-foreground: #d2e4f7;
+
+  --ln-side-bg: #233040;
+  --ln-main-bg: #1b2430;
+  --ln-card-bg: #283648;
+  --ln-sel-bg: #2d4460;
+  --ln-user-bg: #2a3d55;
+  --ln-btn-bg: #283648;
+  --ln-btn-hover: #31435b;
+  --ln-btn-border: #364b64;
+  --ln-seg-track: #17202b;
+  --ln-seg-thumb: #2c3b4f;
+  --ln-send-bg: #7cb8f0;
+  --ln-send-hover: #94c6f5;
+  --ln-led: #8ec8ff;
+  --ln-led-soft: rgba(124, 184, 240, 0.40);
+  --ln-dot-glow: 0 0 4px 0 rgba(115, 200, 155, 0.36);
+}
+
+/* ==================== 4. graphite：石墨冷峻 ==================== */
+
+html[data-skin="lumen"][data-palette="graphite"] {
+  --background: #f7f8fa;
+  --foreground: #1c2028;
+  --sidebar: #e9ebef;
+  --card: #ffffff;
+  --popover: #ffffff;
+  --popover-foreground: #1c2028;
+  --muted: #e2e5eb;
+  --muted-foreground: #585f6d;
+  --border: #d3d8e0;
+  --input: #bfc6d1;
+  --primary: #3b495c;
+  --primary-foreground: #ffffff;
+  --accent: rgba(59, 73, 92, 0.09);
+  --accent-foreground: #2e3b4d;
+  --ring: rgba(59, 73, 92, 0.38);
+  --secondary: #e3e6ec;
+  --secondary-foreground: #2b3442;
+
+  --ln-side-bg: #e9ebef;
+  --ln-main-bg: #f7f8fa;
+  --ln-card-bg: #ffffff;
+  --ln-sel-bg: #dde2ea;
+  --ln-user-bg: #e8ebf0;
+  --ln-btn-bg: #f9fafc;
+  --ln-btn-hover: #ffffff;
+  --ln-btn-border: #d2d7e0;
+  --ln-seg-track: #e1e4ea;
+  --ln-seg-thumb: #ffffff;
+  --ln-send-bg: #3b495c;
+  --ln-send-hover: #2e3a4a;
+  --ln-led: #8fa8c8;
+  --ln-led-soft: rgba(143, 168, 200, 0.40);
+  --ln-dot-glow: 0 0 3px 0 rgba(120, 145, 180, 0.32);
+}
+
+html.dark[data-skin="lumen"][data-palette="graphite"] {
+  --background: #16181d;
+  --foreground: #e5e8ef;
+  --sidebar: #1e2128;
+  --card: #252932;
+  --popover: #2b303b;
+  --popover-foreground: #e5e8ef;
+  --muted: #2c313c;
+  --muted-foreground: #9ea6b5;
+  --border: #333845;
+  --input: #454c5c;
+  --primary: #8fa8c8;
+  --primary-foreground: #141b26;
+  --accent: rgba(143, 168, 200, 0.14);
+  --accent-foreground: #c3d4ea;
+  --ring: rgba(143, 168, 200, 0.42);
+  --secondary: #2b303b;
+  --secondary-foreground: #d5dbe6;
+
+  --ln-side-bg: #1e2128;
+  --ln-main-bg: #16181d;
+  --ln-card-bg: #252932;
+  --ln-sel-bg: #2f3846;
+  --ln-user-bg: #2a313d;
+  --ln-btn-bg: #262b35;
+  --ln-btn-hover: #2e3440;
+  --ln-btn-border: #373e4c;
+  --ln-seg-track: #121419;
+  --ln-seg-thumb: #2a303b;
+  --ln-send-bg: #8fa8c8;
+  --ln-send-hover: #a3bad8;
+  --ln-led: #a4bee0;
+  --ln-led-soft: rgba(143, 168, 200, 0.38);
+  --ln-dot-glow: 0 0 4px 0 rgba(143, 168, 200, 0.30);
+}
+
+/* ==================== 5. nordic-teal：北欧冷青 · 翡翠青调 ==================== */
+
+html[data-skin="lumen"][data-palette="nordic-teal"] {
+  --background: #f3f8f7;
+  --foreground: #1a2e2b;
+  --sidebar: #e7f0ee;
+  --card: #ffffff;
+  --popover: #ffffff;
+  --popover-foreground: #1a2e2b;
+  --muted: #e1eeeb;
+  --muted-foreground: #4f6b66;
+  --border: #d7e6e3;
+  --input: #bed4cf;
+  --primary: #2f7a72;
+  --primary-foreground: #ffffff;
+  --accent: rgba(47, 122, 114, 0.10);
+  --accent-foreground: #225e58;
+  --ring: rgba(47, 122, 114, 0.40);
+  --secondary: #e1eeeb;
+  --secondary-foreground: #1f4c46;
+
+  --ln-side-bg: #e7f0ee;
+  --ln-main-bg: #f3f8f7;
+  --ln-card-bg: #ffffff;
+  --ln-sel-bg: #d5e9e5;
+  --ln-user-bg: #e3f1ee;
+  --ln-btn-bg: #f8fcfb;
+  --ln-btn-hover: #ffffff;
+  --ln-btn-border: #d4e5e1;
+  --ln-seg-track: #deece9;
+  --ln-seg-thumb: #ffffff;
+  --ln-send-bg: #2f7a72;
+  --ln-send-hover: #276861;
+  --ln-led: #4ba99e;
+  --ln-led-soft: rgba(75, 169, 158, 0.38);
+  --ln-dot-glow: 0 0 3px 0 rgba(75, 169, 158, 0.34);
+}
+
+html.dark[data-skin="lumen"][data-palette="nordic-teal"] {
+  --background: #182221;
+  --foreground: #e3f1ee;
+  --sidebar: #202d2b;
+  --card: #263633;
+  --popover: #2b3d3a;
+  --popover-foreground: #e3f1ee;
+  --muted: #2b3d3a;
+  --muted-foreground: #9cbdb7;
+  --border: #334945;
+  --input: #43605a;
+  --primary: #6fc4b8;
+  --primary-foreground: #0e2522;
+  --accent: rgba(111, 196, 184, 0.14);
+  --accent-foreground: #aee8de;
+  --ring: rgba(111, 196, 184, 0.42);
+  --secondary: #2a3c39;
+  --secondary-foreground: #cde8e3;
+
+  --ln-side-bg: #202d2b;
+  --ln-main-bg: #182221;
+  --ln-card-bg: #263633;
+  --ln-sel-bg: #2a4541;
+  --ln-user-bg: #263e3a;
+  --ln-btn-bg: #243431;
+  --ln-btn-hover: #2d403d;
+  --ln-btn-border: #364e4a;
+  --ln-seg-track: #141d1c;
+  --ln-seg-thumb: #2a3b38;
+  --ln-send-bg: #6fc4b8;
+  --ln-send-hover: #88d2c7;
+  --ln-led: #84d9cd;
+  --ln-led-soft: rgba(111, 196, 184, 0.38);
+  --ln-dot-glow: 0 0 4px 0 rgba(111, 196, 184, 0.32);
+}
+
+/* ==================== 6. warm-stone：暖岩米灰 ==================== */
+
+html[data-skin="lumen"][data-palette="warm-stone"] {
+  --background: #f8f7f5;
+  --foreground: #2c2723;
+  --sidebar: #efede9;
+  --card: #fdfcf9;
+  --popover: #ffffff;
+  --popover-foreground: #2c2723;
+  --muted: #eae6e0;
+  --muted-foreground: #6d645b;
+  --border: #e4e1dc;
+  --input: #d2cdc4;
+  --primary: #7a5443;
+  --primary-foreground: #ffffff;
+  --accent: rgba(122, 84, 67, 0.09);
+  --accent-foreground: #6b4433;
+  --ring: rgba(122, 84, 67, 0.38);
+  --secondary: #ece8e2;
+  --secondary-foreground: #453b33;
+
+  --ln-side-bg: #efede9;
+  --ln-main-bg: #f8f7f5;
+  --ln-card-bg: #fdfcf9;
+  --ln-sel-bg: #eae3da;
+  --ln-user-bg: #f0ebe4;
+  --ln-btn-bg: #fbfaf8;
+  --ln-btn-hover: #ffffff;
+  --ln-btn-border: #e1ddd6;
+  --ln-seg-track: #e7e3dc;
+  --ln-seg-thumb: #ffffff;
+  --ln-send-bg: #7a5443;
+  --ln-send-hover: #684638;
+  --ln-led: #b98d73;
+  --ln-led-soft: rgba(185, 141, 115, 0.38);
+  --ln-dot-glow: 0 0 3px 0 rgba(185, 141, 115, 0.30);
+}
+
+html.dark[data-skin="lumen"][data-palette="warm-stone"] {
+  --background: #201e1c;
+  --foreground: #ede8e2;
+  --sidebar: #282624;
+  --card: #2f2c29;
+  --popover: #35322e;
+  --popover-foreground: #ede8e2;
+  --muted: #35322e;
+  --muted-foreground: #b3aaa0;
+  --border: #3d3935;
+  --input: #4f4a43;
+  --primary: #d4a487;
+  --primary-foreground: #261a12;
+  --accent: rgba(212, 164, 135, 0.14);
+  --accent-foreground: #ebc6ad;
+  --ring: rgba(212, 164, 135, 0.40);
+  --secondary: #34312d;
+  --secondary-foreground: #e2d9cf;
+
+  --ln-side-bg: #282624;
+  --ln-main-bg: #201e1c;
+  --ln-card-bg: #2f2c29;
+  --ln-sel-bg: #3d352f;
+  --ln-user-bg: #352f2a;
+  --ln-btn-bg: #2d2a27;
+  --ln-btn-hover: #37332f;
+  --ln-btn-border: #433e38;
+  --ln-seg-track: #1b1917;
+  --ln-seg-thumb: #35312d;
+  --ln-send-bg: #d4a487;
+  --ln-send-hover: #e2b89d;
+  --ln-led: #e2b394;
+  --ln-led-soft: rgba(212, 164, 135, 0.36);
+  --ln-dot-glow: 0 0 4px 0 rgba(212, 164, 135, 0.28);
+}
+
+/* ==================== 7. mono：黑白秩序 · 无彩色 ==================== */
+
+html[data-skin="lumen"][data-palette="mono"] {
+  --background: #ffffff;
+  --foreground: #18181b;
+  --sidebar: #f6f6f7;
+  --card: #ffffff;
+  --popover: #ffffff;
+  --popover-foreground: #18181b;
+  --muted: #f4f4f5;
+  --muted-foreground: #5f5f66;
+  --border: #e5e5e7;
+  --input: #d4d4d8;
+  --primary: #18181b;
+  --primary-foreground: #ffffff;
+  --accent: rgba(24, 24, 27, 0.06);
+  --accent-foreground: #18181b;
+  --ring: rgba(24, 24, 27, 0.42);
+  --secondary: #f4f4f5;
+  --secondary-foreground: #27272a;
+
+  --ln-side-bg: #f6f6f7;
+  --ln-main-bg: #ffffff;
+  --ln-card-bg: #ffffff;
+  --ln-sel-bg: #ececee;
+  --ln-user-bg: #f4f4f5;
+  --ln-btn-bg: #ffffff;
+  --ln-btn-hover: #f6f6f7;
+  --ln-btn-border: #e4e4e7;
+  --ln-seg-track: #efeff1;
+  --ln-seg-thumb: #ffffff;
+  --ln-send-bg: #18181b;
+  --ln-send-hover: #333338;
+  --ln-led: #52525b;
+  --ln-led-soft: rgba(82, 82, 91, 0.30);
+  --ln-dot-glow: 0 0 3px 0 rgba(82, 82, 91, 0.26);
+}
+
+html.dark[data-skin="lumen"][data-palette="mono"] {
+  --background: #101012;
+  --foreground: #f4f4f5;
+  --sidebar: #18181b;
+  --card: #1f1f23;
+  --popover: #232327;
+  --popover-foreground: #f4f4f5;
+  --muted: #26262a;
+  --muted-foreground: #a1a1aa;
+  --border: #27272a;
+  --input: #3f3f46;
+  --primary: #f4f4f5;
+  --primary-foreground: #18181b;
+  --accent: rgba(244, 244, 245, 0.09);
+  --accent-foreground: #f4f4f5;
+  --ring: rgba(244, 244, 245, 0.45);
+  --secondary: #27272a;
+  --secondary-foreground: #f4f4f5;
+
+  --ln-side-bg: #18181b;
+  --ln-main-bg: #101012;
+  --ln-card-bg: #1f1f23;
+  --ln-sel-bg: #2c2c31;
+  --ln-user-bg: #232327;
+  --ln-btn-bg: #1f1f23;
+  --ln-btn-hover: #2a2a2f;
+  --ln-btn-border: #323237;
+  --ln-seg-track: #0c0c0e;
+  --ln-seg-thumb: #2b2b30;
+  --ln-send-bg: #f4f4f5;
+  --ln-send-hover: #d4d4d8;
+  --ln-led: #d4d4d8;
+  --ln-led-soft: rgba(212, 212, 216, 0.30);
+  --ln-dot-glow: 0 0 3px 0 rgba(212, 212, 216, 0.24);
+}
+
+/* ==================== 8. iris-violet：鸢尾靛紫 · 极光冷紫 ==================== */
+
+html[data-skin="lumen"][data-palette="iris-violet"] {
+  --background: #f6f5fa;
+  --foreground: #252438;
+  --sidebar: #ecebf5;
+  --card: #ffffff;
+  --popover: #ffffff;
+  --popover-foreground: #252438;
+  --muted: #e7e5f3;
+  --muted-foreground: #605d7a;
+  --border: #dfdeed;
+  --input: #cbc9de;
+  --primary: #5b5ea6;
+  --primary-foreground: #ffffff;
+  --accent: rgba(91, 94, 166, 0.10);
+  --accent-foreground: #464a8c;
+  --ring: rgba(91, 94, 166, 0.40);
+  --secondary: #e8e7f4;
+  --secondary-foreground: #3b3e73;
+
+  --ln-side-bg: #ecebf5;
+  --ln-main-bg: #f6f5fa;
+  --ln-card-bg: #ffffff;
+  --ln-sel-bg: #e2e1f2;
+  --ln-user-bg: #eae9f6;
+  --ln-btn-bg: #faf9fd;
+  --ln-btn-hover: #ffffff;
+  --ln-btn-border: #dddce9;
+  --ln-seg-track: #e4e3f0;
+  --ln-seg-thumb: #ffffff;
+  --ln-send-bg: #5b5ea6;
+  --ln-send-hover: #4c4f92;
+  --ln-led: #8d90d4;
+  --ln-led-soft: rgba(122, 125, 200, 0.38);
+  --ln-dot-glow: 0 0 3px 0 rgba(122, 125, 200, 0.32);
+}
+
+html.dark[data-skin="lumen"][data-palette="iris-violet"] {
+  --background: #1c1d29;
+  --foreground: #ecebf8;
+  --sidebar: #26283a;
+  --card: #2c2e42;
+  --popover: #32354b;
+  --popover-foreground: #ecebf8;
+  --muted: #32354b;
+  --muted-foreground: #a9abc9;
+  --border: #3b3e58;
+  --input: #4d5172;
+  --primary: #a9acf0;
+  --primary-foreground: #171831;
+  --accent: rgba(169, 172, 240, 0.15);
+  --accent-foreground: #cdcffb;
+  --ring: rgba(169, 172, 240, 0.44);
+  --secondary: #31344a;
+  --secondary-foreground: #dcdcf5;
+
+  --ln-side-bg: #26283a;
+  --ln-main-bg: #1c1d29;
+  --ln-card-bg: #2c2e42;
+  --ln-sel-bg: #35385a;
+  --ln-user-bg: #2e3149;
+  --ln-btn-bg: #2c2e42;
+  --ln-btn-hover: #353852;
+  --ln-btn-border: #404462;
+  --ln-seg-track: #161723;
+  --ln-seg-thumb: #31344c;
+  --ln-send-bg: #a9acf0;
+  --ln-send-hover: #bfc1f6;
+  --ln-led: #b8bafc;
+  --ln-led-soft: rgba(169, 172, 240, 0.38);
+  --ln-dot-glow: 0 0 4px 0 rgba(169, 172, 240, 0.32);
+}

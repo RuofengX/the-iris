@@ -32,6 +32,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/approval/{id}", post(post_approval))
         .route("/api/session/reset", post(post_reset))
         .route("/api/policy/active", put(put_policy_active))
+        .route("/api/ui-skin", get(get_ui_skin).put(put_ui_skin))
         .route("/api/policy/sets/{name}", put(put_policy_set))
         .route("/api/archive", post(post_archive))
         .route("/api/mcp", any(handle_mcp))
@@ -406,6 +407,52 @@ fn reset_conversation_state(state: &Shared, id: &str) {
     state
         .scope_registry
         .clear_session_allowed(&snapshot.scope_id);
+}
+
+
+/// `GET /api/ui-skin`：读取当前外观方案（存于 `<data_dir>/ui-skin.json`，跨进程共享给浏览器预览选择器）。
+async fn get_ui_skin(State(state): State<Shared>) -> Response {
+    let path = state.dir.join("ui-skin.json");
+    let body = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| {
+            json!({
+                "palette": "lumen",
+                "mat": "soft",
+                "key": "soft",
+                "led": "off",
+                "rad": "calm",
+            })
+        });
+    axum::Json(body).into_response()
+}
+
+/// `PUT /api/ui-skin`：保存外观方案（原子写入固定文件名，避免并发半写）。
+async fn put_ui_skin(
+    State(state): State<Shared>,
+    axum::Json(body): axum::Json<Value>,
+) -> Response {
+    if !body.is_object() {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({"error": "外观方案必须是 JSON 对象"})),
+        )
+            .into_response();
+    }
+    let path = state.dir.join("ui-skin.json");
+    let tmp = state.dir.join(format!("ui-skin.{}.tmp", std::process::id()));
+    let text = serde_json::to_string_pretty(&body).unwrap_or_else(|_| "{}".to_string());
+    let result = std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &path));
+    match result {
+        Ok(()) => axum::Json(json!({"ok": true})).into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"error": format!("保存外观方案失败：{error}")})),
+        )
+            .into_response(),
+    }
 }
 
 /// `PUT /api/policy/active`：切换当前策略集。

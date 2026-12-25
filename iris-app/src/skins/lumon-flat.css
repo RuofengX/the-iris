@@ -1,0 +1,774 @@
+/* ==========================================================================
+   Lumon（Lumen）纯扁平质感覆盖层（lumon-flat）
+
+   加载约定：在 lumen.css 之后加载；主线程开启 Lumon 扁平方案时统一设置：
+     html[data-skin="lumen"][data-flat="1"]
+   未设 data-flat="1" 的原版 Lumen 预览完全不受本文件影响。
+
+   扁平纪律：
+   - 零拟物凸起/凹陷阴影、零按压位移（transform/translate）、零内嵌灯槽。
+   - 层次只靠表面明度差与 1px 细边框；hover/active 只走底色变化与极轻亮度反馈。
+   - 变量防混排：--ln-bevel-line 等阴影变量一律用 0 0 0 0 transparent，绝不写 none，
+     避免被 lumen.css 拼进逗号分隔的 box-shadow 列表导致整条声明失效。
+   - LED 灯膜边界：灯膜（film / dot）的光效完全交给 lumen.css 现有规则。
+     本层对分段器选中块与输入框的 box-shadow 清零规则均带 :not([data-led="film"])，
+     不触碰 film 灯膜阴影，也不触碰工具卡 film ::after 灯膜与 dot 灯珠光晕。
+   ========================================================================== */
+
+/* ========== 1. 基础扁平令牌（亮 / 暗） ========== */
+
+html[data-skin="lumen"][data-flat="1"] {
+  /* 默认圆角 = calm，具体由下方 data-rad 档位覆盖 */
+  --radius: 7px;
+  --control-radius: 5px;
+  --ln-r-card: 7px;
+  --ln-r-btn: 5px;
+
+  /* 关闭磨砂与顶缘高光/外扩阴影 */
+  --frost: none;
+  --edge: none;
+  --shadow: none;
+  --glow: transparent;
+  --highlight: transparent;
+
+  /* 去拟物核心阴影令牌：全部透明零尺寸，绝不写 none */
+  --ln-btn-shadow: 0 0 0 0 transparent;
+  --ln-btn-active: 0 0 0 0 transparent;
+  --ln-input-inset: 0 0 0 0 transparent;
+  --ln-bevel-line: 0 0 0 0 transparent;
+  --ln-seg-shadow: 0 1px 1px rgba(0, 0, 0, 0.04);
+
+  /* 默认表面 = soft 扁平分层，由 data-mat 变体覆盖 */
+  --ln-side-bg: #e8ebef;
+  --ln-main-bg: #f2f3f5;
+  --ln-card-bg: #ffffff;
+  --background: var(--ln-main-bg);
+  --sidebar: var(--ln-side-bg);
+  --card: var(--ln-card-bg);
+  --popover: var(--ln-card-bg);
+  --border: rgba(35, 48, 68, 0.11);
+  --input: rgba(35, 48, 68, 0.17);
+
+  /* 扁平按钮、分段器与选中色块 */
+  --ln-btn-bg: transparent;
+  --ln-btn-border: transparent;
+  --ln-btn-hover: #e1e6ee;
+  --ln-seg-track: #e2e6ec;
+  --ln-seg-thumb: #ffffff;
+  --ln-sel-bg: #dde5ee;
+  --ln-user-bg: #e6ebf1;
+
+  /* 本层内部状态变量（供 data-key 变体切换手感） */
+  --flat-active-bg: #d3dae4;
+  --flat-active-filter: none;
+  --flat-ghost-sel-border: transparent;
+  --flat-outline-border: var(--input);
+  --flat-seg-border: transparent;
+}
+
+html.dark[data-skin="lumen"][data-flat="1"] {
+  --ln-btn-shadow: 0 0 0 0 transparent;
+  --ln-btn-active: 0 0 0 0 transparent;
+  --ln-input-inset: 0 0 0 0 transparent;
+  --ln-bevel-line: 0 0 0 0 transparent;
+  --ln-seg-shadow: 0 1px 1px rgba(0, 0, 0, 0.04);
+  --frost: none;
+  --edge: none;
+  --shadow: none;
+  --glow: transparent;
+  --highlight: transparent;
+
+  --ln-side-bg: #252931;
+  --ln-main-bg: #1e2127;
+  --ln-card-bg: #2a2f38;
+  --border: rgba(255, 255, 255, 0.09);
+  --input: rgba(255, 255, 255, 0.14);
+
+  --ln-btn-bg: transparent;
+  --ln-btn-border: transparent;
+  --ln-btn-hover: #353d49;
+  --ln-seg-track: #1b1f26;
+  --ln-seg-thumb: #363e4b;
+  --ln-sel-bg: #313b49;
+  --ln-user-bg: #313944;
+
+  --flat-active-bg: #2d343f;
+}
+
+/* ========== 2. 四个细节参数的扁平变体 ========== */
+
+/* ---------- 2.1 data-mat 表面层次（只改明度与 1px 细线，绝无阴影） ---------- */
+
+/* pure 纯净哑光：极淡细边框（背景色由 palette 配色层统一管，这里只调边框浓度） */
+html[data-skin="lumen"][data-flat="1"][data-mat="pure"] {
+  --border: color-mix(in srgb, var(--foreground) 8%, transparent);
+  --input: color-mix(in srgb, var(--foreground) 13%, transparent);
+  --ln-bevel-line: 0 0 0 0 transparent;
+}
+html.dark[data-skin="lumen"][data-flat="1"][data-mat="pure"] {
+  --border: color-mix(in srgb, var(--foreground) 8%, transparent);
+  --input: color-mix(in srgb, var(--foreground) 12%, transparent);
+  --ln-bevel-line: 0 0 0 0 transparent;
+}
+
+/* soft 温润分层但扁平：标准 1px 细边框 */
+html[data-skin="lumen"][data-flat="1"][data-mat="soft"] {
+  --border: color-mix(in srgb, var(--foreground) 11%, transparent);
+  --input: color-mix(in srgb, var(--foreground) 17%, transparent);
+  --ln-bevel-line: 0 0 0 0 transparent;
+}
+html.dark[data-skin="lumen"][data-flat="1"][data-mat="soft"] {
+  --border: color-mix(in srgb, var(--foreground) 10%, transparent);
+  --input: color-mix(in srgb, var(--foreground) 15%, transparent);
+  --ln-bevel-line: 0 0 0 0 transparent;
+}
+
+/* bevel 细线分明：面板与卡片 1px 细边框更清晰，仍无阴影 */
+html[data-skin="lumen"][data-flat="1"][data-mat="bevel"] {
+  --border: color-mix(in srgb, var(--foreground) 17%, transparent);
+  --input: color-mix(in srgb, var(--foreground) 24%, transparent);
+  --ln-bevel-line: 0 0 0 0 transparent;
+}
+html.dark[data-skin="lumen"][data-flat="1"][data-mat="bevel"] {
+  --border: color-mix(in srgb, var(--foreground) 15%, transparent);
+  --input: color-mix(in srgb, var(--foreground) 22%, transparent);
+  --ln-bevel-line: 0 0 0 0 transparent;
+}
+
+/* ---------- 2.2 data-key 按键手感（全部禁止 transform 位移与 inset 阴影） ---------- */
+
+/* soft 纯平无感：hover/active 只变背景色 */
+html[data-skin="lumen"][data-flat="1"][data-key="soft"] {
+  --ln-btn-bg: transparent;
+  --ln-btn-border: transparent;
+  --ln-btn-shadow: 0 0 0 0 transparent;
+  --ln-btn-active: 0 0 0 0 transparent;
+  --ln-seg-track: #e2e6ec;
+  --flat-active-bg: #d3dae4;
+  --flat-active-filter: none;
+  --flat-ghost-sel-border: transparent;
+  --flat-outline-border: var(--input);
+  --flat-seg-border: transparent;
+}
+html.dark[data-skin="lumen"][data-flat="1"][data-key="soft"] {
+  --ln-btn-bg: transparent;
+  --ln-btn-border: transparent;
+  --ln-btn-shadow: 0 0 0 0 transparent;
+  --ln-btn-active: 0 0 0 0 transparent;
+  --ln-seg-track: #1b1f26;
+  --flat-active-bg: #2d343f;
+  --flat-active-filter: none;
+  --flat-ghost-sel-border: transparent;
+  --flat-outline-border: var(--input);
+  --flat-seg-border: transparent;
+}
+
+/* press 轻触反馈：active 轻微 brightness(0.97)，底色保持 hover 淡底 */
+html[data-skin="lumen"][data-flat="1"][data-key="press"],
+html.dark[data-skin="lumen"][data-flat="1"][data-key="press"] {
+  --ln-btn-bg: transparent;
+  --ln-btn-border: transparent;
+  --ln-btn-shadow: 0 0 0 0 transparent;
+  --ln-btn-active: 0 0 0 0 transparent;
+  --flat-active-bg: var(--ln-btn-hover);
+  --flat-active-filter: brightness(0.97);
+  --flat-ghost-sel-border: transparent;
+  --flat-outline-border: var(--input);
+  --flat-seg-border: transparent;
+}
+html[data-skin="lumen"][data-flat="1"][data-key="press"] {
+  --ln-seg-track: #e2e6ec;
+}
+html.dark[data-skin="lumen"][data-flat="1"][data-key="press"] {
+  --ln-seg-track: #1b1f26;
+}
+
+/* inset 细线框选（扁平语义）：按钮带清晰 1px 细边框，不是内凹阴影 */
+html[data-skin="lumen"][data-flat="1"][data-key="inset"] {
+  --ln-btn-bg: transparent;
+  --ln-btn-border: rgba(35, 48, 68, 0.20);
+  --ln-btn-shadow: 0 0 0 0 transparent;
+  --ln-btn-active: 0 0 0 0 transparent;
+  --ln-seg-track: #e2e6ec;
+  --flat-active-bg: #d3dae4;
+  --flat-active-filter: none;
+  --flat-ghost-sel-border: rgba(35, 48, 68, 0.24);
+  --flat-outline-border: rgba(35, 48, 68, 0.26);
+  --flat-seg-border: rgba(35, 48, 68, 0.18);
+}
+html.dark[data-skin="lumen"][data-flat="1"][data-key="inset"] {
+  --ln-btn-bg: transparent;
+  --ln-btn-border: rgba(255, 255, 255, 0.20);
+  --ln-btn-shadow: 0 0 0 0 transparent;
+  --ln-btn-active: 0 0 0 0 transparent;
+  --ln-seg-track: #1b1f26;
+  --flat-active-bg: #2d343f;
+  --flat-active-filter: none;
+  --flat-ghost-sel-border: rgba(255, 255, 255, 0.26);
+  --flat-outline-border: rgba(255, 255, 255, 0.28);
+  --flat-seg-border: rgba(255, 255, 255, 0.18);
+}
+
+/* ---------- 2.3 data-rad 圆角档位 ---------- */
+
+html[data-skin="lumen"][data-flat="1"][data-rad="tight"] {
+  --radius: 5px;
+  --control-radius: 4px;
+  --ln-r-card: 6px;
+  --ln-r-btn: 4px;
+}
+html[data-skin="lumen"][data-flat="1"][data-rad="calm"] {
+  --radius: 7px;
+  --control-radius: 5px;
+  --ln-r-card: 7px;
+  --ln-r-btn: 5px;
+}
+html[data-skin="lumen"][data-flat="1"][data-rad="soft"] {
+  --radius: 12px;
+  --control-radius: 10px;
+  --ln-r-card: 10px;
+  --ln-r-btn: 8px;
+}
+
+/* ========== 3. 全局扁平纪律：零按压位移、壳层纯色底 ========== */
+
+html[data-skin="lumen"][data-flat="1"] button,
+html[data-skin="lumen"][data-flat="1"] button:active,
+html[data-skin="lumen"][data-flat="1"] [role="button"]:active {
+  transform: none !important;
+  translate: none !important;
+}
+
+html[data-skin="lumen"][data-flat="1"] .iris-shell {
+  background: var(--ln-main-bg) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+html[data-skin="lumen"][data-flat="1"] .iris-shell .workspace,
+html[data-skin="lumen"][data-flat="1"] .iris-shell .chat-column,
+html[data-skin="lumen"][data-flat="1"] .iris-shell .iris-conversation {
+  background: var(--ln-main-bg) !important;
+  backdrop-filter: none !important;
+}
+
+/* ========== 4. 外壳面板与顶栏按钮 ========== */
+
+html[data-skin="lumen"][data-flat="1"] .iris-shell .app-header {
+  background: var(--ln-side-bg) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  border-bottom: 1px solid var(--border) !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+}
+
+html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail {
+  background: var(--ln-side-bg) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  border-right: 1px solid var(--border) !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+}
+
+/* 顶栏按钮基础：零阴影零位移、圆角跟档 */
+html[data-skin="lumen"][data-flat="1"] .iris-shell .app-header button,
+html[data-skin="lumen"][data-flat="1"] .iris-shell .app-header button:hover,
+html[data-skin="lumen"][data-flat="1"] .iris-shell .app-header button:active {
+  border-radius: var(--ln-r-btn) !important;
+  box-shadow: none !important;
+  transform: none !important;
+  background-image: none !important;
+}
+
+/* 顶栏 ghost 图标按钮：默认透明、hover 淡底、active 只加深底色 */
+html[data-skin="lumen"][data-flat="1"] .iris-shell .app-header button.top-icon-btn:not(.top-icon-active):not([data-state="open"]),
+html[data-skin="lumen"][data-flat="1"] .iris-shell .topbar-agent-slot button[data-size="icon-sm"]:not([data-state="open"]) {
+  background: transparent !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+  color: var(--muted-foreground) !important;
+}
+
+html[data-skin="lumen"][data-flat="1"] .iris-shell .app-header button.top-icon-btn:not(.top-icon-active):not([data-state="open"]):hover,
+html[data-skin="lumen"][data-flat="1"] .iris-shell .topbar-agent-slot button[data-size="icon-sm"]:not([data-state="open"]):hover {
+  background: var(--ln-btn-hover) !important;
+  color: var(--foreground) !important;
+  box-shadow: none !important;
+}
+
+html[data-skin="lumen"][data-flat="1"] .iris-shell .app-header button.top-icon-btn:not(.top-icon-active):not([data-state="open"]):active,
+html[data-skin="lumen"][data-flat="1"] .iris-shell .topbar-agent-slot button[data-size="icon-sm"]:not([data-state="open"]):active {
+  background: var(--flat-active-bg) !important;
+  color: var(--foreground) !important;
+  box-shadow: none !important;
+  filter: var(--flat-active-filter);
+  transform: none !important;
+}
+
+/* 顶栏激活/展开态：柔和选中底色块，无描边发光 */
+html[data-skin="lumen"][data-flat="1"] .iris-shell .app-header button.top-icon-btn.top-icon-active,
+html[data-skin="lumen"][data-flat="1"] .iris-shell .app-header button.top-icon-btn.top-icon-active:hover,
+html[data-skin="lumen"][data-flat="1"] .iris-shell .app-header button.top-icon-btn[data-state="open"],
+html[data-skin="lumen"][data-flat="1"] .iris-shell .app-header button.top-icon-btn[data-state="open"]:hover,
+html[data-skin="lumen"][data-flat="1"] .iris-shell .topbar-agent-slot button[data-size="icon-sm"][data-state="open"],
+html[data-skin="lumen"][data-flat="1"] .iris-shell .topbar-agent-slot button[data-size="icon-sm"][data-state="open"]:hover {
+  background: var(--ln-sel-bg) !important;
+  color: var(--accent-foreground) !important;
+  box-shadow: none !important;
+  transform: none !important;
+}
+
+html[data-skin="lumen"][data-flat="1"] .iris-shell .app-header button.top-icon-btn.top-icon-active:active,
+html[data-skin="lumen"][data-flat="1"] .iris-shell .app-header button.top-icon-btn[data-state="open"]:active {
+  background: var(--ln-sel-bg) !important;
+  box-shadow: none !important;
+  filter: var(--flat-active-filter);
+  transform: none !important;
+}
+
+/* 顶栏智能体名称胶囊触发钮：同样走纯平 ghost */
+html[data-skin="lumen"][data-flat="1"] .iris-shell .app-header .agent-slot > button:not([data-size="icon-sm"]),
+html[data-skin="lumen"][data-flat="1"] .iris-shell .app-header .agent-slot > button:not([data-size="icon-sm"]):hover,
+html[data-skin="lumen"][data-flat="1"] .iris-shell .app-header .agent-slot > button:not([data-size="icon-sm"]):active {
+  border-radius: var(--ln-r-btn) !important;
+  box-shadow: none !important;
+  transform: none !important;
+}
+html[data-skin="lumen"][data-flat="1"] .iris-shell .app-header .agent-slot > button:not([data-size="icon-sm"]) {
+  background: transparent !important;
+}
+html[data-skin="lumen"][data-flat="1"] .iris-shell .app-header .agent-slot > button:not([data-size="icon-sm"]):hover {
+  background: var(--ln-btn-hover) !important;
+}
+html[data-skin="lumen"][data-flat="1"] .iris-shell .app-header .agent-slot > button:not([data-size="icon-sm"]):active {
+  background: var(--flat-active-bg) !important;
+  filter: var(--flat-active-filter);
+}
+
+/* ========== 5. 分段选择器：平面轨道 + 干净色块滑块 ========== */
+
+html[data-skin="lumen"][data-flat="1"] .iris-shell .iris-segments,
+html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .rail-top .iris-segments {
+  background: var(--ln-seg-track) !important;
+  border: 1px solid var(--border) !important;
+  border-radius: var(--ln-r-card) !important;
+  box-shadow: none !important;
+  backdrop-filter: none !important;
+}
+
+html[data-skin="lumen"][data-flat="1"] .iris-shell .iris-segments button,
+html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .rail-top .iris-segments button {
+  border-radius: var(--ln-r-btn) !important;
+  transform: none !important;
+  transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+/* 未选中分段项：透明底无框，hover/active 极轻明度反馈 */
+html[data-skin="lumen"][data-flat="1"] .iris-shell .iris-segments button:not(:is([aria-checked="true"], [aria-pressed="true"])) {
+  background: transparent !important;
+  border: 1px solid transparent !important;
+  color: var(--muted-foreground) !important;
+  box-shadow: none !important;
+}
+html[data-skin="lumen"][data-flat="1"] .iris-shell .iris-segments button:not(:is([aria-checked="true"], [aria-pressed="true"])):hover {
+  background: color-mix(in srgb, var(--foreground) 5%, transparent) !important;
+  color: var(--foreground) !important;
+  box-shadow: none !important;
+}
+html[data-skin="lumen"][data-flat="1"] .iris-shell .iris-segments button:not(:is([aria-checked="true"], [aria-pressed="true"])):active {
+  background: color-mix(in srgb, var(--foreground) 9%, transparent) !important;
+  color: var(--foreground) !important;
+  box-shadow: none !important;
+  transform: none !important;
+}
+
+/* 选中分段块：背景/边框/文字（不在此处写 box-shadow，避免碰到 film 灯膜） */
+html[data-skin="lumen"][data-flat="1"] .iris-shell .iris-segments button:is([aria-checked="true"], [aria-pressed="true"]),
+html[data-skin="lumen"][data-flat="1"] .iris-shell .iris-segments button:is([aria-checked="true"], [aria-pressed="true"]):hover,
+html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .rail-top .iris-segments button:is([aria-checked="true"], [aria-pressed="true"]) {
+  background: var(--ln-seg-thumb) !important;
+  color: var(--foreground) !important;
+  border-color: var(--flat-seg-border) !important;
+  transform: none !important;
+}
+
+/* 非 film 灯膜时，选中分段块只留极轻贴地影（film 时由 lumen.css 灯膜全权接管） */
+html[data-skin="lumen"][data-flat="1"]:not([data-led="film"]) .iris-shell .iris-segments button:is([aria-checked="true"], [aria-pressed="true"]),
+html[data-skin="lumen"][data-flat="1"]:not([data-led="film"]) .iris-shell .session-rail .rail-top .iris-segments button:is([aria-checked="true"], [aria-pressed="true"]) {
+  box-shadow: var(--ln-seg-shadow) !important;
+}
+
+/* ========== 6. 侧栏智能体按钮、新建会话、会话行 ========== */
+
+html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .agent-list button.agent-option-btn {
+  background: transparent !important;
+  border: 1px solid var(--ln-btn-border) !important;
+  border-radius: var(--ln-r-btn) !important;
+  color: var(--foreground) !important;
+  box-shadow: none !important;
+  transform: none !important;
+  background-image: none !important;
+}
+
+html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .agent-list button.agent-option-btn:hover:not([aria-pressed="true"]) {
+  background: var(--ln-btn-hover) !important;
+  border-color: var(--ln-btn-border) !important;
+  color: var(--foreground) !important;
+  box-shadow: none !important;
+}
+
+html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .agent-list button.agent-option-btn:active:not([aria-pressed="true"]) {
+  background: var(--flat-active-bg) !important;
+  border-color: var(--ln-btn-border) !important;
+  box-shadow: none !important;
+  filter: var(--flat-active-filter);
+  transform: none !important;
+}
+
+html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .agent-list button.agent-option-btn[aria-pressed="true"],
+html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .agent-list button.agent-option-btn[aria-pressed="true"]:hover {
+  background: var(--ln-sel-bg) !important;
+  border-color: var(--flat-ghost-sel-border) !important;
+  color: var(--foreground) !important;
+  box-shadow: none !important;
+  transform: none !important;
+}
+
+html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .agent-list button.agent-option-btn[aria-pressed="true"]:active {
+  background: var(--ln-sel-bg) !important;
+  border-color: var(--flat-ghost-sel-border) !important;
+  box-shadow: none !important;
+  filter: var(--flat-active-filter);
+  transform: none !important;
+}
+
+/* 图标与副标签：保持清爽明度层级 */
+html[data-skin="lumen"][data-flat="1"] .iris-shell .agent-list button.agent-option-btn .agent-option-icon {
+  color: var(--muted-foreground) !important;
+}
+html[data-skin="lumen"][data-flat="1"] .iris-shell .agent-list button.agent-option-btn[aria-pressed="true"] .agent-option-icon,
+html[data-skin="lumen"][data-flat="1"] .iris-shell .agent-list button.agent-option-btn .agent-option-check {
+  color: var(--primary) !important;
+}
+
+/* 新建会话：白卡/卡面细边框扁平块 */
+html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .rail-top button.new-session-btn {
+  background: var(--ln-card-bg) !important;
+  background-image: none !important;
+  border: 1px solid var(--flat-outline-border) !important;
+  border-radius: var(--ln-r-btn) !important;
+  color: var(--foreground) !important;
+  box-shadow: none !important;
+  transform: none !important;
+}
+html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .rail-top button.new-session-btn:hover:not(:disabled) {
+  background: var(--ln-btn-hover) !important;
+  border-color: var(--flat-outline-border) !important;
+  color: var(--foreground) !important;
+  box-shadow: none !important;
+}
+html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .rail-top button.new-session-btn:active:not(:disabled) {
+  background: var(--flat-active-bg) !important;
+  border-color: var(--flat-outline-border) !important;
+  box-shadow: none !important;
+  filter: var(--flat-active-filter);
+  transform: none !important;
+}
+
+/* 会话行：默认透明、hover 淡底、当前柔和选中块，零厚边框零阴影 */
+html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .rail-conversations .conv-row {
+  background: transparent !important;
+  border: 1px solid transparent !important;
+  border-radius: var(--ln-r-btn) !important;
+  box-shadow: none !important;
+}
+html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .rail-conversations .conv-row:hover:not(.conv-current) {
+  background: var(--ln-btn-hover) !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+}
+html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .rail-conversations .conv-row:active:not(.conv-current) {
+  background: var(--flat-active-bg) !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+}
+html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .rail-conversations .conv-row.conv-current,
+html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .rail-conversations .conv-row.conv-current:hover {
+  background: var(--ln-sel-bg) !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+}
+
+/* 内层按钮保持透明，让外层 .conv-row 的底色完整透出 */
+html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .rail-conversations .conv-row .conv-row-main,
+html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .rail-conversations .conv-row .conv-row-main:hover,
+html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .rail-conversations .conv-row .conv-row-main:active {
+  background: transparent !important;
+  border-radius: var(--ln-r-btn) !important;
+  box-shadow: none !important;
+  transform: none !important;
+}
+html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .rail-conversations .conv-row .conv-row-trash:hover {
+  background: var(--ln-btn-hover) !important;
+  box-shadow: none !important;
+}
+
+/* ========== 7. 对话气泡、工具卡、Markdown 代码块 ========== */
+
+/* 用户消息：纯色柔底气泡，彻底去掉 inset 发光描边 */
+html[data-skin="lumen"][data-flat="1"] .iris-shell .iris-conversation .is-user > div {
+  background: var(--ln-user-bg) !important;
+  background-image: none !important;
+  border: 0 !important;
+  border-radius: var(--ln-r-card) !important;
+  box-shadow: none !important;
+  color: var(--foreground) !important;
+  backdrop-filter: none !important;
+}
+
+/* 工具卡：1px 细边框 + 卡面纯色，默认零阴影 */
+html[data-skin="lumen"][data-flat="1"] .iris-shell .term-tool-card {
+  background: var(--ln-card-bg) !important;
+  background-image: none !important;
+  border: 1px solid var(--border) !important;
+  border-radius: var(--ln-r-card) !important;
+  box-shadow: none !important;
+  backdrop-filter: none !important;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+html[data-skin="lumen"][data-flat="1"] .iris-shell .term-tool-card > div:first-child {
+  background: transparent !important;
+  border-radius: calc(var(--ln-r-card) - 1px) !important;
+  box-shadow: none !important;
+}
+html[data-skin="lumen"][data-flat="1"] .iris-shell .term-tool-card .term-head {
+  border-radius: calc(var(--ln-r-card) - 1px) calc(var(--ln-r-card) - 1px) 0 0 !important;
+  box-shadow: none !important;
+}
+html[data-skin="lumen"][data-flat="1"] .iris-shell .term-tool-card .term-head:hover {
+  background: var(--ln-btn-hover) !important;
+  box-shadow: none !important;
+}
+html[data-skin="lumen"][data-flat="1"] .iris-shell .term-tool-card:hover {
+  border-color: var(--input) !important;
+  box-shadow: none !important;
+}
+
+/* 运行中工具卡：边框轻微带主色即可，零整圈发光阴影（film 灯膜在 ::after 上，不受影响） */
+html[data-skin="lumen"][data-flat="1"] .iris-shell .term-tool-card[data-focus-active="true"],
+html[data-skin="lumen"][data-flat="1"] .iris-shell .term-tool-card[data-focus-active="true"]:hover {
+  border-color: color-mix(in srgb, var(--primary) 35%, var(--border)) !important;
+  box-shadow: none !important;
+}
+
+/* Markdown 代码块 / 原始代码块 / 表格外框：圆角跟随 --ln-r-card，覆盖写死的 6px */
+html[data-skin="lumen"][data-flat="1"] .iris-conversation [data-streamdown="code-block"],
+html[data-skin="lumen"][data-flat="1"] .iris-conversation [data-streamdown="raw-code-block"],
+html[data-skin="lumen"][data-flat="1"] .iris-conversation [data-streamdown="table-wrapper"] {
+  background: var(--ln-card-bg) !important;
+  border-color: var(--border) !important;
+  border-radius: var(--ln-r-card) !important;
+  box-shadow: none !important;
+}
+html[data-skin="lumen"][data-flat="1"] .iris-conversation [data-streamdown="code-block-header"] {
+  border-bottom: 1px solid var(--border) !important;
+}
+
+/* 产物卡同样保持纯平面 */
+html[data-skin="lumen"][data-flat="1"] .iris-shell .iris-artifact {
+  background: var(--ln-card-bg) !important;
+  border: 1px solid var(--border) !important;
+  border-radius: var(--ln-r-card) !important;
+  box-shadow: none !important;
+}
+
+/* ========== 8. 底部输入框、模型按钮、发送按钮、建议胶囊 ========== */
+
+/* 输入框壳外观（不含 box-shadow，防止覆盖 film 灯膜阴影） */
+html[data-skin="lumen"][data-flat="1"] .iris-shell .composer-shell [data-slot="input-group"] {
+  background: var(--ln-card-bg) !important;
+  background-image: none !important;
+  border: 1px solid var(--input) !important;
+  border-radius: var(--ln-r-card) !important;
+  backdrop-filter: none !important;
+}
+
+/* 聚焦只改 1px 细边框颜色为主色，不加 ring */
+html[data-skin="lumen"][data-flat="1"] .iris-shell .composer-shell [data-slot="input-group"]:focus-within,
+html.dark[data-skin="lumen"][data-flat="1"] .iris-shell .composer-shell [data-slot="input-group"]:focus-within,
+html[data-skin="lumen"][data-flat="1"] .iris-shell .composer-shell [data-slot="input-group"]:has([data-slot="input-group-control"]:focus-visible) {
+  border-color: var(--primary) !important;
+}
+
+/* 非 film 模式下输入框彻底 box-shadow: none（含聚焦 ring 与内凹材质阴影） */
+html[data-skin="lumen"][data-flat="1"]:not([data-led="film"]) .iris-shell .composer-shell [data-slot="input-group"],
+html[data-skin="lumen"][data-flat="1"]:not([data-led="film"]) .iris-shell .composer-shell [data-slot="input-group"]:focus-within,
+html.dark[data-skin="lumen"][data-flat="1"]:not([data-led="film"]) .iris-shell .composer-shell [data-slot="input-group"]:focus-within,
+html[data-skin="lumen"][data-flat="1"]:not([data-led="film"]) .iris-shell .composer-shell [data-slot="input-group"]:has([data-slot="input-group-control"]:focus-visible) {
+  box-shadow: none !important;
+}
+
+/* 模型配置小按钮：纯平 ghost */
+html[data-skin="lumen"][data-flat="1"] .iris-shell .composer-shell .composer-footer button.composer-model-btn {
+  background: transparent !important;
+  border: 0 !important;
+  border-radius: var(--ln-r-btn) !important;
+  box-shadow: none !important;
+  transform: none !important;
+}
+html[data-skin="lumen"][data-flat="1"] .iris-shell .composer-shell .composer-footer button.composer-model-btn:hover {
+  background: var(--ln-btn-hover) !important;
+  box-shadow: none !important;
+}
+html[data-skin="lumen"][data-flat="1"] .iris-shell .composer-shell .composer-footer button.composer-model-btn:active {
+  background: var(--flat-active-bg) !important;
+  box-shadow: none !important;
+  filter: var(--flat-active-filter);
+  transform: none !important;
+}
+
+/* 发送 / 主按钮：纯色主色块，无渐变无阴影无按压内凹 */
+html[data-skin="lumen"][data-flat="1"] .iris-shell .composer-shell .composer-footer button.composer-send-btn,
+html[data-skin="lumen"][data-flat="1"] .iris-shell .composer-shell button[aria-label="发送消息"],
+html[data-skin="lumen"][data-flat="1"] .iris-shell .composer-shell button[aria-label="停止回复"],
+html[data-skin="lumen"][data-flat="1"] button.iris-primary {
+  background: var(--ln-send-bg) !important;
+  background-image: none !important;
+  color: var(--primary-foreground) !important;
+  border: 0 !important;
+  border-radius: var(--ln-r-btn) !important;
+  box-shadow: none !important;
+  transform: none !important;
+}
+html[data-skin="lumen"][data-flat="1"] .iris-shell .composer-shell .composer-footer button.composer-send-btn:hover:not(:disabled),
+html[data-skin="lumen"][data-flat="1"] .iris-shell .composer-shell button[aria-label="发送消息"]:hover:not(:disabled),
+html[data-skin="lumen"][data-flat="1"] button.iris-primary:enabled:hover {
+  background: var(--ln-send-hover) !important;
+  background-image: none !important;
+  box-shadow: none !important;
+}
+html[data-skin="lumen"][data-flat="1"] .iris-shell .composer-shell .composer-footer button.composer-send-btn:active:not(:disabled),
+html[data-skin="lumen"][data-flat="1"] .iris-shell .composer-shell button[aria-label="发送消息"]:active:not(:disabled),
+html[data-skin="lumen"][data-flat="1"] .iris-shell .composer-shell button[aria-label="停止回复"]:active:not(:disabled),
+html[data-skin="lumen"][data-flat="1"] button.iris-primary:active:not(:disabled) {
+  background: var(--ln-send-hover) !important;
+  background-image: none !important;
+  box-shadow: none !important;
+  transform: none !important;
+}
+html[data-skin="lumen"][data-flat="1"] .iris-shell .composer-shell .composer-footer button.composer-send-btn:disabled {
+  box-shadow: none !important;
+  transform: none !important;
+}
+
+/* 欢迎页建议胶囊：细边框小色块 */
+html[data-skin="lumen"][data-flat="1"] .iris-shell .suggestions button {
+  background: transparent !important;
+  border: 1px solid var(--flat-outline-border) !important;
+  border-radius: var(--ln-r-btn) !important;
+  box-shadow: none !important;
+  transform: none !important;
+}
+html[data-skin="lumen"][data-flat="1"] .iris-shell .suggestions button:hover {
+  background: var(--ln-btn-hover) !important;
+  box-shadow: none !important;
+}
+html[data-skin="lumen"][data-flat="1"] .iris-shell .suggestions button:active {
+  background: var(--flat-active-bg) !important;
+  box-shadow: none !important;
+  filter: var(--flat-active-filter);
+  transform: none !important;
+}
+
+/* ========== 9. 弹窗、下拉菜单、右侧浏览器面板 ========== */
+
+/* 浮层：纯色弹层底 + 1px 细边框 + 零阴影（亮暗同写，压过 lumen 暗色浮层阴影） */
+html[data-skin="lumen"][data-flat="1"] [data-slot="dialog-content"],
+html[data-skin="lumen"][data-flat="1"] [data-slot="popover-content"],
+html[data-skin="lumen"][data-flat="1"] [data-slot="dropdown-menu-content"],
+html[data-skin="lumen"][data-flat="1"] [data-slot="select-content"],
+html[data-skin="lumen"][data-flat="1"] [data-slot="hover-card-content"],
+html[data-skin="lumen"][data-flat="1"] [data-slot="tooltip-content"],
+html.dark[data-skin="lumen"][data-flat="1"] [data-slot="dialog-content"],
+html.dark[data-skin="lumen"][data-flat="1"] [data-slot="popover-content"],
+html.dark[data-skin="lumen"][data-flat="1"] [data-slot="dropdown-menu-content"],
+html.dark[data-skin="lumen"][data-flat="1"] [data-slot="select-content"] {
+  background: var(--popover) !important;
+  color: var(--popover-foreground) !important;
+  border: 1px solid var(--border) !important;
+  border-radius: var(--radius) !important;
+  box-shadow: none !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+html[data-skin="lumen"][data-flat="1"] [data-slot="dialog-overlay"] {
+  backdrop-filter: none !important;
+  background: rgba(18, 24, 34, 0.26) !important;
+}
+
+/* 右侧浏览器面板：纯色侧栏底 + 1px 分隔线 */
+html[data-skin="lumen"][data-flat="1"] .iris-shell [data-browser-panel] {
+  background: var(--ln-side-bg) !important;
+  border-left: 1px solid var(--border) !important;
+  box-shadow: none !important;
+  backdrop-filter: none !important;
+}
+html[data-skin="lumen"][data-flat="1"] .iris-shell [data-browser-panel] [data-slot="select-trigger"] {
+  background: var(--ln-card-bg) !important;
+  border-color: var(--border) !important;
+  border-radius: var(--ln-r-btn) !important;
+  box-shadow: none !important;
+}
+html[data-skin="lumen"][data-flat="1"] .iris-shell [data-browser-panel] [data-slot="select-trigger"]:hover {
+  border-color: var(--input) !important;
+  box-shadow: none !important;
+}
+html[data-skin="lumen"][data-flat="1"] .iris-shell [data-browser-panel] button[data-variant="outline"] {
+  background: var(--ln-card-bg) !important;
+  border-color: var(--flat-outline-border) !important;
+  border-radius: var(--ln-r-btn) !important;
+  box-shadow: none !important;
+}
+html[data-skin="lumen"][data-flat="1"] .iris-shell [data-browser-panel] button[data-variant="outline"]:hover {
+  background: var(--ln-btn-hover) !important;
+  border-color: var(--flat-outline-border) !important;
+  box-shadow: none !important;
+}
+html[data-skin="lumen"][data-flat="1"] .iris-shell [data-browser-panel] [data-slot="input-group"] {
+  background: var(--ln-card-bg) !important;
+  border-color: var(--input) !important;
+  border-radius: var(--ln-r-btn) !important;
+  box-shadow: none !important;
+}
+html[data-skin="lumen"][data-flat="1"] .iris-shell [data-browser-panel] [data-slot="input-group"]:focus-within {
+  border-color: var(--primary) !important;
+  box-shadow: none !important;
+}
+html[data-skin="lumen"][data-flat="1"] .iris-shell .browser-tab {
+  border-radius: var(--ln-r-btn) !important;
+  box-shadow: none !important;
+}
+html[data-skin="lumen"][data-flat="1"] .iris-shell .browser-tab.selected {
+  background: var(--ln-card-bg) !important;
+  border-color: var(--border) !important;
+  color: var(--foreground) !important;
+  box-shadow: none !important;
+}
+
+/* ========== 10. LED 边界：off 纯哑光零发光 ========== */
+/* film / dot 的灯膜与灯珠光晕完全沿用 lumen.css；此处只锁死 off 状态零阴影。 */
+
+html[data-skin="lumen"][data-flat="1"][data-led="off"] .iris-shell .status-light,
+html.dark[data-skin="lumen"][data-flat="1"][data-led="off"] .iris-shell .status-light {
+  box-shadow: none !important;
+}
+
+html[data-skin="lumen"][data-flat="1"][data-led="off"] .iris-shell .term-tool-card,
+html[data-skin="lumen"][data-flat="1"][data-led="off"] .iris-shell .term-tool-card[data-focus-active="true"],
+html.dark[data-skin="lumen"][data-flat="1"][data-led="off"] .iris-shell .term-tool-card[data-focus-active="true"] {
+  border-color: var(--border) !important;
+  box-shadow: none !important;
+}

@@ -203,6 +203,17 @@ export function TopBar({
             {dark ? <SunIcon /> : <MoonIcon />}
           </IconAction>
           <IconAction
+            label="外观方案与灯膜"
+            onClick={() => window.dispatchEvent(new CustomEvent("iris-open-skin-studio"))}
+          >
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" aria-hidden="true">
+              <rect x="1.75" y="1.75" width="5.25" height="5.25" rx="1.2" />
+              <rect x="9" y="1.75" width="5.25" height="5.25" rx="2.6" />
+              <rect x="1.75" y="9" width="5.25" height="5.25" rx="2.6" />
+              <rect x="9" y="9" width="5.25" height="5.25" rx="1.2" />
+            </svg>
+          </IconAction>
+          <IconAction
             label={`工具与策略（当前策略集：${state?.policy.active ?? "未选择"}）`}
             onClick={onOpenTools}
           >
