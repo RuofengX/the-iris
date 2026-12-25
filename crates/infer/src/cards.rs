@@ -130,13 +130,18 @@ pub struct Registry {
     tool_policy_filter: std::sync::RwLock<Option<ToolPolicyFilter>>,
     /// 自身弱引用：构造卡片运行部件时传给执行器。
     weak: std::sync::OnceLock<Weak<Registry>>,
+    /// 非 Unix 下的本机内部回环 HTTP 基址（宿主用回环 `TcpListener` 跑
+    /// `uds_router` 后写进来）；Unix 下本机入口是 UDS，不用这个值。
+    local_tcp_url: std::sync::RwLock<Option<String>>,
 }
 
 /// 一张可用卡片的运行期部件。
 pub struct AgentEntry {
     spec: InferAgent,
     card: AgentCard,
-    /// UDS 入口使用的卡片：接口基址固定 `http://localhost`。
+    /// 本机内部入口使用的卡片：Unix 下接口基址是 `http://localhost`（UDS 客户端
+    /// 忽略 host），非 Unix 下是宿主写入的回环 TCP 基址（见
+    /// [`Registry::local_tcp_url`]）。
     uds_card: AgentCard,
     /// 卡片实例 id：新建/覆盖卡片时重新生成，任务记录按它隔离。
     instance: String,
@@ -157,7 +162,7 @@ impl AgentEntry {
         &self.card
     }
 
-    /// UDS 入口的 A2A 卡片（接口基址 `http://localhost`）。
+    /// 本机入口（Unix UDS / 非 Unix 回环 TCP）的 A2A 卡片。
     pub fn uds_card(&self) -> &AgentCard {
         &self.uds_card
     }
@@ -223,6 +228,7 @@ impl Registry {
             )),
             tool_policy_filter: std::sync::RwLock::new(None),
             weak: std::sync::OnceLock::new(),
+            local_tcp_url: std::sync::RwLock::new(None),
         });
         let _ = registry.weak.set(Arc::downgrade(&registry));
         registry.load_runtime_provider()?;
@@ -290,6 +296,47 @@ impl Registry {
     /// 本机 UDS 路径（本地 `delegate`、自调用工具用）。
     pub fn socket_path(&self) -> &Path {
         &self.socket
+    }
+
+    /// 写入本机内部回环 HTTP 基址（非 Unix 用）。
+    ///
+    /// Windows 没有 Unix 域套接字，宿主自己绑 `127.0.0.1:0` 的 `TcpListener` 用
+    /// [`crate::server::uds_router`] 跑本机入口，再把基址（如
+    /// `http://127.0.0.1:47201`）写进来；`allow_self` 自调用工具与本地 `delegate`
+    /// 按它发普通 HTTP。Unix 下本机入口是 UDS，这个值不使用（写了也无害）。
+    pub fn set_local_tcp_url(&self, url: String) {
+        *self
+            .local_tcp_url
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = Some(url);
+    }
+
+    /// 本机内部回环 HTTP 基址（trim 后非空才返回 `Some`）。
+    pub fn local_tcp_url(&self) -> Option<String> {
+        self.local_tcp_url
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(str::to_string)
+    }
+
+    /// 本机内部入口的卡片接口基址。
+    ///
+    /// - Unix：本机入口是 UDS，客户端忽略 host，固定 `http://localhost`；
+    /// - 非 Unix：宿主在回环 TCP 上跑 `uds_router`，用 [`Registry::local_tcp_url`]；
+    ///   宿主还没写入时退回卡片对外基址 [`Registry::base_url`]。
+    pub(crate) fn local_base(&self) -> String {
+        #[cfg(unix)]
+        {
+            let _ = self;
+            "http://localhost".to_string()
+        }
+        #[cfg(not(unix))]
+        {
+            self.local_tcp_url().unwrap_or_else(|| self.base.clone())
+        }
     }
 
     /// 按 task id 查持久化任务记录：返回 `(agent_id, card_instance, task)`。
@@ -960,22 +1007,49 @@ fn generate_instance(conn: &Connection) -> Result<String, rusqlite::Error> {
     conn.query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))
 }
 
-/// 写一个 0600 的私有文件：父目录 0700，文件 0600（先写临时文件再改名，避免半截内容）。
+/// 写一个私有文件：Unix 下父目录 0700、文件 0600；非 Unix（Windows）靠用户目录
+/// ACL 隔离，不设 POSIX 权限位。先写临时文件再改名，避免半截内容。
 fn write_private_file(path: &Path, content: &str) -> std::io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
     {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)?;
+        }
+        #[cfg(not(unix))]
+        std::fs::create_dir_all(parent)?;
     }
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, content)?;
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-    std::fs::rename(&tmp, path)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    }
+    rename_over(&tmp, path)
+}
+
+/// 改名覆盖目标文件。
+///
+/// Unix 的 `rename` 原子覆盖已存在的目标；Windows 的 `std::fs::rename` 对已存在
+/// 的目标会失败（不覆盖），所以非 Unix 下失败且目标存在时先删旧文件再改名重试。
+fn rename_over(from: &Path, to: &Path) -> std::io::Result<()> {
+    let renamed = std::fs::rename(from, to);
+    #[cfg(not(unix))]
+    let renamed = match renamed {
+        Err(_) if to.exists() => {
+            std::fs::remove_file(to)?;
+            std::fs::rename(from, to)
+        }
+        other => other,
+    };
+    renamed
 }
 
 fn check_spec(mut spec: InferAgent) -> Result<InferAgent, CardError> {
@@ -1041,7 +1115,8 @@ async fn build_entry(
 ) -> Result<AgentEntry, CardError> {
     let id = spec.id.clone();
     let card = build_card(&spec, &registry.base, &id);
-    let uds_card = build_card(&spec, "http://localhost", &id);
+    let local_base = registry.local_base();
+    let uds_card = build_card(&spec, &local_base, &id);
     // 模型在每次任务开始时按当前 provider 配置解析；建卡时构不出来（如
     // provider 未配置）不阻止 `iris` 落入卡片库。
     let model = match (registry.model)(&spec.model) {
@@ -1073,8 +1148,14 @@ async fn build_entry(
     if spec.allow_self {
         let mut builder = core::A2aCardBuilder::new(uds_card.clone())
             .allow_self(true)
-            .self_url(format!("http://localhost/agents/{id}"))
-            .unix_socket(registry.socket.clone());
+            .self_url(format!("{local_base}/agents/{id}"));
+        // Unix：本机入口是 UDS，客户端走套接字；非 Unix：卡片接口已经是宿主回环
+        // TCP 的地址，默认 reqwest 客户端直接发普通 HTTP（`A2aCardBuilder` 在
+        // 非 Unix 上本来也没有 `unix_socket`）。
+        #[cfg(unix)]
+        {
+            builder = builder.unix_socket(registry.socket.clone());
+        }
         if let Some(space) = registry.shared.save_space() {
             builder = builder.save_space(space);
         }
@@ -1256,6 +1337,7 @@ mod tests {
 
     /// 卡片 `mcp` 可能带凭据，卡片库不能只靠单元 `UMask` 兑底：
     /// 新建目录 0700、新建库文件 0600，与 `core::SessionStore::open` 一致。
+    #[cfg(unix)]
     #[tokio::test]
     async fn 卡片库目录与文件权限收紧() {
         use super::{Registry, RegistryOptions};

@@ -22,7 +22,9 @@ use tower::ServiceExt;
 use core::SessionStore;
 use core::protocol::META_TOOL_EVENT;
 use infer::cards::{RegistryOptions, redact_card_spec};
-use infer::config::{Config, InferAgent};
+use infer::config::InferAgent;
+#[cfg(unix)]
+use infer::config::Config;
 use infer::delegate::{RemoteAgentConnection, RemoteAgentDirectory, RemoteAgentEntry};
 use infer::{
     AgentAccessGate, GateDecision, McpInjection, Principal, Registry, Shared, gated_agents_router,
@@ -264,6 +266,7 @@ async fn 旧卡片库迁移修复默认卡与补_revision_列() {
     assert!(!other.default, "非 iris 强制 default=false");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn serve_uds_绑定且卡片基址为_localhost_退出删套接字() {
     let dir = temp_dir("uds");
@@ -491,6 +494,35 @@ impl RemoteAgentDirectory for TestDirectory {
     }
 }
 
+/// 起本机内部入口：Unix 是 UDS，非 Unix 是宿主回环 TCP 并写回注册表基址。
+async fn serve_local(
+    registry: &Arc<Registry>,
+    socket: &Path,
+) -> tokio::task::JoinHandle<()> {
+    let service = infer::server::uds_router(Arc::clone(registry));
+    #[cfg(unix)]
+    {
+        let listener = tokio::net::UnixListener::bind(socket).expect("绑定 UDS");
+        let service = service.into_make_service_with_connect_info::<infer::server::PeerUid>();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, service).await;
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = socket;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("绑回环端口");
+        let addr = listener.local_addr().expect("本机地址");
+        registry.set_local_tcp_url(format!("http://{addr}"));
+        let service = service.into_make_service_with_connect_info::<infer::server::PeerUid>();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, service).await;
+        })
+    }
+}
+
 #[tokio::test]
 async fn 本地_delegate_继承归属主体并拒错误续接_跨实例远端不带父任务() {
     let dir = temp_dir("delegate-local");
@@ -510,16 +542,8 @@ async fn 本地_delegate_继承归属主体并拒错误续接_跨实例远端不
         vec![spec("boss"), spec("worker")],
     )
     .await;
-    // 真实 UDS 服务：本地 delegate 走它。
-    let listener = tokio::net::UnixListener::bind(&socket).expect("绑定 UDS");
-    let service = infer::server::uds_router(Arc::clone(&registry));
-    let uds = tokio::spawn(async move {
-        let _ = axum::serve(
-            listener,
-            service.into_make_service_with_connect_info::<infer::server::PeerUid>(),
-        )
-        .await;
-    });
+    // 真实本机入口：本地 delegate 走它（Unix UDS / 非 Unix 回环 TCP）。
+    let uds = serve_local(&registry, &socket).await;
 
     // 经对外入口发消息（主体是 token 主体），delegate 子任务应继承该主体。
     let router = infer::external_router(
@@ -911,16 +935,8 @@ async fn 流里出现_iris_tool_event_事件且_delegate_目标为规范_agent_r
     })
     .await
     .expect("registry");
-    // 真实 UDS 服务给本地 delegate 用。
-    let listener = tokio::net::UnixListener::bind(&socket).expect("bind uds");
-    let service = infer::server::uds_router(Arc::clone(&registry));
-    let uds = tokio::spawn(async move {
-        let _ = axum::serve(
-            listener,
-            service.into_make_service_with_connect_info::<infer::server::PeerUid>(),
-        )
-        .await;
-    });
+    // 真实本机入口给本地 delegate 用（Unix UDS / 非 Unix 回环 TCP）。
+    let uds = serve_local(&registry, &socket).await;
 
     // 对外入口挂 TCP 用官方客户端走流式，收集 StatusUpdate metadata。
     let router = infer::external_router(
