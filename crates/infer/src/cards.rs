@@ -313,6 +313,11 @@ impl Registry {
         specs
     }
 
+    /// 模型构造工厂（宿主复用同一套 provider/密钥配置生成轻量文本，如即时会话标题）。
+    pub fn model_factory(&self) -> ModelFactory {
+        std::sync::Arc::clone(&self.model)
+    }
+
     /// 查一张卡片。
     pub async fn get(&self, id: &str) -> Option<InferAgent> {
         self.agents

@@ -226,8 +226,20 @@ export function applyChatEvent(
 }
 
 
-/** 流结束或被中止时，对尚未收尾的工具做诚实收尾：绝不把没收到的输出伪造成 output-available。 */
-export function settleStreamingParts(parts: MessagePart[], aborted: boolean): MessagePart[] {
+/** 即时临时标题：与后端 `title::provisional_title` 同一规则，点发送时先乐观更新侧栏。 */
+export function provisionalTitle(raw: string): string {
+  const first = raw
+    .split("\n")
+    .map((l) => l.trim())
+    .find((l) => l.length > 0 && !l.startsWith("```") && !l.startsWith("~~~")) ?? ""
+  const cleaned = first
+    .replace(/^[\s#*\-+`"'「『“]+/u, "")
+    .replace(/[`"'”」』。．.,，!!！??？::\s]+$/u, "")
+  const out = Array.from(cleaned).slice(0, 20).join("")
+  return out || "新对话"
+}
+
+/** 流结束或被中止时，对尚未收尾的工具做诚实收尾：绝不把没收到的输出伪造成 output-available。 */export function settleStreamingParts(parts: MessagePart[], aborted: boolean): MessagePart[] {
   return parts.map((part) => {
     if (part.type !== "tool") return part
     if (isRunningPart(part) || part.state === "approval-requested") {
