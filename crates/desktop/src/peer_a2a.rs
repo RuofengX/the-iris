@@ -282,14 +282,46 @@ impl PeerDirectory {
         }
     }
 
-    /// 刷新全部已配对对端（启动与定时调用）。
+    /// 刷新全部已配对对端（清理已解绑对端的残留条目）。
     pub async fn refresh_all(&self) {
         let Ok(peers) = self.peer.list_paired_peers().await else {
             return;
         };
-        for record in peers {
+        let valid_ids: std::collections::BTreeSet<String> = peers
+            .iter()
+            .map(|record| record.peer_id.clone())
+            .collect();
+        for record in &peers {
             self.refresh_peer(&record.peer_id).await;
         }
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.retain(|peer_id, _| valid_ids.contains(peer_id));
+        }
+    }
+
+    /// 启动后台目录刷新：立即刷一次，随后订阅配对变更事件并每 60 秒周期同步。
+    pub fn spawn_cache_refresher(self: &Arc<Self>, shutdown: core::Cancel) {
+        let this = Arc::clone(self);
+        let mut events = this.peer.subscribe_events();
+        tokio::spawn(async move {
+            this.refresh_all().await;
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    event = events.recv() => {
+                        match event {
+                            Ok(payload) if payload.contains("peers_changed") => this.refresh_all().await,
+                            Ok(_) => {}
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => this.refresh_all().await,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                    _ = ticker.tick() => this.refresh_all().await,
+                }
+            }
+        });
     }
 }
 
@@ -390,20 +422,49 @@ impl infer::RemoteAgentDirectory for PeerDirectory {
                 return None;
             }
         }
-        let client = self.peer.peer_client(peer_id).await.ok()?;
-        let base_url = self
-            .peer
-            .base_url(peer_id)
-            .await?
-            .trim_end_matches('/')
-            .to_string();
-        let token = self.peer.outbound_token(peer_id).await.ok()??;
-        let card = core::a2a::resolve_card_with_client(
-            &format!("{base_url}/agents/{card_id}"),
-            client.clone(),
-        )
-        .await
-        .ok()?;
+        let Some(client) = self.peer.peer_client(peer_id).await.ok() else {
+            eprintln!("远端目录：构造对端客户端失败 {peer_id}");
+            return None;
+        };
+        let Some(base_url) = self.peer.base_url(peer_id).await else {
+            eprintln!("远端目录：对端地址缺失 {peer_id}");
+            return None;
+        };
+        let base_url = base_url.trim_end_matches('/').to_string();
+        let Some(token) = self.peer.outbound_token(peer_id).await.ok().flatten() else {
+            eprintln!("远端目录：缺少出站令牌 {peer_id}");
+            return None;
+        };
+        // 对端卡片的 `.well-known/agent-card.json` 受 Bearer 鉴权保护；
+        // `core::a2a::resolve_card_with_client` 内部解析器不带请求头，必须在这里显式带 token 拉取。
+        let card_url = format!("{base_url}/agents/{card_id}/.well-known/agent-card.json");
+        let card_response = match client
+            .get(&card_url)
+            .bearer_auth(&token)
+            .timeout(std::time::Duration::from_secs(8))
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            Err(error) => {
+                eprintln!("远端目录：拉取对端卡片失败 {peer_id}/{card_id}: {error}");
+                return None;
+            }
+        };
+        if !card_response.status().is_success() {
+            eprintln!(
+                "远端目录：对端卡片返回非 200 {peer_id}/{card_id}: HTTP {}",
+                card_response.status()
+            );
+            return None;
+        }
+        let card: ::a2a::AgentCard = match card_response.json().await {
+            Ok(card) => card,
+            Err(error) => {
+                eprintln!("远端目录：解析对端卡片失败 {peer_id}/{card_id}: {error}");
+                return None;
+            }
+        };
         // 接口 origin 强制重写为已验证 base_url。
         let card = crate::turn::rewrite_card_origin_public(&card, &base_url, card_id);
         Some(infer::RemoteAgentConnection {

@@ -43,6 +43,15 @@ impl Drop for Instance {
 }
 
 async fn spawn_instance(root: &std::path::Path, name: &str, open_pairing: bool) -> Instance {
+    spawn_instance_with_extra(root, name, open_pairing, axum::Router::new()).await
+}
+
+async fn spawn_instance_with_extra(
+    root: &std::path::Path,
+    name: &str,
+    open_pairing: bool,
+    extra: axum::Router,
+) -> Instance {
     let dir = root.join(name);
     let mut options = test_options(&dir, name);
     options.open_pairing = open_pairing;
@@ -54,7 +63,7 @@ async fn spawn_instance(root: &std::path::Path, name: &str, open_pairing: bool) 
     let addr = listener.local_addr().expect("取本地地址失败");
     drop(listener);
     manager.set_listen_port(addr.port());
-    let router = manager.peer_router();
+    let router = manager.peer_router().merge(extra);
     let acceptor =
         a2a_server::tls::axum_server::tls_rustls::RustlsConfig::from_config(server_config);
     let handle = tokio::spawn(async move {
@@ -1380,5 +1389,137 @@ async fn csrf_and_open_pairing_switch_via_local_api() {
         .await
         .unwrap();
     assert_eq!(cancel.status().as_u16(), 200);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn stub_bearer_guard(headers: &axum::http::HeaderMap) -> Result<(), axum::http::StatusCode> {
+    let ok = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("Bearer ") && value.len() > 7);
+    if ok { Ok(()) } else { Err(axum::http::StatusCode::UNAUTHORIZED) }
+}
+
+async fn stub_agents_list(
+    headers: axum::http::HeaderMap,
+) -> Result<axum::Json<serde_json::Value>, axum::http::StatusCode> {
+    stub_bearer_guard(&headers)?;
+    Ok(axum::Json(serde_json::json!([{
+        "name": "Iris",
+        "description": "Iris 默认智能体",
+        "version": "1.0",
+        "supportedInterfaces": [{
+            "url": "https://stub.local/agents/iris/jsonrpc",
+            "protocolBinding": "JSONRPC",
+            "protocolVersion": "1.0"
+        }]
+    }])))
+}
+
+async fn stub_agent_card(
+    headers: axum::http::HeaderMap,
+) -> Result<axum::Json<serde_json::Value>, axum::http::StatusCode> {
+    stub_bearer_guard(&headers)?;
+    Ok(axum::Json(serde_json::json!({
+        "name": "Iris",
+        "description": "Iris 默认智能体",
+        "version": "1.0",
+        "supportedInterfaces": [
+            {"url": "https://stub.local/agents/iris/jsonrpc", "protocolBinding": "JSONRPC", "protocolVersion": "1.0"},
+            {"url": "https://stub.local/agents/iris/rest", "protocolBinding": "HTTP+JSON", "protocolVersion": "1.0"}
+        ],
+        "capabilities": {"streaming": true},
+        "defaultInputModes": ["text/plain"],
+        "defaultOutputModes": ["text/plain"],
+        "skills": [{"id": "chat", "name": "Iris", "description": "聊天", "tags": ["chat"]}]
+    })))
+}
+
+#[tokio::test]
+async fn discovered_接口过滤本机自身的_mdns_广播() {
+    let root = temp_root("discover-self");
+    let instance = spawn_instance(&root, "A", false).await;
+    {
+        let mut list = instance.manager.inner.discovered.lock().unwrap();
+        for id in [instance.manager.peer_id().to_string(), "a".repeat(32)] {
+            list.push(super::discovery::DiscoveredPeer {
+                name: format!("node-{id}"),
+                peer_id: id,
+                addrs: vec!["127.0.0.1:47620".to_string()],
+                open_pair: false,
+                host: "node.local".to_string(),
+                updated_at: 1,
+            });
+        }
+    }
+    let value: serde_json::Value = instance
+        .api_client()
+        .get(format!("{}/api/peers/discovered", instance.api_base()))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let arr = value.as_array().expect("discovered 返回数组");
+    assert_eq!(arr.len(), 1, "只保留对端，不包含自己: {value}");
+    assert_eq!(arr[0]["peer_id"], serde_json::json!("a".repeat(32)));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn 远端目录自动刷新缓存且带令牌拉取卡片供委派() {
+    use infer::RemoteAgentDirectory;
+
+    let extra_b = axum::Router::new()
+        .route("/agents", axum::routing::get(stub_agents_list))
+        .route(
+            "/agents/iris/.well-known/agent-card.json",
+            axum::routing::get(stub_agent_card),
+        );
+    let root = temp_root("remote-dir");
+    let a = spawn_instance(&root, "A", false).await;
+    let b = spawn_instance_with_extra(&root, "B", false, extra_b).await;
+
+    // 真实 PIN 配对，建立双向 token 与 ACL。
+    let start = super::api::initiate_pairing(&a.manager, &b.base_url(), None, None)
+        .await
+        .expect("发起配对失败");
+    let b_pin = super::router::session_views(&b.manager)
+        .await
+        .iter()
+        .find(|view| view.pin.is_some())
+        .and_then(|view| view.pin.clone())
+        .expect("B 侧应有 PIN");
+    let ok = super::api::test_submit_pin(&a.manager, &start.pair_id, &b_pin).await;
+    assert_eq!(ok["ok"], serde_json::json!(true), "{ok}");
+
+    let agent_ref = format!("peer:{}/iris", b.manager.peer_id());
+
+    // 1. 未刷缓存的新目录也必须能直接解析连接（delegate 不走缓存），且卡片请求必须带 Bearer。
+    let fresh_dir = crate::peer_a2a::PeerDirectory::new(a.manager.clone());
+    let conn = fresh_dir
+        .resolve_remote_connection(&agent_ref, "local:operator")
+        .await
+        .expect("带鉴权卡片请求应成功解析远端连接");
+    assert_eq!(conn.card.name, "Iris");
+    assert!(conn.bearer.is_some());
+    assert_eq!(conn.base_url, b.base_url());
+
+    // 2. 后台刷新器启动即拉取远端共享卡，事件/周期触发后续刷新。
+    let directory = crate::peer_a2a::PeerDirectory::new(a.manager.clone());
+    let cancel = tokio_util::sync::CancellationToken::new();
+    directory.spawn_cache_refresher(cancel.clone());
+    let mut found = false;
+    for _ in 0..60 {
+        let entries = directory.list_remote("local:operator", None).await;
+        if entries.iter().any(|entry| entry.agent_ref == agent_ref && entry.name == "Iris") {
+            found = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    cancel.cancel();
+    assert!(found, "后台刷新器应自动填充远端共享卡列表");
     let _ = std::fs::remove_dir_all(&root);
 }

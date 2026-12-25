@@ -378,6 +378,11 @@ impl PeerManager {
         let _ = self.inner.events.send(payload);
     }
 
+    /// 订阅对端事件通知（远端目录据此即时刷新卡片缓存）。
+    pub(crate) fn subscribe_events(&self) -> tokio::sync::broadcast::Receiver<String> {
+        self.inner.events.subscribe()
+    }
+
     pub(crate) fn sessions(&self) -> &SharedPairState {
         &self.inner.sessions
     }
