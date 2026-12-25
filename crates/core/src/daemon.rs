@@ -165,7 +165,7 @@ pub fn apply_socket_permissions_fd(fd: impl AsFd, options: &SocketOptions) -> io
             rustix::fs::fchown(fd, None, Some(rustix::fs::Gid::from_raw(gid)))
                 .map_err(errno_to_io)?;
         }
-        rustix::fs::fchmod(fd, Mode::from_bits_truncate(options.mode)).map_err(errno_to_io)
+        rustix::fs::fchmod(fd, Mode::from_bits_truncate(options.mode as _)).map_err(errno_to_io)
     }
 }
 
