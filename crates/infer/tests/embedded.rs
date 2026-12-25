@@ -76,6 +76,7 @@ fn error_of(result: Result<(), InferError>) -> String {
 ///
 /// 客户端用 `core::a2a::unix_socket_client`（已有）构造，不新造 HTTP 客户端；
 /// 它的返回类型不从 infer 的依赖里导出，所以这里不写类型名。
+#[cfg(unix)]
 async fn wait_uds(socket: &Path) {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
@@ -263,6 +264,7 @@ async fn serve_tcp_没有对外入口时报配置错() {
 
 /// `run_on`：本机 UDS 与宿主绑好的对外 TCP 一起跑（khala 的 A2A 节点派发器要连
 /// UDS）；shutdown 触发后返回并删掉自己绑的 UDS 文件。
+#[cfg(unix)]
 #[tokio::test]
 async fn run_on_同时绑本机_uds_与对外_tcp_并在退出时清理套接字() {
     let dir = temp_dir("run-on");
@@ -323,6 +325,7 @@ async fn run_on_同时绑本机_uds_与对外_tcp_并在退出时清理套接字
 }
 
 /// `run_with_shutdown`：对外端口由自己按 `http.listen` 绑（0 让系统选端口）。
+#[cfg(unix)]
 #[tokio::test]
 async fn run_with_shutdown_按_listen_自己绑端口并在退出时清理套接字() {
     let dir = temp_dir("run-with-shutdown");

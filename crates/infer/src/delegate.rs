@@ -512,7 +512,9 @@ async fn run_delegate(
                     "对端主体不可委派未共享的本地卡片: {card_id}"
                 )));
             }
-            let card = entry.uds_card().clone();
+            // 本机内部入口的卡片：Unix 是 `http://localhost`（走 UDS，host 被忽略），
+            // 非 Unix 是宿主写入的回环 TCP 基址。每次现算，宿主晚设基址也能生效。
+            let card = crate::cards::build_card(entry.spec(), &registry.local_base(), card_id);
             #[cfg(unix)]
             let client: Arc<A2AClient<Box<dyn Transport>>> = Arc::new(
                 core::a2a::client_from_card_over_socket(&card, registry.socket_path())

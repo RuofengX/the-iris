@@ -63,10 +63,11 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tower::ServiceExt;
 
+use core::protocol::META_MCP;
+#[cfg(unix)]
 use core::daemon::shutdown_signal;
 #[cfg(unix)]
 use core::daemon::{SocketOptions, bind_unix_with};
-use core::protocol::META_MCP;
 use core::{McpConfig, McpServer, SessionStore};
 
 use crate::cards::{CardError, ModelFactory, Registry, RegistryOptions, validate_agent_id};
@@ -93,6 +94,7 @@ pub enum InferError {
     Card(#[from] CardError),
 
     /// Unix 套接字绑定失败。
+    #[cfg(unix)]
     #[error("绑定 Unix 套接字失败: {0}")]
     Socket(#[from] core::daemon::DaemonError),
 
@@ -133,6 +135,21 @@ pub struct PeerUid(pub Option<u32>);
 impl Connected<axum::serve::IncomingStream<'_, tokio::net::UnixListener>> for PeerUid {
     fn connect_info(stream: axum::serve::IncomingStream<'_, tokio::net::UnixListener>) -> Self {
         Self(stream.io().peer_cred().ok().map(|cred| cred.uid()))
+    }
+}
+
+/// 非 Unix（Windows）没有 Unix 域套接字。
+///
+/// 宿主自己绑回环 `TcpListener` 用 [`uds_router`] 跑本机内部入口，并用
+/// `into_make_service_with_connect_info::<PeerUid>()` 起服务；这里返回
+/// `PeerUid(None)`（TCP 上没有 peer uid），主体落到 `uid:unknown`，与 UDS 入口
+/// 的 `UdsOrigin` 标记与卡片视图一致。
+#[cfg(not(unix))]
+impl Connected<axum::serve::IncomingStream<'_, tokio::net::TcpListener>> for PeerUid {
+    fn connect_info(
+        _stream: axum::serve::IncomingStream<'_, tokio::net::TcpListener>,
+    ) -> Self {
+        Self(None)
     }
 }
 
@@ -225,11 +242,6 @@ pub(crate) fn own_uid() -> u32 {
     unsafe { geteuid() }
 }
 
-#[cfg(not(unix))]
-pub(crate) fn own_uid() -> u32 {
-    0
-}
-
 /// infer 自己在本机 UDS 上的主体名（`uid:<自己的 euid>`）。
 ///
 /// 本机入口上 peer uid 等于它的连接方只能是 infer 进程自己（单进程）；执行器把
@@ -253,6 +265,23 @@ pub(crate) fn self_principal() -> String {
 fn token_principal(token: &[u8]) -> Principal {
     let digest = Sha256::digest(token);
     Principal(format!("token:{}", hex::encode(&digest[..8])))
+}
+
+/// 等退出信号：Ctrl-C（Unix 还等 SIGTERM）。`label` 是日志里的进程名。
+///
+/// `core::daemon::shutdown_signal` 只在 Unix 提供（`core::daemon` 整体挂了
+/// `#[cfg(unix)]`），非 Unix 在这里用本地的小实现。
+#[cfg(unix)]
+async fn wait_exit_signal(label: &str) {
+    shutdown_signal(label).await;
+}
+
+#[cfg(not(unix))]
+async fn wait_exit_signal(label: &str) {
+    if let Err(error) = tokio::signal::ctrl_c().await {
+        eprintln!("{label}：监听 Ctrl-C 失败：{error}");
+        std::future::pending::<()>().await;
+    }
 }
 
 /// 本机入口中间件：把连接方的 uid 记进请求扩展。
@@ -304,7 +333,7 @@ impl InferServer {
     /// 本机入口必须带 `ConnectInfo<PeerUid>` 起服务，否则取不到调用方的 uid，
     /// 所有本机请求会落到同一个 `uid:unknown` 主体。
     pub async fn run(self) -> Result<(), InferError> {
-        self.serve(None, true, shutdown_signal("infer")).await
+        self.serve(None, true, wait_exit_signal("infer")).await
     }
 
     /// 与 [`InferServer::run`] 相同（绑本机 UDS，开启了对外入口时再绑 `http.listen`），
@@ -447,7 +476,7 @@ impl InferServer {
         #[cfg(not(unix))]
         let uds_listener: Option<tokio::net::TcpListener> = None;
         #[cfg(not(unix))]
-        let _ = (&socket, with_uds);
+        let _ = (&socket, &uds, with_uds, &uds_listener);
 
         // 两个入口共用同一个 shutdown：`Shared` 让多个等待方共用一次完成。
         let shutdown = shutdown.fuse().shared();
@@ -488,6 +517,7 @@ impl InferServer {
         };
         if with_uds {
             // 与 boxes / khala 一致：自己绑的套接字在退出时删掉，不留死文件。
+            #[cfg(unix)]
             match tokio::fs::remove_file(&socket).await {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -637,7 +667,8 @@ async fn connect_default_mcp(config: &Config) -> Result<Vec<DynamicTool>, InferE
     Ok(tools)
 }
 
-/// 请求扩展标记：这个请求来自本机 UDS 入口（卡片地址基址用 `http://localhost`）。
+/// 请求扩展标记：这个请求来自本机入口（Unix 是 UDS，卡片地址基址用
+/// `http://localhost`；非 Unix 是宿主的回环 TCP，基址用 `local_tcp_url`）。
 #[derive(Debug, Clone, Copy)]
 pub struct UdsOrigin;
 
@@ -653,6 +684,9 @@ struct GateContext {
 
 /// 本机 UDS 路由：全部卡片的 A2A 路由、健康检查，加上把连接方 uid 算成主体的
 /// 中间件（见 [`uds_principal`]）。
+///
+/// 非 Unix（Windows）上宿主在回环 `TcpListener` 上跟同一份路由，配
+/// `into_make_service_with_connect_info::<PeerUid>()`（见 [`PeerUid`]）。
 pub fn uds_router(registry: Arc<Registry>) -> Router {
     agents_router(registry)
         .route("/healthz", get(|| async { "ok" }))
@@ -899,8 +933,9 @@ fn sanitize_inbound_metadata(metadata: &mut serde_json::Map<String, Value>) {
     }
 }
 
-/// 按入口基址生成 AgentCard：门控用 `public_base` 并声明 Bearer；UDS 用
-/// `http://localhost`；其它用注册表自身的 base。
+/// 按入口基址生成 AgentCard：门控用 `public_base` 并声明 Bearer；本机入口用
+/// `Registry::local_base`（Unix 是 `http://localhost`，非 Unix 是回环 TCP 基址）；
+/// 其它用注册表自身的 base。
 fn card_for(
     registry: &Registry,
     spec: &InferAgent,
@@ -922,7 +957,7 @@ fn card_for(
         return card;
     }
     if uds {
-        return crate::cards::build_card(spec, "http://localhost", &spec.id);
+        return crate::cards::build_card(spec, &registry.local_base(), &spec.id);
     }
     crate::cards::build_card(spec, registry.base_url(), &spec.id)
 }

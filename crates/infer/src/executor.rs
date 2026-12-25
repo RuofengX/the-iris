@@ -2090,6 +2090,9 @@ mod tests {
     }
 
     /// 选工具（连按请求 MCP）也会被取消收手，而且不把会话键占住。
+    ///
+    /// 用 Unix 域套接字做只接受连接、从不回应的 MCP 桩，只在 Unix 跑。
+    #[cfg(unix)]
     #[tokio::test]
     async fn 选工具期间取消也收手且不占会话() {
         let shared = shared().await;
@@ -2399,6 +2402,9 @@ mod tests {
     }
 
     /// C-9：会话落库失败不能把已经算出来的答案抹掉。
+    ///
+    /// 用 POSIX 权限位把目录改成不可写（Windows 下无等价语义），只在 Unix 跑。
+    #[cfg(unix)]
     #[tokio::test]
     async fn 会话落库失败不丢已经算出来的答案() {
         use std::os::unix::fs::PermissionsExt as _;
