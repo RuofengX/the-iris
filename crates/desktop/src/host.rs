@@ -276,6 +276,7 @@ where
     let _ = state.peer.set(peer.clone());
     // 远程目录：给 infer 的 agent_list / delegate 与 /api/agents 用。
     let directory = crate::peer_a2a::PeerDirectory::new(peer.clone());
+    directory.spawn_cache_refresher(shutdown.clone());
     let _ = state.peer_directory.set(Arc::clone(&directory));
     infer_registry.set_remote_agent_directory(directory.clone());
     infer_registry.set_mcp_inheritance(Arc::new(ScopeMcpInheritance::new(Arc::clone(

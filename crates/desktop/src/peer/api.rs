@@ -210,7 +210,12 @@ async fn put_open_pairing(
 // ---------- 发现与候选 ----------
 
 async fn discovered(State(manager): State<PeerManager>) -> axum::Json<Value> {
-    let list = super::discovery::discovered_snapshot(&manager);
+    // 过滤掉本机自己的 mDNS 广播，避免前端合并候选时把「自己」当成可配对设备。
+    let own_id = manager.peer_id().to_string();
+    let list: Vec<_> = super::discovery::discovered_snapshot(&manager)
+        .into_iter()
+        .filter(|item| item.peer_id != own_id)
+        .collect();
     axum::Json(json!(list))
 }
 
