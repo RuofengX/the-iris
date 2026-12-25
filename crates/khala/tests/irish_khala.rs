@@ -2,6 +2,9 @@
 //!
 //! 用 irish 使用的同一套 `McpServer::connect` 经 Unix 域套接字连真实
 //! `khala serve` 的 Streamable HTTP `/mcp` 端点。不调用真实模型。
+//!
+//! 整个文件只在 Unix 上编译：`khala serve` 子进程的读/写端点是 Unix 域套接字。
+#![cfg(unix)]
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;

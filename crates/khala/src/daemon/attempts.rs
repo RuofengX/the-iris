@@ -1,14 +1,20 @@
 //! 节点作用域：`(graph, node, attempt)` 凭据与节点 MCP 端点。
 //!
-//! 每次节点尝试都会在 `node_socket_dir/<token>.sock` 上起一个只属于
-//! 本次尝试的 Streamable HTTP MCP 端点（路径固定 `/mcp`，socket 与目录权限
-//! 默认 0660/0700，可配置；路径里带随机 token）。跨 UID 时目录用 `2710`
-//! （setgid，继承共享组）：组内进程（如 iris-infer）可以按已知的具体路径
-//! 穿过并连接，但不能列目录枚举 attempt token。端点只注册
-//! `submit` / `fail` / `cancel` 三个工具，不接受
-//! graph、node 或 attempt 参数：服务端从连接上的 token 解析出作用域，并用
+//! 每次节点尝试都会起一个只属于本次尝试的 Streamable HTTP MCP 端点（路径固定
+//! `/mcp`），只注册 `submit` / `fail` / `cancel` 三个工具，不接受 graph、node 或
+//! attempt 参数：服务端从连接上的 token 解析出作用域，并用
 //! `Actor::node(agent, role, node)` 写图。因此子代理或模型无法通过改参数把
 //! 结果写到父节点、别的节点、别的尝试或别的图。
+//!
+//! 传输与隔离按平台分：
+//!
+//! - Unix：端点在 `node_socket_dir/<token>.sock` 的 Unix 域套接字上，路径即凭据
+//!   （socket 与目录权限默认 0660/0700，可配置）。跨 UID 时目录用 `2710`
+//!   （setgid，继承共享组）：组内进程（如 iris-infer）可以按已知的具体路径
+//!   穿过并连接，但不能列目录枚举 attempt token。
+//! - 非 Unix（Windows）：没有 UDS，端点绑 `127.0.0.1:0` 回环 TCP，用一次尝试
+//!   专用的随机 Bearer token 做隔离；端点描述带 `url` 与 `authorization`，
+//!   不带 `socket`。
 //!
 //! 端点生命周期跟尝试绑定：尝试结束或图关闭时撤销 token、关闭监听器并删掉
 //! socket 文件；旧 token 再调工具会返回 `attempt_invalid`。此外节点持久状态
@@ -17,10 +23,14 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+#[cfg(unix)]
 use std::time::Duration;
 
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -41,6 +51,9 @@ use super::mcp::tool_result;
 use super::session::GraphHandle;
 use crate::graph::{Actor, AttemptBinder, AttemptGrant, AttemptScope, Role, WriteOp};
 use crate::util::attempt_token;
+#[cfg(not(unix))]
+use crate::config::EndpointToken;
+#[cfg(unix)]
 use core::daemon::{SocketOptions, apply_socket_permissions};
 use core::infer::Cancel;
 
@@ -68,7 +81,7 @@ pub struct ActiveAttempt {
     pub handle: GraphHandle,
     /// 本次尝试的取消句柄。
     pub cancel: Cancel,
-    /// 本尝试的 socket 文件路径。
+    /// 本尝试的 socket 文件路径；非 Unix 没有套接字文件，留空。
     pub socket: PathBuf,
     /// 监听任务的取消句柄。
     pub abort: tokio::task::AbortHandle,
@@ -147,21 +160,26 @@ impl AttemptRegistry {
 
 fn stop(attempt: ActiveAttempt) {
     attempt.abort.abort();
+    #[cfg(unix)]
     let _ = std::fs::remove_file(&attempt.socket);
 }
 
 /// 同一进程内的目录创建互斥：多个节点并行启动时不会互相看到半初始化的目录。
+#[cfg(unix)]
 static SOCKET_DIR_LOCK: Mutex<()> = Mutex::new(());
 
 /// 已存在目录的权限/属组重读次数：容忍另一个进程刚 mkdir 还没 fchmod 的瞬间窗口。
+#[cfg(unix)]
 const DIR_CHECK_ATTEMPTS: usize = 5;
+#[cfg(unix)]
 const DIR_CHECK_INTERVAL: Duration = Duration::from_millis(10);
 
-/// 确保节点套接字目录可用。
+/// 确保节点套接字目录可用（仅 Unix；非 Unix 的节点端点走回环 TCP，不落文件）。
 ///
 /// 只在本次真正新建目录时才设权限与属组，而且作用在已打开的目录 FD 上
 /// （`fchmod`/`fchown`）；目录已存在则只校验权限与属组，不符就报错，
 /// 不去改可能是别的服务共享的目录。
+#[cfg(unix)]
 fn ensure_socket_dir(dir: &Path, mode: u32, group: Option<u32>) -> Result<(), String> {
     let _guard = SOCKET_DIR_LOCK
         .lock()
@@ -203,6 +221,7 @@ fn ensure_socket_dir(dir: &Path, mode: u32, group: Option<u32>) -> Result<(), St
 }
 
 /// 创建节点套接字目录（连同父目录）；返回是否由本次调用新建了这一层。
+#[cfg(unix)]
 fn create_dir_if_needed(dir: &Path) -> Result<bool, String> {
     match std::fs::create_dir(dir) {
         Ok(()) => return Ok(true),
@@ -222,12 +241,19 @@ fn create_dir_if_needed(dir: &Path) -> Result<bool, String> {
 }
 
 /// 为一张图绑定节点作用域：起每尝试的 MCP 端点并登记活动尝试。
+///
+/// 非 Unix 下端点走回环 TCP，不用套接字路径与权限/属组；那几个字段留着，保持
+/// 构造签名跨平台一致。
 pub struct NodeScoper {
     handle: GraphHandle,
     registry: Arc<AttemptRegistry>,
+    #[cfg_attr(not(unix), allow(dead_code))]
     socket_dir: PathBuf,
+    #[cfg_attr(not(unix), allow(dead_code))]
     socket_mode: u32,
+    #[cfg_attr(not(unix), allow(dead_code))]
     socket_group: Option<u32>,
+    #[cfg_attr(not(unix), allow(dead_code))]
     dir_mode: u32,
 }
 
@@ -254,6 +280,32 @@ impl NodeScoper {
             socket_group,
             dir_mode,
         }
+    }
+
+    /// 登记一次已起好监听器的活动尝试，并返回写入图状态的端点凭据。
+    fn register(
+        &self,
+        scope: &AttemptScope,
+        token: String,
+        socket: PathBuf,
+        abort: tokio::task::AbortHandle,
+        endpoint: Value,
+    ) -> AttemptGrant {
+        self.registry.insert(
+            token.clone(),
+            ActiveAttempt {
+                graph_id: scope.graph_id.clone(),
+                node_id: scope.node_id.clone(),
+                agent_id: scope.agent_id.clone(),
+                role: scope.role,
+                attempt: scope.attempt,
+                handle: self.handle.clone(),
+                cancel: scope.cancel.clone(),
+                socket,
+                abort,
+            },
+        );
+        AttemptGrant { token, endpoint }
     }
 }
 
@@ -298,59 +350,79 @@ impl AttemptBinder for NodeScoper {
                 self.handle.id()
             ));
         }
-        ensure_socket_dir(&self.socket_dir, self.dir_mode, self.socket_group)?;
         let token = attempt_token();
-        let socket = self.socket_dir.join(format!("{token}.sock"));
-        let listener = std::os::unix::net::UnixListener::bind(&socket)
-            .map_err(|error| format!("绑定节点 MCP 套接字失败：{error}"))?;
-        let options = SocketOptions {
-            mode: self.socket_mode,
-            group: self.socket_group,
-        };
-        if let Err(error) = apply_socket_permissions(&socket, &options) {
-            let _ = std::fs::remove_file(&socket);
-            return Err(format!("设置节点 MCP 套接字权限失败：{error}"));
-        }
-        if let Err(error) = listener.set_nonblocking(true) {
-            let _ = std::fs::remove_file(&socket);
-            return Err(format!("设置节点 MCP 套接字非阻塞失败：{error}"));
-        }
-        let listener = match tokio::net::UnixListener::from_std(listener) {
-            Ok(listener) => listener,
-            Err(error) => {
+        #[cfg(unix)]
+        {
+            ensure_socket_dir(&self.socket_dir, self.dir_mode, self.socket_group)?;
+            let socket = self.socket_dir.join(format!("{token}.sock"));
+            let listener = std::os::unix::net::UnixListener::bind(&socket)
+                .map_err(|error| format!("绑定节点 MCP 套接字失败：{error}"))?;
+            let options = SocketOptions {
+                mode: self.socket_mode,
+                group: self.socket_group,
+            };
+            if let Err(error) = apply_socket_permissions(&socket, &options) {
                 let _ = std::fs::remove_file(&socket);
-                return Err(format!("注册节点 MCP 套接字失败：{error}"));
+                return Err(format!("设置节点 MCP 套接字权限失败：{error}"));
             }
-        };
-        let handler = NodeScopedHandler::new(self.registry.clone(), token.clone());
-        let join = tokio::spawn(async move {
-            if let Err(error) = super::serve_mcp(listener, handler).await {
-                eprintln!("khala：节点 MCP 监听结束：{error}");
+            if let Err(error) = listener.set_nonblocking(true) {
+                let _ = std::fs::remove_file(&socket);
+                return Err(format!("设置节点 MCP 套接字非阻塞失败：{error}"));
             }
-        });
-        let abort = join.abort_handle();
-        self.registry.insert(
-            token.clone(),
-            ActiveAttempt {
-                graph_id: scope.graph_id.clone(),
-                node_id: scope.node_id.clone(),
-                agent_id: scope.agent_id.clone(),
-                role: scope.role,
-                attempt: scope.attempt,
-                handle: self.handle.clone(),
-                cancel: scope.cancel.clone(),
-                socket: socket.clone(),
-                abort,
-            },
-        );
-        let endpoint = json!({
-            "transport": "http",
-            "url": "http://localhost/mcp",
-            "socket": socket.display().to_string(),
-            "token": token,
-            "tools": [NODE_TOOL_SUBMIT, NODE_TOOL_FAIL, NODE_TOOL_CANCEL],
-        });
-        Ok(AttemptGrant { token, endpoint })
+            let listener = match tokio::net::UnixListener::from_std(listener) {
+                Ok(listener) => listener,
+                Err(error) => {
+                    let _ = std::fs::remove_file(&socket);
+                    return Err(format!("注册节点 MCP 套接字失败：{error}"));
+                }
+            };
+            let handler = NodeScopedHandler::new(self.registry.clone(), token.clone());
+            let join = tokio::spawn(async move {
+                if let Err(error) = super::serve_mcp(listener, handler).await {
+                    eprintln!("khala：节点 MCP 监听结束：{error}");
+                }
+            });
+            let endpoint = json!({
+                "transport": "http",
+                "url": "http://localhost/mcp",
+                "socket": socket.display().to_string(),
+                "token": token,
+                "tools": [NODE_TOOL_SUBMIT, NODE_TOOL_FAIL, NODE_TOOL_CANCEL],
+            });
+            Ok(self.register(scope, token, socket, join.abort_handle(), endpoint))
+        }
+        #[cfg(not(unix))]
+        {
+            // 非 Unix 没有 UDS：改用回环 TCP，凭一次尝试专用的随机 Bearer token 隔离。
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")
+                .map_err(|error| format!("绑定节点 MCP 回环端口失败：{error}"))?;
+            let local_addr = listener
+                .local_addr()
+                .map_err(|error| format!("读节点 MCP 回环端口失败：{error}"))?;
+            listener
+                .set_nonblocking(true)
+                .map_err(|error| format!("设置节点 MCP 监听非阻塞失败：{error}"))?;
+            let listener = tokio::net::TcpListener::from_std(listener)
+                .map_err(|error| format!("注册节点 MCP 回环监听失败：{error}"))?;
+            let auth = Arc::new(
+                EndpointToken::from_token(&token)
+                    .map_err(|error| format!("生成节点 MCP 凭据失败：{error}"))?,
+            );
+            let handler = NodeScopedHandler::new(self.registry.clone(), token.clone());
+            let join = tokio::spawn(async move {
+                if let Err(error) = super::serve_mcp_tcp(listener, handler, Some(auth)).await {
+                    eprintln!("khala：节点 MCP 监听结束：{error}");
+                }
+            });
+            let endpoint = json!({
+                "transport": "http",
+                "url": format!("http://{local_addr}/mcp"),
+                "authorization": format!("Bearer {token}"),
+                "token": token,
+                "tools": [NODE_TOOL_SUBMIT, NODE_TOOL_FAIL, NODE_TOOL_CANCEL],
+            });
+            Ok(self.register(scope, token, PathBuf::new(), join.abort_handle(), endpoint))
+        }
     }
 
     fn finish(&self, token: &str) {

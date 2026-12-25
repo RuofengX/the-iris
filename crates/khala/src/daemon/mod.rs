@@ -1,9 +1,9 @@
 //! khala 守护进程与传输层。
 //!
 //! ```text
-//! 读端点：MCP 客户端 --Streamable HTTP /mcp over Unix 套接字--> khala serve
-//! 写端点：MCP 客户端 --Streamable HTTP /mcp over Unix 套接字--> khala serve
-//! 节点端点：infer --Streamable HTTP /mcp over 随机 Unix 套接字--> 每尝试 MCP
+//! 读端点：MCP 客户端 --Streamable HTTP /mcp over Unix 套接字（非 Unix 走回环 TCP）--> khala serve
+//! 写端点：MCP 客户端 --Streamable HTTP /mcp over Unix 套接字（非 Unix 走回环 TCP）--> khala serve
+//! 节点端点：infer --Streamable HTTP /mcp over 每尝试随机套接字（非 Unix 走随机回环端口 + Bearer）--> 每尝试 MCP
 //! ```
 //!
 //! - `registry`：应用全局状态 [`App`] 与图注册表 [`Registry`]，从 `graphs.db` 恢复。
@@ -13,10 +13,11 @@
 //! - `mcp`：读/写端点处理器 [`Handler`] 与工具定义。
 //! - `ops`：读/写工具分发与结果格式。
 //! - `args`：工具参数解析。
-//! - [`serve_mcp`]：把任意 [`ServerHandler`] 挂在 Unix 域套接字的 `/mcp` 上，
+//! - [`serve_mcp`]（Unix）：把任意 [`ServerHandler`] 挂在 Unix 域套接字的 `/mcp` 上，
 //!   用 rmcp 的 Streamable HTTP 服务端与本地会话管理；套接字命名由
 //!   [`write_socket_path`] 补齐。`serve_mcp_tcp` 是同一套路由的 TCP 监听版本，
-//!   供 Windows 桌面端经 WSL2 本机端口转发直连（必须配 Bearer 凭据）。
+//!   供 Windows 桌面端经 WSL2 本机端口转发直连，也是非 Unix 下节点作用域端点的
+//!   传输（必须配 Bearer 凭据）。
 //! - `embed`：嵌入模式入口 [`serve_embedded`]，宿主进程在自己的 Tokio 运行时里直接
 //!   跑读/写 MCP（只用 TCP + 内存 token，不绑 UDS 读/写套接字）。
 //!
@@ -33,7 +34,9 @@ use axum::response::{IntoResponse, Response};
 use rmcp::ServerHandler;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
-use tokio::net::{TcpListener, UnixListener};
+use tokio::net::TcpListener;
+#[cfg(unix)]
+use tokio::net::UnixListener;
 
 use crate::config::EndpointToken;
 
@@ -115,6 +118,7 @@ fn authorized(headers: &HeaderMap, token: &EndpointToken) -> bool {
 }
 
 /// 在 Unix 域套接字上提供 Streamable HTTP MCP（路径固定 `/mcp`），直到监听出错。
+#[cfg(unix)]
 pub async fn serve_mcp<H>(listener: UnixListener, handler: H) -> std::io::Result<()>
 where
     H: ServerHandler + Clone + Send + Sync + 'static,
@@ -123,6 +127,7 @@ where
 }
 
 /// 带可选凭据的 Streamable HTTP MCP 监听；写端点与对外 HTTP 端点用 `Some(token)`。
+#[cfg(unix)]
 pub async fn serve_mcp_with_auth<H>(
     listener: UnixListener,
     handler: H,
@@ -136,7 +141,9 @@ where
 
 /// 在 TCP 监听上提供同一套 Streamable HTTP MCP（路径固定 `/mcp`）。
 ///
-/// 供 Windows 桌面端经 WSL2 本机端口转发直连；对外 HTTP 端点必须传 `Some(token)`。
+/// 供 Windows 桌面端经 WSL2 本机端口转发直连，也是非 Unix 下节点作用域端点的
+/// 传输（绑 `127.0.0.1:0`，配一次尝试专用的 Bearer 凭据）；对外 HTTP 端点与节点
+/// 作用域端点必须传 `Some(token)`。
 pub async fn serve_mcp_tcp<H>(
     listener: TcpListener,
     handler: H,
@@ -148,7 +155,7 @@ where
     axum::serve(listener, mcp_router(handler, auth).into_make_service()).await
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
