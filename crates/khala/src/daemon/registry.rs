@@ -6,6 +6,7 @@
 //! 可变状态。
 
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -343,6 +344,9 @@ impl App {
 ///
 /// 只删「是套接字、属主是当前有效用户、连接被拒」的 `*.sock`；别的服务的套接字、
 /// 仍可连接的套接字与普通文件都不动。
+///
+/// 非 Unix 下节点端点走回环 TCP、不产生 `.sock` 文件，没有要清的东西。
+#[cfg(unix)]
 fn cleanup_stale_sockets_in(dir: &Path) -> usize {
     let me = rustix::process::geteuid().as_raw();
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -364,7 +368,15 @@ fn cleanup_stale_sockets_in(dir: &Path) -> usize {
     removed
 }
 
+/// 清理 `dir` 里属于当前进程且连不上的残留节点套接字；非 Unix 不产生套接字文件，
+/// 直接返回 0。
+#[cfg(not(unix))]
+fn cleanup_stale_sockets_in(_dir: &Path) -> usize {
+    0
+}
+
 /// 是不是「属主为 `euid` 且连不上」的残留套接字。仍能连上的不动。
+#[cfg(unix)]
 fn is_own_stale_socket(path: &Path, euid: u32) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return false;
@@ -375,7 +387,7 @@ fn is_own_stale_socket(path: &Path, euid: u32) -> bool {
     std::os::unix::net::UnixStream::connect(path).is_err()
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::os::unix::net::UnixListener;
     use std::path::PathBuf;

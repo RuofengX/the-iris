@@ -10,6 +10,14 @@
 //! - 把 `core::a2a::Reply` 的终态映射成 [`DispatchOutcome`]；
 //! - 从远端终态 metadata 的 `iris.usage` 读回用量。
 //!
+//! # 传输按平台分
+//!
+//! - Unix：只走 `IRIS_KHALA__A2A__SOCKET` 指向的本机 UDS，不做鉴权（
+//!   `resolve_card_over_socket` / `client_from_card_over_socket`）。
+//! - 非 Unix（Windows）：没有 UDS，走 `IRIS_KHALA__A2A__BASE_URL` 指向的 infer
+//!   回环 HTTP 入口（带 `IRIS_KHALA__A2A__TOKEN` 的 Bearer 凭据）；`card_url` 里的
+//!   host 按既有约定忽略，只取卡片路径拼到 `base_url` 上。
+//!
 //! 用量：khala 从终态 status update、Task 快照与 artifact 的 metadata 读
 //! `iris.usage`（rig `Usage` 的 JSON）；其中 infer 写在终态 status update 与答案
 //! artifact 的 metadata 里，普通任务快照没有这个键。缺键或解析失败就当作用量
@@ -20,7 +28,11 @@ use std::sync::Arc;
 
 use ::a2a::{AgentCard, Message, Part, Role as A2aRole, StreamResponse, Task, TaskState};
 use a2a_client::{A2AClient, Transport};
-use core::a2a::{Call, CallError, Reply, client_from_card_over_socket, resolve_card_over_socket};
+#[cfg(unix)]
+use core::a2a::{client_from_card_over_socket, resolve_card_over_socket};
+#[cfg(not(unix))]
+use core::a2a::{client_from_card, resolve_card};
+use core::a2a::{Call, CallError, Reply};
 use core::protocol::{META_MCP, META_USAGE};
 use rig_core::completion::Usage;
 use serde_json::Value;
@@ -68,10 +80,7 @@ impl A2aDispatcher {
             task.agent.card_url.trim().to_string()
         };
         let card = self.card_for(&card_url).await?;
-        let socket = self.inner.config.socket_path();
-        let connected = client_from_card_over_socket(&card, &socket).await;
-        let client: Arc<A2AClient<Box<dyn Transport>>> =
-            Arc::new(connected.map_err(|error| format!("建立 A2A 客户端失败：{error}"))?);
+        let client: Arc<A2AClient<Box<dyn Transport>>> = Arc::new(self.client_for(&card).await?);
         let mut message = Message::new(A2aRole::User, vec![Part::text(task.input.clone())]);
         // A2A contextId 只使用本次尝试的随机会话 id（持久化在图节点里），
         // 不携带图 id，避免拿到会话 id 就能反推出可写图凭据。
@@ -104,6 +113,24 @@ impl A2aDispatcher {
         })
     }
 
+    /// 按卡片建 A2A 客户端：Unix 走本机 UDS，非 Unix 走回环 HTTP（带 Bearer 凭据）。
+    async fn client_for(&self, card: &AgentCard) -> Result<A2AClient<Box<dyn Transport>>, String> {
+        #[cfg(unix)]
+        {
+            let socket = self.inner.config.socket_path();
+            client_from_card_over_socket(card, &socket)
+                .await
+                .map_err(|error| format!("建立 A2A 客户端失败：{error}"))
+        }
+        #[cfg(not(unix))]
+        {
+            let bearer = self.inner.config.bearer();
+            client_from_card(card, bearer.as_deref())
+                .await
+                .map_err(|error| format!("建立 A2A 客户端失败：{error}"))
+        }
+    }
+
     async fn card_for(&self, url: &str) -> Result<AgentCard, String> {
         if let Some(card) = self.inner.cards.lock().await.get(url).cloned() {
             return Ok(card);
@@ -112,16 +139,60 @@ impl A2aDispatcher {
         let base = base
             .strip_suffix("/.well-known/agent-card.json")
             .unwrap_or(base);
-        let socket = self.inner.config.socket_path();
-        let card = resolve_card_over_socket(base, &socket)
-            .await
-            .map_err(|error| format!("获取 AgentCard 失败（{url}）：{error}"))?;
+        #[cfg(unix)]
+        let card = {
+            let socket = self.inner.config.socket_path();
+            resolve_card_over_socket(base, &socket)
+                .await
+                .map_err(|error| format!("获取 AgentCard 失败（{url}）：{error}"))?
+        };
+        #[cfg(not(unix))]
+        let card = {
+            let base = self.remote_card_base(base)?;
+            let bearer = self.inner.config.bearer();
+            resolve_card(&base, bearer.as_deref())
+                .await
+                .map_err(|error| format!("获取 AgentCard 失败（{base}）：{error}"))?
+        };
         self.inner
             .cards
             .lock()
             .await
             .insert(url.to_string(), card.clone());
         Ok(card)
+    }
+
+    /// 非 Unix：把图里存的卡片引用拼成 infer 回环 HTTP 入口上的卡片基址。
+    ///
+    /// `card_url` 是卡片路径（host 按既有约定忽略），例如 `/agents/planner` 或
+    /// `http://localhost/agents/test`；空或 `/` 指根卡片。`base_url` 是 infer 入口
+    /// 基址（例如 `http://127.0.0.1:4720/infer`）。
+    #[cfg(not(unix))]
+    fn remote_card_base(&self, card_url: &str) -> Result<String, String> {
+        let base_url = self.inner.config.base_url().ok_or_else(|| {
+            "非 Unix 下必须配置 A2A 回环 HTTP 基址（IRIS_KHALA__A2A__BASE_URL，例如 http://127.0.0.1:4720/infer）".to_string()
+        })?;
+        let path = card_url_path(card_url);
+        let path = path.trim_start_matches('/').trim_end_matches('/');
+        let root = base_url.trim_end_matches('/');
+        Ok(if path.is_empty() {
+            root.to_string()
+        } else {
+            format!("{root}/{path}")
+        })
+    }
+}
+
+/// 取卡片引用的路径部分：带 scheme 时只要 path，不带时原样，空串表示根卡片。
+#[cfg(not(unix))]
+fn card_url_path(card_url: &str) -> &str {
+    let card_url = card_url.trim();
+    let Some((_, rest)) = card_url.split_once("://") else {
+        return card_url;
+    };
+    match rest.find('/') {
+        Some(index) => &rest[index..],
+        None => "",
     }
 }
 
@@ -138,8 +209,9 @@ fn attempt_context_id(task: &NodeTask) -> String {
 /// 请求 metadata 里的节点尝试信息与 `iris.mcp` 节点作用域 MCP 描述。
 ///
 /// 图 id 是写 capability，不写进 A2A metadata（也不写进消息 metadata 与
-/// contextId）。`iris.mcp` 指向本次尝试自己的 Streamable HTTP MCP 端点：
-/// 走随机 Unix 套接字（路径即凭据），不再启动 stdio 子进程。
+/// contextId）。`iris.mcp` 指向本次尝试自己的 Streamable HTTP MCP 端点：Unix 走
+/// 随机 Unix 套接字（路径即凭据），非 Unix 走回环 TCP（Bearer 凭据），都不启动
+/// stdio 子进程。
 fn khala_metadata(task: &NodeTask) -> HashMap<String, Value> {
     let mut metadata = khala_lineage_metadata(task);
     if !task.endpoint.is_null() {
@@ -148,19 +220,39 @@ fn khala_metadata(task: &NodeTask) -> HashMap<String, Value> {
             "khala.graph_token".to_string(),
             serde_json::json!(task.token),
         );
-        if let Some(socket) = task.endpoint.get("socket").and_then(Value::as_str) {
-            metadata.insert(
-                META_MCP.to_string(),
-                serde_json::json!([{
-                    "name": "khala-node",
-                    "transport": "http",
-                    "url": "http://localhost/mcp",
-                    "socket": socket,
-                }]),
-            );
+        if let Some(server) = node_mcp_server(&task.endpoint) {
+            metadata.insert(META_MCP.to_string(), serde_json::json!([server]));
         }
     }
     metadata
+}
+
+/// 把节点 MCP 端点描述转成 `iris.mcp` 里的一个 `McpConfig`（JSON）。
+///
+/// Unix：端点带 `socket`，URL 的 host 被 UDS 忽略，固定 `http://localhost/mcp`。
+/// 非 Unix：端点带 `url` 与 `authorization`，直接 HTTP 连回环端口，不带 `socket`。
+#[cfg(unix)]
+fn node_mcp_server(endpoint: &Value) -> Option<Value> {
+    let socket = endpoint.get("socket").and_then(Value::as_str)?;
+    Some(serde_json::json!({
+        "name": "khala-node",
+        "transport": "http",
+        "url": "http://localhost/mcp",
+        "socket": socket,
+    }))
+}
+
+/// 非 Unix 的节点 MCP 条目：`url` + `authorization`（Bearer 凭据），不带 `socket`。
+#[cfg(not(unix))]
+fn node_mcp_server(endpoint: &Value) -> Option<Value> {
+    let url = endpoint.get("url").and_then(Value::as_str)?;
+    let authorization = endpoint.get("authorization").and_then(Value::as_str)?;
+    Some(serde_json::json!({
+        "name": "khala-node",
+        "transport": "http",
+        "url": url,
+        "authorization": authorization,
+    }))
 }
 
 /// 非敏感谱系：节点、尝试、智能体与角色。可放进消息 metadata；不含图 id。
@@ -262,15 +354,32 @@ mod tests {
             attempt: 2,
             input: "做任务".to_string(),
             cancel: Cancel::new(),
-            endpoint: json!({
-                "transport": "http",
-                "url": "http://localhost/mcp",
-                "socket": "/tmp/node.sock",
-                "token": "token-1",
-                "tools": ["submit", "fail", "cancel"],
-            }),
+            endpoint: sample_endpoint(),
             token: "token-1".to_string(),
         }
+    }
+
+    /// 与 `attempts` 模块里平台各自的 `AttemptGrant::endpoint` 形状一致。
+    #[cfg(unix)]
+    fn sample_endpoint() -> Value {
+        json!({
+            "transport": "http",
+            "url": "http://localhost/mcp",
+            "socket": "/tmp/node.sock",
+            "token": "token-1",
+            "tools": ["submit", "fail", "cancel"],
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn sample_endpoint() -> Value {
+        json!({
+            "transport": "http",
+            "url": "http://127.0.0.1:4723/mcp",
+            "authorization": "Bearer token-1",
+            "token": "token-1",
+            "tools": ["submit", "fail", "cancel"],
+        })
     }
 
     #[test]
@@ -292,6 +401,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn iris_mcp_指向节点作用域_http_uds_端点() {
         let task = sample_task();
         let metadata = khala_metadata(&task);
@@ -305,6 +415,23 @@ mod tests {
         assert!(server.get("args").is_none());
         assert!(server.get("env").is_none());
         assert_eq!(metadata["khala.node_mcp"]["transport"], "http");
+    }
+
+    #[test]
+    #[cfg(not(unix))]
+    fn iris_mcp_指向节点作用域_http_回环_端点() {
+        let task = sample_task();
+        let metadata = khala_metadata(&task);
+        let servers = metadata["iris.mcp"].as_array().expect("iris.mcp 数组");
+        let server = &servers[0];
+        assert_eq!(server["name"], "khala-node");
+        assert_eq!(server["transport"], "http");
+        assert_eq!(server["url"], "http://127.0.0.1:4723/mcp");
+        assert_eq!(server["authorization"], "Bearer token-1");
+        assert!(server.get("socket").is_none(), "非 Unix 不带 socket");
+        assert!(server.get("command").is_none());
+        assert!(server.get("args").is_none());
+        assert!(server.get("env").is_none());
     }
 
     #[test]

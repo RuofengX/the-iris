@@ -28,7 +28,9 @@ a2a-lf.workspace = true
 a2a-client-lf.workspace = true
 getrandom.workspace = true
 hex.workspace = true
-# 节点套接字目录清理要取当前 euid（只删属主是自己的残留套接字）。
+# 节点套接字目录清理要取当前 euid（只删属主是自己的残留套接字）；非 Unix 的节点
+# 端点走回环 TCP，不产生套接字文件，也就不需要这个依赖。
+[target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["process"] }
 
 [dev-dependencies]

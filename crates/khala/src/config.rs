@@ -76,18 +76,29 @@ impl Default for KhalaConfig {
     }
 }
 
-/// 连接 infer 的 A2A 配置：infer 只在本机 UDS 上服务，不做鉴权。
+/// 连接 infer 的 A2A 配置。
+///
+/// Unix 走本机 UDS（`socket`，不做鉴权）；非 Unix（Windows）没有 UDS，改走 infer
+/// 的回环 HTTP 入口：`base_url` 是它的基址（例如 `http://127.0.0.1:<port>/infer`），
+/// `token` 是那个入口要求的 Bearer 凭据（infer 对外 HTTP 只有一个 token，由宿主
+/// 在内存里给，不落盘）。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct A2aConfig {
     /// infer 的 Unix 域套接字路径。
     pub socket: String,
+    /// 非 Unix 下 infer 的回环 HTTP 基址，例如 `http://127.0.0.1:4720/infer`。
+    pub base_url: String,
+    /// 非 Unix 下访问 infer 回环 HTTP 入口的 Bearer 凭据。
+    pub token: String,
 }
 
 impl Default for A2aConfig {
     fn default() -> Self {
         Self {
             socket: DEFAULT_INFER_SOCKET.to_string(),
+            base_url: String::new(),
+            token: String::new(),
         }
     }
 }
@@ -102,6 +113,18 @@ impl A2aConfig {
             raw
         };
         expand_home(raw)
+    }
+
+    /// 非 Unix 下 infer 的回环 HTTP 基址；没配置或空白返回 `None`。
+    pub fn base_url(&self) -> Option<String> {
+        let value = self.base_url.trim();
+        (!value.is_empty()).then(|| value.to_string())
+    }
+
+    /// 非 Unix 下访问 infer 回环 HTTP 入口的 Bearer 凭据；没配置或空白返回 `None`。
+    pub fn bearer(&self) -> Option<String> {
+        let value = self.token.trim();
+        (!value.is_empty()).then(|| value.to_string())
     }
 }
 
@@ -222,6 +245,8 @@ mod tests {
         "IRIS_KHALA__NODE_SOCKET_DIR",
         "IRIS_KHALA__WRITE_TOKEN_FILE",
         "IRIS_KHALA__A2A__SOCKET",
+        "IRIS_KHALA__A2A__BASE_URL",
+        "IRIS_KHALA__A2A__TOKEN",
         "IRIS_KHALA__RETRIES",
         "IRIS_KHALA__HTTP__LISTEN",
         "IRIS_KHALA__HTTP__WRITE_LISTEN",
@@ -289,6 +314,28 @@ mod tests {
     }
 
     #[test]
+    fn 非_unix_的_a2a_回环基址与凭据从环境变量读() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        clear();
+        let config = KhalaConfig::load().unwrap();
+        assert_eq!(config.a2a.base_url(), None, "默认无回环 HTTP 基址");
+        assert_eq!(config.a2a.bearer(), None);
+        // SAFETY: 测试持 ENV_LOCK，只改本进程环境。
+        unsafe {
+            std::env::set_var("IRIS_KHALA__A2A__BASE_URL", "http://127.0.0.1:4720/infer");
+            std::env::set_var("IRIS_KHALA__A2A__TOKEN", "infer-secret");
+        }
+        let config = KhalaConfig::load().unwrap();
+        clear();
+        assert_eq!(
+            config.a2a.base_url().as_deref(),
+            Some("http://127.0.0.1:4720/infer")
+        );
+        assert_eq!(config.a2a.bearer().as_deref(), Some("infer-secret"));
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn 写凭据文件权限与内容校验() {
         use std::os::unix::fs::PermissionsExt;
 

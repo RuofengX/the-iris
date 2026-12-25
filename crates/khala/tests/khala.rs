@@ -2,6 +2,10 @@
 //!
 //! 覆盖：建图→加节点→调度→节点结果回写→查询；节点作用域凭据越权被拒；
 //! A2A 节点执行与取消（假 executor 监听 Cancel）；SQLite 独立库落盘与重启读回。
+//!
+//! 整个文件只在 Unix 上编译：节点作用域端点用 Unix 套接字路径与权限，测试里
+//! 按 Unix 权限/套接字断言。
+#![cfg(unix)]
 
 use std::collections::HashMap;
 use std::future::Future;
