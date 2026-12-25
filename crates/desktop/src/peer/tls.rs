@@ -72,11 +72,7 @@ impl Identity {
                 .map_err(|error| format!("写 tls_key.pem 失败：{error}"))?;
             std::fs::write(&cert_path, generated.cert_pem.as_bytes())
                 .map_err(|error| format!("写 tls_cert.pem 失败：{error}"))?;
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ =
-                    std::fs::set_permissions(&cert_path, std::fs::Permissions::from_mode(0o644));
-            }
+            let _ = set_file_mode(&cert_path, 0o644);
         }
 
         let cert_pem = std::fs::read_to_string(&cert_path)
@@ -373,8 +369,16 @@ pub fn response_cert_fp(response: &reqwest::Response) -> Option<String> {
     Some(hex::encode(sha256(der)))
 }
 
-/// 把 `std::fs::Permissions` 用到文件（辅助小函数，测试与调用方便）。
+/// 设置文件权限模式（POSIX 权限只在 Unix 上生效；Windows 依赖目录默认 ACL）。
 pub fn set_file_mode(path: &Path, mode: u32) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+        Ok(())
+    }
 }

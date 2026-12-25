@@ -638,8 +638,22 @@ pub fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     }
     #[cfg(unix)]
     std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-    std::fs::rename(&tmp, path)?;
+    rename_overwrite(&tmp, path)?;
     Ok(())
+}
+
+#[cfg(unix)]
+fn rename_overwrite(from: &Path, to: &Path) -> io::Result<()> {
+    std::fs::rename(from, to)
+}
+
+/// Windows 的 `rename` 在目标已存在时会报 AlreadyExists，先删目标再替换。
+#[cfg(not(unix))]
+fn rename_overwrite(from: &Path, to: &Path) -> io::Result<()> {
+    if to.exists() {
+        std::fs::remove_file(to)?;
+    }
+    std::fs::rename(from, to)
 }
 
 async fn run_blocking<T: Send + 'static>(
