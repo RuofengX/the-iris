@@ -110,7 +110,13 @@ where
     };
     // boxes 在下方构建后会注入 sandbox_writer 到 save_space；这里先建占位变量名以便后续统一替换。
 
-    eprintln!("infer 已装配（/infer 前缀 + 本机 UDS）");
+    eprintln!("infer 已装配（/infer 前缀 + 本机内部入口）");
+
+    // Windows 等非 Unix 平台不用 Unix 套接字：提前申请回环 TCP 监听，给 khala A2A 与内部委派用。
+    #[cfg(not(unix))]
+    let local_tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    #[cfg(not(unix))]
+    let local_tcp_base = format!("http://{}", local_tcp_listener.local_addr()?);
 
     // ---- khala：读/写 MCP 路由（/khala/mcp、/khala/write/mcp） ----
     let mut khala_cfg = khala::config::KhalaConfig {
@@ -120,6 +126,10 @@ where
         ..Default::default()
     };
     khala_cfg.a2a.socket = infer_cfg.socket.clone();
+    #[cfg(not(unix))]
+    {
+        khala_cfg.a2a.base_url = local_tcp_base.clone();
+    }
     let khala_app = Arc::new(khala::daemon::App::from_config(khala_cfg).await?);
     let khala_router = {
         let read =
@@ -203,6 +213,22 @@ where
         tokio::spawn(async move {
             if let Err(error) = serve_infer_uds(socket, infer_uds, uds_shutdown).await {
                 eprintln!("infer UDS 退出：{error}");
+            }
+        });
+    }
+    // 非 Unix 下把同一份内部本地路由（uds_router）跑在回环 TCP 上，供自调用与内部委派用。
+    #[cfg(not(unix))]
+    {
+        infer_registry.set_local_tcp_url(local_tcp_base);
+        let tcp_shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            let served = axum::serve(
+                local_tcp_listener,
+                infer_uds.into_make_service_with_connect_info::<infer::server::PeerUid>(),
+            )
+            .with_graceful_shutdown(async move { tcp_shutdown.cancelled().await });
+            if let Err(error) = served.await {
+                eprintln!("infer 本机 TCP 服务退出：{error}");
             }
         });
     }
