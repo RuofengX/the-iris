@@ -63,7 +63,9 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tower::ServiceExt;
 
-use core::daemon::{SocketOptions, bind_unix_with, shutdown_signal};
+use core::daemon::shutdown_signal;
+#[cfg(unix)]
+use core::daemon::{SocketOptions, bind_unix_with};
 use core::protocol::META_MCP;
 use core::{McpConfig, McpServer, SessionStore};
 
@@ -127,6 +129,7 @@ pub struct InferServer {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PeerUid(pub Option<u32>);
 
+#[cfg(unix)]
 impl Connected<axum::serve::IncomingStream<'_, tokio::net::UnixListener>> for PeerUid {
     fn connect_info(stream: axum::serve::IncomingStream<'_, tokio::net::UnixListener>) -> Self {
         Self(stream.io().peer_cred().ok().map(|cred| cred.uid()))
@@ -214,13 +217,17 @@ fn uid_principal(peer: Option<PeerUid>) -> Principal {
 ///
 /// infer 没有直接依赖 libc，只为这一个稳定 ABI 函数声明外部符号，不为其改
 /// workspace 依赖。
+#[cfg(unix)]
 pub(crate) fn own_uid() -> u32 {
-    // SAFETY: `geteuid` 没有参数、没有副作用、不会失败。
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
     unsafe { geteuid() }
 }
 
-unsafe extern "C" {
-    fn geteuid() -> u32;
+#[cfg(not(unix))]
+pub(crate) fn own_uid() -> u32 {
+    0
 }
 
 /// infer 自己在本机 UDS 上的主体名（`uid:<自己的 euid>`）。
@@ -229,7 +236,14 @@ unsafe extern "C" {
 /// 这类请求当内部调用：自调用工具能引用任何父任务、子任务主体继承父任务主体，也
 /// 能取消/读取这些任务（见 [`crate::executor`]）。
 pub(crate) fn self_principal() -> String {
-    uid_principal(Some(PeerUid(Some(own_uid())))).0
+    #[cfg(unix)]
+    {
+        uid_principal(Some(PeerUid(Some(own_uid())))).0
+    }
+    #[cfg(not(unix))]
+    {
+        "uid:unknown".to_string()
+    }
 }
 
 /// 对外 HTTP 入口的主体名：token 的摘要。
@@ -345,6 +359,7 @@ impl InferServer {
     ///
     /// 不要求 `http.listen` 非空，也不开对外 HTTP 入口：嵌入宿主用它跑内部
     /// 委派与 `allow_self`。
+    #[cfg(unix)]
     pub async fn serve_uds(
         self,
         shutdown: impl Future<Output = ()> + Send + 'static,
@@ -414,6 +429,7 @@ impl InferServer {
             (None, None) => None,
         };
 
+        #[cfg(unix)]
         let uds_listener = if with_uds {
             Some(
                 bind_unix_with(
@@ -428,16 +444,34 @@ impl InferServer {
         } else {
             None
         };
+        #[cfg(not(unix))]
+        let uds_listener: Option<tokio::net::TcpListener> = None;
+        #[cfg(not(unix))]
+        let _ = (&socket, with_uds);
 
         // 两个入口共用同一个 shutdown：`Shared` 让多个等待方共用一次完成。
         let shutdown = shutdown.fuse().shared();
-        let uds = uds_listener.map(|listener| {
-            axum::serve(
-                listener,
-                uds.into_make_service_with_connect_info::<PeerUid>(),
-            )
-            .with_graceful_shutdown(shutdown.clone())
-        });
+        #[cfg(unix)]
+        let uds: Option<
+            std::pin::Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>>,
+        > = {
+            let uds_shutdown = shutdown.clone();
+            uds_listener.map(|listener| {
+                Box::pin(async move {
+                    axum::serve(
+                        listener,
+                        uds.into_make_service_with_connect_info::<PeerUid>(),
+                    )
+                    .with_graceful_shutdown(uds_shutdown)
+                    .await
+                })
+                    as std::pin::Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>>
+            })
+        };
+        #[cfg(not(unix))]
+        let uds: Option<
+            std::pin::Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>>,
+        > = None;
         let http = http.map(|(router, listener)| {
             axum::serve(listener, router.into_make_service())
                 .with_graceful_shutdown(shutdown.clone())

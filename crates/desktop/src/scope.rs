@@ -76,6 +76,8 @@ pub struct ScopeSnapshot {
     pub allow_delegate: bool,
     /// 默认沙箱名。
     pub default_sandbox: String,
+    /// 允许的沙箱名集合（None 不限制）。
+    pub sandbox_allow: Option<Vec<String>>,
 }
 
 /// 建对端会话作用域时用的策略与沙箱约束。
@@ -298,7 +300,7 @@ impl ScopeRegistry {
                 entry.tool_policy_map = tool_policy_map.clone();
                 entry.allow_delegate = allow_delegate;
                 entry.default_sandbox = default_sandbox.clone();
-                let _ = sandbox_allow;
+                entry.sandbox_allow = sandbox_allow.clone();
                 updated += 1;
             }
         }
@@ -458,6 +460,7 @@ fn snapshot(entry: &ScopeEntry) -> ScopeSnapshot {
         session_allowed: entry.session_allowed.clone(),
         allow_delegate: entry.allow_delegate,
         default_sandbox: entry.default_sandbox.clone(),
+        sandbox_allow: entry.sandbox_allow.clone(),
     }
 }
 
@@ -469,5 +472,107 @@ fn conversation_id_of(kind: &ScopeKind) -> &str {
         | ScopeKind::PeerSession {
             conversation_id, ..
         } => conversation_id,
+    }
+}
+
+/// 校验沙箱名在当前作用域白名单内。
+pub fn check_tenant_allowed(scope: &ScopeSnapshot, tenant: &str) -> Result<(), String> {
+    boxes::tenant::validate_tenant(tenant).map_err(|e| format!("非法沙箱名 `{tenant}`：{e}"))?;
+    if let Some(allow) = &scope.sandbox_allow {
+        if !allow.iter().any(|a| a == tenant) {
+            return Err(format!("越权：当前会话作用域不允许使用沙箱 `{tenant}`"));
+        }
+    }
+    Ok(())
+}
+
+/// 按作用域解析沙箱工具的目标沙箱：省略时用 `default_sandbox`，显式传时校验 `sandbox_allow`。
+pub fn resolve_sandbox_name(
+    input: &serde_json::Value,
+    scope: &ScopeSnapshot,
+) -> Result<String, String> {
+    let explicit = input
+        .get("sandbox")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let name = explicit.unwrap_or_else(|| {
+        let d = scope.default_sandbox.trim();
+        if d.is_empty() { "default" } else { d }
+    });
+    check_tenant_allowed(scope, name)?;
+    Ok(name.to_string())
+}
+
+#[cfg(test)]
+mod connector_scope_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn test_scope(allow: Option<Vec<String>>, default_sb: &str) -> ScopeSnapshot {
+        ScopeSnapshot {
+            scope_id: "sc_t".into(),
+            token: "tok".into(),
+            kind: ScopeKind::LocalConversation {
+                conversation_id: "c".into(),
+                epoch: 0,
+            },
+            conversation_id: "c".into(),
+            is_local_conversation: true,
+            card_admin: true,
+            tool_policy_map: BTreeMap::new(),
+            session_allowed: BTreeSet::new(),
+            allow_delegate: true,
+            default_sandbox: default_sb.into(),
+            sandbox_allow: allow,
+        }
+    }
+
+    #[test]
+    fn 沙箱白名单与默认沙箱按作用域生效() {
+        let s = test_scope(Some(vec!["peer-a".into()]), "peer-a");
+        assert_eq!(resolve_sandbox_name(&json!({}), &s).unwrap(), "peer-a");
+        assert!(resolve_sandbox_name(&json!({"sandbox":"default"}), &s).is_err());
+        assert!(resolve_sandbox_name(&json!({"sandbox":"../x"}), &s).is_err());
+        let free = test_scope(None, "default");
+        assert_eq!(resolve_sandbox_name(&json!({}), &free).unwrap(), "default");
+        assert_eq!(
+            resolve_sandbox_name(&json!({"sandbox":"build-2"}), &free).unwrap(),
+            "build-2"
+        );
+    }
+
+    #[test]
+    fn 更新对端策略会同步更新已有scope的sandbox_allow() {
+        let cfg = std::sync::Arc::new(std::sync::Mutex::new(crate::config::AppConfig::default()));
+        let reg = ScopeRegistry::new(cfg);
+        let mut pm = BTreeMap::new();
+        pm.insert("*".to_string(), crate::policy::PolicyValue::Allow);
+        let s0 = reg.create_peer_session(
+            "conv1",
+            "peer1",
+            "ctx1",
+            PeerScopePolicy {
+                tool_policy_map: pm.clone(),
+                sandbox_allow: Some(vec!["old-sb".into()]),
+                default_sandbox: "old-sb".into(),
+                allow_delegate: false,
+            },
+        );
+        let n = reg.update_peer_policy(
+            "peer1",
+            PeerScopePolicy {
+                tool_policy_map: pm,
+                sandbox_allow: Some(vec!["new-sb".into()]),
+                default_sandbox: "new-sb".into(),
+                allow_delegate: false,
+            },
+        );
+        assert!(n >= 1);
+        let fresh = reg.lookup_token(&s0.token).unwrap();
+        assert_eq!(
+            fresh.sandbox_allow.as_deref(),
+            Some(&["new-sb".to_string()][..])
+        );
     }
 }

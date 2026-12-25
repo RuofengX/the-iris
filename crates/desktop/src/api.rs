@@ -923,20 +923,11 @@ mod api_tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let backend = boxes::backend::cli::CliBackend::connect(
-            vec!["/bin/true".to_string()],
-            5,
-            boxes::backend::EngineChoice::Podman,
-        )
-        .await
-        .unwrap();
-        let backend: Arc<dyn boxes::backend::ContainerBackend> = Arc::new(backend);
         let config = boxes::config::Config {
-            workspace_root: dir.join("boxes-ws").display().to_string(),
+            local_root: Some(dir.join("local")),
             ..Default::default()
         };
-        let boxes_service =
-            Arc::new(boxes::service::Service::new(config, backend).unwrap());
+        let boxes_service = Arc::new(boxes::service::Service::new(config).unwrap());
         let state = HostState::new(
             dir.clone(),
             "http://127.0.0.1:9".to_string(),

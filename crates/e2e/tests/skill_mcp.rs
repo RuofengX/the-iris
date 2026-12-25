@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! 场景一：infer（进程内 mock 模型）经 UDS 上的真实 skill MCP 服务调用工具。
 //!
 //! 起真实 skill 读端点（`skill::daemon::serve_unix`，套接字在临时目录），再起

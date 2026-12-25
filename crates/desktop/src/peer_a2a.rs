@@ -95,14 +95,21 @@ impl PeerAccessGate {
                 session_allowed: Default::default(),
                 allow_delegate: false,
                 default_sandbox: "default".to_string(),
+                sandbox_allow: None,
             };
             return Some((context, discovery));
         }
         let tool_policy: BTreeMap<String, PolicyValue> = acl.tool_policy.clone();
-        let sandbox_allow = if acl.sandbox.trim().is_empty() {
-            None
+        let fallback_sb = format!("peer-{}", &peer_id[..peer_id.len().min(12)]);
+        let sb_name = if acl.sandbox.trim().is_empty() {
+            fallback_sb
         } else {
-            Some(vec![acl.sandbox.clone()])
+            acl.sandbox.clone()
+        };
+        let sb_name = if sb_name == "default" {
+            format!("peer-{}", &peer_id[..peer_id.len().min(12)])
+        } else {
+            sb_name
         };
         let record = self.state.conversations.find_or_create_peer(
             &peer_id,
@@ -111,36 +118,16 @@ impl PeerAccessGate {
             &format!("local:{}", context.card_id.as_deref().unwrap_or("iris")),
             &context.title,
         );
-        let scope = self.state.ensure_peer_scope(
-            &record.id,
-            &peer_id,
-            &context.context_id,
-            crate::scope::PeerScopePolicy {
-                tool_policy_map: tool_policy.clone(),
-                sandbox_allow: sandbox_allow.clone(),
-                default_sandbox: if acl.sandbox.trim().is_empty() {
-                    "default".to_string()
-                } else {
-                    acl.sandbox.clone()
-                },
-                allow_delegate: acl.allow_delegate,
-            },
-        );
-        // 主人刚修过的权限立即生效：把最新 ACL 同步到该对端所有已存在的作用域，
-        // 正在跑的远程会话下一次工具列举/调用马上按新权限执行。
-        self.state.apply_peer_policy(
-            &peer_id,
-            crate::scope::PeerScopePolicy {
-                tool_policy_map: tool_policy,
-                sandbox_allow,
-                default_sandbox: if acl.sandbox.trim().is_empty() {
-                    "default".to_string()
-                } else {
-                    acl.sandbox.clone()
-                },
-                allow_delegate: acl.allow_delegate,
-            },
-        );
+        let policy = crate::scope::PeerScopePolicy {
+            tool_policy_map: tool_policy.clone(),
+            sandbox_allow: Some(vec![sb_name.clone()]),
+            default_sandbox: sb_name.clone(),
+            allow_delegate: acl.allow_delegate,
+        };
+        let scope =
+            self.state
+                .ensure_peer_scope(&record.id, &peer_id, &context.context_id, policy.clone());
+        let _ = self.state.apply_peer_policy(&peer_id, policy);
         // 每次请求按最新 ACL 同步任务上限。
         if let Some(registry) = self.state.infer_registry.get() {
             registry.set_principal_task_limit(&acl.principal, acl.max_running_tasks as usize);

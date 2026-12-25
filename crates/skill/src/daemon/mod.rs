@@ -30,9 +30,36 @@ use axum::response::{IntoResponse, Response};
 use rmcp::ServerHandler;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
-use tokio::net::{TcpListener, UnixListener};
+use tokio::net::TcpListener;
+#[cfg(unix)]
+use tokio::net::UnixListener;
 
-pub use core::daemon::{DaemonError, SocketOptions, bind_unix, bind_unix_with};
+#[cfg(unix)]
+pub use core::daemon::{SocketOptions, bind_unix, bind_unix_with};
+
+#[cfg(unix)]
+pub use core::daemon::DaemonError;
+
+/// 非 Unix 平台的守护进程错误占位类型（非 Unix 不提供 UDS 守护进程）。
+#[cfg(not(unix))]
+mod non_unix_err {
+    /// 守护进程错误。
+    #[derive(Debug)]
+    pub struct DaemonError(pub std::io::Error);
+    impl From<std::io::Error> for DaemonError {
+        fn from(e: std::io::Error) -> Self {
+            Self(e)
+        }
+    }
+    impl std::fmt::Display for DaemonError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{}", self.0)
+        }
+    }
+    impl std::error::Error for DaemonError {}
+}
+#[cfg(not(unix))]
+pub use non_unix_err::DaemonError;
 
 pub mod mcp;
 
@@ -126,6 +153,7 @@ where
 }
 
 /// 在 Unix 监听套接字上提供 `/mcp` 的 Streamable HTTP MCP 服务。
+#[cfg(unix)]
 pub async fn serve_unix<H>(listener: UnixListener, handler: H) -> Result<(), DaemonError>
 where
     H: ServerHandler + Clone,
@@ -134,7 +162,7 @@ where
     axum::serve(listener, app).await.map_err(DaemonError::from)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;

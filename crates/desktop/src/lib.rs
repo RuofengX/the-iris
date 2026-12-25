@@ -8,6 +8,7 @@ pub mod card_tools;
 pub mod config;
 pub mod conversations;
 pub mod host;
+#[cfg(target_os = "linux")]
 pub mod landlock;
 pub mod local_tools;
 pub mod memory;

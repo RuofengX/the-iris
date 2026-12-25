@@ -561,7 +561,7 @@ async fn save_reply_files(
             counter += 1;
         }
         used.insert(candidate.clone());
-        let saved = dir.write_file(&candidate, &bytes)?;
+        let saved = dir.write_file(&candidate, &bytes).await?;
         file.saved_path = Some(saved.logical_path);
     }
     Ok(())
@@ -1873,6 +1873,26 @@ mod tests {
         handle.abort();
     }
 
+    struct DiskSandboxWriter {
+        root: std::path::PathBuf,
+    }
+    #[async_trait::async_trait]
+    impl crate::save_space::SandboxWriter for DiskSandboxWriter {
+        async fn write_sandbox_file(
+            &self,
+            name: &str,
+            rel: &std::path::Path,
+            bytes: &[u8],
+        ) -> Result<String, String> {
+            let dest = self.root.join(name).join(rel);
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            std::fs::write(&dest, bytes).map_err(|e| e.to_string())?;
+            Ok(dest.to_string_lossy().into_owned())
+        }
+    }
+
     #[tokio::test]
     async fn a2a_产物按统一路径空间保存到宿主与任意沙箱() {
         let base = std::env::temp_dir().join(format!(
@@ -1883,8 +1903,11 @@ mod tests {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0)
         ));
-        let space =
-            crate::save_space::SaveSpace::new(base.join("local"), base.join("boxes/workspaces"));
+        let space = crate::save_space::SaveSpace::new(base.join("local")).with_sandbox_writer(
+            std::sync::Arc::new(DiskSandboxWriter {
+                root: base.join("target-sim"),
+            }),
+        );
         let mut p1 = Part::raw(b"hello report".to_vec()).with_filename("report.txt");
         p1.media_type = Some("text/plain".to_string());
         // 恶意文件名携带目录穿越段：必须只取纯文件名落在目标目录内。
@@ -1913,15 +1936,15 @@ mod tests {
             "sandbox/team1/out/report.txt"
         );
         assert_eq!(
-            std::fs::read(base.join("boxes/workspaces/team1/out/report.txt")).unwrap(),
+            std::fs::read(base.join("target-sim/team1/out/report.txt")).unwrap(),
             b"hello report"
         );
         assert_eq!(
-            std::fs::read(base.join("boxes/workspaces/team1/out/escape.bin")).unwrap(),
+            std::fs::read(base.join("target-sim/team1/out/escape.bin")).unwrap(),
             b"payload"
         );
-        assert!(!base.join("boxes/workspaces/team1/escape.bin").exists());
-        assert!(!base.join("boxes/workspaces/escape.bin").exists());
+        assert!(!base.join("target-sim/team1/escape.bin").exists());
+        assert!(!base.join("target-sim/escape.bin").exists());
 
         // 存到宿主 local/a2a
         let reply2 = Reply {
@@ -1951,7 +1974,10 @@ mod tests {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0)
         ));
-        let no_local = crate::save_space::SaveSpace::new(base.join("local"), base.join("sb"))
+        let no_local = crate::save_space::SaveSpace::new(base.join("local"))
+            .with_sandbox_writer(std::sync::Arc::new(DiskSandboxWriter {
+                root: base.join("sb-target"),
+            }))
             .with_permissions(false, true);
         let reply_local = Reply {
             parts: vec![Part::raw(b"x".to_vec()).with_filename("a.txt")],
@@ -1968,7 +1994,11 @@ mod tests {
         );
 
         // file:// 协议拒绝下载（防借产物 URL 读宿主任意文件）
-        let sb_space = crate::save_space::SaveSpace::new(base.join("local"), base.join("sb"));
+        let sb_space = crate::save_space::SaveSpace::new(base.join("local")).with_sandbox_writer(
+            std::sync::Arc::new(DiskSandboxWriter {
+                root: base.join("sb-target"),
+            }),
+        );
         let reply_file_url = Reply {
             parts: vec![Part::url("file:///etc/passwd")],
             reasoning: String::new(),

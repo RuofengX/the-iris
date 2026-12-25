@@ -486,7 +486,7 @@ async fn run_delegate(
     // 本机主体由宿主 SaveSpace 权限开关控制，权限打开即可写宿主与任意沙箱。
     let save_space = deps.shared.save_space().map(|s| {
         if deps.owner.starts_with("peer:") {
-            let allow_sandbox = s.allow_sandbox;
+            let allow_sandbox = s.allow_sandbox();
             s.with_permissions(false, allow_sandbox)
         } else {
             s

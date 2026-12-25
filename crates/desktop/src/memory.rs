@@ -1,13 +1,13 @@
 //! 上下文归档：`<数据目录>/memory/` 下的话题 Markdown 与索引 `index.md`。
 //!
 //! 模型通过 `memory_write` / `memory_search` / `memory_read` 三个工具读写；
-//! 宿主也用它自动归档过长的活上下文。路径安全用 `core::safe_fs` 限定在
+//! 宿主也用它自动归档过长的活上下文。路径安全用 `core::dir_ops` 限定在
 //! 数据目录的 `memory/` 根下。
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use core::safe_fs;
+use core::dir_ops;
 
 /// 归档存储。
 #[derive(Debug, Clone)]
@@ -23,10 +23,10 @@ impl Memory {
         Self { dir }
     }
 
-    fn memory_root(&self) -> Result<std::os::fd::OwnedFd, safe_fs::SafeError> {
+    fn memory_root(&self) -> Result<core::dir_ops::DirHandle, dir_ops::DirError> {
         let memory = self.dir.join("memory");
-        std::fs::create_dir_all(&memory).map_err(safe_fs::SafeError::Io)?;
-        safe_fs::open_root(&memory)
+        std::fs::create_dir_all(&memory).map_err(dir_ops::DirError::Io)?;
+        dir_ops::open_root(&memory)
     }
 
     /// 话题名 → 文件名：只保留安全的字符，其余替换成 `-`。
@@ -54,7 +54,7 @@ impl Memory {
     pub fn write(&self, topic: &str, title: &str, content: &str) -> Result<String, String> {
         let root = self.memory_root().map_err(|error| error.to_string())?;
         let name = format!("{}.md", Self::file_name(topic));
-        let existing = safe_fs::open_file_read(&root, &name)
+        let existing = dir_ops::open_file_read(&root, &name)
             .ok()
             .and_then(|mut file| {
                 use std::io::Read;
@@ -71,7 +71,7 @@ impl Memory {
             }
             None => format!("# {title}\n\n{content}\n"),
         };
-        let mut file = safe_fs::open_file_write(&root, &name).map_err(|error| error.to_string())?;
+        let mut file = dir_ops::open_file_write(&root, &name).map_err(|error| error.to_string())?;
         use std::io::Write;
         file.write_all(body.as_bytes())
             .map_err(|error| error.to_string())?;
@@ -82,11 +82,11 @@ impl Memory {
     /// 更新 `index.md`：追加一行「- [标题](文件名)」。
     fn update_index(
         &self,
-        root: &std::os::fd::OwnedFd,
+        root: &core::dir_ops::DirHandle,
         file_name: &str,
         title: &str,
     ) -> Result<(), String> {
-        let existing = safe_fs::open_file_read(root, "index.md")
+        let existing = dir_ops::open_file_read(root, "index.md")
             .ok()
             .and_then(|mut file| {
                 use std::io::Read;
@@ -101,7 +101,7 @@ impl Memory {
             format!("{existing}- [{title}]({file_name})\n")
         };
         let mut file =
-            safe_fs::open_file_write(root, "index.md").map_err(|error| error.to_string())?;
+            dir_ops::open_file_write(root, "index.md").map_err(|error| error.to_string())?;
         use std::io::Write;
         file.write_all(next.as_bytes())
             .map_err(|error| error.to_string())?;
@@ -121,7 +121,7 @@ impl Memory {
         } else {
             format!("{}.md", Self::file_name(topic))
         };
-        let file = safe_fs::open_file_read(&root, &name).map_err(|error| error.to_string())?;
+        let file = dir_ops::open_file_read(&root, &name).map_err(|error| error.to_string())?;
         use std::io::Read;
         let mut text = String::new();
         let mut reader = std::io::BufReader::new(file);
@@ -140,10 +140,10 @@ impl Memory {
     /// 列全部话题文件（名字）。
     pub fn list(&self) -> Result<Vec<String>, String> {
         let root = self.memory_root().map_err(|error| error.to_string())?;
-        let entries = safe_fs::list_dir(&root).map_err(|error| error.to_string())?;
+        let entries = dir_ops::list_dir(&root).map_err(|error| error.to_string())?;
         Ok(entries
             .into_iter()
-            .filter(|entry| entry.kind == safe_fs::EntryKind::File && entry.name.ends_with(".md"))
+            .filter(|entry| entry.kind == dir_ops::EntryKind::File && entry.name.ends_with(".md"))
             .map(|entry| entry.name)
             .collect())
     }
@@ -155,16 +155,16 @@ impl Memory {
             return Ok(Vec::new());
         }
         let root = self.memory_root().map_err(|error| error.to_string())?;
-        let entries = safe_fs::list_dir(&root).map_err(|error| error.to_string())?;
+        let entries = dir_ops::list_dir(&root).map_err(|error| error.to_string())?;
         let mut hits = Vec::new();
         for entry in entries {
-            if entry.kind != safe_fs::EntryKind::File || !entry.name.ends_with(".md") {
+            if entry.kind != dir_ops::EntryKind::File || !entry.name.ends_with(".md") {
                 continue;
             }
             if entry.name == "index.md" {
                 continue;
             }
-            let Ok(file) = safe_fs::open_file_read(&root, &entry.name) else {
+            let Ok(file) = dir_ops::open_file_read(&root, &entry.name) else {
                 continue;
             };
             use std::io::Read;

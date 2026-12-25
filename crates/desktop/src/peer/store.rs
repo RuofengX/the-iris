@@ -5,7 +5,8 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -140,6 +141,7 @@ impl PeerStore {
         let conn = Connection::open(&db_path).map_err(io::Error::other)?;
         conn.execute_batch(PEERS_SCHEMA).map_err(io::Error::other)?;
         // 数据库文件收紧到 0600。
+        #[cfg(unix)]
         std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600))?;
         Ok(Self {
             inner: Arc::new(Inner {
@@ -607,8 +609,10 @@ pub fn is_loopback_addr(addr: &str) -> bool {
 /// 建私有目录（已存在不报错），Unix 上收紧到 0700。
 pub fn create_private_dir(dir: &Path) -> io::Result<()> {
     let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
     builder.recursive(true).mode(0o700);
     builder.create(dir)?;
+    #[cfg(unix)]
     let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
     Ok(())
 }
@@ -621,15 +625,18 @@ pub fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
     {
         use std::io::Write;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
     }
+    #[cfg(unix)]
     std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
     std::fs::rename(&tmp, path)?;
     Ok(())

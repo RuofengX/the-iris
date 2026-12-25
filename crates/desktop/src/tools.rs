@@ -39,7 +39,7 @@ pub fn builtin_specs() -> Vec<(&'static str, &'static str, Value)> {
         ),
         (
             "local_fs_write",
-            "写文本文件：默认写本机工作目录相对路径；也可传统一空间路径 local/<路径>（宿主工作目录）或 sandbox/<沙箱名>/<路径>（指定沙箱容器 /workspace）写到任意沙箱",
+            "写文本文件：默认写本机工作目录相对路径；也可传寻址路径 local/<路径>（宿主工作目录）或 sandbox/<沙箱名>/<路径>（写入指定沙箱默认工作目录）",
             json!({"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}),
         ),
         (
@@ -114,8 +114,8 @@ pub fn builtin_specs() -> Vec<(&'static str, &'static str, Value)> {
         ),
         (
             "sandbox_create",
-            "新建一个沙箱（给语义化的名字）；之后可在 shell / fs_* 的 sandbox 参数里传这个名字在该沙箱中执行",
-            json!({"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}),
+            "注册一个沙箱连接（只连接不创建容器）：name 为沙箱名，command 为进入该环境的命令行（如 `podman exec -i 容器名`、`ssh user@host`、本机 `bash`/`powershell`）。之后可在 shell / fs_* 的 sandbox 参数里传这个名字",
+            json!({"type": "object", "properties": {"name": {"type": "string"}, "command": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]}}, "required": ["name", "command"]}),
         ),
         (
             "sandbox_info",
@@ -124,7 +124,7 @@ pub fn builtin_specs() -> Vec<(&'static str, &'static str, Value)> {
         ),
         (
             "sandbox_delete",
-            "删除一个沙箱（default 不能删）",
+            "移除一个沙箱连接配置（default 不能删；只断开 Boxes 连接，不删除目标文件或容器）",
             json!({"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}),
         ),
         (
@@ -304,6 +304,7 @@ pub async fn call_local(
     name: &str,
     input: &Value,
     cancel: Option<core::Cancel>,
+    scope: &crate::scope::ScopeSnapshot,
 ) -> Result<String, String> {
     let args = input;
     match name {
@@ -339,12 +340,15 @@ pub async fn call_local(
             // 不带前缀保持原有本机工作目录相对路径语义。
             if path.trim_start().starts_with("local/") || path.trim_start().starts_with("sandbox/")
             {
-                let space = core::save_space::SaveSpace::new(
-                    state.workspace_root.clone(),
-                    state.dir.join("boxes/workspaces"),
-                );
+                let trimmed = path.trim_start();
+                if let Some(rest) = trimmed.strip_prefix("sandbox/") {
+                    let tenant = rest.split('/').next().unwrap_or("");
+                    crate::scope::check_tenant_allowed(scope, tenant)?;
+                }
+                let space = state.save_space();
                 space
-                    .write_file(path, content.as_bytes())
+                    .write_file(trimmed, content.as_bytes())
+                    .await
                     .map(|saved| format!("已写入 {}（{} 字节）", saved.logical_path, saved.size))
             } else {
                 state.local.fs_write(path, content)

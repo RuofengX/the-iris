@@ -53,11 +53,8 @@
               # 链接器。容器里没有 cc，cargo 会报 linker `cc` not found。
               pkgs.gcc
 
-              # 配置渲染器与测试（irisos/render-config.py、irisos/tests）。
+              # 常用脚本与 JSON 工具。
               pkgs.python3
-
-              # 构建/验收镜像时查 base digest 与解析 JSON（README §3.2）。
-              pkgs.skopeo
               pkgs.jq
 
               # rustc-wrapper，与 ~/.cargo/config.toml 一致。
@@ -102,16 +99,14 @@
         }
       );
 
-      # nix flake check 只跑不依赖网络的离线检查：python 单测、provision.sh 语法、
-      # render-config 校验与 rustfmt 排版检查。完整的仓库门禁是 scripts/verify.sh；
-      # 其中 cargo test / clippy 要联网取依赖 crate 与 target 缓存，nix 沙箱里跑
-      # 不了，所以这里用 VERIFY_SKIP_CARGO=1 复用同一份离线步骤。
+      # nix flake check 只跑不依赖网络的离线检查：脚本语法检查与 rustfmt 排版检查。
+      # 完整的仓库门禁是 scripts/verify.sh；其中 cargo test / clippy 要联网取依赖 crate
+      # 与 target 缓存，nix 沙箱里跑不了，所以这里用 VERIFY_SKIP_CARGO=1 复用离线步骤。
       checks = eachSystem (
         { pkgs, toolsPkgs }:
         {
           verify = pkgs.runCommand "the-iris-verify" {
             nativeBuildInputs = [
-              pkgs.python3
               toolsPkgs.rustfmt
             ];
           } ''

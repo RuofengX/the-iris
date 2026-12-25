@@ -101,8 +101,7 @@
 
 ## 下一步（历史计划，供对照）
 
-早期按完整服务实现、不切半成品的计划；多数项已落地，当前状态与部署说明见根
-`README.md` 与 [`irisos/README.md`](../../irisos/README.md)。
+早期按完整服务实现、不切半成品的计划；该阶段曾完成部署代码与验证（见 `docs/audit/current-version.md`）。当前 irisOS 已按决定改为仅保留 PRD 文档，见根 `README.md` 与 [`docs/prd/irisos.md`](../prd/irisos.md)。
 
 1. `core`：工具执行期取消、`ToolContext` scope、AgentCard→`DynamicTool`（自调用可选、默认关闭）、上下文存储改走 rig-memory/rig-sqlite；升级 rig 0.47。
 2. `infer`：A2A server + 单进程多智能体会话 + 流式/取消 + 鉴权；环境交给 boxes。

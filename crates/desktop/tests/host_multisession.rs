@@ -21,22 +21,10 @@ fn temp_dir(label: &str) -> std::path::PathBuf {
     dir
 }
 
-/// 测试用 boxes 服务：拿 `/bin/true` 当引擎命令（连接时只跑 `--version` 成功），
-/// 不连真实容器引擎。
+/// 测试用 boxes 服务：连接器模式无需容器引擎，直接建内存实例。
 async fn boxes_service() -> Arc<boxes::service::Service> {
-    let backend = boxes::backend::cli::CliBackend::connect(
-        vec!["/bin/true".to_string()],
-        5,
-        boxes::backend::EngineChoice::Podman,
-    )
-    .await
-    .expect("stub cli backend");
-    let backend: Arc<dyn boxes::backend::ContainerBackend> = Arc::new(backend);
-    let config = boxes::config::Config {
-        workspace_root: temp_dir("boxes-ws").display().to_string(),
-        ..Default::default()
-    };
-    Arc::new(boxes::service::Service::new(config, backend).expect("boxes service"))
+    let config = boxes::config::Config::default();
+    Arc::new(boxes::service::Service::new(config).expect("boxes service"))
 }
 
 async fn test_state(dir: &std::path::Path) -> Arc<HostState> {

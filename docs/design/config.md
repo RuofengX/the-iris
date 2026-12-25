@@ -1,6 +1,8 @@
-# 配置：crate 只读环境变量，irisOS 由 irisos.toml 渲染
+# 配置：crate 只读环境变量
 
-每个 crate 是一个独立进程，各自读配置；irisOS 用 systemd 把这些进程编排在一起。
+> 注：文中涉及 `irisos.toml` 与 `render-config.py` 渲染器的内容属于已暂缓实现的 irisOS 方案。按主人决定 irisOS 当前只保留 PRD 文档（[`docs/prd/irisos.md`](../prd/irisos.md)），对应渲染与部署代码已移除；本文其余各 crate 的环境变量契约仍然有效（其中 `boxes` 引擎相关变量将在 boxes 薄连接器改造落地时一并替换）。
+
+各 Rust crate 独立读自己的环境变量配置。
 
 ## 规则
 
@@ -68,8 +70,8 @@ infer 默认只提供本机 Unix 域套接字入口（`http://localhost` 卡片�
 | `IRIS_INFER__HTTP__LISTEN` | 对外 HTTP 监听地址（如 `127.0.0.1:8080`）；空 = 不开对外 HTTP 服务 | 空 |
 | `IRIS_INFER__HTTP__TOKEN_FILE` | Bearer token 文件路径（`~` 展开）；`LISTEN` 非空时必须可读且非空，否则启动报错 | 空 |
 | `IRIS_INFER__HTTP__PUBLIC_URL` | 写进卡片 `supportedInterfaces` 的外部地址；空则用 `http://<LISTEN>`，两者都空（只有本机 UDS）时用 `http://localhost` | 空 |
-| `IRIS_INFER__HTTP__BOXES__SOCKET` | boxes MCP 的 Unix 套接字路径；空时不注入 boxes 工具 | `/run/iris/sockets/boxes.sock` |
-| `IRIS_INFER__HTTP__BOXES__TENANT` | boxes 租户 id；空时不注入 boxes 工具 | `iris` |
+| `IRIS_INFER__HTTP__BOXES__SOCKET` | boxes MCP 的 Unix 套接字路径；空时不走 UDS | 空（默认不注入） |
+| `IRIS_INFER__HTTP__BOXES__TENANT` | boxes 沙箱名；需显式配置 `SOCKET` 或 `URL` 后非空才注入 | 空（默认不注入） |
 
 `agents` 里每个元素（就是 `InferAgent`，与 `/cards` 的载荷同一套字段）：`id`、
 `name`、`description`、`version`、`model`、`system_prompt`、`temperature`、
@@ -203,48 +205,26 @@ infer 默认只提供本机 Unix 域套接字入口（`http://localhost` 卡片�
 只含 ASCII 字母数字与 `-_.`、不能以 `-` 开头且不能重复，`path` 不能为空。每个端点
 都在 `/mcp` 上提供 Streamable HTTP MCP，套接字固定 `0660`。
 
-### boxes（`crates/boxes`）
+### boxes（`crates/boxes`，薄沙箱连接器）
 
-| 变量 | 含义 | 默认 |
+boxes 已改为宿主内嵌连接器库（不再提供 `boxes serve` UDS 守护进程与容器管理）。沙箱通过 `command` 进入目标环境执行，由桌面宿主挂载 `/boxes` 路由（Bearer 凭据由宿主内存注入）。
+
+| 环境变量 | 说明 | 默认值 |
 | --- | --- | --- |
-| `IRIS_BOXES__SOCKET_PATH` | 套接字路径（`~` 展开） | `~/.agents/boxes.sock` |
-| `IRIS_BOXES__SOCKET_DIR` | 非空时只替换套接字所在目录、保留原文件名 | 空 |
-| `IRIS_BOXES__ENGINE` | 容器引擎种类：`auto`（按引擎 `/version` 组件名探测，Podman 报 `Podman Engine`）、`podman`、`docker`；套接字模式下显式值与探测结果不一致时启动报错；命令行模式下 `auto` 按命令名推断（含 `podman` 即 podman，否则 docker） | `auto` |
-| `IRIS_BOXES__ENGINE_ENDPOINT` | 容器引擎套接字端点：`unix://...` 或绝对路径（Podman / Docker 套接字，irisOS 原生为 rootless podman）、`npipe://...`（Windows 命名管道）、`ssh://[user@]host[:port]`（远端 Docker 引擎，需 `ssh-engine` 特性）；不能含空白或控制字符，明文 `tcp://` 拒绝。与 `IRIS_BOXES__ENGINE_CLI` 二选一（都配报错；都不配回落到默认本地 podman 套接字） | 空（回落 `unix://$XDG_RUNTIME_DIR/podman/podman.sock`，否则 `unix:///run/user/<uid>/podman/podman.sock`） |
-| `IRIS_BOXES__ENGINE_CLI` | 容器引擎命令行（按 ASCII 空白切成程序与固定参数），例如 `podman`、`docker`、`wsl -d iris-app -u iris podman`；由 boxes 调它驱动容器与 exec。与 `IRIS_BOXES__ENGINE_ENDPOINT` 二选一；不能为空或含控制字符 | 空 |
-| `IRIS_BOXES__ENGINE_TIMEOUT_SECS` | bollard 请求（含连接）超时，秒；0 表示不限 | `0` |
-| `IRIS_BOXES__IMAGE` | 租户容器镜像（非空且不能含空白/控制字符）；crate 默认 `docker.io/library/debian:12-slim`，`iris-boxes.service` 默认 `quay.io/fedora/fedora-minimal:42` | `docker.io/library/debian:12-slim` |
-| `IRIS_BOXES__IMAGE_ARCHIVE` | 本地 docker-archive 镜像归档路径；镜像不在本地时先导入，不访问网络 | 空（`iris-boxes.service` 默认 `/usr/share/iris/boxes/sandbox-image.tar`） |
-| `IRIS_BOXES__ALLOW_IMAGE_PULL` | 本地缺镜像时是否自动拉取 | `false` |
-| `IRIS_BOXES__WORKSPACE_ROOT` | 租户工作目录根（必须是绝对路径，可用 `~` 开头；不能含冒号或 NUL） | `~/.agents/boxes/workspaces` |
-| `IRIS_BOXES__IDLE_TTL_SECS` / `__REAPER_INTERVAL_SECS` | 空闲容器回收与清理间隔（都必须大于 0） | `1800` / `60` |
-| `IRIS_BOXES__NETWORK_MODE` | 容器网络模式（不能为空、禁止 `host`，只允许字母/数字/`_`/`-`/`.`） | `none` |
-| `IRIS_BOXES__READ_ONLY_ROOT` / `__SELINUX_RELABEL` | 容器根文件系统只读 / 挂载工作目录时加 SELinux `:Z`（容器不设内存/CPU/pids 配额） | `true` / `true` |
-| `IRIS_BOXES__SHELL__DEFAULT_TIMEOUT_SECS` | 前台默认超时（秒，子表 `[shell]`，0 表示不限） | `0` |
-| `IRIS_BOXES__TENANTS` | 租户授权，JSON：`{"iris":{"uids":[1000,999]}}`（租户 id 规则见下） | `{}` |
-| `IRIS_BOXES__HTTP__LISTEN` | 对外 HTTP（回环 TCP）监听地址（如 `127.0.0.1:4723`）；空不开。供桌面端的沙盒面板直连 | 空 |
-| `IRIS_BOXES__HTTP__TENANT` | 对外 HTTP 端点的固定/主租户 id（与 `HTTP__TENANTS` 取并集）；开了 `HTTP__LISTEN` 时至少要有一个租户（`HTTP__TENANT` / `HTTP__TENANTS`）或 `HTTP__ALLOW_ALL_TENANTS=true` | 空 |
-| `IRIS_BOXES__HTTP__TENANTS` | 额外允许访问的租户 id 列表（JSON 数组，如 `["work","lab"]`） | `[]` |
-| `IRIS_BOXES__HTTP__ALLOW_ALL_TENANTS` | 允许访问任意合法租户（多沙箱管理用；仍由 Bearer 凭据全权保护）；上游转发模式不能开 | `false` |
-| `IRIS_BOXES__HTTP__TOKEN_FILE` | 对外 HTTP 端点 Bearer 凭据文件（0600/0400 普通文件）；开了 `HTTP__LISTEN` 时必须配置 | 空 |
-| `IRIS_BOXES__UPSTREAM__URL` | 上游 boxes MCP 端点（`http://.../tenants/<tenant>/mcp`）。配置后进入转发模式：不连容器引擎、不做启动对账与空闲回收，把 `tools/list` 与 `tools/call` 转给上游 boxes | 空 |
-| `IRIS_BOXES__UPSTREAM__TOKEN_FILE` | 上游端点 Bearer 凭据文件（0600/0400 普通文件）；配置 `UPSTREAM__URL` 时必须可读 | 空 |
-| `IRIS_BOXES__UPSTREAM__TENANT` | 上游端点上的租户 id；转发模式只服务这个租户（其他租户请求返回 403），与 `HTTP__TENANT` 同设时必须一致 | 空 |
+| `IRIS_BOXES__SANDBOXES` | 静态沙箱表 JSON：`{"<沙箱名>":{"command":"bash","cwd?":null,"copy?":{"upload":...,"download":...}}}`，沙箱条目只有 `command` 必填 | `{}`（另自动内置 `default` 本地沙箱） |
+| `IRIS_BOXES__LOCAL_ROOT` | 宿主工作目录根（`fs_push`/`fs_pull` 的 `local_path` 边界；桌面宿主自动设为 `<data>/workspace`） | 进程当前目录 |
+| `IRIS_BOXES__STATE_DIR` | `sandbox_create` 动态沙箱持久化目录（存 `sandboxes.json`；桌面宿主设为 `<data>/boxes`） | 空（仅内存） |
+| `IRIS_BOXES__PERSISTENT_SHELL` | 常驻元数据命令通道（默认 `on`；设为 `off` 或 `0` 关闭复用改走一次性子进程） | `true` |
+| `IRIS_BOXES__PEER_COMMAND_TEMPLATE` | 可选对端专属沙箱命令模板（支持 `{name}` 占位；未配且未显式注册时对端沙箱 fail-closed 报错） | 空 |
+| `IRIS_BOXES__DEFAULT_TIMEOUT_SECS` | `shell` 前台默认超时秒数（0 不限） | `0` |
 
-对外 HTTP 端点不走 `SO_PEERCRED`：每个请求都要求 `Authorization: Bearer <凭据>`；租户边界由“允许的租户列表（`HTTP__TENANT` + `HTTP__TENANTS`）或 `HTTP__ALLOW_ALL_TENANTS`”决定。UDS 端点仍按 `TENANTS` 的 uid 规则校验租户。
+旧容器引擎配置（`IRIS_BOXES__ENGINE*`、`IMAGE*`、`TENANTS`、`IDLE_TTL_SECS`、`REAPER_INTERVAL_SECS`、`NETWORK_MODE`、`WORKSPACE_ROOT` 等）与 `IRIS_BOXES__HTTP__*` 守护进程变量不再使用；设置时会输出迁移提示。沙箱名规则：非空、最长 64 字符，首字符 ASCII 字母或数字，其余仅字母数字、`_`、`-`。
 
-对外 HTTP 端点还提供沙箱管理接口（同一 Bearer 凭据）：`GET /sandboxes` 列沙箱（`{tenant, container, running}`）、`POST /sandboxes`（body `{"tenant":"name"}`，建工作目录与容器）、`DELETE /sandboxes/{tenant}`（停删容器并删工作目录）。桌面的沙盒面板用它管理多个沙箱；上游转发模式（`UPSTREAM__URL`）不提供这三个接口（返回 501）。
-
-Docker 引擎不支持的 Podman 专属参数（`userns_mode=keep-id`、挂载 SELinux `:Z`）在 `IRIS_BOXES__ENGINE=docker`（或探测到 Docker）时自动省掉；其余安全限制不变。
-
-`IRIS_BOXES__TENANTS` 的租户 id 按 `crates/boxes` 的规则校验：非空、最长 64 个字符（与
-`crates/boxes/src/tenant.rs` 的 `MAX_TENANT_LEN` 一致）、首字符是 ASCII 字母或数字、
-其余只允许 ASCII 字母、数字、`_` 和 `-`（拒绝 `.`、`/`、空白）。
-`uids` 非空时完全按列表校验；未列出或 `uids` 为空的租户只允许守护进程自身 uid。
-注意：boxes 自身的默认值是 `{}`，但 **省略 `[boxes.tenants]` 时
-`irisos/render-config.py` 会注入默认租户 `{<primary_user>:{"uids":[primary,infer]}}`**
-（方便 irisOS 上系统级 infer 开箱访问主用户租户）；要显式不给默认授权，写一个空
-的 `[boxes.tenants]` 表。
+宿主在回环 `/boxes` 路由上提供（Bearer 校验）：
+- `ALL /boxes/tenants/{name}/mcp`：该沙箱的 MCP 端点（10 个工具：`shell`、7 个 `fs_*`、`fs_push`/`fs_pull`），每个沙箱独立会话表；
+- `GET /boxes/sandboxes`：列出所有沙箱 profile；
+- `POST /boxes/sandboxes`：body `{"name":"...", "command":"..."}` 注册沙箱（缺 `command` 的旧格式 body 返回 400，旧 `tenant` 字段仅作为 `name` 别名）；
+- `DELETE /boxes/sandboxes/{name}`：删除 runtime profile（只断开连接，不删目标文件或容器；`default` 与静态 profile 拒绝删除）。
 
 ## irisOS 里怎么写
 

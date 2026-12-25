@@ -228,31 +228,7 @@ irish（break-glass 保留 bash）；自带沙箱镜像（`quay.io/fedora/fedora
 export 为 `/usr/share/iris/boxes/sandbox-image.tar`，`iris-boxes.service` 默认用
 `IRIS_BOXES__IMAGE_ARCHIVE` 指向它，运行时不拉取）。
 
-已有：上述均已在当前工作树（含 `irisos/vm-verify/` 云镜像纯 qemu 验证机、
-`irisos/bootc-verify/` bootc 真机验证工具链、`scripts/verify.sh` 一键门禁与 flake
-`checks.verify` 离线检查）；`python3 -m unittest discover -s irisos/tests`
-48 项通过（含 `test_vm_verify.py` 10 项与 `test_bootc_verify.py` 4 项）；本机纯 qemu VM 冒烟已跑通（provision 返回 0、
-四个服务 active、UDS/对外 HTTP A2A、卡片 CRUD + 重启持久、boxes 跨 UID 注入、irish
-`-c`/`-p` 到模型层；模型调用因占位符 key 在提供方鉴权处失败，非代码问题）；
-**bootc 真机镜像验证也已跑通**：宿主 rootful podman 构建 `irisos:dev` →
-`bootc-image-builder` 转 qcow2（`--type qcow2 --rootfs xfs`）→ 纯 qemu 起动 →
-`verify.sh` 得 `PASS=62 FAIL=0 INFO=5`（含 provision、四服务、UDS/对外 HTTP、卡片 CRUD
-与重启持久、`irish -c`、宿主侧 hostfwd 复验），并修了真机暴露的 `provision.sh` 用户管理器
-附加组陈旧问题（重起 `user@UID.service`），详见
-[`docs/audit/current-version.md`](../audit/current-version.md) 第六、七节。
-
-还差：
-
-- bootc 升级/回滚验证（需要镜像仓库；启动已验）。
-- TPM2 密封凭证；多用户；出厂镜像的自动化冒烟 CI 化（现有的 48 项单测、`verify.sh`、
-  flake check、`irisos/vm-verify` 与 `irisos/bootc-verify` 已入仓，可接 CI）。
-- 真实模型 key 下的端到端推理（占位 key 在提供方鉴权处失败）。
-- 下一 milestone（TODO）：视觉效果提升、`::` 本机智能体的用户态 systemd 运维技能、A2A 自签 TLS、防火墙配置，见 [`docs/plan/irisos-todo.md`](irisos-todo.md)。
-
-验收：`python3 -m unittest discover -s irisos/tests`（当前 48 项）+ `bash -n
-irisos/provision.sh` + `render-config.py --check` + `bash scripts/verify.sh` +
-`irisos/vm-verify` 与 `irisos/bootc-verify` 跑通 `provision.sh` 返回 0、四服务 active、
-A2A/对外 HTTP/卡片 CRUD/irish 全绿。
+状态更新（按主人最新决定）：**irisOS 暂缓实现，改为只保留 PRD 文档**，产品需求与未来重实现设想统一见 [`docs/prd/irisos.md`](../prd/irisos.md)。此前在本工作树实现过的 `irisos/` 构建/部署代码、`irisos/tests`、云镜像与 bootc 验证脚本以及 `irisos.example.toml` 已全部移除（历史验证结果与 `PASS=62 FAIL=0` 记录见 [`docs/audit/current-version.md`](../audit/current-version.md)，源码可从 git 历史找回）；`scripts/verify.sh` 与 `nix flake check` 已同步移除 irisOS 步骤，只保留 Rust 工作区的 test / clippy / fmt 与脚本语法检查。未来重新立项实现 irisOS 时，需按 `docs/prd/irisos.md` 重建部署代码、测试与真机验证链路。
 
 ## 四、直接构建这套终态需要什么
 

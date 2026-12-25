@@ -3,7 +3,10 @@
 //! 工具名就是模型看到的最终工具名（`local_shell`、`shell`、`memory_write`、
 //! `sandbox_create`、`settings_set`、`policy_create`、`skills_list`、`list_graphs`…）。
 //! 未列出的工具按 `"*"` 默认值处理。`off` 的工具不交给模型（不出现在
-//! `tools/list` 里）；旧配置里的 `deny` 读成 `off`。模型可以 `policy_create`
+//! `tools/list` 里）；旧配置里的 `deny` 读成 `off`。
+//!
+//! 沙箱工具（`shell`、`fs_*`、`sandbox_*`）默认放行是明确产品决策：连接器不做容器隔离，
+//! 默认 `allow` 让模型开箱即用，用户可在策略集里自行改为 `ask`/`off`。模型可以 `policy_create`
 //! 新建策略集，但不能把 `active` 改成它——应用与否由用户在工具弹窗里选。
 
 use std::collections::BTreeMap;

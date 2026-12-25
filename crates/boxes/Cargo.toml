@@ -4,22 +4,14 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
-[features]
-# SSH 引擎端点（`ssh://user@host`）用 bollard 的 ssh 特性（调本机 ssh + 对端
-# docker dial-stdio）；只有非 Windows 平台能建。
-default = ["ssh-engine"]
-ssh-engine = ["bollard/ssh"]
-
 [dependencies]
-async-trait = "0.1"
+async-trait.workspace = true
 axum.workspace = true
+shellexpand.workspace = true
 base64.workspace = true
-bollard.workspace = true
-clap.workspace = true
 core = { path = "../core" }
 futures.workspace = true
 hex.workspace = true
-rustix = { workspace = true, features = ["fs", "process"] }
 rmcp = { workspace = true, features = ["macros", "server", "transport-streamable-http-server"] }
 serde.workspace = true
 serde_json.workspace = true
@@ -27,9 +19,13 @@ schemars.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-# 镜像归档导入时把文件流喂给 bollard（ReaderStream 逐块读，不整份进内存）。
-tokio-util = { workspace = true, features = ["io"] }
+tokio-util = { workspace = true, features = ["io-util"] }
+shlex = "1"
+shell-escape = "0.1"
 
 [dev-dependencies]
 # 测试用原始 HTTP 请求验证状态码与请求体上限。
 reqwest.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

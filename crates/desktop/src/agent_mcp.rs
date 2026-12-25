@@ -73,13 +73,35 @@ impl HostHandler {
                     continue;
                 }
                 let (desc, schema) = if server_name == "boxes" {
-                    (
-                        format!(
-                            "{}（可用 sandbox 参数指定沙箱名，默认 default）",
-                            tool.description
-                        ),
-                        with_sandbox_param(tool.schema.clone()),
-                    )
+                    {
+                        let summaries = self.state.boxes_service.sandbox_prompt_summaries();
+                        let mut pairs: Vec<String> =
+                            summaries.iter().map(|(n, d)| format!("{n}={d}")).collect();
+                        if pairs.len() > 30 {
+                            let total = pairs.len();
+                            pairs.truncate(30);
+                            pairs.push(format!("等共 {total} 个（可用 sandbox_list 查询全部）"));
+                        }
+                        let param_desc = format!(
+                            "目标沙箱名（省略时用当前会话默认沙箱；各沙箱解释器：{}）",
+                            pairs.join("，")
+                        );
+                        let prefix = if tool.name == "shell" {
+                            "各沙箱命令解释器不同（Bash/POSIX sh、Fish 或 PowerShell），先看 sandbox 参数说明里目标沙箱的解释器类型并按其语法写 command。"
+                        } else {
+                            ""
+                        };
+                        let base_desc = tool.description.clone();
+                        let joined_desc = if prefix.is_empty() {
+                            format!("{base_desc}（可用 sandbox 参数指定沙箱名）")
+                        } else {
+                            format!("{prefix}{base_desc}（可用 sandbox 参数指定沙箱名）")
+                        };
+                        (
+                            joined_desc,
+                            with_sandbox_param(tool.schema.clone(), &param_desc),
+                        )
+                    }
                 } else {
                     (tool.description.clone(), tool.schema.clone())
                 };
@@ -103,7 +125,7 @@ fn make_tool(name: &str, description: &str, schema: Value) -> Tool {
 }
 
 /// 给沙箱工具 schema 注入宿主层的 `sandbox` 路由参数（转发给 boxes 前会剥掉）。
-fn with_sandbox_param(mut schema: Value) -> Value {
+fn with_sandbox_param(mut schema: Value, param_desc: &str) -> Value {
     if let Some(obj) = schema.as_object_mut() {
         let props = obj
             .entry("properties".to_string())
@@ -111,24 +133,11 @@ fn with_sandbox_param(mut schema: Value) -> Value {
         if let Some(p) = props.as_object_mut() {
             p.insert(
                 "sandbox".to_string(),
-                json!({"type": "string", "description": "目标沙箱名（默认 default）"}),
+                json!({"type": "string", "description": param_desc}),
             );
         }
     }
     schema
-}
-
-/// 解析沙箱路由目标并做租户名合法性校验，防路径穿越到非沙箱端点。
-fn sandbox_for_boxes(input: &Value) -> Result<String, String> {
-    let tenant = input
-        .get("sandbox")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("default");
-    boxes::tenant::validate_tenant(tenant)
-        .map_err(|error| format!("非法沙箱名 `{tenant}`：{error}"))?;
-    Ok(tenant.to_string())
 }
 
 /// 把上游工具定义装进状态（启动时或刷新时调用）。
@@ -492,6 +501,10 @@ async fn execute_tool(
     name: &str,
     input: &Value,
 ) -> Result<String, String> {
+    let scope = state
+        .scope_registry
+        .lookup_token(token)
+        .ok_or_else(|| "权限错误：scope token 无效".to_string())?;
     if name == "render_ui" {
         return call_render_ui(input);
     }
@@ -504,7 +517,7 @@ async fn execute_tool(
             .scope_registry
             .lookup_token(token)
             .and_then(|scope| state.conversations.cancel_token(&scope.conversation_id));
-        return call_local(state, name, input, cancel).await;
+        return call_local(state, name, input, cancel, &scope).await;
     }
     if name.starts_with("memory_") {
         return call_memory(state, name, input);
@@ -513,9 +526,9 @@ async fn execute_tool(
         return call_settings(state, name, input);
     }
     if name.starts_with("sandbox_") {
-        return call_sandbox(state, name, input).await;
+        return call_sandbox(state, name, input, &scope).await;
     }
-    call_upstream(state, name, input).await
+    call_upstream(state, name, input, &scope).await
 }
 
 /// `render_ui`：校验 AI 自写卡片 HTML 并原样打包成结构化 JSON 供前端沙箱渲染。
@@ -540,7 +553,15 @@ fn call_render_ui(input: &Value) -> Result<String, String> {
 }
 
 /// 沙箱管理：`sandbox_list` / `sandbox_create` / `sandbox_info` / `sandbox_delete`。
-async fn call_sandbox(state: &Arc<HostState>, name: &str, input: &Value) -> Result<String, String> {
+async fn call_sandbox(
+    state: &Arc<HostState>,
+    name: &str,
+    input: &Value,
+    scope: &ScopeSnapshot,
+) -> Result<String, String> {
+    if !scope.is_local_conversation {
+        return Err("沙箱管理工具只允许本机会话使用".to_string());
+    }
     match name {
         "sandbox_list" => {
             let list = state.boxes_service.list_sandboxes().await?;
@@ -555,7 +576,23 @@ async fn call_sandbox(state: &Arc<HostState>, name: &str, input: &Value) -> Resu
             if sandbox.is_empty() {
                 return Err("name 不能为空（请给沙箱起一个语义化的名字）".to_string());
             }
-            let info = state.boxes_service.create_sandbox(sandbox).await?;
+            let command_val = input.get("command").ok_or("sandbox_create 需要 command（进入目标环境的连接命令行，如 podman exec -i 容器名、ssh user@host 或本机 bash/powershell）")?;
+            let command = match command_val {
+                Value::String(s) => boxes::config::CommandSpec::from(s.clone()),
+                Value::Array(arr) => {
+                    let v: Vec<String> = arr
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect();
+                    if v.len() != arr.len() {
+                        return Err("command 数组必须全是字符串".to_string());
+                    }
+                    boxes::config::CommandSpec::from(v)
+                }
+                _ => return Err("command 必须是字符串或字符串数组".to_string()),
+            };
+            let info = state.boxes_service.create_sandbox(sandbox, command).await?;
             Ok(serde_json::to_string(&info).unwrap_or_default())
         }
         "sandbox_info" => {
@@ -564,8 +601,7 @@ async fn call_sandbox(state: &Arc<HostState>, name: &str, input: &Value) -> Resu
                 .and_then(Value::as_str)
                 .unwrap_or("default");
             let list = state.boxes_service.list_sandboxes().await?;
-            let found = list.into_iter().find(|item| item.tenant == sandbox);
-            match found {
+            match list.into_iter().find(|item| item.name == sandbox) {
                 Some(info) => Ok(serde_json::to_string(&info).unwrap_or_default()),
                 None => Err(format!("沙箱不存在：{sandbox}")),
             }
@@ -591,6 +627,7 @@ async fn call_upstream(
     state: &Arc<HostState>,
     name: &str,
     input: &Value,
+    scope: &ScopeSnapshot,
 ) -> Result<String, String> {
     let tool = state
         .upstream_defs
@@ -607,7 +644,7 @@ async fn call_upstream(
     // 沙箱工具先解析目标租户并剥掉宿主层路由参数 `sandbox`，避免上游 schema 报未知字段。
     let mut call_args = input.clone();
     let config = if tool.server == "boxes" {
-        let tenant = sandbox_for_boxes(input)?;
+        let tenant = crate::scope::resolve_sandbox_name(input, scope)?;
         if let Some(map) = call_args.as_object_mut() {
             map.remove("sandbox");
         }
@@ -666,24 +703,19 @@ pub fn upstream_mcp_config_for(
 
 #[cfg(test)]
 mod tests {
-    use super::{sandbox_for_boxes, with_sandbox_param};
+    use super::with_sandbox_param;
     use serde_json::json;
 
     #[test]
-    fn sandbox_param_validates_and_injects() {
-        assert_eq!(sandbox_for_boxes(&json!({})).unwrap(), "default");
-        assert_eq!(
-            sandbox_for_boxes(&json!({"sandbox": "build-2"})).unwrap(),
-            "build-2"
-        );
-        for bad in ["../evil", "a/b", "a b", "..", &"x".repeat(65)] {
-            assert!(sandbox_for_boxes(&json!({"sandbox": bad})).is_err());
-        }
+    fn sandbox_param_injects_schema() {
         let schema = with_sandbox_param(
             json!({"type": "object", "properties": {"path": {}}, "required": ["path"]}),
+            "测试沙箱说明",
         );
         assert!(
-            schema["properties"]["sandbox"].is_object() && schema["required"] == json!(["path"])
+            schema["properties"]["sandbox"].is_object()
+                && schema["required"] == json!(["path"])
+                && schema["properties"]["sandbox"]["description"] == "测试沙箱说明"
         );
     }
 }

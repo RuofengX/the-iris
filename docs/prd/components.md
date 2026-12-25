@@ -6,7 +6,7 @@
 
 ## 1. 组件分层与组合关系
 
-- `core`（`crates/core`）：公共底座，提供 `Inference` 推理循环、`Context`/`SessionStore`、MCP 客户端 `McpConfig`/`McpServer`、A2A 客户端与折叠器、协议常量、`safe_fs`、`Cancel`（即 `tokio_util::sync::CancellationToken` 的别名）。各功能组件编译期只依赖 `core`，互不直接依赖。
+- `core`（`crates/core`）：公共底座，提供 `Inference` 推理循环、`Context`/`SessionStore`、MCP 客户端 `McpConfig`/`McpServer`、A2A 客户端与折叠器、协议常量、`dir_ops`、`Cancel`（即 `tokio_util::sync::CancellationToken` 的别名）。各功能组件编译期只依赖 `core`，互不直接依赖。
 - `infer`（`crates/infer`）：A2A 推理服务与模型密钥边界。独占 provider 密钥，持有推理上下文；不内置 shell/文件等业务工具（业务工具走 MCP）；提供原生 A2A 编排工具 `delegate` 与 `agent_list`（由 `allow_delegate` 控制）。
 - `khala`（`crates/khala`）：图推理框架。不持有模型密钥，通过 A2A 客户端把节点推理交给 `infer`。
 - `skill`（`crates/skill`）：`SKILL.md` 技能库索引与 MCP 服务。

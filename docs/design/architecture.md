@@ -10,12 +10,12 @@
 
 | 组件 | 位置 | 职责 | 形态 |
 | --- | --- | --- | --- |
-| `core` | `crates/core` | 公用抽象：`Context`、`Inference` 推理循环、`SessionStore`、HTTP MCP 客户端与工具适配、A2A 卡片工具与调用助手、模型构造、安全文件（`safe_fs`）、守护进程脚手架 | 库 |
+| `core` | `crates/core` | 公用抽象：`Context`、`Inference` 推理循环、`SessionStore`、HTTP MCP 客户端与工具适配、A2A 卡片工具与调用助手、模型构造、安全文件（`dir_ops`）、守护进程脚手架 | 库 |
 | `infer` | `crates/infer` | A2A 推理服务：单进程多智能体，每张卡片挂 JSON-RPC 与 HTTP+JSON/REST 两个绑定，卡片注册表落 `cards_db`（含卡片自带 `mcp`），会话落 `infer.db`，独占 provider 密钥 | 进程 `infer serve` |
 | `irish` | `crates/irish` | 人机对话：以 `brush-core` 为内核的交互 shell，普通命令本地执行，AI 聊天走 A2A 调 `infer` | 进程（登录 shell） |
 | `khala` | `crates/khala` | 图推理框架：SQLite 三库（图/经验/方法），秘密图 id，读/写/节点三套 MCP 端点，节点推理经 A2A 交 `infer` | 进程 `khala serve` |
 | `skill` | `crates/skill` | 技能库 MCP 服务端：多根聚合 `SKILL.md`、SQLite 索引、读/写/dangerous 三端点 | 进程 `skill serve` |
-| `boxes` | `crates/boxes` | 多后端沙盒 MCP 服务（原 agentbox）：Podman（irisOS 原生）/ Docker / SSH 引擎与上游 boxes MCP 转发，每租户一容器 + 宿主持久工作目录，`shell` 与 `fs_*` 工具 | 进程 `boxes serve` |
+| `boxes` | `crates/boxes` | 薄沙箱连接器库：按 `command`（本地 bash/PowerShell、SSH、podman/docker exec、WSL、Cua 等）映射 `shell`、7 个 `fs_*` 与 `fs_push`/`fs_pull`，不管理容器 | 宿主内嵌库（挂在回环 `/boxes`） |
 | `e2e` | `crates/e2e` | 跨服务端到端测试：起真实 UDS/TCP 服务，推理模型用 rig 的 `MockCompletionModel` 脚本；不进入运行镜像 | 测试 crate |
 | irisOS | `irisos/` | Fedora bootc 45 镜像、四个 systemd 单元、sysusers/tmpfiles、`provision.sh` 与 `render-config.py`、纯 qemu 验证机 `vm-verify/`（云镜像）与 `bootc-verify/`（真 bootc 镜像） | 部署 |
 
@@ -93,7 +93,7 @@ flowchart TB
     end
 
     subgraph usess["用户会话 systemd --user：User=iris，已 enable-linger"]
-        boxes["iris-boxes.service：boxes serve"]
+        boxes["boxes：薄沙箱连接器（宿主内嵌）"]
         skill["iris-skill.service：skill serve"]
         khala["iris-khala.service：khala serve"]
         podman["podman.socket（rootless）"]
@@ -310,17 +310,15 @@ flowchart TD
 | [`docs/design/config.md`](config.md) | 配置契约：环境变量命名规则、各进程变量表、systemd 写法、渲染器校验 |
 | [`docs/guide/khala.md`](../guide/khala.md) | khala 用户指南：配置、MCP 端点与工具、节点 A2A、存储恢复、示例 |
 | [`docs/guide/irish.md`](../guide/irish.md) | irish 用户指南：命令行参数、输入路由、AI 对话、`::` 本机 shell MCP、登录 shell 集成 |
-| [`docs/guide/irisos.md`](../guide/irisos.md) | irisOS 部署指南 |
+| [`docs/prd/irisos.md`](../prd/irisos.md) | irisOS 产品需求文档（暂缓实现，仅 PRD，含未来重新立项设想） |
 | [`docs/plan/final-state.md`](../plan/final-state.md) | 终态目标、不变量、各子系统的「已有 / 还差什么 / 验收方式」 |
 | [`docs/plan/khala.md`](../plan/khala.md) | 多图守护进程与 MCP 接口计划（早期草案） |
 | [`docs/audit/current-version.md`](../audit/current-version.md) | 当前版本审计与修复记录 |
 | [`docs/audit/tui-interleave.md`](../audit/tui-interleave.md) | TUI 输出穿插审计 |
 | [`docs/design/khala-concepts.md`](khala-concepts.md) | 从同名 khala 项目合并的概念（共享经验库） |
 | [`docs/research/overview.md`](../research/overview.md) | 决策记录总览，含 2026-12-15 的关键决定 |
-| [`irisos/README.md`](../../irisos/README.md) | 镜像打包、首次启动 provisioning、跨 UID 通道、密钥注入与轮换、验收清单 |
 | [`crates/boxes/README.md`](../../crates/boxes/README.md) | boxes 的配置与接口 |
 | [`crates/skill/README.md`](../../crates/skill/README.md) | skill 的配置与接口 |
 | [`crates/e2e/README.md`](../../crates/e2e/README.md) | 跨服务端到端测试场景与夹具 |
-| [`.agents/skills/irisos-build/SKILL.md`](../../.agents/skills/irisos-build/SKILL.md) | 用 `irisos.toml` 构建 irisOS 镜像的 skill |
 | [`design/README.md`](../../design/README.md) | 桌面端设计工作区：OpenPencil 设计稿与渲染脚本 |
 | [`.agents/skills/open-pencil/SKILL.md`](../../.agents/skills/open-pencil/SKILL.md) | OpenPencil 设计工具技能（CLI、MCP 与设计 JSX） |

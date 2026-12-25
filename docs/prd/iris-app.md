@@ -126,7 +126,7 @@
 | --- | --- | --- | --- |
 | 沙箱层 | `boxes`（租户 MCP `/boxes/tenants/<sandbox>/mcp`） | `shell`、`fs_read`、`fs_write`、`fs_list`、`fs_stat`、`fs_mkdir`、`fs_remove`、`fs_edit` | 沙箱内 `/workspace`；宿主为 `boxes` 工具注入可选 `sandbox` 参数（本机会话默认 `default`）；转发前剥掉该参数并按作用域路由校验 |
 | 沙箱管理 | 宿主内置（进程内 `boxes::service::Service`） | `sandbox_list`、`sandbox_create`、`sandbox_info`、`sandbox_delete` | `sandbox_create(name)`：创建沙箱与工作目录；`sandbox_delete(name)` 删除非 `default` 沙箱；**不对对端会话开放** |
-| 本机层 | 宿主内置（`local_tools` / `core::safe_fs`） | `local_shell`、`local_fs_read`、`local_fs_write`、`local_fs_edit`、`local_fs_list`、`local_fs_stat`、`local_fs_mkdir`、`local_fs_remove` | `local_shell` 受 Landlock 写与读双重白名单限制（见 6.4）；`local_fs_*` 限在本机工作目录根内；**默认只对本地会话作用域开放** |
+| 本机层 | 宿主内置（`local_tools` / `core::dir_ops`） | `local_shell`、`local_fs_read`、`local_fs_write`、`local_fs_edit`、`local_fs_list`、`local_fs_stat`、`local_fs_mkdir`、`local_fs_remove` | `local_shell` 受 Landlock 写与读双重白名单限制（见 6.4）；`local_fs_*` 限在本机工作目录根内；**默认只对本地会话作用域开放** |
 | 记忆层 | 宿主内置 | `memory_write`、`memory_search`、`memory_read` | 见第五节（写本机 `memory/`；对端会话默认不开放） |
 | 技能层 | `skill`（`/skill/mcp`，`Dangerous` 面） | `skills_list`、`skill_load`、`skill_read`、`skill_validate`、`skill_create`、`skill_write`、`skill_write_file`、`skill_delete` | 默认四根 `writable=false`，所以 4 个写/删工具虽在面内但会因只读根拒绝；写/删在 `standard`/`strict` 默认 `ask` |
 | 图谱层 | `khala`（`/khala/mcp` 读 15 个、`/khala/write/mcp` 写 **26** 个） | 读 15 + 写 26（`list_graphs`、`create_graph`、`add_node`、`run_graph` 等） | 与 `docs/prd/khala.md` 工具表一致；写 26 在 `standard`/`strict` 默认 `ask`；节点作用域不自动挂这些面 |
@@ -252,7 +252,7 @@
 数据目录里的 `config.json`、`conversations/`、`peer/`（身份种子、TLS 私钥、`peers.db`、token 文件）、`infer/provider.key`、`memory/` 只允许宿主进程改写。
 
 `local_shell` 与 `local_fs_*` 的边界目标：
-- `local_fs_*` 继续按 `core::safe_fs` 限定在 `workspace/` 根下（拒绝 `..` 与 symlink 逃逸），碰不到上述目录。
+- `local_fs_*` 继续按 `core::dir_ops` 限定在 `workspace/` 根下（拒绝 `..` 与 symlink 逃逸），碰不到上述目录；`sandbox/<沙箱名>/` 前缀经 `SaveSpace` 委托给 boxes 连接器写入目标沙箱。
 - `local_shell` 用 Linux Landlock 沙箱：**Landlock 是白名单机制，不支持黑名单**，因此目标规则从当前的「`/` 全可读 + 工作区可写」改为「只给明确列出的系统只读目录（如 `/usr`、`/lib`、`/lib64`、`/bin`、`/etc` 的非敏感配置、`/proc`/`/dev` 必要项）授读权限，数据目录中只授 `workspace/`（以及允许访问的沙箱工作目录）可读写，**不授** `<数据目录>/peer/`、`<数据目录>/infer/`、`<数据目录>/conversations/`、`<数据目录>/browser-profiles/`（含登录 Cookies）、`<数据目录>/browser/`（密码库）等敏感目录的任何读写权限」。可写根仍只有工作区与 `/tmp`。
 - 这样模型即使被提示词注入诱导执行 `cat ~/.local/share/iris-app/peer/identity.seed` 或 `cat .../provider.key` 也会被内核拒绝，而不是只靠同用户 POSIX 权限位（同 uid 挡不住同 uid 的 `cat`）。
 - 内核不支持所需 Landlock ABI 时 `local_shell` 直接不可用并给出明确提示，不静默降级。
