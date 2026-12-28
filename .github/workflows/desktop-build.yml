@@ -108,7 +108,8 @@ jobs:
   release:
     name: 创建 GitHub Release 并上传安装包
     needs: tauri
-    if: ${{ !cancelled() }}
+    # 只有推标签才发 Release；手动 workflow_dispatch 跑 master 时只构建产物，不建同名 Release。
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/') }}
     runs-on: ubuntu-latest
     steps:
       - name: 下载构建产物
