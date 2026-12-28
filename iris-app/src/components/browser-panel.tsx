@@ -20,6 +20,7 @@ import {
   LockIcon,
   MonitorIcon,
   PlusIcon,
+  WindowMaxIcon,
   XIcon,
 } from "@/components/icons"
 import { Button } from "@/components/ui/button"
@@ -40,6 +41,7 @@ import {
   browserActivateTab,
   browserCloseTab,
   browserControl,
+  browserSetViewport,
   browserFocus,
   browserInput,
   browserNavigate,
@@ -56,6 +58,10 @@ import type { BrowserInstance, BrowserTab } from "@/lib/types"
 
 export type BrowserPanelProps = {
   conversationId: string | null
+  /** 窗口唯一标识（如 main 或 `${agent_ref}!${context_id}`）：每个会话窗口记住并优先使用自己的浏览器实例。 */
+  ownerKey?: string
+  /** 外部要求优先展示的实例（如模型刚 browser_open 的实例）；变化时自动切到它。 */
+  preferredInstanceId?: string | null
   onToast: (text: string) => void
   onClose: () => void
 }
@@ -68,13 +74,20 @@ const MOUSE_BUTTONS: Record<number, "left" | "right" | "middle"> = {
   2: "right",
 }
 
-export function BrowserPanel({ conversationId, onToast, onClose }: BrowserPanelProps) {
+export function BrowserPanel({ conversationId, ownerKey, preferredInstanceId, onToast, onClose }: BrowserPanelProps) {
+  const bindingKey = `iris-browser-instance:${ownerKey || conversationId || "main"}`
+  const autoCreatingRef = useRef(false)
   const [instances, setInstances] = useState<BrowserInstance[]>([])
   const [instanceId, setInstanceId] = useState<string | null>(null)
   const [instance, setInstance] = useState<BrowserInstance | null>(null)
   const [address, setAddress] = useState("")
   const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  // 默认适应窗口（真实视口跟随面板尺寸、页面响应式排版）；开启后视口保持 16:9。
+  const [keepAspectRatio, setKeepAspectRatio] = useState(false)
+  const stageRef = useRef<HTMLDivElement | null>(null)
+  const [viewportBox, setViewportBox] = useState<{ width: number; height: number } | null>(null)
+  const lastSentViewportRef = useRef<{ key: string; width: number; height: number } | null>(null)
 
   // 画面与输入相关引用。
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
@@ -97,15 +110,73 @@ export function BrowserPanel({ conversationId, onToast, onClose }: BrowserPanelP
   const inputStateRef = useRef(inputState)
   inputStateRef.current = inputState
 
+  // 记录本窗口当前选中的实例（用户手动切换时更新绑定，重开窗口找回同一实例）。
+  const instanceIdRef = useRef<string | null>(null)
+  instanceIdRef.current = instanceId
+  const rememberInstance = useCallback((id: string | null) => {
+    setInstanceId(id)
+    try {
+      if (id) window.localStorage.setItem(bindingKey, id)
+    } catch {}
+  }, [bindingKey])
+
+  useEffect(() => {
+    if (preferredInstanceId) {
+      rememberInstance(preferredInstanceId)
+    }
+  }, [preferredInstanceId, rememberInstance])
+
   // ---- 实例列表（1.5 秒轮询）--------------------------------------------------
+  // 每个会话窗口只选自己绑定的浏览器实例；尚未绑定时自动为本窗口新建专属实例（不与其他窗口抢第一个）。
   const loadInstances = useCallback(async () => {
     const list = await getBrowserInstances()
     setInstances(list)
-    setInstanceId((prev) => {
-      if (prev && list.some((i) => i.instance_id === prev)) return prev
-      return list[0]?.instance_id ?? null
-    })
-  }, [])
+    const prev = instanceIdRef.current
+    if (prev && list.some((i) => i.instance_id === prev)) return
+    let remembered: string | null = null
+    try {
+      remembered = window.localStorage.getItem(bindingKey)
+    } catch {}
+    if (remembered && list.some((i) => i.instance_id === remembered)) {
+      rememberInstance(remembered)
+      return
+    }
+    // 优先复用未被其它窗口绑定的现有实例，避免每次重开都多建闲置空白实例。
+    const claimed = new Set<string>()
+    try {
+      for (let i = 0; i < window.localStorage.length; i++) {
+        const k = window.localStorage.key(i)
+        if (k?.startsWith("iris-browser-instance:")) {
+          const v = window.localStorage.getItem(k)
+          if (v) claimed.add(v)
+        }
+      }
+    } catch {}
+    const unclaimed = list.filter((i) => !claimed.has(i.instance_id))
+    if (unclaimed.length > 0) {
+      rememberInstance(unclaimed[0].instance_id)
+      return
+    }
+    if (autoCreatingRef.current) return
+    autoCreatingRef.current = true
+    try {
+      const created = await openBrowser({
+        ...(conversationId ? { conversation_id: conversationId } : {}),
+        url: "about:blank",
+      })
+      if (created?.instance_id) {
+        rememberInstance(created.instance_id)
+        setInstances((cur) => [created!, ...cur.filter((i) => i.instance_id !== created.instance_id)])
+      } else {
+        // 兜底：只在没有任何其它实例可用时退回第一个
+        setInstanceId((cur) => cur ?? list[0]?.instance_id ?? null)
+      }
+    } catch {
+      setInstanceId((cur) => cur ?? list[0]?.instance_id ?? null)
+    } finally {
+      autoCreatingRef.current = false
+    }
+  }, [bindingKey, conversationId, rememberInstance])
 
   useEffect(() => {
     void loadInstances()
@@ -118,12 +189,12 @@ export function BrowserPanel({ conversationId, onToast, onClose }: BrowserPanelP
     const detail = await getBrowserInstance(id)
     if (!detail) return
     setInstance(detail)
-    setInstanceId(id)
+    rememberInstance(id)
     const tab = detail.tabs?.find((t) => t.active) ?? detail.tabs?.[0]
     if (tab && !addressFocusedRef.current) {
       setAddress(tab.url)
     }
-  }, [])
+  }, [rememberInstance])
 
   // 列表里拿到的快照先用上，避免切实例时画面空窗；轮询按 instanceId 稳定跑。
   const instancesRef = useRef<BrowserInstance[]>([])
@@ -196,6 +267,56 @@ export function BrowserPanel({ conversationId, onToast, onClose }: BrowserPanelP
       }
     }
   }, [instanceId, activeTab?.tab_id])
+
+  // 面板尺寸或模式变化时：计算目标视口尺寸，去抖后通过 CDP 改真实浏览器视口，
+  // 让网页重新响应式排版；canvas 严格按目标比例显示，绝不暴力拉伸。
+  useEffect(() => {
+    const stage = stageRef.current
+    if (!stage || !instanceId) return
+    const tabKey = `${instanceId}:${activeTab?.tab_id ?? "default"}`
+    let timer: number | null = null
+    const apply = () => {
+      const rect = stage.getBoundingClientRect()
+      const availW = Math.floor(rect.width)
+      const availH = Math.floor(rect.height)
+      if (availW < 40 || availH < 40) return
+      let targetW = availW
+      let targetH = availH
+      if (keepAspectRatio) {
+        if (availW / availH > 16 / 9) {
+          targetH = availH
+          targetW = Math.round((availH * 16) / 9)
+        } else {
+          targetW = availW
+          targetH = Math.round((availW * 9) / 16)
+        }
+      }
+      setViewportBox((prev) =>
+        prev && Math.abs(prev.width - targetW) <= 1 && Math.abs(prev.height - targetH) <= 1
+          ? prev
+          : { width: targetW, height: targetH }
+      )
+      if (timer !== null) window.clearTimeout(timer)
+      timer = window.setTimeout(() => {
+        const last = lastSentViewportRef.current
+        if (last && last.key === tabKey && Math.abs(last.width - targetW) <= 2 && Math.abs(last.height - targetH) <= 2) {
+          return
+        }
+        lastSentViewportRef.current = { key: tabKey, width: targetW, height: targetH }
+        void browserSetViewport(instanceId, targetW, targetH).catch(() => {
+          // 失败不阻断画面：下次尺寸变化或重进面板会重试。
+          lastSentViewportRef.current = null
+        })
+      }, 180)
+    }
+    apply()
+    const observer = new ResizeObserver(() => apply())
+    observer.observe(stage)
+    return () => {
+      observer.disconnect()
+      if (timer !== null) window.clearTimeout(timer)
+    }
+  }, [instanceId, activeTab?.tab_id, keepAspectRatio])
 
   const drawFrame = useCallback(
     async (bytes: Uint8Array, mime: string) => {
@@ -334,32 +455,37 @@ export function BrowserPanel({ conversationId, onToast, onClose }: BrowserPanelP
     return { x: Math.max(0, x), y: Math.max(0, y) }
   }, [])
 
+  const handleUnlock = useCallback(async () => {
+    if (inputStateRef.current === "unlocked") return
+    if (!instanceId || busy === "unlock") return
+    setBusy("unlock")
+    setError(null)
+    try {
+      await browserControl(instanceId, "unlock")
+      inputStateRef.current = "unlocked"
+      setInstance((prev) =>
+        prev ? { ...prev, input_state: "unlocked" } : prev
+      )
+      // 解锁后把焦点交给隐藏输入框（事件冒泡到画面容器），键盘与 IME 立即可用。
+      window.setTimeout(() => {
+        imeRef.current?.focus()
+      }, 0)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "解锁失败。")
+    } finally {
+      setBusy(null)
+    }
+  }, [busy, instanceId])
+
   const handleStageClick = useCallback(
     async (event: ReactMouseEvent) => {
       if (inputStateRef.current === "unlocked") return
       // 这一次点击只做解锁，绝不穿透发给网页。
       event.stopPropagation()
       event.preventDefault()
-      if (!instanceId || busy === "unlock") return
-      setBusy("unlock")
-      setError(null)
-      try {
-        await browserControl(instanceId, "unlock")
-        inputStateRef.current = "unlocked"
-        setInstance((prev) =>
-          prev ? { ...prev, input_state: "unlocked" } : prev
-        )
-        // 解锁后把焦点交给隐藏输入框（事件冒泡到画面容器），键盘与 IME 立即可用。
-        window.setTimeout(() => {
-          imeRef.current?.focus()
-        }, 0)
-      } catch (err) {
-        setError(err instanceof Error ? err.message : "解锁失败。")
-      } finally {
-        setBusy(null)
-      }
+      await handleUnlock()
     },
-    [busy, instanceId]
+    [handleUnlock]
   )
 
   const handleRelock = useCallback(async () => {
@@ -603,10 +729,12 @@ export function BrowserPanel({ conversationId, onToast, onClose }: BrowserPanelP
   return (
     <aside
       className="relative z-10 flex h-full w-full shrink-0 flex-col border-l border-border/60 bg-sidebar text-foreground"
+      data-browser-input-state={inputState}
       data-browser-panel
     >
-      <div className="flex h-10 shrink-0 items-center gap-1.5 border-b border-border/50 px-2.5">
-        <Select onValueChange={(value) => setInstanceId(value || null)} value={instanceId ?? ""}>
+      {/* 第一行实例工具栏：实例选择 + 锁定/解锁 + 比例切换 + 新建 + 外跳 + 收起 */}
+      <div className="flex h-10 shrink-0 items-center gap-1 border-b border-border/50 px-2">
+        <Select onValueChange={(value) => rememberInstance(value || null)} value={instanceId ?? ""}>
           <SelectTrigger aria-label="选择浏览器实例" className="h-7 min-w-0 flex-1 rounded-md px-2 text-xs leading-4" size="sm">
             <SelectValue placeholder="尚未打开浏览器" />
           </SelectTrigger>
@@ -619,98 +747,130 @@ export function BrowserPanel({ conversationId, onToast, onClose }: BrowserPanelP
           </SelectContent>
         </Select>
 
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <Button
-              aria-label="新建浏览器"
-              className="h-7! shrink-0 gap-1 rounded-md px-2.5 text-xs leading-4 has-[>svg]:px-2.5"
-              disabled={busy === "open"}
-              onClick={() => void handleOpenNew()}
-              size="sm"
-              type="button"
-              variant="outline"
-            >
-              <PlusIcon className="size-3" strokeWidth={1.6} />
-              新建
-            </Button>
-          </TooltipTrigger>
-          <TooltipContent>新建浏览器实例</TooltipContent>
-        </Tooltip>
+        <div className="flex shrink-0 items-center gap-1">
+          {inputState === "unlocked" ? (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  ref={lockButtonRef}
+                  aria-label="重新锁定并交还模型"
+                  className="h-7 shrink-0 gap-1 rounded-md px-2 text-xs leading-4 has-[>svg]:px-2"
+                  disabled={!instanceId || busy === "lock"}
+                  onClick={() => void handleRelock()}
+                  size="sm"
+                  type="button"
+                  variant="default"
+                >
+                  <LockIcon className="size-3" strokeWidth={1.6} />
+                  {busy === "lock" ? "锁定中…" : "重新锁定"}
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>你正在操作 · 点击重新锁定并交还模型（F6 聚焦此按钮）</TooltipContent>
+            </Tooltip>
+          ) : (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  aria-label="已锁定，点击解锁"
+                  className="size-7 shrink-0 rounded-md p-0 text-muted-foreground hover:text-foreground"
+                  disabled={!instanceId || busy === "unlock"}
+                  onClick={() => void handleUnlock()}
+                  size="icon-sm"
+                  type="button"
+                  variant="ghost"
+                >
+                  <LockIcon className="size-3.5" strokeWidth={1.6} />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>已锁定（模型操作中）· 点击解锁</TooltipContent>
+            </Tooltip>
+          )}
 
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <Button
-              aria-label="弹出窗口"
-              className="size-7 shrink-0 rounded-[5px] p-0 text-muted-foreground"
-              disabled={!instanceId}
-              onClick={() => void handleFocus()}
-              size="icon-sm"
-              type="button"
-              variant="ghost"
-            >
-              <ExternalLinkIcon className="size-3.5" strokeWidth={1.5} />
-            </Button>
-          </TooltipTrigger>
-          <TooltipContent>将原生浏览器窗口置前</TooltipContent>
-        </Tooltip>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                aria-label="新建浏览器"
+                className="h-7 shrink-0 gap-1 rounded-md px-2 text-xs leading-4 has-[>svg]:px-2"
+                disabled={busy === "open"}
+                onClick={() => void handleOpenNew()}
+                size="sm"
+                type="button"
+                variant="ghost"
+              >
+                <PlusIcon className="size-3.5" strokeWidth={1.6} />
+                新建
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>新建浏览器实例</TooltipContent>
+          </Tooltip>
 
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <Button
-              aria-label="收起浏览器面板"
-              className="size-7 shrink-0 rounded-[5px] p-0 text-muted-foreground"
-              onClick={onClose}
-              size="icon-sm"
-              type="button"
-              variant="ghost"
-            >
-              <XIcon className="size-3.5" strokeWidth={1.5} />
-            </Button>
-          </TooltipTrigger>
-          <TooltipContent>收起浏览器面板</TooltipContent>
-        </Tooltip>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                aria-label={keepAspectRatio ? "切换为适应窗口" : "切换为保持 16:9"}
+                aria-pressed={keepAspectRatio}
+                className={cn(
+                  "size-7 shrink-0 rounded-md p-0",
+                  keepAspectRatio ? "bg-accent text-foreground" : "text-muted-foreground hover:text-foreground"
+                )}
+                onClick={() => setKeepAspectRatio((prev) => !prev)}
+                size="icon-sm"
+                type="button"
+                variant="ghost"
+              >
+                {keepAspectRatio ? (
+                  <MonitorIcon className="size-3.5" strokeWidth={1.5} />
+                ) : (
+                  <WindowMaxIcon className="size-3.5" strokeWidth={1.5} />
+                )}
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>
+              {keepAspectRatio
+                ? "当前：保持 16:9 · 点击切换为适应窗口"
+                : "当前：适应窗口 · 点击切换为保持 16:9"}
+            </TooltipContent>
+          </Tooltip>
+
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                aria-label="弹出窗口"
+                className="size-7 shrink-0 rounded-md p-0 text-muted-foreground hover:text-foreground"
+                disabled={!instanceId}
+                onClick={() => void handleFocus()}
+                size="icon-sm"
+                type="button"
+                variant="ghost"
+              >
+                <ExternalLinkIcon className="size-3.5" strokeWidth={1.5} />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>将原生浏览器窗口置前</TooltipContent>
+          </Tooltip>
+
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                aria-label="收起浏览器面板"
+                className="size-7 shrink-0 rounded-md p-0 text-muted-foreground hover:text-foreground"
+                onClick={onClose}
+                size="icon-sm"
+                type="button"
+                variant="ghost"
+              >
+                <XIcon className="size-3.5" strokeWidth={1.5} />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>收起浏览器面板</TooltipContent>
+          </Tooltip>
+        </div>
       </div>
 
       {instanceId ? (
         <div className="flex min-h-0 flex-1 flex-col">
-          {/* 常驻输入状态行：固定高度，锁定/解锁切换不引起标签栏与画面上下跳动。 */}
-          <div
-            className={cn(
-              "flex h-9 shrink-0 items-center justify-between gap-2 border-b border-border/50 px-3",
-              inputState === "unlocked" ? "bg-accent/60" : "bg-transparent"
-            )}
-            data-browser-input-state={inputState}
-          >
-            {inputState === "unlocked" ? (
-              <span className="flex min-w-0 items-center gap-1.5 truncate text-caption text-muted-foreground">
-                <span className="size-1.5 shrink-0 rounded-full bg-primary" />
-                <span className="truncate">你正在操作</span>
-              </span>
-            ) : (
-              <span className="flex min-w-0 items-center gap-1.5 truncate text-caption text-muted-foreground">
-                <LockIcon className="size-3 shrink-0" strokeWidth={1.6} />
-                <span className="truncate">已锁定</span>
-              </span>
-            )}
-            {inputState === "unlocked" && (
-              <Button
-                ref={lockButtonRef}
-                title="按 F6 将焦点移回此按钮"
-                className="h-7 shrink-0 gap-1 rounded-[5px] px-2 text-caption leading-4 has-[>svg]:px-2"
-                disabled={busy === "lock"}
-                onClick={() => void handleRelock()}
-                size="xs"
-                type="button"
-                variant="default"
-              >
-                <LockIcon className="size-3" strokeWidth={1.6} />
-                {busy === "lock" ? "锁定中…" : "重新锁定并交还模型"}
-              </Button>
-            )}
-          </div>
-
           {/* 标签栏 */}
-          <div className="flex h-9 shrink-0 items-center gap-1 overflow-x-auto border-b border-border/55 px-2.5 [scrollbar-width:none]">
+          <div className="flex h-8 shrink-0 items-center gap-1 overflow-x-auto border-b border-border/55 px-2 [scrollbar-width:none]">
             {(instance?.tabs ?? []).map((tab, index) => (
               <div
                 className={cn(
@@ -765,12 +925,12 @@ export function BrowserPanel({ conversationId, onToast, onClose }: BrowserPanelP
           </div>
 
           {/* 地址栏 */}
-          <div className="flex shrink-0 items-center border-b border-border/55 bg-card/50 px-2.5 py-1.5">
+          <div className="flex shrink-0 items-center border-b border-border/55 bg-card/50 px-2 py-1">
             <InputGroup className="h-7 rounded-md">
               <InputGroupInput
                 aria-label="地址栏"
                 autoComplete="off"
-                className="font-mono text-xs"
+                className="h-full font-mono text-xs"
                 onBlur={() => {
                   addressFocusedRef.current = false
                 }}
@@ -784,10 +944,10 @@ export function BrowserPanel({ conversationId, onToast, onClose }: BrowserPanelP
                 placeholder="https://example.com"
                 value={address}
               />
-              <InputGroupAddon align="inline-end" className="py-0 pr-1">
+              <InputGroupAddon align="inline-end" className="shrink-0 py-0 pr-1">
                 <InputGroupButton
                   aria-label="前往"
-                  className="size-5 rounded-[4px] p-0"
+                  className="size-5 shrink-0 rounded-[4px] p-0"
                   disabled={!activeTab || busy === "navigate" || !address.trim()}
                   onClick={() => void handleNavigate()}
                   size="icon-xs"
@@ -818,7 +978,8 @@ export function BrowserPanel({ conversationId, onToast, onClose }: BrowserPanelP
 
           {/* 画面区域：canvas + 锁定遮罩 + 隐藏 IME 输入框 */}
           <div
-            className="relative min-h-0 flex-1 overflow-hidden bg-muted/25 outline-none"
+            ref={stageRef}
+            className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-background outline-none"
             onKeyDown={handleKeyDown}
             onKeyUp={handleKeyUp}
             onMouseDown={handleMouseDown}
@@ -828,7 +989,12 @@ export function BrowserPanel({ conversationId, onToast, onClose }: BrowserPanelP
             tabIndex={inputState === "locked" ? -1 : 0}
           >
             <canvas
-              className="absolute inset-0 m-auto block max-h-full max-w-full"
+              className="block object-contain"
+              style={
+                viewportBox
+                  ? { width: viewportBox.width, height: viewportBox.height }
+                  : { width: "100%", height: "100%" }
+              }
               ref={canvasRef}
             />
 

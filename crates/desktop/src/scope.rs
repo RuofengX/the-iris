@@ -478,10 +478,10 @@ fn conversation_id_of(kind: &ScopeKind) -> &str {
 /// 校验沙箱名在当前作用域白名单内。
 pub fn check_tenant_allowed(scope: &ScopeSnapshot, tenant: &str) -> Result<(), String> {
     boxes::tenant::validate_tenant(tenant).map_err(|e| format!("非法沙箱名 `{tenant}`：{e}"))?;
-    if let Some(allow) = &scope.sandbox_allow {
-        if !allow.iter().any(|a| a == tenant) {
-            return Err(format!("越权：当前会话作用域不允许使用沙箱 `{tenant}`"));
-        }
+    if let Some(allow) = &scope.sandbox_allow
+        && !allow.iter().any(|a| a == tenant)
+    {
+        return Err(format!("越权：当前会话作用域不允许使用沙箱 `{tenant}`"));
     }
     Ok(())
 }

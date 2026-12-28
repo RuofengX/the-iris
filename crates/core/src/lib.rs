@@ -16,6 +16,7 @@
 pub use ::core::*;
 
 pub mod a2a;
+pub mod compact;
 pub mod config;
 pub mod context;
 /// Unix 域套接字守护进程脚手架与安全文件操作只在 Unix 上提供。
@@ -24,6 +25,7 @@ pub mod context;
 pub mod daemon;
 pub mod dir_ops;
 pub mod infer;
+pub mod process;
 pub mod protocol;
 pub mod save_space;
 #[cfg(any(feature = "store", feature = "store-dir"))]
@@ -35,7 +37,7 @@ pub use context::{Context, ContextError};
 #[cfg(unix)]
 pub use daemon::{DaemonError, SocketOptions};
 pub use dir_ops::DirError;
-pub use infer::{Cancel, End, InferError, Inference, Run, Step, TaskScope};
+pub use infer::{Cancel, End, InferError, Inference, Run, SteerQueue, Step, TaskScope};
 pub use rig_core::streaming::{Item, PartKind, StreamEvent};
 #[cfg(any(feature = "store", feature = "store-dir"))]
 pub use store::{SessionStore, StoreError};

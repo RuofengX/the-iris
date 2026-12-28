@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{Child, ChildStdin, ChildStdout};
 
 use crate::probe::{DialectFamily, ProbeCache, build_shell_argv, prefix_ends_with_shell};
 
@@ -20,7 +20,7 @@ pub fn spawn_process(argv: Vec<String>, stdin_piped: bool) -> Result<Child, Stri
     if argv.is_empty() {
         return Err("命令行为空".to_string());
     }
-    let mut cmd = Command::new(&argv[0]);
+    let mut cmd = core::process::silent_tokio_command(&argv[0]);
     cmd.args(&argv[1..])
         .stdin(if stdin_piped {
             std::process::Stdio::piped()

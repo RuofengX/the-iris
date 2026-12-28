@@ -1,395 +1,191 @@
-# boxes 沙箱连接器重构：调研与目标 PRD（v4）
+# 沙箱连接器 PRD（boxes-connector）
 
-> 状态：**调研与二次调研完成，评审意见已全部合入本 PRD；boxes 代码尚未改**。irisOS 已按主人要求先行改为**只保留 PRD 文档**（见下）。
-> 基线：合并后 `origin/master`（`f337dafb75a234d6d90717db9c8555e92faf360c`）。首轮调研基线为 `5909832`。
-> 修订记录：
-> - v2：砍掉自研 `boxes-guest` 注入二进制方案，改为纯 `<command>` 管道模型。
-> - v3：大版本合入后二次调研，补入会话作用域（`ScopeRegistry`）、`SaveSpace`、主机浏览器与 irisOS 接线。
-> - v4（当前）：按主人评审逐条定稿——二进制复制抽象（`docker cp`/`podman cp`/SFTP/WSL + 高级自定义）、沙箱工作根直接用沙箱默认目录不探测 `/workspace`、沙箱默认放行、对端 fail-closed 模板确认、irisOS 只留 PRD（实现代码已清理）、本次做全平台兼容、MCP 工具描述明确标注 shell 方言、`SaveSpace` 只是寻址规则而非实际空间。
-
-
-> **状态更新（已实施）**：v4 方案已完成编码并测试。正式契约已落到 [`docs/prd/boxes.md`](boxes.md)。实施时最终命名定为 `core::dir_ops`（错误类型 `DirError`、句柄 `DirHandle`），不再沿用本调研文档中期的 `rooted_fs` 名称；WSL 默认走通用流式复制兜底或自定义 `copy` 模板。
+> 适用范围：沙箱连接器（`boxes`）的宿主接入能力、目标沙箱的工具面、方言提示、二进制复制、统一寻址、隔离与权限规则。
+> 本文只定义**产品需求、行为规则、边界与验收场景**，不规定代码结构、配置字段、接口路由、命令模板或存储格式；具体接口、配置与实现约束见 `docs/design/contracts/boxes-connector.md` 与 `docs/design/contracts/boxes.md`。
+>
+> **两份沙箱文档的关系**：沙箱连接器是当前宿主接入各类目标沙箱环境的**统一产品路径**；`docs/prd/boxes.md` 描述沙箱环境服务自身的工具面与隔离、权限、生命周期产品规则。两者描述同一批沙箱工具与同一套安全边界，规则保持一致；若旧文档中出现与薄连接器方向冲突的记载（例如固定容器沙箱、固定工作目录、向目标注入常驻代理），以本文与当前代码为准，原始记录保留在技术契约文件中。
 
 ---
 
-## 0. 已确认决策速览（不再悬而未决）
+## 一、背景与问题
 
-| 主题 | 定稿结论 |
+1. **接入面太窄**：过去只有一条路——在宿主本机用容器引擎起一个固定容器，再把容器目录挂进宿主。用户真正要用的执行环境却五花八门：本机 shell、已有的容器、远程主机、Windows 侧环境、外部沙箱服务。只支持容器，等于把大量真实工作场景挡在门外。
+2. **接入成本与依赖过重**：旧方式要求宿主必须能连上容器引擎服务，还要走镜像拉取、容器创建、标签追踪、空闲回收一整套生命周期。宿主机没装容器引擎就用不了，换一台机器或换一个操作系统又得重来。
+3. **为了加速往目标里塞东西**：以前为了在目标里跑得顺，倾向于给目标环境发一个自研常驻程序或辅助二进制。这会给目标环境留下残留，还得处理多架构交叉编译、上传与版本缓存、权限位、断线重传一大堆麻烦，与「轻」的目标相反。
+4. **模型容易写错方言**：目标可能是 PowerShell、Fish 或 Windows 批处理，模型却按 Bash 习惯生成语法（导出环境变量、heredoc、GNU 参数），一执行就错。工具描述里没有把目标方言讲清楚。
+5. **跨平台断裂**：宿主侧文件寻址与安全校验以前只有类 Unix 实现，在 macOS 与 Windows 上编不过也跑不了；文件保存空间还把沙箱侧写死成某个固定目录，目标环境不一定有那个目录。
+6. **对端（局域网协作）边界没压实**：对端会话的沙箱白名单在部分路径上没生效，沙箱为空时还可能退回主人的默认环境，存在越权执行命令的风险。
+
+---
+
+## 二、产品定位与核心概念
+
+### 2.1 定位
+
+沙箱连接器是**薄连接器**：把「进入某个目标环境的一条连接命令」映射为一组统一的沙箱工具，并管理多个这样的命名沙箱配置。
+
+- **只管连接，不管生命周期**：不创建、不启动、不停止、不删除、不回收容器或虚拟机，不检查宿主是否有容器引擎，没有空闲回收、镜像与标签概念。
+- **不往目标环境强塞东西**：不向目标写自研常驻代理或辅助程序；连接与传输通过目标本来就有的标准接口（目标自带的 shell、标准容器接口如 Podman/Docker 兼容接口、标准 SSH 连接、系统自带能力）完成，保持目标环境干净。
+- **一个沙箱就是一条连接配置**：必填项只有一个——进入目标环境的连接方式；工作目录与二进制复制模板都是可选高级项，不填就按自动规则处理。
+- **统一工具面**：无论目标在本机、容器里、远程主机还是异构平台，模型看到的都是同一套沙箱工具与同一套参数语义。
+- **宿主全平台**：宿主侧（Linux、macOS、Windows）的连接、文件寻址与安全校验都可用；目标侧 shell 按各自方言处理。
+
+沙箱环境服务自身的隔离、注册表管理与生命周期规则见 `docs/prd/boxes.md`，本文与其保持一致。
+
+### 2.2 核心概念
+
+- **目标沙箱**：一个被命名的目标执行环境，由一条连接配置描述（要连哪里、用什么解释器命令、目标内工作目录、可选的自定义复制模板）。
+- **默认沙箱（名称固定为 `default`）**：永远存在、永远不可删除的沙箱，默认连本机 shell。它保证模型第一次调用沙箱工具时一定有可用目标。
+- **沙箱默认工作目录**：目标 shell 启动后的初始目录；若用户显式配置了目标内工作目录则用配置值。相对路径一律相对它解析。**不探测、不特判某个约定路径**（例如过去写死的容器目录）。
+- **Shell 方言**：目标命令解释器的语法家族，区分 Bash/POSIX sh、Fish、PowerShell（含版本）、Windows cmd 批处理等。它决定模型该写什么语法，也决定连接器如何生成执行脚本。
+- **统一二进制复制**：连接器提供的一套「宿主文件 ↔ 目标文件」字节级传输能力，默认按目标类型自动选最合适的原生通道，必要时退化为流式管道；字节不经过模型。
+- **文件保存空间寻址规则**：把「保存到哪里」表达成两条命名规则——本机相对路径与「某个沙箱下的相对路径」——并各自带权限开关。它**是寻址规则，不是宿主上真实存在的一块目录**，尤其不会在宿主上为沙箱造目录。
+
+### 2.3 核心不变量
+
+1. 沙箱永远只按已注册的连接配置连接；**访问未注册的沙箱名直接报错**，不隐式拉起本机 shell、不在宿主上建目录。
+2. 目标不可达时必须报错，**绝不静默退到本机执行**（防止用户以为在隔离环境里跑，实际跑在宿主本机）。这条对普通会话与对端会话同样成立，对端会话尤其严格（见 3.6）。
+3. 连接器退出或删除沙箱时，只清理它自己拉起的子进程与管道连接，**绝不删除目标文件或停删目标容器**。
+4. 沙箱工具默认直接执行（不弹审批）是明确的产品决策；用户可在策略里自行改为需人工审批，工具描述必须如实写明目标解释器与环境，让用户知情。
+5. 二进制与文件字节全程不经模型上下文；模型只看到路径、大小、校验值与结果摘要。
+
+---
+
+## 三、功能需求与行为规则
+
+### 3.1 连接配置与连接模型
+
+1. **必填项唯一**：每个沙箱只要求一条「进入目标环境的连接方式」，可写成一个字符串或一个参数列表，覆盖本地 shell、远程主机、已有容器、Windows 侧环境、外部沙箱管理器等。
+2. **连接方式按参数解释，不交给本机 shell 二次解析**：配置里的连接串按参数切分规则拆成参数列表再执行，**不经过本机 shell 解释**，避免配置里的管道符、重定向符在宿主上意外执行；空串、控制字符与空参数列表被拒绝。以用户目录简写开头的路径参数会按宿主习惯展开。
+3. **连接方式的透明规范化**（保存时就做，并给出明确提示）：
+   - 容器执行类连接：缺少必要的交互式标准输入开关时自动补上；若带了伪终端开关（含组合短参数形式），**直接报错**并给出建议的修正写法——伪终端会把错误输出混进标准输出、回显输入并改写换行，破坏输出与文件复制。
+   - 远程主机类连接：用户未显式指定非交互参数时自动补上非交互模式，防止密码提示占用标准输入把连接卡死；文档提示用户先配好密钥或代理。
+4. **保存前校验**：保存连接配置前做合法性与规范化检查，不合法直接拒绝并说明原因（不合法包括空配置、含控制字符、带伪终端开关等）。
+5. **惰性连接与复用**：首次调用工具时才真正建立连接并探测目标环境；探测结果按沙箱缓存，探测失败不缓存死状态（下次仍可重试）。同一沙箱的短小元数据操作复用一条常驻命令通道以省去反复握手；内容读写与长命令每次走独立连接，避免相互干扰。
+6. **空闲与失效**：常驻通道长时间闲置自动关闭释放；超时、断管或输出异常时自动丢弃重建，并回退到一次性连接执行，保证一次失败不卡死后续调用。
+7. **连接失效的错误反馈**：向模型明确区分并说明是哪一类原因——宿主本机没这个程序、远程认证或网络失败、容器或目标不存在或未运行、目标方言探测失败，并尽量带上目标侧原始错误信息，让模型能自我修正。
+
+### 3.2 环境探测与 Shell 方言
+
+1. **自动识别方言**：首次连接时探测目标解释器家族与具体 shell 名（Bash/POSIX sh、Fish、PowerShell 含版本、cmd）。按连接方式末尾的命令名决定优先尝试顺序（末尾明确是 PowerShell 就先试 PowerShell，是 cmd 就先试 cmd，其余先试 POSIX shell 再退 PowerShell）。
+2. **探测内容**：方言家族与 shell 名、目标系统与体系结构、默认工作目录、内层脚本解释器、临时目录与家目录、常用基础命令是否可用。**不探测、不特判某个固定工作目录**。
+3. **不把宿主方言当成目标方言**：目标方言只能由目标环境实测决定，不以宿主本机 shell 或配置字符串的字面印象代替；未探测前可按命令名给出初值提示，探测完成后以实测为准并更新工具描述。
+4. **模型必须看到方言**：目标方言要同时出现在三个地方——沙箱工具服务的会话说明、`shell` 工具与命令参数的描述、以及宿主聚合层「可用沙箱及各自解释器」的沙箱选择参数说明。PowerShell 沙箱要明确写出「这是 PowerShell 不是 Bash」，Fish 要明确提示用 Fish 自己的环境变量写法，cmd 要提示批处理语法。
+5. **探测失败的处理**：返回带目标原始错误信息的明确错误，不静默改用宿主方言；用户可修正连接配置后重试。
+6. **命令拼装与二次解析安全**：连接前缀末尾本身是解释器时直接追加该解释器的执行参数（按方言给对应脚本语法）；末尾不是解释器时，在探测出方言后追加对应内层解释器执行参数。对于会把后续参数重新拼成一行交给远端 shell 再解析的连接方式（如远程主机、外部沙箱管理器），探测阶段要用含引号、变量符与换行的固定测试串做金丝雀比对：一致就直传参数，不一致就给参数加转义或用不依赖 shell 解释的安全编码包装后再交给内层解释器。文件路径参数同样要正确转义，文件正文一律不放进命令行参数（避免参数长度上限与引号问题），且**不得依赖本机 shell 二次解释导致注入**。这些规则对模型不可见，但必须稳定生效。
+
+### 3.3 沙箱工具能力与模型体验
+
+| 工具名 | 用途 |
 | --- | --- |
-| 定位 | Boxes 从容器管理工具变成**薄沙箱连接器**：只按 `command` 连接目标环境并映射成 MCP 工具，不创建/启停/删除容器或远端文件，不管容器生命周期 |
-| 单沙箱配置 | 唯一必填项是 `command`（本地 `bash`/`powershell`/`fish`、远端 `ssh ...`、容器 `podman exec`/`docker exec`、WSL `wsl -d ...`、Cua `cua sb exec ...` 等）。另有**非必填高级项**：`cwd`（默认用目标 shell 自己的默认目录）、`copy`（自定义二进制复制命令模板） |
-| 加速与连接复用 | **不往目标传任何二进制或守护进程**。`shell` 命令与二进制传输走独立 `<command>` 子进程管道；短小元数据 `fs_*` 复用常驻 `<command>` shell 管道（随机标记分帧 + 超时自愈），省掉每次 SSH/exec 握手 |
-| 二进制复制 | Boxes 提供统一的**宿主文件系统 ↔ 目标文件系统二进制复制抽象**：默认按 `command` 自动选原生复制方式（本地直写、`docker cp`、`podman cp`、SSH 走 SFTP、WSL 走 UNC/`wslpath`），通用兜底为 raw stdin/stdout 流；高级选项 `copy` 允许用户自定义上传/下载命令模板 |
-| 沙箱工作根 | **直接用沙箱默认工作目录**（目标 shell 启动后的默认目录；配了高级 `cwd` 则用 `cwd`），**不探测 `/workspace` 文件夹**。`fs_*` 相对路径与 `SaveSpace` `sandbox/<沙箱名>/` 共用此根 |
-| Shell 方言提示 | 区分 Bash / POSIX sh / Fish / PowerShell 等。MCP 工具描述、`command` 参数描述、`sandbox` 参数说明里**明确写出目标 shell 类型与语法要求**，不让模型对着 PowerShell 写 bash |
-| `SaveSpace` | **只是寻址规则（`local/` 与 `sandbox/<名>/`）加权限开关，不是一块实际存在的空间**。沙箱侧不对应任何宿主目录、不建宿主目录；`sandbox/<名>/` 解析后交给 Boxes 写入目标沙箱默认目录 |
-| 沙箱默认审批 | **沙箱默认放行（`allow`）**，保持现有预设行为，不改 `policy.rs` 为默认 `ask` |
-| 多沙箱管理 | 管理多个命名沙箱 profile；`default` 永远存在不可删；`sandbox_delete` 只断开 Boxes 自己的连接并移除配置，不动目标文件和容器；未注册沙箱名直接报错不隐式创建 |
-| 对端（局域网协作）沙箱 | 默认 **fail-closed**：对端专属沙箱 `peer-...` 只有显式配了 `command` 或全局 `peer_command_template`（支持 `{name}` 占位符）才能连，否则报错，绝不落到主人本机 shell。补齐大版本 `ScopeRegistry` 白名单未接完的代码缺口 |
-| irisOS | **暂缓实现，只保留 PRD 文档（`docs/prd/irisos.md`）**。本轮已把 irisOS 实现代码、systemd 单元、渲染脚本、测试、样例 TOML 与构建 skill 从工作树移除，并更新 `flake.nix`/`scripts/verify.sh`/文档引用（离线 `nix` 检查已通过）。因此 boxes **不再保留 UDS `boxes serve` 多 uid 守护进程**，收敛为宿主内嵌库 |
-| 全平台兼容 | **本次就做宿主侧 Linux / macOS / Windows 全平台兼容**：用 `cap-std` 替换 Linux 专属 `openat2` 文件安全封装，修掉大版本刚引入的 `SaveSpace` 非 Unix 编译破坏，`local_shell`/Landlock/`rustix`/UDS 等 Unix-only 代码做平台门控 |
+| `shell` | 在目标环境执行命令：前台运行、后台会话、读输出、写入输入、终止、列出会话 |
+| `fs_read` | 读目标文件：支持按偏移与长度分页、文本与自动编码回落 |
+| `fs_write` | 写目标文件：自动建父目录、原子替换 |
+| `fs_list` | 列目标目录：可递归、可限制深度 |
+| `fs_stat` | 查目标路径信息：类型、大小、是否符号链接 |
+| `fs_mkdir` | 建目标目录：幂等 |
+| `fs_remove` | 删目标文件或目录：非空目录需显式递归 |
+| `fs_edit` | 在目标文件内做精确子串替换：默认要求恰好一处匹配 |
+| `fs_push` | 把宿主文件按二进制直送目标路径 |
+| `fs_pull` | 把目标文件按二进制取回宿主 |
+
+行为要求：
+
+1. **参数用文字表达**：`shell` 接收动作类型、命令文本、运行模式（默认后台）、会话名、超时时间（不给或为零表示不限）、输入内容、输出格式与行数等；文件工具接收路径、偏移与长度、编码方式、递归与深度开关、旧串新串与是否全部替换、是否覆盖等。宿主聚合层在转发前统一注入「目标沙箱」选择语义并在转发时剥离，单个沙箱端点内模型不需要也不应该传沙箱名。
+2. **默认工作目录规则**：所有相对路径都相对该沙箱默认工作目录解析；也接受目标内绝对路径。文件工具描述里不得再出现写死的工作目录话术。
+3. **工具描述自动携带环境信息**：会话说明与工具描述随沙箱实际方言动态生成；沙箱很多时完整列出或只列前若干个并提示可用沙箱管理工具查询，避免模型上下文无谓膨胀。
+4. **执行输出的约定**：前台执行返回退出码、标准输出与标准错误；输出量大时只保留尾部并明确告知被截断；超时给出提示并尽量清理目标进程；用户取消返回明确的取消结果；后台会话在不同沙箱之间同名互不干扰。
+5. **文件工具的编码与大文件原则**：文本分页按行且保留原始换行（分页拼接必须逐字节一致）；检测到非文本内容时自动回落为二进制方式返回；单次返回与单次编辑有明确内存上限，超限给出可操作的提示；写入自动建父目录并在同目录临时文件写完后再替换为正式文件，避免半个文件；拒绝通过符号链接写到沙箱不该写的位置。
+6. **失败反馈原则**：权限不足、路径不存在、非空目录未声明递归、符号链接拒写、编辑匹配不唯一、路径越界等情况都返回可理解的错误原因，不吞错、不返回空成功。
+
+### 3.4 二进制复制与文件双向传输
+
+1. **统一能力**：连接器提供统一的「宿主文件 ↔ 目标文件」字节级复制，服务于两个工具（送入与取回）与所有「保存到沙箱」的内部路径（浏览器保存的文件、协作会话收到的文件等）。字节不进入模型上下文。
+2. **默认自动选路（零配置）**：按识别到的目标类型自动选择最合适的原生方式：
+   - 目标是本机 shell：宿主侧直接用受边界保护的文件操作写入目标路径并原子替换，不起子进程；
+   - 目标是已有容器：使用对应容器工具自带的复制能力，容器名与引擎前缀从连接方式中解析，解析不出就不强行用、直接退化；
+   - 目标是远程主机：使用标准 SSH 文件传输方式批量收发；
+   - 目标是 Windows 侧环境：优先使用其与宿主互见的路径映射直接读写，不可用时退化为流式管道；
+   - 其余情况：通用流式管道——起一次独立连接，从标准输入或标准输出分块收发原始字节，先写目标临时文件再改名，保证原子性。
+3. **容错与重试**：内置方式失败时自动回退通用流式方式重试一次，并在返回结果里如实标明实际使用的方式；两者都失败才把目标侧错误原样反馈。
+4. **自定义复制模板（可选高级项）**：用户可提供自己的上传与下载命令模板，支持宿主侧路径与目标侧路径两个占位符；参数列表里恰好等于占位符的元素做整元素替换（路径含空格也安全），嵌在长参数里的做子串替换；字符串形式先切分再同样替换，**不经宿主 shell 解释**。配了自定义模板就优先执行它，失败时报错并带上目标侧错误与实际执行的参数摘要，不擅自换成内置方式。
+5. **大文件与流式**：读写都按流式分块处理，不把整个文件读进内存；送入与取回失败可重试、可给出明确错误。
+6. **安全边界**：宿主侧路径必须限定在受保护的工作目录内（支持与文件保存空间一致的「本机相对路径」写法或工作目录内相对路径），统一校验拒绝越界相对路径与符号链接逃逸，防止被提示词注入把宿主私密文件传出去或把远端文件写进宿主敏感位置；如需更多允许的宿主目录必须显式配置。小片段文本的编码方式仍保留兼容，但描述中要提示大文件与二进制走专门的送入/取回工具。
+7. **返回不含内容**：送入与取回只返回目标或本机路径、写入字节数、校验值与使用方式，不把文件内容回灌给模型。
+
+### 3.5 跨平台寻址与保存空间
+
+1. **两条寻址规则**：文件保存地址分「本机相对路径」与「某个沙箱下的相对路径」两类；每类各有独立的权限开关，关闭即拒绝。
+2. **沙箱侧不是宿主目录**：沙箱侧相对路径解析后交给连接器按该沙箱的默认工作目录写入目标环境，**宿主上不建、也不对应任何沙箱目录**；未注册的沙箱名直接报错。未配置沙箱写入能力时报错，不静默写到宿主。
+3. **返回信息只报真实落点**：保存结果返回逻辑地址、目标类别、所属沙箱与目标内实际路径以及大小，不再给出宿主侧的映射路径（因为沙箱侧本来就没有宿主映射）。
+4. **路径解释规则**：绝对路径与相对路径的区分按目标平台习惯；相对路径统一基于沙箱默认工作目录或本机工作目录解析，不同平台的路径分隔符按各自习惯兼容处理。
+5. **越界防护**：任何跨边界写操作（本机侧与沙箱侧）都必须防「向上跳目录」与符号链接逃逸，不能借路径穿越写到沙箱或宿主不该写的地方。宿主侧安全校验与文件寻址能力在 Linux、macOS、Windows 上都可用，不再只有类 Unix 实现。
+6. **消费方一致**：浏览器保存的文件、截图、协作会话的回复附件、以及本机文件写工具的沙箱前缀路径，全部走同一套寻址规则，不各自另造目录或绕过权限开关。
+
+### 3.6 隔离、权限与对端安全边界
+
+1. **沙箱间隔离**：不同沙箱各自的工作目录、会话表与连接互不可见，不能借一个沙箱的路径访问另一个沙箱的文件；沙箱名必须先在注册表里。
+2. **共用同一沙箱的可见性**：多个会话共用同一个沙箱时，它们的文件互相可见（这是共享沙箱的预期语义）；产品需要在界面与文档中明确告知这条规则，避免用户误以为沙箱是「每个会话独享」。
+3. **本机会话默认**：沙箱选择参数省略时用当前会话的默认沙箱；显式指定时校验该沙箱是否在当前会话允许的沙箱名单内。
+4. **对端（局域网协作）会话强制规则**：
+   - 对端会话只能访问分配给它自己的专属沙箱，**不能指定进入主人的 `default` 沙箱**；对端默认沙箱名由对端身份派生，不与主人默认沙箱重名。
+   - 对端省略沙箱选择参数时路由到它自己的专属沙箱；显式传其他名字或传 `default` 一律拒绝并说明越权。
+   - 对端默认工具全部关闭，显式授予后才挂上沙箱工具；**沙箱管理工具（沙箱列表、创建、查看、删除）永不对对端开放**，即使策略被误配为启用，执行层也兜底拒绝。
+   - 对端专属沙箱只有在被显式配置了连接方式（用户显式登记，或配置了全局的对端连接模板）时才能连接；**两者都没有时按失败关闭处理**，返回明确错误，绝不回落到宿主本机 shell 或主人默认沙箱。
+   - 本机文件写工具走「某沙箱下的相对路径」时同样先过该会话的沙箱名单校验。
+   - 修改对端策略后必须立即对已有会话生效，不能等到新会话才生效。
+5. **权限差异**：本机会话的沙箱工具默认直接执行；本机直写层（直接改宿主本机文件的那组工具）保持原有默认审批策略不变，两者不混用同一套默认。
+6. **不暴露管理特权**：沙箱本身不向模型暴露容器管理特权接口或引擎级操作（创建/挂载/删容器等）；模型只能通过已注册的连接执行命令与读写文件。
+
+### 3.7 生命周期与资源管理
+
+1. **默认沙箱**：随宿主启动就绪（只是登记就绪，不提前探测或起进程），永远存在、永不可删；宿主启动时不要求本机装有容器引擎。
+2. **静态沙箱**（来自配置）：可查看与调用，不允许通过沙箱删除工具删掉，也不允许被同名新建覆盖。
+3. **运行期沙箱**：由沙箱创建工具或宿主管理接口新增，持久化保存，重启后自动恢复；同名冲突或仍有活跃命令时拒绝创建或删除。
+4. **删除与清理**：删除只断开连接器自己的连接与通道、清会话表并从注册表移除，**不删目标文件、不动目标容器**；删除不存在的沙箱或删除 `default` 明确拒绝；管理界面要提示「只移除连接配置，目标环境里的文件不受影响」。
+5. **退出接管**：宿主退出时关掉自己拉起的子进程与管道，不承诺跨重启接管远端进程；下次启动沙箱仍以原配置就绪。
+6. **并发与配额**：同一沙箱的元数据通道串行使用，长命令各自独立连接互不阻塞；同一会话取消时终止它当前正在运行的命令（目标侧清理尽量而为，本机进程树可靠清理）。
+7. **旧配置迁移提示**：仍设置着旧容器引擎、镜像一类配置时，启动打印一次明确提示——说明已被连接方式模式取代、当前不会起隔离容器，避免用户误以为仍在容器里执行。
 
 ---
 
-# 第一部分：现状与外部方案调研
+## 四、非目标（明确不做）
 
-## 1.1 当前 `crates/boxes` 的核心结构（`crates/boxes` 在大版本中未被改动）
-
-| 位置 | 现状事实 |
-| --- | --- |
-| `config.rs:60` | `Config` 围绕容器引擎与生命周期：`engine`/`engine_endpoint`/`engine_cli`、`image`/`image_archive`/`allow_image_pull`、加固参数、`idle_ttl_secs`/`reaper_interval_secs`、`tenants`（uid 授权）、`http`、`upstream`。从 `IRIS_BOXES__*` 读。 |
-| `backend/mod.rs:403` | `ContainerBackend` trait 9 个方法，围绕容器建/查/列/停/删与 exec。`EngineBackend`（bollard 套接字/`ssh://` 引擎 API）与 `CliBackend`（`podman`/`docker` CLI 拼参解析）。`CliBackend::start_exec`（`cli.rs:610`）的前缀子进程管道模式是连接器可复用的思路。 |
-| `service.rs` | 一租户一容器 `boxes-<tenant>` + 宿主目录 `<workspace_root>/<tenant>`（bind 到 `/workspace`）。`SandboxInfo` 为 `{tenant, container, running}`。`list_sandboxes`（`:242`）扫宿主目录和带标签容器；`create_sandbox`（`:296`）建容器；`delete_sandbox`（`:314`）停删容器并 `remove_dir_all` 宿主目录；另有 `reconcile`、TTL `reaper`。 |
-| `shell.rs` | 写死 `/bin/sh` + `setsid` + `/tmp` pid 文件（`:287-315`），`exec_request`（`:317`）硬编码 `working_dir="/workspace"`、`HOME=/workspace`。`BoundedOutput` 1 MiB 环形缓冲、`ShellSessions` 会话表、`ShellArgs` 参数契约可保留。 |
-| `fs.rs` | 注释（`:3-4`）写明文件操作直接在宿主工作目录做（`core::rooted_fs` 的 `openat2`），不在容器里执行。`normalize_relative`（`:166`）限制 `/workspace` 内路径；`fs_read` 单次 1 MiB 上限，`fs_write` 支持 utf8/base64。 |
-| `mcp.rs` / `daemon.rs` | `BoxesHandler` 构造时绑定 `tenant`，暴露 8 个工具；`http_router` 提供 `/tenants/{tenant}/mcp`、`GET/POST /sandboxes`、`DELETE /sandboxes/{tenant}`（Bearer 校验）。另有独立 `main.rs` 跑 `boxes serve` UDS 守护进程（`SO_PEERCRED` 多 uid 授权）。 |
-
-## 1.2 大版本（`f337daf`）新增接线与缺口（二次调研实测）
-
-1. **会话作用域 `ScopeRegistry`（`crates/desktop/src/scope.rs`）与对端 ACL**：
-   - PRD（`docs/prd/boxes.md` §6、`docs/prd/peer.md:93`）规定：对端 `sandbox_*` 管理工具永不挂载（`scope.rs` 已强制 `Off`）；对端只允许 `peers.db` 的 `sandbox` 列（默认 `peer-<peer_id 前12位>`，不为 `default`），省略 `sandbox` 用 `default_sandbox`，显式传别的名字报错；本地会话默认 `sandbox_allow=None`、`default_sandbox="default"`。`/boxes` 只挂回环不挂对端 HTTPS（现状满足）。
-   - **代码缺口（本次落地必须修）**：
-     - `ScopeSnapshot`（`:58-79`）漏了 `sandbox_allow` 字段，`snapshot()`（`:449-461`）未拷贝；
-     - `update_peer_policy`（`:301`）写的是 `let _ = sandbox_allow;`，主人改对端沙箱权限后旧 scope 未更新；
-     - `agent_mcp.rs` 的 `run_scoped_call`（`:495-518`）不把 `scope` 传给 `call_local`/`call_upstream`，`sandbox_for_boxes`（`:122`）仍写死默认 `"default"`，不查 `default_sandbox`/`sandbox_allow`——白名单目前未生效；
-     - `peer_a2a.rs:102-106` 在 `acl.sandbox` 为空时把 `sandbox_allow` 设成 `None`、`default_sandbox` 设成 `"default"`，存在退化为不限制沙箱的风险；
-     - `local_fs_write` 的 `sandbox/` 分支（`tools.rs:340-349`）只查 `local_fs_write` 策略、不查 `sandbox_allow`，并临时 `SaveSpace::new` 直写宿主 `boxes/workspaces`。
-   - 工具测试 `host_multisession.rs:26-39` 用 `/bin/true` 冒充引擎 CLI 建 `Service`（连接器改造后不再需要这种 mock）。
-
-2. **`SaveSpace`（`crates/core/src/save_space.rs`）**：
-   - 逻辑命名：`local/<路径>`（宿主工作目录 `local_root`）与 `sandbox/<沙箱名>/<路径>`（当前实现写死为容器 `/workspace`，落盘到宿主 `sandbox_workspaces_root/<沙箱名>` 目录，`create_dir_all` 后直接写）。带 `allow_local`/`allow_sandbox` 开关，用同步 `rooted_fs`（`openat2`）写入，返回 `SavedFile { logical_path, target, tenant, host_path, size }`。
-   - 使用点：`host.rs:111-113` 建实例传给 `build_infer`（A2A `save_reply_files`（`core/src/tool/a2a.rs:533-568`）与 `delegate` 产物保存）与 `browser_manager.set_save_space`（`browser/mcp.rs:945-983` 的 `browser_save`/`browser_screenshot.save_as`）；`tools.rs:342-348` 的 `local_fs_write` 自己临时 new 一份。
-   - 问题：薄连接器下目标沙箱不一定有宿主 bind 目录；且 `SaveSpace` 是寻址规则，不应在宿主造沙箱目录。
-   - **新引入的非 Unix 编译破坏**：`core/src/lib.rs:27-28` 把 `rooted_fs` 标为 `#[cfg(unix)]`（只在 Unix 导出），而 `save_space.rs:327` 无条件调用 `crate::rooted_fs`——`f337daf` 在 Windows/macOS 上连 `core` 都编译不过（Linux CI 通过所以没暴露）。桌面 `local_tools.rs`、`landlock.rs` 与 `desktop/Cargo.toml` 的 `landlock`/`rustix` 也无条件依赖 Unix。
-
-3. **主机内嵌浏览器**：跑在主机 OS 原生 Chromium + CDP，不进沙箱（`boxes.md` §6.1、`browser.md`）。其 MCP 走独立 `/api/browser/mcp` + scope token 鉴权 + `McpConfig` 直接下发 infer，所以截图能返回原生 `ContentBlock::image` 图片块。而宿主 `HostHandler::call_upstream`（`agent_mcp.rs:629-634`）只拼 text 块（会丢图片），且 `upstream_mcp_config_for`（`:641-658`）写死四个 server 名。
-
-4. **irisOS 与独立 UDS**：irisOS 的 `iris-infer`（独立系统 uid）曾通过 UDS `/run/iris/sockets/boxes.sock` 访问 `boxes serve`。现已按主人决定把 irisOS 改为纯 PRD 文档并删除实现代码，因此 boxes 不再需要这套跨 uid UDS 守护进程与 `SO_PEERCRED` 授权（`infer` 嵌入桌面时 `into_embedded` 本就把 `boxes` 套接字置空不用）。
-
-## 1.3 外部方案核实结论（不造轮子依据）
-
-- **自研 guest 二进制注入**：已否决。底层仍是 `<command>` stdin/stdout 管道，却带来 musl 交叉编译、上传/版本缓存/noexec 路径/断线重传等负担，与薄连接器不符。
-- **Cua（`trycua/cua`）**：
-  - `cua` CLI/SDK 是沙箱/VM 管理器，适合做外部沙箱来源（`command = "cua sb exec dev"` 可直接接入我们的连接器），不适合嵌进 boxes。
-  - `cua-spacesd` 是目标侧 TCP 3211 gRPC 守护进程（musl 压缩包 12–13 MB、解压约 30 MB，`/mcp` 只暴露 GUI driver 工具，本体许可证为 FSL-1.1-MIT 而非纯 MIT），不适合当 boxes 二进制传输/命令通道。
-  - **电脑使用（GUI 键鼠/截图/窗口/无障碍树）后续扩展**：推荐用 Cua 官方发布在 crates.io 的纯客户端 Rust 库 **`cua-spacesd-client`**（MIT，`SpacesdClient` 直接有 `run`、`screenshot`、`click`、`type_text` 等方法，无 UniFFI/daemon/telemetry 依赖；`tonic 0.14`/`prost 0.14` 与我们 `Cargo.lock` 中现有版本一致；自带 `testing` mock feature）做独立工作包，走浏览器同款独立 HTTP MCP 下发。不依赖 `cua-sdk`（重型 UniFFI 门面）和未发布 crates.io 的 driver 内部 crate。
-- **跨平台能力安全文件访问 `cap-std`**：Bytecode Alliance 维护（crates.io 累计 4800 万+ 下载，MIT/Apache-2.0），官方明确支持 **Linux、macOS、FreeBSD、Windows**。`cap_std::fs::Dir` 以已打开目录为能力根，提供 `open_with`/`OpenOptions`（`FollowSymlinks::No`）、`open_dir`、`create_dir_all`、`rename`、`remove_file`/`remove_dir` 等 FD/句柄相对操作，在各平台都防 `..` 与符号链接逃逸。直接用它替换自研的 Linux-only `openat2` `rooted_fs`，同时满足「不造轮子」和「全平台兼容」。
-- 命令行切分与转义复用现成 crate：`shlex`（命令字符串转 argv）与 `shell-escape`（POSIX 单引号参数转义），均已在依赖树中；`shellexpand`（`~` 展开，workspace 已有）。
+- **不管容器或虚拟机生命周期**：不创建、启动、停止、删除、回收容器与虚拟机，不做镜像拉取、标签追踪、空闲回收、对账修复。
+- **不向目标环境注入自研常驻代理或辅助二进制**：不走交叉编译注入、上传缓存、权限位处理那一套。
+- **不做跨重启的远端进程接管**：连接器退出即丢弃它拉起的连接与进程。
+- **不把沙箱保存空间做成一块实体目录**：不在宿主上为沙箱建目录、不做宿主↔沙箱目录绑定。
+- **不内置电脑使用（GUI 键鼠、截图、窗口、无障碍）工具**：属独立工作包，本产品只预留连接配置与工具同源命名的一致性边界。
+- **不改沙箱工具默认审批为需人工审批**：默认直接执行是明确决策，由用户自行在策略里调整。
+- **不提供跨沙箱文件传输捷径**：沙箱之间互不可见，需要搬文件请经宿主受保护的工作目录中转。
 
 ---
 
-# 第二部分：目标 PRD
+## 五、验收场景（用户可感知行为）
 
-## 2.1 定位与核心不变量
-
-1. **薄沙箱连接器**：Boxes 只负责把「进入某个目标环境的一条命令行 `command`」映射为统一的沙箱 MCP 工具，并管理多个这样的命名配置。
-2. **不管外部生命周期**：不建/启/停/删容器或虚拟机，不连容器引擎 socket，无 `reconcile`、标签、TTL 回收；`shutdown()` 和 `sandbox_delete` 只清理 Boxes 自己拉起的子进程与管道连接，绝不删除目标文件或停删目标容器。
-3. **单沙箱必填配置只有 `command`**；`cwd` 与 `copy` 均为可选高级项（默认自动）。
-4. **沙箱默认放行**：沿用现有策略预设对沙箱工具 `allow` 的行为（工具描述如实说明目标环境，让用户知情，审批由用户自己在策略弹窗里调）。
-5. **`default` 沙箱永远存在且不可删**（默认连本机 shell）；**沙箱名必须已注册**——访问未注册沙箱名返回「沙箱不存在，请先 `sandbox_create(name, command)`」，不隐式拉起本机 shell、不在宿主建目录。
-6. **宿主全平台兼容**：Linux、macOS、Windows 上宿主侧文件寻址/复制与沙箱工具均可编译运行（目标侧 shell 按各自方言处理）。
-
-## 2.2 配置模型
-
-### 2.2.1 `Config` 与沙箱条目
-
-- `Config` 删除容器引擎/镜像/加固/TTL 相关字段（`engine*`、`image*`、`allow_image_pull`、`workspace_root`、`idle_ttl_secs`、`reaper_interval_secs`、`read_only_root`、`network_mode`、`selinux_relabel`、`tenants` uid 矩阵、`socket_path`/`socket_dir` 多 uid 守护配置）。
-- 新增统一沙箱声明 `sandboxes: HashMap<String, SandboxProfileConfig>`（可用 `IRIS_BOXES__SANDBOXES` JSON 传入，桌面也可由 `config.json` 注入）：
-  - `command: String | Vec<String>`（**必填**，唯一连接项）；
-  - `cwd: Option<String>`（可选高级项，目标内工作目录覆盖）；
-  - `copy: Option<CopyProfileConfig>`（可选高级项，见 2.6）。
-- 静态 `sandboxes` 条目 `source = config`：可查看调用，不可被 `sandbox_delete` 删除、不可被 `sandbox_create` 重名覆盖。
-- `command` 解析：
-  - 字符串用 `shlex` 切分为 argv（**不**经 `/bin/sh -c` 执行配置串），数组直接作为 argv；`~` 开头的独立路径参数（及 `-i=~/...` 值）用 `shellexpand` 展开；拒绝空 argv 与控制字符/NUL。
-  - **绝不拼成本地 shell 管道串执行**（防止配置里的 `|`、`>` 在本机意外执行）。
-- `command` 透明规范化：
-  - 已知容器 exec 前缀（`podman exec`/`docker exec`）：缺 `-i`/`--interactive` 自动补 `-i`；含 `-t`/`--tty`（含 `-it`）在保存 profile 时直接报错并给出去掉 `-t` 的建议命令（伪终端混 stderr、回显、改 `\r\n`，破坏输出与复制）。
-  - `ssh` 前缀：用户未指定 `BatchMode` 时自动加 `-o BatchMode=yes`，防密码提示占用 stdin 卡死（文档要求先配好密钥或 ssh-agent）。
-
-### 2.2.2 `default` 与运行期沙箱
-
-- `default`：静态/运行期配置都没给 `default` 时自动补 `{ command: 非 Windows 为 "bash"（探测无 bash 用 sh），Windows 为 "powershell -NoProfile" }`，`source = config` 不可删。
-- 运行期 `sandbox_create(name, command)` 创建的条目 `source = runtime`，原子持久化到 `<data_dir>/sandboxes.json`（只存 `{name, command, cwd?, copy?}`），重启加载。不做隐式跨重启的后台远端进程接管（`boxes` 退出即关掉它拉起的子进程与管道）。
-
-## 2.3 命令拼接与二次解析自检
-
-`command` 是「进入目标环境的前缀」，Boxes 在其后追加 shell 执行参数：
-
-1. **前缀末尾已是 shell 可执行文件**（识别 `sh`/`bash`/`dash`/`ash`/`zsh`/`fish`/`powershell`/`powershell.exe`/`pwsh`/`cmd`/`cmd.exe`）→ 直接追加该解释器的执行参数：
-   - `sh`/`bash`/`dash`/`ash`/`zsh`：`["-c", script]`（脚本用 POSIX 兼容语法）；
-   - `fish`：`["-c", fish_script]`（脚本用 Fish 语法）；
-   - `powershell`/`powershell.exe`/`pwsh`：`["-NoProfile", "-Command", ps_script]`；
-   - `cmd`/`cmd.exe`：`["/C", cmd_script]`（或首版提示 cmd 请用 `powershell`/`bash`——建议支持 `cmd /C` 最薄一层包装，描述标清批处理语法）。
-2. **前缀末尾不是 shell**（如 `ssh user@host`、`podman exec -i box`、`docker exec -i box`、`wsl -d ubuntu`、`cua sb exec dev`）→ 在 probe 确定目标方言后追加解释器路径加 `-c` 参数（POSIX 用 `/bin/sh` 或 `sh`，PowerShell 用 `powershell -NoProfile -Command`，Fish 仅在显式识别时用）。
-3. **中间 shell 二次拼接自检（金丝雀）**：`ssh`、`cua sb exec` 会把后续参数 join 成一行交给远端 shell 再解析。Probe 阶段发一段含单双引号、`$`、换行的固定测试串比对原样返回字节：
-   - 一致 → 直传 argv 追加 `-c <script>`；
-   - 不一致 → 用 `shell_escape` 单引号转义参数，或 base64/`printf` 管道包装给内层 `<sh>` 执行（b64/引号安全字符串不含裸空格），结果缓存于该 profile。
-   所有 `fs_*` 脚本路径参数一律用 `shell_escape` 单引号转义，文件正文绝不放进 argv 字符串（防 ARG_MAX 与引号问题）。
-
-## 2.4 Probe 与 Shell 方言（不探测 `/workspace`）
-
-首次工具调用时惰性 `ensure_connected`（结果缓存，失败不缓存死状态；整体超时固定 15s）：
-
-1. 优先顺序：若 `command` 末尾可执行名明确是 PowerShell（`powershell`/`pwsh`）则先试 PowerShell；若是 `cmd` 则试 cmd；其余先试 POSIX sh 再退 PowerShell。
-2. 采集 `TargetCaps`：
-   - `dialect: Dialect`：`Bash` / `PosixSh` / `Fish` / `PowerShell` / `Cmd`（`bash`/`zsh` 等按具体 shell 名或 PosixSh 归类——用 `ShellKind { name: String, family: DialectFamily }` 表达更清晰：`family` 为 `Posix | Fish | PowerShell | Cmd`，`name` 记录 `bash`、`fish`、`powershell`、`sh` 等具体名字）；
-   - `os` / `arch`（`uname -s/-m` 或 PowerShell `$IsWindows`/`RuntimeInformation`）；
-   - **默认工作目录 `work_root`**：高级配置给了 `cwd` 则 wrapper 里先 `cd` 过去并用它；否则取 shell 启动后的初始目录（POSIX `$PWD`/`pwd`，PowerShell `(Get-Location).Path`）。**完全不检查、不特判 `/workspace`**；
-   - `shell_bin`（内层执行脚本的解释器路径）、`temp_dir`（`${TMPDIR:-/tmp}` 或 `$env:TEMP`）、`home`、工具可用性（`cat`/`mv`/`tail`/`head`/`base64`）。
-3. 内层执行脚本用的解释器与目标 shell 方言对应规则：
-   - 本地/远端 `bash`/`sh`/`zsh` 等 POSIX 兼容 shell：脚本统一用 POSIX sh 兼容语法执行（稳妥），工具描述里把目标 shell 标注为用户配置的 shell 名（如 Bash）并注明「按 POSIX sh/bash 语法执行」。
-   - `fish`：脚本与 wrapper 用 Fish 语法生成，工具描述明确标 **Fish**。
-   - `powershell`/`pwsh`：脚本与 wrapper 用 PowerShell 语法生成（`-NoProfile -Command`），工具描述明确标 **PowerShell**（并区分 Windows PowerShell 5.x 与 PowerShell 7+，probe 记录版本号）。
-   - `cmd`：`cmd /C`，工具描述明确标 **Windows cmd 批处理**。
-4. 探测失败时返回带 `<command>` stderr 的明确错误（区分 `ENOENT` 本机没这个程序、SSH 认证/连接失败、容器不存在或未运行），让模型能自我修正。
-
-## 2.5 MCP 工具表与 Shell 方言明确提示
-
-### 2.5.1 工具清单（10 个）
-
-保留现有 `shell` + 7 个 `fs_*`（`fs_read`/`fs_write`/`fs_list`/`fs_stat`/`fs_mkdir`/`fs_remove`/`fs_edit`）的工具名、参数与返回 JSON 形状；新增 `fs_push`、`fs_pull` 两个直接二进制复制工具（见 2.7）。`shell` 的 `ShellArgs` 参数契约完全不变（1 MiB `BoundedOutput` 环形缓冲、会话名规则、`timeout_secs=0` 不限、取消优先 `biased select` 全部保留）。
-
-### 2.5.2 工具描述必须写清目标 shell（两层都做）
-
-1. **Boxes 本层（按沙箱绑定的 `BoxesHandler`）**：
-   - `get_info()` 的 `instructions` 写明：「当前沙箱 `<name>` 的目标命令解释器是 **PowerShell 5.1（Windows）**，`shell` 执行的是 PowerShell 命令而不是 bash。请使用 PowerShell 语法与 cmdlet（如 `Get-ChildItem`、`Get-Content`、`$env:VAR`），不要使用 bash 的 `export`、heredoc 或 GNU 专用参数。」
-   - `shell` 工具 `description` 与 `command` 参数 `description` 按 `family`/`name` 动态生成：
-     - PowerShell：「在 PowerShell（<版本>）中执行命令。使用 PowerShell 语法：环境变量用 `$env:NAME`，路径分隔可用 `\` 或 `/`，列出目录用 `Get-ChildItem`（或别名 `ls`），不要用 bash 的 `export A=1` 语法。」
-     - Fish：「在 Fish shell 中执行命令。注意 Fish 不是 POSIX sh：设置环境变量用 `set -x NAME VALUE` 而不是 `export NAME=...` 或 `NAME=... cmd`，字符串与变量展开规则见 Fish 语法。」
-     - Bash / POSIX sh：「在 <Bash/POSIX sh> 中执行命令，可使用标准 POSIX shell 命令与重定向。」
-     - Cmd：「在 Windows cmd 批处理中执行命令，使用 cmd 语法（如 `dir`、`set VAR=value`），不要使用 bash 或 PowerShell 语法。」
-   - `fs_*` 工具描述也去掉「工作目录 `/workspace`」的旧话术，改为「相对路径相对于该沙箱的默认工作目录解析；也接受目标内绝对路径」。
-   - 未 probe 时先按 `command` 名字推断初值（含 `powershell`/`pwsh` 标 PowerShell、含 `fish` 标 Fish、其余暂标 POSIX/Bash），probe 完成后缓存真实方言，后续 `list_tools` 返回精确描述。
-2. **宿主聚合层（`agent_mcp.rs`）**：
-   - 现状 `available_tools_for` 只缓存启动时从默认沙箱拉的一份工具 schema（`upstream_defs`）。只改 boxes 本层会导致模型经宿主 `/mcp` 看到的还是同一份静态描述。
-   - 因此在 `HostHandler::available_tools_for` 生成 `boxes` 工具时，从 `boxes_service` 读取当前已注册的沙箱列表及各自方言摘要，动态写进 `shell`/`fs_*` 的 `description` 和 `sandbox` 参数 `description`：
-     - 例如 `sandbox` 参数说明：`目标沙箱名（省略时用当前会话默认沙箱）。可用沙箱及其命令解释器：default = bash (Linux, 用 Bash/POSIX 语法)；win = powershell.exe (Windows, 必须写 PowerShell 语法)；fishy = fish (必须写 Fish 语法，禁用 export)。`（描述按各沙箱已知 `name`/`family` 实时拼装；沙箱太多时完整列出或列前 30 个并注明可 `sandbox_list` 查询，避免 prompt 无限膨胀）。
-     - `shell` 工具描述前加一句：「不同沙箱的命令解释器不同（可能是 Bash、Fish 或 PowerShell），先看 `sandbox` 参数说明里目标沙箱的解释器类型，按对应 shell 语法写 `command`。」
-     - 转发逻辑继续剥离 `sandbox` 参数后调用对应 `/boxes/tenants/<sandbox>/mcp`（或直连 service），不影响 `BoxesHandler` 自身描述。
-
-## 2.6 统一二进制复制抽象（BinaryCopy）与 `fs_push`/`fs_pull`
-
-### 2.6.1 抽象职责
-
-Boxes 提供统一的**宿主文件系统 ↔ 目标文件系统二进制复制能力**（字节绝不进入模型 token）：
-
-- 对上支撑三个场景：
-  1. MCP 工具 `fs_push`（宿主 → 目标文件）、`fs_pull`（目标文件 → 宿主）；
-  2. `SaveSpace` 的 `sandbox/<name>/` 二进制写入（如 `browser_save` 的 PNG、A2A 下载的文件字节）；
-  3. 内部可复用的本地/远端文件流式读写。
-- 复制目标路径定位：`SaveSpace` 来的相对 `rel` 拼到目标沙箱默认工作目录 `work_root` 下得到目标绝对路径；`fs_push`/`fs_pull` 的目标 `path` 按 `fs_*` 同一规则解析（相对路径基于 `work_root`，绝对路径用原值）。
-
-### 2.6.2 内置默认复制方式（按 `command` 自动识别，零额外配置）
-
-| 识别到的目标类型 | 默认复制方法 | 上传（宿主 → 目标） | 下载（目标 → 宿主） |
-| --- | --- | --- | --- |
-| 本地 shell（`bash`/`sh`/`fish`/`powershell`/`pwsh`/`cmd`） | **LocalFs 直接文件读写** | Boxes 用 `cap-std` 安全目录句柄直接在目标路径写临时文件并原子替换（不起 shell 子进程；`work_root` 下的路径做防 `..`/symlink 边界校验） | 直接从目标路径读字节流写宿主目标临时文件再 rename |
-| `docker exec` | **DockerCp** | `<docker 前缀> cp <宿主源文件> <容器>:<目标绝对路径>` | `<docker 前缀> cp <容器>:<目标绝对路径> <宿主临时文件>`，完成后 rename 到 `local_path` |
-| `podman exec`（含 `wsl ... podman exec` 等带前缀形式） | **PodmanCp** | `<podman 前缀> cp <宿主源文件> <容器>:<目标绝对路径>` | `<podman 前缀> cp <容器>:<目标绝对路径> <宿主临时文件>` |
-| `ssh` | **Sftp** | 由 ssh argv 转成 `sftp` 参数（程序换 `sftp`，`-p` 端口转 `-P`，保留 `-i`/`-F`/`-o`/`user@host`），以 `sftp -b -` 批处理执行 `put`（双引号安全包裹路径） | 同上，批处理执行 `get` |
-| `wsl`（WSL 发行版） | **WslUnc**（Windows 宿主优先） | 提取 `-d <distro>`，用 `<command 的 shell 前缀> wslpath -w <目标绝对路径>` 转成 `\\wsl.localhost\...`（或 `\\wsl$\...`）UNC 路径，Boxes 直接当本地路径读写；`wslpath` 不可用时回退管道流 | 同左，UNC 路径直接读写 |
-| 其他或自动解析不出原生参数 | **Stream 通用流式管道** | 独立 `<command>` 子进程，stdin raw 字节流写入目标临时文件再 `mv`（POSIX `cat` / PowerShell 标准输入流写 `FileStream`） | 独立 `<command>` 子进程，目标把原始字节写到 stdout（`cat` / 文件流 CopyTo），Boxes 从 stdout 流式落盘 |
-
-细节与容错：
-- **引擎 cp 前缀与容器名解析**：从 argv 找到引擎可执行名（`docker`/`podman`）与 `exec` 子命令位置，cp 前缀取 `argv[..exec_index]`（保留前面的 `sudo`/`wsl -d ...` 等前缀，去掉 `exec` 及其后面的容器参数）；在 `exec` 之后跳过选项及其参数（已知带值选项 `-u/--user`、`-w/--workdir`、`-e/--env` 等）取出第一个非选项 token 作为容器名。解析不出容器名时不使用 cp 内置方法，直接走 `Stream`。
-- `docker cp`/`podman cp` 直接覆盖目标文件非原子，适合二进制传输；如需原子保证由目标路径先写临时再 `mv`（Stream 路径默认原子）。`fs_push` 失败或内置默认方法失败时，**自动回退 Stream 重试一次**，返回里如实写 `method: "stream"`；两者都失败才把 stderr 返回给模型。
-- `BinaryCopy` 的读/写接口都做成异步流式（`tokio::io::AsyncRead`/`AsyncWrite` 或 64 KiB 分块 reader/writer），`fs_push`/`fs_pull` 传大文件不全量进内存；`SaveSpace` 来的内存字节（PNG/A2A 文件）写临时文件后走同一接口。
-
-### 2.6.3 高级自定义复制配置（可选 `copy`）
-
-- `CopyProfileConfig { upload: Option<CommandSpec>, download: Option<CommandSpec> }`（字符串或 argv 数组），默认 `None` = 用内置自动默认。
-- 占位符：`{local}` 与 `{remote}`。
-  - `upload`：`{local}` = 宿主侧源文件路径，`{remote}` = 目标侧目标绝对路径。例如自定义 `["custom-cp", "--to", "{local}", "{remote}"]` 或字符串 `"docker -H ssh://box cp {local} myc:{remote}"`。
-  - `download`：`{local}` = 宿主侧目标文件路径（Boxes 传一个同目录临时文件路径，成功后由 Boxes 原子 rename 到最终 `local_path`），`{remote}` = 目标侧源文件绝对路径。
-- 替换规则：argv 数组逐元素检查——元素恰好等于 `{local}`/`{remote}` 时整元素替换（路径含空格也绝对安全）；含占位符的长元素（如 `myc:{remote}`）做子串替换。字符串先用 `shlex` 切分再按同一规则替换；不经本地 shell 解释。
-- 若用户配了自定义 `upload`/`download`：**优先执行自定义模板**，不擅自换内置方式；自定义命令失败时把 stderr 和实际 argv 摘要返回（附 `method: "custom"`），便于用户修正模板（内置默认才会自动回退 Stream）。
-- 工具返回 JSON：`fs_push` 返回 `{path, bytes_written, sha256, method}`，`fs_pull` 返回 `{local_path, bytes_written, sha256, method}`，不返回文件内容。
-
-### 2.6.4 `fs_push`/`fs_pull` 参数与宿主侧路径规则
-
-- `fs_push`：`{ local_path, path, overwrite? = true }`；`fs_pull`：`{ path, local_path, overwrite? = true }`（均 `deny_unknown_fields`，`sandbox` 路由参数由宿主注入并剥离）。
-- 宿主侧 `local_path` 边界（防提示词注入把 `~/.ssh` 等私密文件传去远端，或把远端文件写进 `~/.bashrc`）：
-  - 支持传 `local/<相对路径>`（与 `SaveSpace` 寻址规则一致）或宿主工作目录内的相对路径；统一解析到 `SaveSpace.local_root`（宿主工作目录）下，用跨平台 `cap-std` 目录能力校验拒绝 `..` 逃逸与符号链接逃逸。
-  - 如需允许宿主其他目录作为 `local_path` 根，通过 `SaveSpace`/`HostConfig` 的显式本地允许根列表配置（默认只有 `local_root`）。不创建任何额外「交换目录空间」实体。
-- `fs_read`/`fs_write` 的 `encoding=base64` 保留兼容（小片段用），描述注明「跨宿主传输大文件或二进制请用 `fs_push`/`fs_pull`」。
-
-## 2.7 `SaveSpace`：纯寻址规则 + Boxes 写入能力（不是实际空间）
-
-1. **去掉「实体空间」语义**：`SaveSpace` 只是 `local/<rel>` 与 `sandbox/<name>/<rel>` 两条命名规则 + `allow_local`/`allow_sandbox` 两个权限开关，不拥有也不创建任何沙箱目录。
-   - 删除 `SaveSpace.sandbox_workspaces_root` 字段（构造函数改为 `SaveSpace::new(local_root)` 加 `.with_sandbox_writer(...)` 等 builder，全部调用点同步改）。
-   - 沙箱侧根由 boxes 自己按沙箱 `work_root` 决定，`SaveSpace` 不关心目标真实目录在哪。
-2. **`SandboxWriter` 接口（放在 `core`，`core` 不依赖 `boxes`）**：
-   ```rust
-   #[async_trait::async_trait]
-   pub trait SandboxWriter: Send + Sync {
-       async fn write_sandbox_file(&self, name: &str, rel: &Path, bytes: &[u8]) -> Result<String, String>;
-   }
-   ```
-   返回目标内实际写入路径字符串（`target_path`）。在 `boxes` 里为 `Service` 实现它：检查沙箱 `name` 已注册（未注册报错）→ `ensure_connected` 拿 `work_root` 与 `BinaryCopy` → 把 `rel` 写到目标 `<work_root>/<rel>`（先校验 `rel` 无 `..`/绝对路径越界，`SaveSpace` 已做一遍解析）→ 返回目标路径。
-3. **方法改异步**：`SaveSpace::write_file`、`ResolvedFile::write`、`ResolvedDir::write_file` 改为 `pub async fn`。结构体字段保持 owned `Send`（`ResolvedDir` 可跨 `.await` 持有，`a2a.rs` 的 `save_reply_files` future 继续 `Send`）。
-   - `local/` 分支：在 `local_root` 上用跨平台 `cap-std` 写入。
-   - `sandbox/` 分支：`sandbox_writer` 必须已注入，否则报错「未配置沙箱写入器」（不再 fallback 写宿主目录——彻底贯彻「寻址规则而非实体空间」）。
-4. **返回结构**：`SavedFile` 删除 `host_path` 字段，改为 `{ logical_path, target, tenant: Option<String>, target_path: Option<String>, size }`（`local/` 时 `target_path` 可填本地绝对路径字符串，沙箱时填目标内路径）。`browser/mcp.rs` 返回 JSON 改为 `{save_as, target, bytes, source, target_path}`（去掉 `host_path`）。`browser_e2e.rs` 相关断言同步更新。
-5. **宿主单实例分发与权限**：`host.rs` 只建一个带 `sandbox_writer = boxes_service` 的 `SaveSpace`，同时交给 `build_infer`（A2A/`delegate`）、`browser_manager` 和 `HostState`（供 `local_fs_write` 用，删除 `tools.rs` 临时 new 的行为）。
-   - `local_fs_write` 的 `sandbox/<t>/...` 分支在调用前先过 scope 的 `sandbox_allow` 检查（见 2.8）。
-
-## 2.8 `shell` 与 `fs_*` 的命令通道执行（保留第 2 部分核心机制）
-
-### 2.8.1 `shell`（独立 `<command>` 子进程管道）
-
-- 对外契约不变；foreground/background `action=run` 都 spawn 独立 `<command>` 子进程（不占用 `fs_*` 常驻通道）。stdin：foreground `null`、background `piped`；stdout/stderr 并发读取。
-- wrapper：不硬编码 `/workspace`、`HOME=/workspace` 或 `-w`；默认在目标 shell 默认目录（或高级 `cwd`）运行。POSIX wrapper 在探测到的 `temp_dir` 下建 pid 目录并 `setsid`（保留现有进程组与取消时杀组的思路）；PowerShell wrapper 在 `$env:TEMP` 下记录进程并用 `taskkill /PID <pid> /T /F`（或 CIM 子进程遍历）做超时/取消清理；Fish wrapper 用 Fish 语法；Cmd 用 `cmd` 包装并 `taskkill /T /F`。
-- `tokio::process::Command` 的本机进程组设置加 `#[cfg(unix)]`（Windows 用 `child.kill()`/`kill_on_drop`）。远端清理如实为 best-effort。
-
-### 2.8.2 `fs_*`（7 个，在目标内执行）
-
-- 路径规则：拒绝 NUL 与空串（`fs_list` 默认 `.`）；相对路径相对 `work_root`（沙箱默认目录）解析（允许 `.`/`..`）；绝对路径接受目标文件系统绝对路径（`/...` 或 Windows `C:\...`）；不再限制必须在 `/workspace` 下。返回 JSON 字段与现有 `fs.rs` 保持一致。
-- **通道 A（常驻 shell 命令通道，给短元数据）**：
-  - 每沙箱按需保留 1 条：POSIX 起 `<command...> sh`（不带 `-i`，stdin/stdout/stderr 管道）；PowerShell 起 `<command...> powershell -NoProfile`（裸 REPL，启动先发 `$function:prompt = { '' }` 清提示符，不用可能等 EOF 的 `-Command -`）；Fish 沙箱元数据脚本若用简单 POSIX 工具调用则仍用探测到的内层 sh（或按 Fish 写单行脚本，包装一致即可）。
-  - 内部 `AsyncMutex` 串行使用；脚本带随机 128 位 nonce 的 `BEGIN`/`END_<code>` 标记，内层 stdin `< /dev/null`，参数单引号转义；忽略上一个 `END` 到本次 `BEGIN` 之间的残余噪音字节。
-  - 内部超时固定 20s；超时/EOF/标记异常即杀掉该常驻子进程并丢弃，下次自动重开；幂等读（`fs_list`/`fs_stat`）自动重试一次；重开失败退化为一次性 `<command>` 子进程执行。空闲 5 分钟自动关闭释放连接。提供全局开关 `IRIS_BOXES__PERSISTENT_SHELL=off` 可关掉复用便于排障（默认开，不是单沙箱配置项）。
-- **通道 B（独立 `<command>` 子进程 raw 字节流，给内容读写）**：
-  - `fs_read`：子进程 stdout 直接吐 raw 文件字节，**文本行扫描/分页、`auto` 检测非 UTF-8/NUL、base64 编码全在 Boxes 本地做**（目标不需要 `base64`，单次返回原始字节上限 1 MiB 保留）。
-  - `fs_write`：Boxes 本地把 content 按 utf8/base64 解码成原始字节，流式写进子进程 stdin 由目标写临时文件再原子 `mv`（POSIX `test -L` 拒写 symlink；PowerShell 标准输入流 CopyTo `FileStream` + `Move-Item`）。小文本写可用通道 A 优化（可选），首版统一走通道 B 保证代码路径只有一条、行为可预测。
-  - `fs_edit`：经通道 B 读入 Boxes（上限 32 MiB），用与现有完全相同的 Rust 字符串匹配规则在本地校验并替换，再经通道 B 原子写回（对目标零 python/sed 依赖，语义 100% 保留）。
-  - `fs_list`/`fs_stat`/`fs_mkdir`/`fs_remove`：优先通道 A（失败退一次性子进程），输出结构化记录（PowerShell `ConvertTo-Json -Compress`；POSIX 避免解析 `ls` 而用 shell glob/test 或 `find -print0` 记录）在 Boxes 组装现有 JSON 字段。`fs_remove` 拒绝删根、非空目录须 `recursive=true`、symlink 只删链接本身。
-
-## 2.9 多配置管理、`boxes` 库化与宿主/作用域集成
-
-### 2.9.1 `boxes` 收敛为纯库（去掉 UDS 多 uid 守护进程）
-
-- 删除 `crates/boxes/src/main.rs`（`boxes serve` 二进制）及 UDS 多 uid 授权（`TenantAccess`、`TenantConfig.uids`、`SO_PEERCRED` 校验、`IRIS_BOXES__TENANTS`、`socket_dir` 共享组权限逻辑）。`tenant.rs` 只保留 `validate_tenant` 名字规则（以及沙箱名错误提示）。
-- `Config` 保留：新的 `sandboxes`、`shell.default_timeout_secs`（可选 `peer_command_template` 也可放这里或由宿主管理），保留 `upstream`（`IRIS_BOXES__UPSTREAM__URL` 转发到上游 boxes MCP，若 `upstream` 仍被用到则留，否则可一并清理——默认保留代码改动小）与 `http`（如 `http_router` 不需要从环境读 token 则简化）。
-- `daemon.rs` 保留 `http_router`（`/tenants/{tenant}/mcp`、`GET/POST /sandboxes`、`DELETE /sandboxes/{tenant}`，Bearer `HttpToken` 校验）供桌面 `.nest("/boxes", ...)` 使用；删掉 UDS `serve_unix`/`router` 和 `spawn_reaper`；`embed.rs` 里的 `serve_tcp_embedded`/`serve_with_backend` 若只测自己且宿主不用（`host.rs` 直接用 `http_router`）则精简或删除，避免维护死装配代码。`README.md` 中的 `cargo run -p boxes ... serve` 说明同步删除。
-- `infer` 的 `BoxesConfig`（`crates/infer/src/config.rs:104` 默认 `/run/iris/sockets/boxes.sock`）：那是 irisOS 非嵌入旧默认。把 `BoxesConfig::default()` 的 `socket`/`tenant` 默认改为空字符串（默认不自动注入 boxes UDS；桌面嵌入已显式置空不受影响），并清理 `infer` 测试中对旧默认 `/run/iris/sockets/boxes.sock` 的断言（`irisos` 脚本已删除，`bootc-verify` 断言早已随之移除）。
-
-### 2.9.2 `Service` 与 `SandboxInfo`
-
-- `Service::new(config)`（测试可注入内部 command runner 工厂 `Service::with_runner(...)`），无 backend 参数。
-- `SandboxInfo` 改为 `{ name, command, source, dialect: Option<String>, os: Option<String>, connected: bool, active_sessions: usize }`（序列化可同时带 `tenant` = `name` 兼容旧字段名读取；删掉 `container`、`running` 或把 `running` 含义注明改为 profile 可用/连接中——建议干净用 `connected` 并同步更新测试）。`dialect` 在 probe 后填真实方言名（如 `powershell`、`bash`、`fish`），未 probe 时给按 `command` 推断的初值。
-- `list_sandboxes()`：只列 profile 注册表内容（不再扫宿主目录、不查容器标签、不阻塞逐个 probe 远端）。
-- `create_sandbox(name, command)`：校验名字与 `command`（含 `-t` 拒绝），重名报错，写入 runtime 存储，返回 `SandboxInfo`（惰性连接）。
-- `delete_sandbox(name)`：拒绝 `default` 与 `source = config`、拒绝有活跃 exec 的沙箱；其余断开 Boxes 子进程/常驻通道、清会话表、从注册表和 `sandboxes.json` 移除。绝不碰目标文件/容器。
-- HTTP `/sandboxes`：`POST` body `{name, command, cwd?}`（旧 `{tenant}` 返回 `400` 提示需带 `command`），`DELETE` 语义改为只移除连接配置；`upstream` 模式下 `/sandboxes` 管理接口维持返回 `501` 的现有约定。
-
-### 2.9.3 宿主接线与 `ScopeRegistry` 补齐
-
-- `host.rs`：删 `EngineTarget`/`EngineBackend`/`CliBackend` 连接、`reconcile`、`create_sandbox("default")` 容器调用、`spawn_reaper` 与 `format_box_endpoint`，直接 `boxes::service::Service::new(boxes_cfg)`，`http_router` 继续 `.nest("/boxes", ...)`（仅回环）。宿主机无 Podman/Docker 也能启动 `iris-app` 与 `serve_headless`。
-- `sandbox_*` 工具：`sandbox_create` schema 改为 `{name, command}`，`required: ["name", "command"]`，描述说明「只注册连接，不创建容器；之后用 `sandbox` 参数选择执行沙箱」；`call_sandbox` 传给 `create_sandbox(name, command)`；`sandbox_delete` 继续拒绝 `default`。`call_sandbox` 增加 scope 防御（非本机 `is_local_conversation` 拒绝）。
-- `scope.rs` / `agent_mcp.rs` / `peer_a2a.rs` 修复（对齐大版本 PRD 规则）：
-  1. `ScopeSnapshot` 加 `sandbox_allow: Option<Vec<String>>` 并在 `snapshot()` 拷贝；
-  2. `update_peer_policy` 修复 `entry.sandbox_allow = sandbox_allow`（删掉 `let _ =`）；
-  3. 新增 `resolve_sandbox_for_scope(input, scope)`：未传 `sandbox` 用 `scope.default_sandbox`（空则 `"default"`）；显式传则 `validate_tenant` 后查 `scope.sandbox_allow`（`Some(list)` 不在列表即报越权错误）；
-  4. `run_scoped_call` 把 `scope` 传给 `call_upstream`、`call_local`、`call_sandbox`；`call_upstream` 对 `boxes` 用上述函数解析并剥离 `sandbox` 后转发 `/boxes/tenants/<name>/mcp`；`local_fs_write` 的 `sandbox/` 分支同样先过 `resolve_sandbox_for_scope`；
-  5. `peer_a2a.rs` 在 `acl.sandbox` 为空时回退到 `peer-<peer_id 前12位>` 而非 `None`/`default`；
-  6. 对端 `sandbox_*` 强制 `Off` 逻辑保持不动。
-
-### 2.9.4 对端专属沙箱 `command` 来源（已确认的 fail-closed + 模板）
-
-- 对端专属沙箱 `peer-...` 的 `command` 只能来自：
-  a) 用户/管理员为该名字显式配置的静态 `sandboxes` profile 或已创建的同名 profile；
-  b) 可选全局高级配置 `peer_command_template`（字符串或数组，`{name}` 占位符替换为对端沙箱名，规则同 `copy` 模板替换；例如 `["podman", "exec", "-i", "peer-{name}"]`）。
-- 两者都没配时：**fail closed**，对端调用 `shell`/`fs_*` 返回「对端沙箱 `<name>` 未配置连接命令」明确错误，绝不默认本机 `bash`/`sh`。本地用户显式 `sandbox_create("peer-...", "...")` 配过也算已配置（用户知情授权）。
-
-### 2.9.5 沙箱默认策略
-
-- 按主人决定**保持沙箱默认放行**：`policy.rs` 现有预设不改默认 `allow`（`shell`/`fs_*`/`fs_push`/`fs_pull`/`sandbox_*` 继续默认放行），更新 `policy.rs` 注释说明「沙箱默认放行是明确产品决策；沙箱工具描述会写明目标解释器与环境」。`local_*` 本机层默认策略不动。
-- 旧环境变量（`IRIS_BOXES__ENGINE_*`、`IRIS_BOXES__IMAGE*`、`IRIS_APP__SANDBOX_IMAGE`、`IRIS_APP__SANDBOX_ENGINE`、`IRIS_BOXES__TENANTS` 等）若仍被设置：启动打印一次明确迁移警告（提示已被 `command` 连接器模式取代，不再使用容器引擎），不静默忽略造成「以为在隔离容器里」的误解。
-
-## 2.10 全平台兼容（本次就做：Linux / macOS / Windows 宿主）
-
-1. **`core::rooted_fs` 改用 `cap-std` 并解除 `#[cfg(unix)]` 限制**：
-   - `core/Cargo.toml` 增加 `cap-std`（workspace 统一管理版本）；`lib.rs` 中去掉 `rooted_fs` 的 `#[cfg(unix)]`（`daemon` 保持 `#[cfg(unix)]` UDS 脚手架）。
-   - `rooted_fs` 对外函数签名中的 `std::os::fd::OwnedFd` 全部改为 `cap_std::fs::Dir`（跨平台目录能力句柄）：`open_root(path)` 用 `cap_std::fs::Dir::open(cap_std::ambient_authority(), path)` 打开根，后续 `open_file_read`/`open_file_write`/`open_file_edit`/`stat`/`mkdir_all`/`write_atomic_at` 等基于 `Dir` 的相对 `open_with`/`open_dir`（`OpenOptions::follow(FollowSymlinks::No)`）与 `rename`/`remove_file`/`remove_dir` 实现；`write_atomic_at` 在同目录创建临时文件写完后 `Dir::rename` 替换（Windows 上 `rename` 覆盖已存在文件用 `cap-std` 的替换语义或先移除目标——用 `cap_std::fs::Dir` 支持的替换接口处理 Windows 已有目标文件替换，实施时按 `cap-std` 实际 API 核实）。
-   - `core::rooted_fs` 单测（含 symlink 逃逸、FIFO 测试——FIFO `mkfifo` 测试改为 `#[cfg(unix)]` 或普通特殊文件测试）改为跨平台运行；Windows 符号链接需要开发者模式/权限，测试中创建不了 symlink 时跳过该项或用 junction 替代说明。
-2. **`SaveSpace` 与 `local_tools` 去 Unix 类型**：
-   - `SaveSpace` 使用改后的跨平台 `rooted_fs`/`cap-std` 写 `local/`，`sandbox/` 交给 `SandboxWriter`（本机沙箱 `LocalFs` 也用同一套 `cap-std`），彻底修掉 `f337daf` 的非 Unix 编译破坏。
-   - `local_tools.rs`：`root_fd()` 改返回 `cap_std::fs::Dir`（函数名可改 `root_dir()`），删除 `std::os::fd::OwnedFd`；`local_shell` 按平台分支：
-     - Linux：保留 `/bin/bash` + Landlock（`landlock` crate 移到 `[target.'cfg(target_os = "linux")'.dependencies]`，`landlock.rs` 和 `lib.rs` 的 `pub mod landlock` 加 `#[cfg(target_os = "linux")]`），进程组用 `process_group(0)` 与 `signal` 杀组；
-     - macOS：`/bin/sh`（或 `/bin/bash`）`-c` 执行，`process_group(0)` 管理，无 Landlock（工具描述注明「macOS 下无 Landlock 内核目录隔离，由策略审批保护」）；
-     - Windows：`powershell -NoProfile -Command <command>`（找不到 `powershell` 时用 `pwsh`），`kill_on_drop(true)` 与 `child.kill()` 结束进程（`taskkill /T /F` 尽力清理子树）。
-   - `desktop/Cargo.toml`：`rustix`（`process` feature）移到 Unix target 依赖，仅保留给 Unix 进程组/信号逻辑使用（或改用纯标准/tokio API 直接移除桌面 `rustix`）。
-3. **其余 Unix-only 编译点平台门控**：`desktop` 中 `browser/cdp.rs`、`manager.rs`、`secrets.rs`（文件 `0o600` 权限设置用 `#[cfg(unix)]`，Windows 依赖用户 profile 目录 ACL）、`conversations.rs`、`memory.rs`、`peer/store.rs`、`peer/tls.rs`、`host.rs` 及 `infer`（`cards.rs`/`executor.rs`/`server.rs`/`tasks.rs`）、`skill`/`khala` 的 `serve_unix` UDS 入口与 `signal::unix`、`process_group` 引用：逐一用 `#[cfg(unix)]` 门控（非 Unix 不提供 UDS 监听或返回明确「该平台请用回环 HTTP」错误；`khala`/`skill` 的 TCP/HTTP MCP 路由本身不依赖 UDS 的部分保持全平台可用）。`core::McpConfig` 的 `socket` 字段已有非 Unix 报错逻辑（`mcp.rs:508-510`），保留。
-4. **验证方式（如实说明，不虚报）**：
-   - Linux nix devShell 内：跑 `cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` 全绿。
-   - 跨平台编译与测试验证：nix devShell 默认缺 Windows/macOS 交叉链接器与 C 依赖工具链（`rusqlite bundled` 等 build script 需要目标 C 编译器），因此：
-     - 在 Linux 上额外做 **Windows GNU target 交叉 `cargo check`**（nixpkgs 提供 `pkgsCross.mingwW64` 交叉工具链或 `cargo check --target x86_64-pc-windows-gnu`，`check` 不链接最终二进制但会跑 build script，需要对应 mingw cc——把交叉工具链按需用 `nix shell` 临时引入，**不改动默认 devShell 的常规构建要求**）；
-     - 或新增 GitHub Actions 矩阵（`ubuntu-latest`、`macos-latest`、`windows-latest`）跑 `cargo check -p iris-app` 与 `cargo test -p core` 作持续保障。实施时以能在本环境实际跑通的交叉 `cargo check` 结果为准，跑不了的目标平台如实标注未实跑。
-
-## 2.11 电脑使用工具（后续独立工作包，不进本次 boxes 改造）
-
-- 不阻塞本次 boxes 薄沙箱连接器落地；仅在 PRD 留定接口边界，避免后续返工：
-  - 用 `cua-spacesd-client` Rust 库（MIT）封装自己的 `pc_*` rmcp 工具（截图返回 `ContentBlock::image`，兼顾无障碍树文本 + 元素点击与坐标点击）；
-  - 挂载方式照抄 `browser_*`：独立 `/api/computer/mcp` Streamable HTTP + scope token 鉴权（检查 `scope.sandbox_allow`）+ 作为 `McpConfig` 直接下发 infer（不走会丢图片的 `HostHandler::call_upstream`）；
-  - 沙箱 profile 允许可选 spacesd 关联信息（不违反 `command` 唯一必填），与 `shell`/`fs_*` 共用 `sandbox` 名字；观察类工具与动作类工具的策略可单独配置。
+1. **未注册沙箱不静默执行**：在一个没有任何额外配置的新会话里，让模型对不存在的沙箱名执行 `shell`，得到「沙箱不存在、请先创建」的明确错误，宿主本机没有任何命令被执行、也没有新目录被创建。
+2. **连接配置不合法被拒**：把含管道符或重定向符的连接串配置成沙箱，配置里的内容不会被宿主 shell 执行；带伪终端的容器执行连接在保存时被拒并给出修正建议；把空连接串或含控制字符的配置保存时被拒。
+3. **不可达目标明确报错**：把一个指向不存在的主机或不存在容器的连接配置设为默认沙箱，执行 `shell` 得到明确的连接失败原因（区分本机程序不存在、远程认证失败、容器不存在），**不会退到宿主本机执行命令**。
+4. **方言自动识别与提示**：在 PowerShell、Fish、Bash 三种沙箱各执行一次命令后，模型收到的工具描述与会话说明里分别明确写着 PowerShell（含版本）、Fish（并提示 Fish 的环境变量写法）、Bash/POSIX sh；在 PowerShell 沙箱里模型能一次写对 PowerShell 语法而不被描述误导成 Bash。
+5. **不把宿主方言当目标方言**：在 Linux/macOS 宿主上连一个 Windows 侧沙箱，探测结果为 PowerShell 且工具描述按 PowerShell 生成，未出现宿主本机 shell 的语法提示；探测失败时返回明确错误而不是按宿主方言继续执行。
+6. **默认沙箱保护**：调用删除工具删 `default` 时被拒；尝试用同名新建覆盖来自配置的静态沙箱时被拒；列表里始终能看到 `default`。
+7. **跨沙箱隔离**：两个已注册沙箱各自在工作目录里建文件，用其中一个沙箱的文件工具读不到另一个沙箱的文件；一个沙箱里启动的后台会话不会出现在另一个沙箱的会话列表。
+8. **共用沙箱的共享语义**：两条会话都使用同一个沙箱时，会话甲写的文件在会话乙里可见且内容一致；界面上有沙箱可共享给多会话的说明。
+9. **对端越权被拒**：对端会话省略沙箱选择参数时使用它自己的专属沙箱；显式传 `default` 或其他非授权名字被拒并说明原因；对端拿不到沙箱列表与沙箱创建、删除、查看这组工具，即使策略里被误配为启用也仍然不可用。
+10. **对端无连接配置时失败关闭**：对端专属沙箱既没有被显式登记连接方式、也没有配置全局对端连接模板时，对端调用 `shell` 得到明确错误，**宿主本机上没有任何命令被执行**。
+11. **对端策略即时生效**：管理员把某个沙箱加入对端的允许名单后，该对端已有会话立刻可以路由到新沙箱；移出名单后立刻就不可用。
+12. **不往目标写自研程序**：在一个全新容器沙箱里执行 shell 命令、读写文件、送入与取回文件后，检查目标环境未留下任何自研常驻程序或辅助二进制。
+13. **统一二进制复制跨平台一致**：分别在本机 shell、容器、远程主机、Windows 侧环境的沙箱里送达一个几十兆的随机二进制文件再取回，宿主与目标两侧校验值一致、字节完全相同、内容未进入模型上下文；内置方式失败时自动回退并如实说明使用的方式。
+14. **自定义复制模板**：配置自定义上传与下载模板（含带空格路径）后送入与取回都走自定义命令；模板命令失败时返回明确错误与实际执行的参数摘要，不静默改用内置方式。
+15. **宿主侧传输边界**：让模型把目标文件取回到宿主工作目录之外的路径（向上跳目录或经符号链接逃逸）时被拒；把宿主工作目录里的文件送入目标成功且校验值一致。
+16. **路径穿越防护**：在沙箱文件工具里传「向上跳很多级」的相对路径或指向沙箱外的符号链接写入，被拒绝且没有在沙箱工作目录之外落文件。
+17. **保存空间寻址正确**：浏览器保存的图片与协作会话收到的附件保存到「某沙箱下的相对路径」后，模型能用该沙箱的文件工具读到一致字节、返回信息里给的是目标内路径；宿主上没有被凭空创建同名沙箱目录。
+18. **跨平台宿主寻址**：在 Windows 与 macOS 宿主的桌面端执行本机文件读写、沙箱保存与沙箱工具，全部可用；本机文件安全校验在两平台上同样拒绝越界与符号链接逃逸。
+19. **退出重启后接管**：创建两个运行期沙箱并确认可用后退出应用，重启后列表里两个沙箱仍在且仍可用；宿主退出期间目标环境里的文件保持原样。
+20. **旧配置迁移提示**：带上旧的容器引擎与镜像类配置启动宿主，启动时出现一次明确提示说明已改为连接方式模式、不会起隔离容器，不静默忽略。
 
 ---
 
-# 第三部分：测试、验收与文件清单
+## 六、文档边界
 
-## 3.1 测试与验收契约
-
-1. **配置与命令解析单测**：
-   - `command` 字符串（引号、`~`）与数组解析；空串、控制字符拒绝。
-   - shell 末尾识别与方言初判：`bash`、`podman exec -i box bash`、`fish`、`powershell.exe`、`ssh user@host`、`wsl -d ubuntu`、`cua sb exec dev` 各自追加正确参数。
-   - `podman exec`/`docker exec` 自动补 `-i`、拒绝 `-t`/`-it` 并给修正建议；`ssh` 自动补 `BatchMode=yes`。
-   - 静态配置同名冲突报错；`default` 自动补齐且不可删；未注册沙箱名返回「沙箱不存在」错误。
-2. **工具表与方言描述测试**：
-   - boxes 本层工具表恰好 10 个（`shell` + 7 `fs_*` + `fs_push` + `fs_pull`），`deny_unknown_fields` 生效。
-   - 本地 PowerShell 沙箱（用假 `command` 或 mock runner 指定 `family=PowerShell`）：`shell` 工具描述、`command` 参数描述、`instructions` 明确含 `PowerShell` 与 PowerShell 示例，且不含「执行 bash」误导文案；Fish 沙箱描述明确含 `Fish` 与 `set -x` 提示；Bash 沙箱标 Bash/POSIX。
-   - 宿主聚合层 `HostHandler::available_tools_for` 对 `boxes` 工具生成的 `sandbox` 参数描述包含各已注册沙箱名与各自解释器类型（如 `default = ... bash`、`win = ... PowerShell`），模型调用前可见；转发前 `sandbox` 被剥离。
-3. **本地 POSIX shell 全工具测试（无 Podman 环境）**：
-   - `shell` foreground 退出码与 stdout/stderr、background `output`/`send`/`kill`/`list`、同名冲突、超时/取消进程清理、1 MiB 截断提示。
-   - 7 个 `fs_*`：默认工作目录用临时目录（验证默认不探测 `/workspace`，把 `work_root` 设为某个普通目录而非 `/workspace` 时一切正常），覆盖文本行分页逐字节一致（含 `\r\n`）、目标 PATH 无 `base64` 时 `fs_read` 自动 base64 仍正确、`fs_write` 原始字节含 NUL、`fs_edit` 唯一性/`replace_all`、symlink 拒写、`fs_list` 深度、`fs_stat`、`fs_mkdir`、`fs_remove` 非空保护。
-4. **多沙箱隔离与生命周期**：
-   - 两个沙箱 A/B 会话表与默认目录文件互不可见；`sandbox="B"` 路由正确。
-   - `create_sandbox` 不动容器；`delete_sandbox` 后目标目录内文件仍存在；`default` 与 `config` 沙箱不可删。
-   - runtime `sandboxes.json` 持久化重载；`shutdown()` 清理本地子进程。
-5. **统一二进制复制（BinaryCopy）测试**：
-   - 本地沙箱 `LocalFs`：直接读写目标路径且 `method = "local"`，16 MiB 随机二进制 sha256 一致、不进入模型 token。
-   - 自定义 `copy.upload`/`download` 模板：用测试辅助命令（如 `cp` 或自定义复制脚本）配置 `{local}`/`{remote}` 占位符（含路径带空格场景验证整元素替换），断言自定义模板被调用且 `method = "custom"`；模板退出非零时返回 stderr 而非静默成功。
-   - `Stream` 兜底：内置 copy 方法注入失败时自动回退 Stream 且字节一致，`method` 如实标 `"stream"`。
-   - 宿主 `local_path` 用 `../` 或 symlink 逃逸、根外绝对路径拒绝。
-   - 引擎前缀解析单测：`podman exec -i mybox`、`wsl -d u docker exec -u root -w /app -i box2` 正确解析出 cp 前缀与容器名（`podman` + `mybox`；`wsl -d u docker` + `box2`），无法解析时回退 Stream。（`podman cp`/`sftp` 真实环境测试用 `#[ignore]` 或环境具备时运行。）
-6. **`SaveSpace` 寻址规则测试**：
-   - `SaveSpace` 不含也不创建任何沙箱宿主目录：写 `sandbox/alice/out/a.png` 时调用注入的 `SandboxWriter` 收到 `name="alice"`、`rel="out/a.png"`、原字节，宿主不存在 `boxes/workspaces/alice` 目录被创建；`allow_sandbox=false` 或 `allow_local=false` 拒绝对应前缀；未注入 writer 时报错不静默写宿主。
-   - 集成：沙箱注册为本地 shell（`cwd` 或默认目录指向临时目录），`browser_save`/`browser_screenshot.save_as` 保存 PNG 到 `sandbox/<t>/pics/...` 后，模型用 `fs_read` 或目标目录能读到一致字节，返回 JSON 含 `target_path` 且不含 `host_path`；A2A `save_reply_files` 传 `save_dir="sandbox/<t>/out"` 编译通过并正确落盘（跨 `.await` 仍 `Send`）。
-   - 同步改写 `core/src/save_space.rs` 单测（`#[tokio::test]`）与 `crates/desktop/tests/browser_e2e.rs` 中沙箱保存断言。
-7. **会话作用域与对端规则测试**：
-   - `ScopeSnapshot.sandbox_allow` 被正确拷贝；`update_peer_policy` 更新后旧 scope 立即生效。
-   - 对端省略 `sandbox` 路由到 `default_sandbox`；显式传 `default` 或其他名字被拒；`sandbox_*` 在工具列表和调用中均被禁（保留 `host_multisession.rs` 断言并把 `/bin/true` mock 换成无引擎 `Service::new`）。
-   - `local_fs_write` 传 `sandbox/<越权沙箱>/x` 被 scope 拦截。
-   - 对端 `acl.sandbox` 为空回退 `peer-<id12>`；未配 `command` 也无 `peer_command_template` 时对端调用 fail-closed 报错（断言不在本机目录执行任何命令）；配了 `peer_command_template`（含 `{name}` 替换）后路由到预期命令。
-8. **全平台兼容测试与编译检查**：
-   - `core::rooted_fs`（基于 `cap-std`）与 `SaveSpace` 单测跨平台编写：路径越界拒绝、逃逸 symlink 拒绝、原子写、覆盖已有文件、`fs_edit` 替换在目标目录上通过。
-   - Linux devShell 内 `cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings` 全绿。
-   - Windows 交叉 `cargo check`（或 CI 三平台 `cargo check -p iris-app`）通过；未能在本机跑到的平台在交付说明里如实列出验证方式。
-9. **容器与 SSH 实连测试（`#[ignore]` 或环境检测）**：无 `/workspace` 容器用 `podman exec -i` 正常跑（证明不再硬编码 `/workspace`）；带 `-t` 被拒；本机有 `pwsh` 时 PowerShell 沙箱 `shell`/`fs_*`/`fs_push`/`fs_pull` 全通。
-10. **残留清理检查**：仓库中无 `irisos/` 代码残留引用（`scripts/verify.sh` 与 `nix flake check` 离线目标已通过验证），无 `boxes serve` UDS 多 uid 文档残留。
-
-## 3.2 受影响文件清单
-
-**本轮已完成的 irisOS → 仅 PRD 清理（已执行，非待办）**：
-- 已删除：`irisos/` 整个目录（28 个实现/测试/配置文件）、`irisos.example.toml`、`.agents/skills/irisos-build/`（构建 skill）、`docs/guide/irisos.md`、`docs/plan/irisos-todo.md`。
-- 已新增：`docs/prd/irisos.md`（合并原部署/设计/TODO 要点的唯一 irisOS PRD，标注暂缓实现）。
-- 已更新：`scripts/verify.sh`（门禁改为 cargo test/clippy/fmt + 离线脚本语法检查）、`flake.nix`（devShell 去 `skopeo` 及 irisOS 注释、离线 `checks.verify` 去 python3/irisOS 步骤）、`README.md`（链接与配置/测试说明）、`docs/design/architecture.md`、`docs/plan/final-state.md`、`docs/research/overview.md` 中对已删文件的链接（历史审计记录 `docs/audit/current-version.md` 作为时点记录保留原文）。
-- 已验证：`nix build .#checks.x86_64-linux.verify --offline` 通过。
-
-**后续 boxes 连接器实施待改清单**：
-- `crates/boxes/`：
-  - 删除：`src/main.rs`、`backend/` 下容器引擎 backend（`engine.rs`、`cli.rs`、`mock.rs`、`mod.rs` 的 `ContainerBackend`/`ContainerSpec`；如用 backend 目录放 connector mock 可重组）、`tests/cli_podman.rs`、`tests/podman.rs`、`tests/podman.rs` 相关容器测试、`tenant.rs` 中标签/`TenantAccess`/容器名逻辑、`embed.rs` 中不再使用的守护进程入口。
-  - 改造：`Cargo.toml`（去 `bollard`/`ssh-engine`/`rustix`，加 `shlex`、`shell-escape`；保留 `core` 依赖用于 `SandboxWriter`）、`config.rs`（精简到 `sandboxes`/`shell`/`http`/`upstream`/`peer_command_template`）、`service.rs`（Profile Registry + `SandboxWriter` impl + `BinaryCopy` 调用）、`shell.rs`（去 `/bin/sh` `/tmp` `/workspace` 硬编码，按方言 wrapper + 独立子进程）、`fs.rs` 改名为 `fs_tools.rs`（只放模型工具层逻辑，与底层目录边界模块 `core::rooted_fs` 名字分开，内部目标侧执行走通道 A/B）、`mcp.rs`（方言感知描述 + 10 工具）、`daemon.rs`（只留回环 `http_router` 与管理接口，去 UDS/reaper）、`lib.rs`、`README.md`。
-  - 新增模块（内聚优先）：`profile.rs`/`registry`（沙箱条目与持久化）、`probe.rs`（探测与方言识别）、`channel.rs`（常驻命令通道与独立子进程流）、`copy.rs`（`BinaryCopy` 与自定义模板替换）、`tenant.rs` 只留 `validate_tenant`。
-- `crates/core/`：`Cargo.toml` 加 `cap-std`；`src/lib.rs`（`rooted_fs` 去掉 `#[cfg(unix)]`）；`src/rooted_fs.rs`（基于 `cap_std::fs::Dir` 重写并保持薄封装函数名）；`src/save_space.rs`（纯寻址规则 + 权限 + async writer，去 `sandbox_workspaces_root` 与 `host_path`）；`src/tool/a2a.rs`（`save_reply_files` 的 `dir.write_file` 加 `.await`）。
-- `crates/infer/`：`src/config.rs` 的 `BoxesConfig` 默认 `socket`/`tenant` 置空（去 `/run/iris/sockets/boxes.sock` 默认）及相关默认断言测试；`src/server.rs`/`executor.rs`/`tasks.rs`/`cards.rs` 的 Unix-only 代码 `cfg` 门控。
-- `crates/desktop/`：`Cargo.toml`（`landlock`/`rustix` 移到 Unix target 依赖）；`src/lib.rs`（`landlock` 模块 `cfg`）；`src/host.rs`、`src/state.rs`（持有共享 `SaveSpace`）、`src/tools.rs`（`sandbox_create` schema、`local_fs_write` 走 scope + 共享 writer `.await`）、`src/agent_mcp.rs`（`resolve_sandbox_for_scope`、传 `scope`、动态沙箱方言 schema/描述、`sandbox_create` `command`）、`src/scope.rs`（补 `ScopeSnapshot.sandbox_allow` 与 `update_peer_policy` 修复）、`src/peer_a2a.rs`（空 sandbox 回退 `peer-<id12>`）、`src/browser/mcp.rs`（`write_file(...).await` 与返回字段去 `host_path`）、`src/local_tools.rs`（`cap-std` `Dir` 与跨平台 `local_shell`）、`src/landlock.rs` 及 Unix-only 文件权限/进程组代码 cfg 门控；`src/policy.rs` 仅更新注释与说明（默认放行保持不变）。
-- `crates/desktop/tests/`：`browser_e2e.rs`（沙箱保存断言改目标侧 + 无 `host_path`）、`host_multisession.rs`（去 `/bin/true` backend mock、补 `sandbox_allow` 测试）、`host_live_boot.rs`（无 Podman 启动验证）。
-- `crates/skill/`、`crates/khala/`、`crates/irish/`：仅做非 Unix 目标编译所需的 `cfg(unix)` 门控与对应 cargo test 修复（如交叉 `cargo check` 暴露）。
-- `iris-app/` 前端：`src/lib/tool-terminal.ts`（`sandbox_create` 带长 `command` 时 echo 省略 `command` 只显示名字，补单测）；`policy.ts` 分组名称不变（沙箱默认放行策略弹窗里仍可手动切 `ask`/`off`）。
-- `infer`/`docs`：`docs/prd/boxes.md` 重写为连接器契约；`docs/prd/iris-app.md`（沙箱段落改为连接器与 scope 规则、去掉 `default` 建容器与 `/workspace` 硬编码说法，保留默认放行与对端白名单规则）、`docs/prd/browser.md`（5.0 `sandbox/` 说明改为寻址规则 + 经 Boxes 二进制复制写入目标默认目录，去掉 bind 直写与 `/workspace` 硬编码、`host_path` 字段说明）、`docs/prd/peer.md`（对端沙箱 `command` fail-closed 与 `peer_command_template` 说明）、`docs/prd/components.md` 中 boxes 描述、`docs/design/config.md`（`IRIS_BOXES__*` 变量表重写为连接器变量，删除 `irisos.toml` 渲染段落或标注归档）、`README.md` 中 `boxes serve` 命令行示例与 boxes 套接字示例同步更新。
-
-## 3.3 非阻塞的小决策（实施时按推荐默认直接做，除非主人另有指示）
-
-1. 工具数量从 8 增到 10（新增独立 `fs_push`/`fs_pull`），schema 与策略分组最清晰（备选是把 `local_path` 塞进 `fs_read`/`fs_write` 保持 8 个，但不推荐）。
-2. HTTP 路径继续沿用 `/tenants/{name}/mcp` 与 `/sandboxes` 路径不变，`SandboxInfo` 主字段用 `name`（序列化附带 `tenant` 别名兼容），`sandbox` 工具路由参数名保持 `sandbox`。
-3. `upstream` 转发保留（不连上游 URL 时不启用），`peer_command_template` 放在全局 `boxes::Config` / 宿主配置中（不作为单个沙箱必填项）。
+接口路由、配置字段与环境变量、命令拼接与二次解析模板、探测命令与方言判定细节、工具参数定义、统一二进制复制的引擎前缀解析规则、保存空间寻址映射表、测试与验收命令、受影响文件清单以及历史调研与缺口记录，全部见 `docs/design/contracts/boxes-connector.md`；沙箱环境服务的接口契约见 `docs/design/contracts/boxes.md`。

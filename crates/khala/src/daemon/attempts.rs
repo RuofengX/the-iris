@@ -49,10 +49,10 @@ use super::args::parse_usage;
 use super::error::OpError;
 use super::mcp::tool_result;
 use super::session::GraphHandle;
-use crate::graph::{Actor, AttemptBinder, AttemptGrant, AttemptScope, Role, WriteOp};
-use crate::util::attempt_token;
 #[cfg(not(unix))]
 use crate::config::EndpointToken;
+use crate::graph::{Actor, AttemptBinder, AttemptGrant, AttemptScope, Role, WriteOp};
+use crate::util::attempt_token;
 #[cfg(unix)]
 use core::daemon::{SocketOptions, apply_socket_permissions};
 use core::infer::Cancel;
@@ -180,6 +180,7 @@ const DIR_CHECK_INTERVAL: Duration = Duration::from_millis(10);
 /// （`fchmod`/`fchown`）；目录已存在则只校验权限与属组，不符就报错，
 /// 不去改可能是别的服务共享的目录。
 #[cfg(unix)]
+#[allow(clippy::useless_conversion)] // macOS 与 Linux 的 raw mode 类型位宽不同
 fn ensure_socket_dir(dir: &Path, mode: u32, group: Option<u32>) -> Result<(), String> {
     let _guard = SOCKET_DIR_LOCK
         .lock()
@@ -198,8 +199,11 @@ fn ensure_socket_dir(dir: &Path, mode: u32, group: Option<u32>) -> Result<(), St
         if created {
             rustix::fs::fchown(&file, None, group.map(rustix::process::Gid::from_raw))
                 .map_err(|error| format!("设置节点套接字目录属组失败：{error}"))?;
-            rustix::fs::fchmod(&file, rustix::fs::Mode::from_raw_mode(mode.try_into().unwrap()))
-                .map_err(|error| format!("设置节点套接字目录权限失败：{error}"))?;
+            rustix::fs::fchmod(
+                &file,
+                rustix::fs::Mode::from_raw_mode(mode.try_into().unwrap()),
+            )
+            .map_err(|error| format!("设置节点套接字目录权限失败：{error}"))?;
             return Ok(());
         }
         let actual_mode = meta.permissions().mode() & 0o7777;

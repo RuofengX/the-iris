@@ -33,6 +33,12 @@ export function initTheme(): void {
       applyThemeMode(event.matches ? "dark" : "light")
     }
   })
+  // 同源各窗口共享 localStorage：主窗口切换日夜模式时副窗口实时跟随（副窗口切换也会同步主窗口）。
+  window.addEventListener("storage", (event) => {
+    if (event.key === STORAGE_KEY || event.key === null) {
+      applyThemeMode(readStoredTheme() ?? systemTheme(media))
+    }
+  })
 }
 
 export function toggleThemeMode(): ThemeMode {

@@ -38,7 +38,7 @@ impl LocalTools {
         let root_for_child = root.clone();
         #[cfg(target_os = "linux")]
         let mut cmd = {
-            let mut c = tokio::process::Command::new("/bin/bash");
+            let mut c = core::process::silent_tokio_command("/bin/bash");
             c.arg("--noprofile").arg("--norc").arg("-c").arg(command);
             unsafe {
                 c.pre_exec(move || {
@@ -56,13 +56,13 @@ impl LocalTools {
             } else {
                 "/bin/sh"
             };
-            let mut c = tokio::process::Command::new(shell);
+            let mut c = core::process::silent_tokio_command(shell);
             c.arg("-c").arg(command);
             c
         };
         #[cfg(windows)]
         let mut cmd = {
-            let mut c = tokio::process::Command::new("powershell");
+            let mut c = core::process::silent_tokio_command("powershell");
             c.arg("-NoProfile").arg("-Command").arg(command);
             c
         };
@@ -392,7 +392,7 @@ async fn kill_and_reap(child: &mut tokio::process::Child) {
     }
     #[cfg(windows)]
     if let Some(pid) = child.id() {
-        let _ = tokio::process::Command::new("taskkill")
+        let _ = core::process::silent_tokio_command("taskkill")
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())

@@ -341,6 +341,45 @@ fn manual_address_requires_brackets_for_ipv6() {
 }
 
 #[test]
+fn mdns_环境开关与默认回环监听() {
+    assert!(!super::discovery::mdns_env_allows(Some("0")));
+    assert!(!super::discovery::mdns_env_allows(Some("FALSE")));
+    assert!(!super::discovery::mdns_env_allows(Some(" False ")));
+    assert!(super::discovery::mdns_env_allows(None));
+    assert!(super::discovery::mdns_env_allows(Some("1")));
+    assert!(super::discovery::mdns_env_allows(Some("true")));
+    assert_eq!(PeerOptions::default().listen, "127.0.0.1:47620");
+}
+
+#[test]
+fn local_lan_ips_纯_rust_探测且地址合法() {
+    let ips = super::local_lan_ips();
+    for ip in &ips {
+        assert!(ip.is_ipv4(), "只收 IPv4: {ip}");
+        assert!(!ip.is_loopback(), "不含回环地址: {ip}");
+    }
+    for (idx, ip) in ips.iter().enumerate() {
+        assert!(!ips[idx + 1..].contains(ip), "地址去重: {ips:?}");
+    }
+}
+
+#[tokio::test]
+async fn 开启_mdns_时_open_立即返回不等待守护进程() {
+    let dir = temp_root("mdns-nonblocking");
+    let mut options = test_options(&dir, "mdns-async");
+    options.allow_mdns = true;
+    let started = std::time::Instant::now();
+    let manager = PeerManager::open(options).expect("打开 PeerManager");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "open 必须立即返回，不能同步等 mDNS: {:?}",
+        started.elapsed()
+    );
+    drop(manager);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn sandbox_and_peer_record_defaults() {
     let record = super::peer_record_for(
         "0123456789abcdef0123456789abcdef",
@@ -1397,7 +1436,11 @@ fn stub_bearer_guard(headers: &axum::http::HeaderMap) -> Result<(), axum::http::
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.starts_with("Bearer ") && value.len() > 7);
-    if ok { Ok(()) } else { Err(axum::http::StatusCode::UNAUTHORIZED) }
+    if ok {
+        Ok(())
+    } else {
+        Err(axum::http::StatusCode::UNAUTHORIZED)
+    }
 }
 
 async fn stub_agents_list(
@@ -1513,7 +1556,10 @@ async fn 远端目录自动刷新缓存且带令牌拉取卡片供委派() {
     let mut found = false;
     for _ in 0..60 {
         let entries = directory.list_remote("local:operator", None).await;
-        if entries.iter().any(|entry| entry.agent_ref == agent_ref && entry.name == "Iris") {
+        if entries
+            .iter()
+            .any(|entry| entry.agent_ref == agent_ref && entry.name == "Iris")
+        {
             found = true;
             break;
         }

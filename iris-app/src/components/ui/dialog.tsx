@@ -61,7 +61,7 @@ function DialogContent({
       <DialogPrimitive.Content
         data-slot="dialog-content"
         className={cn(
-          "dialog-content-motion fixed top-[50%] left-[50%] z-50 grid max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] translate-x-[-50%] translate-y-[-50%] overflow-y-auto wrap-anywhere gap-4 rounded-lg border bg-popover/95 p-4 text-popover-foreground shadow-lg outline-none sm:max-w-lg",
+          "dialog-content-motion fixed top-[50%] left-[50%] z-50 grid max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] translate-x-[-50%] translate-y-[-50%] overflow-y-auto wrap-anywhere gap-3 rounded-[4px] border bg-popover/95 p-4 text-popover-foreground shadow-lg outline-none sm:max-w-lg",
           className
         )}
         {...props}
@@ -70,7 +70,7 @@ function DialogContent({
         {showCloseButton && (
           <DialogPrimitive.Close
             data-slot="dialog-close"
-            className="absolute top-4 right-4 inline-flex size-6 items-center justify-center rounded-sm text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-primary/15 focus-visible:outline-none disabled:pointer-events-none [&_svg]:pointer-events-none [&_svg]:block [&_svg]:size-3.5"
+            className="absolute top-3 right-3 inline-flex size-6 items-center justify-center rounded-sm text-muted-foreground transition-colors duration-150 hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-primary/15 focus-visible:outline-none disabled:pointer-events-none [&_svg]:pointer-events-none [&_svg]:block [&_svg]:size-3.5"
           >
             <XIcon />
             <span className="sr-only">关闭</span>

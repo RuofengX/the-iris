@@ -282,9 +282,11 @@ html[data-skin="lumen"][data-flat="1"] .iris-shell .app-header button:active {
   background-image: none !important;
 }
 
-/* 顶栏 ghost 图标按钮：默认透明、hover 淡底、active 只加深底色 */
+/* 顶栏 ghost 图标按钮：默认透明、hover 淡底、active 只加深底色。
+   侧边栏开关（.topbar-sidebar-btn）已从 agent-slot 移到品牌区最左侧导航位，
+   同样走纯平 ghost 规则；agent-slot 里的身份簇是纯展示 div，不再匹配按钮。 */
 html[data-skin="lumen"][data-flat="1"] .iris-shell .app-header button.top-icon-btn:not(.top-icon-active):not([data-state="open"]),
-html[data-skin="lumen"][data-flat="1"] .iris-shell .topbar-agent-slot button[data-size="icon-sm"]:not([data-state="open"]) {
+html[data-skin="lumen"][data-flat="1"] .iris-shell .app-header button.topbar-sidebar-btn:not([data-state="open"]) {
   background: transparent !important;
   border-color: transparent !important;
   box-shadow: none !important;
@@ -292,14 +294,14 @@ html[data-skin="lumen"][data-flat="1"] .iris-shell .topbar-agent-slot button[dat
 }
 
 html[data-skin="lumen"][data-flat="1"] .iris-shell .app-header button.top-icon-btn:not(.top-icon-active):not([data-state="open"]):hover,
-html[data-skin="lumen"][data-flat="1"] .iris-shell .topbar-agent-slot button[data-size="icon-sm"]:not([data-state="open"]):hover {
+html[data-skin="lumen"][data-flat="1"] .iris-shell .app-header button.topbar-sidebar-btn:not([data-state="open"]):hover {
   background: var(--ln-btn-hover) !important;
   color: var(--foreground) !important;
   box-shadow: none !important;
 }
 
 html[data-skin="lumen"][data-flat="1"] .iris-shell .app-header button.top-icon-btn:not(.top-icon-active):not([data-state="open"]):active,
-html[data-skin="lumen"][data-flat="1"] .iris-shell .topbar-agent-slot button[data-size="icon-sm"]:not([data-state="open"]):active {
+html[data-skin="lumen"][data-flat="1"] .iris-shell .app-header button.topbar-sidebar-btn:not([data-state="open"]):active {
   background: var(--flat-active-bg) !important;
   color: var(--foreground) !important;
   box-shadow: none !important;
@@ -312,8 +314,8 @@ html[data-skin="lumen"][data-flat="1"] .iris-shell .app-header button.top-icon-b
 html[data-skin="lumen"][data-flat="1"] .iris-shell .app-header button.top-icon-btn.top-icon-active:hover,
 html[data-skin="lumen"][data-flat="1"] .iris-shell .app-header button.top-icon-btn[data-state="open"],
 html[data-skin="lumen"][data-flat="1"] .iris-shell .app-header button.top-icon-btn[data-state="open"]:hover,
-html[data-skin="lumen"][data-flat="1"] .iris-shell .topbar-agent-slot button[data-size="icon-sm"][data-state="open"],
-html[data-skin="lumen"][data-flat="1"] .iris-shell .topbar-agent-slot button[data-size="icon-sm"][data-state="open"]:hover {
+html[data-skin="lumen"][data-flat="1"] .iris-shell .app-header button.topbar-sidebar-btn[data-state="open"],
+html[data-skin="lumen"][data-flat="1"] .iris-shell .app-header button.topbar-sidebar-btn[data-state="open"]:hover {
   background: var(--ln-sel-bg) !important;
   color: var(--accent-foreground) !important;
   box-shadow: none !important;
@@ -321,36 +323,17 @@ html[data-skin="lumen"][data-flat="1"] .iris-shell .topbar-agent-slot button[dat
 }
 
 html[data-skin="lumen"][data-flat="1"] .iris-shell .app-header button.top-icon-btn.top-icon-active:active,
-html[data-skin="lumen"][data-flat="1"] .iris-shell .app-header button.top-icon-btn[data-state="open"]:active {
+html[data-skin="lumen"][data-flat="1"] .iris-shell .app-header button.top-icon-btn[data-state="open"]:active,
+html[data-skin="lumen"][data-flat="1"] .iris-shell .app-header button.topbar-sidebar-btn[data-state="open"]:active {
   background: var(--ln-sel-bg) !important;
   box-shadow: none !important;
   filter: var(--flat-active-filter);
   transform: none !important;
 }
 
-/* 顶栏智能体名称胶囊触发钮：同样走纯平 ghost */
-html[data-skin="lumen"][data-flat="1"] .iris-shell .app-header .agent-slot > button:not([data-size="icon-sm"]),
-html[data-skin="lumen"][data-flat="1"] .iris-shell .app-header .agent-slot > button:not([data-size="icon-sm"]):hover,
-html[data-skin="lumen"][data-flat="1"] .iris-shell .app-header .agent-slot > button:not([data-size="icon-sm"]):active {
-  border-radius: var(--ln-r-btn) !important;
-  box-shadow: none !important;
-  transform: none !important;
-}
-html[data-skin="lumen"][data-flat="1"] .iris-shell .app-header .agent-slot > button:not([data-size="icon-sm"]) {
-  background: transparent !important;
-}
-html[data-skin="lumen"][data-flat="1"] .iris-shell .app-header .agent-slot > button:not([data-size="icon-sm"]):hover {
-  background: var(--ln-btn-hover) !important;
-}
-html[data-skin="lumen"][data-flat="1"] .iris-shell .app-header .agent-slot > button:not([data-size="icon-sm"]):active {
-  background: var(--flat-active-bg) !important;
-  filter: var(--flat-active-filter);
-}
-
 /* ========== 5. 分段选择器：平面轨道 + 干净色块滑块 ========== */
 
-html[data-skin="lumen"][data-flat="1"] .iris-shell .iris-segments,
-html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .rail-top .iris-segments {
+html[data-skin="lumen"][data-flat="1"] .iris-shell .iris-segments {
   background: var(--ln-seg-track) !important;
   border: 1px solid var(--border) !important;
   border-radius: var(--ln-r-card) !important;
@@ -358,8 +341,7 @@ html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .rail-top .iris
   backdrop-filter: none !important;
 }
 
-html[data-skin="lumen"][data-flat="1"] .iris-shell .iris-segments button,
-html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .rail-top .iris-segments button {
+html[data-skin="lumen"][data-flat="1"] .iris-shell .iris-segments button {
   border-radius: var(--ln-r-btn) !important;
   transform: none !important;
   transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
@@ -386,8 +368,7 @@ html[data-skin="lumen"][data-flat="1"] .iris-shell .iris-segments button:not(:is
 
 /* 选中分段块：背景/边框/文字（不在此处写 box-shadow，避免碰到 film 灯膜） */
 html[data-skin="lumen"][data-flat="1"] .iris-shell .iris-segments button:is([aria-checked="true"], [aria-pressed="true"]),
-html[data-skin="lumen"][data-flat="1"] .iris-shell .iris-segments button:is([aria-checked="true"], [aria-pressed="true"]):hover,
-html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .rail-top .iris-segments button:is([aria-checked="true"], [aria-pressed="true"]) {
+html[data-skin="lumen"][data-flat="1"] .iris-shell .iris-segments button:is([aria-checked="true"], [aria-pressed="true"]):hover {
   background: var(--ln-seg-thumb) !important;
   color: var(--foreground) !important;
   border-color: var(--flat-seg-border) !important;
@@ -395,8 +376,7 @@ html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .rail-top .iris
 }
 
 /* 非 film 灯膜时，选中分段块只留极轻贴地影（film 时由 lumen.css 灯膜全权接管） */
-html[data-skin="lumen"][data-flat="1"]:not([data-led="film"]) .iris-shell .iris-segments button:is([aria-checked="true"], [aria-pressed="true"]),
-html[data-skin="lumen"][data-flat="1"]:not([data-led="film"]) .iris-shell .session-rail .rail-top .iris-segments button:is([aria-checked="true"], [aria-pressed="true"]) {
+html[data-skin="lumen"][data-flat="1"]:not([data-led="film"]) .iris-shell .iris-segments button:is([aria-checked="true"], [aria-pressed="true"]) {
   box-shadow: var(--ln-seg-shadow) !important;
 }
 
@@ -453,8 +433,8 @@ html[data-skin="lumen"][data-flat="1"] .iris-shell .agent-list button.agent-opti
   color: var(--primary) !important;
 }
 
-/* 新建会话：白卡/卡面细边框扁平块 */
-html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .rail-top button.new-session-btn {
+/* 新建会话：白卡/卡面细边框扁平块（侧栏已改三段结构，不再有 .rail-top 容器） */
+html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail button.new-session-btn {
   background: var(--ln-card-bg) !important;
   background-image: none !important;
   border: 1px solid var(--flat-outline-border) !important;
@@ -463,13 +443,13 @@ html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .rail-top butto
   box-shadow: none !important;
   transform: none !important;
 }
-html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .rail-top button.new-session-btn:hover:not(:disabled) {
+html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail button.new-session-btn:hover:not(:disabled) {
   background: var(--ln-btn-hover) !important;
   border-color: var(--flat-outline-border) !important;
   color: var(--foreground) !important;
   box-shadow: none !important;
 }
-html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .rail-top button.new-session-btn:active:not(:disabled) {
+html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail button.new-session-btn:active:not(:disabled) {
   background: var(--flat-active-bg) !important;
   border-color: var(--flat-outline-border) !important;
   box-shadow: none !important;
@@ -478,40 +458,46 @@ html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .rail-top butto
 }
 
 /* 会话行：默认透明、hover 淡底、当前柔和选中块，零厚边框零阴影 */
-html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .rail-conversations .conv-row {
+html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .conv-row {
   background: transparent !important;
   border: 1px solid transparent !important;
   border-radius: var(--ln-r-btn) !important;
   box-shadow: none !important;
 }
-html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .rail-conversations .conv-row:hover:not(.conv-current) {
+html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .conv-row:hover:not(.conv-current) {
   background: var(--ln-btn-hover) !important;
   border-color: transparent !important;
   box-shadow: none !important;
 }
-html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .rail-conversations .conv-row:active:not(.conv-current) {
+html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .conv-row:active:not(.conv-current) {
   background: var(--flat-active-bg) !important;
   border-color: transparent !important;
   box-shadow: none !important;
 }
-html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .rail-conversations .conv-row.conv-current,
-html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .rail-conversations .conv-row.conv-current:hover {
+html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .conv-row.conv-current,
+html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .conv-row.conv-current:hover {
   background: var(--ln-sel-bg) !important;
   border-color: transparent !important;
   box-shadow: none !important;
 }
 
 /* 内层按钮保持透明，让外层 .conv-row 的底色完整透出 */
-html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .rail-conversations .conv-row .conv-row-main,
-html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .rail-conversations .conv-row .conv-row-main:hover,
-html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .rail-conversations .conv-row .conv-row-main:active {
+html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .conv-row .conv-row-main,
+html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .conv-row .conv-row-main:hover,
+html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .conv-row .conv-row-main:active {
   background: transparent !important;
   border-radius: var(--ln-r-btn) !important;
   box-shadow: none !important;
   transform: none !important;
 }
-html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .rail-conversations .conv-row .conv-row-trash:hover {
-  background: var(--ln-btn-hover) !important;
+
+/* 悬停动作按钮（新窗口打开 / 归档）：保留 20px 方形槽位，只补 hover 底色 */
+html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .conv-row .conv-row-archive {
+  background: transparent !important;
+  box-shadow: none !important;
+}
+html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .conv-row .conv-row-archive:hover {
+  background: color-mix(in srgb, var(--foreground) 10%, transparent) !important;
   box-shadow: none !important;
 }
 
@@ -684,16 +670,19 @@ html[data-skin="lumen"][data-flat="1"] .iris-shell .suggestions button:active {
 
 /* ========== 9. 弹窗、下拉菜单、右侧浏览器面板 ========== */
 
-/* 浮层：纯色弹层底 + 1px 细边框 + 零阴影（亮暗同写，压过 lumen 暗色浮层阴影） */
+/* 浮层：纯色弹层底 + 1px 细边框 + 零阴影（亮暗同写，压过 lumen 暗色浮层阴影）。
+   右键菜单与下拉菜单共用同一套浮层底色与圆角，不能出现两套观感。 */
 html[data-skin="lumen"][data-flat="1"] [data-slot="dialog-content"],
 html[data-skin="lumen"][data-flat="1"] [data-slot="popover-content"],
 html[data-skin="lumen"][data-flat="1"] [data-slot="dropdown-menu-content"],
+html[data-skin="lumen"][data-flat="1"] [data-slot="context-menu-content"],
 html[data-skin="lumen"][data-flat="1"] [data-slot="select-content"],
 html[data-skin="lumen"][data-flat="1"] [data-slot="hover-card-content"],
 html[data-skin="lumen"][data-flat="1"] [data-slot="tooltip-content"],
 html.dark[data-skin="lumen"][data-flat="1"] [data-slot="dialog-content"],
 html.dark[data-skin="lumen"][data-flat="1"] [data-slot="popover-content"],
 html.dark[data-skin="lumen"][data-flat="1"] [data-slot="dropdown-menu-content"],
+html.dark[data-skin="lumen"][data-flat="1"] [data-slot="context-menu-content"],
 html.dark[data-skin="lumen"][data-flat="1"] [data-slot="select-content"] {
   background: var(--popover) !important;
   color: var(--popover-foreground) !important;
@@ -715,6 +704,12 @@ html[data-skin="lumen"][data-flat="1"] .iris-shell [data-browser-panel] {
   border-left: 1px solid var(--border) !important;
   box-shadow: none !important;
   backdrop-filter: none !important;
+}
+/* 窄容器上下堆叠时，浏览器面板只留外层容器提供的顶部分隔线，不再画左边框（与 index.css 容器查询同阈值）。 */
+@container (width < 800px) {
+  html[data-skin="lumen"][data-flat="1"] .iris-shell [data-browser-panel] {
+    border-left: 0 !important;
+  }
 }
 html[data-skin="lumen"][data-flat="1"] .iris-shell [data-browser-panel] [data-slot="select-trigger"] {
   background: var(--ln-card-bg) !important;
@@ -772,3 +767,46 @@ html.dark[data-skin="lumen"][data-flat="1"][data-led="off"] .iris-shell .term-to
   border-color: var(--border) !important;
   box-shadow: none !important;
 }
+
+/* 侧栏紧凑树行收尾（本会话确认参数：0 圆角、24px 行高、2px 6px 内边距，覆盖皮肤默认圆角与内边距） */
+html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .conv-row,
+html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .conv-row:hover {
+  border-radius: 0 !important;
+}
+html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .conv-row .conv-row-main,
+html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .conv-row .conv-row-main:hover,
+html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .conv-row .conv-row-main:active {
+  border-radius: 0 !important;
+  padding: 2px 6px !important;
+}
+html[data-skin="lumen"][data-flat="1"] .iris-shell .session-rail .conv-row:not([data-ctx-archived="1"]):is(:hover, :focus-within) .conv-row-main {
+  padding-right: 42px !important;
+}
+
+/* 紧凑 UI 规范（docs/design/compact-ui-spec.md）：工具卡 4px 外圆角、24px 卡头、8px 内边距 */
+html[data-skin="lumen"][data-flat="1"] .iris-shell .term-tool-card {
+  border-radius: 4px !important;
+}
+html[data-skin="lumen"][data-flat="1"] .iris-shell .term-tool-card > div:first-child {
+  border-radius: 3px !important;
+}
+html[data-skin="lumen"][data-flat="1"] .iris-shell .term-tool-card .term-head {
+  height: 24px !important;
+  min-height: 24px !important;
+  gap: 6px !important;
+  padding: 0 8px !important;
+  border-radius: 3px !important;
+}
+html[data-skin="lumen"][data-flat="1"] .iris-shell .term-tool-card[data-compact="true"] .term-head {
+  min-height: 24px !important;
+  padding: 2px 8px !important;
+}
+html[data-skin="lumen"][data-flat="1"] .iris-shell .term-tool-card[data-compact="true"] .tool-head-right {
+  flex: 0 0 calc(100% - 18px) !important;
+  margin-left: 18px !important;
+}
+
+html[data-skin="lumen"][data-flat="1"] .iris-shell .app-header button {
+  border-radius: 4px !important;
+}
+

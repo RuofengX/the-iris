@@ -44,6 +44,7 @@
 
 pub mod cards;
 pub mod config;
+pub mod context_view;
 pub mod delegate;
 pub mod executor;
 pub mod server;
@@ -55,10 +56,11 @@ pub use delegate::{
     DenyAllMcpInheritance, McpInheritance, NoRemoteDirectory, RemoteAgentConnection,
     RemoteAgentDirectory, RemoteAgentEntry, ToolPolicyFilter,
 };
-pub use executor::{AgentRuntime, InferExecutor, Shared};
+pub use executor::{AgentRuntime, InferExecutor, Shared, session_key};
 pub use server::{
     AgentAccessGate, ExternalAuth, GateDecision, InferError, InferServer, McpInjection, Principal,
-    agents_router, build, external_router, gated_agents_router, uds_router,
+    agents_router, build, external_router, gated_agents_router, local_principal_for_token,
+    uds_router,
 };
 
 /// 任务状态名（`TASK_STATE_*`），转发给上游序列化实现。

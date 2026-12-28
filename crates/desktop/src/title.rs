@@ -11,11 +11,12 @@ use serde_json::json;
 use crate::state::HostState;
 
 const DEFAULT_TITLE: &str = "新对话";
+const WORKSPACE_TITLE: &str = "主工作台";
 const MAX_TITLE_CHARS: usize = 20;
 
 pub fn is_default_title(title: &str) -> bool {
     let t = title.trim();
-    t.is_empty() || t == DEFAULT_TITLE
+    t.is_empty() || t == DEFAULT_TITLE || t == WORKSPACE_TITLE
 }
 
 /// 去掉首行里常见的 Markdown / 代码装饰与引号，压成单行短标题（跳过代码围栏行）。
@@ -27,11 +28,31 @@ fn compact_line(raw: &str, max_chars: usize) -> String {
         .unwrap_or("");
     let cleaned = first_line
         .trim_start_matches(|c: char| {
-            c.is_whitespace() || matches!(c, '#' | '*' | '-' | '+' | '>' | '`' | '"' | '\'' | '「' | '『' | '“')
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '#' | '*' | '-' | '+' | '>' | '`' | '"' | '\'' | '「' | '『' | '“'
+                )
         })
         .trim_end_matches(|c: char| {
-            matches!(c, '`' | '"' | '\'' | '”' | '」' | '』' | '。' | '.' | '，' | ',' | '！' | '!' | '？' | '?' | '：' | ':')
-                || c.is_whitespace()
+            matches!(
+                c,
+                '`' | '"'
+                    | '\''
+                    | '”'
+                    | '」'
+                    | '』'
+                    | '。'
+                    | '.'
+                    | '，'
+                    | ','
+                    | '！'
+                    | '!'
+                    | '？'
+                    | '?'
+                    | '：'
+                    | ':'
+            ) || c.is_whitespace()
         });
     cleaned.chars().take(max_chars).collect()
 }
@@ -56,6 +77,15 @@ fn emit_title(state: &HostState, conversation_id: &str, title: &str) {
         "title",
         json!({ "conversation_id": conversation_id, "title": title }),
     );
+    // 同步推给同一条底层上下文的窗口事件流（副窗口顶栏、内嵌子会话视图）。
+    if let Some(record) = state.conversations.get(conversation_id)
+        && let Some(ctx) = record.context_id.as_deref()
+    {
+        state.context_channels.bind_agent(ctx, &record.agent_ref);
+        state
+            .context_channels
+            .emit(ctx, "title", json!({ "title": title }));
+    }
 }
 
 /// 在 `begin_turn` 成功后立即调用（用户点击发送的那一刻）：
@@ -78,7 +108,15 @@ pub fn trigger_on_first_send(
 
     let provisional = provisional_title(user_text);
     emit_title(state, conversation_id, &provisional);
+    spawn_polish(state, conversation_id, provisional, user_text);
+}
 
+fn spawn_polish(
+    state: &Arc<HostState>,
+    conversation_id: &str,
+    provisional: String,
+    user_text: &str,
+) {
     let state = Arc::clone(state);
     let conversation_id = conversation_id.to_string();
     let user_text: String = user_text.chars().take(400).collect();
@@ -105,6 +143,43 @@ pub fn trigger_on_first_send(
     });
 }
 
+/// 历史遗留默认标题补齐：启动时对「仍是默认标题、已有首条用户消息」的未归档本地会话，
+/// 先按首条提问写本地短标题立即显示在左侧栏，再后台模型精炼（不覆盖用户手改的标题）。
+pub fn backfill_default_titles(state: &Arc<HostState>) {
+    let targets: Vec<(String, String)> = state
+        .conversations
+        .list()
+        .into_iter()
+        .filter(|record| {
+            !record.archived && !record.is_peer_origin() && is_default_title(&record.title)
+        })
+        .filter_map(|record| {
+            let first_user = record.messages.iter().find_map(|m| {
+                if m.role != "user" {
+                    return None;
+                }
+                let text = m
+                    .parts
+                    .iter()
+                    .filter_map(|part| match part {
+                        crate::session::MessagePart::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let trimmed = text.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            })?;
+            Some((record.id, first_user))
+        })
+        .collect();
+    for (id, user_text) in targets {
+        let provisional = provisional_title(&user_text);
+        emit_title(state, &id, &provisional);
+        spawn_polish(state, &id, provisional, &user_text);
+    }
+}
+
 async fn summarize_title(
     state: &Arc<HostState>,
     conversation_id: &str,
@@ -115,8 +190,15 @@ async fn summarize_title(
         return None;
     }
     let registry = state.infer_registry.get()?;
-    let card_id = record.agent_ref.strip_prefix("local:").unwrap_or(&record.agent_ref);
-    let model_ref = registry.get(card_id).await.map(|s| s.model).unwrap_or_default();
+    let card_id = record
+        .agent_ref
+        .strip_prefix("local:")
+        .unwrap_or(&record.agent_ref);
+    let model_ref = registry
+        .get(card_id)
+        .await
+        .map(|s| s.model)
+        .unwrap_or_default();
     let model = (registry.model_factory())(&model_ref).ok()?;
 
     let prompt = format!(
@@ -141,7 +223,10 @@ mod tests {
 
     #[test]
     fn 临时标题_取首行去装饰并限长() {
-        assert_eq!(provisional_title("  # 帮我写一个 Rust 测试\n第二行"), "帮我写一个 Rust 测试");
+        assert_eq!(
+            provisional_title("  # 帮我写一个 Rust 测试\n第二行"),
+            "帮我写一个 Rust 测试"
+        );
         assert_eq!(provisional_title("```json\n{\n  \"id\": 1"), "{");
         assert_eq!(provisional_title(""), DEFAULT_TITLE);
         assert_eq!(provisional_title("```"), DEFAULT_TITLE);
@@ -149,10 +234,24 @@ mod tests {
 
     #[test]
     fn 模型标题清洗_去引号句号与换行() {
-        assert_eq!(clean_generated_title("「会话命名规则」\n解释忽略"), "会话命名规则");
+        assert_eq!(
+            clean_generated_title("「会话命名规则」\n解释忽略"),
+            "会话命名规则"
+        );
         assert_eq!(clean_generated_title("`JSON 渲染修复`。"), "JSON 渲染修复");
         assert_eq!(clean_generated_title("  "), "");
         assert!(is_default_title("新对话"));
         assert!(!is_default_title("JSON 渲染修复"));
+    }
+
+    #[test]
+    fn 历史默认标题可按首条提问即时补齐() {
+        // provisional_title 对常见旧提问直接产出非默认短标题
+        assert_eq!(
+            provisional_title("浏览器搜索一个雪山的照片"),
+            "浏览器搜索一个雪山的照片"
+        );
+        assert_ne!(provisional_title("查看box配置"), DEFAULT_TITLE);
+        assert!(is_default_title("主工作台"));
     }
 }

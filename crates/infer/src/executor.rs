@@ -79,7 +79,8 @@ use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
 use core::protocol::{
-    ARTIFACT_REASONING, ARTIFACT_RESPONSE, META_MCP, META_PARENT_TASK_ID, META_USAGE,
+    ARTIFACT_REASONING, ARTIFACT_RESPONSE, META_MCP, META_PARENT_TASK_ID, META_TOOL_EVENT,
+    META_USAGE,
 };
 use core::{Cancel, Context, End, Inference, McpConfig, McpServer, SessionStore, TaskScope};
 
@@ -148,10 +149,14 @@ pub struct Shared {
     cancels: Mutex<HashMap<String, CancelEntry>>,
     /// 按最终归属主体（`owner`）的运行中任务数。
     running: Mutex<HashMap<String, usize>>,
+    /// context_id 到运行中回合的插话队列（steer）。
+    steers: std::sync::Arc<Mutex<HashMap<String, core::SteerQueue>>>,
     /// 按主体的并发任务上限（默认无上限）。
     limits: Mutex<HashMap<String, usize>>,
     /// 宿主注入的统一文件保存目录空间（供 A2A / delegate 产物保存使用）。
     save_space: Mutex<Option<core::save_space::SaveSpace>>,
+    /// 底层上下文折叠配置（所有会话默认开启；宿主改配置后新任务立即生效）。
+    pub compact_config: std::sync::RwLock<core::compact::CompactConfig>,
 }
 
 impl Shared {
@@ -165,9 +170,27 @@ impl Shared {
             sessions: Mutex::new(HashSet::new()),
             cancels: Mutex::new(HashMap::new()),
             running: Mutex::new(HashMap::new()),
+            steers: std::sync::Arc::new(Mutex::new(HashMap::new())),
             limits: Mutex::new(HashMap::new()),
             save_space: Mutex::new(None),
+            compact_config: std::sync::RwLock::new(core::compact::CompactConfig::default()),
         }
+    }
+
+    /// 写入上下文折叠配置（下次新任务读取时生效）。
+    pub fn set_compact_config(&self, config: core::compact::CompactConfig) {
+        *self
+            .compact_config
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = config;
+    }
+
+    /// 读取当前上下文折叠配置。
+    pub fn compact_config(&self) -> core::compact::CompactConfig {
+        self.compact_config
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
 
     /// 注入统一文件保存目录空间（宿主工作目录 + 各沙箱 workspace）。
@@ -249,6 +272,44 @@ impl Shared {
         }
     }
 
+    /// 向某个上下文正在运行的回合投递一条中途插话（steer）；没有运行中的回合时返回 false。
+    pub fn steer_context(&self, context_id: &str, text: &str) -> bool {
+        let queues = self
+            .steers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(queue) = queues.get(context_id) else {
+            return false;
+        };
+        queue.push(text.to_string());
+        true
+    }
+
+    /// 取消某个上下文（`contextId`）下正在跑的所有任务，返回取消的任务数。
+    pub fn cancel_context(&self, context_id: &str) -> usize {
+        let entries = self
+            .cancels
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut count = 0;
+        for entry in entries.values() {
+            if entry.context_id == context_id {
+                entry.cancel.cancel();
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// 某个上下文是否有任务正在运行（取消登记表里存在该上下文的任务）。
+    pub fn is_context_running(&self, context_id: &str) -> bool {
+        self.cancels
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .values()
+            .any(|entry| entry.context_id == context_id)
+    }
+
     /// 取消某张卡片正在跑的所有任务。
     pub fn cancel_card(&self, card_id: &str) {
         let entries = self
@@ -324,6 +385,7 @@ struct CancelEntry {
     owner: String,
     cancel: Cancel,
     card: String,
+    context_id: String,
 }
 
 impl InferExecutor {
@@ -361,6 +423,7 @@ impl AgentExecutor for InferExecutor {
                     owner: principal.clone(),
                     cancel: cancel.clone(),
                     card: self.agent.id.clone(),
+                    context_id: ctx.context_id.clone(),
                 },
             );
         // 生命周期守卫：早退、失败或 panic 都会清掉取消句柄；panic 时任务停在
@@ -456,6 +519,11 @@ async fn inheritable_mcp(
         return Vec::new();
     };
     let filter = registry.mcp_inheritance();
+    eprintln!(
+        "infer：inheritable_mcp 检查上下文 {}，收到原始 iris.mcp 共 {} 项",
+        ctx.context_id,
+        configs.len()
+    );
     let mut out = Vec::new();
     for config in configs {
         if filter.inheritable(&config).await {
@@ -463,6 +531,104 @@ async fn inheritable_mcp(
         }
     }
     crate::delegate::dedup_mcp(out)
+}
+
+/// 折叠工具结果转成 `iris.tool_event` 事件体（与 `delegate` 的 emit 格式兼容）。
+///
+/// `id` 用工具调用 id（`ToolResult.call`），前端 `ToolPart` 按它配对；`output`
+/// 是解析后的 JSON 摘要，去掉 `covered_indices` 这类大数组以控制事件体积。
+fn compact_tool_event(result: &ToolResult) -> Value {
+    let text: String = result
+        .content
+        .iter()
+        .filter_map(|content| match content {
+            rig_core::completion::message::ToolResultContent::Text(text) => {
+                Some(text.text.as_str())
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let parsed = serde_json::from_str::<Value>(&text).ok();
+    let error_text = if result.is_error {
+        let reason = parsed
+            .as_ref()
+            .and_then(|value| value.get("errors"))
+            .and_then(Value::as_array)
+            .map(|errors| {
+                errors
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join("；")
+            })
+            .filter(|text| !text.is_empty())
+            .unwrap_or_else(|| text.chars().take(300).collect());
+        Some(reason)
+    } else {
+        None
+    };
+    let output = match parsed {
+        Some(value) => compact_event_output_summary(&value),
+        None => serde_json::json!(text.chars().take(300).collect::<String>()),
+    };
+    let mut event = serde_json::json!({
+        "id": result.call.to_string(),
+        "name": result.name.as_str(),
+        "state": if result.is_error { "output-error" } else { "output-available" },
+        "input": { "tool": result.name.as_str() },
+        "output": output,
+    });
+    if let Some(error_text) = error_text {
+        event["errorText"] = Value::String(error_text);
+    }
+    event
+}
+
+/// 折叠工具结果摘要：保留 `block_id`/`blocks`/`topic`/`folded_chars`/`ok` 等，
+/// 去掉 `covered_indices`（可能上千项）。
+fn compact_event_output_summary(value: &Value) -> Value {
+    fn block_summary(block: &Value) -> Value {
+        let mut summary = serde_json::Map::new();
+        if let Some(object) = block.as_object() {
+            for key in ["block_id", "tier", "topic", "folded_chars", "summary"] {
+                if let Some(item) = object.get(key) {
+                    summary.insert(key.to_string(), item.clone());
+                }
+            }
+        }
+        Value::Object(summary)
+    }
+    let mut out = serde_json::Map::new();
+    if let Some(object) = value.as_object() {
+        for key in ["ok", "block_id", "tier", "topic", "folded_chars"] {
+            if let Some(item) = object.get(key) {
+                out.insert(key.to_string(), item.clone());
+            }
+        }
+        if let Some(blocks) = object.get("blocks").and_then(Value::as_array) {
+            out.insert(
+                "blocks".to_string(),
+                Value::Array(blocks.iter().map(block_summary).collect()),
+            );
+        }
+        for key in ["errors", "warnings"] {
+            if let Some(items) = object.get(key).and_then(Value::as_array) {
+                let list: Vec<Value> = items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|text| {
+                        Value::String(text.split_whitespace().collect::<Vec<_>>().join(" "))
+                    })
+                    .collect();
+                out.insert(key.to_string(), Value::Array(list));
+            }
+        }
+    }
+    if out.is_empty() {
+        return value.clone();
+    }
+    Value::Object(out)
 }
 
 /// 带 `iris.tool_event` 的 StatusUpdate（顶层 metadata）。
@@ -787,13 +953,41 @@ async fn run_task(
         },
     };
     let step_saves = save_tx.clone();
+    let steer_queue = core::SteerQueue::default();
+    shared
+        .steers
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(context_id.clone(), steer_queue.clone());
+    struct SteerGuard {
+        steers: std::sync::Arc<Mutex<HashMap<String, core::SteerQueue>>>,
+        context_id: String,
+    }
+    impl Drop for SteerGuard {
+        fn drop(&mut self) {
+            self.steers
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(&self.context_id);
+        }
+    }
+    let _steer_guard = SteerGuard {
+        steers: std::sync::Arc::clone(&shared.steers),
+        context_id: context_id.clone(),
+    };
     let mut inference = Inference::new(model, context)
         .with_tools(tools)
         .with_task_scope(scope)
         .with_cancel(cancel.clone())
+        .with_steer(steer_queue)
         .with_step_hook(move |context| {
             let _ = step_saves.send(context.clone());
         });
+    // 底层上下文折叠：所有会话（普通、子代理、对端）默认开启，每个新任务读最新配置。
+    let compact_cfg = shared.compact_config();
+    if compact_cfg.enabled {
+        inference = inference.with_compact(compact_cfg);
+    }
     if let Some(temperature) = agent.temperature {
         inference = inference.with_temperature(temperature);
     }
@@ -920,6 +1114,17 @@ async fn run_task(
             None,
         );
         send(&tool_sender, &tool_cancel, update);
+        // 四个折叠工具额外上抛 `iris.tool_event`，让界面能按 call id 配对并展示
+        // 摘要块（其余工具由宿主自己的 MCP 端点上报，不在这里重复）。
+        if core::compact::COMPACT_TOOL_NAMES.contains(&result.name.as_str()) {
+            let event = compact_tool_event(result);
+            let metadata = HashMap::from([(META_TOOL_EVENT.to_string(), event)]);
+            send(
+                &tool_sender,
+                &tool_cancel,
+                tool_event_update(&tool_task, &tool_context, metadata),
+            );
+        }
     };
 
     let outcome = inference.run_streaming_with_tools(on_event, on_tool).await;
@@ -1162,7 +1367,9 @@ async fn effective_tools(
     let configs: Vec<McpConfig> = serde_json::from_value(value.clone()).map_err(|error| {
         A2AError::invalid_params(format!("{META_MCP} 不是合法的 MCP 服务器列表: {error}"))
     })?;
-    for config in configs {
+    // 本机回环 MCP 注入归因头（哪个上下文/任务调的工具，供宿主把工具卡与审批
+    // 事件送回对应会话）；公网地址绝不注入，避免把内部标识外泄。
+    for config in inject_context_headers(configs, &ctx.task_id, &ctx.context_id) {
         let prefix = config.prefix_tools;
         let server = McpServer::connect(config)
             .await
@@ -1174,6 +1381,45 @@ async fn effective_tools(
         tools.extend(extra);
     }
     Ok(tools)
+}
+
+/// 给本机回环 MCP 条目注入上下文/任务归因头（公网 URL 不动）。
+fn inject_context_headers(
+    configs: Vec<McpConfig>,
+    task_id: &str,
+    context_id: &str,
+) -> Vec<McpConfig> {
+    configs
+        .into_iter()
+        .map(|mut config| {
+            if is_loopback_mcp(&config) {
+                config
+                    .headers
+                    .insert("X-Iris-Context-Id".to_string(), context_id.to_string());
+                config
+                    .headers
+                    .insert("X-Iris-Task-Id".to_string(), task_id.to_string());
+            }
+            config
+        })
+        .collect()
+}
+
+/// MCP 条目是否指向本机回环（`url` 的 host 是 `127.0.0.1` 或 `localhost`）。
+/// 走 Unix 域套接字的条目（`socket` 有值）也是本机。
+fn is_loopback_mcp(config: &McpConfig) -> bool {
+    if config.socket.is_some() {
+        return true;
+    }
+    let Some(url) = config.url.as_deref() else {
+        return false;
+    };
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    parsed
+        .host_str()
+        .is_some_and(|host| host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost"))
 }
 
 fn store_error(error: core::StoreError) -> A2AError {
@@ -2758,6 +3004,7 @@ mod tests {
                 owner: NO_PRINCIPAL.to_string(),
                 cancel: Cancel::new(),
                 card: AGENT.to_string(),
+                context_id: "ctx-panic".to_string(),
             },
         );
         drop(TaskGuard {
@@ -2788,5 +3035,109 @@ mod tests {
         drop(guard);
         assert_eq!(shared.task_owner("t-done").as_deref(), Some(NO_PRINCIPAL));
         assert!(shared.lineage.lock().unwrap().contains_key("t-done"));
+    }
+
+    #[test]
+    fn 回环_mcp_注入上下文头而公网不注入() {
+        let configs = vec![
+            McpConfig {
+                name: "host".to_string(),
+                url: Some("http://127.0.0.1:5000/api/mcp".to_string()),
+                ..McpConfig::default()
+            },
+            McpConfig {
+                name: "local-hello".to_string(),
+                url: Some("http://localhost:5000/api/mcp".to_string()),
+                ..McpConfig::default()
+            },
+            McpConfig {
+                name: "remote".to_string(),
+                url: Some("https://example.com/mcp".to_string()),
+                ..McpConfig::default()
+            },
+        ];
+        let out = inject_context_headers(configs, "task-1", "ctx-1");
+        assert_eq!(
+            out[0].headers.get("X-Iris-Context-Id").map(String::as_str),
+            Some("ctx-1")
+        );
+        assert_eq!(
+            out[0].headers.get("X-Iris-Task-Id").map(String::as_str),
+            Some("task-1")
+        );
+        assert_eq!(
+            out[1].headers.get("X-Iris-Context-Id").map(String::as_str),
+            Some("ctx-1")
+        );
+        assert!(out[2].headers.is_empty(), "公网 MCP 不得带内部标识");
+    }
+
+    #[test]
+    fn 折叠工具事件按_call_id_配对并去掉大数组() {
+        let result = ToolResult {
+            call: rig_core::completion::message::CallId::from_wire("call-42"),
+            name: ToolName::new("compress").unwrap(),
+            content: vec![rig_core::completion::message::ToolResultContent::Text(
+                rig_core::completion::message::Text::new(
+                    json!({
+                        "ok": true,
+                        "blocks": [{
+                            "block_id": "b1",
+                            "tier": 1,
+                            "topic": "修登录",
+                            "covered_indices": [1, 2, 3, 4],
+                            "folded_chars": 1200
+                        }],
+                        "errors": [],
+                        "warnings": []
+                    })
+                    .to_string(),
+                ),
+            )],
+            is_error: false,
+        };
+        let event = compact_tool_event(&result);
+        assert_eq!(event["id"], "call-42");
+        assert_eq!(event["name"], "compress");
+        assert_eq!(event["state"], "output-available");
+        assert_eq!(event["output"]["blocks"][0]["block_id"], "b1");
+        assert_eq!(event["output"]["blocks"][0]["folded_chars"], 1200);
+        assert!(
+            event["output"]["blocks"][0]
+                .get("covered_indices")
+                .is_none(),
+            "事件不携带超长下标数组"
+        );
+        assert!(event.get("errorText").is_none());
+    }
+
+    #[test]
+    fn 折叠工具失败事件带错误摘要() {
+        let result = ToolResult {
+            call: rig_core::completion::message::CallId::from_wire("call-7"),
+            name: ToolName::new("compress").unwrap(),
+            content: vec![rig_core::completion::message::ToolResultContent::Text(
+                rig_core::completion::message::Text::new(
+                    json!({"ok": false, "errors": ["区间太小"]}).to_string(),
+                ),
+            )],
+            is_error: true,
+        };
+        let event = compact_tool_event(&result);
+        assert_eq!(event["state"], "output-error");
+        assert_eq!(event["errorText"], "区间太小");
+    }
+
+    #[tokio::test]
+    async fn 折叠配置默认开启并可逐次更新() {
+        let shared = shared().await;
+        assert!(shared.compact_config().enabled, "所有会话默认开启折叠");
+        let mut config = shared.compact_config();
+        config.enabled = false;
+        config.model_context_limit = 64_000;
+        shared.set_compact_config(config.clone());
+        let read = shared.compact_config();
+        assert!(!read.enabled);
+        assert_eq!(read.model_context_limit, 64_000);
     }
 }

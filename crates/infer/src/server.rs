@@ -27,8 +27,8 @@
 //!
 //! 智能体由 [`Registry`] 在运行时管理：`/agents/<id>/...` 按 id 把请求交给该卡片自己
 //! 的官方 `jsonrpc_router` / `rest::rest_router` / `agent_card_router`；卡片增删改查
-//! 只对外 HTTP 入口开放。建卡时卡片自带的 `mcp` 连不上或列工具失败会返回 400
-//! （[`CardError::Invalid`]，错误文案指明是卡片 `mcp` 的连接失败）。
+//! 只对外 HTTP 入口开放。建卡时单个卡片自带的 `mcp` 连不上或列工具失败只记警告
+//! 并跳过，不阻断整张卡片创建。
 //!
 //! 嵌入模式（infer 跑在宿主进程自己的 tokio 运行时里，例如 `iris-app`）：
 //! 宿主用 [`crate::config::Config::into_embedded`] 注入内存里的 token 与 boxes MCP
@@ -63,11 +63,11 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tower::ServiceExt;
 
-use core::protocol::META_MCP;
 #[cfg(unix)]
 use core::daemon::shutdown_signal;
 #[cfg(unix)]
 use core::daemon::{SocketOptions, bind_unix_with};
+use core::protocol::META_MCP;
 use core::{McpConfig, McpServer, SessionStore};
 
 use crate::cards::{CardError, ModelFactory, Registry, RegistryOptions, validate_agent_id};
@@ -146,9 +146,7 @@ impl Connected<axum::serve::IncomingStream<'_, tokio::net::UnixListener>> for Pe
 /// 的 `UdsOrigin` 标记与卡片视图一致。
 #[cfg(not(unix))]
 impl Connected<axum::serve::IncomingStream<'_, tokio::net::TcpListener>> for PeerUid {
-    fn connect_info(
-        _stream: axum::serve::IncomingStream<'_, tokio::net::TcpListener>,
-    ) -> Self {
+    fn connect_info(_stream: axum::serve::IncomingStream<'_, tokio::net::TcpListener>) -> Self {
         Self(None)
     }
 }
@@ -265,6 +263,14 @@ pub(crate) fn self_principal() -> String {
 fn token_principal(token: &[u8]) -> Principal {
     let digest = Sha256::digest(token);
     Principal(format!("token:{}", hex::encode(&digest[..8])))
+}
+
+/// 对外 HTTP 入口的 Bearer token 对应的主体名（`token:<sha256 前 8 字节 hex>`）。
+///
+/// 与推理请求走对外入口（带同一个 token）时的主体一字不差：宿主用它算出会话键
+/// （`infer::session_key`）去只读读取 `SessionStore` 里的原生上下文。
+pub fn local_principal_for_token(token: &str) -> String {
+    token_principal(token.as_bytes()).0
 }
 
 /// 等退出信号：Ctrl-C（Unix 还等 SIGTERM）。`label` 是日志里的进程名。

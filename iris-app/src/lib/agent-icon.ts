@@ -49,7 +49,7 @@ export function isAvatarPresetIcon(icon?: string | null): boolean {
 
 /** 彩色 emoji 字体栈：优先彩色 emoji，避免落到黑白线框 emoji。 */
 export const EMOJI_FONT_FAMILY =
-  '"Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", sans-serif'
+  '"Iris Noto Color Emoji", "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif'
 
 /** 清洗头像输入：去首尾空白，最多保留 8 个 Unicode 码点（够放复杂 emoji，防止长文本撑坏网格）。 */
 export function cleanAgentIcon(raw: string): string {

@@ -343,9 +343,10 @@ html[data-skin="lumen"] .app-header button[data-state="open"] {
   color: var(--accent-foreground) !important;
 }
 
-/* 状态灯珠：本体的微亮，不撒大光圈 */
+/* 状态灯珠：只抹掉外发光阴影，不写死颜色。
+   颜色由 top-bar.tsx 的 statusOf / sidebar 的 subagentStateDot 通过 bg-* 类决定
+   （就绪绿、待审批橙、运行中主色、失败红），写死绿色会把失败与未配置状态一起染绿。 */
 html[data-skin="lumen"] .status-light {
-  background: #65b67c !important;
   box-shadow: none !important;
 }
 
@@ -464,11 +465,11 @@ html[data-skin="lumen"] .term-status.running {
   color: var(--primary) !important;
 }
 
-/* 折叠过程段标题 */
-html[data-skin="lumen"] .process-segment > button {
+/* 折叠过程段标题（思考与工具折叠条共用 .process-toggle） */
+html[data-skin="lumen"] .process-segment .process-toggle {
   border-radius: var(--ln-r-btn) !important;
   line-height: 16px;
-  transition: color 0.14s ease;
+  transition: color 0.14s ease, background-color 0.14s ease;
 }
 
 /* ============ LED 灯膜表达（光只从灯珠/接缝灯丝透出） ============ */
@@ -655,10 +656,11 @@ html[data-skin="lumen"] .suggestions button:active {
   box-shadow: var(--ln-btn-active) !important;
 }
 
-/* 弹窗与浮层 */
+/* 弹窗与浮层（含右键菜单，与下拉菜单共用同一套浮层观感） */
 html[data-skin="lumen"] [data-slot="dialog-content"],
 html[data-skin="lumen"] [data-slot="popover-content"],
 html[data-skin="lumen"] [data-slot="dropdown-menu-content"],
+html[data-skin="lumen"] [data-slot="context-menu-content"],
 html[data-skin="lumen"] [data-slot="select-content"] {
   background: var(--popover) !important;
   border: 1px solid var(--border) !important;
@@ -668,7 +670,8 @@ html[data-skin="lumen"] [data-slot="select-content"] {
 }
 html.dark[data-skin="lumen"] [data-slot="dialog-content"],
 html.dark[data-skin="lumen"] [data-slot="popover-content"],
-html.dark[data-skin="lumen"] [data-slot="dropdown-menu-content"] {
+html.dark[data-skin="lumen"] [data-slot="dropdown-menu-content"],
+html.dark[data-skin="lumen"] [data-slot="context-menu-content"] {
   box-shadow: 0 12px 32px -8px rgba(0, 0, 0, 0.48) !important;
 }
 html[data-skin="lumen"] [data-slot="dialog-overlay"] {
@@ -756,3 +759,27 @@ html.dark[data-skin="lumen"] [data-browser-panel] .browser-empty-action:active:n
   box-shadow: none !important;
   transform: none !important;
 }
+
+/* 紧凑 UI 规范（docs/design/compact-ui-spec.md）：工具卡 4px 外圆角、24px 卡头、8px 内边距 */
+html[data-skin="lumen"] .term-tool-card {
+  border-radius: 4px !important;
+}
+html[data-skin="lumen"] .term-tool-card > div:first-child {
+  border-radius: 3px !important;
+}
+html[data-skin="lumen"] .term-tool-card .term-head {
+  height: 24px !important;
+  min-height: 24px !important;
+  gap: 6px !important;
+  padding: 0 8px !important;
+  border-radius: 3px !important;
+}
+html[data-skin="lumen"] .term-tool-card[data-compact="true"] .term-head {
+  min-height: 24px !important;
+  padding: 2px 8px !important;
+}
+html[data-skin="lumen"] .term-tool-card[data-compact="true"] .tool-head-right {
+  flex: 0 0 calc(100% - 18px) !important;
+  margin-left: 18px !important;
+}
+

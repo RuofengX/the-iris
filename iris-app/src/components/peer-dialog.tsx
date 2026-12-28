@@ -1,4 +1,4 @@
-// 设备与配对弹窗：免配对码开关、附近/候选设备（引荐导入、手动地址、一键批量连接）、
+// 设备与配对弹窗：免配对码开关、附近/候选设备（引荐导入、手动地址、单卡配对）、
 // 已配对设备（查看引荐、ACL 编辑与解绑）。PIN 队列与 PIN 展示由 pair-pin-dialog.tsx 负责。
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
@@ -21,6 +21,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
+import { Popover, PopoverAnchor, PopoverContent, PopoverTitle } from "@/components/ui/popover"
 import { Switch } from "@/components/ui/switch"
 import { Checkbox } from "@/components/ui/checkbox"
 import {
@@ -36,7 +37,6 @@ import {
   isAwaitingLocalPin,
 } from "@/components/pair-pin-dialog"
 import {
-  batchPair,
   deletePeer,
   getPeerCandidates,
   getPeerDiscovered,
@@ -50,7 +50,6 @@ import {
 import { cn } from "@/lib/utils"
 import { ToolBento } from "@/components/tool-bento"
 import type {
-  BatchTarget,
   PeerCandidate,
   PeerInfo,
   PairingSession,
@@ -87,10 +86,8 @@ export function PeerDialog({
   const [candidates, setCandidates] = useState<PeerCandidate[]>([])
   const [loading, setLoading] = useState(false)
   const [manualAddr, setManualAddr] = useState("")
-  const [selected, setSelected] = useState<Set<string>>(new Set())
   const [busy, setBusy] = useState<string | null>(null)
   const [confirmOpenPair, setConfirmOpenPair] = useState(false)
-  const [confirmBatch, setConfirmBatch] = useState(false)
   const [confirmUnbindId, setConfirmUnbindId] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [importFrom, setImportFrom] = useState<string>("")
@@ -133,18 +130,6 @@ export function PeerDialog({
     }
     const nextCandidates = [...merged.values()]
     setCandidates(nextCandidates)
-    // 刷新后清掉已不存在/已配对的选中项，避免「一键连接所选（N）」数不对。
-    const paired = new Set(peerResult.peers.map((peer) => peer.peer_id))
-    const validKeys = new Set(nextCandidates
-      .filter((c) => !c.already_paired && !c.conflict && !(c.peer_id && paired.has(c.peer_id)))
-      .map(candidateKeyOf))
-    setSelected((prev) => {
-      const next = new Set<string>()
-      for (const key of prev) {
-        if (validKeys.has(key)) next.add(key)
-      }
-      return next.size === prev.size ? prev : next
-    })
     setLoading(false)
   }, [onOpenPairingChange])
 
@@ -158,7 +143,6 @@ export function PeerDialog({
   // 关闭后不保留上一次的危险操作确认。
   useEffect(() => {
     if (open) return
-    setConfirmBatch(false)
     setConfirmOpenPair(false)
     setConfirmUnbindId(null)
   }, [open])
@@ -184,15 +168,6 @@ export function PeerDialog({
     return !c.already_paired
   })
 
-  function toggleSelected(key: string) {
-    setSelected((prev) => {
-      const next = new Set(prev)
-      if (next.has(key)) next.delete(key)
-      else next.add(key)
-      return next
-    })
-  }
-
   async function applyOpenPairing(next: boolean) {
     setBusy("open-pairing")
     setError(null)
@@ -209,10 +184,14 @@ export function PeerDialog({
     }
   }
 
-  function handleToggleOpenPairing() {
+  function handleOpenPairChange(nextChecked: boolean) {
+    // 关闭（从开到关）直接生效；开启（从关到开）只弹出确认气泡，确认前开关保持关闭。
     if (openPairing) {
-      void applyOpenPairing(false)
-    } else {
+      if (!nextChecked) {
+        setConfirmOpenPair(false)
+        void applyOpenPairing(false)
+      }
+    } else if (nextChecked) {
       setConfirmOpenPair((prev) => !prev)
     }
   }
@@ -265,33 +244,6 @@ export function PeerDialog({
       await onRefreshSessions()
     } catch (err) {
       setError(err instanceof Error ? err.message : "发起配对失败。")
-    } finally {
-      setBusy(null)
-    }
-  }
-
-  async function handleBatchPair() {
-    const targets: BatchTarget[] = unpairedCandidates
-      .filter((c) => selected.has(candidateKey(c)))
-      .map((c) => ({
-        ...(c.peer_id ? { peer_id: c.peer_id } : {}),
-        addrs: [...(c.base_url ? [c.base_url] : []), ...(c.addrs ?? [])],
-        ...(c.identity_pubkey ? { identity_pubkey: c.identity_pubkey } : {}),
-        ...(c.tls_fp ? { tls_fp: c.tls_fp } : {}),
-      }))
-      .filter((t) => t.addrs.length > 0 || t.peer_id)
-    if (targets.length === 0) return
-    setConfirmBatch(false)
-    setBusy("batch-pair")
-    setError(null)
-    try {
-      await batchPair(targets)
-      onToast(`已发起批量配对：${targets.length} 台`)
-      setSelected(new Set())
-      await onRefreshSessions()
-      await refresh()
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "批量配对失败。")
     } finally {
       setBusy(null)
     }
@@ -467,7 +419,7 @@ export function PeerDialog({
           </DialogDescription>
         </DialogHeader>
 
-        {/* 免配对码开关：只有人手动，模型工具改不了。 */}
+        {/* 免配对码开关：开启需气泡二次确认，关闭直接生效；平时不常驻警告框。 */}
         <div
           className={cn(
             "flex shrink-0 flex-col gap-1.5 rounded-[10px] border p-3 transition-colors duration-150",
@@ -492,30 +444,61 @@ export function PeerDialog({
                 {openPairing ? "已开启" : "已关闭"}
               </Badge>
             </div>
-            <Switch
-              aria-label="允许局域网免码配对"
-              checked={openPairing}
-              disabled={busy === "open-pairing"}
-              onCheckedChange={() => void handleToggleOpenPairing()}
-            />
+            <Popover
+              open={confirmOpenPair && !openPairing}
+              onOpenChange={(nextOpen) => {
+                if (!nextOpen) setConfirmOpenPair(false)
+              }}
+            >
+              {/* 用独立 Anchor 包裹 Switch，不经 PopoverTrigger 向 Switch 注入 data-state/data-slot，保证开关状态属性纯净。 */}
+              <PopoverAnchor className="inline-flex shrink-0">
+                <Switch
+                  aria-label="允许局域网免码配对"
+                  checked={openPairing}
+                  disabled={busy === "open-pairing"}
+                  onCheckedChange={handleOpenPairChange}
+                />
+              </PopoverAnchor>
+              <PopoverContent align="end" className="w-[272px] p-3" sideOffset={8}>
+                <div className="flex flex-col gap-3">
+                  <div className="flex items-start gap-2">
+                    <AlertTriangleIcon className="mt-0.5 size-3.5 shrink-0 text-destructive" strokeWidth={1.6} />
+                    <div className="flex min-w-0 flex-col gap-1">
+                      <PopoverTitle>确认开启免配对码？</PopoverTitle>
+                      <p className="text-caption leading-4 text-muted-foreground">
+                        局域网内任何设备都可免码直连，请仅在可信网络开启并及时关闭。
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-end gap-2">
+                    <Button
+                      className="border-red-600 bg-red-600 text-white hover:border-red-700 hover:bg-red-700"
+                      disabled={busy === "open-pairing"}
+                      onClick={() => {
+                        setConfirmOpenPair(false)
+                        void applyOpenPairing(true)
+                      }}
+                      size="sm"
+                      type="button"
+                      variant="destructive"
+                    >
+                      {busy === "open-pairing" ? "开启中…" : "确认开启"}
+                    </Button>
+                    <Button
+                      className="bg-white text-zinc-900 hover:bg-zinc-100"
+                      disabled={busy === "open-pairing"}
+                      onClick={() => setConfirmOpenPair(false)}
+                      size="sm"
+                      type="button"
+                      variant="outline"
+                    >
+                      Cancel
+                    </Button>
+                  </div>
+                </div>
+              </PopoverContent>
+            </Popover>
           </div>
-          {confirmOpenPair && !openPairing && (
-            <div role="alert" className="mt-1 flex flex-col gap-1.5 rounded-[8px] border border-amber-500/20 bg-amber-500/[0.04] px-2.5 py-2">
-              <p className="text-caption text-amber-700/90 dark:text-amber-300/90">
-                局域网内任何设备都能直接配对。请仅在可信网络中开启，用完后关闭。
-              </p>
-              <div className="flex items-center justify-end gap-1.5">
-                <Button className="h-6 rounded-[6px] px-2 text-caption" onClick={() => setConfirmOpenPair(false)} size="xs" type="button" variant="ghost">取消</Button>
-                <Button className="h-6 rounded-[6px] px-2 text-caption" disabled={busy === "open-pairing"} onClick={() => void applyOpenPairing(true)} size="xs" type="button" variant="default">确认开启</Button>
-              </div>
-            </div>
-          )}
-          {openPairing && (
-            <p className="flex items-center gap-1.5 text-caption text-amber-700/90 dark:text-amber-300/90">
-              <AlertTriangleIcon className="size-3 shrink-0" strokeWidth={1.5} />
-              局域网内任何设备均可免配对码直连，组网完成后请关闭。
-            </p>
-          )}
         </div>
 
         {/* 两段视图切换：紧凑分段按钮组。 */}
@@ -632,37 +615,14 @@ export function PeerDialog({
                 </Button>
               </div>
 
-              <div className="flex h-action items-center justify-between gap-2">
+              <div className="flex h-action items-center gap-1.5">
                 <p className="flex items-center gap-1.5 text-xs font-medium leading-4">
                   候选设备
                   <span className="font-mono text-caption font-normal text-muted-foreground">
                     {unpairedCandidates.length}
                   </span>
                 </p>
-                <Button
-                  className="h-action px-2.5 text-xs"
-                  disabled={selected.size === 0 || busy === "batch-pair"}
-                  onClick={() => setConfirmBatch((v) => !v)}
-                  size="sm"
-                  type="button"
-                  variant="outline"
-                >
-                  {busy === "batch-pair"
-                    ? "发起中…"
-                    : `配对所选（${selected.size}）`}
-                </Button>
               </div>
-              {confirmBatch && selected.size > 0 && (
-                <div className="flex flex-col gap-1.5 rounded-[8px] border border-border/60 bg-card/60 px-2.5 py-2">
-                  <p className="text-caption text-muted-foreground">
-                    将向 {selected.size} 台设备发起配对，预计有 {unpairedCandidates.filter((c) => selected.has(candidateKey(c)) && !c.open_pair).length} 台需要输入配对码。
-                  </p>
-                  <div className="flex items-center justify-end gap-1.5">
-                    <Button className="h-6 rounded-[6px] px-2 text-caption" onClick={() => setConfirmBatch(false)} size="xs" type="button" variant="ghost">取消</Button>
-                    <Button className="h-6 rounded-[6px] px-2 text-caption" disabled={busy === "batch-pair"} onClick={() => void handleBatchPair()} size="xs" type="button" variant="default">开始配对</Button>
-                  </div>
-                </div>
-              )}
 
               {unpairedCandidates.length === 0 ? (
                 <div className="flex flex-col items-center justify-center gap-1 rounded-[10px] border border-border/70 bg-card/40 py-8 text-center">
@@ -677,30 +637,19 @@ export function PeerDialog({
                 <ul className="divide-y divide-border/60 overflow-hidden rounded-[10px] border border-border/70 bg-card/60">
                   {unpairedCandidates.map((candidate) => {
                     const key = candidateKey(candidate)
-                    const checked = selected.has(key)
                     const source = candidateSourceLabel(candidate)
                     const addr =
                       candidate.base_url ?? candidate.addrs?.[0] ?? "无地址"
                     return (
                       <li
-                        className={cn(
-                          "flex items-center gap-2.5 px-3 py-2 transition-colors duration-150 hover:bg-muted/35",
-                          checked && "bg-accent/50"
-                        )}
+                        className="flex items-center gap-2.5 px-3 py-2 transition-colors duration-150 hover:bg-muted/35"
                         key={key}
                       >
-                        <Checkbox
-                          id={`candidate-${key}`}
-                          aria-label={`选择 ${candidate.name}`}
-                          checked={checked}
-                          disabled={candidate.conflict}
-                          onCheckedChange={() => toggleSelected(key)}
-                        />
                         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
                           <div className="flex min-w-0 items-center gap-2">
-                            <label className="cursor-pointer truncate text-xs font-medium" htmlFor={`candidate-${key}`} title={candidate.name}>
+                            <span className="truncate text-xs font-medium" title={candidate.name}>
                               {candidate.name}
-                            </label>
+                            </span>
                             {candidate.peer_id && (
                               <span className="shrink-0 font-mono text-caption text-muted-foreground">
                                 {candidate.peer_id.slice(0, 8)}

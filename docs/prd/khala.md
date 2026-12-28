@@ -1,127 +1,194 @@
-# khala 组件契约 PRD
+# 知识图谱与图节点协作 PRD（khala）
 
-> 适用范围：`crates/khala`。图推理框架：节点 + 依赖边构成图，节点推理通过 A2A 委托给 `infer`。
-> 契约以代码和工具表计数断言（`crates/khala/tests/mcp.rs`）为准。
+> 本文只定义产品需求、行为规则、边界与验收场景，不规定代码结构、接口路由、字段格式、存储表与组件命名；接口与实现约束见 `docs/design/contracts/khala.md`。
+> 相关文档：`docs/prd/infer.md`（推理、上下文与工具作用域）、`docs/prd/iris-app.md`（宿主装配与会话）。
 
-## 1. 定位与不变量
+---
 
-1. **不持有模型密钥、不直接调模型**：所有节点推理经 A2A 客户端发给 `infer`。
-2. **凭据即能力**：图 id 是 128 位随机值、调用方不可指定；节点作用域工具用一次性尝试 token 隔离 `(graph, node, agent, role, attempt)`，工具参数里**不接受** graph/node/attempt，杜绝跨节点越权。
-3. **每图串行会话**：一张图的所有读快照、外部写与节点写回都经无界 mpsc 交给同一个专属 tokio 任务串行处理；图之间不共享可变状态。
-4. **取消与状态配对诚实**：远端任务确认 `Canceled` 才落 `cancelled`；远端取消未确认落 `failed` 并保留原因，不假报已取消。
-5. **三套工具面隔离**：读面（15 个）、写面（26 个）、节点尝试作用域面（3 个：`submit`/`fail`/`cancel`）。
+## 一、背景与问题
 
-## 2. 入口、路由与鉴权契约
+知识、方法与经验如果只留在对话里，就会散落在很多条会话中：下次遇到类似问题重新翻找、重新摸索，无法沉淀成可复用、可验证、可演进的资产。同时，一些需要分多个阶段推进的任务（调研、设计、实现、验证、回放）需要一条明确的依赖图，而不是把全部步骤写在一段提示里。
 
-### 2.1 路由事实
+`khala` 同时提供两件事：
 
-khala **没有 `http_router`**，MCP 路由入口是：
+1. 把概念、方法、经验与它们的相互关系沉淀为**知识图谱**（图、节点、边、条目、运行记录）；
+2. 把人或模型写出的图当成可执行的编排：**图节点通过推理服务执行**，节点之间靠依赖边推进，执行过程可观察、可暂停、可取消、可回放。
 
-```rust
-pub fn mcp_router<H>(handler: H, auth: Option<Arc<EndpointToken>>) -> axum::Router
-// 只注册一条路由：/mcp（auth 为 Some 时挂 guard_bearer）
-pub async fn serve_mcp_tcp<H>(listener: TcpListener, handler: H, auth: Option<Arc<EndpointToken>>) -> std::io::Result<()>
-pub async fn serve_mcp(UnixListener, handler) -> std::io::Result<()> // UDS 无 Bearer
-pub async fn serve_mcp_with_auth(UnixListener, handler, Option<Arc<EndpointToken>>) -> std::io::Result<()>
-```
+它自身不持有模型密钥、不直接调模型：节点推理经 A2A 委托给 `infer`。
 
-- 工具面枚举名是 `daemon::Surface`：`Surface::Read`、`Surface::Write`（与 skill 的 `ToolSurface` 区分）。
-- Bearer 凭据：`auth = Some` 时用 `core::config::EndpointToken` 校验 `Authorization: Bearer`，失败返回 `401` + `WWW-Authenticate: Bearer`（常量时间比较）。
+---
 
-### 2.2 独立进程与嵌入两种形态
+## 二、产品定位与核心概念
 
-| 形态 | 入口 | 鉴权与监听事实 |
-| --- | --- | --- |
-| 独立进程 `serve` | `main` → UDS 读套接字 + `<name>.write` 写套接字（权限固定 `0660`） | UDS 读端点默认不要 Bearer；写端点只在配了 `IRIS_KHALA__WRITE_TOKEN_FILE` 时要 Bearer（未配则打印警告且不鉴权）。可选对外 TCP（`HTTP__LISTEN` / `HTTP__WRITE_LISTEN`）强制要求 token 配置，否则启动失败 |
-| 库内嵌（`serve_embedded`） | `EmbeddedServe { read: TcpListener, write: TcpListener, read_token: String, write_token: String }` | **读与写两端都强制要求 Bearer**（与 UDS 读端点免 token 不同）；不装信号处理、不绑 UDS 读/写套接字 |
-| 桌面 `app` 当前嵌入方式 | `host.rs` 自己 `App::from_config` + 两个 `Handler` + `mcp_router(..., Some(EndpointToken))`，再嵌进总路由：`/khala/mcp`（读）、`/khala/write/mcp`（写，`mcp_router` 自带 `/mcp` 故外层 `nest("/write")`） | 两个 token 分别由宿主随机生成并驻内存；节点作用域端点仍走 UDS socket |
+- **图（知识图谱）**：一张有向的图结构，包含智能体、节点、边与条目，以及运行日志与回放。图既是知识载体，也是执行编排。
+- **智能体**：图里被委派推理的角色配置（如规划者），它的推理能力来自 `infer`。
+- **节点**：图里一个工作单元，有状态、尝试序号与结果。节点状态在待办、就绪、运行中、完成、失败、取消、被取代等之间按规则迁移。
+- **边**：节点间的依赖关系。区分「等待前置完成才能开始」的阻塞型依赖与「并入」型关系；不允许成环与重复边。
+- **经验**：一条可检索的经验记录（问题、结论、证据、范围、标签），带验证记录；没有证据支撑的经验只能作为传闻等级存入。
+- **方法模板**：可复用的方法描述，可以展开成图里的节点集合，再逐步实例化与连接。
+- **回放**：一次运行的完整过程记录，可导出供复查。
+- **三套工具能力面**：同一个服务对外提供三类权限严格分开的工具集合——只读面、写面、图节点专属执行面。不同角色只拿到自己该拿的那一面。
 
-## 3. 三套 MCP 工具清单契约
+---
 
-### 3.1 读面 `Surface::Read`（恰好 15 个）
+## 三、核心不变量（产品级规则）
 
-`list_graphs`、`get_graph`、`graph_tree`、`get_node`、`graph_context`、`graph_ready`、`graph_log`、`graph_stats`、`search_experiences`、`get_experience`、`related_experiences`、`list_methods`、`get_method`、`search_methods`、`get_replay`。
+1. **权限最小化：三套工具面严格分开**：只读面、写图面与图节点执行面互不合并。调用方拿到哪一面，就只看得到并能使用那一面的工具；面外工具在列表里不出现，直接调用也被拒。
+2. **凭据与令牌不串用**：图节点执行面使用的是一次性的、绑定到单个尝试的临时访问令牌，不能拿它访问写面或读面；图的访问凭据与节点令牌不混用。
+3. **安全边界诚实：持有图标识即可管理该图**：图标识是随机生成且调用方不能指定的秘密串，但它同时就是管理该图的授权凭证（写面工具只凭图标识定位，没有额外的写权限校验）。产品能力上接受这个边界，同时必须向用户说清楚：**不要把图标识分享给不该管理这张图的人**；不能宣传为「标识不可枚举所以写操作安全」。
+4. **取消与状态配对诚实**：远端推理只有确认已取消才记为已取消；未确认远端状态就记为失败并保留原因，不假报已取消；已请求取消但未确认的节点不再自动重试。
+5. **存储归属**：图谱数据（图、节点、边、运行日志、经验、方法、回放）归 `khala` 自己独立保存，不与其他模块混库。
+6. **不持有模型密钥、不直接调模型**：节点推理一律交由 `infer`。
 
-关键约束：
-- `list_graphs` **会列出全部在册图 id**，且写面工具只凭 `graph`（图 id）参数定位、无额外写权限鉴权——所以「能调用读面 `list_graphs` 的调用者就拿到了写图所需的 id」。这是当前代码的真实安全边界，不能宣传为「图 id 不可枚举所以写安全」。
-- 经验检索支持 FTS + 中文 bigram 展开、tags 全含、scope 过滤；`graph_log` 支持 `since` 增量读取。
-- 敏感引用遮蔽：`get_method` 的 `source_runs` 与 `get_replay`/`export_replay` 的 `graph` 字段对外用 `前4字符 + … + SHA-256前8位` 遮蔽（库存原值）。
+---
 
-### 3.2 写面 `Surface::Write`（恰好 26 个）
+## 四、功能需求与行为规则
 
-| 分组（计数） | 工具名 |
-| --- | --- |
-| 图生命周期与调度（7） | `create_graph`、`delete_graph`、`accept_graph`、`finish_graph`、`run_graph`、`pause_graph`、`step_graph` |
-| 节点、拓扑与上下文（11） | `add_agent`、`add_node`、`link_nodes`、`write_entry`、`claim_node`、`submit_node`、`fail_node`、`cancel_node`、`retry_node`、`supersede_node`、`revise_node` |
-| 经验（2） | `write_experience`、`verify_experience` |
-| 方法模板（5） | `expand_method`、`create_method`、`add_method_node`、`link_method_nodes`、`update_method_status` |
-| 回放（1） | `export_replay` |
+### 4.1 三套工具能力面
 
-按源码精确全集列名（26 个，验收以此列表与计数测试为准）：
+工具名是模型可见的能力名，保持不变。
 
-`create_graph`、`delete_graph`、`add_agent`、`add_node`、`link_nodes`、`write_entry`、`claim_node`、`submit_node`、`fail_node`、`cancel_node`、`retry_node`、`supersede_node`、`revise_node`、`accept_graph`、`finish_graph`、`run_graph`、`pause_graph`、`step_graph`、`write_experience`、`verify_experience`、`expand_method`、`export_replay`、`create_method`、`add_method_node`、`link_method_nodes`、`update_method_status`。
+**只读面（面向查询与浏览场景，任何需要看图的人或角色都能用）**
 
-关键行为规则：
-- `create_graph`：生成随机秘密图 id（16 字节 OS 随机 → 32 位小写 hex），不接受调用方指定 id；建默认 planner 智能体与 goal 节点；`link_nodes` 禁环禁重边（`needs` 阻塞 / `joins` 并入）。
-- `finish_graph` 要求图已静止且已验收；`run_graph` 启动后立即返回，`step_graph` 跑一轮前沿到图静止才返回报告。
-- 乐观并发：外部写入带调用方 `rev` 校验，冲突返回 `rev_conflict`（附当前 `rev`）；内部节点写回用会话当前 `rev`（`WriteCurrent`）但仍校验 `expected_attempt`。
+- `list_graphs`：列出在册的图。
+- `get_graph`：读一张图的整体信息。
+- `graph_tree`：读图的节点与边构成的树状结构。
+- `get_node`：读单个节点的状态与内容。
+- `graph_context`：读图的上下文摘要（智能体、条目与关键状态）。
+- `graph_ready`：查图当前哪些节点就绪可执行。
+- `graph_log`：读图的运行日志，支持从指定位置增量读取。
+- `graph_stats`：读图的统计信息（节点、状态、尝试等）。
+- `search_experiences`：检索经验，支持关键词、标签与范围过滤。
+- `get_experience`：读单条经验及其验证记录。
+- `related_experiences`：查与某条经验相关的其它经验。
+- `list_methods`：列出方法模板。
+- `get_method`：读单个方法模板。
+- `search_methods`：检索方法模板。
+- `get_replay`：读一次运行的回放记录。
 
-### 3.3 节点尝试作用域面（恰好 3 个）
+只读面的行为规则：
 
-`submit(result, usage?)`、`fail(note, usage?)`、`cancel(note, usage?)`。
+- 经验检索支持全文检索与中文分词展开、标签全含过滤与范围过滤。
+- 日志支持增量读取，不需要每次全量拉。
+- 对外展示的引用信息中对敏感引用做遮蔽处理（只露短前缀与指印，不露原值）。
+- 只读面会列出全部在册图标识；这与上面的安全边界说明一致，不得当作「写安全」的依据。
 
-- 参数均**没有** graph/node/attempt，由 socket 文件名对应的 `token` 在 `AttemptRegistry` 反查作用域。
-- 每个尝试一个独立 UDS socket：路径 `<node_socket_dir>/<token>.sock`，Streamable HTTP 路径 `/mcp`，套接字权限 `0660`（新建目录 `2710` setgid；已存在目录只校验不改）。
-- 撤销即失效：尝试结束、节点结束或图关闭/删除时从 registry 移除 token、abort 监听任务并删除 socket；旧 token 再调用返回 `attempt_invalid`。
-- 二次防线：持久化节点记录当前 attempt，节点写入带 `expected_attempt` 并在会话串行提交时原子 `check_attempt`，过期尝试写回按 `AttemptMismatch` 记录 `op="skip"` 日志而不污染状态。
+**写图面（面向建图、改图、跑图与管理图的角色，默认需要审批）**
 
-## 4. 节点推理调 infer 的 A2A 契约
+图生命周期与调度：
 
-- 客户端：`core::a2a::call`（`a2a-lf` + `a2a-client-lf`），走本机 UDS（`IRIS_KHALA__A2A__SOCKET`，默认 `/run/iris/sockets/infer.sock`），UDS 上免 token。
-- **桌面内嵌模式的 UDS 前提（目标修复项）**：桌面 `host.rs` 把 `khala_cfg.a2a.socket` 设为 `<data>/infer/infer.sock`，但当前内嵌 infer 只挂了 HTTP 路由、没有绑定这条 UDS，且 infer UDS 上若返回带 `/infer` 前缀的卡片 URL 会导致 khala 请求 404。目标契约要求：桌面启动时 infer 必须通过 `serve_uds` 监听该 socket，且 UDS 上的 `agent-card.json` 接口 URL 使用根路径 `/agents/<id>/...`（见 `docs/prd/infer.md` 2.2）。这样 khala 不改代码即可经 `client_from_card_over_socket` 连通本机 infer。
-- AgentCard：按节点智能体的 `card_url` 解析（为空时默认 `http://localhost`，去 `/.well-known/agent-card.json` 后缀），经 UDS `resolve_card_over_socket` 获取并在内存缓存；UDS 卡片接口路径为 `/agents/<id>/...`。
-- 会话 `contextId`：`attempt_context_id`——优先用节点持久化的 `attempt_session`（随机 32 位 hex），无则临时随机生成；**不拼入图 id**。
-- metadata：
-  - 只写非敏感谱系到 A2A 消息 metadata：`khala.node_id`、`khala.attempt`、`khala.agent_id`、`khala.role`。
-  - 请求级 metadata 额外携带：`khala.node_mcp`（节点作用域 endpoint JSON：`{transport:"http", url:"http://localhost/mcp", socket:..., token:..., tools:["submit","fail","cancel"]}`）、`khala.graph_token`（尝试 token 字符串）、`iris.mcp`（`[{"name":"khala-node","transport":"http","url":"http://localhost/mcp","socket":...}]`）。
-- **不携带图 id 到模型上下文，也不携带 `iris.parent_task_id`**（节点任务是顶层任务，khala 不写该键）。注意桌面内嵌时 khala 与 infer 同进程同 uid，infer 在 UDS 上会把同 euid 连接方识别为 `internal` 主体（`uid:<euid>`）；因为 khala 不传 `iris.parent_task_id`，khala 会话键仍落在该 uid 主体下，不同图/尝试靠各自随机的 `contextId` 区分。对端协作引入后此规则不变：khala 节点**不是**远端 `peer:` 主体，也**不允许**远端对端借 khala 图 id 走 khala MCP（khala 路由只在回环）。
-- **`delegate` 与节点能力隔离（目标契约）**：khala 节点的 `iris.mcp` 只包含本尝试的 `khala-node` MCP，metadata 另带 `khala.node_mcp` / `khala.graph_token`。当节点所用卡片开启 `allow_delegate` 时，infer 默认**对带 `khala.node_id` / `khala.graph_token` 的节点作用域任务关闭 `delegate`/`agent_list`**（除非为 khala 显式配置了委派白名单）；即便显式开启，也**绝不**把 `khala-node` 节点提交 MCP 或 `khala.graph_token` 继承给子代理（见 `infer.md` 5.2 可继承 MCP 白名单）——子代理不能用父节点的 `submit`/`fail`/`cancel` 能力写回父节点结果。节点任务仍由父节点自己调用 `submit`/`fail` 收尾。
-- 流式：仅当卡片 `capabilities.streaming == Some(true)` 时走流式。
-- 终态映射：`Completed`/无状态 → `Done`；`Canceled` → `Cancelled`；其他 → `Failed`（note 含状态名 + 文本）。用量从终态 status/artifact metadata 的 `iris.usage` 读取，缺键或解析失败按未上报处理。
+- `create_graph`：新建一张图（同时建默认规划智能体与目标节点）。
+- `delete_graph`：删除一张图。
+- `accept_graph`：验收一张图。
+- `finish_graph`：结束一张图（要求已静止且已验收）。
+- `run_graph`：启动图的自动运行，立即返回。
+- `pause_graph`：暂停图的自动运行。
+- `step_graph`：把图推到下一轮静止并返回本轮报告。
 
-## 5. 调度与取消契约
+节点、拓扑与上下文：
 
-- 调度并发控制：
-  - `run_graph`：图已结束 → `already_finished`；正在 `step` → `busy`。
-  - `step_graph`：`auto` 运行中 → `busy`；已有 `step` 在跑 → `busy`；已 `pause` → `paused`。
-- 取消原语统一为 `CancellationToken`：
-  - 写面 `cancel_node`：pending/running/interrupted → cancelled，并置位该节点执行 token。
-  - 节点面 `cancel`：写回 cancelled 并同时置位取消句柄。
-  - 远端取消只有确认 `Canceled` 才落 `cancelled`；未确认（`CancelUnconfirmed`）落 `failed` 并保留原因；已请求取消但未确认远端状态的节点不再自动重试。
-  - 关图/删图：先把仍 running 的节点本地写回 cancelled，再 cancel token、abort 任务、撤销尝试作用域（不等远端确认）。
+- `add_agent`：向图添加一个智能体。
+- `add_node`：向图添加节点。
+- `link_nodes`：连接两个节点（禁止成环与重复边）。
+- `write_entry`：写入图里的条目（目标、说明等上下文）。
+- `claim_node`：认领一个节点开始执行。
+- `submit_node`：提交节点结果。
+- `fail_node`：把节点记为失败并给出原因。
+- `cancel_node`：取消节点。
+- `retry_node`：重试节点。
+- `supersede_node`：用新尝试取代旧节点结果。
+- `revise_node`：修订节点内容。
 
-## 6. 持久化与 id 契约
+经验、方法与回放：
 
-默认目录 `IRIS_KHALA__DB_DIR`（独立默认 `~/.agents/khala`；桌面 `app` 下 `<data>/khala/db`）：
+- `write_experience`：写入一条经验（无证据时降为传闻级；同问题同范围则更新）。
+- `verify_experience`：追加一条经验验证记录。
+- `expand_method`：把方法模板展开成图里的节点。
+- `create_method`：新建方法模板。
+- `add_method_node`：向方法模板添加节点。
+- `link_method_nodes`：连接方法模板里的节点。
+- `update_method_status`：更新方法模板的状态。
+- `export_replay`：导出一次运行的回放记录。
 
-| 文件 | 表 |
-| --- | --- |
-| `graphs.db` | `graphs`、`agents`、`nodes`、`edges`、`entries`、`graph_log`、`replays`（整图事务先删后写、按 `ord`/`seq` 还原） |
-| `experiences.db` | `experiences`、`experience_verifications`（只追加）、`experience_links`、FTS5 虚表 `experiences_fts` |
-| `methods.db` | `methods`、`method_nodes`、`method_edges` |
+写图面的行为规则：
 
-- id 规则：图 id `32 位随机 hex`（不可由调用方指定）；尝试序号图内 `attempt_seq` 持久化并严格递增（重启后从最大值续）；尝试 token 32 位随机 hex（兼作 socket 文件名）；经验 id `exp_<24位hex>`；方法 id 省略时 `method_<16位hex>`。
-- 节点状态机写入遇到非法迁移/attempt 不匹配时记 `skip` 日志而不抛错污染会话。
-- `delete_graph` 停飞节点并删除 SQLite 图数据；经验写入无 evidence 降级为 `rumor`，同 `question`+`scope` 更新。
+- 新建图时图标识由系统随机生成，调用方不能指定。
+- 连接节点时禁止成环与重复边。
+- 结束图要求图已静止且已验收；启动图立即返回，单步执行则推到本轮静止才返回报告。
+- 外部写入带版本校验：调用方基于旧版本修改时返回版本冲突并附当前版本，不默默覆盖；节点自身的写回同样校验尝试序号，过期尝试的写回被记录为跳过而不污染状态。
+- 写工具在标准与严格策略下默认需要审批（与宿主工具策略一致）。
 
-## 7. 验收与已修正的文档偏差
+**图节点专属执行面（只在节点执行期间挂载，每节点一次尝试一份）**
 
-1. 工具面计数断言：读 15、写 26（测试在 `crates/khala/tests/mcp.rs:518-519`）；节点面 3。
-2. 节点隔离验收：过期尝试 token 调用被拒（`attempt_invalid`）；越界 graph/node 参数因 schema 不存在而不被接受。
-3. 鉴权验收：嵌入与 `mcp_router` Bearer 模式缺 token 返回 401（含 `WWW-Authenticate: Bearer`），正确 token 200。
-4. 桌面内嵌连通验收（目标）：桌面宿主跑起来后 `infer.sock` 存在且在监听，khala 在桌面内嵌模式下真实完成一次经 UDS 的节点 A2A 派发（不再连接失败或 `/infer` 前缀 404）。
-5. 子代理能力隔离验收（目标）：开启节点卡片 `delegate` 的显式白名单测试中，子代理上下文里没有 `submit`/`fail`/`cancel` 工具，metadata 继承不含 `khala.graph_token`；节点任务的 `delegate` 默认不注入。
-6. 网络隔离验收：khala 的 `/khala/mcp`、`/khala/write/mcp` 与节点 socket 不出现在对端 HTTPS 监听器上（访问返回 404）。
-7. 已修正的旧文档口径（不得再引用旧说法）：
-   - 旧 `khala-concepts.md` 说三套端点都不监听 TCP、读端点不要凭据——独立 daemon 可选 TCP，嵌入读端点强制 Bearer，且节点作用域端点是 UDS。
-   - khala 没有 `http_router`，统一用 `mcp_router`。
+- `submit`：报告本次尝试的最终结果（可选一并上报用量）。
+- `fail`：报告本次尝试失败并说明原因。
+- `cancel`：报告本次尝试已取消并说明原因。
+
+规则：
+
+- 这三个工具的参数里**没有**图标识、节点标识或尝试序号，作用域由本次尝试专属的访问令牌确定；因此模型不能借参数去写其他节点。
+- 节点执行面能用的能力受白名单约束：每个节点只拿到它自己那几个工具，不能通过参数或提示扩大范围。
+- 令牌有生命周期：尝试结束、节点结束或图关闭/删除时立即失效；旧令牌再调返回「尝试已失效」。
+- 节点写回还有第二道防线：写入时必须匹配当前尝试序号，过期尝试的写回会被记录为跳过。
+
+### 4.2 图节点推理与工具作用域隔离
+
+1. **节点经 `infer` 执行推理**：图节点本身不含推理能力；节点执行时把任务与上下文交给 `infer`，上下文、会话与任务归 `infer` 管理，`khala` 不另建一套会话状态。
+2. **图标识不进模型上下文**：节点请求不把图标识写进模型可见上下文；每次尝试的会话标识是独立随机的，不能从会话标识反推图标识。
+3. **节点令牌有生命周期**：尝试结束、节点结束、图关闭或删除时令牌立即从登记中移除并删除对应本机套接字，旧令牌失效。
+4. **节点不能继承父会话的宿主工具作用域凭据**：节点执行的请求只挂本节点专属的执行面工具，不能携带或继承父会话的完整宿主工具集与凭据。
+5. **节点默认不获得委派能力**：即使节点使用的智能体卡片开了委派能力，对节点作用域任务默认关闭委派（除非为 `khala` 显式配置了委派白名单）；即便显式开启，也绝不把节点提交类工具与节点令牌继承给子代理——子代理不能代父节点报告结果，收尾仍由父节点自己调用。
+6. **防止节点越权借用主人的全权工具**：节点不是远端对端，也不能借图标识走 `khala` 的工具服务；`khala` 的服务只在本地回环提供，不经由对端访问入口暴露。
+7. **本地套接字信任边界**：节点专属端点通过本机套接字提供，权限仅当前用户组可读写，并与令牌反查绑在一起；这是进程间的信任边界，不能跨用户或跨主机访问。
+
+### 4.3 调度、并发与取消规则
+
+1. **启动与单步不会重叠**：图已结束时再启动返回「已结束」；正在单步时再启动返回「忙碌」；自动运行中或已有单步在跑时再单步返回「忙碌」；图已暂停时单步返回「已暂停」。
+2. **每图串行一致**：同一张图的所有读写（外部读快照、外部写与节点写回）按顺序处理，不出现部分写入或竞争丢失；不同图之间不共享可变状态。
+3. **失败与重试记录**：节点失败保留原因并写入日志；已请求取消但未确认远端状态的节点不再自动重试。
+4. **取消传播**：
+   - 从写图面取消节点：待办、运行中或中断中的节点转取消，并置位该节点的执行取消信号。
+   - 从节点面报告取消：写回已取消并同时置位取消句柄。
+   - 取消只在远端确认已取消时记为已取消；未确认时记为失败并保留原因。
+   - 关闭或删除图时：先把仍运行的节点本地写回已取消，再置取消信号、终止任务、撤销尝试作用域，不等远端确认。
+
+### 4.4 持久化与标识稳定性
+
+1. **全部持久保存**：图、智能体、节点、边、条目、运行日志、经验、验证记录、方法模板与回放都持久保存；重启后完整可读。
+2. **标识唯一与带可读前缀**：图标识是随机生成且系统唯一的带前缀可读标识（调用方不可指定）；经验与方法也使用带前缀的可读标识，省略时由系统生成。
+3. **尝试序号严格递增**：图内尝试序号持久化且严格递增，重启后从最大值继续，不重号。
+4. **引用完整性**：节点与边必须引用图中的智能体与节点；删除图时停飞节点并清理该图的存储。
+5. **数据归 `khala` 独立保存**：图谱、经验与方法各自在自己的库里保存，不与其他模块混库，也不写到别的模块的数据目录里。
+6. **状态机写入宽容**：节点状态写入遇到非法迁移或尝试序号不匹配时，记一条跳过日志而不是抛错污染当前会话。
+
+---
+
+## 五、非目标（明确不做）
+
+- **不持有模型密钥、不直接调模型**：所有推理经 A2A 交给 `infer`。
+- **不把三套工具面合并到同一个接口**：不做「一个接口带多种权限」，也不做前缀通配授权。
+- **不把图标识当不可枚举的保密标识来宣传写安全**：持图标识即管理能力的边界如实说明。
+- **不做跨用户的图共享与权限体系**：图的访问边界在本地本机层面，不对外端对端暴露。
+- **不提供图节点主动委派子代理默认能力**：需要时只能显式配置白名单。
+- **不在图谱里存密码或令牌原文**：敏感引用对外遮蔽，凭据不写进节点输出。
+- **不为图引入第二套会话/上下文存储**：上下文与任务归 `infer`。
+
+---
+
+## 六、验收场景（用户可感知行为）
+
+1. **三种工具面互不可见**：当以只读面身份接入时，则工具列表里只有只读类工具，直接调用建图或跑图工具也被拒；写图面看不到节点专属执行工具。
+2. **越权调用明确拒绝**：当调用方拿节点专属执行工具去试图提交另一节点时，则因参数里根本没有图/节点位置而被拒，写入落在当前尝试上。
+3. **图标识即凭据的边界如实**：当能调只读面列图时，则能看到全部在册图标识；文档与提示里没有「标识不可枚举所以写安全」的说法。
+4. **节点令牌过期即无效**：当节点尝试结束后用旧令牌调提交工具时，则立即被拒并返回「尝试已失效」。
+5. **节点不能借父会话令牌拿本机全权工具**：当节点任务开启委派时，则子代理上下文里没有提交/失败/取消工具，也没有继承节点令牌。
+6. **节点任务默认不注入委派**：当节点所用智能体卡片开了委派但未为 `khala` 显式配置白名单时，则节点看不到委派工具。
+7. **图谱数据独立保存重启不丢**：当写入图、节点、经验与方法后重启服务时，则全部内容完整可读。
+8. **取消图运行取消相关在跑推理任务**：当关闭或删除仍有运行中节点的图时，则这些节点先被写回已取消，再发取消信号并撤销尝试作用域；已请求取消但未确认的节点不再自动重试。
+9. **取消未确认不假报已取消**：当远端未确认取消时，则节点记为失败并保留原因，不显示已取消。
+10. **并发启动不会重叠**：当图正在单步时再启动，则返回「忙碌」；图已结束时再启动，则返回「已结束」。
+11. **经验写入降级与更新**：当写入无证据支撑的经验时，则记为传闻级；同问题同范围再写则更新原记录。
+12. **敏感引用遮蔽**：当从查方法或回放时，则图中的引用标识以短前缀加指印形式呈现，不露原值。
+13. **凭据不出现在节点输出**：当节点上报结果时，则结果与日志中不出现图标识或任何令牌。
+14. **对端拿不到 `khala` 服务**：当从远端对端访问 `khala` 的读写服务时，则不可达或被拒。
+15. **读写均需鉴权（嵌入形态）**：当以嵌入方式接入时，则缺少访问凭据的请求一律被拒，带正确凭据才成功。

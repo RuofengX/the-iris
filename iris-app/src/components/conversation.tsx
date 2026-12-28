@@ -2,9 +2,11 @@
 // 仅在当前正在运行的过程分段临时展开流式呈现，分段结束（正文开始或回合完成）立刻折叠。
 
 import {
+  ArrowRightIcon,
   CheckIcon,
   ChevronDownIcon,
   CopyIcon,
+  ExternalLinkIcon,
   ShieldAlertIcon,
 } from "@/components/icons"
 import {
@@ -34,14 +36,16 @@ import {
   ToolInput,
   ToolOutput,
 } from "@/components/ai-elements/tool"
-import type { Decision, MessagePart, ToolPart, UiMessage } from "@/lib/types"
+import type { CompactBlockInfo, Decision, MessagePart, ToolPart, UiMessage } from "@/lib/types"
+import { getContextBlock, getContextSnapshot } from "@/lib/api"
+import { TaskBlockDetailDialog } from "@/components/task-block-detail-dialog"
 import { Button } from "@/components/ui/button"
 import { Collapsible, CollapsibleTrigger } from "@/components/ui/collapsible"
 import { SmoothDisclosure } from "@/components/ui/smooth-disclosure"
 import { GenerativeOrFallback } from "@/components/generative-ui"
 import { resolveGenerativeToolName } from "@/lib/generative-ui"
 import {
-  buildTurnSegments,
+  arrangeTurnBlocks,
   hasPendingApprovalIn,
   isReasoningTempOpen,
   segmentRenderBlocks,
@@ -51,9 +55,11 @@ import {
   type ProcessItem,
 } from "@/lib/process-segments"
 import { formatToolCommand, isToolRunning } from "@/lib/tool-terminal"
+import { resolveDelegateTarget } from "@/lib/delegate"
+import { describeWindowOpenError, shortContextId } from "@/lib/window-url"
 import { cn } from "@/lib/utils"
 import { LayoutGroup, motion, useReducedMotion, type Transition } from "motion/react"
-import { useState, type ReactNode } from "react"
+import { useState, type ReactNode, useEffect } from "react"
 
 // 布局过渡统一用纯 tween 缓出（非 spring），与 SmoothDisclosure 的 0.2s 曲线保持一致，平滑滑到位、无回弹。
 const GRID_LAYOUT_TRANSITION: Transition = {
@@ -62,11 +68,20 @@ const GRID_LAYOUT_TRANSITION: Transition = {
   ease: [0.2, 0, 0, 1],
 }
 
+/** 委派卡上的「新窗口打开 / 在此查看」入口回调（主会话与统一底层会话视图共用）。 */
+export type DelegateActions = {
+  /** 点击「新窗口打开」：可能内部轮询等待子会话建立，失败时 throw 让卡片行内提示。 */
+  onOpenWindow?: (tool: ToolPart) => void | Promise<void>
+  /** 点击「在此查看」：在主窗口临时嵌入查看该子会话。 */
+  onView?: (ref: { agentRef: string; contextId: string }) => void
+}
+
 /** 把 render_ui 生成式卡片拆成独立可见块，其余文本与过程工具照常走分段折叠规则。 */
 function buildAssistantBlocks(
   parts: MessagePart[],
   streaming: boolean,
-  onApproval: (tool: ToolPart, decision: Decision) => Promise<void>
+  onApproval: (tool: ToolPart, decision: Decision) => Promise<void>,
+  delegateActions?: DelegateActions
 ): ReactNode[] {
   const isGenPart = (part: MessagePart) =>
     part.type === "tool" &&
@@ -99,30 +114,31 @@ function buildAssistantBlocks(
         <GenerativeOrFallback
           key={`gen-${part.id}-${seq++}`}
           part={part}
-          fallback={<ToolPartView part={part} onApproval={onApproval} />}
+          fallback={<ToolPartView part={part} onApproval={onApproval} delegateActions={delegateActions} />}
         />
       )
       continue
     }
-    const segs = buildTurnSegments(group.items)
-    for (const seg of segs) {
-      if (seg.kind === "text") {
+    const arranged = arrangeTurnBlocks(group.items)
+    arranged.forEach((block, blockIdx) => {
+      if (block.kind === "text") {
         blocks.push(
           <MessageResponse key={`text-${seq++}`} className="mb-0 text-reading">
-            {seg.part.text}
+            {block.text}
           </MessageResponse>
         )
       } else {
         blocks.push(
           <ProcessSegmentView
             key={`proc-${seq++}`}
-            items={seg.items}
-            live={group.isTail && isSegmentLive(seg, segs, streaming)}
+            items={block.items}
+            live={group.isTail && streaming && blockIdx === arranged.length - 1}
             onApproval={onApproval}
+            delegateActions={delegateActions}
           />
         )
       }
-    }
+    })
   }
   return blocks
 }
@@ -130,21 +146,30 @@ function buildAssistantBlocks(
 export type ChatConversationProps = {
   messages: UiMessage[]
   onApproval: (tool: ToolPart, decision: Decision) => Promise<void>
+  /** 委派卡操作入口；不传则委派卡不显示操作行。 */
+  delegateActions?: DelegateActions
+  /** 当前会话底层上下文：传入后折叠任务段直接在会话流顶部以卡片形式呈现，不再挤在侧栏。 */
+  compactContext?: { agent_ref: string; context_id: string } | null
 }
 
 export function ChatConversation({
   messages,
   onApproval,
+  delegateActions,
+  compactContext,
 }: ChatConversationProps) {
   const reduceMotion = useReducedMotion()
 
-  if (!messages.length) return null
+  if (!messages.length && !compactContext) return null
 
   return (
     <ConversationRoot initial={reduceMotion ? "instant" : "smooth"} resize={reduceMotion ? "instant" : "smooth"} className="iris-conversation min-h-0 flex-1 overflow-x-clip bg-transparent">
-      <ConversationContent scrollClassName="overflow-x-hidden overflow-y-auto" className="app-column-inner min-h-full gap-7 py-8">
+      <ConversationContent scrollClassName="overflow-x-hidden overflow-y-auto" className="app-column-inner min-h-full gap-4 py-4">
+        {compactContext && (
+          <CompactBlocksInStream agentRef={compactContext.agent_ref} contextId={compactContext.context_id} />
+        )}
         {messages.map((message) => (
-          <MessageView key={message.id} message={message} onApproval={onApproval} />
+          <MessageView key={message.id} message={message} onApproval={onApproval} delegateActions={delegateActions} />
         ))}
       </ConversationContent>
       <ConversationScrollButton aria-label="回到底部" />
@@ -152,12 +177,137 @@ export function ChatConversation({
   )
 }
 
+function CompactBlocksInStream({
+  agentRef,
+  contextId,
+}: {
+  agentRef: string
+  contextId: string
+}) {
+  const [blocks, setBlocks] = useState<CompactBlockInfo[]>([])
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({})
+  const [detail, setDetail] = useState<{
+    block: CompactBlockInfo
+    loading: boolean
+    error: string | null
+    summary?: string
+    topic?: string
+    messages: Array<{ id: string; role: string; text: string }>
+  } | null>(null)
+
+  useEffect(() => {
+    let disposed = false
+    setBlocks([])
+    const load = async () => {
+      try {
+        const snap = await getContextSnapshot(agentRef, contextId)
+        if (!disposed) setBlocks(snap.compact?.blocks ?? [])
+      } catch {
+        // 快照暂不可用时静默保留旧列表。
+      }
+    }
+    void load()
+    const timer = window.setInterval(() => void load(), 3000)
+    return () => {
+      disposed = true
+      window.clearInterval(timer)
+    }
+  }, [agentRef, contextId])
+
+  if (!blocks.length) return null
+
+  const openDetail = async (block: CompactBlockInfo) => {
+    setDetail({ block, loading: true, error: null, messages: [] })
+    try {
+      const d = await getContextBlock(agentRef, contextId, block.block_id)
+      setDetail((prev) =>
+        prev && prev.block.block_id === block.block_id
+          ? {
+              block,
+              loading: false,
+              error: null,
+              summary: d.summary ?? block.summary,
+              topic: d.topic ?? block.topic ?? undefined,
+              messages: (d.messages ?? []).map((m) => ({
+                id: m.id,
+                role: m.role,
+                text: (m.parts ?? [])
+                  .filter((pt) => pt.type === "text")
+                  .map((pt) => pt.text ?? "")
+                  .join(""),
+              })),
+            }
+          : prev
+      )
+    } catch (err) {
+      setDetail((prev) =>
+        prev && prev.block.block_id === block.block_id
+          ? { block, loading: false, error: err instanceof Error ? err.message : "无法读取折叠段原文", messages: [] }
+          : prev
+      )
+    }
+  }
+
+  return (
+    <div className="mb-0.5 flex flex-col gap-1" data-compact-blocks-in-stream>
+      {blocks.map((block) => {
+        const open = Boolean(expanded[block.block_id])
+        return (
+          <div
+            key={block.block_id}
+            className="rounded-[4px] border border-border/45 bg-muted/20 px-2 py-1.5 text-xs leading-4"
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <span className="shrink-0 rounded bg-primary/10 px-1.5 py-0.5 font-mono text-[11px] leading-4 text-primary">
+                {block.tier}
+              </span>
+              <button
+                type="button"
+                className="min-w-0 flex-1 truncate text-left font-medium text-foreground hover:underline"
+                onClick={() => setExpanded((prev) => ({ ...prev, [block.block_id]: !prev[block.block_id] }))}
+              >
+                {block.topic || "已折叠的任务段"}
+              </button>
+              <span className="shrink-0 text-caption text-muted-foreground">
+                折叠约 {block.folded_chars.toLocaleString()} 字
+              </span>
+              <button
+                type="button"
+                className="shrink-0 text-caption text-muted-foreground hover:text-foreground"
+                onClick={() => void openDetail(block)}
+              >
+                查看原文
+              </button>
+            </div>
+            {open && block.summary && (
+              <p className="mt-1.5 border-t border-border/40 pt-1.5 whitespace-pre-wrap text-muted-foreground">
+                {block.summary}
+              </p>
+            )}
+          </div>
+        )
+      })}
+      <TaskBlockDetailDialog
+        block={detail ? { ...detail.block, summary: detail.summary ?? detail.block.summary, topic: detail.topic ?? detail.block.topic } : null}
+        error={detail?.error ?? null}
+        loading={detail?.loading ?? false}
+        messages={detail?.messages ?? []}
+        onOpenChange={(next) => {
+          if (!next) setDetail(null)
+        }}
+      />
+    </div>
+  )
+}
+
 function MessageView({
   message,
   onApproval,
+  delegateActions,
 }: {
   message: UiMessage
   onApproval: (tool: ToolPart, decision: Decision) => Promise<void>
+  delegateActions?: DelegateActions
 }) {
   const from = message.role
   const streaming = Boolean(message.streaming)
@@ -181,14 +331,14 @@ function MessageView({
     .map((part) => (part.type === "text" ? part.text : ""))
     .join("")
   const hasContent = message.parts.length > 0 || Boolean(message.error)
-  const assistantBlocks = buildAssistantBlocks(message.parts, streaming, onApproval)
+  const assistantBlocks = buildAssistantBlocks(message.parts, streaming, onApproval, delegateActions)
 
   if (!hasContent && !streaming) return null
 
   return (
     <Message from="assistant" className="max-w-full">
       <MessageContent
-        className="w-full gap-2.5 overflow-visible text-xs leading-relaxed"
+        className="w-full gap-1.5 overflow-visible text-reading"
       >
         {assistantBlocks}
 
@@ -216,18 +366,18 @@ function ProcessSegmentView({
   items,
   live,
   onApproval,
+  delegateActions,
 }: {
   items: ProcessItem[]
   live: boolean
   onApproval: (tool: ToolPart, decision: Decision) => Promise<void>
+  delegateActions?: DelegateActions
 }) {
   const reduceMotion = useReducedMotion()
   const hasApproval = hasPendingApprovalIn(items)
   const [open, setOpen] = useState(live)
   const [prevLive, setPrevLive] = useState(live)
-  // instant 初值为 true：初次挂载会话直接呈现正确折叠/展开态，不播入场过渡。
   const [instant, setInstant] = useState(true)
-  // 渲染期同步：分段运行态翻转时直接跟随 live，并跳过过渡，避免与正文出现叠加抖高。
   if (prevLive !== live) {
     setPrevLive(live)
     setOpen(live)
@@ -235,71 +385,74 @@ function ProcessSegmentView({
   }
 
   const isOpen = hasApproval || open
-  const summary = summarizeProcessSegment(items)
+  const renderBlocks = segmentRenderBlocks(items)
+  const reasoningBlocks = renderBlocks.filter((b) => b.kind === "reasoning")
+  const toolBlocks = renderBlocks.filter((b) => b.kind !== "reasoning")
+  // 思考已拆成独立折叠条，工具折叠条的摘要只统计工具次数，不再重复写「思考了 N 次」。
+  const toolSummary = summarizeProcessSegment(toolBlocks.flatMap((block) => block.tools))
 
   return (
-    <div className="process-segment w-full" data-live={live ? "true" : "false"} data-open={isOpen ? "true" : "false"}>
-      <Button
-        type="button"
-        variant="ghost"
-        aria-expanded={isOpen}
-        disabled={hasApproval}
-        onClick={() => {
-          setInstant(false)
-          setOpen((value) => !value)
-        }}
-        className="group h-auto max-w-full justify-start gap-1.5 whitespace-normal rounded-none px-0 py-0.5 text-xs font-normal text-muted-foreground hover:bg-transparent hover:text-foreground disabled:opacity-100"
-      >
-        <span className="leading-4">{summary}</span>
-        <ChevronDownIcon
-          className={cn("size-3 shrink-0 transition-transform duration-200", isOpen ? "rotate-0" : "-rotate-90")}
-          strokeWidth={1.5}
+    <div className="process-segment flex w-full flex-col gap-1" data-live={live ? "true" : "false"} data-open={isOpen ? "true" : "false"}>
+      {reasoningBlocks.map((block) => (
+        <ProcessReasoningItem
+          key={`reasoning-${block.itemIndex}`}
+          text={block.item.text}
+          streaming={live && block.itemIndex === items.length - 1}
         />
-        {live && <Shimmer className="ml-1 text-caption" duration={1.6}>进行中</Shimmer>}
-      </Button>
-
-      <SmoothDisclosure open={isOpen} instant={Boolean(instant || reduceMotion)}>
-        <div className="mt-0.5 mb-1 flex flex-col gap-1.5">
-          {segmentRenderBlocks(items).map((block, blockIndex) =>
-            block.kind === "reasoning" ? (
-              <ProcessReasoningItem
-                key={`reasoning-${block.itemIndex}`}
-                text={block.item.text}
-                tempOpen={isReasoningTempOpen({
-                  segmentLive: live,
-                  isLastInSegment: block.itemIndex === items.length - 1,
-                })}
-              />
-            ) : (
-              <LayoutGroup key={`tools-${blockIndex}`}>
-                <div
-                  className="tool-tile-grid grid items-start gap-2"
-                  style={{ gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 200px), 1fr))" }}
-                >
-                  {block.tools.map((toolPart) => (
-                    <ToolPartView key={toolPart.id} part={toolPart} onApproval={onApproval} inGrid />
-                  ))}
-                </div>
-              </LayoutGroup>
-            )
-          )}
-        </div>
-      </SmoothDisclosure>
+      ))}
+      {toolBlocks.length > 0 && (
+        <Collapsible
+          className="w-full"
+          open={isOpen}
+          onOpenChange={(next) => {
+            if (hasApproval) return
+            setInstant(false)
+            setOpen(next)
+          }}
+        >
+          <CollapsibleTrigger
+            type="button"
+            disabled={hasApproval}
+            className={PROCESS_TRIGGER_CLASS}
+          >
+            <ChevronDownIcon
+              className={cn("size-3 shrink-0 transition-transform duration-200", isOpen ? "rotate-0" : "-rotate-90")}
+              strokeWidth={1.6}
+            />
+            <span className="truncate leading-4">{toolSummary}</span>
+            {live && <Shimmer className="ml-1 shrink-0 text-caption" duration={1.6}>进行中</Shimmer>}
+          </CollapsibleTrigger>
+          <SmoothDisclosure open={isOpen} instant={Boolean(instant || reduceMotion)}>
+            <div className="mt-0.5 mb-0.5 flex flex-col gap-1">
+              {toolBlocks.map((block, blockIndex) => (
+                <LayoutGroup key={`tools-${blockIndex}`}>
+                  <div
+                    className="tool-tile-grid grid items-start gap-1.5"
+                    style={{ gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 200px), 1fr))" }}
+                  >
+                    {block.tools.map((toolPart) => (
+                      <ToolPartView key={toolPart.id} part={toolPart} onApproval={onApproval} delegateActions={delegateActions} inGrid />
+                    ))}
+                  </div>
+                </LayoutGroup>
+              ))}
+            </div>
+          </SmoothDisclosure>
+        </Collapsible>
+      )}
     </div>
   )
 }
 
-function ProcessReasoningItem({ text, tempOpen }: { text: string; tempOpen: boolean }) {
+// 思考与工具折叠条共用的触发器几何：左侧 12px chevron + 6px 间距 + 12px/16px 文字，
+// 统一 24px 行高、零水平内边距（同时避免 Button 默认 has-[>svg]:px-2.5 把文字右推 10px）。
+const PROCESS_TRIGGER_CLASS = "process-toggle flex h-6 w-fit max-w-full min-w-0 items-center gap-1 rounded-[4px] px-0 py-0 text-left text-xs font-normal leading-4 text-muted-foreground outline-none transition-colors duration-150 hover:bg-transparent hover:text-foreground focus-visible:text-foreground disabled:cursor-default disabled:opacity-100"
+
+function ProcessReasoningItem({ text, streaming }: { text: string; streaming: boolean }) {
   const reduceMotion = useReducedMotion()
-  const [open, setOpen] = useState(tempOpen)
-  const [prevTempOpen, setPrevTempOpen] = useState(tempOpen)
+  // 思考内容默认折叠；用户点击展开后保持用户选择，内容实时流式更新。
+  const [open, setOpen] = useState(false)
   const [instant, setInstant] = useState(true)
-  // 自动跟随 tempOpen 时不播过渡；手动点击时在 onOpenChange 里恢复平滑过渡。
-  if (prevTempOpen !== tempOpen) {
-    setPrevTempOpen(tempOpen)
-    setOpen(tempOpen)
-    setInstant(true)
-  }
 
   return (
     <Collapsible
@@ -313,25 +466,28 @@ function ProcessReasoningItem({ text, tempOpen }: { text: string; tempOpen: bool
       <CollapsibleTrigger
         type="button"
         aria-expanded={open}
-        className="flex h-auto w-fit items-center gap-1 rounded-none px-0 py-0.5 text-xs font-normal leading-4 text-muted-foreground outline-none transition-colors duration-150 hover:text-foreground"
+        className={PROCESS_TRIGGER_CLASS}
       >
-        {tempOpen ? (
-          <Shimmer className="text-xs" duration={1.6}>正在思考…</Shimmer>
+        <ChevronDownIcon
+          className={cn("size-3 shrink-0 transition-transform duration-200", open ? "rotate-0" : "-rotate-90")}
+          strokeWidth={1.6}
+        />
+        {streaming ? (
+          <Shimmer className="text-xs leading-4" duration={1.6}>正在思考…</Shimmer>
         ) : (
           <span className="leading-4">思考过程</span>
         )}
-        <ChevronDownIcon
-          className={cn("size-3 shrink-0 transition-transform duration-200", open ? "rotate-0" : "-rotate-90")}
-          strokeWidth={1.5}
-        />
       </CollapsibleTrigger>
       <SmoothDisclosure open={open} instant={Boolean(instant || reduceMotion)}>
-        <ReasoningContent
-          forceMount
-          className="mt-0 pt-0.5 pb-1 pl-3 text-xs leading-relaxed text-muted-foreground"
-        >
-          {text}
-        </ReasoningContent>
+        {/* 引导竖线对齐 chevron 中心（x=6px），正文左缘对齐触发器文字左缘（6+1+11=18px），缩进层级清晰不跳动 */}
+        <div className="mt-0.5 mb-1 ml-1.5 border-l border-border/60 pl-[11px]">
+          <ReasoningContent
+            forceMount
+            className="max-h-[280px] overflow-x-hidden overflow-y-auto pr-2 pb-1 text-xs leading-relaxed text-muted-foreground"
+          >
+            {text}
+          </ReasoningContent>
+        </div>
       </SmoothDisclosure>
     </Collapsible>
   )
@@ -340,10 +496,12 @@ function ProcessReasoningItem({ text, tempOpen }: { text: string; tempOpen: bool
 function ToolPartView({
   part,
   onApproval,
+  delegateActions,
   inGrid = false,
 }: {
   part: ToolPart
   onApproval: (tool: ToolPart, decision: Decision) => Promise<void>
+  delegateActions?: DelegateActions
   inGrid?: boolean
 }) {
   const reduceMotion = useReducedMotion()
@@ -391,6 +549,8 @@ function ToolPartView({
         tag={command.tag}
         title={command.fullCommand}
       />
+
+      {part.name === "delegate" && <DelegateActionRow part={part} actions={delegateActions} />}
 
       {/* 所有工具（含 browser_*）一律渲染工具卡：命令标题 + 参数回显 + 运行状态/结果摘要，不按工具名过滤 */}
       {!pending && (
@@ -441,6 +601,82 @@ function ToolPartView({
     >
       {card}
     </motion.div>
+  )
+}
+
+/**
+ * 委派卡操作行：「新窗口打开」与「在此查看」。
+ * - 已有 `context_id` 时直接打开/查看；
+ * - 没有时由 `onOpenWindow`（App 或统一会话视图）轮询等待子会话建立，期间按钮显示「打开中…」
+ *   并防重复提交；失败时在按钮下方给一行非阻塞小字并恢复可点。
+ */
+function DelegateActionRow({ part, actions }: { part: ToolPart; actions?: DelegateActions }) {
+  const [opening, setOpening] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const { agentRef, contextId } = resolveDelegateTarget(part)
+  const canOpenWindow = typeof actions?.onOpenWindow === "function"
+  const canView = Boolean(contextId && actions?.onView)
+  if (!canOpenWindow && !canView) return null
+
+  async function handleOpenWindow() {
+    if (opening || !actions?.onOpenWindow) return
+    setOpening(true)
+    setError(null)
+    try {
+      await actions.onOpenWindow(part)
+    } catch (err) {
+      setError(describeWindowOpenError(err))
+    } finally {
+      setOpening(false)
+    }
+  }
+
+  return (
+    <div className="delegate-actions flex flex-col gap-1 border-t border-border/50 px-2 py-1" data-delegate-actions="">
+      <div className="flex flex-wrap items-center gap-1.5">
+        {canOpenWindow && (
+          <Button
+            aria-busy={opening}
+            className="h-6 gap-1 rounded-[4px] px-2 text-caption font-normal"
+            disabled={opening}
+            onClick={() => void handleOpenWindow()}
+            size="xs"
+            title="在独立桌面窗口打开这个子会话"
+            type="button"
+            variant="outline"
+          >
+            <ExternalLinkIcon className="size-3" strokeWidth={1.6} />
+            {opening ? "打开中…" : "新窗口打开"}
+          </Button>
+        )}
+        {canView && (
+          <Button
+            className="h-6 gap-1 rounded-[4px] px-2 text-caption font-normal"
+            onClick={() => actions?.onView?.({ agentRef, contextId: contextId as string })}
+            size="xs"
+            title="在主窗口里临时查看这个子会话"
+            type="button"
+            variant="ghost"
+          >
+            <ArrowRightIcon className="size-3" strokeWidth={1.6} />
+            在此查看
+          </Button>
+        )}
+        {contextId && (
+          <span
+            className="ml-auto truncate font-mono text-caption text-muted-foreground"
+            title={`子会话上下文：${contextId}`}
+          >
+            上下文 {shortContextId(contextId)}
+          </span>
+        )}
+      </div>
+      {error && (
+        <span role="status" className="text-caption leading-4 text-destructive">
+          {error}
+        </span>
+      )}
+    </div>
   )
 }
 

@@ -28,11 +28,11 @@ use std::sync::Arc;
 
 use ::a2a::{AgentCard, Message, Part, Role as A2aRole, StreamResponse, Task, TaskState};
 use a2a_client::{A2AClient, Transport};
-#[cfg(unix)]
-use core::a2a::{client_from_card_over_socket, resolve_card_over_socket};
+use core::a2a::{Call, CallError, Reply};
 #[cfg(not(unix))]
 use core::a2a::{client_from_card, resolve_card};
-use core::a2a::{Call, CallError, Reply};
+#[cfg(unix)]
+use core::a2a::{client_from_card_over_socket, resolve_card_over_socket};
 use core::protocol::{META_MCP, META_USAGE};
 use rig_core::completion::Usage;
 use serde_json::Value;

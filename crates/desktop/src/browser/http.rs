@@ -47,6 +47,7 @@ pub fn router(manager: &Arc<BrowserManager>) -> Router {
         .route("/instances/{instance_id}/navigate", post(navigate))
         .route("/instances/{instance_id}/focus", post(focus_instance))
         .route("/instances/{instance_id}/control", post(control_instance))
+        .route("/instances/{instance_id}/viewport", post(set_viewport))
         .route("/instances/{instance_id}/share", post(share_instance))
         .route("/ticket", post(issue_ticket))
         .route("/stream", get(stream))
@@ -260,6 +261,7 @@ async fn list_instances(State(state): State<Arc<AppState>>) -> Response {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OpenRequest {
+    #[serde(default)]
     conversation_id: String,
     #[serde(default)]
     url: Option<String>,
@@ -273,11 +275,12 @@ async fn open_instance(
     State(state): State<Arc<AppState>>,
     Json(body): Json<OpenRequest>,
 ) -> Response {
-    let Some(scope) = state
-        .manager
-        .resolver
-        .resolve_conversation(&body.conversation_id)
-    else {
+    let conv_key = if body.conversation_id.trim().is_empty() {
+        "main-default"
+    } else {
+        body.conversation_id.as_str()
+    };
+    let Some(scope) = state.manager.resolver.resolve_conversation(conv_key) else {
         return failure(format!("找不到会话 {}", body.conversation_id));
     };
     if !scope.is_local_conversation {
@@ -445,6 +448,32 @@ async fn control_instance(
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ViewportBody {
+    width: u32,
+    height: u32,
+}
+
+/// POST /instances/{instance_id}/viewport：把浏览器真实视口调成面板尺寸（响应式排版）。
+async fn set_viewport(
+    State(state): State<Arc<AppState>>,
+    Path(instance_id): Path<String>,
+    Json(body): Json<ViewportBody>,
+) -> Response {
+    let Some(instance) = state.manager.instance(&instance_id) else {
+        return failure(format!("没有这个浏览器实例：{instance_id}"));
+    };
+    match state
+        .manager
+        .resize_viewport(&instance, body.width, body.height)
+        .await
+    {
+        Ok(()) => detail_response(&state.manager, &instance).await,
+        Err(message) => failure(message),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ShareBody {
     conversation_id: String,
 }
@@ -454,11 +483,12 @@ async fn share_instance(
     Path(instance_id): Path<String>,
     Json(body): Json<ShareBody>,
 ) -> Response {
-    let Some(scope) = state
-        .manager
-        .resolver
-        .resolve_conversation(&body.conversation_id)
-    else {
+    let conv_key = if body.conversation_id.trim().is_empty() {
+        "main-default"
+    } else {
+        body.conversation_id.as_str()
+    };
+    let Some(scope) = state.manager.resolver.resolve_conversation(conv_key) else {
         return failure(format!("找不到会话 {}", body.conversation_id));
     };
     if !scope.is_local_conversation {

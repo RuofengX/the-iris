@@ -287,10 +287,8 @@ impl PeerDirectory {
         let Ok(peers) = self.peer.list_paired_peers().await else {
             return;
         };
-        let valid_ids: std::collections::BTreeSet<String> = peers
-            .iter()
-            .map(|record| record.peer_id.clone())
-            .collect();
+        let valid_ids: std::collections::BTreeSet<String> =
+            peers.iter().map(|record| record.peer_id.clone()).collect();
         for record in &peers {
             self.refresh_peer(&record.peer_id).await;
         }

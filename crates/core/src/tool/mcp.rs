@@ -18,10 +18,10 @@
 //!
 //! # 超时与响应大小
 //!
-//! - 握手、列工具与工具调用都跟随 [`McpConfig::timeout_secs`]；不填或填 `0` 都
-//!   表示不设上限（[`McpConfig::timeout`]）。握手用 `tokio::time::timeout` 套住
-//!   `serve`；列工具走 `McpConnection::list_tools`，不继承 `rig-rmcp` 的 30 秒
-//!   `DEFAULT_MCP_REFRESH_TIMEOUT`。
+//! - 握手、列工具与工具调用都跟随 [`McpConfig::timeout_secs`]；不填或填 `0` 默认
+//!   5 秒上限（[`DEFAULT_TIMEOUT`]），显式大于 0 的值按配置执行。握手用
+//!   `tokio::time::timeout` 套住 `serve`；列工具走 `McpConnection::list_tools`，
+//!   不继承 `rig-rmcp` 的 30 秒 `DEFAULT_MCP_REFRESH_TIMEOUT`。
 //! - HTTP 传输的响应体上限、SSE 单事件上限（上游默认各 16 MiB）与取消/回复控制
 //!   POST 的 5 秒上限沿用 `StreamableHttpClientTransportConfig` 的默认值：这些
 //!   是传输层单次响应的缓冲保护，不是上下文或 token 预算，也不限制推理轮数；
@@ -44,6 +44,12 @@ use rmcp::{RoleClient, ServiceExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
+
+/// MCP 握手、列工具与单次工具调用的默认超时上限（秒）。
+pub const DEFAULT_TIMEOUT_SECS: u64 = 5;
+
+/// MCP 默认超时上限：防止不可达地址或静默服务把启动与建卡卡死。
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(DEFAULT_TIMEOUT_SECS);
 
 /// 连接方式。只支持 streamable HTTP；保留该字段让旧配置里的 `"transport":"http"`
 /// 继续可读，而 `stdio` 会直接报错。
@@ -76,7 +82,7 @@ pub struct McpConfig {
     pub authorization: Option<String>,
     /// 工具名加 `<服务器名>__` 前缀，避免多个服务器撞名。
     pub prefix_tools: bool,
-    /// 握手、列工具与单次工具调用的上限，秒。不填或填 `0` 都表示不设超时。
+    /// 握手、列工具与单次工具调用的上限，秒。不填或填 `0` 默认 5 秒；显式大于 `0` 按配置。
     pub timeout_secs: Option<u64>,
 }
 
@@ -101,7 +107,7 @@ impl fmt::Debug for McpConfig {
     }
 }
 
-/// 秒数超时配置归一化：不填与 `0` 同义，都表示不设上限。
+/// 秒数超时配置归一化：不填与 `0` 都返回 `None`，由调用方套默认上限。
 fn timeout_from_secs(secs: Option<u64>) -> Option<Duration> {
     secs.filter(|secs| *secs > 0).map(Duration::from_secs)
 }
@@ -151,10 +157,10 @@ impl McpConfig {
         self.transport == Transport::Http
     }
 
-    /// 生效的超时（握手、列工具与工具调用共用）；不填或填 `0` 都归一化成
-    /// `None`（不设上限）。
+    /// 生效的超时（握手、列工具与工具调用共用）：不填或填 `0` 默认 5 秒，
+    /// 显式大于 `0` 的配置原样保留。
     pub fn timeout(&self) -> Option<Duration> {
-        timeout_from_secs(self.timeout_secs)
+        Some(timeout_from_secs(self.timeout_secs).unwrap_or(DEFAULT_TIMEOUT))
     }
 }
 
@@ -216,45 +222,39 @@ pub enum McpError {
 pub struct McpServer {
     name: String,
     connection: McpConnection,
-    /// 单次调用超时；`None` 表示不设超时。
+    /// 单次调用超时；`None` 表示不设超时（仅 `attach` 接管连接时出现）。
     timeout: Option<Duration>,
 }
 
 impl McpServer {
     /// 连接 HTTP MCP 端点并握手，拿到可用的服务器。
     ///
-    /// 握手跟随 [`McpConfig::timeout_secs`]（复用 [`McpConfig::timeout`]），避免
-    /// 不回应握手请求的服务器把建卡或请求卡死；不填或 `0` 不限。
+    /// 握手跟随 [`McpConfig::timeout_secs`]（默认 [`DEFAULT_TIMEOUT`]），避免
+    /// 不回应握手的服务器把建卡或启动卡死。
     pub async fn connect(config: McpConfig) -> Result<Self, McpError> {
         let name = server_name(&config);
-        let timeout = config.timeout();
+        let limit = config.timeout().unwrap_or(DEFAULT_TIMEOUT);
         let client = rig_rmcp::client_config(name.clone(), env!("CARGO_PKG_VERSION"));
         let transport = StreamableHttpClientTransport::with_client(
             http_client(&config)?,
             http_config(&config)?,
         );
         let handshake = client.serve(transport);
-        let service = match timeout {
-            Some(limit) => tokio::time::timeout(limit, handshake)
-                .await
-                .map_err(|_| McpError::Handshake {
-                    server: name.clone(),
-                    message: format!("握手超过 {limit:?} 未完成"),
-                })?
-                .map_err(|error| McpError::Handshake {
-                    server: name.clone(),
-                    message: error.to_string(),
-                })?,
-            None => handshake.await.map_err(|error| McpError::Handshake {
+        let service = tokio::time::timeout(limit, handshake)
+            .await
+            .map_err(|_| McpError::Handshake {
+                server: name.clone(),
+                message: format!("握手超过 {limit:?} 未完成"),
+            })?
+            .map_err(|error| McpError::Handshake {
                 server: name.clone(),
                 message: error.to_string(),
-            })?,
-        };
+            })?;
 
         Ok(Self {
             name,
             connection: McpConnection::new(service),
-            timeout,
+            timeout: Some(limit),
         })
     }
 
@@ -274,9 +274,8 @@ impl McpServer {
 
     /// 服务器声明的原始工具定义（转发的 MCP 服务端直接复用它们）。
     ///
-    /// 列工具不继承 `rig-rmcp` 的 30 秒默认刷新超时：配置了 `timeout_secs`
-    /// 就跟随它，否则传一个实际无上限的时长（上游只接受 `Duration`，不能
-    /// 表达无穷）。
+    /// 列工具跟随连接超时（默认 5 秒，不继承 `rig-rmcp` 的 30 秒默认刷新超时）；
+    /// 仅 `attach` 接管且未设超时的连接用近似无上限的时长。
     pub async fn tool_definitions(&self) -> Result<Vec<rmcp::model::Tool>, McpError> {
         let timeout = self.timeout.unwrap_or(LIST_TOOLS_UNBOUNDED);
         self.connection
@@ -459,7 +458,7 @@ impl McpServer {
     }
 }
 
-/// 未配置 `timeout_secs` 时列工具用的时长：上游 `McpConnection::list_tools`
+/// `attach` 接管且未设超时的连接列工具用的时长：上游 `McpConnection::list_tools`
 /// 只接受 `Duration`，不能表达无穷，这里用远大于任何真实响应的 100 年表示
 /// 「不设上限」，避开 `rig-rmcp` 内置的 30 秒刷新上限。
 const LIST_TOOLS_UNBOUNDED: Duration = Duration::from_secs(100 * 365 * 24 * 60 * 60);
@@ -922,19 +921,23 @@ mod tests {
     }
 
     #[test]
-    fn 超时零与不填都表示不设上限() {
+    fn 超时缺省或填零默认五秒且显式配置保留() {
         assert_eq!(timeout_from_secs(None), None);
         assert_eq!(timeout_from_secs(Some(0)), None);
         assert_eq!(timeout_from_secs(Some(7)), Some(Duration::from_secs(7)));
+        assert_eq!(McpConfig::default().timeout(), Some(Duration::from_secs(5)));
 
         let zero =
             McpConfig::list(r#"[{"name":"a","url":"http://localhost/mcp","timeout_secs":0}]"#)
                 .unwrap();
-        assert_eq!(zero[0].timeout(), None);
+        assert_eq!(zero[0].timeout(), Some(Duration::from_secs(5)));
+        let default_cfg =
+            McpConfig::list(r#"[{"name":"a","url":"http://localhost/mcp"}]"#).unwrap();
+        assert_eq!(default_cfg[0].timeout(), Some(DEFAULT_TIMEOUT));
         let three =
-            McpConfig::list(r#"[{"name":"a","url":"http://localhost/mcp","timeout_secs":3}]"#)
+            McpConfig::list(r#"[{"name":"a","url":"http://localhost/mcp","timeout_secs":30}]"#)
                 .unwrap();
-        assert_eq!(three[0].timeout(), Some(Duration::from_secs(3)));
+        assert_eq!(three[0].timeout(), Some(Duration::from_secs(30)));
     }
 
     /// HTTP 传输配置沿用上游默认响应上限与控制请求超时（不是推理预算）。
@@ -1008,7 +1011,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 列工具跟随配置超时且默认不设上限() {
+    async fn 列工具跟随配置超时且接管连接默认不设上限() {
         // 配了超时就按它卡位。
         let (_server, client) = slow_pair(Duration::from_millis(300)).await;
         let mcp = McpServer {
@@ -1022,7 +1025,7 @@ mod tests {
             "实际: {error:?}"
         );
 
-        // 没配超时就走不设上限的时长，不会当成立即超时。
+        // `attach` 接管的连接 timeout 为 None，不设列工具上限。
         let (_server, client) = slow_pair(Duration::from_millis(300)).await;
         let mcp = McpServer {
             name: "slow".to_string(),
@@ -1034,7 +1037,7 @@ mod tests {
     }
 
     /// 握手也跟随 `timeout_secs`：只接受连接、从不回应的服务器不能把 `connect`
-    /// 挂死；不填超时则保持不设上限的语义。
+    /// 挂死；不填超时则由默认 5 秒上限兜底。
     #[tokio::test]
     async fn 握手跟随配置超时() {
         // 只接受连接、从不回应的 HTTP 桩。

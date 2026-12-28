@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::sync::Arc;
 
-use axum::Router;
 use axum::Json;
+use axum::Router;
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::sse::{Event, Sse};
@@ -31,7 +31,6 @@ pub fn router(state: Shared) -> Router {
         .route("/api/chat", post(post_chat))
         .route("/api/chat/cancel", post(post_cancel))
         .route("/api/approval/{id}", post(post_approval))
-        .route("/api/session/reset", post(post_reset))
         .route("/api/policy/active", put(put_policy_active))
         .route("/api/ui-skin", get(get_ui_skin).put(put_ui_skin))
         .route("/api/policy/sets/{name}", put(put_policy_set))
@@ -51,6 +50,7 @@ pub fn router(state: Shared) -> Router {
                 .delete(delete_conversation),
         )
         .route("/api/conversations/{id}/reset", post(reset_conversation))
+        .merge(crate::context_api::router())
         .with_state(state)
 }
 
@@ -256,19 +256,20 @@ async fn post_chat(State(state): State<Shared>, axum::Json(body): axum::Json<Val
         )
             .into_response();
     }
-    let conversation_id = body
+    let conversation_id = match body
         .get("conversation_id")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .map(str::to_string)
-        .or_else(|| state.conversations.active_id());
-    let Some(conversation_id) = conversation_id else {
-        return (
-            StatusCode::NOT_FOUND,
-            axum::Json(json!({"error": "没有可用会话"})),
-        )
-            .into_response();
+    {
+        Some(id) => id.to_string(),
+        None => {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(json!({"error": "conversation_id 必填"})),
+            )
+                .into_response();
+        }
     };
     let Some(record) = state.conversations.get(&conversation_id) else {
         return (
@@ -299,12 +300,7 @@ async fn post_chat(State(state): State<Shared>, axum::Json(body): axum::Json<Val
     let task_conversation = conversation_id.clone();
     // 第一条用户消息点发送的这一刻立即触发会话标题生成（先即时短标题，再后台模型概括），不等回合结束。
     let is_first_user_message = !record.messages.iter().any(|m| m.role == "user");
-    crate::title::trigger_on_first_send(
-        &state,
-        &conversation_id,
-        &text,
-        is_first_user_message,
-    );
+    crate::title::trigger_on_first_send(&state, &conversation_id, &text, is_first_user_message);
     tokio::spawn(async move {
         let _ = crate::turn::run_turn(task_state, task_conversation, text).await;
     });
@@ -348,22 +344,25 @@ fn conversation_stream(
 }
 
 /// `POST /api/chat/cancel`：只取消指定会话的任务（不误伤其他会话）。
-async fn post_cancel(
-    State(state): State<Shared>,
-    axum::Json(body): axum::Json<Value>,
-) -> axum::Json<Value> {
-    let conversation_id = body
+async fn post_cancel(State(state): State<Shared>, axum::Json(body): axum::Json<Value>) -> Response {
+    let conversation_id = match body
         .get("conversation_id")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .map(str::to_string)
-        .or_else(|| state.conversations.active_id());
-    if let Some(id) = &conversation_id {
-        state.conversations.abort_turn(id);
-        state.pending.deny_for_conversation(id);
-    }
-    axum::Json(json!({"ok": true}))
+    {
+        Some(id) => id.to_string(),
+        None => {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(json!({"error": "conversation_id 必填"})),
+            )
+                .into_response();
+        }
+    };
+    state.conversations.abort_turn(&conversation_id);
+    state.pending.deny_for_conversation(&conversation_id);
+    axum::Json(json!({"ok": true})).into_response()
 }
 
 /// `POST /api/approval/{id}`：提交审批决定。
@@ -383,7 +382,26 @@ async fn post_approval(
         )
             .into_response();
     }
+    let pending_owner = state.pending.owner_of(&id);
     if state.pending.resolve(&id, decision) {
+        // 多窗口审批同步：把该审批所属上下文的频道也广播一次更新。
+        if let Some((conversation_id, scope_id)) = pending_owner
+            && let Some(context_id) = state
+                .context_channels
+                .context_for_scope(&scope_id)
+                .or_else(|| state.context_for_conversation(&conversation_id))
+        {
+            state.context_channels.resolve_approval(&context_id, &id);
+            state.context_channels.emit(
+                &context_id,
+                "approval",
+                json!({
+                    "id": id,
+                    "decision": decision,
+                    "pending_approvals": state.context_channels.pending_approvals(&context_id),
+                }),
+            );
+        }
         axum::Json(json!({"ok": true})).into_response()
     } else {
         (
@@ -394,14 +412,7 @@ async fn post_approval(
     }
 }
 
-/// `POST /api/session/reset`：旧单会话清空（兼容旧前端，作用于当前激活会话）。
-async fn post_reset(State(state): State<Shared>) -> axum::Json<Value> {
-    if let Some(id) = state.conversations.active_id() {
-        reset_conversation_state(&state, &id);
-    }
-    axum::Json(json!({"ok": true}))
-}
-
+/// `POST /api/session/reset` 路由已删除（前端统一用 `/api/conversations/{id}/reset`）。
 /// 清空一条会话的活上下文与界面消息，并作废旧 scope token。
 fn reset_conversation_state(state: &Shared, id: &str) {
     state.conversations.abort_turn(id);
@@ -419,7 +430,6 @@ fn reset_conversation_state(state: &Shared, id: &str) {
         .scope_registry
         .clear_session_allowed(&snapshot.scope_id);
 }
-
 
 /// `GET /api/ui-skin`：读取当前外观方案（存于 `<data_dir>/ui-skin.json`，跨进程共享给浏览器预览选择器）。
 async fn get_ui_skin(State(state): State<Shared>) -> Response {
@@ -441,10 +451,7 @@ async fn get_ui_skin(State(state): State<Shared>) -> Response {
 }
 
 /// `PUT /api/ui-skin`：保存外观方案（原子写入固定文件名，避免并发半写）。
-async fn put_ui_skin(
-    State(state): State<Shared>,
-    axum::Json(body): axum::Json<Value>,
-) -> Response {
+async fn put_ui_skin(State(state): State<Shared>, axum::Json(body): axum::Json<Value>) -> Response {
     if !body.is_object() {
         return (
             StatusCode::BAD_REQUEST,
@@ -453,7 +460,9 @@ async fn put_ui_skin(
             .into_response();
     }
     let path = state.dir.join("ui-skin.json");
-    let tmp = state.dir.join(format!("ui-skin.{}.tmp", std::process::id()));
+    let tmp = state
+        .dir
+        .join(format!("ui-skin.{}.tmp", std::process::id()));
     let text = serde_json::to_string_pretty(&body).unwrap_or_else(|_| "{}".to_string());
     let result = std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &path));
     match result {
@@ -535,7 +544,7 @@ async fn put_policy_set(
     }
 }
 
-/// `POST /api/archive`：手动归档一条会话的话题（把消息写进 `memory/` 后清空）。
+/// `POST /api/archive`：把指定内容存入长期记忆（**不清空**当前会话的消息与上下文）。
 async fn post_archive(
     State(state): State<Shared>,
     axum::Json(body): axum::Json<Value>,
@@ -561,36 +570,54 @@ async fn post_archive(
         )
             .into_response();
     };
-    let mut transcript = String::new();
-    for message in &record.messages {
-        let role = if message.role == "user" {
-            "用户"
-        } else {
-            "助手"
-        };
-        let mut text = String::new();
-        for part in &message.parts {
-            if let crate::session::MessagePart::Text { text: chunk } = part {
-                text.push_str(chunk);
+    // 调用方可以直接给 `content` / `title`；不给时从会话消息里拼一份对话摘要。
+    let explicit_content = body
+        .get("content")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    let transcript = match explicit_content {
+        Some(content) => content.to_string(),
+        None => {
+            let mut transcript = String::new();
+            for message in &record.messages {
+                let role = if message.role == "user" {
+                    "用户"
+                } else {
+                    "助手"
+                };
+                let mut text = String::new();
+                for part in &message.parts {
+                    if let crate::session::MessagePart::Text { text: chunk } = part {
+                        text.push_str(chunk);
+                    }
+                }
+                if !text.trim().is_empty() {
+                    transcript.push_str(&format!("### {role}\n\n{text}\n\n"));
+                }
             }
+            transcript
         }
-        if !text.trim().is_empty() {
-            transcript.push_str(&format!("### {role}\n\n{text}\n\n"));
-        }
-    }
+    };
     if transcript.trim().is_empty() {
         return (
             StatusCode::BAD_REQUEST,
-            axum::Json(json!({"error": "当前会话没有可归档的内容"})),
+            axum::Json(json!({"error": "没有可存入长期记忆的内容"})),
         )
             .into_response();
     }
-    reset_conversation_state(&state, &id);
     let topic = format!("topic-{}", chrono_stamp());
-    match state.memory.write(&topic, "归档的话题", &transcript) {
+    let title = body
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .unwrap_or("长期记忆");
+    // 只写 `memory/` 长期记忆；不清空会话消息、不换 context_id（旧阈值归档已取消）。
+    match state.memory.write(&topic, title, &transcript) {
         Ok(file) => (
             StatusCode::OK,
-            axum::Json(json!({"ok": true, "file": file})),
+            axum::Json(json!({"ok": true, "context_reset": false, "file": file})),
         )
             .into_response(),
         Err(error) => (
@@ -833,7 +860,9 @@ async fn create_card(State(state): State<Shared>, Json(body): Json<Value>) -> Re
     let mut spec: infer::config::InferAgent = match serde_json::from_value(body) {
         Ok(spec) => spec,
         Err(error) => {
-            return card_api_error(infer::CardError::Invalid(format!("卡片字段不合法：{error}")));
+            return card_api_error(infer::CardError::Invalid(format!(
+                "卡片字段不合法：{error}"
+            )));
         }
     };
     if spec.default && spec.id.trim() != infer::DEFAULT_CARD_ID {
@@ -843,7 +872,9 @@ async fn create_card(State(state): State<Shared>, Json(body): Json<Value>) -> Re
     }
     spec.default = spec.id.trim() == infer::DEFAULT_CARD_ID;
     match registry.create(spec).await {
-        Ok(created) => axum::Json(serde_json::to_value(created).unwrap_or(Value::Null)).into_response(),
+        Ok(created) => {
+            axum::Json(serde_json::to_value(created).unwrap_or(Value::Null)).into_response()
+        }
         Err(error) => card_api_error(error),
     }
 }
@@ -864,7 +895,9 @@ async fn patch_card(
     let patch = body.get("patch").cloned().unwrap_or_else(|| body.clone());
     let expected = body.get("expected_revision").and_then(Value::as_u64);
     match registry.patch(&id, patch, expected).await {
-        Ok(updated) => axum::Json(serde_json::to_value(updated).unwrap_or(Value::Null)).into_response(),
+        Ok(updated) => {
+            axum::Json(serde_json::to_value(updated).unwrap_or(Value::Null)).into_response()
+        }
         Err(error) => card_api_error(error),
     }
 }
@@ -950,7 +983,9 @@ mod api_tests {
             boxes_service,
         );
 
-        let store = core::SessionStore::open(dir.join("infer.db")).await.unwrap();
+        let store = core::SessionStore::open(dir.join("infer.db"))
+            .await
+            .unwrap();
         let shared = Arc::new(infer::executor::Shared::new(store, Some(256)));
         let key_file = dir.join("test-provider.key");
         std::fs::write(&key_file, "sk-test-only").unwrap();
@@ -995,7 +1030,9 @@ mod api_tests {
             .unwrap();
         let res = app.oneshot(req).await.unwrap();
         let status = res.status();
-        let bytes = axum::body::to_bytes(res.into_body(), 1024 * 1024).await.unwrap();
+        let bytes = axum::body::to_bytes(res.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
         let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         (status, value)
     }
@@ -1076,8 +1113,16 @@ mod api_tests {
         .await;
         assert_eq!(status, StatusCode::OK, "归档响应：{patched}");
         assert_eq!(patched["archived"], json!(true));
-        assert_eq!(patched["title"], json!("保留我"), "只传 archived 不能把标题清空");
-        assert_eq!(patched["updated_at"], json!(updated_before), "归档不改会话时间");
+        assert_eq!(
+            patched["title"],
+            json!("保留我"),
+            "只传 archived 不能把标题清空"
+        );
+        assert_eq!(
+            patched["updated_at"],
+            json!(updated_before),
+            "归档不改会话时间"
+        );
 
         let (_, list) = call_json(
             Arc::clone(&state),
@@ -1087,7 +1132,10 @@ mod api_tests {
         )
         .await;
         assert!(
-            list.as_array().unwrap().iter().any(|c| c["id"] == json!(id)),
+            list.as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["id"] == json!(id)),
             "归档后记录仍在库里"
         );
         assert!(state.conversations.get(&id).is_some());
@@ -1105,6 +1153,107 @@ mod api_tests {
         .await;
         assert_eq!(unarchived["archived"], json!(false));
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn 显式_conversation_id_必填且_session_reset_已删除() {
+        let (dir, state) = test_state().await;
+        // /api/chat 缺 conversation_id → 400（不再回退到 active_id）。
+        let (status, error) = call_json(
+            Arc::clone(&state),
+            axum::http::Method::POST,
+            "/api/chat",
+            json!({"text": "你好"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(error["error"].as_str().unwrap().contains("conversation_id"));
+        // 空字符串同样 400。
+        let (status, _) = call_json(
+            Arc::clone(&state),
+            axum::http::Method::POST,
+            "/api/chat",
+            json!({"text": "你好", "conversation_id": "  "}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // /api/chat/cancel 同样必填。
+        let (status, error) = call_json(
+            Arc::clone(&state),
+            axum::http::Method::POST,
+            "/api/chat/cancel",
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(error["error"].as_str().unwrap().contains("conversation_id"));
+        // 旧 /api/session/reset 路由已删。
+        let (status, _) = call_json(
+            Arc::clone(&state),
+            axum::http::Method::POST,
+            "/api/session/reset",
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn 存入长期记忆不清空会话消息与上下文() {
+        let (dir, state) = test_state().await;
+        let record = state.conversations.create("local:iris", "记忆测试");
+        let mut updated = record.clone();
+        updated.context_id = Some("ctx-keep".to_string());
+        updated.messages.push(crate::session::ChatMessage {
+            id: "m1".to_string(),
+            role: "user".to_string(),
+            parts: vec![crate::session::MessagePart::Text {
+                text: "请记住这个决定".to_string(),
+            }],
+        });
+        state.conversations.save_record(&updated);
+
+        let (status, response) = call_json(
+            Arc::clone(&state),
+            axum::http::Method::POST,
+            "/api/archive",
+            json!({"conversation_id": record.id}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "响应：{response}");
+        assert_eq!(response["ok"], json!(true));
+        assert_eq!(response["context_reset"], json!(false));
+        assert!(response["file"].as_str().is_some(), "写进 memory/ 了");
+        // 会话消息与 context_id 原封不动。
+        let after = state.conversations.get(&record.id).unwrap();
+        assert_eq!(after.context_id.as_deref(), Some("ctx-keep"));
+        assert_eq!(after.messages.len(), 1);
+        assert_eq!(after.messages[0].parts.len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn settings_get_不再暴露_archive_threshold() {
+        let (dir, state) = test_state().await;
+        let output = crate::tools::call_settings(&state, "settings_get", &json!({}))
+            .expect("settings_get 能调");
+        let value: Value = serde_json::from_str(&output).unwrap();
+        assert!(
+            value.get("archive_threshold").is_none(),
+            "旧阈值键已移除：{value}"
+        );
+        assert!(value.get("policy_active").is_some());
+        assert!(value.get("workspace_root").is_some());
+        // settings_set 不再接受 archive_threshold（不报错但也不落盘字段）。
+        crate::tools::call_settings(&state, "settings_set", &json!({"archive_threshold": 10}))
+            .expect("settings_set 仍可调用");
+        let raw = std::fs::read_to_string(dir.join("config.json")).unwrap_or_default();
+        assert!(
+            !raw.contains("archive_threshold"),
+            "配置里不再写旧字段：{raw}"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

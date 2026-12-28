@@ -145,7 +145,7 @@ export const ToolHeader = ({
 }: ToolHeaderProps) => (
   <CollapsibleTrigger
     type="button"
-    className={cn("term-head flex h-8 w-full items-center gap-2 px-2.5 text-left leading-4 outline-none transition-colors", className)}
+    className={cn("term-head flex h-6 w-full items-center gap-1.5 px-2 text-left leading-4 outline-none transition-colors", className)}
     {...props}
   >
     <svg className="term-prompt size-3 shrink-0" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={1.7} strokeLinecap="square" aria-hidden="true">
@@ -174,7 +174,7 @@ export type ToolBodyProps = ComponentProps<"div">
 export const ToolBody = ({ className, ...props }: ToolBodyProps) => (
   <div
     className={cn(
-      "term-body px-2.5 pb-1.5 font-mono text-xs leading-[1.6] text-foreground",
+      "term-body px-2 pb-1 font-mono text-xs leading-4 text-foreground",
       className
     )}
     {...props}
@@ -222,7 +222,7 @@ export const ToolOutput = ({ toolPart: part, expanded, className, ...props }: To
 
   if (parsed.kind === "empty") {
     return (
-      <ToolBody className={cn(!expanded && "pl-[30px]", className)} {...props}>
+      <ToolBody className={cn(!expanded && "pl-[26px]", className)} {...props}>
         <div className="truncate text-muted-foreground">
           {running ? (
             <>
@@ -239,9 +239,9 @@ export const ToolOutput = ({ toolPart: part, expanded, className, ...props }: To
   if (parsed.kind === "json") {
     const summary = !expanded && agentResultSummary(part.name, part.output)
     return (
-      <ToolBody className={cn(!expanded ? "pl-[30px]" : "pt-2.5", className)} {...props}>
+      <ToolBody className={cn(!expanded ? "pl-[26px]" : "pt-1.5", className)} {...props}>
         {expanded ? (
-          <pre className="m-0 max-h-44 overflow-auto whitespace-pre rounded-sm border border-border/50 bg-muted/75 px-3 py-2 font-mono text-xs leading-[1.65]">
+          <pre className="m-0 max-h-44 overflow-auto whitespace-pre rounded-[3px] border border-border/50 bg-muted/75 px-2 py-1.5 font-mono text-xs leading-5">
             {parsed.pretty.split("\n").map((line, i) => (
               <div key={`l-${i}`}><JsonLine line={line} /></div>
             ))}
@@ -258,7 +258,7 @@ export const ToolOutput = ({ toolPart: part, expanded, className, ...props }: To
   }
 
   return (
-    <ToolBody className={cn(!expanded && "pl-[30px]", className)} {...props}>
+    <ToolBody className={cn(!expanded && "pl-[26px]", className)} {...props}>
       {expanded ? (
         <div className="max-h-44 overflow-y-auto leading-[1.6]">
           {parsed.lines.map((line, i) => (
@@ -290,13 +290,13 @@ export const ToolInput = ({ toolName, input, full = false, className, ...props }
     return (
       <div
         className={cn(
-          "tool-input-pad tool-extra-input px-2.5 pt-1.5 pb-2.5 font-mono text-xs leading-[1.65] text-muted-foreground",
+          "tool-input-pad tool-extra-input px-2 pt-1 pb-1.5 font-mono text-xs leading-5 text-muted-foreground",
           className
         )}
         {...props}
       >
         <div className="mb-1 text-caption text-muted-foreground">参数</div>
-        <pre className="m-0 max-h-44 overflow-auto rounded-sm border border-border/50 bg-muted/75 px-3 py-2 font-mono text-xs leading-[1.65] whitespace-pre-wrap wrap-anywhere text-foreground/90">{text}</pre>
+        <pre className="m-0 max-h-44 overflow-auto rounded-[3px] border border-border/50 bg-muted/75 px-2 py-1.5 font-mono text-xs leading-5 whitespace-pre-wrap wrap-anywhere text-foreground/90">{text}</pre>
       </div>
     )
   }
@@ -305,7 +305,7 @@ export const ToolInput = ({ toolName, input, full = false, className, ...props }
   return (
     <div
       className={cn(
-        "tool-input-pad tool-extra-input truncate px-2.5 pb-1.5 pl-[30px] font-mono text-caption text-muted-foreground",
+        "tool-input-pad tool-extra-input truncate px-2 pb-1 pl-[26px] font-mono text-caption text-muted-foreground",
         className
       )}
       title={text}

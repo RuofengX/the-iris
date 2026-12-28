@@ -192,3 +192,146 @@ export function segmentRenderBlocks(items: ProcessItem[]): SegmentBlock[] {
   })
   return blocks
 }
+
+/**
+ * 拼接被工具调用打断的相邻文本片段（例如「…网站」+「试试」→「…网站试试」，
+ * 「有结果」+「了」→「有结果了」）。
+ * - 任一端已有空白则不额外加空白；
+ * - 英文/数字相邻补一个空格防单词粘连；
+ * - 后段以代码块/标题/列表等 Markdown 块级语法开头时补换行，避免语法失效；
+ * - 其余（中文句中续接）直接无缝拼接。
+ */
+export function joinTextFragments(prev: string, next: string): string {
+  if (!prev) return next
+  if (!next) return prev
+  if (/\s$/.test(prev) || /^\s/.test(next)) return prev + next
+  if (/^(?:`{3,}|~{3,}|#{1,6}\s|[-*+]\s|\d+\.\s)/.test(next)) return `${prev}\n\n${next}`
+  if (/[A-Za-z0-9]$/.test(prev) && /^[A-Za-z0-9]/.test(next)) return `${prev} ${next}`
+  return prev + next
+}
+
+export type ConsolidatedTurnBlock =
+  | { kind: "process"; items: ProcessItem[] }
+  | { kind: "text"; text: string }
+
+/**
+ * 把一段连续助手输出整理成「上方过程折叠块 + 下方连续完整正文」：
+ * 模型常在句中发起工具调用，下一轮接着半句话继续说；若按 text/tool 交替渲染，
+ * 工具折叠块会把一句话劈成两截。这里把过程项集中收纳到正文上方，正文按顺序无缝拼接。
+ */
+export function consolidateTurnParts(parts: MessagePart[]): ConsolidatedTurnBlock[] {
+  const processItems: ProcessItem[] = []
+  let text = ""
+  for (const part of parts) {
+    if (part.type === "text") {
+      text = joinTextFragments(text, part.text)
+    } else if (part.type === "reasoning" || part.type === "tool") {
+      processItems.push(part)
+    }
+  }
+  const blocks: ConsolidatedTurnBlock[] = []
+  if (processItems.length > 0) blocks.push({ kind: "process", items: processItems })
+  if (text.trim().length > 0) blocks.push({ kind: "text", text })
+  return blocks
+}
+
+/** 合并后的过程折叠块是否处于活跃临时展开态：仅当仍在流式、且最后活动的是思考/工具而非正文时展开。 */
+export function isConsolidatedProcessLive(items: ProcessItem[], parts: MessagePart[], streaming: boolean): boolean {
+  if (!streaming || items.length === 0) return false
+  let lastToolOrReason = -1
+  let lastText = -1
+  parts.forEach((part, idx) => {
+    if (part.type === "text") {
+      if (part.text.trim().length > 0) lastText = idx
+    } else if (part.type === "reasoning" || part.type === "tool") {
+      lastToolOrReason = idx
+    }
+  })
+  return lastToolOrReason > lastText
+}
+
+/** 去掉模型模仿上下文标注写进正文的 `[m000123]` 引用标签（流式末尾未输完的半截标签一并暂隐）。 */
+export function stripMessageRefTags(text: string): string {
+  return text
+    .replace(/\[m\d{4,}\][ ]?/gi, (match, offset: number, whole: string) => {
+      const before = offset === 0 ? "" : whole[offset - 1]
+      // 行首标签连同后随空格去掉；句中标签只去标签本身避免误删正文空格
+      if ((before === "" || before === "\n") && match.endsWith(" ")) return ""
+      return ""
+    })
+    .replace(/\[m\d*$/, "")
+}
+
+/** 判断一段文本是否已经说完（以句末标点或换行收尾）；半句话才会与后续文本无缝拼接。 */
+export function isSentenceComplete(text: string): boolean {
+  const trimmed = text.trim()
+  if (!trimmed) return false
+  return /[。！？!?]$/u.test(trimmed) || /(^|[^0-9])\.$/.test(trimmed) || trimmed.endsWith("\n")
+}
+
+export type ArrangedTurnBlock =
+  | { kind: "text"; text: string }
+  | { kind: "process"; items: ProcessItem[] }
+
+/**
+ * 组织一段连续助手输出的展示顺序：
+ * - 完整说完的一段话保留原顺序（正文在前、随后的工具折叠块在后），不被后续输出重排；
+ * - 模型在半句话中间去调工具时，把后半句跨工具无缝拼回完整句子，并把打断句子的工具合并放到这句完整话之后，绝不劈开词组；
+ * - 自动剥掉模型误输出的 `[m000xxx]` 引用标签。
+ */
+export function arrangeTurnBlocks(parts: MessagePart[]): ArrangedTurnBlock[] {
+  const raw: ArrangedTurnBlock[] = []
+  for (const part of parts) {
+    if (part.type === "text") {
+      const cleaned = stripMessageRefTags(part.text)
+      if (!cleaned) continue
+      const last = raw.at(-1)
+      if (last && last.kind === "text") last.text = joinTextFragments(last.text, cleaned)
+      else raw.push({ kind: "text", text: cleaned })
+    } else if (part.type === "reasoning" || part.type === "tool") {
+      const last = raw.at(-1)
+      if (last && last.kind === "process") last.items.push(part)
+      else raw.push({ kind: "process", items: [part] })
+    }
+  }
+
+  const result: ArrangedTurnBlock[] = []
+  let i = 0
+  while (i < raw.length) {
+    const cur = raw[i]
+    if (cur.kind === "process") {
+      result.push(cur)
+      i += 1
+      continue
+    }
+    let mergedText = cur.text
+    const interleaved: ProcessItem[] = []
+    let j = i + 1
+    while (!isSentenceComplete(mergedText) && j < raw.length) {
+      // 往后找下一个 text 块；找不到就停，避免把后续独立的工具组全吸过来
+      let nextTextIdx = -1
+      for (let k = j; k < raw.length; k += 1) {
+        if (raw[k].kind === "text") {
+          nextTextIdx = k
+          break
+        }
+      }
+      if (nextTextIdx === -1) break
+      for (let k = j; k < nextTextIdx; k += 1) {
+        const b = raw[k]
+        if (b.kind === "process") interleaved.push(...b.items)
+      }
+      const nextT = raw[nextTextIdx]
+      if (nextT.kind === "text") mergedText = joinTextFragments(mergedText, nextT.text)
+      j = nextTextIdx + 1
+    }
+    if (mergedText.trim().length > 0) {
+      result.push({ kind: "text", text: mergedText })
+    }
+    if (interleaved.length > 0) {
+      result.push({ kind: "process", items: interleaved })
+    }
+    i = j
+  }
+  return result
+}

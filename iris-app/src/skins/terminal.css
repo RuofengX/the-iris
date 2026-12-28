@@ -5,7 +5,7 @@
 /* 一、皮肤令牌：亮色为复古纸白终端，暗色为墨黑磷绿屏幕 */
 html[data-skin="terminal"] {
   color-scheme: light;
-  --term-font: "JetBrains Mono", "SFMono-Regular", Menlo, Consolas, "Liberation Mono", "PingFang SC", monospace;
+  --term-font: "Iris Noto Mono", "Iris Noto Color Emoji", "Iris Noto Sans SC", "JetBrains Mono", "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
   --radius: 0px;
   --control-radius: 0px;
   --frost: none;

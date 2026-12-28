@@ -83,6 +83,25 @@ export function toggleWindowFullscreen(): void {
   void win.isFullscreen().then((full) => win.setFullscreen(!full))
 }
 
+/** 设置当前窗口标题（桌面壳里调用 Tauri setTitle，权限缺失或浏览器环境静默降级）。 */
+export function setWindowTitle(title: string): void {
+  const next = title.trim()
+  if (!next) return
+  if (typeof document !== "undefined") {
+    document.title = next
+  }
+  if (!inDesktop()) {
+    return
+  }
+  try {
+    void getCurrentWindow()
+      .setTitle(next)
+      .catch(() => {})
+  } catch {
+    // 权限未授予或窗口已关闭：不影响界面。
+  }
+}
+
 /** 查询窗口当前是否处于最大化或全屏（此时去掉自绘圆角与外框线）。 */
 export async function isWindowMaximizedOrFullscreen(): Promise<boolean> {
   if (!inDesktop()) {

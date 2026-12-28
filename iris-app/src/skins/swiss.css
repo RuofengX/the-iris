@@ -6,8 +6,8 @@
 
 /* 一、主题令牌：纸白与浓墨主导，正红只做小面积几何点睛 */
 html[data-skin="swiss"] {
-  --font-sans: "Helvetica Neue", "Inter", "PingFang SC", "Microsoft YaHei", Arial, sans-serif;
-  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --font-sans: "Iris Noto Color Emoji", "Iris Noto Sans", "Iris Noto Sans SC", "PingFang SC", "Microsoft YaHei", Arial, sans-serif;
+  --font-mono: "Iris Noto Mono", "Iris Noto Color Emoji", "Iris Noto Sans SC", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   --radius: 0px;
   --control-radius: 0px;
   --column-width: 840px;

@@ -62,6 +62,15 @@ impl BrowserScopeResolver for BrowserBridge {
             let snap = self.state.ensure_local_scope(conversation_id);
             return Some(self.info_from(snap.scope_id, snap.token, true));
         }
+        // 副窗口（子会话/统一上下文视图）传的是底层 context_id：为其建立独立上下文 scope，
+        // 使每个会话窗口拥有自己的浏览器实例与作用域（策略仍按默认本机策略集，不升权）。
+        if !conversation_id.is_empty()
+            && conversation_id.len() <= 128
+            && !conversation_id.chars().any(char::is_control)
+        {
+            let snap = self.state.ensure_context_scope(conversation_id);
+            return Some(self.info_from(snap.scope_id, snap.token, true));
+        }
         None
     }
 }

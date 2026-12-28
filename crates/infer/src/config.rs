@@ -99,22 +99,13 @@ pub struct HttpConfig {
 }
 
 /// 对外 HTTP 入口默认挂的 boxes 沙箱 MCP。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct BoxesConfig {
     /// boxes 的 Unix 套接字路径。
     pub socket: String,
     /// boxes 租户 id；空串（或空套接字）表示不注入 boxes 工具。
     pub tenant: String,
-}
-
-impl Default for BoxesConfig {
-    fn default() -> Self {
-        Self {
-            socket: String::new(),
-            tenant: String::new(),
-        }
-    }
 }
 
 impl Default for Config {

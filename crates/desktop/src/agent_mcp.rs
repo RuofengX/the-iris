@@ -22,6 +22,16 @@ use crate::session::{Approval, ToolState};
 use crate::state::{HostState, ToolUpdate, UpstreamTool};
 use crate::tools::{builtin_specs, call_local, call_memory, call_settings};
 
+/// 从 `RequestContext` 的扩展里取本次 HTTP 请求的某个头。
+fn header_from_context(context: &RequestContext<RoleServer>, name: &str) -> Option<String> {
+    let parts = context.extensions.get::<axum::http::request::Parts>()?;
+    let value = parts.headers.get(name)?.to_str().ok()?.trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+/// 本次 MCP 请求携带的底层上下文 id（infer 只在回环 MCP 上注入）。
+const CONTEXT_ID_HEADER: &str = "x-iris-context-id";
+
 /// 从 `RequestContext` 的扩展里取本次 HTTP 请求的 Bearer token。
 fn bearer_from_context(context: &RequestContext<RoleServer>) -> Option<String> {
     let parts = context.extensions.get::<axum::http::request::Parts>()?;
@@ -190,9 +200,20 @@ impl ServerHandler for HostHandler {
         async move {
             let name = request.name.to_string();
             let input = Value::Object(request.arguments.unwrap_or_default());
+            let context_id = header_from_context(&context, CONTEXT_ID_HEADER);
             let outcome = match token {
                 Some(token) => match state.scope_registry.lookup_token(&token) {
-                    Some(scope) => run_scoped_call(&state, &token, &scope, &name, &input).await,
+                    Some(scope) => {
+                        run_scoped_call(
+                            &state,
+                            &token,
+                            &scope,
+                            &name,
+                            &input,
+                            context_id.as_deref(),
+                        )
+                        .await
+                    }
                     None => Err(format!("权限错误：scope token 无效（{name}）")),
                 },
                 None => Err(format!("权限错误：缺少 Bearer 凭据（{name}）")),
@@ -210,14 +231,25 @@ impl ServerHandler for HostHandler {
 }
 
 /// 按 scope 执行一次工具调用：权限、审批卡片、工具卡更新都在这里。
+///
+/// `context_id` 是请求头带来的底层上下文（infer 在回环 MCP 上注入）：有值时额外
+/// 把 `tool`/`approval` 事件推入该上下文的频道，让副窗口/子会话视图看到工具进度。
 async fn run_scoped_call(
     state: &Arc<HostState>,
     token: &str,
     scope: &ScopeSnapshot,
     name: &str,
     input: &Value,
+    context_id: Option<&str>,
 ) -> Result<String, String> {
     let conversation_id = scope.conversation_id.clone();
+    // 子代理继承了主会话的 MCP token，但请求头带有它自己的底层 context_id：
+    // 此时事件只进子上下文频道，不写入主会话会话记录（不刷屏主代理）。
+    let scope_context_id = state.context_for_conversation(&conversation_id);
+    let publish_conversation = match context_id {
+        Some(cid) => scope_context_id.as_deref() == Some(cid),
+        None => true,
+    };
     let call_id = state.next_call_id();
     let policy = state.scope_registry.policy_value(scope, name);
     if policy == PolicyValue::Off {
@@ -226,6 +258,8 @@ async fn run_scoped_call(
             state,
             ToolEvent {
                 conversation_id: &conversation_id,
+                publish_conversation,
+                context_id,
                 call_id: &call_id,
                 name,
                 input,
@@ -234,28 +268,41 @@ async fn run_scoped_call(
                 error_text: Some(&message),
             },
         );
-        state.conversations.upsert_tool(
-            &conversation_id,
-            &call_id,
-            ToolUpdate {
-                name: Some(name.to_string()),
-                input: Some(input.clone()),
-                state: Some(ToolState::OutputError),
-                error_text: Some(message.clone()),
-                ..Default::default()
-            },
-        );
+        if publish_conversation {
+            state.conversations.upsert_tool(
+                &conversation_id,
+                &call_id,
+                ToolUpdate {
+                    name: Some(name.to_string()),
+                    input: Some(input.clone()),
+                    state: Some(ToolState::OutputError),
+                    error_text: Some(message.clone()),
+                    ..Default::default()
+                },
+            );
+        }
         return Err(message);
     }
     let needs_approval =
         policy == PolicyValue::Ask && !state.scope_registry.is_session_allowed(token, name);
     if needs_approval {
-        let decision = ask_approval(state, token, scope, &call_id, name, input).await;
+        let decision = ask_approval(
+            state,
+            scope,
+            &call_id,
+            name,
+            input,
+            context_id,
+            publish_conversation,
+        )
+        .await;
         if decision == "deny" {
             emit_tool(
                 state,
                 ToolEvent {
                     conversation_id: &conversation_id,
+                    publish_conversation,
+                    context_id,
                     call_id: &call_id,
                     name,
                     input,
@@ -264,15 +311,17 @@ async fn run_scoped_call(
                     error_text: Some("用户拒绝"),
                 },
             );
-            state.conversations.upsert_tool(
-                &conversation_id,
-                &call_id,
-                ToolUpdate {
-                    state: Some(ToolState::OutputDenied),
-                    error_text: Some("用户拒绝".to_string()),
-                    ..Default::default()
-                },
-            );
+            if publish_conversation {
+                state.conversations.upsert_tool(
+                    &conversation_id,
+                    &call_id,
+                    ToolUpdate {
+                        state: Some(ToolState::OutputDenied),
+                        error_text: Some("用户拒绝".to_string()),
+                        ..Default::default()
+                    },
+                );
+            }
             return Err("用户拒绝".to_string());
         }
         if decision == "session" {
@@ -283,6 +332,8 @@ async fn run_scoped_call(
         state,
         ToolEvent {
             conversation_id: &conversation_id,
+            publish_conversation,
+            context_id,
             call_id: &call_id,
             name,
             input,
@@ -291,16 +342,18 @@ async fn run_scoped_call(
             error_text: None,
         },
     );
-    state.conversations.upsert_tool(
-        &conversation_id,
-        &call_id,
-        ToolUpdate {
-            name: Some(name.to_string()),
-            input: Some(input.clone()),
-            state: Some(ToolState::InputAvailable),
-            ..Default::default()
-        },
-    );
+    if publish_conversation {
+        state.conversations.upsert_tool(
+            &conversation_id,
+            &call_id,
+            ToolUpdate {
+                name: Some(name.to_string()),
+                input: Some(input.clone()),
+                state: Some(ToolState::InputAvailable),
+                ..Default::default()
+            },
+        );
+    }
     match execute_tool(state, token, name, input).await {
         Ok(text) => {
             // 若工具输出是合法 JSON（对象或数组），ToolPart.output 与 SSE output 直接携带结构化
@@ -312,6 +365,8 @@ async fn run_scoped_call(
                 state,
                 ToolEvent {
                     conversation_id: &conversation_id,
+                    publish_conversation,
+                    context_id,
                     call_id: &call_id,
                     name,
                     input,
@@ -323,19 +378,21 @@ async fn run_scoped_call(
                     error_text: None,
                 },
             );
-            state.conversations.upsert_tool(
-                &conversation_id,
-                &call_id,
-                ToolUpdate {
-                    state: Some(ToolState::OutputAvailable),
-                    output: Some(
-                        structured
-                            .clone()
-                            .unwrap_or_else(|| Value::String(text.clone())),
-                    ),
-                    ..Default::default()
-                },
-            );
+            if publish_conversation {
+                state.conversations.upsert_tool(
+                    &conversation_id,
+                    &call_id,
+                    ToolUpdate {
+                        state: Some(ToolState::OutputAvailable),
+                        output: Some(
+                            structured
+                                .clone()
+                                .unwrap_or_else(|| Value::String(text.clone())),
+                        ),
+                        ..Default::default()
+                    },
+                );
+            }
             // render_ui 给模型回简短确认即可，避免整段卡片 HTML 重复进模型上下文；
             // 界面快照与 SSE 里已经带上完整结构化 JSON 供渲染。
             let model_text = if name == "render_ui" {
@@ -355,6 +412,8 @@ async fn run_scoped_call(
                 state,
                 ToolEvent {
                     conversation_id: &conversation_id,
+                    publish_conversation,
+                    context_id,
                     call_id: &call_id,
                     name,
                     input,
@@ -363,15 +422,17 @@ async fn run_scoped_call(
                     error_text: Some(&message),
                 },
             );
-            state.conversations.upsert_tool(
-                &conversation_id,
-                &call_id,
-                ToolUpdate {
-                    state: Some(ToolState::OutputError),
-                    error_text: Some(message.clone()),
-                    ..Default::default()
-                },
-            );
+            if publish_conversation {
+                state.conversations.upsert_tool(
+                    &conversation_id,
+                    &call_id,
+                    ToolUpdate {
+                        state: Some(ToolState::OutputError),
+                        error_text: Some(message.clone()),
+                        ..Default::default()
+                    },
+                );
+            }
             Err(message)
         }
     }
@@ -381,6 +442,10 @@ async fn run_scoped_call(
 struct ToolEvent<'a> {
     /// 目标会话。
     conversation_id: &'a str,
+    /// 是否同步发到所属会话记录（子代理工具事件为 false，避免刷屏主会话）。
+    publish_conversation: bool,
+    /// 目标底层上下文（可选，带 `x-iris-context-id` 头时才有）。
+    context_id: Option<&'a str>,
     /// 工具调用 id。
     call_id: &'a str,
     /// 工具名。
@@ -404,42 +469,87 @@ fn emit_tool(state: &HostState, event: ToolEvent<'_>) {
         "input": event.input,
         "state": event.sse_state,
     });
-    if let Some(output) = event.output {
-        payload["output"] = output;
+    if let Some(output) = &event.output {
+        payload["output"] = output.clone();
     }
     if let Some(error_text) = event.error_text {
         payload["errorText"] = Value::String(error_text.to_string());
     }
-    state
-        .conversations
-        .emit(event.conversation_id, "tool", payload);
+    if event.publish_conversation {
+        state
+            .conversations
+            .emit(event.conversation_id, "tool", payload);
+    }
+    if let Some(context_id) = event.context_id {
+        let output = event.output.clone();
+        state.context_channels.upsert_tool(
+            context_id,
+            event.call_id,
+            ToolUpdate {
+                name: Some(event.name.to_string()),
+                input: Some(event.input.clone()),
+                state: tool_state_of(event.sse_state),
+                output: output.clone(),
+                error_text: event.error_text.map(str::to_string),
+                ..Default::default()
+            },
+        );
+        let mut data = serde_json::json!({
+            "id": event.call_id,
+            "name": event.name,
+            "input": event.input,
+            "state": event.sse_state,
+        });
+        if let Some(output) = output {
+            data["output"] = output;
+        }
+        if let Some(error_text) = event.error_text {
+            data["errorText"] = Value::String(error_text.to_string());
+        }
+        state.context_channels.emit(context_id, "tool", data);
+    }
+}
+
+/// 界面工具状态名（kebab-case）→ `ToolState`。
+fn tool_state_of(name: &str) -> Option<ToolState> {
+    match name {
+        "input-available" => Some(ToolState::InputAvailable),
+        "approval-requested" => Some(ToolState::ApprovalRequested),
+        "output-available" => Some(ToolState::OutputAvailable),
+        "output-error" => Some(ToolState::OutputError),
+        "output-denied" => Some(ToolState::OutputDenied),
+        _ => None,
+    }
 }
 
 /// 弹审批卡片等用户决定（`once` / `session` / `deny`）；超时或会话取消按 `deny`。
 async fn ask_approval(
     state: &Arc<HostState>,
-    _token: &str,
     scope: &ScopeSnapshot,
     call_id: &str,
     name: &str,
     input: &Value,
+    context_id: Option<&str>,
+    publish_conversation: bool,
 ) -> String {
     let conversation_id = scope.conversation_id.clone();
     let approval_id = crate::scope::random_hex(16);
-    state.conversations.upsert_tool(
-        &conversation_id,
-        call_id,
-        ToolUpdate {
-            name: Some(name.to_string()),
-            input: Some(input.clone()),
-            state: Some(ToolState::ApprovalRequested),
-            approval: Some(Approval {
-                id: approval_id.clone(),
-                decision: None,
-            }),
-            ..Default::default()
-        },
-    );
+    if publish_conversation {
+        state.conversations.upsert_tool(
+            &conversation_id,
+            call_id,
+            ToolUpdate {
+                name: Some(name.to_string()),
+                input: Some(input.clone()),
+                state: Some(ToolState::ApprovalRequested),
+                approval: Some(Approval {
+                    id: approval_id.clone(),
+                    decision: None,
+                }),
+                ..Default::default()
+            },
+        );
+    }
     let mut payload = json!({
         "conversation_id": conversation_id,
         "id": call_id,
@@ -449,12 +559,51 @@ async fn ask_approval(
         "approval": {"id": approval_id},
     });
     payload["approval"] = json!({"id": approval_id});
-    state.conversations.emit(&conversation_id, "tool", payload);
-    state.conversations.emit(
-        &conversation_id,
-        "approval",
-        json!({"conversation_id": conversation_id, "id": approval_id, "tool": name, "input": input}),
-    );
+    if publish_conversation {
+        state.conversations.emit(&conversation_id, "tool", payload);
+    }
+    if publish_conversation {
+        state.conversations.emit(
+                &conversation_id,
+                "approval",
+                json!({"conversation_id": conversation_id, "id": approval_id, "tool": name, "input": input}),
+            );
+    }
+    if let Some(context_id) = context_id {
+        state
+            .context_channels
+            .add_pending_approval(context_id, &approval_id);
+        state.context_channels.upsert_tool(
+            context_id,
+            call_id,
+            ToolUpdate {
+                name: Some(name.to_string()),
+                input: Some(input.clone()),
+                state: Some(ToolState::ApprovalRequested),
+                approval: Some(Approval {
+                    id: approval_id.clone(),
+                    decision: None,
+                }),
+                ..Default::default()
+            },
+        );
+        state.context_channels.emit(
+            context_id,
+            "tool",
+            json!({
+                "id": call_id,
+                "name": name,
+                "input": input,
+                "state": "approval-requested",
+                "approval": {"id": approval_id},
+            }),
+        );
+        state.context_channels.emit(
+            context_id,
+            "approval",
+            json!({"id": approval_id, "tool": name, "input": input}),
+        );
+    }
     let receiver = state.pending.insert(
         approval_id.clone(),
         name.to_string(),
@@ -480,17 +629,35 @@ async fn ask_approval(
             }
         } => "deny".to_string(),
     };
-    state.conversations.upsert_tool(
-        &conversation_id,
-        call_id,
-        ToolUpdate {
-            approval: Some(Approval {
-                id: approval_id,
-                decision: Some(decision.clone()),
-            }),
-            ..Default::default()
-        },
-    );
+    if publish_conversation {
+        state.conversations.upsert_tool(
+            &conversation_id,
+            call_id,
+            ToolUpdate {
+                approval: Some(Approval {
+                    id: approval_id.clone(),
+                    decision: Some(decision.clone()),
+                }),
+                ..Default::default()
+            },
+        );
+    }
+    if let Some(context_id) = context_id {
+        state
+            .context_channels
+            .resolve_approval(context_id, &approval_id);
+        state.context_channels.upsert_tool(
+            context_id,
+            call_id,
+            ToolUpdate {
+                approval: Some(Approval {
+                    id: approval_id.clone(),
+                    decision: Some(decision.clone()),
+                }),
+                ..Default::default()
+            },
+        );
+    }
     decision
 }
 
@@ -703,8 +870,12 @@ pub fn upstream_mcp_config_for(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use serde_json::{Value, json};
+
     use super::with_sandbox_param;
-    use serde_json::json;
+    use crate::state::{HostState, Tokens};
 
     #[test]
     fn sandbox_param_injects_schema() {
@@ -717,5 +888,90 @@ mod tests {
                 && schema["required"] == json!(["path"])
                 && schema["properties"]["sandbox"]["description"] == "测试沙箱说明"
         );
+    }
+
+    /// 请求头带 `x-iris-context-id` 时，工具事件额外进入该上下文的频道
+    /// （原有会话写入不变），供副窗口/子会话视图看到工具进度。
+    #[tokio::test]
+    async fn 上下文头把工具事件写入对应上下文频道() {
+        let dir = std::env::temp_dir().join(format!(
+            "iris-agent-mcp-ctx-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let boxes_service = Arc::new(
+            boxes::service::Service::new(boxes::config::Config {
+                local_root: Some(dir.join("local")),
+                ..Default::default()
+            })
+            .expect("boxes service"),
+        );
+        let state = HostState::new(
+            dir.clone(),
+            "http://127.0.0.1:9".to_string(),
+            Tokens {
+                infer: "infer-token".to_string(),
+                host: "host-token".to_string(),
+                skill: "skill-token".to_string(),
+                khala_read: "kr".to_string(),
+                khala_write: "kw".to_string(),
+                boxes: "boxes-token".to_string(),
+            },
+            boxes_service,
+        );
+        let scope = state.scope_registry.create_local_conversation("conv-hdr");
+        let mut receiver = state.context_channels.subscribe("ctx-hdr");
+        // 挂真实的 `/api/*` 路由（含 `/api/mcp` 的 Bearer 与聚合 service）。
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = crate::api::router(Arc::clone(&state));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let mut headers = std::collections::HashMap::new();
+        headers.insert("X-Iris-Context-Id".to_string(), "ctx-hdr".to_string());
+        headers.insert("X-Iris-Task-Id".to_string(), "task-hdr".to_string());
+        let server = core::McpServer::connect(core::McpConfig {
+            name: "iris-host".to_string(),
+            url: Some(format!("http://{addr}/api/mcp")),
+            authorization: Some(format!("Bearer {}", scope.token)),
+            headers,
+            ..core::McpConfig::default()
+        })
+        .await
+        .expect("连 MCP");
+        let outcome = server
+            .call_tool("memory_write", json!({"topic": "hdr", "content": "内容"}))
+            .await
+            .expect("memory_write 能调（默认 allow）");
+        assert_eq!(outcome.is_error, Some(false));
+        server.shutdown().await;
+
+        // 频道里应收到该上下文的 tool 事件（input-available + output-available）。
+        let mut events: Vec<Value> = Vec::new();
+        while let Ok(event) = receiver.try_recv() {
+            if event.event == "tool" {
+                assert_eq!(event.data["context_id"], "ctx-hdr");
+                assert!(event.data["seq"].as_u64().is_some());
+                events.push(event.data);
+            }
+        }
+        assert!(
+            events
+                .iter()
+                .any(|event| event["state"] == "output-available"),
+            "上下文频道应收到工具完成事件：{events:?}"
+        );
+        // 原有会话写入也还在（工具片段在会话的助手缓冲里）。
+        let live = state.context_channels.live_message("ctx-hdr");
+        assert!(live.is_some(), "上下文频道缓冲记录到工具片段");
+        let parts = live.unwrap().parts;
+        assert!(parts.iter().any(|part| matches!(part, crate::session::MessagePart::Tool { name, state: crate::session::ToolState::OutputAvailable, .. } if name == "memory_write")));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

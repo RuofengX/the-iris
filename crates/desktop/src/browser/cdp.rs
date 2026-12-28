@@ -68,7 +68,7 @@ pub(crate) async fn page_call(page: &Page, method: &str, params: Value) -> Resul
         .map_err(|error| format!("{method} 失败：{error}"))
 }
 
-/// URL 白名单：只放行 `http://`、`https://`、`about:blank`。
+/// URL 白名单：只放行 `http://`、`https://`、`about:blank`；裸域名输入自动补全 scheme 后再校验。
 pub fn validate_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -77,7 +77,28 @@ pub fn validate_url(raw: &str) -> Result<String, String> {
     if trimmed == "about:blank" {
         return Ok(trimmed.to_string());
     }
-    let parsed = url::Url::parse(trimmed).map_err(|error| format!("URL 不合法：{error}"))?;
+    // 用户手动在地址栏输入裸域名（如 example.com）或 host:port（如 localhost:3000）时自动补全 scheme：
+    // 本机名或 IP 默认 http://，公网域名默认 https://；显式带协议前缀（javascript: / file:// 等）不补全，仍走白名单拒绝。
+    let candidate = if trimmed.contains("://") || has_non_port_scheme(trimmed) {
+        trimmed.to_string()
+    } else {
+        let host_part = trimmed.split(['/', '?', '#']).next().unwrap_or("");
+        let host_only = if let Some(rest) = host_part.strip_prefix('[') {
+            rest.split_once(']')
+                .map(|(h, _)| h.to_string())
+                .unwrap_or_default()
+        } else {
+            host_part.split(':').next().unwrap_or("").to_string()
+        };
+        let is_local_or_ip = host_only.eq_ignore_ascii_case("localhost")
+            || host_only.parse::<std::net::IpAddr>().is_ok();
+        if is_local_or_ip {
+            format!("http://{trimmed}")
+        } else {
+            format!("https://{trimmed}")
+        }
+    };
+    let parsed = url::Url::parse(&candidate).map_err(|error| format!("URL 不合法：{error}"))?;
     match parsed.scheme() {
         "http" | "https" => {
             if parsed.host_str().is_none() {
@@ -89,6 +110,16 @@ pub fn validate_url(raw: &str) -> Result<String, String> {
             "只允许 http / https / about:blank，拒绝 {other}: 链接（{trimmed}）"
         )),
     }
+}
+
+fn has_non_port_scheme(s: &str) -> bool {
+    if let Some(idx) = s.find(':') {
+        let after = &s[idx + 1..];
+        if !after.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+            return true;
+        }
+    }
+    false
 }
 
 /// 把 url 归一化为 origin（用于密码库精确匹配）。
@@ -172,6 +203,16 @@ pub fn chrome_args(profile_dir: &Path, headless: bool, url: &str) -> Vec<String>
         "--disable-renderer-backgrounding".to_string(),
         "--disable-background-timer-throttling".to_string(),
     ];
+    // 容器（podman / docker）里 Chrome 自带 SUID sandbox 无法工作，会导致启动即退出与 DevToolsActivePort 超时；
+    // 自动检测容器环境或显式 IRIS_BROWSER_NO_SANDBOX 开关时追加 --no-sandbox，原生宿主机保持默认沙箱。
+    let in_container = std::path::Path::new("/run/.containerenv").exists()
+        || std::path::Path::new("/.dockerenv").exists();
+    let env_no_sandbox = std::env::var("IRIS_BROWSER_NO_SANDBOX")
+        .map(|v| v != "0" && !v.trim().is_empty())
+        .unwrap_or(false);
+    if in_container || env_no_sandbox {
+        args.push("--no-sandbox".to_string());
+    }
     if headless {
         args.push("--headless=new".to_string());
         args.push("--window-size=1280,800".to_string());
@@ -313,8 +354,17 @@ pub fn spawn_chrome(
     url: &str,
 ) -> Result<tokio::process::Child, String> {
     use std::process::Stdio;
-    let mut command = tokio::process::Command::new(executable);
+    // Chrome ProcessSingleton 依赖 TMPDIR 存在且可写来创建单实例 socket 目录；
+    // 从临时终端/脚本启动宿主时 TMPDIR 可能已被清理，这里为每个实例预建专属 tmp 目录并显式注入。
+    // 注意必须用短路径：Chrome ProcessSingleton 在 TMPDIR 下建 Unix socket，完整路径受 sun_path（108B）限制。
+    let tmp_dir = if cfg!(unix) {
+        std::path::PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    };
+    let mut command = core::process::silent_tokio_command(executable);
     command.args(chrome_args(profile_dir, headless, url));
+    command.env("TMPDIR", &tmp_dir);
     command.stdout(Stdio::null());
     command.stderr(Stdio::piped());
     command.kill_on_drop(true);
@@ -325,7 +375,13 @@ pub fn spawn_chrome(
     if let Some(stderr) = child.stderr.take() {
         tokio::spawn(async move {
             let mut reader = tokio::io::BufReader::new(stderr).lines();
-            while reader.next_line().await.ok().flatten().is_some() {}
+            let mut lines = 0usize;
+            while let Ok(Some(line)) = reader.next_line().await {
+                if lines < 30 && !line.trim().is_empty() {
+                    eprintln!("[chrome] {line}");
+                }
+                lines += 1;
+            }
         });
     }
     Ok(child)
@@ -336,7 +392,7 @@ pub async fn register_pkcs11(profile_dir: &Path, modules: &[String]) {
     if modules.is_empty() {
         return;
     }
-    let Ok(status) = tokio::process::Command::new("which")
+    let Ok(status) = core::process::silent_tokio_command("which")
         .arg("modutil")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -359,7 +415,7 @@ pub async fn register_pkcs11(profile_dir: &Path, modules: &[String]) {
             .file_stem()
             .and_then(|stem| stem.to_str())
             .unwrap_or("iris-pkcs11");
-        let _ = tokio::process::Command::new("modutil")
+        let _ = core::process::silent_tokio_command("modutil")
             .args(["-add", name, "-libfile", module, "-dbdir", &dbdir, "-force"])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -488,4 +544,41 @@ pub(crate) async fn evaluate_arg(page: &Page, function: &str, arg: &str) -> Resu
         arg = serde_json::to_string(arg).unwrap_or_else(|_| "\"\"".into())
     );
     evaluate(page, &expression).await
+}
+
+#[cfg(test)]
+mod chrome_args_tests {
+    #[test]
+    fn 容器环境自动追加_no_sandbox_参数() {
+        let args = super::chrome_args(std::path::Path::new("/tmp/prof"), true, "about:blank");
+        let in_container = std::path::Path::new("/run/.containerenv").exists()
+            || std::path::Path::new("/.dockerenv").exists();
+        assert_eq!(args.iter().any(|a| a == "--no-sandbox"), in_container);
+    }
+
+    #[test]
+    fn 裸域名地址栏输入自动补全且危险协议仍拒绝() {
+        assert_eq!(
+            super::validate_url("example.com").unwrap(),
+            "https://example.com/"
+        );
+        assert_eq!(
+            super::validate_url("baidu.com/s?wd=1").unwrap(),
+            "https://baidu.com/s?wd=1"
+        );
+        assert_eq!(
+            super::validate_url("localhost:8080").unwrap(),
+            "http://localhost:8080/"
+        );
+        assert_eq!(
+            super::validate_url("127.0.0.1:3000/a").unwrap(),
+            "http://127.0.0.1:3000/a"
+        );
+        assert_eq!(
+            super::validate_url("https://example.com/x").unwrap(),
+            "https://example.com/x"
+        );
+        assert!(super::validate_url("javascript:alert(1)").is_err());
+        assert!(super::validate_url("file:///etc/passwd").is_err());
+    }
 }

@@ -1,0 +1,6 @@
+# 仅给 Windows MSVC target 开启静态 CRT，避免影响本机 Linux glibc 构建。
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

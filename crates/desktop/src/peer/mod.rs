@@ -45,7 +45,7 @@ pub struct PeerOptions {
     pub name: Option<String>,
     /// 是否启用对端监听（关闭后不绑端口、不广播 mDNS）。
     pub enabled: bool,
-    /// 对端 HTTPS 监听地址（默认 `0.0.0.0:47620`）。
+    /// 对端 HTTPS 监听地址（默认 `127.0.0.1:47620`）。
     pub listen: String,
     /// 显式公网/对内基址（`peer.public_url`）；非空时必须是纯 https origin。
     pub public_url: Option<String>,
@@ -65,7 +65,7 @@ impl Default for PeerOptions {
             data_dir: PathBuf::new(),
             name: None,
             enabled: true,
-            listen: "0.0.0.0:47620".to_string(),
+            listen: "127.0.0.1:47620".to_string(),
             public_url: None,
             open_pairing: false,
             allow_mdns: true,
@@ -423,25 +423,30 @@ fn system_hostname() -> String {
 }
 
 /// 本地非回环 IPv4 地址（用于证书 SAN 与推导）。
+///
+/// 纯 Rust UDP 路由探测（`connect` 不发网络包），覆盖公网默认路由与常见内网网段，
+/// 不调用 `hostname` 等外部命令，Windows 下不会弹出控制台窗口。
 pub fn local_lan_ips() -> Vec<IpAddr> {
+    const PROBE_TARGETS: [&str; 4] = [
+        "8.8.8.8:80",
+        "192.168.1.1:80",
+        "10.255.255.255:80",
+        "172.16.0.1:80",
+    ];
     let mut ips = Vec::new();
-    if let Ok(socket) = std::net::UdpSocket::bind("0.0.0.0:0")
-        && socket.connect("8.8.8.8:80").is_ok()
-        && let Ok(local) = socket.local_addr()
-        && !local.ip().is_loopback()
-    {
-        ips.push(local.ip());
-    }
-    if let Ok(output) = std::process::Command::new("hostname").arg("-I").output()
-        && output.status.success()
-    {
-        for part in String::from_utf8_lossy(&output.stdout).split_whitespace() {
-            if let Ok(ip) = part.parse::<IpAddr>()
-                && !ip.is_loopback()
-                && !ips.contains(&ip)
-            {
-                ips.push(ip);
-            }
+    for target in PROBE_TARGETS {
+        let Ok(socket) = std::net::UdpSocket::bind("0.0.0.0:0") else {
+            continue;
+        };
+        if socket.connect(target).is_err() {
+            continue;
+        }
+        if let Ok(IpAddr::V4(ip)) = socket.local_addr().map(|addr| addr.ip())
+            && !ip.is_loopback()
+            && !ip.is_unspecified()
+            && !ips.contains(&IpAddr::V4(ip))
+        {
+            ips.push(IpAddr::V4(ip));
         }
     }
     ips

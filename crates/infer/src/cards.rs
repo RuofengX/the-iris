@@ -11,8 +11,8 @@
 //!
 //! 每张卡片的 `mcp` 列表在建卡时连接：工具追加在所有卡片共享的 `default_mcp`
 //! 工具之后，与调用者按请求提供的 `iris.mcp` 一起交给执行器；工具名重复不在这里
-//! 静默取舍（由执行期的重名规则处理）。连接或列工具失败会让建卡失败：
-//! [`CardError::Invalid`]，对外 HTTP 的 `/cards` 返回 400。
+//! 静默取舍（由执行期的重名规则处理）。单个 MCP 连接或列工具失败只记警告并跳过，
+//! 不阻断建卡或宿主启动。
 //!
 //! 卡片的 `supportedInterfaces` 保留 `JSONRPC` 在第 0 位（`<base>/agents/<id>/jsonrpc`），
 //! 追加 `HTTP+JSON` 在第 1 位（`<base>/agents/<id>/rest`，挂在同一单卡片路由的 `/rest`
@@ -107,6 +107,8 @@ pub struct RuntimeProvider {
 }
 
 /// 卡片注册表：内存里的当前卡片集与背后的 SQLite 卡片库。
+pub type SessionMcpProvider = Arc<dyn Fn(&str) -> Vec<core::McpConfig> + Send + Sync>;
+
 pub struct Registry {
     base: String,
     socket: PathBuf,
@@ -126,6 +128,8 @@ pub struct Registry {
     remote_directory: std::sync::RwLock<Arc<dyn RemoteAgentDirectory>>,
     /// 允许继承给本地子代理的 `iris.mcp` 过滤钩子。
     mcp_inheritance: std::sync::RwLock<Arc<dyn McpInheritance>>,
+    /// 宿主注入的「取某父上下文当前完整宿主 MCP 列表」回调（保证子代理工具与主会话一致）。
+    session_mcp_provider: std::sync::RwLock<Option<SessionMcpProvider>>,
     /// 原生工具策略过滤钩子（返回 false 时不注入）。
     tool_policy_filter: std::sync::RwLock<Option<ToolPolicyFilter>>,
     /// 自身弱引用：构造卡片运行部件时传给执行器。
@@ -226,6 +230,7 @@ impl Registry {
             mcp_inheritance: std::sync::RwLock::new(Arc::new(
                 crate::delegate::DenyAllMcpInheritance,
             )),
+            session_mcp_provider: std::sync::RwLock::new(None),
             tool_policy_filter: std::sync::RwLock::new(None),
             weak: std::sync::OnceLock::new(),
             local_tcp_url: std::sync::RwLock::new(None),
@@ -296,6 +301,24 @@ impl Registry {
     /// 本机 UDS 路径（本地 `delegate`、自调用工具用）。
     pub fn socket_path(&self) -> &Path {
         &self.socket
+    }
+
+    /// 注册宿主的父上下文完整 MCP 列表提供器（供 `delegate` 本地子代理继承全套宿主工具）。
+    pub fn set_session_mcp_provider(&self, provider: SessionMcpProvider) {
+        *self
+            .session_mcp_provider
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = Some(provider);
+    }
+
+    /// 取指定父上下文应下发的宿主 MCP 配置（未注册时返回空）。
+    pub fn session_mcp_for(&self, context_id: &str) -> Vec<core::McpConfig> {
+        self.session_mcp_provider
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .map(|provider| provider(context_id))
+            .unwrap_or_default()
     }
 
     /// 写入本机内部回环 HTTP 基址（非 Unix 用）。
@@ -584,6 +607,11 @@ impl Registry {
     /// 设置某个主体的并发任务数上限。
     pub fn set_principal_task_limit(&self, principal: &str, limit: usize) {
         self.shared.set_principal_task_limit(principal, limit);
+    }
+
+    /// 各智能体共享的运行状态（宿主改折叠配置、取消上下文、查上下文运行态用）。
+    pub fn shared(&self) -> Arc<Shared> {
+        Arc::clone(&self.shared)
     }
 
     /// 注入远端智能体目录（默认空）。
@@ -1105,8 +1133,8 @@ pub(crate) fn validate_agent_id(id: &str) -> Result<(), String> {
 /// 按卡片定义构造运行期部件：模型、工具、系统提示词、执行器与单智能体路由。
 ///
 /// 工具顺序：全局 `default_mcp` 工具在前，卡片自带的 `mcp` 工具按配置顺序跟在
-/// 后面（各 MCP 的 `prefix_tools` 照常生效）。卡片 `mcp` 连接或列工具失败直接让
-/// 建卡失败（[`CardError::Invalid`]），不静默降级成「没有工具」。
+/// 后面（各 MCP 的 `prefix_tools` 照常生效）。单个卡片 `mcp` 连接或列工具失败
+/// 只打印警告并跳过该 MCP，不影响整张卡与其余工具。
 async fn build_entry(
     registry: &Registry,
     spec: InferAgent,
@@ -1134,14 +1162,34 @@ async fn build_entry(
     let mut tools = registry.tools.clone();
     for mcp in &spec.mcp {
         let prefix = mcp.prefix_tools;
-        let server = core::McpServer::connect(mcp.clone())
-            .await
-            .map_err(|error| CardError::Invalid(format!("卡片 mcp 连接失败: {error}")))?;
-        let extra = server
-            .tools(prefix)
-            .await
-            .map_err(|error| CardError::Invalid(format!("卡片 mcp 连接失败: {error}")))?;
-        tools.extend(extra);
+        let mcp_name = mcp.name.trim();
+        let mcp_name = if mcp_name.is_empty() {
+            mcp.url.as_deref().unwrap_or("mcp")
+        } else {
+            mcp_name
+        };
+        let server = match core::McpServer::connect(mcp.clone()).await {
+            Ok(server) => server,
+            Err(error) => {
+                eprintln!(
+                    "infer：卡片 {id} 的 MCP {mcp_name}（{}）连接失败，跳过该 MCP：{error}",
+                    mcp.url.as_deref().unwrap_or("未配置 URL")
+                );
+                continue;
+            }
+        };
+        let list_limit = mcp.timeout().unwrap_or(core::tool::mcp::DEFAULT_TIMEOUT);
+        match tokio::time::timeout(list_limit, server.tools(prefix)).await {
+            Ok(Ok(extra)) => tools.extend(extra),
+            Ok(Err(error)) => {
+                eprintln!("infer：卡片 {id} 的 MCP {mcp_name} 列工具失败，跳过该 MCP：{error}");
+            }
+            Err(_) => {
+                eprintln!(
+                    "infer：卡片 {id} 的 MCP {mcp_name} 列工具超过 {list_limit:?} 未返回，跳过该 MCP"
+                );
+            }
+        }
     }
 
     let mut self_tool = None;
@@ -1319,7 +1367,8 @@ mod tests {
     #[test]
     fn 卡片头像_icon_兼容旧数据并截断超长文本() {
         let legacy: crate::config::InferAgent =
-            serde_json::from_value(serde_json::json!({"id": "a", "name": "A"})).expect("旧卡片 JSON");
+            serde_json::from_value(serde_json::json!({"id": "a", "name": "A"}))
+                .expect("旧卡片 JSON");
         assert_eq!(legacy.icon, "");
         assert_eq!(super::clean_icon("  🦊  "), "🦊");
         assert_eq!(super::clean_icon("abcdef").chars().count(), 6);
@@ -1385,7 +1434,7 @@ mod tests {
     /// 都卡在 `Registry::entry` 的读锁上。
     #[tokio::test]
     async fn 建卡时连_mcp_不占全局写锁() {
-        use super::{CardError, Registry, RegistryOptions};
+        use super::{Registry, RegistryOptions};
         use crate::config::InferAgent;
         use crate::executor::Shared;
         use rig_core::DynModel;
@@ -1457,12 +1506,98 @@ mod tests {
         assert_eq!(listed.len(), 1, "建卡未完成时只应有默认卡: {listed:?}");
         assert_eq!(listed[0].id, crate::config::DEFAULT_CARD_ID);
 
-        let error = creating.await.expect("建卡任务不该 panic");
+        let created = creating.await.expect("建卡任务不该 panic");
         assert!(
-            matches!(error, Err(CardError::Invalid(_))),
-            "手里连不上 MCP 应建卡失败: {error:?}"
+            created.is_ok(),
+            "手里连不上 MCP 只跳过该 MCP，卡片仍建成: {created:?}"
+        );
+        assert!(
+            registry.get("slow").await.is_some(),
+            "跳过错 MCP 后卡片应入表"
         );
         stub.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 坏端口立即拒绝与非法 URL 都在 `build_entry` 里被跳过，建卡与改卡均照常成功。
+    #[tokio::test]
+    async fn 不可达_mcp_不阻断建卡且被跳过() {
+        use super::{Registry, RegistryOptions};
+        use crate::config::InferAgent;
+        use crate::executor::Shared;
+        use rig_core::DynModel;
+        use rig_core::operation::Completion;
+        use rig_core::test_utils::MockCompletionModel;
+        use std::sync::Arc;
+
+        let closed_port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("绑定临时端口");
+            listener.local_addr().expect("本地端口").port()
+        };
+        let root = std::path::PathBuf::from("/tmp")
+            .join(format!("iris-infer-cards-bad-mcp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = core::SessionStore::open(root.join("infer.db"))
+            .await
+            .expect("打开会话库");
+        let shared = Arc::new(Shared::new(store, Some(256)));
+        let model: DynModel<Completion> = MockCompletionModel::from_stream_turns(Vec::<
+            Vec<rig_core::test_utils::MockStreamEvent>,
+        >::new())
+        .into();
+        let registry = Registry::open(RegistryOptions {
+            store_path: root.join("cards.db"),
+            seed: Vec::new(),
+            base: "http://localhost".to_string(),
+            socket: root.join("infer.sock"),
+            tools: Vec::new(),
+            model: Arc::new(move |_reference: &str| Ok(model.clone())),
+            shared,
+            provider_key_file: root.join("provider.key"),
+            runtime_provider: Arc::new(std::sync::RwLock::new(None)),
+        })
+        .await
+        .expect("打开卡片注册表");
+
+        let created = registry
+            .create(InferAgent {
+                id: "degraded".to_string(),
+                mcp: vec![
+                    core::McpConfig {
+                        name: "refused".to_string(),
+                        url: Some(format!("http://127.0.0.1:{closed_port}/mcp")),
+                        ..core::McpConfig::default()
+                    },
+                    core::McpConfig {
+                        name: "bad-scheme".to_string(),
+                        url: Some("ftp://127.0.0.1/mcp".to_string()),
+                        ..core::McpConfig::default()
+                    },
+                ],
+                ..InferAgent::default()
+            })
+            .await
+            .expect("不可达 MCP 不应导致建卡失败");
+        assert_eq!(created.id, "degraded");
+        assert!(registry.get("degraded").await.is_some());
+
+        let updated = registry
+            .update(
+                "degraded",
+                InferAgent {
+                    id: "degraded".to_string(),
+                    mcp: vec![core::McpConfig {
+                        name: "refused-again".to_string(),
+                        url: Some("http://127.0.0.1:1/mcp".to_string()),
+                        ..core::McpConfig::default()
+                    }],
+                    ..created
+                },
+            )
+            .await
+            .expect("更新时 MCP 不可达也不应失败");
+        assert_eq!(updated.mcp.len(), 1);
+        drop(registry);
         let _ = std::fs::remove_dir_all(&root);
     }
 

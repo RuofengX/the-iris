@@ -13,7 +13,7 @@ path = "src/main.rs"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["image-png", "webview-data-url"] }
 core = { path = "../core" }
 infer = { path = "../infer" }
 khala = { path = "../khala" }

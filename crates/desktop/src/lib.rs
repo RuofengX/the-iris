@@ -6,6 +6,8 @@ pub mod browser;
 pub mod browser_bridge;
 pub mod card_tools;
 pub mod config;
+pub mod context_api;
+pub mod context_channels;
 pub mod conversations;
 pub mod host;
 #[cfg(target_os = "linux")]
@@ -21,3 +23,4 @@ pub mod state;
 pub mod title;
 pub mod tools;
 pub mod turn;
+pub mod windows;

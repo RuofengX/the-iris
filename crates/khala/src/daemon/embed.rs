@@ -13,8 +13,8 @@
 //! 不变的部分：[`App::from_config`] 照旧按 `node_socket_dir()` 起节点作用域端点
 //! （infer 经它回调提交节点结果，是进程内部通路；Unix 走 UDS，非 Unix 走回环 TCP
 //! + 一次尝试专用的 Bearer 凭据），A2A 派发器照旧按 `a2a.socket_path()`（Unix）或
-//! `a2a.base_url()`（非 Unix）连 infer。不装信号处理：退出时机由宿主的 `shutdown`
-//! future 决定。
+//!   `a2a.base_url()`（非 Unix）连 infer。不装信号处理：退出时机由宿主的 `shutdown`
+//!   future 决定。
 
 use std::fmt;
 use std::sync::Arc;

@@ -1,12 +1,17 @@
 // Iris 主界面：顶栏 → 当前会话流（可右侧分栏内嵌浏览器）→ 输入框。
 // 多会话状态按 conversation_id 分开存：切换只换正在看的会话，不中断其他会话的后台流。
+// 带 `?window_role=conversation` 的副窗口走另一条根：仅渲染统一底层会话视图，不挂侧栏与浏览器。
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { AgentSidebar, describeAgent } from "@/components/sidebar"
 import { AgentAvatar } from "@/components/agent-avatar"
 import { PanelLeft } from "@/components/icons"
 import { BrowserPanel } from "@/components/browser-panel"
-import { ChatConversation } from "@/components/conversation"
+import { ChatConversation, type DelegateActions } from "@/components/conversation"
+import { ContextSessionView } from "@/components/context-session-view"
+import { detectNewBrowserOpen } from "@/lib/browser-auto"
+import { sendContextChat } from "@/lib/api"
+import { ConversationWindow } from "@/components/conversation-window"
 import { GenerativeUIProvider, type GenerativeAction } from "@/components/generative-ui"
 import { Composer } from "@/components/composer"
 import { ModelDialog } from "@/components/model-dialog"
@@ -27,17 +32,19 @@ import {
   archiveTopic,
   cancelChat,
   createConversation,
+  focusWindow,
   getAgents,
   getConversation,
   getPairingSessions,
   getState,
+  getWorkspace,
   listConversations,
+  openSessionWindow,
   patchConversation,
   postApproval,
   putPolicyActive,
   putPolicySet,
   resetConversation,
-  resetSession,
   streamChat,
 } from "@/lib/api"
 import {
@@ -47,6 +54,12 @@ import {
   setApprovalDecision,
   settleStreamingParts,
 } from "@/lib/stream"
+import {
+  resolveDelegateTarget,
+  waitForDelegateContext,
+  type SubagentRef,
+} from "@/lib/delegate"
+import { describeWindowOpenError, parseWindowTarget, shortContextId } from "@/lib/window-url"
 import { nextUnarchivedConversationId } from "@/lib/conversation-archive"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { Button } from "@/components/ui/button"
@@ -57,6 +70,7 @@ import type {
   ConversationRuntime,
   ConversationSummary,
   Decision,
+  OpenWindowInfo,
   PairingSession,
   PolicyValue,
   ToolPart,
@@ -79,6 +93,39 @@ function emptyRuntime(id: string, agentRef: string, title: string): Conversation
 }
 
 export default function App() {
+  // 禁止鼠标侧键（后退 button=3 / 前进 button=4）触发 WebView 历史回退（如退回启动等待页）。
+  useEffect(() => {
+    const blockMouseNav = (event: MouseEvent) => {
+      if (event.button === 3 || event.button === 4) {
+        event.preventDefault()
+        event.stopPropagation()
+      }
+    }
+    window.addEventListener("mouseup", blockMouseNav, { capture: true })
+    window.addEventListener("auxclick", blockMouseNav, { capture: true })
+    return () => {
+      window.removeEventListener("mouseup", blockMouseNav, { capture: true })
+      window.removeEventListener("auxclick", blockMouseNav, { capture: true })
+    }
+  }, [])
+
+  // 副窗口（?window_role=conversation）只渲染统一底层会话视图，不进入主窗口状态机；
+  // 同样包一层 TooltipProvider：副窗口打开浏览器面板时内部按钮使用 Tooltip，缺 Provider 会直接崩溃卸载整棵树。
+  const target = parseWindowTarget(window.location.search)
+  if (target.role === "conversation") {
+    return (
+      <TooltipProvider>
+        <ConversationWindow target={target} />
+      </TooltipProvider>
+    )
+  }
+  return <MainWorkspace />
+}
+
+/** 主窗口内嵌查看的底层子会话。 */
+type ViewingSubagent = { agent_ref: string; context_id: string; title: string }
+
+function MainWorkspace() {
   const [state, setState] = useState<AppState | null>(null)
   const [agents, setAgents] = useState<AgentInfo[]>([])
   const [conversations, setConversations] = useState<ConversationSummary[]>([])
@@ -91,6 +138,8 @@ export default function App() {
   const [toolsOpen, setToolsOpen] = useState(false)
   const [peersOpen, setPeersOpen] = useState(false)
   const [browserOpen, setBrowserOpen] = useState(false)
+  const [preferredBrowserInstance, setPreferredBrowserInstance] = useState<string | null>(null)
+  const seenMainBrowserToolsRef = useRef<Set<string> | null>(null)
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem("iris.sidebar.open") !== "0"
@@ -98,10 +147,55 @@ export default function App() {
       return true
     }
   })
+  // 侧栏宽度支持左右拖拽伸缩（200–520px，默认 292px，本地持久化；双击手柄复位）。
+  const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
+    try {
+      const raw = Number(window.localStorage.getItem("iris.sidebar.width"))
+      return Number.isFinite(raw) && raw >= 200 && raw <= 520 ? raw : 292
+    } catch {
+      return 292
+    }
+  })
+  const handleSidebarResizeStart = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
+    event.preventDefault()
+    const handle = event.currentTarget
+    const startX = event.clientX
+    const startWidth = sidebarWidth
+    try { handle.setPointerCapture(event.pointerId) } catch { /* 部分环境不支持时走 window 监听 */ }
+    document.body.style.cursor = "col-resize"
+    document.body.style.userSelect = "none"
+    const onMove = (ev: PointerEvent) => {
+      const next = Math.min(520, Math.max(200, Math.round(startWidth + (ev.clientX - startX))))
+      setSidebarWidth(next)
+    }
+    const onEnd = () => {
+      window.removeEventListener("pointermove", onMove)
+      window.removeEventListener("pointerup", onEnd)
+      window.removeEventListener("pointercancel", onEnd)
+      document.body.style.cursor = ""
+      document.body.style.userSelect = ""
+      setSidebarWidth((finalW) => {
+        try { window.localStorage.setItem("iris.sidebar.width", String(finalW)) } catch { /* 忽略 */ }
+        return finalW
+      })
+    }
+    window.addEventListener("pointermove", onMove)
+    window.addEventListener("pointerup", onEnd)
+    window.addEventListener("pointercancel", onEnd)
+  }, [sidebarWidth])
   const [openPairing, setOpenPairing] = useState(false)
   const [pairingSessions, setPairingSessions] = useState<PairingSession[]>([])
   const [loadFailed, setLoadFailed] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
+
+  /** 主工作台会话 id（GET /api/workspace 的 main_conversation_id）。 */
+  const [mainConversationId, setMainConversationId] = useState<string | null>(null)
+  /** 主窗口里临时嵌入查看的子会话；非空时主区域换成 ContextSessionView。 */
+  const [viewingSubagent, setViewingSubagent] = useState<ViewingSubagent | null>(null)
+  /** 已作为独立桌面窗口打开的会话（轮询刷新，用于侧栏「已打开窗口」）。 */
+  const [openWindows, setOpenWindows] = useState<OpenWindowInfo[]>([])
+  /** 已处理的 main 窗口指令最大 seq，防重复触发。 */
+  const lastDirectiveSeqRef = useRef(0)
 
   /** 每个会话一个 AbortController：只取消该会话自己的流。 */
   const abortRef = useRef<Record<string, AbortController>>({})
@@ -167,11 +261,25 @@ export default function App() {
         setOpenPairing(next.peer_open_pairing)
       }
       const convList = await loadDirectory()
+      // 工作区：首次进入优先打开主工作台（main_conversation_id）；拉取失败回退默认选择。
+      const workspace = await getWorkspace().catch(() => null)
+      if (workspace) {
+        if (workspace.main_conversation_id) setMainConversationId(workspace.main_conversation_id)
+        setOpenWindows(workspace.open_windows ?? [])
+        for (const directive of workspace.window_directives ?? []) {
+          if (directive.seq > lastDirectiveSeqRef.current) lastDirectiveSeqRef.current = directive.seq
+        }
+      }
       if (!initialised.current) {
         initialised.current = true
         if (convList && convList.length > 0) {
-          // 默认落在「我的会话」里未归档的最近会话，避免一进来跳到已归档或别人发起的会话。
+          // 优先主工作台；拉取失败或主工作台不存在时，回退默认选择逻辑：
+          // 「我的会话」里未归档的最近会话，避免一进来跳到已归档或别人发起的会话。
+          const mainMatch = workspace?.main_conversation_id
+            ? convList.find((c) => c.id === workspace.main_conversation_id)
+            : undefined
           const first =
+            mainMatch ??
             convList.find((c) => !c.archived && c.origin !== "peer") ??
             convList.find((c) => !c.archived) ??
             convList[0]
@@ -271,7 +379,6 @@ export default function App() {
   // ---- 统一会话列表与对端会话快照轮询 ---------------------------------------
   const conversationsRef = useRef(conversations)
   conversationsRef.current = conversations
-
   useEffect(() => {
     if (legacyMode) return
     let cancelled = false
@@ -372,6 +479,24 @@ export default function App() {
       const runtime = runtimes[conversationId]
       if (!runtime) return
       if (runtime.streaming) {
+        // 模型输出中途输入：作为 steer 插话投递给当前正在运行的上下文（打断当前流并带着插话继续），不打断输入。
+        const ctx = activeContextRef?.context_id
+        if (ctx) {
+          const agentRef = activeContextRef?.agent_ref || "local:iris"
+          const optimistic: UiMessage = {
+            id: `steer-local-${crypto.randomUUID()}`,
+            role: "user",
+            parts: [{ type: "text" as const, text }],
+          }
+          setRuntimes((prev) => {
+            const rt = prev[conversationId]
+            if (!rt) return prev
+            return { ...prev, [conversationId]: { ...rt, messages: [...rt.messages, optimistic] } }
+          })
+          void sendContextChat(agentRef, ctx, text).catch((err) => flash(err instanceof Error ? err.message : "插话发送失败"))
+        } else {
+          flash("当前会话正在回复，稍后再试")
+        }
         return
       }
 
@@ -412,11 +537,7 @@ export default function App() {
       abortRef.current[conversationId] = controller
 
       try {
-        for await (const event of streamChat(
-          text,
-          controller.signal,
-          legacyMode ? undefined : conversationId
-        )) {
+        for await (const event of streamChat(text, conversationId, controller.signal)) {
           if (event.event === "done") {
             continue
           }
@@ -576,16 +697,60 @@ export default function App() {
     [flash, newConversation, refreshConversationList, switchConversation]
   )
 
+  // ---- 工作区轮询：主工作台 id、已打开窗口与 main 窗口指令 -------------------------
+  useEffect(() => {
+    if (legacyMode) return
+    let cancelled = false
+    const tick = async () => {
+      try {
+        const workspace = await getWorkspace()
+        if (cancelled || !workspace) return
+        if (workspace.main_conversation_id) {
+          setMainConversationId(workspace.main_conversation_id)
+        }
+        setOpenWindows(workspace.open_windows ?? [])
+        const directives = workspace.window_directives ?? []
+        for (const directive of directives) {
+          if (directive.label !== "main") continue
+          if (directive.seq <= lastDirectiveSeqRef.current) continue
+          lastDirectiveSeqRef.current = directive.seq
+          if (!directive.context_id || !directive.agent_ref) continue
+          const found = conversationsRef.current.find(
+            (c) => c.context_id === directive.context_id
+          )
+          if (found) {
+            setViewingSubagent(null)
+            void switchConversation(found.id)
+          } else {
+            setViewingSubagent({
+              agent_ref: directive.agent_ref,
+              context_id: directive.context_id,
+              title: `子会话 ${shortContextId(directive.context_id)}`,
+            })
+          }
+        }
+      } catch {
+        // 旧后端没有 /api/workspace：忽略，下一轮重试。
+      }
+    }
+    void tick()
+    const timer = window.setInterval(() => void tick(), 3000)
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+    }
+  }, [legacyMode, switchConversation])
+
   // ---- 取消 / 审批 / 清空 / 归档 / 策略 ------------------------------------
   const stopStreaming = useCallback(async () => {
     const conversationId = currentIdRef.current
     try {
-      await cancelChat(legacyMode ? undefined : conversationId)
+      await cancelChat(conversationId)
     } catch {
       // 取消失败时也停止本地读取。
     }
     abortRef.current[conversationId]?.abort()
-  }, [legacyMode])
+  }, [])
 
   const handleApproval = useCallback(
     async (tool: ToolPart, decision: Decision) => {
@@ -620,11 +785,8 @@ export default function App() {
     const conversationId = currentIdRef.current
     abortRef.current[conversationId]?.abort()
     try {
-      if (legacyMode) {
-        await resetSession()
-      } else {
-        await resetConversation(conversationId)
-      }
+      // 统一按 conversation_id 清空（旧后端同样接受）；不再调已删除的 /api/session/reset。
+      await resetConversation(conversationId)
       patchRuntime(conversationId, (rt) => ({
         ...rt,
         streaming: false,
@@ -636,20 +798,18 @@ export default function App() {
     } catch (err) {
       flash(err instanceof Error ? err.message : "清空失败。")
     }
-  }, [flash, legacyMode, patchRuntime, reload])
+  }, [flash, patchRuntime, reload])
 
   const handleArchive = useCallback(async () => {
     try {
       const conversationId = currentIdRef.current
-      await archiveTopic(legacyMode ? undefined : conversationId)
-      // 归档后会话清空：后端重置了会话，这里也清掉屏上的消息。
-      patchRuntime(conversationId, (rt) => ({ ...rt, messages: [] }))
-      flash("当前话题已归档，会话已清空。")
-      await reload()
+      await archiveTopic(conversationId)
+      // 存入长期记忆只写记忆档案，不清空当前会话的消息与上下文。
+      flash("已存入长期记忆，当前会话保持不变。")
     } catch (err) {
-      flash(err instanceof Error ? err.message : "归档失败。")
+      flash(err instanceof Error ? err.message : "存入长期记忆失败。")
     }
-  }, [flash, legacyMode, patchRuntime, reload])
+  }, [flash])
 
   const handlePolicyChange = useCallback(
     async (name: string) => {
@@ -708,6 +868,21 @@ export default function App() {
   const currentAgentRef = current?.agent_ref ?? LOCAL_IRIS_REF
   const messages = current?.messages ?? []
 
+  // 模型在当前会话新调用 browser_open 时自动展开右侧浏览器并切到新建实例。
+  useEffect(() => {
+    if (seenMainBrowserToolsRef.current === null) {
+      seenMainBrowserToolsRef.current = new Set()
+      detectNewBrowserOpen(seenMainBrowserToolsRef.current, (messages ?? []) as never)
+      return
+    }
+    if (!streaming) return
+    const found = detectNewBrowserOpen(seenMainBrowserToolsRef.current, (messages ?? []) as never)
+    if (found !== undefined) {
+      if (found) setPreferredBrowserInstance(found)
+      setBrowserOpen(true)
+    }
+  }, [messages, streaming])
+
   const toggleSidebar = useCallback(() => {
     setSidebarOpen((prev) => {
       const next = !prev
@@ -742,6 +917,185 @@ export default function App() {
 
   const currentAgentLabel = describeAgent(agents, currentAgentRef)
 
+  /** 当前主窗口正在看的底层上下文（主会话或内嵌子会话）。 */
+  const activeContextRef = useMemo(() => {
+    if (viewingSubagent) {
+      return {
+        agent_ref: viewingSubagent.agent_ref,
+        context_id: viewingSubagent.context_id,
+      }
+    }
+    const contextId = current?.context_id ?? currentSummary?.context_id ?? null
+    if (!contextId) return null
+    return { agent_ref: currentAgentRef, context_id: contextId }
+  }, [current?.context_id, currentAgentRef, currentSummary?.context_id, viewingSubagent])
+
+  /** 刷新已打开窗口列表（开窗/聚焦后）。 */
+  const refreshWorkspace = useCallback(async () => {
+    try {
+      const ws = await getWorkspace()
+      if (ws?.main_conversation_id) setMainConversationId(ws.main_conversation_id)
+      if (ws) setOpenWindows(ws.open_windows ?? [])
+    } catch {
+      // 新后端未上线时忽略。
+    }
+  }, [])
+
+  /** 为一条底层会话开副窗口；失败抛出带中文说明的错误（501 无头模式等）。 */
+  const openWindowForContext = useCallback(
+    async (agentRef: string, contextId: string) => {
+      try {
+        await openSessionWindow({ agent_ref: agentRef, context_id: contextId })
+      } catch (err) {
+        throw new Error(describeWindowOpenError(err))
+      }
+      void refreshWorkspace()
+    },
+    [refreshWorkspace]
+  )
+
+  /** 等待父会话里某张委派卡拿到 context_id（刚发起时点击「新窗口打开」）。 */
+  const waitForDelegateInConversation = useCallback(
+    (toolCallId: string) => {
+      const conversationId = currentIdRef.current
+      return waitForDelegateContext({
+        toolCallId,
+        poll: async () => {
+          const snapshot = await getConversation(conversationId)
+          return (snapshot.messages ?? []).flatMap((message) => message.parts)
+        },
+      })
+    },
+    []
+  )
+
+  /** 主窗口委派卡「新窗口打开」。 */
+  const handleOpenDelegateWindow = useCallback(
+    async (tool: ToolPart) => {
+      const initial = resolveDelegateTarget(tool)
+      if (initial.contextId) {
+        await openWindowForContext(initial.agentRef, initial.contextId)
+        return
+      }
+      const result = await waitForDelegateInConversation(tool.id)
+      if (!result.ok) {
+        throw new Error(
+          result.reason === "timeout"
+            ? "等待子会话超时，请稍后重试"
+            : "本次委派已失败或取消"
+        )
+      }
+      await openWindowForContext(result.agentRef, result.contextId)
+    },
+    [openWindowForContext, waitForDelegateInConversation]
+  )
+
+  const delegateActions = useMemo<DelegateActions>(
+    () => ({
+      onOpenWindow: handleOpenDelegateWindow,
+      onView: ({ agentRef, contextId }) => {
+        setViewingSubagent({
+          agent_ref: agentRef,
+          context_id: contextId,
+          title: `子会话 ${shortContextId(contextId)}`,
+        })
+      },
+    }),
+    [handleOpenDelegateWindow]
+  )
+
+  /** 侧栏子代理「新窗口打开」：有 context_id 直接开；没有则等它建立。 */
+  const handleOpenSubagentWindow = useCallback(
+    async (ref: SubagentRef) => {
+      if (ref.contextId) {
+        await openWindowForContext(ref.agentRef, ref.contextId)
+        return
+      }
+      const result = await waitForDelegateInConversation(ref.toolCallId)
+      if (!result.ok) {
+        throw new Error(
+          result.reason === "timeout" ? "等待子会话超时" : "本次委派已失败或取消"
+        )
+      }
+      await openWindowForContext(result.agentRef, result.contextId)
+    },
+    [openWindowForContext, waitForDelegateInConversation]
+  )
+
+  /** 历史会话行「新窗口打开」。 */
+  const handleOpenConversationWindow = useCallback(
+    async (conversation: ConversationSummary) => {
+      if (!conversation.context_id) {
+        throw new Error("该会话还没有可打开的上下文")
+      }
+      await openWindowForContext(conversation.agent_ref, conversation.context_id)
+    },
+    [openWindowForContext]
+  )
+
+  // 全局右键菜单的会话操作事件（由 SystemContextMenu 派发，当前窗口响应）。
+  useEffect(() => {
+    const onOpen = (event: Event) => {
+      const id = (event as CustomEvent<{ conversationId?: string }>).detail?.conversationId
+      if (id) void switchConversation(id)
+    }
+    const onOpenWin = (event: Event) => {
+      const detail = (event as CustomEvent<{ agentRef?: string; contextId?: string }>).detail
+      if (detail?.contextId) {
+        void openWindowForContext(detail.agentRef || "local:iris", detail.contextId).catch((err) =>
+          flash(err instanceof Error ? err.message : "无法打开新窗口")
+        )
+      }
+    }
+    const onArchive = (event: Event) => {
+      const detail = (event as CustomEvent<{ conversationId?: string; archived?: boolean }>).detail
+      if (detail?.conversationId && typeof detail.archived === "boolean") {
+        void handleSetArchived(detail.conversationId, detail.archived).then(() => refreshConversationList())
+      }
+    }
+    window.addEventListener("iris:ctx-open-conversation", onOpen)
+    window.addEventListener("iris:ctx-open-conversation-window", onOpenWin)
+    window.addEventListener("iris:ctx-set-archived", onArchive)
+    return () => {
+      window.removeEventListener("iris:ctx-open-conversation", onOpen)
+      window.removeEventListener("iris:ctx-open-conversation-window", onOpenWin)
+      window.removeEventListener("iris:ctx-set-archived", onArchive)
+    }
+  }, [switchConversation, openWindowForContext, handleSetArchived, refreshConversationList, flash])
+
+  /** 主工作台入口：清掉内嵌子会话，回到主工作台会话。 */
+  const effectiveMainId = mainConversationId ?? currentId
+  const handleSelectMain = useCallback(() => {
+    setViewingSubagent(null)
+    if (!effectiveMainId) {
+      flash("主工作台尚未就绪")
+      return
+    }
+    void switchConversation(effectiveMainId)
+  }, [effectiveMainId, flash, switchConversation])
+
+  const handleFocusWindow = useCallback(
+    async (label: string) => {
+      try {
+        await focusWindow(label)
+      } catch (err) {
+        flash(describeWindowOpenError(err))
+      }
+    },
+    [flash]
+  )
+
+  const handleViewSubagent = useCallback(
+    (ref: { agentRef: string; contextId: string; title?: string }) => {
+      setViewingSubagent({
+        agent_ref: ref.agentRef,
+        context_id: ref.contextId,
+        title: ref.title || `子会话 ${shortContextId(ref.contextId)}`,
+      })
+    },
+    []
+  )
+
   const handleGenerativeAction = useCallback(
     (action: GenerativeAction) => {
       if (action.type === "send_message") {
@@ -764,40 +1118,35 @@ export default function App() {
       <div className="iris-shell relative flex h-dvh w-full flex-col overflow-hidden text-foreground">
         <TopBar
           loadFailed={loadFailed}
+          leadingSlot={
+            <Button
+              aria-expanded={sidebarOpen}
+              aria-label={sidebarOpen ? "收起侧边栏" : "展开侧边栏"}
+              className="topbar-sidebar-btn size-[26px] shrink-0 rounded-[5px] p-0 text-muted-foreground hover:text-foreground"
+              onClick={toggleSidebar}
+              size="icon-sm"
+              title={sidebarOpen ? "收起侧边栏 (Ctrl+B)" : "展开侧边栏 (Ctrl+B)"}
+              type="button"
+              variant="ghost"
+            >
+              <PanelLeft className="size-[15px]" strokeWidth={1.6} />
+            </Button>
+          }
           agentSlot={
-            <div className="agent-slot flex min-w-0 items-center gap-1.5">
-              <Button
-                aria-expanded={sidebarOpen}
-                aria-label={sidebarOpen ? "收起侧边栏" : "展开侧边栏"}
-                className="size-action shrink-0 rounded-md p-0 text-muted-foreground hover:text-foreground"
-                onClick={toggleSidebar}
-                size="icon-sm"
-                title={sidebarOpen ? "收起侧边栏 (Ctrl+B)" : "展开侧边栏 (Ctrl+B)"}
-                type="button"
-                variant="ghost"
-              >
-                <PanelLeft className="size-4" strokeWidth={1.6} />
-              </Button>
-              <Button
-                className="!h-7 min-w-0 max-w-[210px] shrink gap-2 rounded-md px-2 text-xs font-medium text-foreground hover:bg-muted/70"
-                aria-expanded={sidebarOpen}
-                onClick={toggleSidebar}
-                title={`当前智能体：${currentAgentLabel.name}`}
-                type="button"
-                variant="ghost"
-              >
-                <AgentAvatar icon={currentAgentLabel.agent?.icon} size="xs" />
-                <span className="truncate leading-none">{currentAgentLabel.name}</span>
-                <Badge className="h-[18px] shrink-0 rounded-[4px] border-border/50 bg-muted/60 px-1.5 text-[10px] font-normal leading-none text-muted-foreground" variant="outline">
-                  {currentAgentLabel.badge}
-                </Badge>
-              </Button>
+            <div className="agent-slot flex min-w-0 items-center gap-2">
+              <AgentAvatar icon={currentAgentLabel.agent?.icon} size="xs" />
+              <span className="min-w-0 truncate text-xs font-medium leading-4 text-foreground">
+                {currentAgentLabel.name}
+              </span>
+              <Badge className="h-[18px] shrink-0 rounded-[4px] border-border/50 bg-muted/60 px-1.5 text-[10px] font-normal leading-none text-muted-foreground" variant="outline">
+                {currentAgentLabel.badge}
+              </Badge>
             </div>
           }
           approvalSlot={
             pendingApprovalTotal > 0 && firstPendingConversation ? (
               <Button
-                className="mr-1 h-action gap-1.5 rounded-sm border-amber-500/25 bg-amber-500/[0.06] px-2.5 text-caption text-amber-700 hover:bg-amber-500/[0.10] dark:border-amber-400/25 dark:text-amber-300"
+                className="h-[26px] gap-1.5 rounded-sm border-amber-500/25 bg-amber-500/[0.06] px-2.5 text-caption text-amber-700 hover:bg-amber-500/[0.10] dark:border-amber-400/25 dark:text-amber-300"
                 onClick={() => void switchConversation(firstPendingConversation.id)}
                 title={`跳转到 ${firstPendingConversation.title || "对端会话"} 处理工具审批`}
                 type="button"
@@ -824,26 +1173,79 @@ export default function App() {
         <div
           className="relative z-10 flex min-h-0 flex-1 overflow-hidden"
         >
-          {/* 左侧常驻「本机/远程 + 会话」侧栏：任何宽度下都在正常文档流中，绝不浮层遮挡会话 */}
+          {/* 左侧常驻主工作台导航侧栏：任何宽度下都在正常文档流中，绝不浮层遮挡会话 */}
           {sidebarOpen && (
-            <aside className="relative z-10 flex session-rail min-w-0 shrink-0 flex-col border-r bg-sidebar">
+            <aside
+              className="relative z-10 flex session-rail min-w-0 shrink-0 flex-col border-r bg-sidebar"
+              style={{ width: sidebarWidth }}
+            >
               <AgentSidebar
                 agents={agents}
                 conversations={conversations}
+                contextRef={activeContextRef}
+                viewingSubagent={viewingSubagent !== null}
+                viewingSubagentKey={
+                  viewingSubagent
+                    ? `${viewingSubagent.agent_ref}!${viewingSubagent.context_id}`
+                    : null
+                }
                 streamingIds={streamingIds}
                 currentAgentRef={currentAgentRef}
                 currentConversationId={currentId}
-                onNewConversation={newConversation}
+                mainConversationId={effectiveMainId}
+                openWindows={openWindows}
+                onNewConversation={async (agentRef) => {
+                  setViewingSubagent(null)
+                  await newConversation(agentRef)
+                }}
                 onRefreshAgents={refreshAgents}
-                onSelectConversation={switchConversation}
+                onSelectConversation={async (id) => {
+                  setViewingSubagent(null)
+                  await switchConversation(id)
+                }}
+                onSelectMain={handleSelectMain}
+                onFocusWindow={handleFocusWindow}
+                onViewSubagent={handleViewSubagent}
+                onOpenSubagentWindow={handleOpenSubagentWindow}
+                onOpenConversationWindow={handleOpenConversationWindow}
                 onSetArchived={handleSetArchived}
+                onNotify={flash}
               />
+              <div
+                aria-label="拖动调整侧栏宽度，双击恢复默认"
+                aria-orientation="vertical"
+                className="group absolute inset-y-0 right-0 z-30 w-1.5 cursor-col-resize touch-none select-none"
+                onDoubleClick={() => {
+                  setSidebarWidth(292)
+                  try { window.localStorage.removeItem("iris.sidebar.width") } catch { /* 忽略 */ }
+                }}
+                onPointerDown={handleSidebarResizeStart}
+                role="separator"
+                title="左右拖动调整侧栏宽度（双击复位 292px）"
+              >
+                <span className="mx-auto block h-full w-px bg-transparent transition-colors group-hover:bg-[#5b8def]" />
+              </div>
             </aside>
           )}
           <div className="workspace relative z-10 min-w-0 flex-1">
             <div className="split flex h-full w-full">
-              {/* 主列：对话 + 输入框（浏览器收起时布局与原界面一致） */}
+              {/* 主列：对话 + 输入框（或主窗口内嵌查看的子会话） */}
               <div className="chat-column relative flex min-h-0 min-w-0 flex-1 flex-col">
+                {viewingSubagent ? (
+                  <ContextSessionView
+                    agentRef={viewingSubagent.agent_ref}
+                    contextId={viewingSubagent.context_id}
+                    mainLabel={
+                      (conversations.find((c) => c.id === effectiveMainId)?.title ?? "").trim() ||
+                      "主工作台"
+                    }
+                    mode="embedded"
+                    onReturnToMain={() => setViewingSubagent(null)}
+                    onTitleChange={() => void refreshConversationList()}
+                    titleHint={viewingSubagent.title}
+                  />
+                ) : (
+                  <>
                 {currentSummary?.origin === "peer" && (
                   <div className="app-column-inner shrink-0 pt-2 text-caption text-muted-foreground">
                     <div className="flex min-h-10 items-center justify-between gap-2 rounded-sm bg-muted px-3">
@@ -878,6 +1280,8 @@ export default function App() {
                   <>
                     <GenerativeUIProvider onAction={handleGenerativeAction}>
                       <ChatConversation
+                        compactContext={activeContextRef}
+                        delegateActions={delegateActions}
                         messages={messages}
                         onApproval={handleApproval}
                       />
@@ -899,6 +1303,8 @@ export default function App() {
                     />
                   </>
                 )}
+                  </>
+                )}
               </div>
 
               {/* 右侧内嵌浏览器分栏：打开时才渲染，极细左边框与左侧会话分隔 */}
@@ -908,6 +1314,8 @@ export default function App() {
                     conversationId={
                       currentId === LEGACY_CONVERSATION_ID ? null : currentId
                     }
+                    ownerKey="main"
+                    preferredInstanceId={preferredBrowserInstance}
                     onClose={() => setBrowserOpen(false)}
                     onToast={flash}
                   />

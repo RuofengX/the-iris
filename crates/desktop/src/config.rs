@@ -21,8 +21,11 @@ pub struct AppConfig {
     pub policy: PolicyConfig,
     /// 本机层工作目录的根（默认 `<数据目录>/workspace/`）。
     pub workspace_root: String,
-    /// 自动归档阈值（模型窗口的百分比，1-99）。
-    pub archive_threshold: u8,
+    /// 主工作台对应的会话 id（`GET /api/workspace` 确定并持久化）。
+    #[serde(default)]
+    pub workspace_main_conversation_id: Option<String>,
+    /// 底层上下文折叠配置（`PUT /api/workspace/compact` 修改）。
+    pub compact: core::compact::CompactConfig,
     /// 对端配对与 HTTPS 监听配置。
     pub peer: PeerSection,
     /// 浏览器 MCP 配置（默认值即可工作，见 `docs/prd/browser.md`）。
@@ -49,7 +52,7 @@ impl Default for PeerSection {
     fn default() -> Self {
         Self {
             enabled: true,
-            listen: "0.0.0.0:47620".to_string(),
+            listen: "127.0.0.1:47620".to_string(),
             public_url: String::new(),
             name: String::new(),
             open_pairing: false,
@@ -77,7 +80,8 @@ impl Default for AppConfig {
             version: CONFIG_VERSION,
             policy: PolicyConfig::default(),
             workspace_root: String::new(),
-            archive_threshold: 80,
+            workspace_main_conversation_id: None,
+            compact: core::compact::CompactConfig::default(),
             peer: PeerSection::default(),
             browser: BrowserSection::default(),
         }
@@ -142,9 +146,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("iris-cfg-mig-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("config.json"), r#"{"policy":{"active":"standard","sets":{"standard":{"*":"allow","skill_write":"allow"}}},"archive_threshold":70}"#).unwrap();
+        // 旧配置里的 archive_threshold 已被移除（折叠取代旧阈值归档），读入时忽略不报错。
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"policy":{"active":"standard","sets":{"standard":{"*":"allow","skill_write":"allow"}}},"archive_threshold":70}"#,
+        )
+        .unwrap();
         let cfg = super::load(&dir);
-        assert_eq!((cfg.version, cfg.archive_threshold), (3, 70));
+        assert_eq!(cfg.version, 3);
         assert_eq!(
             cfg.policy.value_for("skill_write"),
             crate::policy::PolicyValue::Allow
@@ -153,6 +162,41 @@ mod tests {
             cfg.policy.value_for("skill_delete"),
             crate::policy::PolicyValue::Ask
         );
+        assert!(cfg.compact.enabled, "折叠默认开启");
+        assert_eq!(cfg.peer.listen, "127.0.0.1:47620", "默认仅绑回环地址");
+        assert_eq!(cfg.compact.model_context_limit, 128_000);
+        assert_eq!(cfg.workspace_main_conversation_id, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 对端默认回环监听且尊重显式非回环配置() {
+        assert_eq!(super::PeerSection::default().listen, "127.0.0.1:47620");
+        let explicit: super::AppConfig =
+            serde_json::from_str(r#"{"peer":{"listen":"0.0.0.0:47620"}}"#)
+                .expect("解析显式监听地址");
+        assert_eq!(explicit.peer.listen, "0.0.0.0:47620");
+    }
+
+    #[test]
+    fn 配置能持久化主工作台会话与折叠配置() {
+        let dir = std::env::temp_dir().join(format!("iris-cfg-compact-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = super::AppConfig {
+            workspace_main_conversation_id: Some("cv_main".to_string()),
+            ..super::AppConfig::default()
+        };
+        cfg.compact.enabled = false;
+        cfg.compact.model_context_limit = 64_000;
+        super::save(&dir, &cfg).unwrap();
+        let loaded = super::load(&dir);
+        assert_eq!(
+            loaded.workspace_main_conversation_id.as_deref(),
+            Some("cv_main")
+        );
+        assert!(!loaded.compact.enabled);
+        assert_eq!(loaded.compact.model_context_limit, 64_000);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

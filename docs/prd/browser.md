@@ -1,260 +1,210 @@
-# 主机原生浏览器与 CDP MCP 契约 PRD（browser）
+# 主机浏览器与网页协作 PRD（browser）
 
-> 适用范围：`crates/desktop` 内的宿主浏览器管理模块（`browser` 模块）、浏览器 MCP 服务 `/api/browser/mcp`、内嵌实时面板与原生 Chrome 窗口协同，以及 Chrome/Chromium 主机原生证书/摄像头能力。
-> 本文件描述**目标终态契约**（未实现部分不冒充已完成）。浏览器与 USB 设备**均在主机操作系统层面运行**，不进 `boxes` 沙箱容器；旧方案中「容器内 Xvfb + noVNC + USB 透传」的设想**作废，不进入本契约**。
-> 相关契约：`docs/prd/components.md`、`docs/prd/iris-app.md`（会话作用域 `ScopeRegistry`、策略、多会话）、`docs/prd/infer.md`（`iris.mcp` 合并规则）。
+> 本文只定义产品需求、行为规则、边界与验收场景，不规定代码结构、接口路由、字段格式、存储表、组件命名与界面样式；接口与实现约束见 `docs/design/contracts/browser.md`。
+> 相关文档：`docs/prd/iris-app.md`（会话作用域、策略与多会话）、`docs/prd/session-workspace.md`（各会话窗口拥有独立内嵌浏览器面板）、`docs/prd/boxes.md`（沙箱工作区）、`docs/prd/infer.md`（工具合并规则）。
 
-## 1. 定位与硬边界
+---
 
-1. **浏览器跑在主机 OS，不进沙箱**：每个浏览器实例由宿主 App 在主机上直接拉起一个原生 Chromium/Chrome 进程。因此：
-   - 主机上的 USB 证书设备（U盾/智能卡，宿主 `pcscd` + PKCS#11 驱动）**直接被 Chrome 原生读取**，不需要 USB 透传、USB/IP 或 PC/SC 容器转发；
-   - 主机摄像头、麦克风可直接供 `getUserMedia` 人脸核验使用（按 Chrome 权限策略白名单授权）；
-   - 浏览器扩展、厂商本地 Native Messaging 控件、本地 `127.0.0.1` 安全控件都在主机原生环境运行（Windows 主机上可直接用 Windows 控件；Linux 主机上用 Linux 驱动/控件；若厂商只提供 Windows 控件而当前主机是 Linux，浏览器同样跑不了该控件，必须明确提示，不假装兼容）。
-   - **保留 Chromium 自身沙箱**：主机 Chrome 不因为容器限制而被迫加 `--no-sandbox`（默认不加）。
-2. **统一用 Chromium 系 CDP，不用 Tauri 默认 WebView 替代**：
-   - 事实依据：Tauri 2.13 / `wry 0.58.2` 在 Linux 的后端是 WebKitGTK（`webkit2gtk 3.1.0`），`wry` 源码中没有 CDP 接口（只提供 `evaluate_script` 与打开 inspector 窗口）；WebKitGTK 客户端证书走 GnuTLS `GTlsCertificate` 回调，与 Chrome 的 NSS PKCS#11 / U盾扩展生态不同，政务/银行证书登录控件通常也不支持 WebKitGTK。
-   - Windows 上 `wry` 虽是 WebView2（能走部分 WebView2 DevTools 方法），但为跨平台一致与完整 Chrome 扩展/控件能力，本契约统一使用**主机原生 Chromium/Chrome + CDP**（Linux 实测本机已有 Chromium 159；启动解析顺序见第 3 节）。
-   - 不引入重型 CEF 二进制打包，也不用 GTK/X11 窗口硬重父（reparent）外部 Chrome 窗口（Wayland/XWayland 下不稳定）。
-3. **App 包装 CDP 启动与连接，模型只调 MCP**：浏览器进程与 `--remote-debugging-*` 启动参数由宿主 App 生成和管理；宿主用 `chromiumoxide`（只作 CDP 客户端）连接本机 CDP。对 infer 暴露能力的方式是**一个独立的浏览器 MCP 服务 `/api/browser/mcp`**（`rmcp` Streamable HTTP），宿主通过 A2A 标准请求 metadata **`iris.mcp` 里的 `McpConfig` 数组**把它下发给 infer，由 infer 当普通 MCP 工具合并进模型工具集。模型拿到的只是 `browser_*` 工具，**从不直接拿 CDP WebSocket 地址去连**。
-4. **多开与标签隔离**：
-   - **实例（Browser Instance）= 一个独立 Chrome 进程 + 独立非默认 `--user-data-dir`**：Cookie、登录态、缓存、证书选择记录、下载目录互相隔离。实例 ID 格式 `bi_<16位小写hex>`（8 字节随机）。
-   - **标签页（Tab）= 实例内的 CDP Target**：`tab_id` **直接使用上游 CDP `targetId` 字符串**（不自造映射表）；返回里附给人看的序号 `index`（1、2、3…）。同一实例内的 Tab 1、2、3 共享该实例的 Cookie（等同普通 Chrome 的一个窗口开三个标签）。
-   - 每个本地会话默认拥有自己新建的实例；跨会话复用实例必须显式授权（见第 4 节）。
-5. **默认直接渲染在 Iris 同一个窗口里，原生弹窗交给浮出的真 Chrome 窗口**：
-   - **`embedded`（同一窗口内嵌渲染，默认）**：用户看到的浏览器标签栏（Tab 1、2、3）、地址/导航栏和网页画面都直接画在 **Iris 主窗口内**（前端组件 + 实时画面流），浏览器网页界面就在同一个窗口里。底层网页引擎是主机原生 Chrome（保证 CDP、U盾、摄像头、扩展能力）；原生 Chrome 窗口本体隐藏在 Iris 后面保持运行并持续出画面。
-   - **`attached`（可切换的独立原生窗口模式）**：用户也可以随时点「弹出为独立窗口」把该实例的原生 Chrome 窗口摆到 Iris 旁边并排看（适合多屏或对照操作）。
-   - **原生弹窗铁律**：CDP 截图 / `Page.startScreencast` **只能渲染网页内容区**，看不到也点不到 Chrome 原生证书选择框、PKCS#11 PIN 弹窗、文件选择框、下载确认、权限气泡和 JS alert。这些环节让原生弹窗/原生 Chrome 窗口以弹出形式浮到 Iris 上方让用户操作（例如点一下弹出在屏幕中央或 Iris 上方的原生弹窗），操作完回到同一个 Iris 窗口继续看网页；绝不用内嵌画布假装显示了原生弹窗。
+## 一、背景与问题
 
-## 2. 架构分层与复用
+大量真实事务只能在网页上办：网银转账与回单、公积金与社保查询、政务与税务申报、企业内网系统、医院与电力缴费、需要 U盾或电子证书的授权流程。这些页面往往有共同特征：
 
-| 层 | 归属 | 职责 |
-| --- | --- | --- |
-| 宿主 `browser` 管理模块 | `crates/desktop/src/browser.rs`（新模块，宿主内部） | 拉起/关闭主机 Chrome 子进程；读 `DevToolsActivePort` 拿回环 CDP 端口；维护实例表与标签表；持有 `chromiumoxide` 连接；管人机接管状态机与输入互斥锁；管密码保险柜（0600 文件） |
-| 浏览器 MCP 服务 | 挂在本地回环监听器的 `/api/browser/mcp` | 用 `rmcp` 提供恰好 **17 个** `browser_*` 工具；校验会话 `scope_token`；按作用域校验实例访问权 |
-| 模型工具下发 | 宿主 `turn.rs` 组 `iris.mcp` 时追加一个 `McpConfig` | 与主作用域 `/api/mcp` 并列放进 `iris.mcp` 数组（`infer` 的 `effective_tools` 已支持多 MCP 数组合并，重名按 `DuplicateTool` 拒绝） |
-| 前端与窗口 | React 内嵌面板组件（画在 `main` 同一窗口内，默认） + 可切换的宿主原生 Chrome 窗口 | 内嵌面板直接渲染标签栏、地址导航栏、实时网页画面与接管状态；原生 Chrome 窗口作为隐藏后备渲染器，并在证书/PIN 等原生弹窗环节临时浮出 |
+- 需要用户自己的登录态、Cookies、浏览器证书与安全控件；
+- 需要插在主机 USB 口上的 U盾 / 智能卡 / 摄像头做身份核验；
+- 部分环节（证书选择、PIN 输入、滑块验证码、刷脸扫码）只能由真人完成。
 
-**不造轮子核对**：CDP 客户端用 `chromiumoxide = "0.9"`（不开 `fetcher` 下载特性，不自己写 CDP WebSocket 协议）；MCP 服务用已有 `rmcp`；Tauri 窗口用稳定 `tauri::WebviewWindow`（内嵌面板直接画在 `main` 窗口的 React 页面里，不需要额外 WebView，也不开 unstable 子 webview 特性）；窗口摆位/置顶用 Chrome 官方 CDP `Browser.getWindowForTarget` 与 `Browser.setWindowBounds`（不依赖 `wmctrl` 等外部窗口命令）。自研仅限宿主会话/实例编排、作用域权限与 MCP 工具参数到 CDP 的映射胶水。
+另一方面，把这些网页上的重复劳动（导航、读页面、填表、点按钮、取回执、截图存证）交给智能体是明显有价值的。矛盾在于：如果智能体的工具跑在隔离沙箱里，它就没有用户的登录态与主机 USB 设备；如果把浏览器直接交给模型，就等于把用户的 U盾与私人登录态交出去。
 
-## 3. Chrome 实例启动与运行契约
+本方案给出一条明确路径：**浏览器跑在主机操作系统上，模型只拿到一组受控的网页操作工具**。
 
-### 3.1 可执行文件解析与启动参数（模型不可改启动 flags）
+---
 
-- 可执行文件解析顺序：`config.json` 的 `browser.executable`（非空时必须是存在的可执行文件绝对路径）→ 环境变量 `IRIS_APP__BROWSER_BIN` → `PATH` 中的 `chromium`、`chromium-browser`、`google-chrome` → 平台常见绝对路径。找不到时 `browser_open` 返回明确错误提示用户安装 Chromium 或在设置里指定路径。
-- 每次新建实例由宿主生成独立目录：`<数据目录>/browser-profiles/<instance_id>/`（目录权限 `0700`，放用户数据如 profile；它是**非 Chrome 默认目录**——Chrome 136+ 安全策略会忽略默认 user-data-dir 上的 `--remote-debugging-port`，独立目录正好规避并隔离 Cookie）。
-- 宿主固定拼接的启动参数：
-  - `--remote-debugging-port=0`（让 Chrome 自选空闲回环端口并写入 `DevToolsActivePort`，消除先探测端口再释放的竞态）
-  - `--remote-debugging-address=127.0.0.1`
-  - `--user-data-dir=<上述实例目录>`
-  - `--no-first-run`、`--no-default-browser-check`、`--disable-dev-shm-usage`、`--password-store=basic`
-  - **防遮挡节流参数**（默认 `embedded` 模式下 Chrome 窗口被 Iris 主窗口挡在后面，必须保证它持续绘制网页画面，不暂停出帧）：`--disable-backgrounding-occluded-windows`、`--disable-renderer-backgrounding`、`--disable-background-timer-throttling`（只影响绘制与定时器节流，不关闭任何安全沙箱）
-  - `headless=true` 时加 `--headless=new`（`headless=false` 默认不加）
-  - 初始 `url`（只允许 `about:blank` 或 `http://`/`https://`；缺省 `about:blank`）
-- **明确不加**的参数（除非主人改配置文件显式开启高级调试项，模型参数里永远没有这些字段）：`--no-sandbox`、`--disable-web-security`、`--use-fake-ui-for-media-stream`、`--allow-file-access-from-files`、远程公网 IP 调试绑定。
-- CDP 端点发现：宿主轮询读取 `<user-data-dir>/DevToolsActivePort`（第一行为端口号，最多等 15 秒），再向 `http://127.0.0.1:<port>/json/version` 取 `webSocketDebuggerUrl`，用 `chromiumoxide::Browser::connect` 建立宿主唯一 CDP 主连接。页面 target 通过 `Target.setDiscoverTargets` 与 flat session 附加（`Target.attachToTarget`）管理。
-- **CDP 端口安全边界**：CDP WebSocket 协议本身无鉴权，只靠 `127.0.0.1` 回环与随机端口。因此：实例存活期间端口可用，但模型拿不到它；实例关闭（`browser_close`、会话结束按配置回收或宿主退出）时宿主先调 `Browser.close` 优雅关闭，超时后终止子进程并确保不再残留调试端口。后续硬化项（不在本次实现承诺内）：评估 `--remote-debugging-pipe`（fd 3/4，不开 TCP 端口），因 `chromiumoxide` 当前只支持 ws/http，若自研 pipe 传输需单独按「不造轮子」规则论证。
-- **NSS / PKCS#11 模块配置（主机层面）**：
-  - 若用户配置了 U盾 PKCS#11 模块（如 OpenSC `/usr/lib/x86_64-linux-gnu/opensc-pkcs11.so` 或厂商 `.so`），宿主在启动 Chrome 前用 `modutil`（若系统有 `libnss3-tools`）向该实例 profile 对应的 NSS DB（`sql:<目录>`）注册模块（模块已存在则跳过）；同时探测 `$HOME/.pki/nssdb` 与 `~/.local/share/pki/nssdb` 的新老 NSS 路径兼容。
-  - 未配 PKCS#11 或 `modutil` 不存在时不阻塞普通网页浏览；需要证书登录且 Chrome 原生弹不出证书框时，界面明确提示配置 `browser.pkcs11_modules`。
-  - **不强制要求写 `/etc` 系统企业策略目录**：证书选择默认走 Chrome 原生证书选择弹窗由用户点选（在 `browser_handoff` 中交接）；若管理员自己在系统策略里配了 `AutoSelectCertificateForUrls`，Chrome 原生生效即可。
+## 二、产品定位与硬边界
 
-### 3.2 标签页模型与状态
+1. **模型通过浏览器帮用户在主机上办真实网页事务**：模型看到的是网页的文字、元素与截图，做的是导航、点击、输入、读取与保存；用户看到的是同一个网页画面随时可以接管。
+2. **浏览器跑在主机操作系统，不进沙箱**：
+   - 每个浏览器实例由 Iris 宿主在主机上直接拉起一个原生 Chromium/Chrome 进程。
+   - 主机的 USB 证书设备（U盾/智能卡）、摄像头、麦克风、浏览器扩展与厂商本地安全控件都在主机原生环境里工作，不需要任何 USB 透传或容器转发。
+   - 旧方案中「沙箱容器内跑无头浏览器加远程桌面」的设想作废。
+3. **保留浏览器自身安全沙箱**：浏览器不得因为运行环境而关闭安全沙箱；禁止绕过网页同源安全策略；禁止把远程调试端口暴露到局域网或公网；禁止使用任何会代替用户跳过权限询问的启动参数（例如自动同意摄像头权限）。
+4. **对用户默认浏览器配置隔离**：每个实例使用自己独立的浏览器用户数据目录，不改动也不复用用户日常浏览器的配置、Cookies 与扩展。
+5. **网页登录态、证书、密码库与主机会话安全隔离**：
+   - 实例的登录态、Cookies 与证书选择记录属于该实例，不与用户日常浏览器或其他实例共享；
+   - 主机的浏览器实例目录、密码库目录不允许被智能体的本机 shell 或文件工具读取；
+   - 主机摄像头只对用户预先明确授权过的网站开放。
+6. **模型只拿到网页操作工具**：模型通过一组独立的浏览器工具使用浏览器，**从不直接拿到底层调试连接地址**，也没有任何关闭沙箱、改调试监听地址、改用户数据目录、改可执行文件路径或代理设置的参数。浏览器进程由宿主统一启动，模型改不了启动方式。
+7. **网页地址安全白名单**：只能打开常规网页地址与空白页；不能打开本地文件、浏览器内部页面、脚本片段或内联数据页面，防止模型借浏览器读本机文件或改浏览器内部设置。
+8. **远端对端会话永远拿不到主机浏览器**：连接到本机的远端对端会话，无论其工具策略如何配置，都不挂载浏览器工具，因为主机浏览器连着主人的 U盾与私人登录态。
 
-每个实例在宿主内存保存：
+---
 
-- `instance_id`（`bi_...`）、`profile_dir`、子进程句柄与 CDP 连接句柄、`created_by_scope`（创建它的会话作用域标识）、`allowed_scopes: BTreeSet<String>`（允许访问此实例的会话 scope id 集合）、`headless: bool`、`window_mode: "attached" | "embedded"`。
-- `tabs: Vec<TabInfo>`（顺序即标签栏顺序）：`{tab_id: targetId, index: 1..N, title, url, active: bool}`。
-- `input_state: "locked" | "unlocked"`（画面输入锁状态，**默认 `"locked"` 锁定**；`locked` 下模型可正常调工具、用户键鼠不转发，`unlocked` 下用户可操作、模型该实例所有工具调用立即报错）。切换只能由用户在界面点击触发（解锁点遮罩、锁定交还点按钮），**没有任何模型工具能改它**。
-- 会话作用域对每个实例记住 `last_tab_id`（模型省略 `tab_id` 参数时优先用 `last_tab_id`，若该 tab 已关闭再退回当前 `active` tab；每次工具成功返回里都回显实际使用的 `instance_id` 和 `tab_id`）。
+## 三、核心概念
 
-Tab 生命周期规则：
-- `browser_open_tab` 用 `Target.createTarget` 开新标签并 `Target.activateTarget`（若 `active=true` 默认 true），更新 `last_tab_id`。
-- `browser_switch_tab` 调 `Target.activateTarget` 更新该实例当前 active tab。
-- `browser_close_tab` 调 `Target.closeTarget`；若关掉的是该实例最后一个标签页，宿主自动补开一个 `about:blank` 标签，防止窗口直接消失（想彻底关窗用 `browser_close`）。
-- 监听 CDP `Target.targetCreated` / `Target.targetDestroyed` / 页面导航事件同步标签标题与 URL，模型和用户手动点 Chrome 原生标签栏时，`browser_tabs` 读到的都是最新真实状态。
+- **浏览器实例**：一个独立运行的浏览器进程加一个独立的用户数据目录。实例是隔离与权限的最小单位：Cookies、登录态、缓存、证书选择记录与下载互相不混。
+- **标签页**：实例内的一个网页标签。同一实例内的多个标签共享该实例的登录态（等同普通浏览器一个窗口开三个标签）。每个标签有给人看的序号与稳定的标签标识。
+- **内嵌显示**：默认形态。浏览器标签栏、地址导航栏与网页画面直接显示在 Iris 主窗口里，用户不需要切换到另一个窗口。
+- **独立窗口显示**：可选形态。把该实例的原生浏览器窗口摆在 Iris 旁边并排看，适合多屏对照或需要原生窗口工具栏的场景。
+- **人机接管锁定状态**：每个实例在「锁定」与「已解锁」两个状态间切换。锁定时网页画面只显示、不响应鼠标键盘，模型可以正常工作；用户解锁后接管键盘鼠标，此时模型的全部浏览器工具调用立即收到「目前用户正在操作，请稍等」的反馈。切换只由用户在界面上点击完成，模型没有任何工具能改它。
+- **密码库**：用户为特定网站保存的登录账号与密码，由宿主加密或私有存储；自动填充由宿主完成，密码明文既不返回给模型也不写进日志。
+- **原生交接**：需要本人处理的环节（证书选择、U盾 PIN、刷脸、滑块验证、授权确认、文件选择等）由模型主动请用户接手，或由用户自己点击解锁接手；这些环节必须弹出真实的浏览器原生窗口。
+- **受管理的保存空间**：浏览器保存的图片、网页元素截图与文件统一落到一个受管理的保存空间，分为「本机工作目录」与「指定沙箱工作区」两类可见范围，由统一的权限开关控制。
 
-## 4. 会话绑定、作用域与权限隔离
+---
 
-1. **MCP 鉴权复用会话 `ScopeRegistry` 的同一个 `scope_token`**：
-   - `/api/browser/mcp` 挂在本地回环监听器上（仅回环），校验 `Authorization: Bearer <scope_token>` 或 MCP HTTP 头携带的凭据，在 `ScopeRegistry` 里查该 token。
-   - **只有 `kind = LocalConversation(...)` 的本机会话作用域可以调用浏览器 MCP**；查到的是 `PeerSession`（远端对端会话）或无效/已失效 token 一律拒绝（HTTP `401` 或 `403`，对端会话**永不**把 `/api/browser/mcp` 加进它的 `iris.mcp`，即使对端 `tool_policy` 写成 allow 也不给，因为主机浏览器连着主人的 U盾与私人登录态）。
-   - 本机会话可访问的实例集合：默认为该会话自己 `browser_open` 创建的实例；另外包括被用户显式共享给该会话的实例（共享操作必须走**本机回环界面 API 确认**，不提供 MCP 工具让模型把别人的浏览器拉进自己会话）。
-2. **子代理与 `delegate`**：
-   - 本地 `delegate` 子代理按既定规则复用父会话的 MCP 配置（`ScopeRegistry` 里 `inheritable=true` 包括这个 `browser` MCP 条目），因此子代理用**同一个会话 scope token**访问 `/api/browser/mcp`，自然看到并操作父会话授权的那组实例；若子代理新开实例，`created_by_scope` 记父会话，`allowed_scopes` 含父会话作用域，回到主对话也能接着用。
-   - 不同顶级会话之间互相隔离：会话 B 调 `browser_list` 看不到会话 A 的实例；B 即使猜到或从别处看到 A 的 `instance_id` 传给 `browser_goto`，宿主查 `allowed_scopes` 不含 B 立即返回权限错误（403/工具错误），不执行。
-3. **`iris.mcp` 下发规则**：
-   - 本机会话在组装 A2A 请求的 `iris.mcp` 数组时：主作用域 `/api/mcp` 条目照旧；若当前策略集里**至少有一个 `browser_*` 工具不是 `off`**，则额外追加一项：`McpConfig { name: "browser", url: "http://127.0.0.1:<本地回环端口>/api/browser/mcp", authorization: Some("Bearer <本会话 scope_token>"), ... }`。
-   - 会话内所有 `browser_*` 都配成 `off` 时不追加该条目（模型看不到任何浏览器工具）；部分工具为 `off` 时浏览器 MCP 在 `tools/list` 与 `call_tool` 双侧按该会话当前策略过滤（与主聚合 MCP 同一规则）。
-   - `iris.mcp` 多个条目合并时 `browser_*` 与其他工具不重名；若用户卡片自带 `mcp` 里手工加了重名 `browser_*` 工具，按 infer 既有 `DuplicateTool` 规则报错，不静默覆盖。
+## 四、功能需求与行为规则
 
-## 5. 浏览器 MCP 工具契约（恰好 17 个）
+### 4.1 实例与标签页管理
 
-所有工具都在 `/api/browser/mcp` 提供，返回 MCP 文本/JSON 内容；除特别标注外参数结构 `#[serde(deny_unknown_fields)]`。所有带 `instance_id` 的工具都先校验它在当前会话作用域可见集合内。
+1. **实例独立运行**：每个实例有自己的进程与用户数据目录；Cookies、登录态、证书选择记录与下载互不混淆。一个实例登录过的网站，另一个实例读不到；关闭实例不删除其用户数据目录，下次复用同一实例仍保留登录态（清除浏览数据由用户在界面上显式操作）。
+2. **默认归属当前会话**：会话新建的实例默认归该会话；模型列实例时只看到本会话可见的实例。
+3. **跨会话复用必须显式授权**：用户可以在界面上把某个实例共享给另一个本机会话，被共享的会话才能看到并操作它。不提供让模型把别的会话的浏览器拉进自己会话的工具。
+4. **猜标识也拿不到权限**：会话即使知道另一个会话的实例标识，调用操作工具也立即收到权限错误且不执行任何动作。
+5. **子代理继承父会话范围**：本机会话派生的子代理子会话复用父会话的浏览器访问授权，能接着操作父会话授权的那组实例；子代理新建的实例归父会话，回到主对话还能继续用。
+6. **标签页归实例所有**：可在实例内新建、切换、关闭标签。关闭最后一个标签不会让浏览器窗口消失，而是自动留一个空白页；要彻底关闭实例用关闭实例的工具。
+7. **状态同步**：无论模型操作还是用户在原生浏览器里手动点标签或导航，模型读到的标签列表、标题与网址都是最新真实状态。
+8. **关闭与回收行为**：关闭实例会终止其进程、断开控制连接并移除会话授权，但保留用户数据目录；宿主退出或会话结束时按配置回收实例，不得残留仍在监听的调试端口。
 
-**锁定/解锁总开关（最高优先级，先于策略与其他参数检查之后执行）**：只要当前会话作用域可见的实例中存在任意一个处于 `unlocked`（用户已解锁操作）状态的实例，该会话作用域发起的**全部 18 个 `browser_*` MCP 工具调用一律立即失败返回**（不挂起、不执行任何 CDP 命令，连 `browser_list`、`browser_open` 新建实例也拒绝，避免用户正在输 PIN 时模型弹新窗抢焦点），返回工具错误结果（`is_error: true`），文本固定为 **`目前用户正在操作，请稍等`**。用户点击界面「重新锁定并交还模型」使所有实例回到 `locked` 后，工具立即全部恢复。
+### 4.2 模型可用的浏览器工具能力
 
-| 工具 | 参数（`*` 必填） | 返回与行为契约 |
-| --- | --- | --- |
-| `browser_open` | `url?`（默认 `about:blank`）、`headless?`（默认 false）、`instance_id?`（传则复用本 scope 已有实例并确保其运行）、`display?`（`embedded` **默认，渲染进 Iris 同一窗口** / `attached` 独立窗口） | 新建或复用实例并返回 `{instance_id, window_mode, headless, tabs:[{tab_id,index,title,url,active}]}`；新实例自动授权给当前会话 |
-| `browser_list` | 无 | 返回 `{instances:[{instance_id, window_mode, headless, running, input_state: "locked"\|"unlocked", active_tab_id, tab_count, created_by_this_session: bool}]}`（只列本 scope 可见实例） |
-| `browser_close` | `instance_id*` | 关闭该实例 Chrome 进程、释放 CDP 连接、移除 scope 授权；不删 profile 目录（保留 Cookie 供下次复用；物理清理目录由界面显式「清除浏览数据」按钮走回环 API） |
-| `browser_focus` | `instance_id*` | 在 `embedded` 模式下把 Iris 内的内嵌浏览器面板展开显示到前台并切到该实例（同时激活对应标签页）；在 `attached` 模式下把独立原生 Chrome 窗口恢复并置前。headless 实例需切有界面模式时按 6.3 处理 |
-| `browser_tabs` | `instance_id*` | 返回 `{instance_id, tabs:[{tab_id,index,title,url,active}]}` |
-| `browser_open_tab` | `instance_id*`, `url?`（默认 `about:blank`）, `active?`（默认 true） | 新建标签返回 `{tab_id,index,title,url,active}`；`active=true` 时同步切为当前标签 |
-| `browser_switch_tab` | `instance_id*`, `tab_id*` | `Target.activateTarget` 切到指定标签并更新 `last_tab_id`，返回该标签摘要 |
-| `browser_close_tab` | `instance_id*`, `tab_id*` | 关闭指定标签；最后一个标签关闭后自动补 `about:blank`；返回最新标签列表 |
-| `browser_goto` | `instance_id*`, `url*`, `tab_id?` | 校验 URL 为 `http`/`https`/`about:blank` 后导航并等加载事件（默认最多等 30 秒返回当前状态，超时不算进程崩溃），返回 `{tab_id, url, title}` |
-| `browser_read` | `instance_id*`, `tab_id?`, `max_chars?`（默认 12000） | 返回 `{url, title, text, elements:[{ref, tag, text, role?, input_type?}]}`；`ref` 为本次读取生成的临时元素句柄编号（形如 `e1`）；**所有 `input_type="password"` 的字段绝不返回 `value`**，普通输入框返回值也截断到 200 字 |
-| `browser_click` | `instance_id*`, `ref?`, `x?`, `y?`, `tab_id?` | `ref`（`browser_read` 给出的元素编号，解析到 CSS/节点）与 `(x,y)` 坐标**必须且只能给一种**（两者都缺或都给返回参数错误）；派发 CDP 鼠标点击事件；用户接管时直接报错 |
-| `browser_type` | `instance_id*`, `text*`, `tab_id?`, `ref?`, `clear?`（默认 false） | 可选先聚焦 `ref` 元素并按需清空，再用 CDP `Input.insertText` 输入文本（中文直接可用，无需容器装输入法）；目标为 password 字段时返回值只含 `{typed: true}` 不回显原文 |
-| `browser_press` | `instance_id*`, `keys*`, `tab_id?` | `keys` 为字符串数组（如 `["ENTER"]`、`["CTRL","A"]` 或单个组合），映射 CDP `Input.dispatchKeyEvent`；Enter 提交等 |
-| `browser_screenshot` | `instance_id*`, `tab_id?`, `full_page?`（默认 false）, `save_as?` | 调 CDP `Page.captureScreenshot` 返回图像内容块 + 文本摘要（URL/title）；工具描述与文本里注明「截图只含网页区，原生证书/PIN 弹窗不在图中」 |（传 `save_as` 时额外写入文件：`local/<路径>` 存本机工作目录，`sandbox/<沙箱名>/<路径>` 存指定沙箱 `/workspace`）
-| `browser_save` | `instance_id*`, `selector*`, `save_as*`, `tab_id?` | 按 CSS 选择器定位元素并由宿主保存文件：`<img>` 优先取原图字节（页面内 fetch 失败/跨域无 CORS 时回退元素区域截图 PNG），非图片元素直接回退元素区域截图 PNG；`save_as` 使用统一拉平前缀 `local/<路径>`（本机工作目录根）或 `sandbox/<沙箱名>/<路径>`（指定沙箱的默认工作目录，权限打开时可写宿主或任意沙箱），经 `core::SaveSpace`/`core::save_space::SaveSpace` 寻址规则写入（沙箱部分由 boxes 连接器流式写入目标），返回保存路径与大小；锁定态报 `目前用户正在操作，请稍等` |
-| `browser_handoff` | `instance_id*`, `reason*`, `message?` | `reason` 枚举：`pin` / `certificate` / `face` / `password` / `captcha` / `confirm` / `other`。**模型主动请用户帮忙的入口**：若目标实例当前为 `locked`，宿主把它切到 **`unlocked`（解锁态）**，必要时把 Chrome 原生弹窗/原生窗口浮到 Iris 上方（headless 实例按 6.3 先切 headed），并在面板顶部显示请求原因（`message`）与「请完成后点『重新锁定并交还模型』」提示；本工具**立即返回不挂起**：`{"status":"unlocked_for_user","message":"浏览器已解锁交给用户操作。用户锁定交还前，你的浏览器工具调用会返回稍等。请结束本轮浏览器操作并等待用户交还。"}`。若调用时实例已处于 `unlocked`，按 6.4 统一规则立即报错「目前用户正在操作，请稍等」。 |
-| `browser_fill_password` | `instance_id*`, `tab_id?`, `ref?`, `origin?`（默认当前 tab origin） | 宿主按当前页面 origin 在密码库精确匹配密码条目（多条匹配弹回环选择框让用户选；origin 不匹配绝不填），由宿主直接经 CDP 注入输入框，**返回与日志绝不包含明文**；策略默认 `ask`（见第 8 节说明） |
-| `browser_cdp` | `instance_id*`, `method*`, `params?`, `tab_id?` | 受限 CDP 直通（满足高级调试/特殊控件需求）：**默认策略在所有预设中为 `off`**（需用户在工具弹窗手动开启）。即使开启，宿主也维护方法黑名单：`Runtime.evaluate`、`Runtime.callFunctionOn`、`Runtime.getProperties`（防读页面密码框值/执行任意脚本）、`Browser.close`（防绕过关闭语义）默认一律拒绝执行并提示用专门工具；其他 CDP 方法透传给 `chromiumoxide` 底层 `execute` 并回传 JSON 结果 |
+模型通过一个独立的浏览器工具服务端点获得下列能力（端点细节见契约文件）。工具名是模型可见的能力名，保持不变。
 
-### 5.0 统一文件保存目录空间命名法（`local/` 与 `sandbox/`）
+**实例管理**
 
-宿主与沙箱共用一个拉平的逻辑目录空间，浏览器保存、A2A 产物保存与文件写入工具共用同一套解析规则（`core::save_space`）：
+- `browser_open`：新建或复用浏览器实例，指定初始网址、是否有界面、以及内嵌显示还是独立窗口显示。
+- `browser_list`：列出本会话能用的浏览器实例及其显示形态、是否有界面、是否在运行与当前锁定状态。
+- `browser_close`：关闭指定实例并释放授权。
+- `browser_focus`：把某个实例的内嵌面板展开到前台，或把独立窗口恢复并置前。
 
-- `local/<相对路径>`：宿主本机工作目录（`workspace_root`，与 `local_fs_*` 同一根）下的 `<相对路径>`。
-- `sandbox/<沙箱名>/<相对路径>`：指定名称沙箱容器 `/workspace/<相对路径>`。`<沙箱名>` 即 boxes 租户名（校验规则同 `validate_tenant`），宿主侧对应 `<data_dir>/boxes/workspaces/<沙箱名>/<相对路径>`（bind 挂载，宿主写入容器立即可见，**沙箱断网 `network_mode=none` 也不受影响**）。
-- **权限控制**：空间对象带 `allow_local` / `allow_sandbox` 权限开关，权限关闭时对应前缀一律拒绝；权限打开时可同时写入宿主与任意沙箱。各工具仍先过自身策略（`off`/`ask`/`allow`）门控。
-- **路径安全**：落盘统一走 `core::dir_ops`（基于 `cap-std` 的跨平台目录能力句柄），拒绝 `..`、绝对路径越界与符号链接逃逸；A2A 产物文件名只取纯文件名部分（剥掉远端给的 `../` 目录段）。
-- **覆盖工具**：
-  - `browser_save`（`save_as` 必填）与 `browser_screenshot`（`save_as?` 可选）：写 PNG/原图字节。
-  - A2A 调用工具（`a2a_*`）与 `delegate`（`save_dir?` 可选）：把返回的文件产物（`Raw` 直接写，`Url` 仅下载 http/https 后写，上限 50MB）保存到 `save_dir` 指定目录，返回 JSON 的 `files[].saved_path` 给出逻辑保存路径；远端对端主体（`peer:`）默认禁止借产物保存写 `local/` 宿主目录。
-  - `local_fs_write`：`path` 带 `local/` 或 `sandbox/` 显式前缀时按本命名法写入任意沙箱或宿主（沿用 `local_fs_write` 自身策略门控）；不带前缀保持原有本机相对路径行为。
+**标签页管理**
 
-### 5.1 默认策略值（加入本地 `policy.sets` 与预设）
+- `browser_tabs`：读实例的全部标签页及其当前页标题、网址与激活状态。
+- `browser_open_tab`：在实例里开新标签页，可指定网址与是否立即切换过去。
+- `browser_switch_tab`：切换到指定标签页。
+- `browser_close_tab`：关闭指定标签页。
 
-- 分组名：`"browser"`（在工具目录里大标题「浏览器」）。
-- `standard`：`browser_fill_password` 为 **`ask`**，`browser_cdp` 为 **`off`**，其余 16 个 `browser_*` 为 **`allow`**（含 `browser_save`）。
-- `strict`：`browser_fill_password` 为 `ask`，`browser_cdp` 为 `off`，`browser_click`/`browser_type`/`browser_press`/`browser_goto` 为 `ask`，其余 `allow`。
-- `relaxed`：与 `standard` 相同。
-- `open`：`browser_cdp` 仍默认 `off`（防绕过密码读取保护；用户显式改可开），其余 `allow`（含 `browser_fill_password`）。
-- `config.json` 版本升级沿用 `upgrade_builtin_entries` 补齐这些新键，不覆盖用户已改的键。
-- 以上三态同时作用于 `tools/list` 与直接 `call_tool`（被 `off` 的工具即使被模型构造名字调用也返回「工具已关闭」）。
+**页面导航**
 
-## 6. 显示形态、多开布局与人机状态机
+- `browser_goto`：让指定标签页打开一个常规网页地址并等待加载，返回最终网址与标题。
 
-### 6.1 `embedded`（默认：浏览器界面直接渲染在 Iris 同一个窗口里）
+**读取页面**
 
-- **画在同一个窗口内**：直接在 Iris 主窗口（`main`）的 React 页面里渲染浏览器视图（作为会话页右侧分栏，或切换顶部「对话 / 浏览器」视图，二者都在同一个 Tauri `main` 窗口内，不另开窗口）。视图组成：
-  - **标签栏**：Tab 1、Tab 2、Tab 3…（对应 `browser_tabs` 的 `index` 与 `tab_id`），支持点击切换、点 `+` 新标签、点 `×` 关标签；多开实例时顶部还有实例切换下拉（显示每个实例名与归属会话）。
-  - **地址与导航栏**：Iris 自己画的前进、后退、刷新、地址输入框（走 `browser_goto` / CDP 导航），以及「弹出独立窗口」（切 `attached`）、「手动接管/交还」按钮。
-  - **网页画面**：宿主对当前实例的活动 Tab 开启 CDP `Page.startScreencast`（JPEG quality 约 70，最大宽 1280），经宿主回环 WebSocket `/api/browser/stream`（带一次性 ticket）推给前端 `<canvas>` 绘制（前端用 `createImageBitmap` 解码减少主线程卡顿，并回 `screencastFrameAck` 防帧积压）。用户在画面上点击、滚轮、敲键由前端发到宿主 `/api/browser/input`，宿主转成 CDP `Input.dispatchMouseEvent` / `Input.dispatchKeyEvent`；中文输入用面板隐藏输入框捕获 IME 合成，合成结束后一次性 `Input.insertText` 提交。
-- **底层 Chrome 窗口如何放置（保证有画面又不露第二个窗口）**：
-  - 默认 `embedded` 实例仍是有界面的 Chrome（headed，保证证书/PIN/摄像头完整原生支持），它的 Chrome 窗口由宿主用 `Browser.setWindowBounds` 摆到与 Iris 主窗口重合或背后的位置、保持在普通映射（**绝不最小化**），并靠 3.1 的防遮挡节流参数持续渲染画面，用户平时只看到 Iris 这一个窗口。
-  - 鼠标键盘焦点：平时焦点留在 Iris 的内嵌画面上，通过 CDP 输入转发给网页；切标签时调 `Target.activateTarget` 激活标签渲染，不强行把 Chrome 窗口抢到最前。
-  - 多实例多开：多个实例各自是独立 Chrome 进程（都退在 Iris 后面或错开放在屏幕角落保持非最小化），内嵌面板同一时间聚焦展示其中一个实例，下拉即可切换另一个实例，互不串画面。
-- **原生弹窗浮出**：当模型调 `browser_handoff(reason="pin"|"certificate"|...)` 把实例切到 `unlocked`，或用户在解锁态需要处理系统级弹窗时，宿主把该实例的 Chrome 窗口临时提到 Iris 上方（确保原生证书/PIN 弹窗显示在最上层）。Iris 面板顶部始终固定显示「**重新锁定并交还模型**」按钮（原生窗口未完全遮住 Iris 顶部，用户可一键点回；若被遮挡，点击 Iris 任务栏图标唤回 Iris 即可见该按钮）。用户操作完成后点该按钮：实例回到 `locked`、Chrome 窗口本体降回 Iris 下层，模型工具恢复可用。
-- 内嵌面板输入默认全部不穿透（见 6.4 锁定/解锁状态机）。
+- `browser_read`：读当前页面的文字内容与可操作元素列表（可交互元素的临时编号、标签名、文字与角色），供后续点击或输入引用。
 
-### 6.2 `attached`（可选切换：Iris 旁边的独立原生 Chrome 窗口）
+**点击、输入与按键**
 
-- 用户在内嵌面板点「弹出为独立窗口」（或 `browser_open(display="attached")` / `browser_open` 后调界面切换）时，该实例的 Chrome 窗口移到 Iris 主窗口右侧并用 CDP `Browser.setWindowBounds` 摆正（之后用户手动拖动位置，宿主不再硬拽回）。
-- `attached` 下原生 Chrome 窗口有自己的标签栏和工具栏，用户可以直接用原生窗口看和操作；`browser_*` MCP 工具照常通过 CDP 控制它，内嵌面板与 `attached` 模式可随时来回切换（切换只是改 Chrome 窗口摆放位置与是否推送内嵌画面，不重启浏览器、不丢标签和登录态）。
+- `browser_click`：按页面元素编号或像素坐标点击，二者必须且只能给一种。
+- `browser_type`：向页面输入文本（可先聚焦某元素并按需清空），中文直接可用。
+- `browser_press`：发送按键或组合键（如回车、全选）。
 
-### 6.3 `headless` 实例转窗口规则
+**截图与保存**
 
-- `browser_open(headless=true)` 只创建无界面 Chrome 进程，无原生窗口可弹。当需要让用户接管（模型调 `browser_handoff` 或用户在界面点「解锁画面操作」）时：
-  - 宿主自动平滑切换：先记下当前各 tab URL 列表 → 关闭 headless 子进程 → **用同一个 `--user-data-dir` 目录**以 `headless=false` 重新拉起该实例进程（同一 `instance_id` 不变，Cookie/登录态保留；旧 `tab_id` 失效，按 URL 重开 tab 生成新 `tab_id`）→ 进入 `unlocked` 状态并让用户操作。
-  - 之所以串行先关再开：同一个 `--user-data-dir` 不能被两个 Chrome 进程同时打开（SingletonLock 冲突），契约严禁双开同一 profile 目录。
+- `browser_screenshot`：截取网页画面（可整页或可视区），返回图像与摘要，可选同时保存到受管理的保存空间。
+- `browser_save`：按页面选择器定位某个元素，把它（图片优先取原图，否则取元素区域截图）保存到受管理的保存空间。
 
-### 6.4 锁定与解锁状态机（用户指定的交互，精确规则）
+**人机交接**
 
-每个浏览器实例只有两种画面输入状态：`locked`（锁定，**初始默认**）与 `unlocked`（已解锁，用户操作中）。状态只存于宿主内存并由用户界面操作改变（`POST /api/browser/instances/{instance_id}/control`，body 为 `{"action":"unlock"}` 或 `{"action":"lock"}`）；**模型没有任何加锁/解锁工具**。
+- `browser_handoff`：模型主动请用户接手，说明原因（PIN、证书、刷脸、密码、验证码、授权确认或其他）与给用户看的一句话提示；宿主把该实例切为已解锁并让真实原生窗口浮出，工具立即返回不挂起。
 
-1. **`locked`（锁定态，默认；模型可用）**：
-   - 画面**只显示，不响应鼠标键盘**：前端不往 `/api/browser/input` 发画面鼠标键盘事件（即使误发了，宿主 `/api/browser/input` 也会二次检查 `input_state == "unlocked"` 才转发给 Chrome，双保险）。
-   - **常显透光磨砂锁定遮罩**：锁定态画面上方常显一层半透明磨砂遮罩（`bg-background/35 backdrop-blur-md`，透出模糊网页轮廓但文字清晰可读），居中蓝色锁图标与提示文案「当前窗口已锁定 · 点击解锁」，右上角另有「已锁定」小角标。
-   - **点击解锁**：用户点击遮罩（或直接点击锁定画面任意位置）时，**这次点击只执行解锁，绝不穿透转发给网页**（避免误点网页按钮）。解锁后切换到 `unlocked`，遮罩消失，从下一次鼠标/键盘事件开始正常转发到该浏览器实例。
-2. **`unlocked`（解锁态，用户操作中；模型调用全部快速失败）**：
-   - 用户可以在内嵌画面里直接用鼠标点击/滚轮、键盘输入（含中文 IME），也可以操作浮到前台的 Chrome 原生弹窗。
-   - **模型所有调用一律快速失败（精确原文）**：在该会话作用域有实例处于 `unlocked` 期间，该作用域发来的**全部 18 个 `browser_*` 工具调用**（含 `browser_list`、`browser_open` 和 `browser_handoff`）都在入口检查后立刻返回 MCP 工具错误结果（`is_error: true`），错误文本固定为：**`目前用户正在操作，请稍等`**，**绝不挂起等待、绝不执行任何 CDP 命令**。模型收到这个错误应当停手结束本轮浏览器操作，等用户交还后再继续。
-   - 同时该实例顶栏持续显示高亮按钮：**「重新锁定并交还模型」**（旁边可附智能体请求原因或「用户操作中」状态灯）。
-3. **重新锁定交还**：用户点下「重新锁定并交还模型」按钮（`.btn-glow` 柔和蓝色重点光按钮，解锁态顶部同时显示柔和蓝色提示条） → 调 `{"action":"lock"}` → 实例回到 `locked`（停止画面键鼠转发、恢复常显透光磨砂锁定遮罩），不再持有任何挂起锁；从这一刻起模型再次调用 `browser_*` 工具立即正常执行（无需唤醒任何阻塞任务）。
-4. **清理与异常**：关闭实例、会话 reset 或宿主退出时自动销毁对应状态与未完结调用；模型工具永远无法通过参数把 `unlocked` 改回 `locked`。
+**密码填充**
 
-## 7. 证书、密码、刷脸三类流程（人在回路标准流程）
+- `browser_fill_password`：由宿主按当前页面来源匹配密码库条目并自动填入，模型永远看不到密码明文，也接触不到密码库条目标识。
 
-| 步骤 | 谁来做 | 工具/通道与规则 |
-| --- | --- | --- |
-| 打开站点、导航、读页面文字与按钮 | 智能体 | `browser_goto`、`browser_read`、`browser_click`（DOM/ref 优先，像素坐标用于自绘控件） |
-| 填账号名 | 智能体 | `browser_type` |
-| **U盾证书被浏览器识别** | 主机 Chrome + 宿主 `pcscd` | 浏览器在主机原生运行，直接读系统 PC/SC 读卡器与 PKCS#11 模块；无需任何 USB 映射工具 |
-| **网页弹「选择证书」原生框** | **用户（或智能体提示后用户选）** | 智能体调 `browser_handoff(reason="certificate", message="请选择本次登录的证书并确认")` → 实例切到 `unlocked` 并浮出原生窗口，用户点选后点「重新锁定并交还模型」继续 |
-| **输 U盾 PIN** | **必须用户本人** | 在原生 Chrome / PKCS#11 弹出的 PIN 框里敲（不在网页密码框里输）；模型与 CDP 看不到该弹窗内容，绝不用 `browser_type` 往网页框里打 U盾 PIN；统一通过 `browser_handoff(reason="pin")` 解锁交接，输完点锁定按钮交还 |
-| **网页登录密码** | 默认用户本人；可选保险柜代填 | 默认调 `browser_handoff(reason="password")`（或用户直接点锁定画面解锁）让用户在 Chrome 页面里敲，完成后点「重新锁定并交还模型」；若用户预先存了密码并同意自动填，可在 `locked` 态调 `browser_fill_password`（默认 `ask` 审批）由宿主注入 |
-| **刷脸核验（手机扫码）** | **用户手机** | 智能体用 CDP 把二维码滚到屏幕中央/放大，调 `browser_handoff(reason="face", message="请用手机扫码完成刷脸")`；也可让模型先开二维码页并用 `browser_read` 监控页面是否提示过期，过期点「刷新二维码」后提示用户 |
-| **刷脸核验（电脑摄像头）** | **用户本人** | 浏览器在主机可直接用摄像头：仅对用户/主人预先在 `browser.camera_allowed_origins` 里配置的精确 origin 开放 `getUserMedia`（宿主启动时用 `--use-fake-ui-for-media-stream` **绝不加**，改为提示用户在 Chrome 原生权限气泡点允许，或用本机用户级策略配置）；随后 `browser_handoff(reason="face")` 让用户面对摄像头核验 |
-| 滑块/图形验证码 | **必须用户** | 自动化检测到连续失败或验证控件即 `browser_handoff(reason="captcha")`，不尝试用模型硬破解验证码 |
-| 授权确认、提交、下载回单 | 智能体做普通步骤，敏感授权交人 | 普通表单智能体继续；涉及资金/法律授权确认弹窗默认 `browser_handoff(reason="confirm")`；下载目录设到 `<instance profile>/downloads`（位于 `browser-profiles` 内，受 Landlock 保护，用户可在界面导出到 workspace） |
+**底层协议调用**
 
-## 8. 宿主回环管理与显示 API（非模型工具）
+- `browser_cdp`：受限的浏览器调试协议（CDP）直通能力，供高级调试与特殊控件使用；默认为关闭，用户手动开启后仍会被宿主拦截会读取页面密码值或绕过关闭语义的方法。
 
-挂在本地回环监听器，全部遵守 `/api` 的 Host 白名单与非 GET `Content-Type: application/json` + Origin/`Sec-Fetch-Site` CSRF 规则：
+**默认策略原则**：
 
-| 方法 | 路径 | 说明 |
-| --- | --- | --- |
-| ANY | `/api/browser/mcp` | 浏览器 MCP（rmcp Streamable HTTP），校验会话 `scope_token` 且 `kind=LocalConversation` |
-| GET | `/api/browser/instances` | 界面查询全部浏览器实例（含当前会话可见标记、各 tab 摘要、控制权归属） |
-| POST | `/api/browser/open` | 界面手动为某会话开实例（body `{conversation_id, url?}`） |
-| GET | `/api/browser/instances/{instance_id}` | 查询单实例详情（含最新 `tabs`、`input_state`、`window_mode`、`headless`），供界面轮询或操作后刷新 |
-| POST | `/api/browser/instances/{instance_id}/tabs` | 界面新建标签（body `{url?}`），返回最新实例详情 |
-| POST | `/api/browser/instances/{instance_id}/tabs/{tab_id}/activate` | 界面切换标签（内部用 `Target.activateTarget`），返回最新实例详情 |
-| DELETE | `/api/browser/instances/{instance_id}/tabs/{tab_id}` | 界面关闭标签（最后一个自动补空白页），返回最新实例详情 |
-| POST | `/api/browser/instances/{instance_id}/navigate` | 界面导航（body `{tab_id?, url}`，URL 白名单同 `browser_goto`），返回最新实例详情 |
-| POST | `/api/browser/ticket` | body `{instance_id}`，返回 `{ticket, view_token, expires_in_secs}`（短时效一次性 ticket，用于内嵌画面 WebSocket 连接鉴权与 `view_token` 输入鉴权） |
-| POST | `/api/browser/instances/{instance_id}/focus` | 界面按钮聚焦原生 Chrome 窗口 |
-| POST | `/api/browser/instances/{instance_id}/control` | body `{"action":"unlock"}` 或 `{"action":"lock"}`（**仅本机用户界面可调**，不是 MCP 工具）：`unlock` 将实例切到 `unlocked`；`lock` 切回 `locked` 交还模型控制权。后端严格校验调用来自本机 UI（与 CSRF/会话凭据规则一致） |
-| POST | `/api/browser/instances/{instance_id}/share` | body `{"conversation_id":"..."}`：用户显式把该实例共享给另一个本地会话（加进对方 scope 可见集合）；仅回环人工操作 |
-| GET | `/api/browser/stream`（WebSocket） | 内嵌面板订阅指定实例当前 tab 的 screencast 帧（连接参数带一次性短时效 ticket，由界面先调 `POST /api/browser/ticket` 获取，防其他网页乱连 WS） |
-| POST | `/api/browser/input` | 内嵌面板输入事件转发（body `{instance_id, tab_id?, kind: "mouse"\|"key"\|"text", ...}`；带 `view_token` 鉴权）：**服务端强制检查该实例当前 `input_state == "unlocked"` 才转发**，`locked` 下一律丢弃返回 `409`（防前端绕过错发） |
-| `GET /api/browser/secrets`、`POST /api/browser/secrets`、`DELETE /api/browser/secrets/{id}` | 管理宿主密码库（`GET` 只返回 `{id, label, origin, username}` 不返回密码；`POST` body `{label, origin, username, password}`；`DELETE` 按 id 删；这些接口不在 MCP 工具里出现） |
+- 常规的打开、读取、导航、点击、输入、按键、截图、标签管理与交接，在标准策略下默认开放；严格策略下把导航与点击/输入/按键改为需要人工审批。
+- 密码自动填充默认需要人工审批；仅在用户主动选择的「开放」预设下默认允许，且仍可单独改回需审批。
+- 底层协议直通在所有预设下默认关闭，只能由用户在工具策略里显式打开。
+- 模型的工具参数里**永远没有**任何安全绕过类开关（不带关闭沙箱、改监听地址、改用户数据目录、改可执行文件、改代理或注入任意启动参数的字段）；传入未声明的额外参数直接报参数错误。
 
-- 密码库存储：`<数据目录>/browser/secrets.json`（0600，临时文件原子 rename；条目含 `id`、`label`、`origin`、`username` 与明文 `password`，仅宿主进程读写；基线契约是 0600 + Landlock 禁读，不依赖桌面 keyring 在线）。`browser_fill_password` 工具的参数为 `instance_id*`、`tab_id?`、`ref?`、`origin?`（缺省取当前 tab URL 的 origin），**不让模型接触 `secret_id` 或密码明文**：宿主只用密码库中 `origin` 与目标 origin **完全相等**的条目（防把 A 站密码填进钓鱼 B 站），同 origin 只有一条则直接注入，有多条则在宿主界面弹出选择框让用户选哪一条（选择框只显示 label/username，密码明文不回模型）。`GET /api/browser/secrets` 供界面展示可管理的条目列表，也只返回 `{id, label, origin, username}`。
+### 4.3 显示形态与人机接管
 
-## 9. 安全红线汇总
+1. **默认内嵌在主窗口显示**：
+   - 用户直接看到 Iris 主窗口内的浏览器面板，包含标签栏（切换、新建、关闭标签）、地址与导航栏（前进、后退、刷新、地址输入、切到独立窗口、手动接管与交还）与实时网页画面。
+   - 多实例时在面板内切换实例，互不串画面。
+   - 浏览器引擎本身是主机原生浏览器，仅其画面被实时送到主窗口内绘制；原生窗口本体被宿主摆在 Iris 后面保持渲染，不占用屏幕、不打断用户。
+2. **每个会话窗口都有自己的内嵌浏览器**：主窗口与各会话副窗口都可以展开自己的内嵌浏览器面板并直接操作；各窗口默认绑定各自的浏览器实例、互不抢用，副窗口日夜模式实时跟随主窗口。模型调用浏览器打开工具且没有可用实例时自动新建实例，并在对应窗口自动展开浏览器面板。
+3. **可切换为独立原生窗口**：用户可随时把某实例切到独立窗口显示，原生浏览器窗口摆到 Iris 旁边并有自己的标签栏与工具栏；也可随时切回内嵌显示。切换不重启浏览器、不丢标签与登录态；切过去之后用户手动摆放的窗口位置宿主不会强行拽回。
+4. **锁定与解锁状态机（核心体验）**：每个实例只有两个画面输入状态，状态由宿主保存并由用户界面操作改变，模型没有任何加锁/解锁工具。
+   - **锁定时（初始默认）**：网页画面只显示、不响应鼠标键盘；画面上常显明确的锁定遮罩与提示「当前窗口已锁定 · 点击解锁」。模型可以正常调用浏览器工具。
+   - **点击解锁**：用户点击遮罩（或锁定画面上任意位置）只执行解锁，这次点击**绝不穿透**给网页（避免误点网页按钮）；解锁后键鼠输入从下一次事件开始正常传给浏览器。
+   - **已解锁时**：用户可以直接用鼠标、滚轮与键盘（含中文输入法）操作网页，也可以操作浮到前台的浏览器原生弹窗。
+   - **已解锁时对模型的反馈**：只要本会话可见的任一实例处于已解锁状态，本会话发起的**全部**浏览器工具调用都在入口立即失败返回，错误文本固定为「目前用户正在操作，请稍等」，绝不挂起等待、绝不执行任何浏览器动作。模型收到该错误应停手结束本轮浏览器操作，等用户交还后再继续。
+   - **交还模型**：用户点击「重新锁定并交还模型」后，实例回到锁定状态，遮罩恢复，模型工具立即可用。
+   - **清理与异常**：关闭实例、会话重置或宿主退出时自动销毁对应状态；模型永远无法通过参数把已解锁改回锁定。
+5. **无界面实例转窗口的产品行为**：无界面实例没有原生窗口可弹。需要用户接手时，宿主自动把它平滑切换为有界面模式：用同一个用户数据目录重新拉起该实例进程，实例标识保持不变、Cookies 与登录态保留，旧标签失效并按原网址重新打开（标签标识会变），随后进入已解锁状态交给用户操作。切换必须串行进行（同一用户数据目录不允许被两个浏览器进程同时打开）。
+6. **原生弹窗铁律**：文件选择框、U盾证书选择框、PIN 输入框、权限弹窗、下载提示、页面确认框等浏览器原生弹窗**不能被网页截图伪造**，也不能靠内嵌画面假装显示。这些环节宿主把该实例的原生浏览器窗口浮到 Iris 上方，让用户在真实原生窗口里操作；操作完点「重新锁定并交还模型」回到原流程继续。工具描述与截图提示里要明确写「截图只含网页区，原生证书/PIN 弹窗不在图中」。
 
-1. **模型改不了 Chrome 启动参数**：`browser_open` schema 只有 `url`/`headless`/`instance_id`/`display`，没有 `args`/`flags`/`executable`/`proxy`/`user_data_dir`；可执行路径与固定 flags 全由 App 控制。
-2. **URL 白名单**：`browser_open`/`browser_goto`/`browser_open_tab` 只放行 `http:`、`https:`、`about:blank`（`chrome:`、`file:`、`javascript:`、`data:` 一律拒绝），防模型读本地文件或改浏览器内部设置。
-3. **本机 profile 与密码库防 `local_shell` 读取**：`<数据目录>/browser-profiles/`（含 Chrome Cookies、登录态）与 `<数据目录>/browser/`（密码库）加入 `local_shell` 的 Landlock 读白名单**之外**（与 `peer/`、`infer/` 一样不授读权限），`local_fs_*` 也限在 `workspace/` 内够不到它们。
-4. **跨作用域实例隔离**：MCP 每个工具调用都按 `scope_token` 查 `ScopeRegistry` 校验 `allowed_scopes`，禁止跨会话偷控他人浏览器；远端 `peer` 会话一律不挂 `/api/browser/mcp`。
-5. **密码不回显**：`browser_read` 过滤所有 password 字段值；`browser_type` 对 password 字段不回显；`browser_fill_password` 只注不返且校验当前页面 origin 与密码库记录 origin 一致（防把 A 站密码填进钓鱼 B 站）；`browser_cdp` 默认全预设 `off` 且黑名单 `Runtime.evaluate` 等读值命令。
-6. **U盾 PIN 不经过模型**：只走原生弹窗 + `browser_handoff` 人在回路。
-7. **输入锁定双保险与模型不可解锁**：`locked` 下前端不发画面输入事件，且 `/api/browser/input` 服务端仍强制丢弃并返回错误；`unlocked` 下 MCP 所有针对该实例的工具一律返回 `目前用户正在操作，请稍等`。解锁/锁定接口只在回环管理 API 提供，不注册为 MCP 工具。
+### 4.4 证书、密码、刷脸三类流程（人在回路标准流程）
 
-## 10. 复用评估（不造轮子核对）
+- **账号与普通表单**：模型负责导航、读页面、填账号名与普通字段、点按钮。
+- **U盾证书被浏览器识别**：浏览器在主机原生运行，直接读系统读卡器与证书模块，不需要任何 USB 映射工具。
+- **网页弹「选择证书」**：由模型发起交接（原因选证书，并给出给用户看的提示），实例解锁、原生窗口浮出，用户点选后点「重新锁定并交还模型」。
+- **输 U盾 PIN**：必须用户本人在浏览器原生 PIN 框里敲，不能在网页密码框里输；模型与调试协议看不到弹窗内容，模型绝不用输入工具往网页框里打 U盾 PIN；统一通过交接解锁。
+- **网页登录密码**：默认由用户本人输入（交接解锁后输入）；用户也可预先在密码库存好并同意自动填，此时模型可在锁定态请求密码填充，填充动作由宿主完成并经人工审批。
+- **刷脸核验（手机扫码）**：模型把二维码滚到屏幕中央或放大并发起交接，用户用手机扫码；也可让模型在页面上监控二维码是否过期并点刷新。
+- **刷脸核验（电脑摄像头）**：宿主**不**代替用户自动同意摄像头权限，只在用户预先授权过的网站开放摄像头；模型发起交接，用户面对摄像头完成核验。
+- **滑块与图形验证码**：必须由用户完成，模型不得硬破解；检测到验证控件或连续失败即发起交接。
+- **授权确认、提交与下载回单**：普通提交模型继续；涉及资金或法律授权的确认弹窗默认发起交接，由用户确认。
 
-- **CDP 客户端**：`chromiumoxide = "0.9"`（复用其 `Browser::connect`、`Page`、`Page::execute` 任意 CDP 命令、事件订阅；不开 `fetcher` 下载器特性）。
-- **MCP 服务端**：复用 `rmcp` 的 `#[tool_router]` / `#[tool_handler]`（与 `skill`、`boxes` 的 MCP 实现同一模式），工具定义直接产出 `rmcp::model::Tool`，经 `iris.mcp` 走 `core::McpServer` 客户端连接。
-- **窗口与内嵌 UI**：复用 Tauri `WebviewWindow`（仅用于可选独立面板窗口）和现有 React/shadcn 标签与按钮组件；不手写 X11 reparent、不引 CEF、不用 WebKitGTK 冒充 CDP 浏览器。
-- **宿主进程与文件**：用 `tokio::process::Command` 起子进程并监听 `wait` 退出、`reqwest`（回环禁重定向）读 `/json/version`、`core` 私有文件写入（0600/0700）存密码库。
+### 4.5 密码库、凭据与证书安全
 
-## 11. 当前实现基线、待实证项与验收
+1. **密码框内容不能被网页读取工具读出明文**：读页面内容时，密码类输入框绝不返回其值；普通输入框回显值也截断到合理长度。
+2. **输入密码不回显**：往密码框输入时，工具返回值只体现「已输入」，不回显原文。
+3. **密码库保存与保护**：密码条目只保存给指定网站来源的账号与密码；密码库文件仅当前用户可读写，仅宿主进程可访问；密码库管理界面只显示条目标签、来源与账号，从不显示密码。
+4. **自动填充不泄露给模型**：自动填充由宿主完成：按当前页面的网站来源精确匹配密码库条目（来源不完全一致绝不填，防止把 A 站密码填进钓鱼 B 站）；同来源有多条时在宿主界面弹出选择框让用户选，选择框只显示标签与账号；填充结果与日志都不含明文；模型永远接触不到密码库条目标识。
+5. **密码库与浏览器数据防读取**：浏览器实例的用户数据目录、下载目录与密码库目录不允许被智能体的本机 shell 或文件工具读取。
+6. **底层协议直通的保护**：底层协议调用默认关闭；即使打开，宿主也一律拒绝会读取页面输入值或执行任意脚本的调用，以及绕过正常关闭语义的调用，并提示改用专门工具。
+7. **U盾、证书与硬件密钥完全在主机原生层面工作**：模型只能请用户接手，碰不到证书私钥、PIN 或智能卡。
 
-**当前实现基线（写本 PRD 时）**：
-- 宿主只有单个 `main` Tauri 窗口（`WebviewUrl::External` 指向本地回环前端），无 `browser` 模块、无 `/api/browser/*`、无 `browser_*` 工具、无密码库、无 `chromiumoxide` 依赖。
-- 本机 PATH（Nix profile）已有 `chromium`（实测 `Chromium 159.0.8154.58`）。
+### 4.6 统一文件保存空间
 
-**待真机/实现时实证项（不提前当结论）**：
-1. Chromium 159 在主机直接运行时加载 PKCS#11 `.so` 的具体 NSS DB 路径（`modutil -dbdir sql:...` 生效位置），以及目标 U盾型号是否在 Linux Chrome 弹原生证书/PIN 框（若厂商网页依赖专属浏览器扩展/本地控件，扩展安装与 Native Messaging 配置需按该型号实测）。
-2. `chromiumoxide 0.9` 连 Chromium 159 的兼容性（Chromium 159 较新，若个别 CDP 域字段版本差异，`Page::execute` 原始 JSON 命令可兜底；需在实现第一步跑冒烟测试）。
-3. `--remote-debugging-port=0` + `DevToolsActivePort` 在该 Nix Chromium 构建上的读写时序；`Browser.setWindowBounds` 在 GNOME Wayland（XWayland）下对窗口位置设置的支持程度（若 Wayland 合成器忽略绝对坐标，降级为激活窗口置前 + 用户手摆位置，不影响功能）。
+1. **受管理的保存空间**：浏览器保存的图片、元素截图与下载文件统一落到受管理的保存空间，使用统一的拉平命名方式区分两类可见范围：「本机工作目录」与「指定沙箱的工作区」。
+2. **权限开关**：保存空间带「可写本机」与「可写沙箱」两类权限开关；权限关闭时对应范围一律拒绝。权限打开时可以写本机工作目录，也可以写指定沙箱的工作区（即使沙箱断网也不影响，因为宿主写入的是沙箱挂载的工作区）。
+3. **与策略正交**：每个保存类工具仍先过自己的工具策略（关闭、需审批、允许）。
+4. **路径安全**：保存路径不能越出保存空间根目录，拒绝相对回溯、绝对路径越界与符号链接逃逸；具体路径规则与命名细节见契约文件。
+5. **远端产物不写本机目录**：远端对端返回的文件产物默认禁止借保存能力写入本机工作目录。
 
-**验收标准**：
-1. **工具表与 MCP 下发**：`/api/browser/mcp` 恰好暴露 17 个上述 `browser_*` 工具；用真实 `rmcp` 客户端（模拟 infer 的 `McpServer` 连接）带会话 `scope_token` 列工具成功、无 token 401、用 `PeerSession` scope token 访问 403。本机会话 A2A 请求 `iris.mcp` 数组里包含 `browser` 条目，infer 合并后模型可见 `browser_*`；全部 `off` 时该条目不注入。
-2. **多开与标签隔离**：会话 A、B 各 `browser_open` 创建不同 `instance_id`，进程 PID 与 `--user-data-dir` 不同，Cookie 互不可见（一个实例登录测试站写 cookie，另一个实例读不到）；每个实例开 Tab 1、2、3 共 3 个标签，`browser_tabs` 顺序与 `tab_id` 正确，切换/关闭标签行为符合契约（关最后一个自动补空白页）。
-3. **跨会话权限**：B 拿 A 的 `instance_id` 调 `browser_goto`/`browser_click` 返回权限错误且 A 页面未变；A 的子代理经 `delegate` 继承父会话 scope 后能操作 A 的实例，无需重新登录；用户在界面调 `share` 后 B 才能看到。
-4. **MCP 到 CDP 真链路**：对本地测试静态页执行 `browser_goto` → `browser_read` → `browser_click` → `browser_type`（含中文文本）→ `browser_read` 断言值变化；点击触发新标签后 `browser_tabs` 能看到。
-5. **密码与 PIN 安全**：页面含 `type=password` 的输入框填入后，`browser_read` 输出不含其值；`browser_fill_password` 在 `standard` 下触发 `ask` 审批，执行后模型输出与日志中均无密码明文，且在 origin 不匹配的页面调用会被拒或拒绝自动匹配；`browser_cdp` 默认 `off` 调用被拒，手动开启后 `Runtime.evaluate` 仍被黑名单拒。`local_shell` 尝试 `ls <数据目录>/browser-profiles` 与 `cat browser/secrets.json` 被 Landlock 拒绝。
-6. **锁定/解锁与模型互斥验收（精确对应交互规则）**：
-   - 新实例默认 `input_state="locked"`：前端显示锁定态，`locked` 下直接调 `/api/browser/input` 发鼠标键盘返回非 2xx（409）且网页未收到输入。
-   - 模拟点击遮罩发 `unlock`：实例切到 `unlocked`，且解锁那一次点击不产生任何 CDP `Input.*` 事件（网页按钮未被误触）；解锁后再发输入事件能正常到达网页。
-   - 在 `unlocked` 期间，用真实 `rmcp` 客户端从该会话作用域依次调用**全部 18 个 `browser_*` 工具**（含 `browser_list` 与 `browser_open`）：每一个都在 200ms 内立即返回 `is_error=true`（不阻塞挂起），且错误文本精确包含原文 `目前用户正在操作，请稍等`，实例页面状态未发生任何 CDP 改动。
-   - 点击「重新锁定并交还模型」（发 `lock`）后回到 `locked`，再次调用 `browser_goto`/`browser_click`/`browser_read` 立即恢复正常执行。
-   - 模型在 `locked` 下调 `browser_handoff(reason="pin")` 会切到 `unlocked` 并立即返回不挂起，随后模型立即再调其他 `browser_*` 得到「请稍等」错误，直到用户发 `lock` 才恢复；`headless=true` 实例交接时平滑切为可视窗口且 `instance_id` 不变。
-7. **URL 与启动参数红线**：传 `file:///etc/passwd`、`javascript:...` 或试图塞未声明的 `args` 字段均报参数错误；进程命令行含 `--user-data-dir=<数据目录>/browser-profiles/<id>` 与 `--remote-debugging-port=0`，不含 `--no-sandbox`。
+---
+
+## 五、非目标（明确不做）
+
+- **不在沙箱容器里跑浏览器，不做 USB 透传**：浏览器与 USB 证书设备都在主机原生层面工作，不引入容器内无头浏览器加远程桌面的方案。
+- **不用系统默认网页控件替代主机原生浏览器**：为保持证书、扩展、厂商控件与跨平台一致，统一使用主机原生浏览器加浏览器调试协议；不打包重型内嵌浏览器内核，不做窗口硬重父。
+- **不提供让模型直接连调试连接的通道**：模型只能调浏览器工具，拿不到调试连接地址，也不能自己启动浏览器。
+- **不提供任何模型侧安全开关**：模型不能关闭浏览器沙箱、不能改调试监听地址、不能改用户数据目录与可执行路径、不能注入任意启动参数。
+- **不让远端对端会话使用主机浏览器**：对端会话永远不挂载浏览器工具。
+- **不让不同会话窗口默认共用同一个内嵌浏览器实例**。
+- **不做验证码破解与刷脸伪造**：这些环节一律交人。
+- **不在本次交付中做调试通道不走网络端口的硬化**（如把调试连接改为进程管道）：评估为后续硬化项，需先满足「不造轮子」评估。
+- **不把浏览器界面做成独立的新应用**：内嵌形态画在主窗口内，独立窗口形态用原生浏览器窗口。
+
+---
+
+## 六、验收场景（用户可感知行为）
+
+以下场景在真实主机环境（含真实浏览器进程与真实会话）下验证。
+
+1. **实例登录态隔离**：当会话 A 与会话 B 各自打开一个浏览器实例时，则两者是不同的浏览器进程、使用不同的用户数据目录；在 A 的实例里登录某站点后，B 的实例打开同一站点仍需重新登录。
+2. **同实例多标签共享登录态**：当一个实例开了三个标签页时，则三个标签共享该实例的登录态，标签列表顺序与激活状态正确；关掉最后一个标签后自动留下一个空白页，而不是窗口消失。
+3. **跨会话拿别人实例被拒**：当会话 B 拿会话 A 的实例标识去导航或点击时，则立即返回权限错误且 A 的页面没有任何变化；用户把该实例共享给 B 之后 B 才能看到并操作。
+4. **子代理在授权下共享**：当会话 A 派生子代理后，则子代理无需重新登录即可操作父会话授权的那组实例；子代理新开的实例回到主对话仍可使用。
+5. **锁定态不误碰网页**：当实例刚创建时，则处于锁定状态：画面只显示不响应键鼠；用户点击画面只完成解锁，这一次点击不会触发网页按钮。
+6. **解锁后模型立刻收手**：当某实例处于已解锁状态时，则本会话发来的全部浏览器工具调用（含列实例与新建实例）都立即失败并返回「目前用户正在操作，请稍等」，不挂起、不改变网页状态。
+7. **交还模型后立即可用**：当用户点击「重新锁定并交还模型」后，则实例回到锁定状态，模型再次调用浏览器工具立即恢复正常执行。
+8. **模型主动请求交接**：当模型发起交接（例如原因是 U盾 PIN）时，则实例切为已解锁并立即返回不挂起；模型紧接着调用其他浏览器工具会收到「请稍等」，直到用户交还。
+9. **无界面实例平滑转窗口**：当对无界面实例发起交接时，则宿主把它平滑切为有界面模式交给用户，实例标识不变、登录态仍在，标签按原网址重新打开。
+10. **原生弹窗真实浮出**：当流程走到证书选择 / PIN 输入 / 文件选择 / 权限询问时，则屏幕上方弹出真实浏览器原生窗口由用户操作，而不是在内嵌画面里伪造一个弹窗；截图工具同时提示截图不含原生弹窗。
+11. **密码读不出来**：当页面有密码输入框并填入内容后，则读页面内容的工具输出不含该输入框的值；往密码框输入的返回值不回显原文。
+12. **自动填充不泄露**：当模型请求密码填充时，则在标准策略下先弹人工审批；填充动作由宿主完成，模型输出与日志中都没有密码明文；页面的网站来源与密码库条目不一致时拒绝填充。
+13. **模型参数无法关沙箱或改调试监听**：当模型尝试打开本地文件地址、脚本地址或塞入未声明的启动参数时，则返回参数错误；浏览器进程的命令行中不含关闭沙箱的开关，调试监听只在回环地址上。
+14. **调试端口外部不可达**：当从局域网其他主机尝试连接该实例的调试端口时，则连接失败；实例关闭后不再残留调试端口。
+15. **本机数据防读取**：当智能体用本机 shell 尝试查看浏览器实例目录或密码库目录时，则被拒绝。
+16. **底层协议直通默认关闭**：当模型调用底层协议调用工具时，则在所有默认策略下都被拒绝；用户手动开启后，读取页面密码值或执行任意脚本的调用仍被拒绝。
+17. **副窗口拥有独立内嵌面板并跟随主窗口日夜模式**：当用户打开会话副窗口并点开浏览器面板时，副窗口展示自己独立的浏览器实例画面，主窗口打开浏览器面板时不与其混用；主窗口切换深浅色时副窗口立即同步切换。模型调用浏览器打开且无可用实例时自动新建实例并自动展开对应窗口的浏览器面板。
+18. **内嵌与独立窗口自由切换**：当用户把实例切到独立窗口再切回内嵌显示时，则不重启浏览器、不丢标签与登录态，网页画面继续正常显示。
+19. **保存空间隔离**：当模型把截图或元素图片保存到保存空间时，则写入的是受管理保存空间的对应位置；权限关闭的范围一律拒绝；含有回溯路径或符号链接越界的路径被拒绝。
+20. **对端会话拿不到主机浏览器**：当远端对端会话连接到本机时，则它的工具列表里没有任何浏览器工具，直接尝试访问浏览器工具服务也拿不到权限。

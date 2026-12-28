@@ -2,6 +2,11 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import {
   buildTurnSegments,
+  consolidateTurnParts,
+  arrangeTurnBlocks,
+  stripMessageRefTags,
+  isConsolidatedProcessLive,
+  joinTextFragments,
   hasPendingApprovalIn,
   isReasoningTempOpen,
   isSegmentLive,
@@ -137,4 +142,57 @@ test("代码围栏拼合：仅闭合残片无后续正文时不留空 text；无
   ]
   const fixedNormal = rejoinSplitFencedCode(normalClosed)
   assert.deepEqual(fixedNormal, normalClosed)
+})
+
+test("工具打断的连续文本无缝拼接且过程块集中在正文上方", () => {
+  assert.equal(joinTextFragments("免费图片网站", "试试。"), "免费图片网站试试。")
+  assert.equal(joinTextFragments("有结果", "了，我看看"), "有结果了，我看看")
+  assert.equal(joinTextFragments("hello", "world"), "hello world")
+  assert.equal(joinTextFragments("说明如下", "```json"), "说明如下\n\n```json")
+
+  const parts = [
+    { type: "text", text: "我改用其他免费图片网站" },
+    { type: "tool", id: "t1", name: "browser_goto", state: "output-available", input: {} },
+    { type: "text", text: "试试。有结果" },
+    { type: "tool", id: "t2", name: "browser_read", state: "output-available", input: {} },
+    { type: "text", text: "了，我看看具体文件。" },
+  ] as never[]
+  const blocks = consolidateTurnParts(parts)
+  assert.equal(blocks.length, 2)
+  assert.equal(blocks[0].kind, "process")
+  assert.equal(blocks[1].kind, "text")
+  assert.equal(blocks[1].kind === "text" ? blocks[1].text : "", "我改用其他免费图片网站试试。有结果了，我看看具体文件。")
+
+  const liveTail = [...parts, { type: "tool", id: "t3", name: "shell", state: "input-available", input: {} }] as never[]
+  assert.equal(isConsolidatedProcessLive(parts[1] as never, liveTail, true), true)
+  assert.equal(isConsolidatedProcessLive(parts[1] as never, parts, true), false)
+})
+
+test("arrangeTurnBlocks：完整句在前工具在后；半句跨工具拼接；剥除 [m000009] 标签", () => {
+  // 案例 B：完整句后接委派工具再接第二段话，顺序应为 话1 -> 工具块 -> 话2，且无 [m000009]
+  const caseB = arrangeTurnBlocks([
+    { type: "text", text: "我现在就试一下：把任务委派给自己，看看能否正常走通。" },
+    { type: "tool", id: "d1", name: "delegate", state: "output-available", input: {} },
+    { type: "text", text: "[m000009] 这次自委派成功了。" },
+  ] as never[])
+  assert.equal(caseB.length, 3)
+  assert.equal(caseB[0].kind, "text")
+  assert.equal(caseB[0].kind === "text" ? caseB[0].text : "", "我现在就试一下：把任务委派给自己，看看能否正常走通。")
+  assert.equal(caseB[1].kind, "process")
+  assert.equal(caseB[2].kind, "text")
+  assert.equal(caseB[2].kind === "text" ? caseB[2].text : "", "这次自委派成功了。")
+
+  // 案例 A：半句被工具截断后无缝拼回整句，工具块放在完整句之后
+  const caseA = arrangeTurnBlocks([
+    { type: "text", text: "改用免费图片网站" },
+    { type: "tool", id: "t1", name: "browser_goto", state: "output-available", input: {} },
+    { type: "text", text: "试试，有结果" },
+    { type: "tool", id: "t2", name: "browser_read", state: "output-available", input: {} },
+    { type: "text", text: "了。" },
+  ] as never[])
+  assert.equal(caseA.length, 2)
+  assert.equal(caseA[0].kind, "text")
+  assert.equal(caseA[0].kind === "text" ? caseA[0].text : "", "改用免费图片网站试试，有结果了。")
+  assert.equal(caseA[1].kind, "process")
+  assert.equal(stripMessageRefTags("[m000009] 开头"), "开头")
 })

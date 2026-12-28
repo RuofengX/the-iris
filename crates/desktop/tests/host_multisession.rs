@@ -311,6 +311,7 @@ async fn non_loopback_listen_is_rejected() {
         data_dir: Some(dir.clone()),
         peer_listen: None,
         allow_mdns: false,
+        window_manager: None,
     };
     let outcome = iris_app::host::run(options, |_ready| {}, core::Cancel::new()).await;
     assert!(outcome.is_err(), "非回环监听必须拒绝启动");

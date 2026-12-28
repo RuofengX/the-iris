@@ -72,8 +72,7 @@ pub(crate) fn open_private(path: &Path) -> Result<Connection, String> {
                 .map_err(|error| format!("创建数据库目录失败: {error}"))?;
         }
         #[cfg(not(unix))]
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("创建数据库目录失败: {error}"))?;
+        std::fs::create_dir_all(parent).map_err(|error| format!("创建数据库目录失败: {error}"))?;
     }
     #[cfg(unix)]
     let existed = path.exists();

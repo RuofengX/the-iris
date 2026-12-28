@@ -230,6 +230,8 @@ pub struct Instance {
     refs: Mutex<HashMap<(String, String), RefTarget>>,
     frames: tokio::sync::broadcast::Sender<ScreencastFrame>,
     screencast: tokio::sync::Mutex<ScreencastState>,
+    /// 界面设定的目标视口（CSS 像素）；切换/新建标签后继续保持，保证响应式排版一致。
+    desired_viewport: Mutex<Option<(u32, u32)>>,
 }
 
 impl Instance {
@@ -595,6 +597,7 @@ impl BrowserManager {
                 page: None,
                 tab_id: None,
             }),
+            desired_viewport: Mutex::new(None),
         });
         self.instances
             .lock()
@@ -800,6 +803,56 @@ impl BrowserManager {
             .await?;
         instance.refresh_tabs().await?;
         instance.set_active(tab_id);
+        let desired_viewport = *instance
+            .desired_viewport
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((w, h)) = desired_viewport {
+            let _ = self.apply_viewport_to_tab(instance, tab_id, w, h).await;
+        }
+        Ok(())
+    }
+
+    /// 调整浏览器真实视口尺寸（CSS 像素），让网页按容器尺寸响应式排版而非拉伸画面。
+    pub async fn resize_viewport(
+        &self,
+        instance: &Arc<Instance>,
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        let width = width.clamp(320, 3840);
+        let height = height.clamp(240, 2160);
+        {
+            let mut guard = instance
+                .desired_viewport
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+*guard = Some((width, height));
+        }
+        let tab_id = self.ensure_active_tab(instance).await?;
+        self.apply_viewport_to_tab(instance, &tab_id, width, height)
+            .await
+    }
+
+    async fn apply_viewport_to_tab(
+        &self,
+        instance: &Instance,
+        tab_id: &str,
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        let page = instance.page(tab_id).await?;
+        cdp::page_call(
+            &page,
+            "Emulation.setDeviceMetricsOverride",
+            json!({
+                "width": width,
+                "height": height,
+                "deviceScaleFactor": 1,
+                "mobile": false,
+            }),
+        )
+        .await?;
         Ok(())
     }
 
@@ -1482,6 +1535,18 @@ impl BrowserManager {
     ) -> Result<tokio::sync::broadcast::Receiver<ScreencastFrame>, String> {
         let tab_id = self.ensure_active_tab(instance).await?;
         let page = instance.page(&tab_id).await?;
+        let desired_viewport = *instance
+            .desired_viewport
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((w, h)) = desired_viewport {
+            let _ = cdp::page_call(
+                &page,
+                "Emulation.setDeviceMetricsOverride",
+                json!({"width": w, "height": h, "deviceScaleFactor": 1, "mobile": false}),
+            )
+            .await;
+        }
         let mut state = instance.screencast.lock().await;
         state.subscribers += 1;
         let need_start = state.task.is_none() || state.tab_id.as_deref() != Some(tab_id.as_str());
@@ -1502,7 +1567,7 @@ impl BrowserManager {
                 let _ = cdp::page_call(
                     &page_for_task,
                     "Page.startScreencast",
-                    json!({"format": "jpeg", "quality": 70, "maxWidth": 1280, "everyNthFrame": 1}),
+                    json!({"format": "jpeg", "quality": 80, "maxWidth": 2560, "everyNthFrame": 1}),
                 )
                 .await;
                 use futures::StreamExt;

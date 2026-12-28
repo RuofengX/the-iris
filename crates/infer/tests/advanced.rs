@@ -22,9 +22,9 @@ use tower::ServiceExt;
 use core::SessionStore;
 use core::protocol::META_TOOL_EVENT;
 use infer::cards::{RegistryOptions, redact_card_spec};
-use infer::config::InferAgent;
 #[cfg(unix)]
 use infer::config::Config;
+use infer::config::InferAgent;
 use infer::delegate::{RemoteAgentConnection, RemoteAgentDirectory, RemoteAgentEntry};
 use infer::{
     AgentAccessGate, GateDecision, McpInjection, Principal, Registry, Shared, gated_agents_router,
@@ -495,10 +495,7 @@ impl RemoteAgentDirectory for TestDirectory {
 }
 
 /// 起本机内部入口：Unix 是 UDS，非 Unix 是宿主回环 TCP 并写回注册表基址。
-async fn serve_local(
-    registry: &Arc<Registry>,
-    socket: &Path,
-) -> tokio::task::JoinHandle<()> {
+async fn serve_local(registry: &Arc<Registry>, socket: &Path) -> tokio::task::JoinHandle<()> {
     let service = infer::server::uds_router(Arc::clone(registry));
     #[cfg(unix)]
     {

@@ -115,6 +115,31 @@ async fn finish_turn(
         }
     }
     state.pending.deny_for_conversation(conversation_id);
+    // 同一条底层上下文也可能有副窗口在订阅：收尾对齐发一帧新快照与 `done`。
+    if let Some(record) = state.conversations.get(conversation_id)
+        && let Some(context_id) = record.context_id
+    {
+        state
+            .context_channels
+            .bind_agent(&context_id, &record.agent_ref);
+        state.context_channels.clear_live(&context_id);
+        let context = load_context(state, &record.agent_ref, &context_id).await;
+        let snapshot =
+            crate::context_api::snapshot_json(state, &record.agent_ref, &context_id, &context);
+        state
+            .context_channels
+            .emit(&context_id, "snapshot", snapshot);
+        let mut done = json!({ "context_id": context_id });
+        if cancel.is_cancelled() {
+            done["cancelled"] = json!(true);
+        }
+        state.context_channels.emit(&context_id, "done", done);
+    }
+}
+
+/// 按 `(agent_ref, context_id)` 只读读回 infer 会话库里的原生上下文。
+async fn load_context(state: &HostState, agent_ref: &str, context_id: &str) -> core::Context {
+    crate::context_api::load_native_context(state, agent_ref, context_id).await
 }
 
 fn now_secs() -> u64 {
@@ -175,6 +200,10 @@ async fn call_local_agent(
     if !record.is_peer_origin() {
         state.ensure_local_scope(conversation_id);
     }
+    // 跨重启 token 主体轮换后，若该会话上下文还在旧主体键下，先播种到当前主体键下再续写。
+    if let Some(ctx_id) = record.context_id.as_deref() {
+        let _ = crate::context_api::ensure_context_seeded(state, &record.agent_ref, ctx_id).await;
+    }
     let configs = turn_mcp_configs(state, conversation_id);
     let url = format!("{}/infer/agents/{card_id}", state.base_url);
     let client = match core::a2a::resolve_card(&url, Some(&state.infer_token)).await {
@@ -211,48 +240,75 @@ async fn run_call(
 ) -> Outcome {
     let state_for_emit = Arc::clone(state);
     let conversation = conversation_id.to_string();
-    let mut on_update = move |update: Update| match update {
-        Update::Text(delta) => {
-            state_for_emit
-                .conversations
-                .push_text(&conversation, "text", &delta);
-            state_for_emit.conversations.emit(
-                &conversation,
-                "text",
-                json!({"conversation_id": conversation, "delta": delta}),
-            );
+    // 该会话已绑定的底层上下文：同一条上下文可能同时被副窗口订阅，流式与工具
+    // 事件要镜像过去，保证多窗口看到的内容一致。
+    let context_id = state.context_for_conversation(&conversation);
+    let mut on_update = move |update: Update| {
+        let mirror = |kind: &str, delta: &str| {
+            if let Some(context_id) = &context_id {
+                state_for_emit
+                    .context_channels
+                    .push_text(context_id, kind, delta);
+                state_for_emit
+                    .context_channels
+                    .emit(context_id, kind, json!({ "delta": delta }));
+            }
+        };
+        match update {
+            Update::Text(delta) => {
+                state_for_emit
+                    .conversations
+                    .push_text(&conversation, "text", &delta);
+                state_for_emit.conversations.emit(
+                    &conversation,
+                    "text",
+                    json!({"conversation_id": conversation, "delta": delta}),
+                );
+                mirror("text", &delta);
+            }
+            Update::Replace(text) => {
+                state_for_emit
+                    .conversations
+                    .replace_text(&conversation, "text", text.clone());
+                state_for_emit.conversations.emit(
+                    &conversation,
+                    "replace",
+                    json!({"conversation_id": conversation, "kind": "text", "text": text}),
+                );
+                if let Some(context_id) = &context_id {
+                    state_for_emit
+                        .context_channels
+                        .replace_text(context_id, "text", text);
+                }
+            }
+            Update::Reasoning(delta) => {
+                state_for_emit
+                    .conversations
+                    .push_text(&conversation, "reasoning", &delta);
+                state_for_emit.conversations.emit(
+                    &conversation,
+                    "reasoning",
+                    json!({"conversation_id": conversation, "delta": delta}),
+                );
+                mirror("reasoning", &delta);
+            }
+            Update::ReplaceReasoning(text) => {
+                state_for_emit
+                    .conversations
+                    .replace_text(&conversation, "reasoning", text.clone());
+                state_for_emit.conversations.emit(
+                    &conversation,
+                    "replace",
+                    json!({"conversation_id": conversation, "kind": "reasoning", "text": text}),
+                );
+                if let Some(context_id) = &context_id {
+                    state_for_emit
+                        .context_channels
+                        .replace_text(context_id, "reasoning", text);
+                }
+            }
+            Update::Progress(_) => {}
         }
-        Update::Replace(text) => {
-            state_for_emit
-                .conversations
-                .replace_text(&conversation, "text", text.clone());
-            state_for_emit.conversations.emit(
-                &conversation,
-                "replace",
-                json!({"conversation_id": conversation, "kind": "text", "text": text}),
-            );
-        }
-        Update::Reasoning(delta) => {
-            state_for_emit
-                .conversations
-                .push_text(&conversation, "reasoning", &delta);
-            state_for_emit.conversations.emit(
-                &conversation,
-                "reasoning",
-                json!({"conversation_id": conversation, "delta": delta}),
-            );
-        }
-        Update::ReplaceReasoning(text) => {
-            state_for_emit
-                .conversations
-                .replace_text(&conversation, "reasoning", text.clone());
-            state_for_emit.conversations.emit(
-                &conversation,
-                "replace",
-                json!({"conversation_id": conversation, "kind": "reasoning", "text": text}),
-            );
-        }
-        Update::Progress(_) => {}
     };
     let mut emitter = Emitter::new(true, &mut on_update);
     let reply = core::a2a::call(&client, call, |event| {
@@ -276,6 +332,9 @@ async fn run_call(
 
 /// 把 infer 原生工具事件（`delegate` / `agent_list`）折成会话 `Tool` 片段与 SSE。
 fn record_tool_event(state: &Arc<HostState>, conversation_id: &str, event: &Value) {
+    if let Some(parent_ctx) = state.context_for_conversation(conversation_id) {
+        crate::context_api::track_delegate_link(state, &parent_ctx, event);
+    }
     let id = event
         .get("id")
         .and_then(Value::as_str)
@@ -329,6 +388,10 @@ fn record_tool_event(state: &Arc<HostState>, conversation_id: &str, event: &Valu
         payload["errorText"] = Value::String(error_text);
     }
     state.conversations.emit(conversation_id, "tool", payload);
+    // 同一条底层上下文可能也被副窗口订阅：把原生工具事件镜像过去。
+    if let Some(context_id) = state.context_for_conversation(conversation_id) {
+        crate::context_api::record_context_tool_event(state, &context_id, event);
+    }
 }
 
 /// 审批决定对应的卡片状态。

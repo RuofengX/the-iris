@@ -296,7 +296,7 @@ async fn kill_local_pid_group(pid: Option<u32>) {
         }
         #[cfg(windows)]
         {
-            let _ = tokio::process::Command::new("taskkill")
+            let _ = core::process::silent_tokio_command("taskkill")
                 .args(["/PID", &pid.to_string(), "/T", "/F"])
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())

@@ -65,6 +65,9 @@ pub enum StoreError {
 #[derive(Clone)]
 pub struct SessionStore {
     inner: Inner,
+    /// SQLite 底层连接的只读克隆（用于只读列出会话名；DirStore 模式为 None）。
+    #[cfg(feature = "store")]
+    conn: Option<Connection>,
 }
 
 #[derive(Clone)]
@@ -133,17 +136,21 @@ impl SessionStore {
         let inner = rig_memory::DirStore::open(&dir)?;
         Ok(Self {
             inner: Inner::Dir(inner),
+            #[cfg(feature = "store")]
+            conn: None,
         })
     }
 
     /// 接管一条已经打开的 `tokio-rusqlite` 连接。
     #[cfg(feature = "store")]
     pub async fn from_connection(conn: Connection) -> Result<Self, StoreError> {
-        let inner = SqliteSessionStore::open(conn)
+        let inner = SqliteSessionStore::open(conn.clone())
             .await
             .map_err(StoreError::Open)?;
         Ok(Self {
             inner: Inner::Sqlite(inner),
+            #[cfg(feature = "store")]
+            conn: Some(conn.clone()),
         })
     }
 
@@ -205,6 +212,44 @@ impl SessionStore {
         }
         self.inner.save(name, &mut stored).await?;
         Ok(())
+    }
+
+    /// 只读列出库里现有的全部会话名（键名）。
+    ///
+    /// 不改表结构、不写数据；用于宿主在重启换 token 或跨入口主体变化时，
+    /// 按会话键后缀找回同一条底层 `context_id` 的真实会话。
+    pub async fn list_names(&self) -> Result<Vec<String>, StoreError> {
+        match &self.inner {
+            #[cfg(feature = "store")]
+            Inner::Sqlite(_) => {
+                let conn = self.conn.clone().ok_or_else(|| {
+                    StoreError::Open(io::Error::other("sqlite 会话库缺少连接句柄"))
+                })?;
+                let names = conn
+                    .call(|conn| -> tokio_rusqlite::Result<Vec<String>> {
+                        let exists: bool = conn.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='rig_memory_logs')",
+                            [],
+                            |row| row.get(0),
+                        )?;
+                        if !exists {
+                            return Ok(Vec::new());
+                        }
+                        let mut stmt = conn.prepare("SELECT name FROM rig_memory_logs")?;
+                        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+                        let mut out = Vec::new();
+                        for r in rows {
+                            out.push(r?);
+                        }
+                        Ok(out)
+                    })
+                    .await
+                    .map_err(|error| StoreError::Open(io::Error::other(error.to_string())))?;
+                Ok(names)
+            }
+            #[cfg(feature = "store-dir")]
+            Inner::Dir(_) => Ok(Vec::new()),
+        }
     }
 }
 
@@ -539,5 +584,40 @@ mod dir_tests {
         assert_eq!(reopened.load("chat").await.unwrap(), appended);
         assert!(dir.join("logs").join("chat.jsonl").is_file());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[cfg(all(test, feature = "store"))]
+    mod list_names_tests {
+        use super::*;
+
+        #[tokio::test]
+        async fn list_names_返回已保存的会话键名() {
+            let dir = std::env::temp_dir().join(format!(
+                "core-store-list-names-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let store = SessionStore::open(dir.join("s.db")).await.unwrap();
+            assert!(
+                store.list_names().await.unwrap().is_empty(),
+                "新库未建表时也返回空列表"
+            );
+            let mut ctx = Context::new();
+            ctx.push(Message::user("你好")).await;
+            store.save("tok!iris!ctx-1", &ctx).await.unwrap();
+            store.save("uid:1000!iris!ctx-2", &ctx).await.unwrap();
+            let mut names = store.list_names().await.unwrap();
+            names.sort();
+            assert_eq!(
+                names,
+                vec![
+                    "tok!iris!ctx-1".to_string(),
+                    "uid:1000!iris!ctx-2".to_string()
+                ]
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }

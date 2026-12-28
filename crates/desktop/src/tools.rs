@@ -84,13 +84,13 @@ pub fn builtin_specs() -> Vec<(&'static str, &'static str, Value)> {
         ),
         (
             "settings_get",
-            "读当前应用设置（归档阈值、当前策略集）",
+            "读当前应用设置（当前策略集与工作目录）",
             json!({"type": "object", "properties": {}}),
         ),
         (
             "settings_set",
-            "改应用设置（归档阈值）",
-            json!({"type": "object", "properties": {"archive_threshold": {"type": "number"}}}),
+            "改应用设置（当前尚无可在工具里改的项）",
+            json!({"type": "object", "properties": {}}),
         ),
         (
             "policy_list",
@@ -438,16 +438,13 @@ pub fn call_settings(state: &Arc<HostState>, name: &str, input: &Value) -> Resul
             let config = state.config_snapshot();
             Ok(json!({
                 "workspace_root": state.workspace_root.display().to_string(),
-                "archive_threshold": config.archive_threshold,
                 "policy_active": config.policy.active,
             })
             .to_string())
         }
         "settings_set" => {
-            let mut config = state.config_snapshot();
-            if let Some(threshold) = input.get("archive_threshold").and_then(Value::as_u64) {
-                config.archive_threshold = threshold.clamp(1, 99) as u8;
-            }
+            // 旧 `archive_threshold` 已随阈值归档一起移除（底层折叠取代）。
+            let config = state.config_snapshot();
             state.save_config(config)?;
             Ok("设置已保存".to_string())
         }

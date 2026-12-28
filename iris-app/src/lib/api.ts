@@ -4,18 +4,22 @@ import { parseSse, type SseEvent } from "@/lib/sse"
 import type {
   AgentInfo,
   AppState,
-  BatchTarget,
   BrowserInstance,
   BrowserTicket,
+  CompactConfig,
+  ContextBlockDetail,
+  ContextSnapshot,
   ConversationSnapshot,
   ConversationSummary,
   Decision,
+  OpenWindowResult,
   PeerCandidate,
   PeerInfo,
   PairStartResult,
   PairingSession,
   PolicyValue,
   ReferralPeer,
+  WorkspaceInfo,
 } from "@/lib/types"
 
 export type RequestOptions = RequestInit & { allowNotFound?: boolean }
@@ -235,26 +239,20 @@ export function resetConversation(id: string): Promise<{ ok: true }> {
   })
 }
 
-export function cancelChat(conversationId?: string): Promise<{ ok: true }> {
+export function cancelChat(conversationId: string): Promise<{ ok: true }> {
   return request("/api/chat/cancel", {
     method: "POST",
-    ...(conversationId
-      ? { body: JSON.stringify({ conversation_id: conversationId }) }
-      : {}),
+    body: JSON.stringify({ conversation_id: conversationId }),
   })
 }
 
-/** 旧单会话清空（旧后端兼容）。 */
-export function resetSession(): Promise<{ ok: true }> {
-  return request("/api/session/reset", { method: "POST" })
-}
-
-export function archiveTopic(conversationId?: string): Promise<{ ok: true; file?: string }> {
+/** POST /api/archive：把选定话题存入长期记忆（不再清空当前会话上下文）。 */
+export function archiveTopic(
+  conversationId?: string
+): Promise<{ ok: true; context_reset?: boolean; file?: string }> {
   return request("/api/archive", {
     method: "POST",
-    ...(conversationId
-      ? { body: JSON.stringify({ conversation_id: conversationId }) }
-      : {}),
+    body: JSON.stringify(conversationId ? { conversation_id: conversationId } : {}),
   })
 }
 
@@ -275,27 +273,202 @@ export function putPolicySet(
   })
 }
 
-/** POST /api/chat，返回原始 SSE 事件流。多会话时带 conversation_id。 */
+/** POST /api/chat，返回原始 SSE 事件流。`conversation_id` 必填（后端缺失/空串会 400）。 */
 export async function* streamChat(
   text: string,
-  signal?: AbortSignal,
-  conversationId?: string
+  conversationId: string,
+  signal?: AbortSignal
 ): AsyncGenerator<SseEvent> {
-  const body: Record<string, string> = { text }
-  if (conversationId) {
-    body.conversation_id = conversationId
+  if (!conversationId) {
+    throw new ApiError("conversation_id 必填", 400)
   }
   const res = await fetch("/api/chat", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
+    body: JSON.stringify({ text, conversation_id: conversationId }),
     signal,
   })
   if (!res.ok || !res.body) {
     const detail = await res.text().catch(() => "")
-    throw new ApiError(detail || `请求失败：${res.status}`, res.status)
+    const parsed = detail ? safeParse(detail) : null
+    const message =
+      (isRecord(parsed) &&
+        (typeof parsed.error === "string" ? parsed.error : typeof parsed.message === "string" ? parsed.message : null)) ||
+      detail ||
+      `请求失败：${res.status}`
+    throw new ApiError(message, res.status)
   }
   yield* parseSse(res.body, signal)
+}
+
+// ---------------------------------------------------------------------------
+// 工作区、多窗口与统一底层会话视图（contracts/session-workspace-impl.md）
+// ---------------------------------------------------------------------------
+
+/** GET /api/workspace：主工作台、折叠配置、已打开窗口与主窗口指令。 */
+export function getWorkspace(): Promise<WorkspaceInfo> {
+  return request<WorkspaceInfo>("/api/workspace")
+}
+
+/** PUT /api/workspace/compact：局部更新上下文折叠配置。 */
+export function updateCompactConfig(
+  patch: Partial<CompactConfig>
+): Promise<{ ok: true; compact: CompactConfig }> {
+  return request("/api/workspace/compact", {
+    method: "PUT",
+    body: JSON.stringify(patch),
+  })
+}
+
+/** POST /api/windows：为一条底层会话打开专属副窗口（幂等聚焦）。 */
+export function openSessionWindow(ref: {
+  agent_ref: string
+  context_id: string
+}): Promise<OpenWindowResult> {
+  return request<OpenWindowResult>("/api/windows", {
+    method: "POST",
+    body: JSON.stringify(ref),
+  })
+}
+
+/** POST /api/windows/focus：聚焦已有窗口（label="main" 可附带要打开的目标会话）。 */
+export function focusWindow(
+  label: string,
+  open?: { agent_ref: string; context_id: string }
+): Promise<{ ok: true }> {
+  return request("/api/windows/focus", {
+    method: "POST",
+    body: JSON.stringify(open ? { label, open } : { label }),
+  })
+}
+
+/** GET /api/windows：已打开窗口列表（无头模式返回空列表，不报错）。 */
+export function listOpenWindows(): Promise<{
+  windows: WorkspaceInfo["open_windows"]
+  main_open: boolean
+}> {
+  return request("/api/windows")
+}
+
+/** GET /api/contexts/{context_id}：统一底层会话快照。 */
+export function getContextSnapshot(
+  agentRef: string,
+  contextId: string
+): Promise<ContextSnapshot> {
+  return request<ContextSnapshot>(
+    `/api/contexts/${encodeURIComponent(contextId)}?agent_ref=${encodeURIComponent(agentRef)}`
+  )
+}
+
+/** POST /api/contexts/{context_id}/chat：在底层上下文里发一条消息（后台流走 /events）。 */
+export function sendContextChat(
+  agentRef: string,
+  contextId: string,
+  text: string
+): Promise<{ ok: true }> {
+  return request(`/api/contexts/${encodeURIComponent(contextId)}/chat`, {
+    method: "POST",
+    body: JSON.stringify({ agent_ref: agentRef, text }),
+  })
+}
+
+/** POST /api/contexts/{context_id}/cancel：停止该上下文当前活跃回合。 */
+export function cancelContextChat(
+  agentRef: string,
+  contextId: string
+): Promise<{ ok: true }> {
+  return request(`/api/contexts/${encodeURIComponent(contextId)}/cancel`, {
+    method: "POST",
+    body: JSON.stringify({ agent_ref: agentRef }),
+  })
+}
+
+/** GET /api/contexts/{context_id}/compact/{block_id}：只读查看折叠块原文。 */
+export function getContextBlock(
+  agentRef: string,
+  contextId: string,
+  blockId: string
+): Promise<ContextBlockDetail> {
+  return request<ContextBlockDetail>(
+    `/api/contexts/${encodeURIComponent(contextId)}/compact/${encodeURIComponent(blockId)}?agent_ref=${encodeURIComponent(agentRef)}`
+  )
+}
+
+export type ContextEventHandlers = {
+  onEvent: (event: string, payload: unknown) => void
+  /** 连接断开并进入重连退避时通知（可选）。 */
+  onError?: (error: Error) => void
+}
+
+/**
+ * 订阅 `/api/contexts/{id}/events` 的 SSE 流：
+ * - 用 `fetch` + `parseSse`（支持 headers 与取消，EventSource 不带自定义能力）；
+ * - 断开后指数退避自动重连（0.5s → 5s）：重连会再收到首帧 `snapshot` 全量对齐，
+ *   因此不会因为重连补发重复文字；
+ * - 返回取消函数。
+ */
+export function subscribeContextEvents(
+  agentRef: string,
+  contextId: string,
+  handlers: ContextEventHandlers
+): () => void {
+  let disposed = false
+  let controller: AbortController | null = null
+  let retryTimer: number | null = null
+  let retryDelay = 500
+  const MAX_DELAY = 5000
+
+  const scheduleRetry = () => {
+    if (disposed) return
+    const delay = retryDelay
+    retryDelay = Math.min(MAX_DELAY, Math.round(retryDelay * 1.6))
+    retryTimer = window.setTimeout(() => {
+      retryTimer = null
+      void connect()
+    }, delay)
+  }
+
+  const connect = async () => {
+    if (disposed) return
+    controller = new AbortController()
+    try {
+      const res = await fetch(
+        `/api/contexts/${encodeURIComponent(contextId)}/events?agent_ref=${encodeURIComponent(agentRef)}`,
+        {
+          headers: { Accept: "text/event-stream" },
+          signal: controller.signal,
+          cache: "no-store",
+        }
+      )
+      if (!res.ok || !res.body) {
+        const detail = await res.text().catch(() => "")
+        throw new ApiError(detail || `订阅失败：${res.status}`, res.status)
+      }
+      // 连上即重置退避，正常断开（服务端结束）也按首次延迟重连。
+      retryDelay = 500
+      for await (const event of parseSse(res.body, controller.signal)) {
+        if (disposed) break
+        const payload = safeParse(event.data)
+        handlers.onEvent(event.event, payload ?? event.data)
+      }
+    } catch (err) {
+      if (disposed || controller?.signal.aborted) return
+      handlers.onError?.(err instanceof Error ? err : new Error(String(err)))
+    }
+    if (!disposed) scheduleRetry()
+  }
+
+  void connect()
+
+  return () => {
+    disposed = true
+    if (retryTimer !== null) {
+      window.clearTimeout(retryTimer)
+      retryTimer = null
+    }
+    controller?.abort()
+    controller = null
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -460,14 +633,6 @@ export async function getPeerReferrals(peerId: string): Promise<ReferralPeer[]> 
   return asArray<unknown>(
     isRecord(res) && res.peers !== undefined ? res.peers : res
   ).filter(isRecord) as unknown as ReferralPeer[]
-}
-
-/** POST /api/peers/batch-pair：一键批量连接所选候选。 */
-export function batchPair(targets: BatchTarget[]): Promise<unknown> {
-  return request("/api/peers/batch-pair", {
-    method: "POST",
-    body: JSON.stringify({ targets }),
-  })
 }
 
 /** PUT /api/peers/{peer_id}：修改对端 ACL / 备注名。 */
@@ -642,6 +807,18 @@ export function browserControl(
 }
 
 /** POST /api/browser/input：解锁态下的画面键鼠输入转发。 */
+/** POST /api/browser/instances/{id}/viewport：调整真实浏览器视口尺寸（让页面响应式重排）。 */
+export function browserSetViewport(
+  instanceId: string,
+  width: number,
+  height: number
+): Promise<unknown> {
+  return request(`/api/browser/instances/${encodeURIComponent(instanceId)}/viewport`, {
+    method: "POST",
+    body: JSON.stringify({ width, height }),
+  })
+}
+
 export function browserInput(payload: BrowserInputPayload): Promise<unknown> {
   return request("/api/browser/input", {
     method: "POST",
@@ -679,3 +856,15 @@ export type BrowserInputPayload = {
   tab_id?: string
   view_token?: string
 } & BrowserInputEvent
+/** 委派父子上下文链接（GET /api/context-links），供侧栏构建继承树。 */
+export type ContextLinkItem = {
+  child_context_id: string
+  parent_context_id: string
+  agent_ref?: string
+  summary?: string
+}
+
+export async function getContextLinks(): Promise<ContextLinkItem[]> {
+  const res = await request<{ links?: ContextLinkItem[] }>("/api/context-links")
+  return Array.isArray(res.links) ? res.links : []
+}

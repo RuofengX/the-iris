@@ -42,9 +42,9 @@ const inputGroupAddonVariants = cva(
     variants: {
       align: {
         "inline-start":
-          "order-first pl-3 has-[>button]:ml-[-0.45rem] has-[>kbd]:ml-[-0.35rem]",
+          "order-first pl-2.5 has-[>button]:ml-0 has-[>kbd]:ml-0",
         "inline-end":
-          "order-last pr-3 has-[>button]:mr-[-0.45rem] has-[>kbd]:mr-[-0.35rem]",
+          "order-last pr-2.5 has-[>button]:mr-0 has-[>kbd]:mr-0",
         "block-start":
           "order-first w-full justify-start px-3 pt-3 group-has-[>input]/input-group:pt-2.5 [.border-b]:pb-3",
         "block-end":
@@ -80,7 +80,7 @@ function InputGroupAddon({
 }
 
 const inputGroupButtonVariants = cva(
-  "flex items-center gap-1.5 text-xs shadow-none transition-colors duration-150",
+  "flex shrink-0 items-center gap-1.5 text-xs shadow-none transition-colors duration-150",
   {
     variants: {
       size: {
@@ -108,6 +108,7 @@ function InputGroupButton({
   return (
     <Button
       type={type}
+      size={size}
       data-size={size}
       variant={variant}
       className={cn(inputGroupButtonVariants({ size }), className)}

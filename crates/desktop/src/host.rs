@@ -17,7 +17,7 @@ use crate::config::AppConfig;
 use crate::state::{HostState, Tokens};
 
 /// 启动参数。
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HostOptions {
     /// 监听地址（必须是回环；`:0` 表示随机空闲端口）。
     pub listen: String,
@@ -29,6 +29,22 @@ pub struct HostOptions {
     pub peer_listen: Option<String>,
     /// 是否启用 mDNS（测试可关）。
     pub allow_mdns: bool,
+    /// 会话窗口管理器槽：桌面壳先建槽交给宿主，`setup` 里拿到 `AppHandle` 后再
+    /// 填入实现（无头模式为 `None`，窗口类接口返回 501）。
+    pub window_manager: Option<crate::windows::WindowManagerSlot>,
+}
+
+impl std::fmt::Debug for HostOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostOptions")
+            .field("listen", &self.listen)
+            .field("dist", &self.dist)
+            .field("data_dir", &self.data_dir)
+            .field("peer_listen", &self.peer_listen)
+            .field("allow_mdns", &self.allow_mdns)
+            .field("window_manager", &self.window_manager.is_some())
+            .finish()
+    }
 }
 
 /// 启动完成后拿到的地址。
@@ -49,6 +65,23 @@ fn random_token() -> String {
 
 /// 启动整个宿主，直到 `shutdown` 被取消。
 ///
+/// 往数据目录 `startup.log` 追加一行带时间戳的启动路标（Windows GUI 模式无控制台时也能定位卡点）。
+fn trace_step(dir: &std::path::Path, message: &str) {
+    use std::io::Write as _;
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let line = format!("[{secs}] [host] {}\n", message.replace(['\n', '\r'], " "));
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("startup.log"))
+    {
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
 /// `on_ready` 在端口绑定并开始接受连接后调用一次（桌面壳用它拿 `base_url`
 /// 去开窗口）。
 pub async fn run<F>(
@@ -73,6 +106,10 @@ where
     // 先绑总端口，拿到实际地址（`:0` 时）再配各模块的 base URL。
     let listener = tokio::net::TcpListener::bind(listen).await?;
     let addr = listener.local_addr()?;
+    trace_step(
+        &dir,
+        &format!("主 HTTP 端口已绑定 {addr}（提前 LISTEN，尚未 serve）"),
+    );
     let base_url = format!("http://{addr}");
 
     let tokens = Tokens {
@@ -130,7 +167,9 @@ where
     {
         khala_cfg.a2a.base_url = local_tcp_base.clone();
     }
+    trace_step(&dir, "khala App 初始化开始");
     let khala_app = Arc::new(khala::daemon::App::from_config(khala_cfg).await?);
+    trace_step(&dir, "khala App 初始化完成");
     let khala_router = {
         let read =
             khala::daemon::Handler::new(Arc::clone(&khala_app), khala::daemon::Surface::Read);
@@ -155,7 +194,9 @@ where
         ..Default::default()
     };
     let skill_library = Arc::new(skill::Library::open(skill_cfg).await?);
+    trace_step(&dir, "skill 目录扫描开始");
     let summary = skill_library.scan_all().await?;
+    trace_step(&dir, "skill 目录扫描完成");
     eprintln!("skill：已索引 {} 个技能", summary.skill_count);
     let skill_handler = skill::daemon::SkillHandler::with_surface(
         Arc::clone(&skill_library),
@@ -183,8 +224,14 @@ where
 
     let save_space = core::save_space::SaveSpace::new(local_root.clone())
         .with_sandbox_writer(boxes_service.clone());
-    let (infer_registry, infer_router, infer_uds) =
+    trace_step(&dir, "build_infer 开始（默认卡与自建卡 MCP 连接）");
+    let (infer_registry, infer_router, infer_uds, infer_store) =
         build_infer(&infer_cfg, &tokens, save_space.clone()).await?;
+    trace_step(&dir, "build_infer 完成（全部卡片与 MCP 已就绪或跳过）");
+    // 宿主改过的折叠配置在启动时就同步给推理运行时（默认开启）。
+    infer_registry
+        .shared()
+        .set_compact_config(app_cfg.compact.clone());
 
     // ---- 共享状态 ----
     let peer_listen = resolve_peer_listen(&options, &crate::config::load(&dir));
@@ -203,7 +250,11 @@ where
     );
     state.set_save_space(save_space.clone());
     state.set_runtime(true, None);
+    state.set_session_store(infer_store);
     let _ = state.infer_registry.set(Arc::clone(&infer_registry));
+    if let Some(slot) = options.window_manager.clone() {
+        state.set_window_manager_slot(slot);
+    }
 
     // ---- infer 本机 UDS：卡片自调用 / allow_self / 内部委派 / khala 节点派发 ----
     #[cfg(unix)]
@@ -272,7 +323,9 @@ where
             Ok(())
         })),
     };
+    trace_step(&dir, "PeerManager::open 开始（证书与 mDNS 触发）");
     let peer = crate::peer::PeerManager::open(peer_options)?;
+    trace_step(&dir, "PeerManager::open 完成（mDNS 已后台非阻塞处理）");
     let _ = state.peer.set(peer.clone());
     // 远程目录：给 infer 的 agent_list / delegate 与 /api/agents 用。
     let directory = crate::peer_a2a::PeerDirectory::new(peer.clone());
@@ -282,6 +335,18 @@ where
     infer_registry.set_mcp_inheritance(Arc::new(ScopeMcpInheritance::new(Arc::clone(
         &state.scope_registry,
     ))));
+
+    // 给本地子代理提供与父会话完全一致的宿主标准 MCP（iris-host + browser），不因 inherit 过滤丢工具。
+    {
+        let weak_state = Arc::downgrade(&state);
+        infer_registry.set_session_mcp_provider(Arc::new(move |context_id: &str| {
+            let Some(state) = weak_state.upgrade() else {
+                return Vec::new();
+            };
+            let scope = state.ensure_context_scope(context_id);
+            crate::context_api::context_mcp_configs(&state, &scope)
+        }));
+    }
     infer_registry.set_tool_policy_filter(Arc::new(|tool: &str| {
         // 原生工具开关：`delegate` / `agent_list` 由策略集开关（默认开）。
         matches!(tool, "delegate" | "agent_list")
@@ -304,6 +369,7 @@ where
         };
         peer.set_listen_port(bind_port);
         let resolved = SocketAddr::new(listen_addr.ip(), bind_port).to_string();
+        trace_step(&dir, &format!("对端 HTTPS 监听启动尝试 {resolved}"));
         match start_peer_https(peer.clone(), &resolved, peer_router, shutdown.clone()).await {
             Ok(handle) => Some(handle),
             Err(error) => {
@@ -325,6 +391,8 @@ where
         tokio::spawn(async move {
             refresh_upstream(&state, &base_url, &tokens).await;
             api::ensure_iris_card(&state).await;
+            // 历史遗留的默认标题「新对话 / 主工作台」自动补齐为可读短标题并后台模型精炼。
+            crate::title::backfill_default_titles(&state);
         });
     }
 
@@ -415,6 +483,10 @@ where
         });
 
     eprintln!("iris-app 打开 {base_url}（调试：host token 在 state.host_token）");
+    trace_step(
+        &dir,
+        &format!("所有模块就绪，即将调用 on_ready 交付地址 {base_url}"),
+    );
     if std::env::var("IRIS_APP__DEBUG_TOKENS").is_ok() {
         eprintln!("debug host token = {}", state.host_token);
     }
@@ -423,6 +495,7 @@ where
         addr,
         base_url: base_url.clone(),
     });
+    trace_step(&dir, "on_ready 已回调完成，开始 axum::serve 接受请求");
 
     let served = axum::serve(listener, app.into_make_service());
     let served = async move { served.await };
@@ -531,7 +604,7 @@ fn resolve_peer_listen(options: &HostOptions, config: &AppConfig) -> String {
     }
     let configured = config.peer.listen.trim();
     if configured.is_empty() {
-        "0.0.0.0:47620".to_string()
+        "127.0.0.1:47620".to_string()
     } else {
         configured.to_string()
     }
@@ -648,9 +721,17 @@ async fn build_infer(
     config: &infer::config::Config,
     tokens: &Tokens,
     save_space: core::save_space::SaveSpace,
-) -> Result<(Arc<infer::Registry>, Router, Router), Box<dyn Error + Send + Sync>> {
+) -> Result<
+    (
+        Arc<infer::Registry>,
+        Router,
+        Router,
+        core::store::SessionStore,
+    ),
+    Box<dyn Error + Send + Sync>,
+> {
     let store = core::store::SessionStore::open(&config.db).await?;
-    let shared = Arc::new(infer::Shared::new(store, Some(256)));
+    let shared = Arc::new(infer::Shared::new(store.clone(), Some(256)));
     shared.set_save_space(save_space);
     let provider_key_file = config
         .cards_db_path()
@@ -709,7 +790,7 @@ async fn build_infer(
     let auth = Arc::new(infer::ExternalAuth::new(tokens.infer.clone(), None));
     let http = infer::external_router(Arc::clone(&registry), auth);
     let uds = infer::uds_router(Arc::clone(&registry));
-    Ok((registry, http, uds))
+    Ok((registry, http, uds, store))
 }
 
 /// 启动时从各上游 MCP 列表工具，装进 `state.upstream_defs`。

@@ -35,7 +35,7 @@ export function findDisplaySessions(sessions: PairingSession[]): PairingSession[
   )
 }
 
-/** 本机为 A（initiator）且在等本机输 PIN（批量或单台都在这里）。 */
+/** 本机为 A（initiator）且在等本机输 PIN 时。 */
 export function isAwaitingLocalPin(session: PairingSession): boolean {
   return (
     session.role !== "responder" &&
@@ -168,7 +168,7 @@ export function PinDisplay({
   )
 }
 
-/** A 侧：批量输入 PIN 队列 + 直接配对确认按钮。可嵌入设备弹窗。 */
+/** A 侧：待输入 PIN 与直接配对确认的会话队列。可嵌入设备弹窗。 */
 export function PairPinQueue({
   sessions,
   onChanged,

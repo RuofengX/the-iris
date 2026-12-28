@@ -6,6 +6,7 @@
 use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use serde::{Deserialize, Serialize};
@@ -52,13 +53,71 @@ impl Drop for MdnsHandle {
     }
 }
 
-/// 启动 mDNS 广播与浏览（`allow_mdns=false` 时不调）。
+/// mDNS 后台初始化超时：超时后降级为手动 IP 配对，不阻塞 `PeerManager::open`。
+const MDNS_START_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// `IRIS_PEER_MDNS` 环境变量判断：`0`/`false`（忽略大小写与首尾空白）显式关闭，
+/// 未设置或其它值默认允许（仍受 `allow_mdns` 与超时兜底约束）。
+pub(crate) fn mdns_env_allows(value: Option<&str>) -> bool {
+    !value
+        .map(str::trim)
+        .is_some_and(|text| text.eq_ignore_ascii_case("0") || text.eq_ignore_ascii_case("false"))
+}
+
+/// 异步触发 mDNS 广播与浏览（立即返回，绝不阻塞调用方）。
+///
+/// `ServiceDaemon::new()` 会同步等守护线程绑 UDP 5353 并加组播组，内网防火墙或
+/// 多网卡环境下可能永不返回；因此放到 `spawn_blocking` 并在外层套 3 秒超时。
+/// 超时后 `spawn_blocking` 的结果句柄最终在阻塞线程里 drop（自动注销并关闭
+/// 守护进程），不会阻塞主线程或 tokio 异步工作线程。
 pub(crate) fn start_mdns(manager: &PeerManager) {
+    if !mdns_env_allows(std::env::var("IRIS_PEER_MDNS").ok().as_deref()) {
+        return;
+    }
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        eprintln!("peer：当前无 tokio 运行时，跳过 mDNS 启动，仅保留手动 IP 配对");
+        return;
+    };
+    let weak = Arc::downgrade(&manager.inner);
+    let manager_for_blocking = manager.clone();
+    runtime.spawn(async move {
+        let build_task =
+            tokio::task::spawn_blocking(move || build_mdns_handle(&manager_for_blocking));
+        match tokio::time::timeout(MDNS_START_TIMEOUT, build_task).await {
+            Ok(Ok(Some(handle))) => {
+                let mut pending = Some(handle);
+                if let Some(inner) = weak.upgrade()
+                    && let Ok(mut slot) = inner.mdns.lock()
+                    && slot.is_none()
+                    && let Some(handle) = pending.take()
+                {
+                    *slot = Some(handle);
+                }
+                if let Some(handle) = pending {
+                    // 未挂载（manager 已释放或已有句柄）时在阻塞线程里清理。
+                    let _ = tokio::task::spawn_blocking(move || drop(handle)).await;
+                }
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(error)) => {
+                eprintln!("peer：mDNS 初始化任务异常结束（{error}），降级为仅手动 IP 配对");
+            }
+            Err(_) => {
+                eprintln!(
+                    "peer：mDNS 初始化超过 {MDNS_START_TIMEOUT:?} 未完成，降级为仅手动 IP 配对"
+                );
+            }
+        }
+    });
+}
+
+/// 在阻塞线程里同步创建并注册 mDNS 守护进程，返回可挂载的句柄。
+fn build_mdns_handle(manager: &PeerManager) -> Option<MdnsHandle> {
     let daemon = match ServiceDaemon::new() {
         Ok(daemon) => daemon,
         Err(error) => {
             eprintln!("peer：mDNS 启动失败（{error}），仅保留手动地址配对");
-            return;
+            return None;
         }
     };
     let addrs: Vec<IpAddr> = super::local_lan_ips();
@@ -83,14 +142,14 @@ pub(crate) fn start_mdns(manager: &PeerManager) {
         Ok(info) => info.enable_addr_auto(),
         Err(error) => {
             eprintln!("peer：mDNS 服务信息构造失败（{error}）");
-            return;
+            return None;
         }
     };
     let fullname = info.get_fullname().to_string();
     if let Err(error) = daemon.register(info) {
         eprintln!("peer：mDNS 注册失败（{error}）");
         let _ = daemon.shutdown();
-        return;
+        return None;
     }
     let receiver = match daemon.browse(SERVICE_TYPE) {
         Ok(receiver) => receiver,
@@ -98,7 +157,7 @@ pub(crate) fn start_mdns(manager: &PeerManager) {
             eprintln!("peer：mDNS 浏览失败（{error}）");
             let _ = daemon.unregister(&fullname);
             let _ = daemon.shutdown();
-            return;
+            return None;
         }
     };
     let manager_clone = manager.clone();
@@ -134,13 +193,11 @@ pub(crate) fn start_mdns(manager: &PeerManager) {
             }
         }
     });
-    if let Ok(mut slot) = manager.inner.mdns.lock() {
-        *slot = Some(MdnsHandle {
-            daemon,
-            fullname,
-            browse_task,
-        });
-    }
+    Some(MdnsHandle {
+        daemon,
+        fullname,
+        browse_task,
+    })
 }
 
 /// 把一条解析到的 mDNS 服务转成候选展示（去回环、去 link-local）。
@@ -306,7 +363,7 @@ pub fn parse_manual_address(input: &str) -> Result<String, String> {
     }
 }
 
-/// 收集本机所有网卡非回环地址（无 `if-addrs` 依赖时用 `hostname -I`）。
+/// 收集本机非回环 IPv4 地址（纯 Rust UDP 路由探测，不调外部命令）。
 pub fn local_addresses() -> Vec<IpAddr> {
     let mut set = BTreeSet::new();
     for ip in super::local_lan_ips() {

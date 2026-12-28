@@ -286,6 +286,38 @@ impl ContextValue for TaskScope {
 /// 每个完成的 step 写回上下文后调用的回调。
 ///
 /// 带 `Sync`：推理的 future 在 await 期间持有 `&Inference`。
+/// 运行中「插话」（steer）队列：外部投递的用户消息在下一步请求模型前写入上下文，
+/// 若当前正在流式生成则立即截断本段生成、带着插话进入下一轮模型调用。
+#[derive(Debug, Clone, Default)]
+pub struct SteerQueue {
+    inner: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    notify: std::sync::Arc<tokio::sync::Notify>,
+}
+
+impl SteerQueue {
+    /// 投递一条用户插话并唤醒正在流式读取的推理循环。
+    pub fn push(&self, text: impl Into<String>) {
+        let text = text.into();
+        if text.trim().is_empty() {
+            return;
+        }
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(text);
+        self.notify.notify_one();
+    }
+
+    /// 取走当前排队的全部插话。
+    pub fn drain(&self) -> Vec<String> {
+        std::mem::take(&mut *self.inner.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    async fn notified(&self) {
+        self.notify.notified().await;
+    }
+}
+
 type StepHook = Box<dyn FnMut(&Context) + Send + Sync>;
 
 /// 一次推理的配置与执行者。
@@ -304,6 +336,10 @@ pub struct Inference {
     task_scope: Option<TaskScope>,
     /// 每个完成的 step 写回上下文后调用的回调。
     step_hook: Option<StepHook>,
+    /// 可选的底层上下文折叠配置；开启后请求模型前用折叠视图并注入折叠工具。
+    compact: Option<crate::compact::CompactConfig>,
+    /// 可选的中途插话队列：在步间与流式读取中响应外部 steer 消息。
+    steer: Option<SteerQueue>,
 }
 
 impl Inference {
@@ -328,7 +364,21 @@ impl Inference {
             cancel: None,
             task_scope: None,
             step_hook: None,
+            compact: None,
+            steer: None,
         }
+    }
+
+    /// 开启底层上下文折叠视图与原生折叠工具。
+    ///
+    /// 语义契约（由 core 折叠实现者完成循环接线）：
+    /// - 原始 `self.context` 只追加、不被折叠改写；
+    /// - 每次模型请求前用 `crate::compact::render_view(&self.context, &config)` 生成临时消息列表；
+    /// - 合并 `crate::compact::compact_tools(config)` 到工具表并统一走重名检查；
+    /// - `run_tool` 时通过 `context.with_scope(Arc::new(self.context.clone()))` 把原始上下文快照注入 ToolContext。
+    pub fn with_compact(mut self, config: crate::compact::CompactConfig) -> Self {
+        self.compact = Some(config);
+        self
     }
 
     /// 这次推理的对话，只读。
@@ -389,6 +439,12 @@ impl Inference {
         self
     }
 
+    /// 注入中途插话（steer）队列：流式输出中收到插话会立即截断当前流并进入下一步推理。
+    pub fn with_steer(mut self, queue: SteerQueue) -> Self {
+        self.steer = Some(queue);
+        self
+    }
+
     /// 记下已完成的一步，并把它交给 step 回调。
     fn record_step(&mut self, run: &mut Run, step: Step) {
         run.steps.push(step);
@@ -400,6 +456,21 @@ impl Inference {
     /// 是否已被要求取消。没有设置标记时永远为假。
     fn cancelled(&self) -> bool {
         self.cancel.as_ref().is_some_and(Cancel::is_cancelled)
+    }
+
+    /// 把队列中的插话作为普通用户消息写回上下文并通过 step_hook 触发持久化。
+    async fn apply_steers(&mut self) {
+        let Some(steer) = &self.steer else { return };
+        let texts = steer.drain();
+        if texts.is_empty() {
+            return;
+        }
+        for text in texts {
+            self.context.push(Message::user(text)).await;
+        }
+        if let Some(hook) = &mut self.step_hook {
+            hook(&self.context);
+        }
     }
 
     /// 跑一次推理，把每一步都写回自己的上下文。
@@ -452,8 +523,17 @@ impl Inference {
         F: FnMut(Item<StreamEvent>) + Send,
         G: FnMut(&ToolResult) + Send,
     {
+        // 开启底层折叠时合并折叠工具；合并后统一做工具重名检查。
+        let effective_tools: Vec<DynamicTool> = match &self.compact {
+            Some(config) if config.enabled => {
+                let mut merged = self.tools.clone();
+                merged.extend(crate::compact::compact_tools(config.clone()));
+                merged
+            }
+            _ => self.tools.clone(),
+        };
         // 工具重名是配置错误：在请求模型之前就报出来，不静默保留其中一份。
-        if let Some(name) = duplicate_tool(&self.tools) {
+        if let Some(name) = duplicate_tool(&effective_tools) {
             return Err(InferError::DuplicateTool(name));
         }
 
@@ -482,18 +562,35 @@ impl Inference {
         };
 
         loop {
+            // 步间 steer 检查：上一步工具执行期间收到的插话直接并入上下文再请求模型。
+            self.apply_steers().await;
             // 步界检查点。上一轮的回复与工具结果已经写回，此处收手不留半截。
             if self.cancelled() {
                 run.end = End::Cancelled;
                 return Ok(run);
             }
 
+            let mut partial_text = String::new();
+            let mut steered = false;
+
             // 流只用于显示。定稿、用量、来源都从结束帧取，与一次性路径同源。
-            let mut stream = self.model.stream(self.request())?;
+            let mut stream = self.model.stream(self.request(&effective_tools))?;
             // 模型没有输出时也要能被取消：读下一项与收尾都跟取消竞争。
             loop {
-                let item = match &self.cancel {
-                    Some(cancel) => tokio::select! {
+                let item = match (&self.cancel, &self.steer) {
+                    (Some(cancel), Some(steer)) => tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            run.end = End::Cancelled;
+                            return Ok(run);
+                        }
+                        _ = steer.notified() => {
+                            steered = true;
+                            break;
+                        }
+                        item = stream.next() => item,
+                    },
+                    (Some(cancel), None) => tokio::select! {
                         biased;
                         _ = cancel.cancelled() => {
                             run.end = End::Cancelled;
@@ -501,15 +598,39 @@ impl Inference {
                         }
                         item = stream.next() => item,
                     },
-                    None => stream.next().await,
+                    (None, Some(steer)) => tokio::select! {
+                        biased;
+                        _ = steer.notified() => {
+                            steered = true;
+                            break;
+                        }
+                        item = stream.next() => item,
+                    },
+                    (None, None) => stream.next().await,
                 };
                 let Some(item) = item else { break };
+                if let Ok(rig_core::streaming::Item::Event(
+                    rig_core::streaming::StreamEvent::Text { text, .. },
+                )) = &item
+                {
+                    partial_text.push_str(text);
+                }
                 on_event(item?);
-                // 每收到一项再查一次；半截回复不入栈。
+                // 每收到一项再查一次；取消时半截回复不入栈。
                 if self.cancelled() {
                     run.end = End::Cancelled;
                     return Ok(run);
                 }
+            }
+            if steered {
+                // steer 截断当前流：已流出的半截纯文本作为 assistant 消息保留入栈，
+                // 再写入插话消息并持久化，然后带着完整上下文进入下一轮模型调用。
+                drop(stream);
+                if !partial_text.trim().is_empty() {
+                    self.context.push(Message::assistant(partial_text)).await;
+                }
+                self.apply_steers().await;
+                continue;
             }
             let response = match &self.cancel {
                 Some(cancel) => tokio::select! {
@@ -550,7 +671,7 @@ impl Inference {
                     End::Failed(stop.clone()),
                     "模型输出被截断（达到输出长度上限），工具未执行",
                 ))
-            } else if self.tools.is_empty() && !calls.is_empty() {
+            } else if effective_tools.is_empty() && !calls.is_empty() {
                 Some((End::UnresolvedToolCalls, "这次推理没有可用工具"))
             } else {
                 None
@@ -580,7 +701,7 @@ impl Inference {
                     stopped = true;
                     interrupted()
                 } else {
-                    let outcome = self.run_tool(call).await;
+                    let outcome = self.run_tool(call, &effective_tools).await;
                     stopped = self.cancelled();
                     outcome
                 };
@@ -597,16 +718,20 @@ impl Inference {
         // 循环只在模型给出回答、失败、或没有工具可用时退出。
     }
 
-    /// 按当前上下文拼一个请求。
-    fn request(&self) -> CompletionRequest {
-        CompletionRequest::from(self.context.messages().to_vec())
-            .tools(self.definitions())
+    /// 按当前上下文拼一个请求（开启折叠时只替换本次临时视图，不改写原始上下文）。
+    fn request(&self, tools: &[DynamicTool]) -> CompletionRequest {
+        let messages = match &self.compact {
+            Some(config) if config.enabled => crate::compact::render_view(&self.context, config),
+            _ => self.context.messages().to_vec(),
+        };
+        CompletionRequest::from(messages)
+            .tools(self.definitions(tools))
             .temperature(self.temperature)
     }
 
     /// 工具定义，顺序与注册一致。
-    fn definitions(&self) -> Vec<ToolDefinition> {
-        self.tools.iter().map(DynamicTool::definition).collect()
+    fn definitions(&self, tools: &[DynamicTool]) -> Vec<ToolDefinition> {
+        tools.iter().map(DynamicTool::definition).collect()
     }
 
     /// 执行一次工具调用。失败也给出结果，交给模型判断。
@@ -614,14 +739,14 @@ impl Inference {
     /// 每次调用新建 `ToolContext`：任务作用域作为可序列化的入站值注入，取消句柄
     /// 作为运行时 scope 注入。等待工具执行时用 `select!` 监听取消；取消时 drop
     /// 工具 future，并给这一条调用返回中断结果，保证调用与结果数量相等。
-    async fn run_tool(&self, call: &ToolCall) -> DispatchResult {
+    async fn run_tool(&self, call: &ToolCall, tools: &[DynamicTool]) -> DispatchResult {
         let name = call.function.name.as_str();
         if let Some(invalid) = &call.function.invalid_arguments {
             return DispatchResult::failed(ToolExecutionError::other(format!(
                 "参数不是 JSON 对象: {invalid}"
             )));
         }
-        let Some(tool) = self.tools.iter().find(|tool| tool.name().as_str() == name) else {
+        let Some(tool) = tools.iter().find(|tool| tool.name().as_str() == name) else {
             return DispatchResult::failed(ToolExecutionError::not_found(format!(
                 "没有名为 {name} 的工具"
             )));
@@ -638,6 +763,10 @@ impl Inference {
         }
         if let Some(cancel) = &self.cancel {
             context = context.with_scope(Arc::new(cancel.clone()));
+        }
+        if self.compact.as_ref().is_some_and(|c| c.enabled) {
+            // 向折叠工具注入当前原始上下文只读快照（运行时 scope，不序列化）。
+            context = context.with_scope(Arc::new(self.context.clone()));
         }
 
         let arguments = call.function.arguments_value();
@@ -1919,5 +2048,59 @@ mod tests {
         let mut context = ToolContext::new();
         context.insert(scope.clone()).unwrap();
         assert_eq!(context.require::<TaskScope>().unwrap(), scope);
+    }
+    #[tokio::test]
+    async fn steer_流式中途插话截断当前流并带入下一轮推理() {
+        use rig_core::completion::Usage;
+        use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+        let turns = vec![
+            vec![
+                MockStreamEvent::text("原本很长的回答前半截"),
+                MockStreamEvent::text("后半截被插话截断"),
+                MockStreamEvent::final_response(Usage::default()),
+            ],
+            vec![
+                MockStreamEvent::text("收到插话，已按新指令调整"),
+                MockStreamEvent::final_response(Usage::default()),
+            ],
+        ];
+        let model: DynModel<Completion> = MockCompletionModel::from_stream_turns(turns).into();
+        let queue = SteerQueue::default();
+        let pushed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let pushed_cb = pushed.clone();
+        let queue_cb = queue.clone();
+        let mut inference = Inference::new(
+            model,
+            Context::from_messages([Message::user("先随便写点什么")]).await,
+        )
+        .with_steer(queue);
+        let run = inference
+            .run_streaming(move |item| {
+                if let rig_core::streaming::Item::Event(rig_core::streaming::StreamEvent::Text {
+                    ..
+                }) = item
+                    && !pushed_cb.swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    queue_cb.push("插话：别继续写了，直接改做B");
+                }
+            })
+            .await
+            .expect("steer 推理成功");
+        assert_eq!(run.end, End::Answer);
+        let messages = inference.context.messages();
+        let texts: Vec<String> = messages
+            .iter()
+            .filter_map(|m| match m {
+                Message::User { content } => content.iter().find_map(|c| match c {
+                    rig_core::completion::message::UserContent::Text(t) => Some(t.text.clone()),
+                    _ => None,
+                }),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts.iter().any(|t| t.contains("插话：别继续写了")),
+            "插话消息已写入上下文: {texts:?}"
+        );
     }
 }

@@ -1052,9 +1052,9 @@ async fn 卡片自带的_mcp_工具建卡时连上并能被任务调用() {
     );
 }
 
-/// 卡片 MCP 连不上时建卡失败（[/cards] 返回 400），错误文案指明是卡片 `mcp`。
+/// 卡片 MCP 连不上时跳过该 MCP，建卡仍成功（`POST /cards` 返回 201）且卡片落库可查。
 #[tokio::test]
-async fn 卡片_mcp_连不上时建卡返回_400() {
+async fn 卡片_mcp_连不上时跳过并正常建卡() {
     let (_registry, router, _dir) = card_router("card-mcp-fail").await;
     let (status, body) = http(
         &router,
@@ -1063,27 +1063,21 @@ async fn 卡片_mcp_连不上时建卡返回_400() {
         Some(TOKEN),
         Some(json!({
             "id": "broken",
-            "name": "坏的",
+            "name": "降级卡",
             "mcp": [{
                 "name": "broken",
-                "url": "http://localhost/mcp",
-                "socket": "/tmp/infer-test-no-such-card-mcp.sock"
+                "url": "http://127.0.0.1:1/mcp"
             }]
         })),
     )
     .await;
     assert_eq!(
         status,
-        StatusCode::BAD_REQUEST,
-        "卡片 MCP 连不上应 400: {body}"
+        StatusCode::CREATED,
+        "卡片 MCP 连不上仍应建卡成功: {body}"
     );
-    assert!(
-        body.contains("卡片 mcp") && body.contains("连接失败"),
-        "错误文案应说明是卡片 mcp 的连接失败: {body}"
-    );
-    // 建卡失败不落库，也不留在内存里。
     let (status, _) = http(&router, Method::GET, "/cards/broken", Some(TOKEN), None).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(status, StatusCode::OK);
 }
 
 /// 官方 HTTP+JSON（REST）绑定：`POST /agents/<id>/rest/message:send` 能完成一次推理。
@@ -1382,10 +1376,7 @@ async fn 跨主体不能读取或取消别人的任务() {
 
 /// 起本机内部入口：Unix 是 UDS（peer uid 即本进程 euid），非 Unix 是宿主回环
 /// TCP 并写回注册表基址。
-async fn serve_local(
-    registry: &Arc<Registry>,
-    socket: &Path,
-) -> tokio::task::JoinHandle<()> {
+async fn serve_local(registry: &Arc<Registry>, socket: &Path) -> tokio::task::JoinHandle<()> {
     let service = infer::server::uds_router(Arc::clone(registry));
     #[cfg(unix)]
     {

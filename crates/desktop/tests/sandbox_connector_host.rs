@@ -8,7 +8,6 @@ use iris_app::agent_mcp::HostHandler;
 use iris_app::policy::PolicyValue;
 use iris_app::scope::PeerScopePolicy;
 use iris_app::state::{HostState, Tokens};
-use rmcp::ServerHandler as _;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use serde_json::{Value, json};
@@ -37,7 +36,6 @@ struct Env {
     base_url: String,
     state: Arc<HostState>,
     root: PathBuf,
-    host_token: String,
     lin_cwd: PathBuf,
 }
 
@@ -126,7 +124,6 @@ async fn start_env() -> Env {
         base_url: format!("http://{addr}"),
         state,
         root,
-        host_token: "host-tok".into(),
         lin_cwd,
     }
 }

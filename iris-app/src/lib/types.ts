@@ -133,14 +133,6 @@ export type PairStartResult = {
   status?: string
 }
 
-/** 批量配对的目标（POST /api/peers/batch-pair）。 */
-export type BatchTarget = {
-  peer_id?: string
-  addrs: string[]
-  identity_pubkey?: string
-  tls_fp?: string
-}
-
 /** 内嵌浏览器的标签页。 */
 export type BrowserTab = {
   tab_id: string
@@ -221,4 +213,99 @@ export type ConversationRuntime = {
   task_id: string | null
   messages: UiMessage[]
   streaming: boolean
+}
+
+// ---------------------------------------------------------------------------
+// 会话多窗口与底层上下文折叠（contracts/session-workspace-impl.md 第 3、4 节）
+// ---------------------------------------------------------------------------
+
+/** 上下文折叠配置（与 Rust `core::compact::CompactConfig` 的 JSON 字段一一对应）。 */
+export type CompactConfig = {
+  enabled: boolean
+  model_context_limit: number
+  nudge_start_ratio: number
+  nudge_growth_ratio: number
+  keep_recent_turns: number
+  min_range_chars: number
+  min_summary_chars: number
+  max_summary_chars: number
+  tier2_suggest_chars: number
+  max_decompress_chars: number
+}
+
+/** 会话里已形成的一个折叠块摘要（`ContextSnapshot.compact.blocks` 的一项）。 */
+export type CompactBlockInfo = {
+  block_id: string
+  tier: string
+  topic: string | null
+  summary: string
+  summary_preview: string
+  folded_chars: number
+  start_ref: string
+  end_ref: string
+}
+
+/** 单个上下文的折叠用量与块列表。 */
+export type ContextCompact = {
+  enabled: boolean
+  model_context_limit: number
+  view_tokens_estimate: number
+  usage_ratio: number
+  blocks?: CompactBlockInfo[]
+}
+
+/** `GET /api/contexts/{context_id}` 与会话流首帧 `snapshot` 的形状。 */
+export type ContextSnapshot = {
+  agent_ref: string
+  context_id: string
+  messages?: UiMessage[]
+  compact?: ContextCompact
+  running?: boolean
+  pending_approvals?: number
+  seq?: number
+}
+
+/** `GET /api/contexts/{id}/compact/{block_id}`：折叠块的摘要与原文消息。 */
+export type ContextBlockDetail = {
+  block_id: string
+  topic?: string | null
+  summary?: string
+  messages?: UiMessage[]
+}
+
+/** 一条已作为独立桌面窗口打开的会话。 */
+export type OpenWindowInfo = {
+  label: string
+  agent_ref: string
+  context_id: string
+}
+
+/** 主窗口切换指令（`POST /api/windows/focus` 带 `open` 时写入）。 */
+export type WindowDirective = {
+  label: string
+  agent_ref?: string | null
+  context_id?: string | null
+  seq: number
+}
+
+/** `GET /api/workspace` 的响应。 */
+export type WorkspaceInfo = {
+  main_conversation_id: string
+  compact: CompactConfig
+  open_windows: OpenWindowInfo[]
+  window_directives?: WindowDirective[]
+}
+
+/** `POST /api/windows` 的响应。 */
+export type OpenWindowResult = {
+  label: string
+  created: boolean
+  agent_ref: string
+  context_id: string
+}
+
+/** 一个底层会话（智能体 + 上下文）的引用：新窗口、嵌式查看、子代理列表共用。 */
+export type SessionRef = {
+  agent_ref: string
+  context_id: string
 }
