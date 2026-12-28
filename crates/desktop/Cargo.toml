@@ -26,6 +26,7 @@ tower.workspace = true
 futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+dirs.workspace = true
 thiserror.workspace = true
 reqwest.workspace = true
 a2a-lf.workspace = true

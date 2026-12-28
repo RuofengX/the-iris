@@ -608,10 +608,10 @@ pub fn is_loopback_addr(addr: &str) -> bool {
 
 /// 建私有目录（已存在不报错），Unix 上收紧到 0700。
 pub fn create_private_dir(dir: &Path) -> io::Result<()> {
-    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
     #[cfg(unix)]
-    builder.recursive(true).mode(0o700);
+    builder.mode(0o700);
     builder.create(dir)?;
     #[cfg(unix)]
     let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
@@ -704,5 +704,27 @@ pub fn new_peer_record(
         addrs,
         created_at: now,
         last_seen_at: now,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn private_dir_and_files_can_be_created_repeatedly() {
+        let root =
+            std::env::temp_dir().join(format!("iris-peer-store-{}-test", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let nested = root.join("a").join("b");
+
+        // 第二次启动时目录已存在，也必须成功（Windows 非递归 create_dir 会报 183）。
+        super::create_private_dir(&nested).unwrap();
+        super::create_private_dir(&nested).unwrap();
+
+        let file = nested.join("token");
+        super::write_private_file(&file, b"one").unwrap();
+        super::write_private_file(&file, b"two").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "two");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

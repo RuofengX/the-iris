@@ -1,3 +1,7 @@
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
 //! iris-app：iris-app 的桌面壳。
 //!
 //! 宿主（infer / khala / boxes / skill + `/api/*`）在同一个进程的 tokio 运行时
@@ -177,8 +181,7 @@ fn main() {
     setup_linux_ime();
     let options = DesktopOptions::from_env();
     let shutdown = core::Cancel::new();
-    let base_url_slot: Arc<std::sync::Mutex<Option<String>>> =
-        Arc::new(std::sync::Mutex::new(None));
+    let base_url_slot: StartupSlot = Arc::new(std::sync::Mutex::new(None));
 
     // 宿主在后台线程自己的 tokio 运行时里跑；端口一旦绑定就把 base_url 交出来。
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -190,6 +193,7 @@ fn main() {
     let host = runtime.spawn(async move {
         let mut result = Ok(());
         let ready_slot = Arc::clone(&slot);
+        let error_slot = Arc::clone(&slot);
         let outcome = iris_app::host::run(
             HostOptions {
                 listen: options.listen,
@@ -200,7 +204,7 @@ fn main() {
             },
             move |ready: RunningHost| {
                 if let Ok(mut guard) = ready_slot.lock() {
-                    *guard = Some(ready.base_url);
+                    *guard = Some(Ok(ready.base_url));
                 }
             },
             host_shutdown,
@@ -208,18 +212,24 @@ fn main() {
         .await;
         if let Err(error) = outcome {
             eprintln!("iris-app：宿主启动失败：{error}");
-            result = Err(error.to_string());
+            let message = error.to_string();
+            if let Ok(mut guard) = error_slot.lock() {
+                *guard = Some(Err(message.clone()));
+            }
+            result = Err(message);
         }
         result
     });
 
-    // 等宿主给出地址（最多 20 秒）；拿不到就退出，不留一个空白窗口。
-    let base_url = wait_for_base_url(&base_url_slot);
-
-    let Some(base_url) = base_url else {
-        eprintln!("iris-app：等不到宿主地址，退出");
-        shutdown.cancel();
-        std::process::exit(1);
+    // 等宿主给出地址或明确报错（最多 20 秒）；失败就退出，不留一个空白窗口。
+    let base_url = match wait_for_base_url(&base_url_slot) {
+        Ok(base_url) => base_url,
+        Err(message) => {
+            eprintln!("iris-app：{message}，退出");
+            write_startup_error(&message);
+            shutdown.cancel();
+            std::process::exit(1);
+        }
     };
 
     let url = tauri::Url::parse(&base_url).expect("宿主地址无法解析为 URL");
@@ -253,18 +263,29 @@ fn main() {
     });
 }
 
+/// 启动阶段地址与错误的共享槽：宿主一失败就立刻唤醒主线程退出，不必白等 20 秒。
+type StartupSlot = Arc<std::sync::Mutex<Option<Result<String, String>>>>;
+
 /// 轮询宿主给出的地址；`on_ready` 在宿主路由就绪后才会被调用。
-fn wait_for_base_url(slot: &Arc<std::sync::Mutex<Option<String>>>) -> Option<String> {
+fn wait_for_base_url(slot: &StartupSlot) -> Result<String, String> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     loop {
         if let Ok(guard) = slot.lock()
-            && let Some(url) = guard.clone()
+            && let Some(result) = guard.clone()
         {
-            return Some(url);
+            return result;
         }
         if std::time::Instant::now() >= deadline {
-            return None;
+            return Err("等不到宿主地址（20 秒超时）".to_string());
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// Windows release 隐藏了控制台窗口，启动失败时把原因落盘到数据目录方便排查。
+fn write_startup_error(message: &str) {
+    let dir = iris_app::config::data_dir();
+    if std::fs::create_dir_all(&dir).is_ok() {
+        let _ = std::fs::write(dir.join("startup-error.log"), format!("{message}\n"));
     }
 }

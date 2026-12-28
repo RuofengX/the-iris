@@ -14,6 +14,8 @@ tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process"
 tokio-util = { version = "0.7", default-features = false }
 # 展开配置里的 `~`，语义与 shell 一致。
 shellexpand = "3"
+# 取系统标准数据目录（Windows %LOCALAPPDATA%、macOS Application Support、Linux XDG）。
+dirs = "7"
 rig-core = { version = "0.47.2", default-features = false, features = ["reqwest", "rustls"] }
 # rig 自带的 reqwest 传输层。自己建 reqwest 客户端时用它包装成 rig 的 HTTP 客户端。
 rig-reqwest = "0.47.2"

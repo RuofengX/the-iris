@@ -1,7 +1,8 @@
 //! app 自己的配置：数据目录、策略集、工具开关、界面偏好。
 //!
-//! 存 `<数据目录>/config.json`（不含任何密钥）；数据目录默认
-//! `<XDG_DATA_HOME>/iris-app/`，可用 `IRIS_APP_DATA_DIR` 覆盖。
+//! 存 `<数据目录>/config.json`（不含任何密钥）；数据目录默认取系统本地应用数据目录
+//! （Windows `%LOCALAPPDATA%`、macOS `~/Library/Application Support`、Linux `XDG_DATA_HOME` 或
+//! `~/.local/share`）下的 `iris-app/`，可用 `IRIS_APP_DATA_DIR` 覆盖。
 
 use std::path::{Path, PathBuf};
 
@@ -91,15 +92,12 @@ pub fn data_dir() -> PathBuf {
             return core::config::expand_home(&text);
         }
     }
-    let base = std::env::var("XDG_DATA_HOME")
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let home = std::env::var("HOME").unwrap_or_default();
-            PathBuf::from(home).join(".local/share")
-        });
+    let base = dirs::data_local_dir()
+        .or_else(|| {
+            let home = std::env::var_os("HOME").filter(|value| !value.is_empty())?;
+            Some(PathBuf::from(home).join(".local/share"))
+        })
+        .unwrap_or_else(std::env::temp_dir);
     base.join("iris-app")
 }
 
