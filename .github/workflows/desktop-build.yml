@@ -1,9 +1,7 @@
 name: desktop-build
 
-# 三端原生构建：Linux / Windows / macOS 各自在对应系统的 GitHub runner 上原生编译 Tauri 安装包，
-# 不在 Linux 上交叉编译 macOS 或 MinGW Tauri（macOS 必须 Apple SDK，MinGW 下 aws-lc-sys 无法过 C 编译）。
-# 三端原生构建：Linux / Windows 必过出包，macOS 允许失败（experimental: true）。
-# 通过 upload-artifact 上传构建产物；tag 推送触发时额外建 GitHub Release 并挂上三端安装包（有哪个传哪个，但 Linux 与 Windows 必须齐全）。
+# CI 只原生构建 Linux 与 Windows（忽略 macOS）。
+# Linux 与 Windows 均必过并上传 Actions 构建产物；tag 推送触发时自动创建 GitHub Release 并挂上安装包。
 
 on:
   workflow_dispatch:
@@ -28,20 +26,13 @@ jobs:
           - platform: ubuntu-22.04
             artifact-name: iris-linux-x64-appimage
             upload-paths: target/release/bundle/appimage/*.AppImage
-            experimental: false
           - platform: windows-latest
             artifact-name: iris-windows-x64
             upload-paths: |
               target/release/bundle/nsis/*.exe
               target/release/bundle/msi/*.msi
-            experimental: false
-          - platform: macos-latest
-            artifact-name: iris-macos-arm64
-            upload-paths: target/release/bundle/dmg/*.dmg
-            experimental: true
 
     runs-on: ${{ matrix.platform }}
-    continue-on-error: ${{ matrix.experimental }}
     timeout-minutes: 60
 
     steps:
@@ -120,7 +111,7 @@ jobs:
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
-      - name: 下载三端构建产物
+      - name: 下载构建产物
         uses: actions/download-artifact@v7.0.0
         with:
           path: release-artifacts
@@ -130,11 +121,20 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          mapfile -t FILES < <(find release-artifacts -type f \( -name "*.AppImage" -o -name "*.exe" -o -name "*.msi" -o -name "*.dmg" \))
+          mapfile -t FILES < <(find release-artifacts -type f \( -name "*.AppImage" -o -name "*.exe" -o -name "*.msi" \))
           printf '%s\n' "${FILES[@]}" | grep -q '\.AppImage$'
           printf '%s\n' "${FILES[@]}" | grep -qE '\.(exe|msi)$'
           if gh release view "$GITHUB_REF_NAME" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" "${FILES[@]}" --repo "${{ github.repository }}" --clobber
+            # 清理旧安装包附件，避免重新打 tag 后新旧版本号文件混在一起
+            mapfile -t OLD < <(gh release view "$GITHUB_REF_NAME" --repo "${{ github.repository }}" --json assets --jq '.assets[].name')
+            for name in "${OLD[@]}"; do
+              case "$name" in
+                *.AppImage|*.exe|*.msi|*.dmg)
+                  gh release delete-asset "$GITHUB_REF_NAME" "$name" --repo "${{ github.repository }}" --yes
+                  ;;
+              esac
+            done
+            gh release upload "$GITHUB_REF_NAME" "${FILES[@]}" --repo "${{ github.repository }}"
           else
             gh release create "$GITHUB_REF_NAME" "${FILES[@]}" --repo "${{ github.repository }}" --title "Iris $GITHUB_REF_NAME" --generate-notes
           fi

@@ -3,12 +3,12 @@
 the-iris 项目的 Rust 工作区：以上下文为中心的 agent 基础件，分成七个 crate（六个服务/库 crate 加一个端到端测试 crate）。
 桌面端 `iris-app/` 正在按 React 重构（只有一个会话的极简前端，接入 infer / khala / boxes / skill），PRD 见 [`docs/prd/iris-app.md`](docs/prd/iris-app.md)。桌面应用 `app` 在 `crates/desktop`（Tauri 2，包名与二进制 `iris-app`，内含宿主与四个集成组件）：Linux 打 AppImage（`bash scripts/package-appimage.sh`），macOS 打 app/dmg，Windows 打 nsis/msi。
 
-## 三端打包 CI
+## 打包 CI
 
-`.github/workflows/desktop-build.yml` 在 Linux、Windows、macOS 各自的 GitHub runner 上原生构建安装包（不在 Linux 交叉编 macOS / MinGW）：
+`.github/workflows/desktop-build.yml` 只在 Linux 与 Windows 的 GitHub runner 上原生构建安装包（CI 忽略 macOS）：
 
-- **触发**：手动在 Actions → `desktop-build` → Run workflow，或推送 `v*` / `0.*` 标签（如 `git tag 0.1 && git push origin 0.1`）。
-- **平台要求与产物**：Linux（`AppImage`）与 Windows（NSIS `.exe` + MSI `.msi`）为必过项，失败即不出 Release（Linux 额外跑宿主核心单测）；macOS（arm64 `DMG`）标为 `experimental` 允许失败，不阻塞整体与 Release。产物同时上传到 Actions 运行页的 Artifacts（保留 30 天）和对应标签的 GitHub Release（自动附安装包，有 macOS 产物时一并附上）。
+- **触发**：手动在 Actions → `desktop-build` → Run workflow，或推送 `v*` / `0.*` 标签（如 `git tag 0.1.1 && git push origin 0.1.1`）。
+- **平台要求与产物**：Linux（`AppImage`）与 Windows（NSIS `.exe` + MSI `.msi`）均为必过项，任一失败则不发 Release（Linux 额外跑宿主核心单测）。产物同时上传到 Actions 运行页的 Artifacts（保留 30 天）和对应标签的 GitHub Release；若 Release 已存在会先清理旧安装包附件再上传新版本文件。
 - **跨平台本地通信**：Windows 下宿主内部 A2A 与 khala 节点 MCP 走回环 TCP（`127.0.0.1`）替代 Unix 套接字；khala 节点端点用每尝试随机 Bearer token 隔离，POSIX 文件权限设置只在 Unix 下生效。
 
 ## 工作区结构

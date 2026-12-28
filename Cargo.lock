@@ -695,7 +695,7 @@ dependencies = [
 
 [[package]]
 name = "boxes"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1377,7 +1377,7 @@ dependencies = [
 
 [[package]]
 name = "core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "a2a-client-lf",
  "a2a-lf",
@@ -1928,12 +1928,12 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "e2e"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "a2a-lf",
  "axum",
  "core",
- "infer 0.1.0",
+ "infer 0.1.1",
  "irish",
  "khala",
  "reqwest",
@@ -3240,7 +3240,7 @@ dependencies = [
 
 [[package]]
 name = "infer"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "a2a-client-lf",
  "a2a-lf",
@@ -3363,7 +3363,7 @@ checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 
 [[package]]
 name = "iris-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "a2a-client-lf",
  "a2a-lf",
@@ -3381,7 +3381,7 @@ dependencies = [
  "hex",
  "hkdf",
  "hmac",
- "infer 0.1.0",
+ "infer 0.1.1",
  "khala",
  "landlock",
  "mdns-sd",
@@ -3408,7 +3408,7 @@ dependencies = [
 
 [[package]]
 name = "irish"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "a2a-client-lf",
  "a2a-lf",
@@ -3713,7 +3713,7 @@ dependencies = [
 
 [[package]]
 name = "khala"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "a2a-client-lf",
  "a2a-lf",
@@ -6522,7 +6522,7 @@ checksum = "54b968a05db2b6e4775083dace666558c5ebb5fce602385006c48dfe8d68454e"
 
 [[package]]
 name = "skill"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "base64 0.23.1",
