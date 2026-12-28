@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/core", "crates/irish", "crates/khala", "crates/infer", "crates/skill", "crates/boxes", "crates/desktop", "crates/e2e"]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 # rig 0.47 的下限。系统 rustc 是 1.96，所以要进 nix devShell。
 rust-version = "1.97.1"
