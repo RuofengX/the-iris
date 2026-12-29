@@ -7,6 +7,11 @@ import { AgentSidebar, describeAgent } from "@/components/sidebar"
 import { AgentAvatar } from "@/components/agent-avatar"
 import { PanelLeft } from "@/components/icons"
 import { BrowserPanel } from "@/components/browser-panel"
+import { A2uiWorkspace, useWorkspaceControllerSnapshot } from "@/components/a2ui-workspace"
+import { useUiMode, syncUiStateFromServer } from "@/lib/a2ui/ui-mode-store"
+import { getMainWorkspaceController } from "@/lib/a2ui/workspace-controller"
+import type { WorkspaceWindowContextValue, StreamViewOptions } from "@/lib/a2ui/context"
+import { computeUiUpdating } from "@/lib/a2ui/ui-update-status"
 import { ChatConversation, type DelegateActions } from "@/components/conversation"
 import { ContextSessionView } from "@/components/context-session-view"
 import { detectNewBrowserOpen } from "@/lib/browser-auto"
@@ -126,6 +131,19 @@ export default function App() {
 type ViewingSubagent = { agent_ref: string; context_id: string; title: string }
 
 function MainWorkspace() {
+  const { mode: uiMode, style: uiStyle } = useUiMode()
+  const uiModeRef = useRef(uiMode)
+  uiModeRef.current = uiMode
+  const workspaceController = getMainWorkspaceController()
+  const wsControllerSnap = useWorkspaceControllerSnapshot(workspaceController)
+
+  // 主窗口常驻单一工作区控制器与 SSE 订阅（引用计数保证整个生命周期只有一条连接）：
+  // 即使在 preset_compact 下也接收远端 mode/style/workspace 事件，切到 A2UI 无需刷新页面。
+  useEffect(() => workspaceController.acquire(), [workspaceController])
+  useEffect(() => {
+    workspaceController.setStyle(uiStyle)
+  }, [workspaceController, uiStyle])
+
   const [state, setState] = useState<AppState | null>(null)
   const [agents, setAgents] = useState<AgentInfo[]>([])
   const [conversations, setConversations] = useState<ConversationSummary[]>([])
@@ -257,6 +275,11 @@ function MainWorkspace() {
       setLoadFailed(false)
       const next = await getState()
       setState(next)
+      syncUiStateFromServer({
+        mode: next.ui?.mode ?? "preset_compact",
+        style: next.ui?.a2ui_style,
+        experimental: next.ui?.experimental ?? false,
+      })
       if (typeof next.peer_open_pairing === "boolean") {
         setOpenPairing(next.peer_open_pairing)
       }
@@ -879,11 +902,20 @@ function MainWorkspace() {
     const found = detectNewBrowserOpen(seenMainBrowserToolsRef.current, (messages ?? []) as never)
     if (found !== undefined) {
       if (found) setPreferredBrowserInstance(found)
-      setBrowserOpen(true)
+      if (uiModeRef.current === "a2ui_responsive") {
+        void workspaceController.setBrowserViewVisible(true, found ?? undefined)
+      } else {
+        setBrowserOpen(true)
+      }
     }
-  }, [messages, streaming])
+  }, [messages, streaming, workspaceController])
 
   const toggleSidebar = useCallback(() => {
+    if (uiModeRef.current === "a2ui_responsive") {
+      // A2UI 全画板模式下侧栏是画布中的 SidebarView 组件，顶栏按钮直接控制其显隐。
+      void workspaceController.setSidebarViewVisible(!workspaceController.hasSidebarView())
+      return
+    }
     setSidebarOpen((prev) => {
       const next = !prev
       try {
@@ -893,7 +925,7 @@ function MainWorkspace() {
       }
       return next
     })
-  }, [])
+  }, [workspaceController])
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -1113,19 +1145,285 @@ function MainWorkspace() {
     [sendMessage, conversations, switchConversation, newConversation]
   )
 
+  // ---- A2UI 主工作区窗口绑定上下文：全部绑定当前主窗口正在显示的会话身份 ----------
+  const sendMessageRef = useRef(sendMessage)
+  sendMessageRef.current = sendMessage
+  const switchConversationRef = useRef(switchConversation)
+  switchConversationRef.current = switchConversation
+
+  const renderA2uiConversation = useCallback((streamView?: StreamViewOptions): React.ReactNode => {
+    if (viewingSubagent) {
+      const subKey = `${viewingSubagent.agent_ref}!${viewingSubagent.context_id}`
+      return (
+        <div key={subKey} className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+          <ContextSessionView
+            agentRef={viewingSubagent.agent_ref}
+            contextId={viewingSubagent.context_id}
+            mainLabel={
+              (conversations.find((c) => c.id === effectiveMainId)?.title ?? "").trim() ||
+              "主工作台"
+            }
+            mode="embedded"
+            onReturnToMain={() => setViewingSubagent(null)}
+            onTitleChange={() => void refreshConversationList()}
+            titleHint={viewingSubagent.title}
+            onBrowserAutoOpen={(instanceId) => {
+              if (instanceId) setPreferredBrowserInstance(instanceId)
+              void workspaceController.setBrowserViewVisible(true, instanceId ?? undefined)
+            }}
+          />
+        </div>
+      )
+    }
+    return (
+      <div key={currentId} className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+        {currentSummary?.origin === "peer" && (
+          <div className="app-column-inner shrink-0 pt-2 text-caption text-muted-foreground">
+            <div className="flex min-h-10 items-center justify-between gap-2 rounded-sm bg-muted px-3">
+              <span className="flex min-w-0 items-center gap-1.5 truncate">
+                <span className="size-1.5 shrink-0 rounded-full bg-primary" />
+                <span className="truncate">远程会话 · {currentSummary.peer_name || "已配对设备"}</span>
+              </span>
+              {currentSummary.running && (
+                <Button
+                  className="h-5 shrink-0 px-1.5 text-caption text-destructive"
+                  onClick={() => void stopStreaming()}
+                  size="xs"
+                  type="button"
+                  variant="ghost"
+                >
+                  取消任务
+                </Button>
+              )}
+            </div>
+          </div>
+        )}
+        {!current ? (
+          <div role="status" className="flex flex-1 flex-col items-center justify-center gap-2 text-muted-foreground">
+            {loadFailed ? (
+              <>
+                无法连接 Iris 服务
+                <Button onClick={() => void reload()} variant="outline">重新连接</Button>
+              </>
+            ) : "正在载入会话…"}
+          </div>
+        ) : (
+          <GenerativeUIProvider onAction={handleGenerativeAction}>
+            <ChatConversation
+              key={current.id}
+              compactContext={activeContextRef}
+              delegateActions={delegateActions}
+              messages={messages}
+              onApproval={handleApproval}
+              streamView={streamView}
+            />
+          </GenerativeUIProvider>
+        )}
+      </div>
+    )
+  }, [
+    viewingSubagent,
+    effectiveMainId,
+    conversations,
+    refreshConversationList,
+    workspaceController,
+    currentId,
+    currentSummary,
+    current,
+    loadFailed,
+    reload,
+    handleGenerativeAction,
+    activeContextRef,
+    delegateActions,
+    messages,
+    handleApproval,
+  ])
+
+  const renderA2uiBrowser = useCallback(
+    (instanceId?: string): React.ReactNode => (
+      <div className="flex min-h-0 min-w-0 w-full flex-1 flex-col [&>aside]:min-h-0">
+        <BrowserPanel
+          conversationId={currentId === LEGACY_CONVERSATION_ID ? null : currentId}
+          ownerKey="main"
+          preferredInstanceId={instanceId ?? preferredBrowserInstance}
+          onClose={() => {
+            void workspaceController.setBrowserViewVisible(false)
+          }}
+          onToast={flash}
+        />
+      </div>
+    ),
+    [currentId, preferredBrowserInstance, workspaceController, flash]
+  )
+
+  const renderA2uiSidebar = useCallback((): React.ReactNode => (
+    <div className="flex h-full w-full min-w-0 flex-col overflow-hidden">
+      <AgentSidebar
+        agents={agents}
+        conversations={conversations}
+        contextRef={activeContextRef}
+        viewingSubagent={viewingSubagent !== null}
+        viewingSubagentKey={
+          viewingSubagent
+            ? `${viewingSubagent.agent_ref}!${viewingSubagent.context_id}`
+            : null
+        }
+        streamingIds={streamingIds}
+        currentAgentRef={currentAgentRef}
+        currentConversationId={currentId}
+        mainConversationId={effectiveMainId}
+        openWindows={openWindows}
+        onNewConversation={async (agentRef) => {
+          setViewingSubagent(null)
+          await newConversation(agentRef)
+        }}
+        onRefreshAgents={refreshAgents}
+        onSelectConversation={async (id) => {
+          setViewingSubagent(null)
+          await switchConversation(id)
+        }}
+        onSelectMain={handleSelectMain}
+        onFocusWindow={handleFocusWindow}
+        onViewSubagent={handleViewSubagent}
+        onOpenSubagentWindow={handleOpenSubagentWindow}
+        onOpenConversationWindow={handleOpenConversationWindow}
+        onSetArchived={handleSetArchived}
+        onNotify={flash}
+      />
+    </div>
+  ), [
+    agents,
+    conversations,
+    activeContextRef,
+    viewingSubagent,
+    streamingIds,
+    currentAgentRef,
+    currentId,
+    effectiveMainId,
+    openWindows,
+    newConversation,
+    refreshAgents,
+    switchConversation,
+    handleSelectMain,
+    handleFocusWindow,
+    handleViewSubagent,
+    handleOpenSubagentWindow,
+    handleOpenConversationWindow,
+    handleSetArchived,
+    flash,
+  ])
+
+  const renderA2uiComposer = useCallback((opts?: { placeholder?: string }): React.ReactNode => {
+    if (viewingSubagent) return null
+    return (
+      <div className="w-full shrink-0 border-t border-border/40 bg-background/90 px-3 pb-1.5 pt-1">
+        <Composer
+          model={state?.model}
+          onConfigure={() => setDialogOpen(true)}
+          empty={false}
+          onSuggestion={(text) => void sendMessageRef.current(text)}
+          onStop={() => void stopStreaming()}
+          onSubmit={(text) => void sendMessageRef.current(text)}
+          placeholder={
+            opts?.placeholder ??
+            (currentSummary?.origin === "peer"
+              ? "补充指令，仍按该设备的权限执行"
+              : undefined)
+          }
+          streaming={streaming}
+        />
+      </div>
+    )
+  }, [viewingSubagent, state?.model, currentSummary?.origin, stopStreaming, streaming])
+
+  const uiUpdating = useMemo(
+    () =>
+      computeUiUpdating({
+        messages,
+        workspaceRevision: wsControllerSnap.revision,
+        controllerLoading: wsControllerSnap.loading,
+        hasSurface: Boolean(wsControllerSnap.surface),
+        localUpdating: wsControllerSnap.updating,
+      }),
+    [
+      messages,
+      wsControllerSnap.revision,
+      wsControllerSnap.loading,
+      wsControllerSnap.surface,
+      wsControllerSnap.updating,
+    ]
+  )
+
+  const handleA2uiSwitchConversation = useCallback((conversationId: string) => {
+    const found = conversationsRef.current.find(
+      (c) => c.id === conversationId || c.context_id === conversationId
+    )
+    setViewingSubagent(null)
+    void switchConversationRef.current(found?.id ?? conversationId)
+  }, [])
+
+  const handleA2uiOpenBrowserInstance = useCallback(
+    (instanceId: string) => {
+      if (instanceId) setPreferredBrowserInstance(instanceId)
+      if (uiModeRef.current === "a2ui_responsive") {
+        void workspaceController.setBrowserViewVisible(true, instanceId)
+      } else {
+        setBrowserOpen(true)
+      }
+    },
+    [workspaceController]
+  )
+
+  const windowContext = useMemo<WorkspaceWindowContextValue>(
+    () => ({
+      agentRef: activeContextRef?.agent_ref ?? currentAgentRef,
+      contextId: activeContextRef?.context_id ?? current?.context_id ?? currentSummary?.context_id ?? currentId,
+      renderConversation: () => renderA2uiConversation(),
+      renderBrowser: renderA2uiBrowser,
+      renderSidebar: () => renderA2uiSidebar(),
+      renderMessageStream: (opts) => renderA2uiConversation(opts),
+      renderComposer: (opts) => renderA2uiComposer(opts),
+      sendVisibleMessage: (text: string) => {
+        void sendMessageRef.current(text)
+      },
+      switchConversation: handleA2uiSwitchConversation,
+      openBrowserInstance: handleA2uiOpenBrowserInstance,
+      openSettings: () => setDialogOpen(true),
+      openTools: () => setToolsOpen(true),
+    }),
+    [
+      activeContextRef,
+      currentAgentRef,
+      current?.context_id,
+      currentSummary?.context_id,
+      currentId,
+      renderA2uiConversation,
+      renderA2uiBrowser,
+      renderA2uiSidebar,
+      renderA2uiComposer,
+      handleA2uiSwitchConversation,
+      handleA2uiOpenBrowserInstance,
+    ]
+  )
+
+  useEffect(() => {
+    workspaceController.setWindowContext(windowContext)
+  }, [workspaceController, windowContext])
+
   return (
     <TooltipProvider>
       <div className="iris-shell relative flex h-dvh w-full flex-col overflow-hidden text-foreground">
         <TopBar
           loadFailed={loadFailed}
+          uiUpdating={uiUpdating}
           leadingSlot={
             <Button
-              aria-expanded={sidebarOpen}
-              aria-label={sidebarOpen ? "收起侧边栏" : "展开侧边栏"}
+              aria-expanded={uiMode === "a2ui_responsive" ? wsControllerSnap.hasSidebarView : sidebarOpen}
+              aria-label={(uiMode === "a2ui_responsive" ? wsControllerSnap.hasSidebarView : sidebarOpen) ? "收起侧边栏" : "展开侧边栏"}
               className="topbar-sidebar-btn size-[26px] shrink-0 rounded-[5px] p-0 text-muted-foreground hover:text-foreground"
               onClick={toggleSidebar}
               size="icon-sm"
-              title={sidebarOpen ? "收起侧边栏 (Ctrl+B)" : "展开侧边栏 (Ctrl+B)"}
+              title={((uiMode === "a2ui_responsive" ? wsControllerSnap.hasSidebarView : sidebarOpen) ? "收起侧边栏" : "展开侧边栏") + " (Ctrl+B)"}
               type="button"
               variant="ghost"
             >
@@ -1157,14 +1455,23 @@ function MainWorkspace() {
               </Button>
             ) : undefined
           }
-          browserOpen={browserOpen}
+          browserOpen={uiMode === "a2ui_responsive" ? wsControllerSnap.hasBrowserView : browserOpen}
           hasMessages={messages.length > 0}
           onArchive={handleArchive}
           onOpenPeers={() => setPeersOpen(true)}
           onOpenSettings={() => setDialogOpen(true)}
           onOpenTools={() => setToolsOpen(true)}
           onResetSession={handleReset}
-          onToggleBrowser={() => setBrowserOpen((v) => !v)}
+          onToggleBrowser={() => {
+            if (uiMode === "a2ui_responsive") {
+              void workspaceController.setBrowserViewVisible(
+                !wsControllerSnap.hasBrowserView,
+                preferredBrowserInstance ?? undefined
+              )
+            } else {
+              setBrowserOpen((v) => !v)
+            }
+          }}
           state={state}
           streaming={streaming}
         />
@@ -1173,44 +1480,13 @@ function MainWorkspace() {
         <div
           className="relative z-10 flex min-h-0 flex-1 overflow-hidden"
         >
-          {/* 左侧常驻主工作台导航侧栏：任何宽度下都在正常文档流中，绝不浮层遮挡会话 */}
-          {sidebarOpen && (
+          {/* A2UI 全画板模式下侧栏由画布内 SidebarView 渲染；非 A2UI 模式保留固定侧栏 */}
+          {sidebarOpen && uiMode !== "a2ui_responsive" && (
             <aside
               className="relative z-10 flex session-rail min-w-0 shrink-0 flex-col border-r bg-sidebar"
               style={{ width: sidebarWidth }}
             >
-              <AgentSidebar
-                agents={agents}
-                conversations={conversations}
-                contextRef={activeContextRef}
-                viewingSubagent={viewingSubagent !== null}
-                viewingSubagentKey={
-                  viewingSubagent
-                    ? `${viewingSubagent.agent_ref}!${viewingSubagent.context_id}`
-                    : null
-                }
-                streamingIds={streamingIds}
-                currentAgentRef={currentAgentRef}
-                currentConversationId={currentId}
-                mainConversationId={effectiveMainId}
-                openWindows={openWindows}
-                onNewConversation={async (agentRef) => {
-                  setViewingSubagent(null)
-                  await newConversation(agentRef)
-                }}
-                onRefreshAgents={refreshAgents}
-                onSelectConversation={async (id) => {
-                  setViewingSubagent(null)
-                  await switchConversation(id)
-                }}
-                onSelectMain={handleSelectMain}
-                onFocusWindow={handleFocusWindow}
-                onViewSubagent={handleViewSubagent}
-                onOpenSubagentWindow={handleOpenSubagentWindow}
-                onOpenConversationWindow={handleOpenConversationWindow}
-                onSetArchived={handleSetArchived}
-                onNotify={flash}
-              />
+              {renderA2uiSidebar()}
               <div
                 aria-label="拖动调整侧栏宽度，双击恢复默认"
                 aria-orientation="vertical"
@@ -1229,8 +1505,12 @@ function MainWorkspace() {
           )}
           <div className="workspace relative z-10 min-w-0 flex-1">
             <div className="split flex h-full w-full">
-              {/* 主列：对话 + 输入框（或主窗口内嵌查看的子会话） */}
+              {/* 主列：A2UI 工作区（响应式）或原固定对话 + 输入框（预设紧凑） */}
               <div className="chat-column relative flex min-h-0 min-w-0 flex-1 flex-col">
+                {uiMode === "a2ui_responsive" ? (
+                  <A2uiWorkspace controller={workspaceController} windowContext={windowContext} />
+                ) : (
+                <>
                 {viewingSubagent ? (
                   <ContextSessionView
                     agentRef={viewingSubagent.agent_ref}
@@ -1305,10 +1585,12 @@ function MainWorkspace() {
                 )}
                   </>
                 )}
+                </>
+                )}
               </div>
 
-              {/* 右侧内嵌浏览器分栏：打开时才渲染，极细左边框与左侧会话分隔 */}
-              {browserOpen && (
+              {/* 右侧内嵌浏览器分栏：仅预设紧凑模式固定挂载；A2UI 模式由工作区 BrowserView 渲染 */}
+              {uiMode !== "a2ui_responsive" && browserOpen && (
                 <div className="browser-pane relative shrink-0">
                   <BrowserPanel
                     conversationId={

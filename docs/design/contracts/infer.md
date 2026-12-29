@@ -89,8 +89,8 @@
   - `GET /agents`、根 `agent-card.json`、单卡 `agent-card.json` 与 `/agents/{id}/...` 分发统一应用卡片过滤，且这些接口返回的 `AgentCard` 接口 URL 以 `public_base` 为基址生成（`/agents/<id>/jsonrpc` 与 `/agents/<id>/rest`，对端门控卡声明 HTTP Bearer scheme）。
   - **metadata 唯一最终改写规则**（门控在请求进入官方 handler 前统一做，外层网关只出 `GateDecision` 不自行改 body）：
     1. 对 `SendMessage` / `SendStreamingMessage`（及 REST 对应 message:send / message:stream）若 `message.contextId` 为空，先生成 32 位随机小写 hex `contextId` 写入 `message.contextId`。
-    2. 从请求级 `params.metadata`（`SendMessageRequest.metadata`）与消息级 `params.message.metadata`（含 REST 对应位置）中**一律删除**保留键：`iris.mcp`、`iris.parent_task_id`、`iris.usage` 及所有 `khala.` 前缀键；`iris.trace_id` 仅保留格式合法者（否则删除后由服务端生成新随机值）。
-    3. 根据 `mcp_injection`：`ReplaceWith(list)` 把 `list` 写进请求级 `params.metadata["iris.mcp"]`；`Deny` 不写；`AllowClient` 保留客户端请求级 `iris.mcp`（仅允许内部可信入口选这个值）。
+    2. 从请求级 `params.metadata`（`SendMessageRequest.metadata`）与消息级 `params.message.metadata`（含 REST 对应位置）中**一律删除**保留键：`iris.mcp`、`iris.parent_task_id`、`iris.usage`、`iris.system_instructions` 及所有 `khala.` 前缀键；`iris.trace_id` 仅保留格式合法者（否则删除后由服务端生成新随机值）。
+    3. 根据 `mcp_injection`：`ReplaceWith(list)` 把 `list` 写进请求级 `params.metadata["iris.mcp"]`；`Deny` 不写；`AllowClient` 保留客户端请求级 `iris.mcp`（仅允许内部可信入口选这个值）。门控路由一律剥除 `iris.system_instructions`；只有不走门控的内部可信 `external_router`（Bearer 为内存 `infer_token`）允许它透传到执行器。
     4. 把 `allow_parent_task_id` 与 `scope_allow_delegate` 放进请求扩展，`dispatch` 先剥外部伪造的 `x-iris-principal`、`x-iris-allow-parent-task`、`x-iris-scope-allow-delegate` 头，再从扩展写内部头供 `ExecutorContext.service_params` 读取。
   - 门控中间件把 `Principal` 放进请求扩展，`dispatch` 继续执行「先删外部 `x-iris-principal` 头、再写扩展中的主体头」的现有逻辑。
   - 门控路由**只包含 A2A 卡片与任务路由**，绝不合并 `/cards`、`/provider`。
@@ -142,6 +142,7 @@
 | 键 | 方向 | 格式 | 语义与校验 |
 | --- | --- | --- | --- |
 | `iris.mcp`（常量 `META_MCP`） | 请求读入 | **`Vec<McpConfig>` JSON 数组** | 非数组或结构非法 → `INVALID_PARAMS`（-32602）；连接或列工具失败 → `INTERNAL_ERROR`（-32603）；门控默认剥外部值并按 `ReplaceWith` 写服务端可信值 |
+| `iris.system_instructions`（常量 `META_SYSTEM_INSTRUCTIONS`，目标新增） | 请求读入（仅内部可信 `external_router` 保留） | 非纯空白 UTF-8 字符串，UTF-8 字节长度 ≤ 65,536（64KB） | 本轮临时附加系统指令：交 `core::Inference::with_ephemeral_system`，只在 `Inference::request()` 生成的临时 `messages` 里插入基础 `system` 消息之后（折叠开启时也在 `render_view` 之后插入），**不写入 `self.context`、不持久化到 `infer.db`、不进折叠账本**，下一轮未携带即失效；非字符串、全空白或超长 → `INVALID_PARAMS`（-32602）；门控入站剥除，`delegate` 子任务与跨机出站不携带 |
 | `iris.parent_task_id`（常量 `META_PARENT_TASK_ID`） | 请求读入 | 非空字符串 | 仅同一 infer 实例内做父任务存在与归属校验；跨实例门控 `allow_parent_task_id=false` 强制剥离/不发送 |
 | `iris.trace_id`（常量 `META_TRACE_ID`，目标新增） | 请求读入并透传/写出 | 1–64 位 ASCII 字母数字或 `-`（推荐 32 位小写 hex） | 只作跨机与跨代理链路追踪，不参与鉴权；格式非法时忽略并生成新值；终态 metadata 可携带便于对账 |
 | `iris.usage`（常量 `META_USAGE`） | 响应写出（入站只删不写） | rig `Usage` 序列化 JSON | 写在终态 status update 与终态答案 artifact 的 metadata；门控入口删除入站同名键防伪造用量 |
@@ -173,7 +174,7 @@
 
 ## 5. `core::Inference` 循环契约
 
-1. 会话恢复与入栈：按会话键 `load`；空上下文先 `push(system_prompt)`（卡片 `system_prompt` 为空时按工具自动生成默认提示词），再 `push(user prompt)`。提示入栈后立刻调度一次持久化，之后每个 step 完成 hook 再持久化一次；任务结束写最后一份并等落盘（先发出答案再 flush，落盘失败只告警不把成功回合改判失败）。
+1. 会话恢复与入栈：按会话键 `load`；空上下文先 `push(system_prompt)`（卡片 `system_prompt` 为空时按工具自动生成默认提示词），再 `push(user prompt)`。提示入栈后立刻调度一次持久化，之后每个 step 完成 hook 再持久化一次；任务结束写最后一份并等落盘（先发出答案再 flush，落盘失败只告警不把成功回合改判失败）。**临时系统指令隔离**：带合法 `iris.system_instructions` 的任务调用 `Inference::with_ephemeral_system(...)`，由 `Inference::request()` 在每次构造模型请求（折叠开启时先 `render_view`）后把临时 system 消息插入首条 system 消息之后；持久化上下文 `self.context` 与 step hook 保存的对象不含它。测试须验证「首轮带 `iris.system_instructions`、第二轮不带时，第二轮模型请求历史与持久化 store 中均无该文本」。
 2. 工具来源与每任务动态装配顺序：
    1. `default_mcp`（启动时连一次的基础工具）
    2. 卡片 `mcp`（建卡/改卡时连接并校验，连不上则保存失败返回 400；更新时只换工具列表与 runtime 快照，非 MCP 字段更新不换 `instance`）

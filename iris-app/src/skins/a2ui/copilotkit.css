@@ -1,0 +1,114 @@
+/* CopilotKit 工作流风：#007bff 品牌蓝、浅灰画布（亮 #f6f8fa / 暗 #0d1117）、8px 步骤工作流卡。 */
+.a2ui-skin-copilotkit {
+  --a2ui-bg: #f6f8fa;
+  --a2ui-card: #ffffff;
+  --a2ui-fg: #111827;
+  --a2ui-muted-bg: #f3f4f6;
+  --a2ui-muted-fg: #6b7280;
+  --a2ui-border: #e5e7eb;
+  --a2ui-input-border: #d1d5db;
+  --a2ui-primary: #007bff;
+  --a2ui-primary-hover: #006ae6;
+  --a2ui-on-primary: #ffffff;
+  --a2ui-secondary: #e8f2ff;
+  --a2ui-on-secondary: #0056b3;
+  --a2ui-success: #16a34a;
+  --a2ui-warning: #d97706;
+  --a2ui-error: #dc2626;
+  --a2ui-radius: 8px;
+  --a2ui-control-radius: 8px;
+  --a2ui-input-radius: 8px;
+  --a2ui-badge-radius: 8px;
+  --a2ui-control-h: 32px;
+  --a2ui-font-size: 14px;
+  --a2ui-text-body-size: 14px;
+  --a2ui-line-height: 21px;
+  --a2ui-gap: 10px;
+  --a2ui-card-pad: 13px;
+  --a2ui-card-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
+  --a2ui-root-bg: #f6f8fa;
+  --a2ui-root-padding: 8px;
+}
+
+.a2ui-skin-copilotkit .a2ui-card {
+  border-color: #dbe7f7;
+}
+
+.a2ui-skin-copilotkit .a2ui-btn {
+  padding: 0 13px;
+}
+
+.a2ui-skin-copilotkit .a2ui-step-list {
+  gap: 8px;
+}
+
+.a2ui-skin-copilotkit .a2ui-step {
+  background: #f6f8fa;
+  border: 1px solid #e5e7eb;
+  border-left: 3px solid #cbd5e1;
+  border-radius: 6px;
+  padding: 8px 10px;
+}
+
+.a2ui-skin-copilotkit .a2ui-step-running {
+  background: #f2f8ff;
+  border-color: rgba(0, 123, 255, 0.3);
+  border-left-color: #007bff;
+}
+
+.a2ui-skin-copilotkit .a2ui-step-done {
+  border-left-color: #16a34a;
+}
+
+.a2ui-skin-copilotkit .a2ui-step-error {
+  border-left-color: #dc2626;
+}
+
+.a2ui-skin-copilotkit .a2ui-step-icon {
+  background: transparent;
+  width: 16px;
+}
+
+.a2ui-skin-copilotkit .a2ui-step-status {
+  font-weight: 600;
+}
+
+.dark .a2ui-skin-copilotkit {
+  --a2ui-bg: #0d1117;
+  --a2ui-card: #161b22;
+  --a2ui-fg: #e5e7eb;
+  --a2ui-muted-bg: #21262d;
+  --a2ui-muted-fg: #9ca3af;
+  --a2ui-border: #2e323a;
+  --a2ui-input-border: #30363d;
+  --a2ui-primary: #007bff;
+  --a2ui-primary-hover: #2b93ff;
+  --a2ui-on-primary: #ffffff;
+  --a2ui-secondary: rgba(0, 123, 255, 0.16);
+  --a2ui-on-secondary: #79b8ff;
+  --a2ui-card-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+  --a2ui-root-bg: #0d1117;
+}
+
+.dark .a2ui-skin-copilotkit .a2ui-card {
+  border-color: #2e3a4d;
+}
+
+.dark .a2ui-skin-copilotkit .a2ui-step {
+  background: #1b222c;
+  border-color: #2e323a;
+  border-left-color: #4b5563;
+}
+
+.dark .a2ui-skin-copilotkit .a2ui-step-running {
+  background: rgba(0, 123, 255, 0.1);
+  border-left-color: #3b9eff;
+}
+
+.dark .a2ui-skin-copilotkit .a2ui-step-done {
+  border-left-color: #22c55e;
+}
+
+.dark .a2ui-skin-copilotkit .a2ui-step-error {
+  border-left-color: #ef4444;
+}

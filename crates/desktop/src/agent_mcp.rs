@@ -678,6 +678,9 @@ async fn execute_tool(
     if name.starts_with("card_") {
         return crate::card_tools::call_card(state, name, input).await;
     }
+    if name.starts_with("ui_") {
+        return crate::ui_workspace::call_ui(state, &scope, name, input).await;
+    }
     if name.starts_with("local_") {
         // 取消令牌按 scope 对应会话取：显式取消 / reset 会立刻杀掉进程组。
         let cancel = state
@@ -705,7 +708,8 @@ fn call_render_ui(input: &Value) -> Result<String, String> {
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| "html 不能为空（请提供卡片 HTML）".to_string())?;
-    if html.len() > 200_000 {
+    // 前后端统一 200 KiB（204800 UTF-8 字节）。
+    if html.len() > 200 * 1024 {
         return Err("html 过长（上限 200KB）".to_string());
     }
     let title = input
@@ -973,5 +977,16 @@ mod tests {
         let parts = live.unwrap().parts;
         assert!(parts.iter().any(|part| matches!(part, crate::session::MessagePart::Tool { name, state: crate::session::ToolState::OutputAvailable, .. } if name == "memory_write")));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn render_ui_前后端统一按204800_utf8字节截断() {
+        let exactly_ok = "中".repeat(204_800 / 3) + &"a".repeat(204_800 % 3);
+        assert_eq!(exactly_ok.len(), 204_800);
+        assert!(super::call_render_ui(&serde_json::json!({ "html": exactly_ok })).is_ok());
+        let too_big = format!("{exactly_ok}a");
+        assert!(super::call_render_ui(&serde_json::json!({ "html": too_big })).is_err());
+        let in_gap = "a".repeat(200_100);
+        assert!(super::call_render_ui(&serde_json::json!({ "html": in_gap })).is_ok());
     }
 }

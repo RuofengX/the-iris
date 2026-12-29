@@ -1,0 +1,94 @@
+/* Iris 原生：严格 Compact Chrome 1.0（4px 控件/卡片、0 圆角标签行、26px 控件高、禁 999px 胶囊）。 */
+.a2ui-skin-iris {
+  --a2ui-bg: transparent;
+  --a2ui-card: var(--card, #ffffff);
+  --a2ui-fg: var(--foreground, #1e242b);
+  --a2ui-muted-bg: var(--muted, #f0f2f5);
+  --a2ui-muted-fg: var(--muted-foreground, #5b6673);
+  --a2ui-border: var(--border, #d4dae2);
+  --a2ui-input-border: var(--input, #c4cdd8);
+  --a2ui-primary: var(--primary, #35536d);
+  --a2ui-on-primary: var(--primary-foreground, #ffffff);
+  --a2ui-secondary: var(--secondary, #f0f2f5);
+  --a2ui-on-secondary: var(--secondary-foreground, #1e242b);
+  --a2ui-success: #18794e;
+  --a2ui-warning: #9a5b13;
+  --a2ui-error: var(--destructive, #b32940);
+  --a2ui-radius: 4px;
+  --a2ui-control-radius: 4px;
+  --a2ui-input-radius: 4px;
+  --a2ui-badge-radius: 4px;
+  --a2ui-control-h: 26px;
+  --a2ui-font-size: 12px;
+  --a2ui-text-body-size: 13px;
+  --a2ui-line-height: 20px;
+  --a2ui-gap: 6px;
+  --a2ui-card-pad: 8px;
+  --a2ui-card-shadow: none;
+  --a2ui-font-sans: "Iris Noto Sans", "Iris Noto Sans SC", system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+.a2ui-skin-iris .a2ui-tabs-list,
+.a2ui-skin-iris .a2ui-tab-trigger,
+.a2ui-skin-iris .a2ui-badge,
+.a2ui-skin-iris .a2ui-switch {
+  border-radius: 4px;
+}
+
+.a2ui-skin-iris .a2ui-switch [data-slot="switch-thumb"] {
+  border-radius: 2px;
+}
+
+.a2ui-skin-iris .a2ui-tabs-list {
+  border-radius: 0;
+  background: transparent;
+  border: none;
+  border-bottom: 1px solid var(--a2ui-border);
+  padding: 0;
+  gap: 0;
+  border-radius: 0;
+}
+
+.a2ui-skin-iris .a2ui-tab-trigger {
+  border: none;
+  border-bottom: 2px solid transparent;
+  padding: 0 8px;
+  height: 24px;
+  min-height: 24px;
+}
+
+.a2ui-skin-iris .a2ui-tab-trigger[data-state="active"] {
+  background: transparent;
+  color: var(--a2ui-primary);
+  border-bottom-color: var(--a2ui-primary);
+}
+
+.a2ui-skin-iris .a2ui-stat {
+  padding: 6px 8px;
+}
+
+.a2ui-skin-iris .a2ui-stat-value {
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.a2ui-skin-iris .a2ui-btn {
+  height: 26px;
+  min-height: 26px;
+  padding: 0 9px;
+}
+
+.a2ui-skin-iris .a2ui-btn .a2ui-text {
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.a2ui-skin-iris .a2ui-text-caption {
+  font-size: 11px;
+  line-height: 16px;
+}
+
+.dark .a2ui-skin-iris {
+  --a2ui-success: #4cc38a;
+  --a2ui-warning: #e5a748;
+}

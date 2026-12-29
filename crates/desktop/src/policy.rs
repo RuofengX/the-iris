@@ -49,11 +49,31 @@ impl Default for PolicyConfig {
 /// 四套预设：严格、标准、宽松、全放行。
 pub fn builtin_sets() -> BTreeMap<String, BTreeMap<String, PolicyValue>> {
     let mut sets = BTreeMap::new();
-    sets.insert("strict".to_string(), strict());
-    sets.insert("standard".to_string(), standard());
-    sets.insert("relaxed".to_string(), relaxed());
-    sets.insert("open".to_string(), open());
+    sets.insert("strict".to_string(), with_ui_defaults(strict(), "strict"));
+    sets.insert(
+        "standard".to_string(),
+        with_ui_defaults(standard(), "standard"),
+    );
+    sets.insert(
+        "relaxed".to_string(),
+        with_ui_defaults(relaxed(), "relaxed"),
+    );
+    sets.insert("open".to_string(), with_ui_defaults(open(), "open"));
     sets
+}
+
+/// 界面工具预设默认：`ui_get` 全放行，`ui_update` 仅严格模式审查，其余放行。
+fn with_ui_defaults(
+    mut set: BTreeMap<String, PolicyValue>,
+    preset: &str,
+) -> BTreeMap<String, PolicyValue> {
+    use PolicyValue::*;
+    set.insert("ui_get".to_string(), Allow);
+    set.insert(
+        "ui_update".to_string(),
+        if preset == "strict" { Ask } else { Allow },
+    );
+    set
 }
 
 fn set(entries: &[(&str, PolicyValue)]) -> BTreeMap<String, PolicyValue> {
@@ -318,5 +338,33 @@ mod tests {
         assert_eq!(cfg.value_for("skill_write"), PolicyValue::Allow);
         assert_eq!(cfg.value_for("skill_delete"), PolicyValue::Ask);
         assert!(cfg.sets.contains_key("open") && !cfg.upgrade_builtin_entries());
+    }
+
+    #[test]
+    fn ui_工具预设默认与迁移只补缺失键() {
+        let mut cfg = PolicyConfig {
+            active: "strict".into(),
+            sets: BTreeMap::from([(
+                "strict".into(),
+                BTreeMap::from([
+                    ("*".into(), PolicyValue::Allow),
+                    ("ui_get".into(), PolicyValue::Off),
+                ]),
+            )]),
+        };
+        assert!(cfg.upgrade_builtin_entries());
+        assert_eq!(
+            cfg.value_for("ui_get"),
+            PolicyValue::Off,
+            "用户显式设置不覆盖"
+        );
+        assert_eq!(cfg.value_for("ui_update"), PolicyValue::Ask);
+
+        for preset in ["standard", "relaxed", "open"] {
+            cfg.sets = super::builtin_sets();
+            cfg.active = preset.to_string();
+            assert_eq!(cfg.value_for("ui_get"), PolicyValue::Allow);
+            assert_eq!(cfg.value_for("ui_update"), PolicyValue::Allow, "{preset}");
+        }
     }
 }

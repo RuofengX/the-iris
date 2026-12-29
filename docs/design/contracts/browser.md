@@ -207,12 +207,13 @@ Tab 生命周期规则：
 | GET | `/api/browser/instances` | 界面查询全部浏览器实例（含当前会话可见标记、各 tab 摘要、控制权归属） |
 | POST | `/api/browser/open` | 界面手动为某会话开实例（body `{conversation_id, url?}`） |
 | GET | `/api/browser/instances/{instance_id}` | 查询单实例详情（含最新 `tabs`、`input_state`、`window_mode`、`headless`），供界面轮询或操作后刷新 |
-| POST | `/api/browser/instances/{instance_id}/tabs` | 界面新建标签（body `{url?}`），返回最新实例详情 |
-| POST | `/api/browser/instances/{instance_id}/tabs/{tab_id}/activate` | 界面切换标签（内部用 `Target.activateTarget`），返回最新实例详情 |
-| DELETE | `/api/browser/instances/{instance_id}/tabs/{tab_id}` | 界面关闭标签（最后一个自动补空白页），返回最新实例详情 |
-| POST | `/api/browser/instances/{instance_id}/navigate` | 界面导航（body `{tab_id?, url}`，URL 白名单同 `browser_goto`），返回最新实例详情 |
+| POST | `/api/browser/instances/{instance_id}/tabs` | 界面新建标签（body `{url?}`），返回最新实例详情；**锁定态返回 409 `{error:"当前窗口已锁定，请先点击画面解锁后再新建标签"}`** |
+| POST | `/api/browser/instances/{instance_id}/tabs/{tab_id}/activate` | 界面切换标签（内部用 `Target.activateTarget`），返回最新实例详情；**锁定态返回 409 JSON 错误**（模型 MCP `browser_switch_tab` 直调 `manager.activate_tab`，不受此 HTTP 门控影响） |
+| DELETE | `/api/browser/instances/{instance_id}/tabs/{tab_id}` | 界面关闭标签（最后一个自动补空白页），返回最新实例详情；**锁定态返回 409 JSON 错误** |
+| POST | `/api/browser/instances/{instance_id}/navigate` | 界面导航（body `{tab_id?, url}`，URL 白名单同 `browser_goto`），返回最新实例详情；**锁定态返回 409 JSON 错误** |
+| POST | `/api/browser/instances/{instance_id}/viewport` | 调整内嵌视口：body `{width, height, device_scale_factor?}`（`width`/`height` 为面板 CSS 像素、后端夹在 40–8192；`device_scale_factor` 省略默认 1.0，经有限性检查夹在 0.5–4.0）；后端 `Emulation.setDeviceMetricsOverride` 传对应 `deviceScaleFactor`（不再写死 1），推流 `Page.startScreencast` 不设固定 `maxWidth:2560` 上限以保留真实物理分辨率 |
 | POST | `/api/browser/ticket` | body `{instance_id}`，返回 `{ticket, view_token, expires_in_secs}`（短时效一次性 ticket，用于内嵌画面 WebSocket 连接鉴权与 `view_token` 输入鉴权） |
-| POST | `/api/browser/instances/{instance_id}/focus` | 界面按钮聚焦原生 Chrome 窗口 |
+| POST | `/api/browser/instances/{instance_id}/focus` | 原生窗口置前接口（保留作接口兼容/调试；**前端 `browser-panel.tsx` 已移除「弹出窗口 / 将原生浏览器窗口置前」按钮**及其 handler，原生弹窗仍由交接流程自动浮出） |
 | POST | `/api/browser/instances/{instance_id}/control` | body `{"action":"unlock"}` 或 `{"action":"lock"}`（**仅本机用户界面可调**，不是 MCP 工具）：`unlock` 将实例切到 `unlocked`；`lock` 切回 `locked` 交还模型控制权。后端严格校验调用来自本机 UI（与 CSRF/会话凭据规则一致） |
 | POST | `/api/browser/instances/{instance_id}/share` | body `{"conversation_id":"..."}`：用户显式把该实例共享给另一个本地会话（加进对方 scope 可见集合）；仅回环人工操作 |
 | GET | `/api/browser/stream`（WebSocket） | 内嵌面板订阅指定实例当前 tab 的 screencast 帧（连接参数带一次性短时效 ticket，由界面先调 `POST /api/browser/ticket` 获取，防其他网页乱连 WS） |
@@ -229,7 +230,7 @@ Tab 生命周期规则：
 4. **跨作用域实例隔离**：MCP 每个工具调用都按 `scope_token` 查 `ScopeRegistry` 校验 `allowed_scopes`，禁止跨会话偷控他人浏览器；远端 `peer` 会话一律不挂 `/api/browser/mcp`。
 5. **密码不回显**：`browser_read` 过滤所有 password 字段值；`browser_type` 对 password 字段不回显；`browser_fill_password` 只注不返且校验当前页面 origin 与密码库记录 origin 一致（防把 A 站密码填进钓鱼 B 站）；`browser_cdp` 默认全预设 `off` 且黑名单 `Runtime.evaluate` 等读值命令。
 6. **U盾 PIN 不经过模型**：只走原生弹窗 + `browser_handoff` 人在回路。
-7. **输入锁定双保险与模型不可解锁**：`locked` 下前端不发画面输入事件，且 `/api/browser/input` 服务端仍强制丢弃并返回错误；`unlocked` 下 MCP 所有针对该实例的工具一律返回 `目前用户正在操作，请稍等`。解锁/锁定接口只在回环管理 API 提供，不注册为 MCP 工具。
+7. **输入锁定双保险与模型不可解锁**：`locked` 下前端不发画面输入事件，且 `/api/browser/input` 服务端仍强制丢弃并返回错误；**此外 `locked` 下界面标签切换/新建/关闭与地址栏输入、前往按钮在前端禁用且 handler 二次检查 `inputStateRef`，后端界面 HTTP 接口（tabs/activate/navigate）同样强制检查 `instance.unlocked()`，锁定则返回 409 JSON `{error}`**（只拦界面 HTTP，不拦模型 MCP 直接调 `manager`）；切到锁定态时清空未提交地址输入并回显当前标签 URL。`unlocked` 下 MCP 所有针对该实例的工具一律返回 `目前用户正在操作，请稍等`。解锁/锁定接口只在回环管理 API 提供，不注册为 MCP 工具。
 
 ## 10. 复用评估（不造轮子核对）
 

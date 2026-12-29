@@ -842,11 +842,12 @@ export function browserControl(
 export function browserSetViewport(
   instanceId: string,
   width: number,
-  height: number
+  height: number,
+  deviceScaleFactor = 1
 ): Promise<unknown> {
   return request(`/api/browser/instances/${encodeURIComponent(instanceId)}/viewport`, {
     method: "POST",
-    body: JSON.stringify({ width, height }),
+    body: JSON.stringify({ width, height, device_scale_factor: deviceScaleFactor }),
   })
 }
 

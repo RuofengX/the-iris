@@ -1,0 +1,66 @@
+/* 官方 Basic：作用域内 --a2ui-* 变量（4px 圆角、16px 正文、官方蓝 #1177ee），不调用 injectBasicCatalogStyles。 */
+.a2ui-skin-basic {
+  --a2ui-color-background: #eeeeee;
+  --a2ui-color-on-background: #333333;
+  --a2ui-color-surface: #f5f5f5;
+  --a2ui-color-on-surface: #333333;
+  --a2ui-color-primary: #1177ee;
+  --a2ui-color-on-primary: #ffffff;
+  --a2ui-color-secondary: #dddddd;
+  --a2ui-color-on-secondary: #333333;
+  --a2ui-color-border: #cccccc;
+  --a2ui-border-radius: 0.25rem;
+  --a2ui-grid-base: 0.5rem;
+  --a2ui-font-size: 16px;
+
+  --a2ui-bg: var(--a2ui-color-background);
+  --a2ui-card: var(--a2ui-color-surface);
+  --a2ui-fg: var(--a2ui-color-on-surface);
+  --a2ui-muted-bg: var(--a2ui-color-secondary);
+  --a2ui-muted-fg: #555555;
+  --a2ui-border: var(--a2ui-color-border);
+  --a2ui-input-border: #bbbbbb;
+  --a2ui-primary: var(--a2ui-color-primary);
+  --a2ui-on-primary: var(--a2ui-color-on-primary);
+  --a2ui-secondary: var(--a2ui-color-secondary);
+  --a2ui-on-secondary: var(--a2ui-color-on-secondary);
+  --a2ui-radius: var(--a2ui-border-radius);
+  --a2ui-control-radius: var(--a2ui-border-radius);
+  --a2ui-input-radius: var(--a2ui-border-radius);
+  --a2ui-badge-radius: var(--a2ui-border-radius);
+  --a2ui-control-h: 38px;
+  --a2ui-text-body-size: 16px;
+  --a2ui-line-height: 24px;
+  --a2ui-gap: calc(var(--a2ui-grid-base) * 2);
+  --a2ui-card-pad: 16px;
+  --a2ui-root-bg: var(--a2ui-color-background);
+  --a2ui-root-padding: 4px;
+}
+
+.a2ui-skin-basic .a2ui-btn {
+  padding: 0 16px;
+  font-weight: 500;
+}
+
+.a2ui-skin-basic .a2ui-input,
+.a2ui-skin-basic .a2ui-select-trigger {
+  padding: 0 10px;
+}
+
+.a2ui-skin-basic .a2ui-card-header {
+  background: color-mix(in srgb, var(--a2ui-color-secondary) 40%, transparent);
+}
+
+.dark .a2ui-skin-basic {
+  --a2ui-color-background: #111111;
+  --a2ui-color-on-background: #eeeeee;
+  --a2ui-color-surface: #1b1b1b;
+  --a2ui-color-on-surface: #eeeeee;
+  --a2ui-color-primary: #3395ff;
+  --a2ui-color-on-primary: #081625;
+  --a2ui-color-secondary: #333333;
+  --a2ui-color-on-secondary: #eeeeee;
+  --a2ui-color-border: #444444;
+  --a2ui-muted-fg: #b0b0b0;
+  --a2ui-input-border: #555555;
+}

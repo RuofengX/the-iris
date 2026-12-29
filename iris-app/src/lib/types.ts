@@ -1,5 +1,7 @@
 // 与 Rust 宿主 /api/state 对齐的类型。
 
+import type { A2uiStyle, UiMode } from "./a2ui/types"
+
 /** 工具的三元状态：开 / 审查 / 关（旧配置的 "deny" 读成 "off"）。 */
 export type PolicyValue = "allow" | "ask" | "off"
 
@@ -24,6 +26,13 @@ export type AppState = {
   session: { contextId: string | null; messages: ChatMessage[] }
   /** 本机免配对码开关（PRD 7.2 的 peer_open_pairing）。 */
   peer_open_pairing?: boolean
+  /** 界面主题与工作区 revision（GET /api/state 的可选扩展）。 */
+  ui?: {
+    mode: UiMode
+    a2ui_style: A2uiStyle
+    experimental?: boolean
+    workspace_revision: number
+  }
 }
 
 /** 统一智能体目录里的一条（GET /api/agents）。 */

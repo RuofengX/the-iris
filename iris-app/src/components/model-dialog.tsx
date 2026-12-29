@@ -18,7 +18,20 @@ import {
 } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectLabel,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select"
 import { getWorkspace, pickBrowserExecutable, getBrowserSettings, putProvider, saveBrowserSettings, updateCompactConfig } from "@/lib/api"
+import { resetUiWorkspace, undoUiWorkspace } from "@/lib/a2ui/api"
+import { changeUiExperimental, changeUiMode, changeUiStyle, useUiMode } from "@/lib/a2ui/ui-mode-store"
+import { A2UI_STYLES, type A2uiStyle, type UiMode } from "@/lib/a2ui/types"
+import { isNothingToUndoError, getMainWorkspaceController } from "@/lib/a2ui/workspace-controller"
 import type { AppState, CompactConfig } from "@/lib/types"
 
 export type ModelDialogProps = {
@@ -48,6 +61,17 @@ export function ModelDialog({
   const [compactError, setCompactError] = useState<string | null>(null)
   const [compactSaving, setCompactSaving] = useState(false)
 
+  // 界面主题（一级 mode / 二级 A2UI 风格）：立即落盘生效，失败不改共享 store 即天然回滚。
+  const { mode: uiMode, style: uiStyle, experimental } = useUiMode()
+  const [experimentalBusy, setExperimentalBusy] = useState(false)
+  const [experimentalError, setExperimentalError] = useState<string | null>(null)
+  const [uiModeBusy, setUiModeBusy] = useState(false)
+  const [uiStyleBusy, setUiStyleBusy] = useState(false)
+  const [uiModeError, setUiModeError] = useState<string | null>(null)
+  const [uiStyleError, setUiStyleError] = useState<string | null>(null)
+  const [wsActionBusy, setWsActionBusy] = useState<"undo" | "reset" | "decorate" | null>(null)
+  const [wsActionMsg, setWsActionMsg] = useState<string | null>(null)
+  const [resetConfirm, setResetConfirm] = useState(false)
   // 浏览器可执行文件路径与启动超时（独立保存，支持手动填或原生文件框选择）。
   const [browserExe, setBrowserExe] = useState("")
   const [browserTimeout, setBrowserTimeout] = useState("60")
@@ -70,9 +94,107 @@ export function ModelDialog({
     setApiKey("")
     setError(null)
     setCompactError(null)
+    setUiModeError(null)
+    setUiStyleError(null)
+    setWsActionMsg(null)
+    setResetConfirm(false)
     setBrowserError(null)
     setBrowserSavedTip(false)
   }, [open])
+
+  useEffect(() => {
+    if (!resetConfirm) return
+    const timer = window.setTimeout(() => setResetConfirm(false), 4000)
+    return () => window.clearTimeout(timer)
+  }, [resetConfirm])
+
+  async function handleModeSelect(next: UiMode) {
+    if (next === uiMode || uiModeBusy) return
+    setUiModeBusy(true)
+    setUiModeError(null)
+    try {
+      await changeUiMode(next)
+    } catch (err) {
+      setUiModeError(err instanceof Error ? err.message : "界面主题切换失败")
+    } finally {
+      setUiModeBusy(false)
+    }
+  }
+
+  async function handleExperimentalChange(next: boolean) {
+    if (experimentalBusy) return
+    setExperimentalBusy(true)
+    setExperimentalError(null)
+    try {
+      await changeUiExperimental(next)
+    } catch (err) {
+      setExperimentalError(err instanceof Error ? err.message : "实验性功能开关保存失败")
+    } finally {
+      setExperimentalBusy(false)
+    }
+  }
+
+  async function handleStyleSelect(next: A2uiStyle) {
+    if (next === uiStyle || uiStyleBusy) return
+    setUiStyleBusy(true)
+    setUiStyleError(null)
+    try {
+      await changeUiStyle(next)
+    } catch (err) {
+      setUiStyleError(err instanceof Error ? err.message : "A2UI 风格切换失败")
+    } finally {
+      setUiStyleBusy(false)
+    }
+  }
+
+  async function handleUndoWorkspace() {
+    if (wsActionBusy) return
+    setWsActionBusy("undo")
+    setWsActionMsg(null)
+    try {
+      await undoUiWorkspace("设置弹窗撤销上次界面调整")
+      await getMainWorkspaceController().reloadSnapshot()
+      setWsActionMsg("已撤销上次界面调整")
+    } catch (err) {
+      setWsActionMsg(isNothingToUndoError(err) ? "没有可撤销的界面调整" : (err instanceof Error ? err.message : "撤销失败"))
+    } finally {
+      setWsActionBusy(null)
+    }
+  }
+
+  async function handleDecorateWorkspace() {
+    if (wsActionBusy) return
+    setWsActionBusy("decorate")
+    setWsActionMsg(null)
+    try {
+      const ok = await getMainWorkspaceController().requestDecorations()
+      setWsActionMsg(ok ? "已发送装修请求，模型正在处理" : "当前窗口会话未就绪，无法装修")
+    } catch (err) {
+      setWsActionMsg(err instanceof Error ? err.message : "装修请求发送失败")
+    } finally {
+      setWsActionBusy(null)
+    }
+  }
+
+  async function handleResetWorkspace() {
+    if (wsActionBusy) return
+    if (!resetConfirm) {
+      setResetConfirm(true)
+      return
+    }
+    setResetConfirm(false)
+    setWsActionBusy("reset")
+    setWsActionMsg(null)
+    try {
+      await resetUiWorkspace("设置弹窗恢复默认界面")
+      await getMainWorkspaceController().reloadSnapshot()
+      setWsActionMsg("已恢复默认界面")
+    } catch (err) {
+      setWsActionMsg(err instanceof Error ? err.message : "恢复默认界面失败")
+    } finally {
+      setWsActionBusy(null)
+    }
+  }
 
   // 每次打开弹窗拉一次浏览器设置。
   useEffect(() => {
@@ -338,6 +460,156 @@ export function ModelDialog({
           </div>
         </form>)}
 
+        {configured && (
+          <div className="flex flex-col gap-2 border-t border-border/50 pt-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-col gap-1">
+                <h3 className="text-xs font-medium text-foreground">实验性功能</h3>
+                <p className="text-caption leading-4 text-muted-foreground">
+                  开启后可使用 A2UI 响应式界面主题与 AI 界面装修（仍在完善中）。
+                </p>
+              </div>
+              <Switch
+                aria-label="实验性功能"
+                checked={experimental}
+                disabled={experimentalBusy}
+                onCheckedChange={(next) => void handleExperimentalChange(next)}
+              />
+            </div>
+            {experimentalError && <FieldError className="text-xs leading-4">{experimentalError}</FieldError>}
+          </div>
+        )}
+
+        {configured && experimental && (
+          <div className="flex flex-col gap-3 border-t border-border/50 pt-3">
+            <div className="flex flex-col gap-1">
+              <h3 className="text-xs font-medium text-foreground">界面主题</h3>
+              <p className="text-caption leading-4 text-muted-foreground">
+                切换后立即生效并同步到其他主窗口；二级风格仅作用于 A2UI 主工作区。
+              </p>
+            </div>
+
+            <div role="radiogroup" aria-label="界面主题" className="flex items-center gap-1">
+              {(
+                [
+                  { value: "preset_compact", label: "预设紧凑" },
+                  { value: "a2ui_responsive", label: "A2UI 响应式" },
+                ] as const
+              ).map((item) => {
+                const selected = uiMode === item.value
+                return (
+                  <button
+                    key={item.value}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    disabled={uiModeBusy}
+                    onClick={() => void handleModeSelect(item.value)}
+                    className={`h-action flex-1 rounded-[4px] border px-2.5 text-xs leading-4 transition-colors disabled:opacity-60 ${
+                      selected
+                        ? "border-primary/50 bg-primary/10 font-medium text-foreground"
+                        : "border-border/60 bg-transparent text-muted-foreground hover:text-foreground"
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                )
+              })}
+            </div>
+            {uiModeError && <FieldError className="text-xs leading-4">{uiModeError}</FieldError>}
+
+            {uiMode === "a2ui_responsive" && (
+              <>
+                <div className="flex flex-col gap-1.5">
+                  <span className="text-xs leading-4 text-foreground">A2UI 风格</span>
+                  <Select
+                    value={uiStyle}
+                    onValueChange={(value) => void handleStyleSelect(value as A2uiStyle)}
+                    disabled={uiStyleBusy}
+                  >
+                    <SelectTrigger
+                      aria-label="A2UI 风格"
+                      className="h-action w-full rounded-[4px] px-2.5 text-xs leading-4"
+                      size="default"
+                    >
+                      <SelectValue placeholder="选择 A2UI 风格" />
+                    </SelectTrigger>
+                    <SelectContent className="rounded-[4px]">
+                      <SelectGroup>
+                        <SelectLabel>A2UI 与套件风格</SelectLabel>
+                        {A2UI_STYLES.slice(0, 6).map((item) => (
+                          <SelectItem key={item.id} value={item.id} className="min-h-6 py-1 text-xs">
+                            <span className="flex items-center gap-2">
+                              <span className="size-2.5 shrink-0 rounded-full" style={{ backgroundColor: item.swatch }} />
+                              <span>{item.label}</span>
+                            </span>
+                          </SelectItem>
+                        ))}
+                      </SelectGroup>
+                      <SelectGroup>
+                        <SelectLabel>Voidable 主题系列</SelectLabel>
+                        {A2UI_STYLES.slice(6).map((item) => (
+                          <SelectItem key={item.id} value={item.id} className="min-h-6 py-1 text-xs">
+                            <span className="flex items-center gap-2">
+                              <span className="size-2.5 shrink-0 rounded-full" style={{ backgroundColor: item.swatch }} />
+                              <span>{item.label}</span>
+                            </span>
+                          </SelectItem>
+                        ))}
+                      </SelectGroup>
+                    </SelectContent>
+                  </Select>
+                </div>
+                {uiStyleError && <FieldError className="text-xs leading-4">{uiStyleError}</FieldError>}
+
+                <div className="flex flex-col gap-1">
+                  <p className="text-caption leading-4 text-muted-foreground">
+                    画板覆盖侧栏、对话流与输入框（标题栏固定不变）。初始为未装修的简陋骨架，配色由所选 A2UI 风格决定。
+                  </p>
+                  <div>
+                    <Button
+                      className="h-action rounded-[4px] px-2.5 text-xs"
+                      disabled={wsActionBusy !== null}
+                      onClick={() => void handleDecorateWorkspace()}
+                      size="sm"
+                      type="button"
+                    >
+                      {wsActionBusy === "decorate" ? "正在发起装修…" : "让 AI 装修界面"}
+                    </Button>
+                  </div>
+                </div>
+
+                <div className="flex flex-col gap-1.5">
+                  <div className="flex items-center gap-2">
+                    <Button
+                      className="h-action rounded-[4px] px-2.5 text-xs"
+                      disabled={wsActionBusy !== null}
+                      onClick={() => void handleUndoWorkspace()}
+                      size="sm"
+                      type="button"
+                      variant="outline"
+                    >
+                      {wsActionBusy === "undo" ? "撤销中…" : "撤销上次界面调整"}
+                    </Button>
+                    <Button
+                      className={`h-action rounded-[4px] px-2.5 text-xs ${resetConfirm ? "border-destructive/60 text-destructive" : ""}`}
+                      disabled={wsActionBusy !== null}
+                      onClick={() => void handleResetWorkspace()}
+                      size="sm"
+                      type="button"
+                      variant="outline"
+                    >
+                      {wsActionBusy === "reset" ? "恢复中…" : resetConfirm ? "确认恢复默认？" : "恢复默认界面"}
+                    </Button>
+                  </div>
+                  {wsActionMsg && (
+                    <span role="status" className="text-caption leading-4 text-muted-foreground">{wsActionMsg}</span>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
+        )}
         <form
           className="flex flex-col gap-3 border-t border-border/60 pt-3"
           onSubmit={(event) => {

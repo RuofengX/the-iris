@@ -79,8 +79,8 @@ use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
 use core::protocol::{
-    ARTIFACT_REASONING, ARTIFACT_RESPONSE, META_MCP, META_PARENT_TASK_ID, META_TOOL_EVENT,
-    META_USAGE,
+    ARTIFACT_REASONING, ARTIFACT_RESPONSE, META_MCP, META_PARENT_TASK_ID, META_SYSTEM_INSTRUCTIONS,
+    META_TOOL_EVENT, META_USAGE,
 };
 use core::{Cancel, Context, End, Inference, McpConfig, McpServer, SessionStore, TaskScope};
 
@@ -726,6 +726,9 @@ async fn run_task(
         .and_then(prompt_text)
         .ok_or_else(|| A2AError::invalid_params("消息里没有文本片段"))?;
 
+    // 临时附加系统指令：仅内部可信入口可传入；非法值按 INVALID_PARAMS 拒绝。
+    let ephemeral_system = ephemeral_system_instructions(&ctx)?;
+
     // 父任务：非空时必须已经在服务端登记；普通调用还要求它属于当前主体，否则
     // 拒绝，不能拿别人的任务当父亲来继承它的深度。
     let parent_task_id = ctx
@@ -990,6 +993,9 @@ async fn run_task(
     }
     if let Some(temperature) = agent.temperature {
         inference = inference.with_temperature(temperature);
+    }
+    if let Some(instructions) = ephemeral_system {
+        inference = inference.with_ephemeral_system(instructions);
     }
 
     // 上游 a2a-server-lf 用容量 32 的 broadcast 把执行事件交给流式订阅者；
@@ -1426,6 +1432,39 @@ fn store_error(error: core::StoreError) -> A2AError {
     A2AError::internal(format!("会话存储失败: {error}"))
 }
 
+/// 从请求级（或消息级）metadata 读出并校验 `iris.system_instructions`。
+fn ephemeral_system_instructions(ctx: &ExecutorContext) -> Result<Option<String>, A2AError> {
+    let value = ctx
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get(META_SYSTEM_INSTRUCTIONS))
+        .or_else(|| {
+            ctx.message
+                .as_ref()
+                .and_then(|message| message.metadata.as_ref())
+                .and_then(|metadata| metadata.get(META_SYSTEM_INSTRUCTIONS))
+        });
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let Some(text) = value.as_str() else {
+        return Err(A2AError::invalid_params(format!(
+            "{META_SYSTEM_INSTRUCTIONS} 必须是字符串"
+        )));
+    };
+    if text.trim().is_empty() {
+        return Err(A2AError::invalid_params(format!(
+            "{META_SYSTEM_INSTRUCTIONS} 不能是纯空白字符串"
+        )));
+    }
+    if text.len() > 65_536 {
+        return Err(A2AError::invalid_params(format!(
+            "{META_SYSTEM_INSTRUCTIONS} 超过 65536 字节上限"
+        )));
+    }
+    Ok(Some(text.to_string()))
+}
+
 /// 往流里发一个事件；接收端已经不在（流被丢掉）时置位取消。
 ///
 /// 流被端掉等价于取消：a2a-server 在「任务已入 store、`execute` 还没登记取消句柄」
@@ -1485,6 +1524,7 @@ fn task_snapshot(ctx: &ExecutorContext) -> StreamResponse {
 /// 不随任务记录返回给客户端的 metadata 键：按任务 MCP 配置与凭据相关字段。
 const SENSITIVE_METADATA_KEYS: &[&str] = &[
     META_MCP,
+    META_SYSTEM_INSTRUCTIONS,
     "authorization",
     "headers",
     "secret",
@@ -3139,5 +3179,69 @@ mod tests {
         let read = shared.compact_config();
         assert!(!read.enabled);
         assert_eq!(read.model_context_limit, 64_000);
+    }
+
+    #[tokio::test]
+    async fn 临时系统指令只进本轮模型请求且不持久化_非法值报32602() {
+        const MARKER: &str = "INFER_EPHEMERAL_MARKER_71ab";
+        let shared = shared().await;
+        let mock = MockCompletionModel::from_stream_turns([turn("答一"), turn("答二")]);
+        let mut rt = runtime(Vec::new());
+        Arc::get_mut(&mut rt).unwrap().model = Some(mock.clone().into());
+        let executor = InferExecutor::new(rt, Arc::clone(&shared));
+
+        let good = HashMap::from([(META_SYSTEM_INSTRUCTIONS.to_string(), json!(MARKER))]);
+        let first = ok_events(
+            drain(executor.execute(context_in("ctx-eph", "t-e1", Some("第一问"), Some(good))))
+                .await,
+        );
+        assert_eq!(state_of(&first), Some(TaskState::Completed));
+
+        let second = ok_events(
+            drain(executor.execute(context_in("ctx-eph", "t-e2", Some("第二问"), None))).await,
+        );
+        assert_eq!(state_of(&second), Some(TaskState::Completed));
+
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0]
+            .chat_history
+            .iter()
+            .any(|m| matches!(m.as_ref(), rig_core::completion::Message::System { content } if content == MARKER)));
+        assert!(
+            requests[1]
+                .chat_history
+                .iter()
+                .all(|m| !serde_json::to_string(m.as_ref()).unwrap().contains(MARKER))
+        );
+        assert!(
+            serde_json::to_string(&requests[1].chat_history)
+                .unwrap()
+                .contains("答一")
+        );
+
+        let stored = shared
+            .store
+            .load(&session_key(NO_PRINCIPAL, AGENT, "ctx-eph"))
+            .await
+            .unwrap();
+        assert!(
+            stored
+                .messages()
+                .iter()
+                .all(|m| { !serde_json::to_string(m).unwrap().contains(MARKER) })
+        );
+
+        for bad in [json!(123), json!("  \n "), json!("x".repeat(65_537))] {
+            let meta = HashMap::from([(META_SYSTEM_INSTRUCTIONS.to_string(), bad)]);
+            let events =
+                drain(executor.execute(context("t-bad-sys", Some("在吗"), Some(meta)))).await;
+            assert!(
+                events
+                    .iter()
+                    .any(|item| item.as_ref().is_err_and(|err| err.code == -32602)),
+                "非法 {META_SYSTEM_INSTRUCTIONS} 必须返回 -32602"
+            );
+        }
     }
 }

@@ -84,13 +84,13 @@ pub fn builtin_specs() -> Vec<(&'static str, &'static str, Value)> {
         ),
         (
             "settings_get",
-            "读当前应用设置（当前策略集与工作目录）",
-            json!({"type": "object", "properties": {}}),
+            "读当前应用设置（当前策略集、工作目录与只读 ui_mode / ui_style）",
+            json!({"type": "object", "additionalProperties": false, "properties": {}}),
         ),
         (
             "settings_set",
-            "改应用设置（当前尚无可在工具里改的项）",
-            json!({"type": "object", "properties": {}}),
+            "改应用设置（当前没有可通过工具修改的设置；界面主题只能在设置界面人工切换）",
+            json!({"type": "object", "additionalProperties": false, "properties": {}}),
         ),
         (
             "policy_list",
@@ -156,6 +156,25 @@ pub fn builtin_specs() -> Vec<(&'static str, &'static str, Value)> {
             "render_ui",
             "生成式 UI 纯展示工具：把你自己编写的 HTML+CSS 卡片在对话流里渲染出来给用户看（不执行网络请求）。html 写语义化卡片内容（可带内联 <style>），宿主会自动套用 Iris 原生主题变量与紧凑基础类（.card/.row/.col/.grid/.metric/.badge/.btn 等）；沙箱禁联网，交互按钮可调用 irisCard.send('文本') 把指令作为用户可见消息发回当前对话。",
             json!({"type": "object", "additionalProperties": false, "properties": {"title": {"type": "string"}, "html": {"type": "string"}}, "required": ["html"]}),
+        ),
+        (
+            "ui_get",
+            "读取当前界面模式、二级 A2UI 风格、主工作区 revision 与组件树摘要（不含完整 dataModel）",
+            json!({"type": "object", "additionalProperties": false, "properties": {"include_summary": {"type": "boolean"}}}),
+        ),
+        (
+            "ui_update",
+            "按 A2UI v1.0 增量消息修改主工作区（仅 A2UI 响应式模式下可用；携带 ui_get 读到的 expected_revision）",
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["expected_revision", "messages"],
+                "properties": {
+                    "expected_revision": {"type": "integer", "minimum": 0},
+                    "reason": {"type": "string", "maxLength": 200},
+                    "messages": {"type": "array", "minItems": 1, "maxItems": 100, "items": {"type": "object"}}
+                }
+            }),
         ),
     ]
 }
@@ -233,6 +252,9 @@ fn group_of(name: &str, server: Option<&str>) -> &'static str {
     if name.starts_with("card_") {
         return "card";
     }
+    if name.starts_with("ui_") {
+        return "ui";
+    }
     if name.starts_with("browser_") {
         return "browser";
     }
@@ -292,7 +314,8 @@ fn group_rank(group: &str) -> u8 {
         "card" => 5,
         "browser" => 6,
         "settings" => 7,
-        _ => 8,
+        "ui" => 8,
+        _ => 9,
     }
 }
 
@@ -439,14 +462,18 @@ pub fn call_settings(state: &Arc<HostState>, name: &str, input: &Value) -> Resul
             Ok(json!({
                 "workspace_root": state.workspace_root.display().to_string(),
                 "policy_active": config.policy.active,
+                "ui_mode": config.ui.mode.as_str(),
+                "ui_style": config.ui.a2ui_style.as_str(),
             })
             .to_string())
         }
         "settings_set" => {
-            // 旧 `archive_threshold` 已随阈值归档一起移除（底层折叠取代）。
-            let config = state.config_snapshot();
-            state.save_config(config)?;
-            Ok("设置已保存".to_string())
+            // 当前没有可通过工具修改的设置；拒绝任何参数键（防止模型改 ui.mode 等）。
+            let empty = input.as_object().is_some_and(|object| object.is_empty());
+            if !empty {
+                return Err("settings_set 当前不接受任何参数键（无工具可改设置）".to_string());
+            }
+            Ok("当前没有可通过工具修改的设置".to_string())
         }
         "policy_list" => {
             let config = state.config_snapshot();
@@ -509,5 +536,29 @@ pub fn call_settings(state: &Arc<HostState>, name: &str, input: &Value) -> Resul
             )
         }
         other => Err(format!("未知的设置工具：{other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 内置界面工具恰好两个且分组与_schema_正确() {
+        let specs = builtin_specs();
+        let ui: Vec<_> = specs
+            .iter()
+            .filter(|(name, _, _)| name.starts_with("ui_"))
+            .collect();
+        assert_eq!(ui.len(), 2);
+        assert_eq!(ui[0].0, "ui_get");
+        assert_eq!(ui[1].0, "ui_update");
+        assert_eq!(group_of("ui_get", None), "ui");
+        assert_eq!(group_of("ui_update", None), "ui");
+
+        let settings_set = specs.iter().find(|(n, _, _)| *n == "settings_set").unwrap();
+        assert_eq!(settings_set.2["additionalProperties"], json!(false));
+        assert_eq!(settings_set.2["properties"], json!({}));
+        assert!(settings_set.1.contains("无") || settings_set.1.contains("没有"));
     }
 }

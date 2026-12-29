@@ -1,0 +1,67 @@
+/* ShadCN 极简（Xpert 中性风）：zinc 灰阶、8px 卡片、黑白主按钮、14px 字号与标准留白。 */
+.a2ui-skin-shadcn {
+  --a2ui-bg: #ffffff;
+  --a2ui-card: #ffffff;
+  --a2ui-fg: #09090b;
+  --a2ui-muted-bg: #f4f4f5;
+  --a2ui-muted-fg: #71717a;
+  --a2ui-border: #e4e4e7;
+  --a2ui-input-border: #e4e4e7;
+  --a2ui-primary: #18181b;
+  --a2ui-on-primary: #fafafa;
+  --a2ui-primary-hover: #27272a;
+  --a2ui-secondary: #f4f4f5;
+  --a2ui-on-secondary: #18181b;
+  --a2ui-success: #16a34a;
+  --a2ui-warning: #d97706;
+  --a2ui-error: #dc2626;
+  --a2ui-radius: 8px;
+  --a2ui-control-radius: 6px;
+  --a2ui-input-radius: 6px;
+  --a2ui-badge-radius: 6px;
+  --a2ui-control-h: 34px;
+  --a2ui-font-size: 14px;
+  --a2ui-text-body-size: 14px;
+  --a2ui-line-height: 20px;
+  --a2ui-gap: 10px;
+  --a2ui-card-pad: 16px;
+  --a2ui-card-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+  --a2ui-root-bg: #ffffff;
+  --a2ui-font-sans: "Iris Noto Sans", "Iris Noto Sans SC", system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+.a2ui-skin-shadcn .a2ui-btn {
+  border-radius: 6px;
+  font-weight: 500;
+}
+
+.a2ui-skin-shadcn .a2ui-card-header {
+  border-bottom-color: transparent;
+  padding-bottom: 4px;
+}
+
+.a2ui-skin-shadcn .a2ui-card-title {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.a2ui-skin-shadcn .a2ui-stat {
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+}
+
+.dark .a2ui-skin-shadcn {
+  --a2ui-bg: #09090b;
+  --a2ui-card: #18181b;
+  --a2ui-fg: #fafafa;
+  --a2ui-muted-bg: #27272a;
+  --a2ui-muted-fg: #a1a1aa;
+  --a2ui-border: #27272a;
+  --a2ui-input-border: #27272a;
+  --a2ui-primary: #fafafa;
+  --a2ui-on-primary: #18181b;
+  --a2ui-primary-hover: #e4e4e7;
+  --a2ui-secondary: #27272a;
+  --a2ui-on-secondary: #fafafa;
+  --a2ui-card-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+  --a2ui-root-bg: #09090b;
+}

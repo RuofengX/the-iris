@@ -1,0 +1,766 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<title>A2UI 界面风格对比（全离线）</title>
+<style>
+  :root {
+    --bg: var(--delta-bg, #f7f8fa);
+    --surface: var(--delta-surface, #ffffff);
+    --elevated: var(--delta-elevated, #f0f2f5);
+    --fg: var(--delta-fg, #1e242b);
+    --muted: var(--delta-muted, #5b6673);
+    --border: var(--delta-border, #d4dae2);
+    --accent: var(--delta-accent, #35536d);
+    --success: var(--delta-success, #2f6f4e);
+    --warning: var(--delta-warning, #8a621c);
+    --error: var(--delta-error, #b32940);
+    --sans: "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Source Han Sans SC", system-ui, -apple-system, sans-serif;
+    --mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: var(--bg); color: var(--fg); font-family: var(--sans); font-size: 13px; line-height: 1.5; }
+  button, input { font-family: inherit; }
+  code { font-family: var(--mono); font-size: 0.92em; background: var(--elevated); padding: 1px 5px; border-radius: 4px; }
+  .topbar { position: sticky; top: 0; z-index: 20; background: color-mix(in srgb, var(--surface) 92%, transparent); backdrop-filter: blur(10px); border-bottom: 1px solid var(--border); padding: 12px 20px; }
+  .topbar-inner { max-width: 1560px; margin: 0 auto; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+  .title-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  h1 { font-size: 16px; line-height: 24px; margin: 0; font-weight: 600; letter-spacing: -0.01em; }
+  .offline-pill { display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 8px; border-radius: 4px; font-size: 11px; color: var(--success); border: 1px solid color-mix(in srgb, var(--success) 35%, transparent); background: color-mix(in srgb, var(--success) 8%, transparent); }
+  .dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; display: inline-block; }
+  .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .seg { display: inline-flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; background: var(--bg); }
+  .seg button { border: 0; background: transparent; color: var(--muted); height: 26px; padding: 0 10px; font-size: 12px; cursor: pointer; border-right: 1px solid var(--border); }
+  .seg button:last-child { border-right: 0; }
+  .seg button.active { background: var(--surface); color: var(--fg); font-weight: 600; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 30%, transparent); }
+  .seg-label { font-size: 11px; color: var(--muted); margin-right: -2px; }
+
+  .wrap { max-width: 1560px; margin: 0 auto; padding: 18px 20px 60px; }
+  .intro { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 16px 18px; margin-bottom: 16px; }
+  .intro h2 { font-size: 14px; margin: 0 0 6px; }
+  .intro p { margin: 0 0 8px; color: var(--muted); font-size: 12.5px; }
+  .intro p strong { color: var(--fg); font-weight: 600; }
+  .intro-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 10px; margin-top: 10px; }
+  .intro-box { border: 1px solid var(--border); border-radius: 6px; padding: 9px 11px; font-size: 12px; background: var(--bg); }
+  .intro-box b { display: block; margin-bottom: 3px; font-size: 12px; }
+  .pick-banner { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin: 12px 0; padding: 8px 12px; border-radius: 6px; background: color-mix(in srgb, var(--accent) 8%, var(--surface)); border: 1px solid color-mix(in srgb, var(--accent) 25%, transparent); font-size: 12px; }
+  .focus-tabs { display: none; flex-wrap: wrap; gap: 6px; margin: 12px 0; }
+  .focus-tabs.show { display: flex; }
+  .focus-tabs button { height: 28px; padding: 0 11px; border: 1px solid var(--border); background: var(--surface); color: var(--muted); border-radius: 6px; cursor: pointer; font-size: 12px; }
+  .focus-tabs button.active { color: var(--fg); border-color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, var(--surface)); font-weight: 600; }
+
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(480px, 1fr)); gap: 16px; }
+  .grid.focus-mode { grid-template-columns: minmax(0, 1fr); }
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; display: flex; flex-direction: column; min-width: 0; }
+  .card.picked { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 20%, transparent); }
+  .card-head { padding: 13px 15px 11px; border-bottom: 1px solid var(--border); }
+  .card-title-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+  .card-title { font-size: 14px; font-weight: 600; margin: 0 0 3px; }
+  .card-sub { font-size: 12px; color: var(--muted); margin: 0; }
+  .badges { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; }
+  .badge { display: inline-flex; align-items: center; height: 20px; padding: 0 6px; font-size: 11px; border-radius: 4px; border: 1px solid var(--border); color: var(--muted); background: var(--bg); }
+  .badge.ok { color: var(--success); border-color: color-mix(in srgb, var(--success) 35%, transparent); background: color-mix(in srgb, var(--success) 8%, transparent); }
+  .badge.warn { color: var(--warning); border-color: color-mix(in srgb, var(--warning) 35%, transparent); background: color-mix(in srgb, var(--warning) 8%, transparent); }
+  .badge.risk { color: var(--error); border-color: color-mix(in srgb, var(--error) 35%, transparent); background: color-mix(in srgb, var(--error) 8%, transparent); }
+  .badge.rec { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 40%, transparent); background: color-mix(in srgb, var(--accent) 10%, transparent); font-weight: 600; }
+  .pick-btn { flex-shrink: 0; height: 26px; padding: 0 9px; border-radius: 5px; border: 1px solid var(--border); background: var(--surface); color: var(--muted); font-size: 12px; cursor: pointer; }
+  .pick-btn:hover { color: var(--fg); border-color: var(--accent); }
+  .pick-btn.on { background: var(--accent); color: #fff; border-color: var(--accent); }
+
+  .canvas-wrap { padding: 12px; background: var(--elevated); border-bottom: 1px solid var(--border); }
+  .local-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; min-height: 24px; }
+  .local-bar .lbl { font-size: 11px; color: var(--muted); }
+  .swatches { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+  .swatches button { border: 1px solid var(--border); background: var(--surface); color: var(--fg); border-radius: 4px; height: 22px; padding: 0 7px; font-size: 11px; cursor: pointer; }
+  .swatches button.active { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+  .swatches .chip-color { width: 18px; padding: 0; }
+  .preview { border-radius: 8px; overflow: hidden; min-height: 350px; position: relative; font-family: var(--sans); }
+  .grid.focus-mode .preview { min-height: 440px; }
+
+  .notes { padding: 11px 15px 12px; font-size: 12px; display: flex; flex-direction: column; gap: 6px; }
+  .notes-row { display: flex; gap: 6px; align-items: flex-start; }
+  .notes-tag { flex-shrink: 0; font-size: 11px; padding: 1px 5px; border-radius: 4px; margin-top: 1px; }
+  .notes-tag.p { background: color-mix(in srgb, var(--success) 12%, transparent); color: var(--success); }
+  .notes-tag.r { background: color-mix(in srgb, var(--error) 10%, transparent); color: var(--error); }
+  .action-log { margin: 2px 0 0; padding: 6px 8px; background: var(--bg); border: 1px dashed var(--border); border-radius: 4px; font-family: var(--mono); font-size: 11px; color: var(--muted); white-space: pre-wrap; word-break: break-all; min-height: 30px; }
+
+  /* ===== 风格 1：Iris Compact Chrome 1.0 ===== */
+  .kit-iris { --k-bg: #ffffff; --k-fg: #1e242b; --k-side: #f4f5f7; --k-card: #ffffff; --k-mut: #f0f2f5; --k-mutf: #5b6673; --k-brd: #d4dae2; --k-pri: #35536d; --k-prif: #ffffff; --k-acc: rgba(56,88,115,.09); --k-glow: rgba(90,130,170,.12); background: var(--k-bg); color: var(--k-fg); padding: 12px; font-size: 12px; line-height: 16px; }
+  .kit-iris.dark { --k-bg: #12171d; --k-fg: #e5e9ee; --k-side: #171d25; --k-card: #1c242e; --k-mut: #252e3a; --k-mutf: #9aa7b4; --k-brd: #2f3b4a; --k-pri: #9ab4c9; --k-prif: #16222e; --k-acc: rgba(154,180,201,.14); --k-glow: rgba(120,155,185,.12); }
+  .kit-iris * { box-sizing: border-box; }
+  .iris-top { height: 32px; display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid var(--k-brd); margin: -12px -12px 10px; padding: 0 10px; background: var(--k-card); font-size: 11px; color: var(--k-mutf); }
+  .iris-ico { width: 22px; height: 22px; border-radius: 4px; display: inline-flex; align-items: center; justify-content: center; border: 1px solid transparent; color: var(--k-mutf); }
+  .iris-card { border: 1px solid var(--k-brd); border-radius: 4px; background: var(--k-card); overflow: hidden; }
+  .iris-card-h { height: 24px; display: flex; align-items: center; justify-content: space-between; padding: 0 8px; border-bottom: 1px solid var(--k-brd); font-size: 12px; font-weight: 500; }
+  .iris-card-b { padding: 8px; font-size: 13px; line-height: 20px; }
+  .iris-row { height: 24px; display: flex; align-items: center; justify-content: space-between; padding: 0 6px; font-size: 12px; border-radius: 0; }
+  .iris-row.sel { background: var(--k-acc); color: var(--k-pri); }
+  .kit-iris.dark .iris-row.sel { color: var(--k-fg); }
+  .iris-btn { height: 24px; padding: 0 9px; border-radius: 4px; border: 1px solid var(--k-brd); background: var(--k-card); color: var(--k-fg); font-size: 12px; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 4px; }
+  .iris-btn.p { background: var(--k-pri); color: var(--k-prif); border-color: transparent; }
+  .iris-btn.gh { border-color: transparent; background: transparent; color: var(--k-mutf); }
+  .iris-tag { display: inline-flex; align-items: center; height: 18px; padding: 0 5px; border-radius: 4px; font-size: 11px; border: 1px solid var(--k-brd); color: var(--k-mutf); }
+  .iris-tag.b { color: var(--k-pri); border-color: color-mix(in srgb, var(--k-pri) 30%, transparent); background: var(--k-acc); }
+  .iris-in { height: 26px; border: 1px solid var(--k-brd); border-radius: 4px; background: var(--k-card); color: var(--k-fg); font-size: 12px; padding: 0 8px; width: 100%; outline: none; }
+  .iris-in:focus { border-color: var(--k-pri); box-shadow: 0 0 0 2px var(--k-acc); }
+  .iris-term { background: var(--k-mut); border-radius: 3px; padding: 5px 7px; font-family: var(--mono); font-size: 11px; color: var(--k-mutf); }
+  .iris-split { display: grid; gap: 8px; }
+
+  /* ===== 风格 2：官方 Basic 默认 ===== */
+  .kit-basic { --a2ui-color-background: #eee; --a2ui-color-on-background: #333; --a2ui-color-surface: color-mix(in oklab, #eee 85%, white); --a2ui-color-on-surface: #333; --a2ui-color-primary: #17e; --a2ui-color-on-primary: #fff; --a2ui-color-secondary: #ddd; --a2ui-color-on-secondary: #333; --a2ui-color-border: #ccc; --a2ui-border-radius: 0.25rem; --a2ui-grid-base: 0.5rem; background: var(--a2ui-color-background); color: var(--a2ui-color-on-surface); padding: 16px; font-size: 16px; line-height: 1.5; }
+  .kit-basic.dark { --a2ui-color-background: #111; --a2ui-color-on-background: #eee; --a2ui-color-surface: color-mix(in oklab, #111 95%, white); --a2ui-color-on-surface: #eee; --a2ui-color-border: #444; --a2ui-color-secondary: #333; --a2ui-color-on-secondary: #eee; }
+  .kit-basic * { box-sizing: border-box; }
+  .basic-card { background: var(--a2ui-color-surface); border: 1px solid var(--a2ui-color-border); border-radius: var(--a2ui-border-radius); padding: 12px; }
+  .basic-btn { min-height: 38px; padding: 6px 14px; border-radius: var(--a2ui-border-radius); border: 1px solid var(--a2ui-color-border); background: var(--a2ui-color-secondary); color: var(--a2ui-color-on-secondary); font-size: 15px; cursor: pointer; }
+  .basic-btn.p { background: var(--a2ui-color-primary); color: var(--a2ui-color-on-primary); border-color: var(--a2ui-color-primary); }
+  .basic-btn.gh { background: transparent; border-color: transparent; color: var(--a2ui-color-primary); }
+  .basic-in { min-height: 38px; width: 100%; padding: 6px 10px; border-radius: var(--a2ui-border-radius); border: 1px solid var(--a2ui-color-border); background: var(--a2ui-color-surface); color: var(--a2ui-color-on-surface); font-size: 15px; }
+  .basic-tab { padding: 7px 12px; border-bottom: 2px solid transparent; font-size: 14px; cursor: pointer; color: inherit; opacity: .7; }
+  .basic-tab.on { border-bottom-color: var(--a2ui-color-primary); color: var(--a2ui-color-primary); opacity: 1; font-weight: 600; }
+
+  /* ===== 风格 3：ShadCN（xpert） ===== */
+  .kit-shadcn { --s-bg: #ffffff; --s-fg: #09090b; --s-card: #ffffff; --s-mut: #f4f4f5; --s-mutf: #71717a; --s-brd: #e4e4e7; --s-pri: #18181b; --s-prif: #fafafa; background: var(--s-bg); color: var(--s-fg); padding: 18px; font-size: 14px; line-height: 20px; }
+  .kit-shadcn.dark { --s-bg: #09090b; --s-fg: #fafafa; --s-card: #18181b; --s-mut: #27272a; --s-mutf: #a1a1aa; --s-brd: #27272a; --s-pri: #fafafa; --s-prif: #18181b; }
+  .kit-shadcn * { box-sizing: border-box; }
+  .sh-card { background: var(--s-card); border: 1px solid var(--s-brd); border-radius: 8px; box-shadow: 0 1px 2px rgba(0,0,0,.04); overflow: hidden; }
+  .sh-btn { height: 32px; padding: 0 12px; border-radius: 6px; border: 1px solid var(--s-brd); background: var(--s-card); color: var(--s-fg); font-size: 13px; font-weight: 500; cursor: pointer; }
+  .sh-btn.p { background: var(--s-pri); color: var(--s-prif); border-color: var(--s-pri); }
+  .sh-btn.gh { border-color: transparent; background: transparent; color: var(--s-mutf); }
+  .sh-in { height: 34px; border: 1px solid var(--s-brd); border-radius: 6px; padding: 0 10px; width: 100%; background: transparent; color: var(--s-fg); font-size: 13px; outline: none; }
+  .sh-in:focus { box-shadow: 0 0 0 2px color-mix(in srgb, var(--s-pri) 25%, transparent); }
+  .sh-tab { height: 32px; padding: 0 12px; border-radius: 6px; font-size: 13px; cursor: pointer; color: var(--s-mutf); }
+  .sh-tab.on { background: var(--s-card); color: var(--s-fg); box-shadow: 0 1px 2px rgba(0,0,0,.08); }
+
+  /* ===== 风格 4：LobeHub 扩展产品风 ===== */
+  .kit-lobe { --l-bg: #f7f8fa; --l-card: #ffffff; --l-fg: #1f2328; --l-mutf: #6b7280; --l-brd: rgba(0,0,0,.07); --l-pri: #1677ff; background-color: var(--l-bg); background-image: radial-gradient(rgba(0,0,0,.12) 1px, transparent 1px); background-size: 16px 16px; color: var(--l-fg); padding: 16px; font-size: 13px; line-height: 1.55; }
+  .kit-lobe.dark { --l-bg: #131417; --l-card: #1d1f24; --l-fg: #eceef2; --l-mutf: #9ca3af; --l-brd: rgba(255,255,255,.09); --l-pri: #3b8cff; background-image: radial-gradient(rgba(255,255,255,.1) 1px, transparent 1px); }
+  .kit-lobe * { box-sizing: border-box; }
+  .lobe-card { background: var(--l-card); border: 1px solid var(--l-brd); border-radius: 12px; padding: 14px; box-shadow: 0 4px 16px rgba(0,0,0,.05); }
+  .lobe-pill { height: 30px; padding: 0 15px; border-radius: 999px; border: 1px solid var(--l-brd); background: var(--l-card); color: var(--l-fg); font-size: 12.5px; font-weight: 500; cursor: pointer; }
+  .lobe-pill.p { background: var(--l-pri); color: #fff; border-color: var(--l-pri); }
+  .lobe-pill.soft { background: color-mix(in srgb, var(--l-pri) 10%, transparent); color: var(--l-pri); border-color: transparent; }
+  .lobe-tag { display: inline-flex; align-items: center; height: 22px; padding: 0 9px; border-radius: 999px; font-size: 11.5px; font-weight: 500; }
+  .lobe-in { height: 34px; border-radius: 8px; border: 1px solid var(--l-brd); background: color-mix(in srgb, var(--l-bg) 60%, var(--l-card)); color: var(--l-fg); width: 100%; padding: 0 11px; font-size: 12.5px; outline: none; }
+  .lobe-stat-num { font-size: 24px; font-weight: 650; letter-spacing: -0.02em; line-height: 1.15; }
+
+  /* ===== 风格 5：Material 3 Expressive ===== */
+  .kit-m3e { --m-bg: #f7f2fa; --m-surf: #f3edf7; --m-card: #ffffff; --m-fg: #1d1b20; --m-mutf: #49454f; --m-out: #79747e; --m-brd: #cac4d0; --m-pri: #6750a4; --m-prif: #fff; --m-ton: #eaddff; --m-tont: #21005d; background: var(--m-bg); color: var(--m-fg); padding: 18px; font-size: 14px; line-height: 20px; font-family: "Roboto", var(--sans); }
+  .kit-m3e.dark { --m-bg: #141218; --m-surf: #211f26; --m-card: #1d1b20; --m-fg: #e6e0e9; --m-mutf: #cac4d0; --m-out: #938f99; --m-brd: #49454f; --m-pri: #d0bcff; --m-prif: #381e72; --m-ton: #4f378b; --m-tont: #eaddff; }
+  .kit-m3e * { box-sizing: border-box; }
+  .m3-card { background: var(--m-surf); border-radius: 16px; padding: 16px; }
+  .m3-card.out { background: transparent; border: 1px solid var(--m-brd); border-radius: 12px; }
+  .m3-btn { height: 36px; padding: 0 20px; border-radius: 999px; border: 1px solid var(--m-brd); background: transparent; color: var(--m-pri); font-size: 13.5px; font-weight: 500; cursor: pointer; }
+  .m3-btn.p { background: var(--m-pri); color: var(--m-prif); border-color: transparent; }
+  .m3-btn.ton { background: var(--m-ton); color: var(--m-tont); border-color: transparent; }
+  .m3-chip { display: inline-flex; align-items: center; height: 30px; padding: 0 13px; border-radius: 8px; border: 1px solid var(--m-brd); font-size: 13px; color: var(--m-mutf); cursor: pointer; }
+  .m3-chip.on { background: var(--m-ton); color: var(--m-tont); border-color: transparent; font-weight: 500; }
+  .m3-field { position: relative; border: 1px solid var(--m-brd); border-radius: 10px; padding: 16px 12px 6px; background: var(--m-surf); }
+  .m3-field span { position: absolute; top: 4px; left: 12px; font-size: 10.5px; color: var(--m-pri); }
+  .m3-field input { border: 0; outline: none; background: transparent; color: var(--m-fg); width: 100%; font-size: 14px; }
+
+  /* ===== 风格 6：CopilotKit ===== */
+  .kit-cpk { --c-bg: #f3f4f6; --c-card: #ffffff; --c-fg: #111827; --c-mutf: #6b7280; --c-brd: #e5e7eb; --c-pri: #007bff; background: var(--c-bg); color: var(--c-fg); padding: 16px; font-size: 14px; line-height: 1.5; }
+  .kit-cpk.dark { --c-bg: #15171a; --c-card: #1e2126; --c-fg: #e5e7eb; --c-mutf: #9ca3af; --c-brd: #2e323a; --c-pri: #3b9eff; }
+  .kit-cpk * { box-sizing: border-box; }
+  .cpk-card { background: var(--c-card); border: 1px solid var(--c-brd); border-radius: 10px; padding: 13px; box-shadow: 0 1px 3px rgba(0,0,0,.06); }
+  .cpk-btn { height: 32px; padding: 0 13px; border-radius: 7px; border: 1px solid var(--c-brd); background: var(--c-card); color: var(--c-fg); font-size: 13px; cursor: pointer; }
+  .cpk-btn.p { background: var(--c-pri); border-color: var(--c-pri); color: #fff; }
+  .cpk-in { height: 34px; border-radius: 7px; border: 1px solid var(--c-brd); padding: 0 10px; background: var(--c-card); color: var(--c-fg); width: 100%; font-size: 13px; }
+
+  /* ===== 风格 7：Voidable（8 主题） ===== */
+  .kit-void { --v-bg: oklch(0.97 0.005 250); --v-card: oklch(0.99 0.003 250); --v-fg: oklch(0.22 0.01 250); --v-mutf: oklch(0.5 0.015 250); --v-brd: oklch(0.88 0.01 250); background: var(--v-bg); color: var(--v-fg); padding: 16px; font-size: 13.5px; }
+  .kit-void.dark { --v-bg: oklch(0.19 0.008 250); --v-card: oklch(0.24 0.01 250); --v-fg: oklch(0.92 0.005 250); --v-mutf: oklch(0.7 0.01 250); --v-brd: oklch(0.35 0.015 250); }
+  .kit-void * { box-sizing: border-box; }
+  .void-card { background: var(--v-card); border: 1px solid var(--v-brd); border-radius: var(--vr); padding: 12px; }
+  .void-btn { height: calc(28px * var(--vd)); padding: 0 12px; border-radius: var(--vr); border: 1px solid var(--v-brd); background: var(--v-card); color: var(--v-fg); font-size: 12.5px; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; font-family: inherit; }
+  .void-btn.p { background: var(--va); border-color: var(--va); color: #fff; font-weight: 500; }
+  .void-btn.ton { background: color-mix(in srgb, var(--va) 14%, transparent); color: var(--va); border-color: transparent; }
+  .void-in { height: calc(30px * var(--vd)); border-radius: var(--vr); border: 1px solid var(--v-brd); padding: 0 9px; background: var(--v-bg); color: var(--v-fg); width: 100%; font-family: inherit; font-size: 12.5px; }
+
+  /* 工作台模拟区 */
+  .wb-frame { display: flex; flex-direction: column; gap: 8px; }
+  .wb-chrome { border: 1px dashed var(--border); border-radius: 5px; padding: 4px 7px; font-size: 11px; color: var(--muted); background: color-mix(in srgb, var(--surface) 70%, transparent); display: flex; justify-content: space-between; }
+  .wb-body { display: grid; gap: 8px; }
+  .wb-chat-msg { padding: 6px 8px; border-radius: 4px; background: var(--elevated); margin-bottom: 6px; font-size: 12px; }
+  .wb-browser { border: 1px solid currentColor; opacity: .85; border-radius: 4px; padding: 5px 7px; font-size: 11px; font-family: var(--mono); }
+
+  .section { margin-top: 28px; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 18px; }
+  .section h2 { font-size: 15px; margin: 0 0 10px; }
+  .section p { color: var(--muted); font-size: 12.5px; margin: 0 0 12px; }
+  .table-scroll { overflow-x: auto; }
+  table.cmp { width: 100%; border-collapse: collapse; font-size: 12px; min-width: 980px; }
+  table.cmp th, table.cmp td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  table.cmp th { color: var(--muted); font-weight: 500; background: var(--bg); position: sticky; top: 0; }
+  .offline-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 10px; }
+  .off-item { border: 1px solid var(--border); border-radius: 6px; padding: 10px 12px; background: var(--bg); font-size: 12px; }
+  .off-item b { display: block; margin-bottom: 4px; font-size: 12.5px; }
+  .off-item span { color: var(--muted); }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<div class="topbar">
+  <div class="topbar-inner">
+    <div class="title-row">
+      <h1>A2UI 界面风格对比</h1>
+      <span class="offline-pill"><span class="dot"></span>本页 0 外部请求 · 纯离线</span>
+    </div>
+    <div class="controls">
+      <span class="seg-label">预览明暗</span>
+      <div class="seg" id="seg-theme">
+        <button data-v="light" class="active">浅色</button>
+        <button data-v="dark">深色</button>
+      </div>
+      <span class="seg-label">场景</span>
+      <div class="seg" id="seg-scene">
+        <button data-v="components" class="active">组件样品</button>
+        <button data-v="workbench">模拟主工作区</button>
+      </div>
+      <span class="seg-label">视图</span>
+      <div class="seg" id="seg-view">
+        <button data-v="grid" class="active">并排</button>
+        <button data-v="focus">单套放大</button>
+      </div>
+      <div class="seg" id="seg-filter">
+        <button data-v="all" class="active">全部</button>
+        <button data-v="main">官方与推荐</button>
+        <button data-v="third">第三方</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="wrap">
+  <div class="intro">
+    <h2>先弄清一件事：A2UI 协议本身只有「1 套官方参考皮肤」，风格来自组件目录的实现</h2>
+    <p>A2UI 官方的原则是 <strong>client-controlled styling</strong>（客户端控制外观）：模型只给组件类型、结构与数据，长什么样由渲染端的设计系统决定。官方自带的是一套 <strong>Basic Catalog 参考样式</strong>（用 <code>--a2ui-*</code> CSS 变量改色、<code>.a2ui-light/.a2ui-dark</code> 切亮暗），React / Lit / Angular 官方实现共享这套变量。</p>
+    <p>下面把生态里真实存在的 <strong>7 条可落地方案</strong>放在同一组组件数据下对比。为便于同页并排，卡片内预览是按各家公开 token、组件映射和结构特征做的<strong>高保真样式还原</strong>（不混装多套互相冲突的全局运行时）；版本、内核依赖与离线风险均来自对 npm 实际发布包的核查。</p>
+    <div class="intro-grid">
+      <div class="intro-box"><b>1. 官方最新渲染器最干净</b>官方 <code>@a2ui/react@0.17.3</code> 与 <code>web_core@0.19.1</code> 同步，支持 v1.0。第三方带皮肤套件的内核普遍锁在 0.15 / 0.16 或 Lit 0.8。</div>
+      <div class="intro-box"><b>2. 「离线打包」不等于「完全离线可用」</b>字体、图标大多能本地打包；真正的坑在在线地图瓦片（LobeHub MapView 默认 OpenFreeMap）、外链图片组件和外部媒体组件。</div>
+      <div class="intro-box"><b>3. 上游 0.2.0 已铺好离线基础</b>刚拉的上游已内置本地打包的 Noto 字体三件套（<code>fonts.css</code> + 本地 <code>.woff2</code>）和 MingCute 本地 SVG 图标，自定义映射可直接复用。</div>
+    </div>
+    <div class="pick-banner" id="pick-banner">
+      <span>当前倾向：<b id="pick-name">尚未选择（默认建议：Iris 本地组件映射）</b> — 点击每张卡片右上角「倾向这套」做标记。</span>
+    </div>
+  </div>
+
+  <div class="focus-tabs" id="focus-tabs"></div>
+  <div class="grid" id="grid"></div>
+
+  <div class="section">
+    <h2>横向对比表</h2>
+    <p>「内核版本」指包内部依赖的 <code>@a2ui/web_core</code> 版本；0.15 与 0.16.1 虽支持 <code>1.0</code> 信封格式，但落后于当前官方 0.19.1 的校验与修复。</p>
+    <div class="table-scroll">
+      <table class="cmp">
+        <thead><tr><th>方案</th><th>渲染器与组件来源</th><th>协议 / 内核版本</th><th>视觉与密度特征</th><th>离线情况</th><th>主要风险 / 代价</th><th>结论</th></tr></thead>
+        <tbody id="cmp-body"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="section">
+    <h2>全组件离线可用清单（落地时必须逐条执行）</h2>
+    <div class="offline-list">
+      <div class="off-item"><b>字体：只用本地打包 woff2</b><span>直接用上游已加的 <code>src/fonts.css</code>（<code>Iris Noto Sans</code> / <code>Iris Noto Sans SC</code> / <code>Iris Noto Mono</code> / 彩色 Emoji）。禁止 Google Fonts 与任何 <code>https://</code> 的 <code>@font-face</code>。第三方 CSS 里的 Roboto/JetBrains Mono 字体名不下载，统一由我们的本地字体栈替代。</span></div>
+      <div class="off-item"><b>图标：本地内联 SVG</b><span>只用 <code>components/icons.tsx</code>（本地打包的 MingCute JSON 内联 SVG）。不引在线 iconfont 字体或 CDN SVG sprite。图标名映射表放本地编译期写死。</span></div>
+      <div class="off-item"><b>剔除地图与外部媒体组件</b><span>首版目录不放 <code>MapView</code>（OpenFreeMap 在线瓦片不离线），也不放 <code>Image</code>/<code>Video</code>/<code>AudioPlayer</code>（任意外链 URL）。确需图片时只允许 <code>data:image/</code> 内嵌数据或同源本地静态资源，并设大小上限。</span></div>
+      <div class="off-item"><b>函数与导航裁剪</b><span>去掉 <code>openUrl</code> 函数与外部跳转；Markdown 用本地 Streamdown 并禁原始 HTML、拦截外链图片自动加载（外链只显示文字，不自动发请求）。</span></div>
+      <div class="off-item"><b>样式与脚本全部静态打包</b><span>所有 npm 包经 Vite 打包进 <code>dist</code>，不运行时动态 <code>import("https://...")</code>。不注入第三方全局皮肤样式表，避免覆盖 Lumon / Compact Chrome 主题。</span></div>
+      <div class="off-item"><b>用回环响应头 CSP 兜底</b><span>窗口加载的是 axum 回环 HTTP 页面，需在 <code>serve_static</code> 的响应头加 CSP（只改 <code>tauri.conf.json</code> 不生效）：<code>connect-src 'self' ws://127.0.0.1:*</code>、<code>font-src 'self'</code>、<code>script-src 'self'</code>（禁 eval/远程脚本），从浏览器层硬拦任何外网请求。</span></div>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  const STYLES = [
+    {
+      id: "iris", cat: "main", name: "A · Iris 本地组件映射（Compact Chrome 1.0）", sub: "官方最新 @a2ui/react + 自定义 Catalog 映射本地 shadcn/ui 与 AI Elements（推荐路线）",
+      badges: [["推荐", "rec"], ["与预设紧凑同一皮肤", "ok"], ["web_core 0.19.1 最新内核", "ok"], ["完全离线", "ok"]],
+      pros: "用最新官方渲染器与核心；直接复用上游已打包的本地 Noto 字体、MingCute SVG 和现有组件；A2UI 响应式与预设紧凑视觉完全一致。",
+      cons: "需要按 Compact Chrome 1.0 写一层组件映射（Button/Card/Text 等实现包装，组件定义来自本地，不从外部拉样式）。",
+      row: ["A · Iris 本地组件映射", "官方 @a2ui/react 0.17.3 + defineCatalog/自定义 Catalog + 本地 ui/ 组件", "v1.0 · 最新 0.19.1", "Compact Chrome 1.0：4px 卡片/按钮、0 圆角行、禁胶囊、12/16 界面字与 13/20 正文", "全离线（本地 woff2 + 本地 SVG）", "只需编写受控映射层（本来就要做）", "首选，直接采用"]
+    },
+    {
+      id: "basic", cat: "main", name: "B · 官方 Basic 默认参考样式", sub: "@a2ui/react 自带 Basic 实现 + injectBasicCatalogStyles（--a2ui-* CSS 变量）",
+      badges: [["官方自带", "rec"], ["Apache-2.0", "ok"], ["全离线", "ok"], ["默认字号偏松", "warn"]],
+      pros: "零组件编写成本，官方维护；改 --a2ui-color-primary / --a2ui-border-radius / --a2ui-font-size 就能换色改密度（上方可试换主色）。",
+      cons: "默认基准字号 16px、间距 8px 网格，比 Iris 的紧凑仪器风松散；不含会话流/浏览器等宿主组件，仍需自定义目录补充；不想模型改 theme 时需宿主固定变量。",
+      row: ["B · 官方 Basic 默认", "官方 @a2ui/react Basic 实现（CSS 变量驱动）", "v1.0 · 最新 0.19.1", "4px 圆角、默认亮蓝 #17e、16px 基准字号、间距较宽松", "全离线（纯 CSS 变量）", "默认观感与现有 Iris 不一致；业务面板仍需自定义组件", "适合做快速原型或参考基底"]
+    },
+    {
+      id: "shadcn", cat: "third", name: "C · ShadCN 中性极简风（Xpert 社区套件）", sub: "@xpert-ai/a2ui-react@0.18.2 + @xpert-ai/chatkit-primitives + Tailwind 4",
+      badges: [["Apache-2.0", "ok"], ["打包可离线", "ok"], ["底层走 @a2ui/lit 0.8 链", "risk"]],
+      pros: "典型 shadcn 极简中性灰、8px 圆角、清爽边框；视觉偏现代通用 SaaS。",
+      cons: "底层依赖拉的是 @a2ui/lit ^0.8.1（v0.8 Lit 组件链）而非当前官方 React v1.0 渲染链；还需 Tailwind 扫描它的 dist（@source），混进现有 Tailwind 类名体系有冲突面。",
+      row: ["C · ShadCN 社区风", "@xpert-ai/a2ui-react（内含 @a2ui/lit 组件）", "声明 shadcn 风格，底层混 v0.8 Lit", "8px 圆角、黑白主按钮、14px 字号、zinc 中性色", "可打包离线", "渲染内核与官方 0.19 分叉，且混用 Lit 自定义元素与 React", "不建议引入"]
+    },
+    {
+      id: "lobe", cat: "third", name: "D · LobeHub 扩展产品风", sub: "@lobehub/a2ui@1.11.1 + @lobehub/ui + @lobehub/charts（点阵底 + 组件级卡片）",
+      badges: [["MIT", "ok"], ["91 个扩展组件开箱", "ok"], ["内核锁 0.16.1", "warn"], ["地图在线瓦片不离线", "risk"]],
+      pros: "开箱组件最丰富（Stat/Metrics、LineChart/AreaChart、DataTable、Timeline、Callout、Steps、Tag、Code 等 91 个扩展组件）；点阵底 + 独立卡片适合对话内看板。",
+      cons: "锁 @a2ui/* 0.16.1（支持 1.0 但内核比官方旧）；peer 拖入 maplibre-gl 与图表库，体积大；MapView 默认拉 OpenFreeMap 在线瓦片（离线直接坏）；胶囊按钮+点阵底与 Compact Chrome 禁胶囊规范冲突；目录全开提示词很长（官方 PR 实测含示例约 12.5K token）。",
+      row: ["D · LobeHub 扩展风", "@lobehub/a2ui + @lobehub/ui + @lobehub/charts", "支持 1.0 · 内核锁 0.16.1", "点阵背景、12px 卡片、胶囊按钮（pill）、彩色 Tag、大数字与图表", "不剔除 MapView 就不离线（默认 OpenFreeMap 在线瓦片）", "包体/提示词重；胶囊与点阵风撞 Compact Chrome 规范；地图离线失效", "喜欢指标/图表组件可借鉴设计，不整包引入"]
+    },
+    {
+      id: "m3e", cat: "third", name: "E · Material 3 Expressive 风", sub: "@language-lit/material3-expressive-a2ui@0.3.1 + @language-lit/material3-expressive",
+      badges: [["MIT", "ok"], ["A2UI v1.0 全 18 组件 + 9 扩展", "ok"], ["离线可打包", "ok"], ["个人社区新项目", "warn"]],
+      pros: "完整映射 18 个 Basic 组件并加 Switch/Select/Chip/SegmentedButtons 等 9 个扩展组件；图标是内嵌 glyph 无需图标字体；Tonal 胶囊按钮与色彩容器是正宗 M3 Expressive 观感。",
+      cons: "独立社区单人项目（非 Google 官方，需同时引入它的 material3-expressive 基础库与 Material3Provider）；peer web_core ^0.16.1；CSS 默认字体名 Roboto（包内不带字体文件，离线回退系统字体）；胶囊大圆角和宽松密度与 Iris 紧凑主题冲突。",
+      row: ["E · Material 3 Expressive", "@language-lit/material3-expressive-a2ui（React 组件）", "v1.0 · peer web_core ^0.16.1", "M3 紫 #6750a4、胶囊按钮、Tonal 色块、16px 圆角卡片、Chip", "可打包离线（字体回退系统无衬线，图标内嵌 glyph）", "单人社区维护；需 Material3Provider 与整库样式；风格与 Iris 差异大", "跨 Material 生态才有意义"]
+    },
+    {
+      id: "cpk", cat: "third", name: "F · CopilotKit 风渲染器", sub: "@copilotkit/a2ui-renderer@1.93.2（官方 Playground 风格同源）",
+      badges: [["MIT", "ok"], ["可打包离线", "ok"], ["内核锁 0.15.0", "risk"]],
+      pros: "蓝主色 #007bff、浅灰底 #f3f4f6、10px 圆角卡片，干净直观；带 filter-catalog/create-catalog 工具函数，支持过滤目录；LobeHub 的扩展目录与其 Playground 目录同源对齐。",
+      cons: "硬依赖 @a2ui/web_core@0.15.0（比 LobeHub 的 0.16.1 更旧）与 @copilotkit/shared；它的核心场景是 CopilotKit 会话运行时，Iris 用自己的 Rust 推理与流，没必要为它引 CopilotKit 依赖面。",
+      row: ["F · CopilotKit 风", "@copilotkit/a2ui-renderer（自绘 React 组件）", "支持 1.0 · 内核锁 0.15.0", "蓝主色 #007bff、灰底 #f3f4f6、10px 圆角白卡", "可打包离线", "内核最旧；与 CopilotKit 生态耦合；风格与 LobeHub 重叠", "不建议单独引入"]
+    },
+    {
+      id: "void", cat: "third", name: "G · Voidable Web Components（8 套内置主题）", sub: "@voidable/a2ui@0.72.2 + @voidable/ui + @voidable/theme（Lit Light DOM）",
+      badges: [["MIT", "ok"], ["支持 v1.0（web_core ≥0.18）", "ok"], ["一套自带 8 个主题", "rec"], ["Lit 非 React 原生", "warn"]],
+      pros: "它本身支持 A2UI v0.9 和 v1.0，主题做得极细：aurora / capsule / console / dune / iris / orbit / paper / void 共 8 套内置主题（上方可逐个切换看效果），全部纯 CSS token 无在线字体请求。",
+      cons: "用 Lit 自定义元素在 Light DOM 渲染（不是 React 组件树，事件/焦点/样式边界不同）；全局 CSS 声明 @layer theme, base, ... utilities，层名与 Tailwind 4 重叠，导入顺序敏感；其 void-select 内部用了原生 <select>（违反禁原生方框规则）。",
+      row: ["G · Voidable 8 主题", "@voidable/a2ui（Lit Web Components，Light DOM）", "v0.9 / v1.0 · web_core ≥0.18", "由 --void-accent-hue/--void-radius/--void-density 驱动的 8 种形态（含终端/纸张/胶囊）", "全离线（纯 CSS token 与本地/系统字体栈）", "非 React 渲染；CSS 层与 Tailwind 4 层名冲突；内含原生 select", "适合看主题 token 设计，不适合直接嵌进 Iris React 主壳"]
+    }
+  ];
+
+  const VOID_THEMES = [
+    { id: "void", label: "void 默认", hue: 250, chroma: 0, radius: "4px", density: 1, font: "inherit" },
+    { id: "aurora", label: "aurora 青绿", hue: 162, chroma: 0.19, radius: "8px", density: 1, font: "inherit" },
+    { id: "capsule", label: "capsule 胶囊", hue: 270, chroma: 0, radius: "999px", density: 1.05, font: "inherit" },
+    { id: "console", label: "console 终端", hue: 155, chroma: 0.17, radius: "0px", density: 0.8, font: "ui-monospace, SFMono-Regular, Menlo, monospace" },
+    { id: "dune", label: "dune 琥珀", hue: 40, chroma: 0.15, radius: "10px", density: 1.12, font: "inherit" },
+    { id: "iris", label: "iris 紫", hue: 288, chroma: 0.17, radius: "6px", density: 1, font: "inherit" },
+    { id: "orbit", label: "orbit 锐利", hue: 250, chroma: 0, radius: "2px", density: 0.95, font: "inherit" },
+    { id: "paper", label: "paper 纸张", hue: 258, chroma: 0.12, radius: "2px", density: 1.04, font: "Georgia, 'Songti SC', serif" }
+  ];
+
+  const BASIC_COLORS = [
+    { label: "蓝 #17e", v: "#17e" },
+    { label: "绿", v: "#18794e" },
+    { label: "紫", v: "#6e56cf" },
+    { label: "橙", v: "#b5451f" }
+  ];
+
+  const state = {
+    theme: "light", scene: "components", view: "grid", filter: "all", focusId: "iris",
+    picked: null,
+    per: {}
+  };
+
+  try {
+    const saved = localStorage.getItem("iris-a2ui-style-pick");
+    if (saved && STYLES.some(s => s.id === saved)) state.picked = saved;
+  } catch (e) { /* 沙箱内禁用存储时忽略 */ }
+
+  function getPer(id) {
+    if (!state.per[id]) state.per[id] = { tab: 0, check: true, val: id === "lobe" ? "构建集群 A" : "查看构建详情", basicColor: "#17e", voidTheme: "aurora", action: null, seg: 0 };
+    return state.per[id];
+  }
+
+  function esc(s) {
+    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+
+  function showAction(id, name, extra) {
+    const p = getPer(id);
+    p.action = JSON.stringify({ version: "1.0", action: { name, surfaceId: "demo", sourceComponentId: "btn_main", context: Object.assign({ label: p.val || "查看" }, extra || {}), userMessage: "触发：" + name } });
+    renderCards();
+  }
+
+  function chartSvg(stroke, fillSoft, dark) {
+    return `<svg viewBox="0 0 260 68" width="100%" height="68" style="display:block" aria-hidden="true">` +
+      `<path d="M0,50 C30,46 44,28 70,32 S110,52 140,30 S185,10 215,18 S245,26 260,10 L260,68 L0,68 Z" fill="${fillSoft}"/>` +
+      `<path d="M0,50 C30,46 44,28 70,32 S110,52 140,30 S185,10 215,18 S245,26 260,10" fill="none" stroke="${stroke}" stroke-width="2.2" stroke-linecap="round"/>` +
+      `<circle cx="260" cy="10" r="3.2" fill="${stroke}"/>` +
+      `</svg>`;
+  }
+
+  function renderSpecimen(id) {
+    const dark = state.theme === "dark";
+    const p = getPer(id);
+    const kdark = dark ? " dark" : "";
+
+    if (id === "iris") {
+      const isWb = state.scene === "workbench";
+      const tabs = ["概览", "任务", "日志"];
+      const body = isWb ? renderWbIris(p) : `
+        <div class="iris-card">
+          <div class="iris-card-h"><span>构建任务概览</span><span class="iris-tag b">运行中 3</span></div>
+          <div class="iris-card-b">
+            <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-bottom:8px">
+              <div class="iris-term" style="background:var(--k-card);border:1px solid var(--k-brd);color:var(--k-fg)"><div style="font-size:11px;color:var(--k-mutf)">通过</div><b style="font-size:16px">128</b></div>
+              <div class="iris-term" style="background:var(--k-card);border:1px solid var(--k-brd);color:var(--k-fg)"><div style="font-size:11px;color:var(--k-mutf)">失败</div><b style="font-size:16px">2</b></div>
+              <div class="iris-term" style="background:var(--k-card);border:1px solid var(--k-brd);color:var(--k-fg)"><div style="font-size:11px;color:var(--k-mutf)">耗时</div><b style="font-size:16px">42s</b></div>
+            </div>
+            <div class="iris-term" style="margin-bottom:8px">$ cargo test -p iris-app --locked <span style="color:var(--k-pri)">· 执行中</span></div>
+            <div style="display:flex;gap:4px;border-bottom:1px solid var(--k-brd);margin-bottom:6px">
+              ${tabs.map((t, i) => `<button data-kit="iris" data-kind="tab" data-i="${i}" style="border:0;background:none;padding:4px 6px;font-size:12px;cursor:pointer;color:${p.tab === i ? "var(--k-pri)" : "var(--k-mutf)"};box-shadow:${p.tab === i ? "inset 0 -1px 0 var(--k-pri)" : "none"}">${t}</button>`).join("")}
+            </div>
+            <div style="font-size:11px;color:var(--k-mutf);margin-bottom:6px">${p.tab === 0 ? "3 个子任务正在并行执行，2 个等待审批。" : p.tab === 1 ? "子任务 · 沙箱编译 · 通过" : "尾部输出：linking iris_app ..."}</div>
+            <label style="display:flex;align-items:center;gap:6px;font-size:12px;margin-bottom:8px;cursor:pointer">
+              <input type="checkbox" data-kit="iris" data-kind="check" ${p.check ? "checked" : ""} style="accent-color:var(--k-pri);margin:0"> 完成后自动通知我
+            </label>
+            <input class="iris-in" data-kit="iris" data-kind="input" value="${esc(p.val)}" aria-label="指令输入">
+          </div>
+        </div>`;
+      return `<div class="kit-iris${kdark}">
+        ${isWb ? `<div class="iris-top"><span>顶栏 32px（固定外壳）</span><span>● 本机 · 深色跟随</span></div>` : ""}
+        <div class="iris-row" style="padding:0;margin-bottom:4px;color:var(--k-mutf)"><span>当前会话</span><span style="font-size:11px">2 个子任务</span></div>
+        <div class="iris-row sel" style="margin-bottom:6px"><span>▸ 主工作台 · 构建诊断</span><span style="font-size:11px;opacity:.65">现在</span></div>
+        ${body}
+        <div style="display:flex;gap:4px;align-items:center;margin-top:8px;flex-wrap:wrap">
+          <button class="iris-btn p" data-kit="iris" data-kind="act" data-name="retry_failed">重试失败任务</button>
+          <button class="iris-btn" data-kit="iris" data-kind="act" data-name="open_log">查看日志</button>
+          <button class="iris-btn gh" data-kit="iris" data-kind="act" data-name="dismiss">收起</button>
+        </div>
+      </div>`;
+    }
+
+    if (id === "basic") {
+      const tabs = ["概要", "详情"];
+      return `<div class="kit-basic${kdark}" style="--a2ui-color-primary:${p.basicColor}">
+        <div style="display:flex;border-bottom:1px solid var(--a2ui-color-border);margin-bottom:12px">
+          ${tabs.map((t, i) => `<div class="basic-tab ${p.tab === i ? "on" : ""}" data-kit="basic" data-kind="tab" data-i="${i}">${t}</div>`).join("")}
+        </div>
+        <div class="basic-card">
+          <div style="font-weight:600;margin-bottom:4px">${p.tab === 0 ? "系统运行报告" : "组件详情"}</div>
+          <p style="margin:0 0 12px;font-size:14px;color:${dark ? "#c5c5c5" : "#555"}">官方默认 16px 基准字号、0.25rem（4px）圆角与 --a2ui-color-primary 主色。卡片内联数据绑定会自动更新文本。</p>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:12px">
+            <div class="basic-card" style="padding:10px"><div style="font-size:12px;opacity:.7">完成度</div><strong style="font-size:20px">92%</strong></div>
+            <div class="basic-card" style="padding:10px"><div style="font-size:12px;opacity:.7">队列</div><strong style="font-size:20px">4 项</strong></div>
+          </div>
+          <label style="display:flex;gap:8px;align-items:center;margin-bottom:12px;font-size:14px;cursor:pointer">
+            <input type="checkbox" data-kit="basic" data-kind="check" ${p.check ? "checked" : ""} style="accent-color:var(--a2ui-color-primary);width:16px;height:16px"> 订阅状态变更通知
+          </label>
+          <input class="basic-in" data-kit="basic" data-kind="input" value="${esc(p.val)}" style="margin-bottom:12px">
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="basic-btn p" data-kit="basic" data-kind="act" data-name="confirm">确认并继续</button>
+            <button class="basic-btn" data-kit="basic" data-kind="act" data-name="secondary">次要操作</button>
+            <button class="basic-btn gh" data-kit="basic" data-kind="act" data-name="cancel">取消</button>
+          </div>
+        </div>
+      </div>`;
+    }
+
+    if (id === "shadcn") {
+      return `<div class="kit-shadcn${kdark}">
+        <div style="display:inline-flex;background:var(--s-mut);padding:3px;border-radius:8px;margin-bottom:14px;gap:2px">
+          ${["概述", "分析", "设置"].map((t, i) => `<div class="sh-tab ${p.tab === i ? "on" : ""}" data-kit="shadcn" data-kind="tab" data-i="${i}">${t}</div>`).join("")}
+        </div>
+        <div class="sh-card">
+          <div style="padding:14px 14px 10px;border-bottom:1px solid var(--s-brd)">
+            <div style="font-weight:600;font-size:15px">Workspace analytics</div>
+            <div style="font-size:12.5px;color:var(--s-mutf);margin-top:2px">ShadCN 风格的 8px 卡片与 6px 按钮，低饱和中性色。</div>
+          </div>
+          <div style="padding:14px">
+            <div style="display:grid;grid-template-columns:repeat(2,1fr);gap:10px;margin-bottom:12px">
+              <div class="sh-card" style="padding:10px"><div style="font-size:12px;color:var(--s-mutf)">Active users</div><div style="font-size:20px;font-weight:600;margin-top:2px">2,840</div></div>
+              <div class="sh-card" style="padding:10px"><div style="font-size:12px;color:var(--s-mutf)">Success rate</div><div style="font-size:20px;font-weight:600;margin-top:2px">99.2%</div></div>
+            </div>
+            <label style="display:flex;gap:8px;align-items:center;font-size:13px;margin-bottom:10px;cursor:pointer">
+              <input type="checkbox" data-kit="shadcn" data-kind="check" ${p.check ? "checked" : ""} style="accent-color:var(--s-pri);width:15px;height:15px"> Email me weekly summaries
+            </label>
+            <input class="sh-in" data-kit="shadcn" data-kind="input" value="${esc(p.val)}" style="margin-bottom:12px">
+            <div style="display:flex;gap:8px">
+              <button class="sh-btn p" data-kit="shadcn" data-kind="act" data-name="save">Save changes</button>
+              <button class="sh-btn" data-kit="shadcn" data-kind="act" data-name="preview">Preview</button>
+            </div>
+          </div>
+        </div>
+      </div>`;
+    }
+
+    if (id === "lobe") {
+      return `<div class="kit-lobe${kdark}">
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">
+          <span class="lobe-tag" style="background:color-mix(in srgb, ${dark ? "#3b8cff" : "#1677ff"} 14%, transparent);color:${dark ? "#69a6ff" : "#1677ff"}">Stat · 指标组</span>
+          <span class="lobe-tag" style="background:rgba(22,163,74,.12);color:${dark ? "#4ade80" : "#15803d"}">运行正常</span>
+          <span class="lobe-tag" style="background:rgba(217,119,6,.14);color:${dark ? "#fbbf24" : "#b45309"}">2 项待审批</span>
+        </div>
+        <div class="lobe-card" style="margin-bottom:10px">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+            <b style="font-size:14px">构建与质量周报</b><span style="font-size:11px;color:var(--l-mutf)">LobeHub Metrics + Chart</span>
+          </div>
+          <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:8px">
+            <div><div style="font-size:11.5px;color:var(--l-mutf)">总提交</div><div class="lobe-stat-num">1,284</div><div style="font-size:11px;color:#16a34a">↑ 12.4%</div></div>
+            <div><div style="font-size:11.5px;color:var(--l-mutf)">通过率</div><div class="lobe-stat-num">98.6%</div><div style="font-size:11px;color:#16a34a">↑ 0.8%</div></div>
+            <div><div style="font-size:11.5px;color:var(--l-mutf)">均耗时</div><div class="lobe-stat-num">36s</div><div style="font-size:11px;color:var(--l-mutf)">-4s</div></div>
+          </div>
+          ${chartSvg(dark ? "#3b8cff" : "#1677ff", "rgba(22,119,255,.12)", dark)}
+          <div style="display:flex;gap:5px;border-bottom:1px solid var(--l-brd);margin:8px 0;padding-bottom:4px">
+            ${["趋势", "分布", "明细"].map((t, i) => `<button data-kit="lobe" data-kind="tab" data-i="${i}" class="lobe-pill ${p.tab === i ? "soft" : ""}" style="height:24px;padding:0 10px;font-size:11.5px">${t}</button>`).join("")}
+          </div>
+          <div style="font-size:12px;color:var(--l-mutf);margin-bottom:10px">${["近 7 天提交与构建趋势保持稳定，缓存命中率提升。", "前端 62% / 后端 31% / 文档 7%。", "已展开最近 5 条构建明细（示意）."][p.tab]}</div>
+          <div style="border-radius:10px;padding:8px 10px;background:color-mix(in srgb, var(--l-pri) 8%, transparent);font-size:12px;margin-bottom:10px">Callout：两个分支的测试均已通过，可直接合并。地图类卡片（MapView）因依赖在线瓦片，离线模式下会从目录剔除。</div>
+          <input class="lobe-in" data-kit="lobe" data-kind="input" value="${esc(p.val)}" style="margin-bottom:10px">
+          <div style="display:flex;justify-content:flex-end;gap:6px;flex-wrap:wrap">
+            <button class="lobe-pill" data-kit="lobe" data-kind="act" data-name="more">稍后提醒</button>
+            <button class="lobe-pill p" data-kit="lobe" data-kind="act" data-name="approve_merge">立即合并</button>
+          </div>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button class="lobe-pill soft" data-kit="lobe" data-kind="act" data-name="followup_1">FollowUp：对比上周 →</button>
+          <button class="lobe-pill" data-kit="lobe" data-kind="act" data-name="followup_2">查看失败用例 →</button>
+        </div>
+      </div>`;
+    }
+
+    if (id === "m3e") {
+      return `<div class="kit-m3e${kdark}">
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px">
+          <div class="m3-chip ${p.seg === 0 ? "on" : ""}" data-kit="m3e" data-kind="seg" data-i="0">全部席位</div>
+          <div class="m3-chip ${p.seg === 1 ? "on" : ""}" data-kit="m3e" data-kind="seg" data-i="1">靠窗</div>
+          <div class="m3-chip ${p.seg === 2 ? "on" : ""}" data-kit="m3e" data-kind="seg" data-i="2">安静区</div>
+        </div>
+        <div class="m3-card" style="margin-bottom:12px">
+          <div style="font-size:20px;font-weight:500;margin-bottom:4px">预订一张餐桌</div>
+          <div style="font-size:13px;color:var(--m-mutf);margin-bottom:14px">Material 3 Expressive 用胶囊按钮、Tonal 容器和 14–16px 圆角表达层级。</div>
+          <div class="m3-field" style="margin-bottom:12px"><span>联系人姓名</span><input data-kit="m3e" data-kind="input" value="${esc(p.val)}"></div>
+          <label style="display:flex;align-items:center;justify-content:space-between;font-size:14px;margin-bottom:12px">
+            <span>需要无障碍座位</span>
+            <button data-kit="m3e" data-kind="check" role="switch" aria-checked="${p.check}" style="width:44px;height:26px;border-radius:999px;border:1px solid ${p.check ? "transparent" : "var(--m-out)"};background:${p.check ? "var(--m-pri)" : "transparent"};cursor:pointer;position:relative"><span style="position:absolute;top:3px;left:${p.check ? "21px" : "4px"};width:18px;height:18px;border-radius:50%;background:${p.check ? "var(--m-prif)" : "var(--m-out)"}"></span></button>
+          </label>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="m3-btn ton" data-kit="m3e" data-kind="act" data-name="check_times">查看可选时段</button>
+            <button class="m3-btn p" data-kit="m3e" data-kind="act" data-name="reserve">确认预订</button>
+            <button class="m3-btn" data-kit="m3e" data-kind="act" data-name="cancel">取消</button>
+          </div>
+        </div>
+        <div class="m3-card out" style="padding:12px 14px">
+          <div style="font-weight:500;margin-bottom:4px">扩展目录组件（额外 9 个）</div>
+          <div style="font-size:12.5px;color:var(--m-mutf)">Switch、Select、IconButton、Chip、ListItem、Progress、Carousel、SegmentedButtons、Tooltip；图标为内嵌矢量 glyph，不依赖图标字体。</div>
+        </div>
+      </div>`;
+    }
+
+    if (id === "cpk") {
+      return `<div class="kit-cpk${kdark}">
+        <div class="cpk-card" style="margin-bottom:10px">
+          <div style="font-weight:600;margin-bottom:4px">任务进度面板</div>
+          <div style="font-size:13px;color:var(--c-mutf);margin-bottom:12px">CopilotKit 渲染器风格（--a2ui-primary-color: #007bff），偏助手内嵌工作流卡片。</div>
+          <div style="background:var(--c-bg);border-radius:6px;padding:8px 10px;margin-bottom:8px;font-size:12.5px">1. 检索仓库文件 <span style="float:right;color:#16a34a">已完成</span></div>
+          <div style="background:var(--c-bg);border-radius:6px;padding:8px 10px;margin-bottom:8px;font-size:12.5px">2. 运行验证测试 <span style="float:right;color:${dark ? "#3b9eff" : "#007bff"}">进行中</span></div>
+          <div style="background:var(--c-bg);border-radius:6px;padding:8px 10px;margin-bottom:12px;font-size:12.5px">3. 生成变更说明 <span style="float:right;color:var(--c-mutf)">排队中</span></div>
+          <input class="cpk-in" data-kit="cpk" data-kind="input" value="${esc(p.val)}" style="margin-bottom:10px">
+          <div style="display:flex;gap:8px">
+            <button class="cpk-btn p" data-kit="cpk" data-kind="act" data-name="approve_step">批准并继续</button>
+            <button class="cpk-btn" data-kit="cpk" data-kind="act" data-name="edit_step">修改步骤</button>
+          </div>
+        </div>
+        <div style="font-size:11.5px;color:var(--c-mutf)">LobeHub 的扩展组件目录取自同一套官方 Playground 组件定义；CopilotKit 包内核锁 web_core 0.15.0。</div>
+      </div>`;
+    }
+
+    if (id === "void") {
+      const vt = VOID_THEMES.find(t => t.id === p.voidTheme) || VOID_THEMES[0];
+      const accent = `oklch(0.6 ${vt.chroma} ${vt.hue})`;
+      return `<div style="margin-bottom:8px" class="swatches" data-void-switcher="1"></div>
+      <div class="kit-void${kdark}" style="--vr:${vt.radius};--vd:${vt.density};--va:${accent};font-family:${vt.font};background:oklch(${dark ? "0.18" : "0.965"} ${vt.chroma * 0.08} ${vt.hue})">
+        <div class="void-card" style="margin-bottom:8px">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+            <b>当前主题：${vt.label}</b><span style="font-size:11px;color:var(--v-mutf)">radius=${vt.radius} · density=${vt.density}</span>
+          </div>
+          <p style="margin:0 0 10px;color:var(--v-mutf);font-size:12.5px">八个内置主题共用同一套组件与 token 骨架，仅切换色相、色度、圆角、密度与字体栈。</p>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:10px">
+            <div class="void-card" style="padding:8px"><div style="font-size:11px;color:var(--v-mutf)">状态</div><b>稳定运行</b></div>
+            <div class="void-card" style="padding:8px"><div style="font-size:11px;color:var(--v-mutf)">负载</div><b>64%</b></div>
+          </div>
+          <input class="void-in" data-kit="void" data-kind="input" value="${esc(p.val)}" style="margin-bottom:10px">
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <button class="void-btn p" data-kit="void" data-kind="act" data-name="apply_theme">应用配置</button>
+            <button class="void-btn ton" data-kit="void" data-kind="act" data-name="preview_token">预览 Token</button>
+            <button class="void-btn" data-kit="void" data-kind="act" data-name="reset">重置</button>
+          </div>
+        </div>
+        <div style="font-size:11px;color:var(--v-mutf)">注意：实际包用 Lit Web Components（非 React）渲染，且带原生 &lt;select&gt; 选项与 Tailwind 同名 CSS layer。</div>
+      </div>`;
+    }
+    return "";
+  }
+
+  function renderWbIris(p) {
+    return `<div class="iris-split" style="grid-template-columns:1.35fr 1fr">
+      <div class="iris-card">
+        <div class="iris-card-h"><span>当前会话（ConversationView）</span><span style="color:var(--k-mutf);font-size:11px">contextId 绑定本窗口</span></div>
+        <div class="iris-card-b">
+          <div style="display:flex;justify-content:flex-end;margin-bottom:6px"><div style="background:var(--k-mut);border-radius:4px;padding:4px 8px;font-size:12px">帮我把构建和页面预览并排放</div></div>
+          <div class="wb-chat-msg" style="font-size:13px;line-height:20px">已调整主工作区排列：左侧会话流，右侧浏览器与构建指标；审批卡保持可见。</div>
+          <div class="iris-term" style="font-size:11px">工具 ui_update · 已生效 · revision +1</div>
+        </div>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:8px;min-width:0">
+        <div class="iris-card">
+          <div class="iris-card-h"><span>内嵌浏览器（BrowserView）</span><span class="iris-tag">锁定</span></div>
+          <div class="iris-card-b" style="padding:6px"><div class="iris-term" style="font-family:var(--mono);font-size:11px;padding:6px">127.0.0.1:4173/preview · 画面锁定中</div></div>
+        </div>
+        <div class="iris-card"><div class="iris-card-b" style="display:flex;gap:8px;align-items:center"><b style="font-size:15px">128</b><span style="font-size:11px;color:var(--k-mutf)">通过测试</span><span class="iris-tag b" style="margin-left:auto">2 待批</span></div></div>
+      </div>
+    </div>`;
+  }
+
+  function renderGenericWorkbench(id) {
+    // 对非 Iris 皮肤：直接复用其组件样品包进「固定外壳」示意，演示风格差异不污染外壳
+    const inner = renderSpecimenInnerForWb(id);
+    return `<div style="display:flex;flex-direction:column;gap:8px">
+      <div class="wb-chrome"><span>固定顶栏（32px，模型不可改）</span><span>会话 A · 待审批 1</span></div>
+      <div style="display:grid;grid-template-columns:86px minmax(0,1fr);gap:6px">
+        <div class="wb-chrome" style="flex-direction:column;align-items:flex-start;gap:6px;min-height:150px"><span>主工作台</span><span>任务段</span><span>子代理</span><span>历史</span></div>
+        <div style="min-width:0">${inner}</div>
+      </div>
+      <div class="wb-chrome"><span>固定底部输入框（模型不可改）</span><span>发送</span></div>
+    </div>`;
+  }
+
+  function renderSpecimenInnerForWb(id) {
+    const saved = state.scene;
+    state.scene = "components";
+    const html = renderSpecimen(id);
+    state.scene = saved;
+    return html;
+  }
+
+  function renderCards() {
+    const grid = document.getElementById("grid");
+    grid.classList.toggle("focus-mode", state.view === "focus");
+    document.getElementById("focus-tabs").classList.toggle("show", state.view === "focus");
+
+    let list = STYLES.filter(s => state.filter === "all" ? true : state.filter === "main" ? s.cat === "main" : s.cat === "third");
+    if (state.view === "focus") {
+      if (!list.some(s => s.id === state.focusId)) state.focusId = list[0]?.id || STYLES[0].id;
+      list = list.filter(s => s.id === state.focusId);
+    }
+
+    const ft = document.getElementById("focus-tabs");
+    if (state.view === "focus") {
+      ft.innerHTML = list.length ? "" : "";
+      const visibleSet = STYLES.filter(s => state.filter === "all" || (state.filter === "main" ? s.cat === "main" : s.cat === "third"));
+      ft.innerHTML = visibleSet.map(s => `<button data-focus="${s.id}" class="${s.id === state.focusId ? "active" : ""}">${esc(s.name.split(" · ")[1].split("（")[0])}</button>`).join("");
+    } else {
+      ft.innerHTML = "";
+    }
+
+    grid.innerHTML = list.map(s => {
+      const p = getPer(s.id);
+      let localBar = "";
+      if (s.id === "basic") {
+        localBar = `<span class="lbl">Basic 主色变量（v1.0 下由宿主固定）</span><div class="swatches">${BASIC_COLORS.map(c => `<button class="chip-color ${p.basicColor === c.v ? "active" : ""}" title="${c.label}" style="background:${c.v}" data-basic-color="${c.v}"></button>`).join("")}<span class="lbl" style="margin-left:4px">${esc(p.basicColor)}</span></div>`;
+      } else if (s.id === "void") {
+        localBar = `<span class="lbl">Voidable 8 套内置主题（点击切换）</span>`;
+      } else {
+        localBar = `<span class="lbl">同一组组件数据 · ${state.scene === "workbench" ? "含固定外壳的工作区模拟" : "通用组件样品"}</span>`;
+      }
+
+      let previewContent = s.id === "void" ? "" : "";
+      if (state.scene === "workbench") {
+        previewContent = s.id === "iris" ? renderSpecimen("iris") : renderGenericWorkbench(s.id);
+      } else {
+        previewContent = renderSpecimen(s.id);
+      }
+
+      const voidBar = s.id === "void" ? `<div class="swatches" style="margin-top:6px">${VOID_THEMES.map(t => `<button data-void-theme="${t.id}" class="${p.voidTheme === t.id ? "active" : ""}">${t.label}</button>`).join("")}</div>` : "";
+
+      return `<article class="card ${state.picked === s.id ? "picked" : ""}" data-card="${s.id}">
+        <div class="card-head">
+          <div class="card-title-row">
+            <div><h3 class="card-title">${esc(s.name)}</h3><p class="card-sub">${esc(s.sub)}</p></div>
+            <button class="pick-btn ${state.picked === s.id ? "on" : ""}" data-pick="${s.id}">${state.picked === s.id ? "已选倾向" : "倾向这套"}</button>
+          </div>
+          <div class="badges">${s.badges.map(([t, c]) => `<span class="badge ${c}">${esc(t)}</span>`).join("")}</div>
+        </div>
+        <div class="canvas-wrap">
+          <div class="local-bar">${localBar}</div>
+          ${voidBar}
+          <div class="preview" style="margin-top:${s.id === "void" ? "8px" : "0"}">${previewContent}</div>
+        </div>
+        <div class="notes">
+          <div class="notes-row"><span class="notes-tag p">亮点</span><span>${esc(s.pros)}</span></div>
+          <div class="notes-row"><span class="notes-tag r">风险</span><span>${esc(s.cons)}</span></div>
+          <div class="action-log" data-action-log="${s.id}">${p.action ? esc(p.action) : "点击预览里的按钮，这里会显示它产生的 A2UI action 回传 JSON（按钮不会触发真实工具）"}</div>
+        </div>
+      </article>`;
+    }).join("");
+
+    if (state.picked) {
+      const ps = STYLES.find(s => s.id === state.picked);
+      document.getElementById("pick-name").textContent = ps ? ps.name : "尚未选择";
+    }
+  }
+
+  function renderTable() {
+    document.getElementById("cmp-body").innerHTML = STYLES.map(s =>
+      `<tr>${s.row.map((c, i) => `<td>${i === 0 ? `<b>${esc(c)}</b>` : esc(c)}</td>`).join("")}</tr>`
+    ).join("");
+  }
+
+  function bindSeg(id, key) {
+    document.getElementById(id).addEventListener("click", e => {
+      const b = e.target.closest("button[data-v]");
+      if (!b) return;
+      state[key] = b.dataset.v;
+      for (const btn of document.querySelectorAll(`#${id} button`)) btn.classList.toggle("active", btn.dataset.v === b.dataset.v);
+      renderCards();
+    });
+  }
+  bindSeg("seg-theme", "theme");
+  bindSeg("seg-scene", "scene");
+  bindSeg("seg-view", "view");
+  bindSeg("seg-filter", "filter");
+
+  document.addEventListener("click", e => {
+    const t = e.target;
+    if (!(t instanceof Element)) return;
+
+    const focusBtn = t.closest("[data-focus]");
+    if (focusBtn) { state.focusId = focusBtn.dataset.focus; renderCards(); return; }
+
+    const pickBtn = t.closest("[data-pick]");
+    if (pickBtn) {
+      const id = pickBtn.dataset.pick;
+      state.picked = state.picked === id ? null : id;
+      try {
+        if (state.picked) localStorage.setItem("iris-a2ui-style-pick", state.picked);
+        else localStorage.removeItem("iris-a2ui-style-pick");
+      } catch (err) {}
+      if (!state.picked) document.getElementById("pick-name").textContent = "尚未选择（默认建议：Iris 本地组件映射）";
+      renderCards();
+      return;
+    }
+
+    const bc = t.closest("[data-basic-color]");
+    if (bc) { getPer("basic").basicColor = bc.dataset.basicColor; renderCards(); return; }
+
+    const vt = t.closest("[data-void-theme]");
+    if (vt) { getPer("void").voidTheme = vt.dataset.voidTheme; renderCards(); return; }
+
+    const kitEl = t.closest("[data-kit]");
+    if (kitEl) {
+      const id = kitEl.dataset.kit;
+      const kind = kitEl.dataset.kind;
+      const p = getPer(id);
+      if (kind === "act") { showAction(id, kitEl.dataset.name); return; }
+      if (kind === "tab" || kind === "seg") { p[kind === "tab" ? "tab" : "seg"] = Number(kitEl.dataset.i); renderCards(); return; }
+      if (kind === "check") { p.check = !p.check; renderCards(); return; }
+    }
+  });
+
+  document.addEventListener("change", e => {
+    const t = e.target;
+    if (!(t instanceof Element)) return;
+    if (t.dataset && t.dataset.kind === "input" && t.dataset.kit) {
+      getPer(t.dataset.kit).val = t.value;
+    }
+  });
+
+  renderTable();
+  renderCards();
+})();
+</script>
+</body>
+</html>

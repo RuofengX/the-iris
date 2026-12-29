@@ -1,0 +1,97 @@
+/* Voidable 终端 console：hue 155 终端绿、0px 直角、density 0.8，亮暗均保持终端深底与等宽字体。 */
+.a2ui-skin-void_console {
+  --a2ui-bg: #0a120d;
+  --a2ui-card: #101b13;
+  --a2ui-fg: #d2f5de;
+  --a2ui-muted-bg: #17281d;
+  --a2ui-muted-fg: #7fb992;
+  --a2ui-border: #23422e;
+  --a2ui-input-border: #2d573b;
+  --a2ui-primary: #00d563;
+  --a2ui-primary-hover: #3ae881;
+  --a2ui-on-primary: #04180b;
+  --a2ui-secondary: #15331f;
+  --a2ui-on-secondary: #8bf5b3;
+  --a2ui-success: #00d563;
+  --a2ui-warning: #f5c542;
+  --a2ui-error: #ff6b6b;
+  --a2ui-radius: 0px;
+  --a2ui-control-radius: 0px;
+  --a2ui-input-radius: 0px;
+  --a2ui-badge-radius: 0px;
+  --a2ui-control-h: 24px;
+  --a2ui-font-size: 12px;
+  --a2ui-text-body-size: 12px;
+  --a2ui-line-height: 17px;
+  --a2ui-gap: 5px;
+  --a2ui-card-pad: 8px;
+  --a2ui-card-shadow: none;
+  --a2ui-root-bg: #0a120d;
+  --a2ui-root-padding: 4px;
+  --a2ui-font-sans: "Iris Noto Mono", "Iris Noto Sans SC", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --a2ui-title-font: "Iris Noto Mono", "Iris Noto Sans SC", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.a2ui-skin-void_console.a2ui-root {
+  color-scheme: dark;
+  background-color: #0a120d;
+  background-image: repeating-linear-gradient(0deg, rgba(0, 213, 99, 0.025) 0px, rgba(0, 213, 99, 0.025) 1px, transparent 1px, transparent 3px);
+}
+
+.a2ui-skin-void_console .a2ui-card,
+.a2ui-skin-void_console .a2ui-stat,
+.a2ui-skin-void_console .a2ui-table-wrap {
+  border-radius: 0;
+}
+
+.a2ui-skin-void_console .a2ui-card-header {
+  background: #142219;
+  padding: 4px 8px;
+}
+
+.a2ui-skin-void_console .a2ui-card-title::before {
+  content: "› ";
+  color: var(--a2ui-primary);
+}
+
+.a2ui-skin-void_console .a2ui-btn {
+  border-radius: 0;
+  background: #132218;
+  color: #8bf5b3;
+  border-color: #2d573b;
+  font-family: var(--a2ui-font-mono);
+}
+
+.a2ui-skin-void_console .a2ui-btn:hover:not(:disabled) {
+  background: #1a3322;
+  border-color: var(--a2ui-primary);
+}
+
+.a2ui-skin-void_console .a2ui-btn.a2ui-btn-primary {
+  background: var(--a2ui-primary);
+  color: var(--a2ui-on-primary);
+  border-color: var(--a2ui-primary);
+}
+
+.a2ui-skin-void_console .a2ui-input,
+.a2ui-skin-void_console .a2ui-select-trigger {
+  background: #0d1710;
+  color: #d2f5de;
+  border-color: #2d573b;
+  font-family: var(--a2ui-font-mono);
+  border-radius: 0;
+}
+
+.a2ui-skin-void_console .a2ui-tabs-list,
+.a2ui-skin-void_console .a2ui-tab-trigger {
+  border-radius: 0;
+}
+
+.a2ui-skin-void_console .a2ui-badge,
+.a2ui-skin-void_console .a2ui-badge-wrap {
+  border-radius: 0;
+}
+
+.dark .a2ui-skin-void_console {
+  color-scheme: dark;
+}

@@ -19,6 +19,52 @@ export type GenerativeRenderDecision =
   | { mode: "card"; doc: UiCardDoc }
   | { mode: "fallback" }
 
+/** `render_ui` html 上限：与契约 12.1.9 一致的 200KB UTF-8 字节（不是 JS 字符数）。 */
+export const MAX_CARD_HTML_BYTES = 200 * 1024
+export const MAX_CARD_AGENT_REF_LENGTH = 200
+
+const utf8Encoder = new TextEncoder()
+
+export function isCardHtmlSizeAllowed(html: string): boolean {
+  return utf8Encoder.encode(html).byteLength <= MAX_CARD_HTML_BYTES
+}
+
+/** 宿主 <html> 上需要同步进沙箱卡片的属性名：class 或任意 data-*。 */
+export function isThemeAttributeName(name: string | null | undefined): boolean {
+  return typeof name === "string" && (name === "class" || name.startsWith("data-"))
+}
+
+export type CardIncomingMessage =
+  | { kind: "height"; height: number }
+  | { kind: "send_message"; text: string }
+  | { kind: "switch_agent"; agent_ref: string }
+
+/**
+ * 沙箱 iframe postMessage 白名单解析：只放行高度上报、发送文本与切换本地 agent。
+ * 宿主侧仍需核对 event.source 为当前卡片 iframe 自身窗口。
+ */
+export function parseCardIncomingMessage(data: unknown): CardIncomingMessage | null {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return null
+  const record = data as Record<string, unknown>
+  if (record.type === "iris:ui-height") {
+    return typeof record.height === "number" && Number.isFinite(record.height)
+      ? { kind: "height", height: record.height }
+      : null
+  }
+  if (record.type === "iris:ui-send") {
+    if (typeof record.text !== "string") return null
+    const text = record.text.trim()
+    return text && text.length <= 4000 ? { kind: "send_message", text } : null
+  }
+  if (record.type === "iris:ui-switch-agent") {
+    if (typeof record.agent_ref !== "string") return null
+    const agentRef = record.agent_ref.trim()
+    if (!agentRef || agentRef.length > MAX_CARD_AGENT_REF_LENGTH) return null
+    return { kind: "switch_agent", agent_ref: agentRef }
+  }
+  return null
+}
+
 function camelToSnake(value: string): string {
   return value
     .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
@@ -45,7 +91,7 @@ export function parseUiCardDoc(raw: unknown): UiCardDoc | null {
   if (typeof value === "string") {
     const trimmed = value.trim()
     if (trimmed.startsWith("<")) {
-      return trimmed.length <= 250_000 ? { title: "", html: trimmed } : null
+      return isCardHtmlSizeAllowed(trimmed) ? { title: "", html: trimmed } : null
     }
     try {
       value = JSON.parse(trimmed)
@@ -59,7 +105,7 @@ export function parseUiCardDoc(raw: unknown): UiCardDoc | null {
       return parseUiCardDoc(obj.data)
     }
     const html = typeof obj.html === "string" ? obj.html : ""
-    if (!html.trim() || html.length > 250_000) return null
+    if (!html.trim() || !isCardHtmlSizeAllowed(html)) return null
     const title = typeof obj.title === "string" ? obj.title.trim().slice(0, 80) : ""
     return { title, html }
   }
@@ -139,7 +185,7 @@ input, select, textarea { font: inherit; font-size: 12px; color: var(--foregroun
 input:focus, textarea:focus { border-color: color-mix(in srgb, var(--primary) 45%, var(--border)); }
 `
 
-const BRIDGE_SCRIPT = `
+export const BRIDGE_SCRIPT = `
 (function () {
   function applyVars(vars) {
     if (!vars || typeof vars !== 'object') return;
@@ -156,6 +202,11 @@ const BRIDGE_SCRIPT = `
         if (typeof text !== 'string') return;
         var clean = text.trim().slice(0, 4000);
         if (clean) parent.postMessage({ type: 'iris:ui-send', text: clean }, '*');
+      },
+      switchAgent: function (agentRef) {
+        if (typeof agentRef !== 'string') return;
+        var clean = agentRef.trim().slice(0, 200);
+        if (clean) parent.postMessage({ type: 'iris:ui-switch-agent', agent_ref: clean }, '*');
       }
     }),
     writable: false,

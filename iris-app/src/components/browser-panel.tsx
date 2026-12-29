@@ -16,7 +16,6 @@ import {
 } from "react"
 import {
   ArrowRightIcon,
-  ExternalLinkIcon,
   LockIcon,
   MonitorIcon,
   PlusIcon,
@@ -42,7 +41,6 @@ import {
   browserCloseTab,
   browserControl,
   browserSetViewport,
-  browserFocus,
   browserInput,
   browserNavigate,
   browserNewTab,
@@ -54,6 +52,7 @@ import {
   type BrowserInputPayload,
 } from "@/lib/api"
 import { cn } from "@/lib/utils"
+import { canUseBrowserChrome, computeBrowserViewport } from "@/lib/browser-panel-guards"
 import type { BrowserInstance, BrowserTab } from "@/lib/types"
 
 export type BrowserPanelProps = {
@@ -86,7 +85,7 @@ export function BrowserPanel({ conversationId, ownerKey, preferredInstanceId, on
   const [keepAspectRatio, setKeepAspectRatio] = useState(false)
   const stageRef = useRef<HTMLDivElement | null>(null)
   const [viewportBox, setViewportBox] = useState<{ width: number; height: number } | null>(null)
-  const lastSentViewportRef = useRef<{ key: string; width: number; height: number } | null>(null)
+  const lastSentViewportRef = useRef<{ key: string; width: number; height: number; scale: number } | null>(null)
 
   // 画面与输入相关引用。
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
@@ -248,55 +247,71 @@ export function BrowserPanel({ conversationId, ownerKey, preferredInstanceId, on
     }
   }, [instanceId, activeTab?.tab_id])
 
-  // 面板尺寸或模式变化时：计算目标视口尺寸，去抖后通过 CDP 改真实浏览器视口，
-  // 让网页重新响应式排版；canvas 严格按目标比例显示，绝不暴力拉伸。
+  // 面板尺寸、比例模式或屏幕 DPR 变化时：计算目标视口（CSS 尺寸 + 真实像素密度），去抖后通过 CDP 改真实浏览器视口。
+  // 失败带有限重试（防首次页面未就绪后尺寸不变导致永远卡在启动小分辨率）。
   useEffect(() => {
     const stage = stageRef.current
     if (!stage || !instanceId) return
     const tabKey = `${instanceId}:${activeTab?.tab_id ?? "default"}`
+    let disposed = false
     let timer: number | null = null
-    const apply = () => {
-      const rect = stage.getBoundingClientRect()
-      const availW = Math.floor(rect.width)
-      const availH = Math.floor(rect.height)
-      if (availW < 40 || availH < 40) return
-      let targetW = availW
-      let targetH = availH
-      if (keepAspectRatio) {
-        if (availW / availH > 16 / 9) {
-          targetH = availH
-          targetW = Math.round((availH * 16) / 9)
-        } else {
-          targetW = availW
-          targetH = Math.round((availW * 9) / 16)
-        }
-      }
-      setViewportBox((prev) =>
-        prev && Math.abs(prev.width - targetW) <= 1 && Math.abs(prev.height - targetH) <= 1
-          ? prev
-          : { width: targetW, height: targetH }
-      )
+    let retryCount = 0
+
+    const scheduleSend = (targetW: number, targetH: number, scaleFactor: number, delayMs: number) => {
       if (timer !== null) window.clearTimeout(timer)
       timer = window.setTimeout(() => {
         const last = lastSentViewportRef.current
-        if (last && last.key === tabKey && Math.abs(last.width - targetW) <= 2 && Math.abs(last.height - targetH) <= 2) {
+        if (
+          last &&
+          last.key === tabKey &&
+          last.width === targetW &&
+          last.height === targetH &&
+          Math.abs(last.scale - scaleFactor) < 0.001
+        ) {
           return
         }
-        lastSentViewportRef.current = { key: tabKey, width: targetW, height: targetH }
-        void browserSetViewport(instanceId, targetW, targetH).catch(() => {
-          // 失败不阻断画面：下次尺寸变化或重进面板会重试。
+        lastSentViewportRef.current = { key: tabKey, width: targetW, height: targetH, scale: scaleFactor }
+        void browserSetViewport(instanceId, targetW, targetH, scaleFactor).catch(() => {
           lastSentViewportRef.current = null
+          if (!disposed && retryCount < 4) {
+            retryCount += 1
+            scheduleSend(targetW, targetH, scaleFactor, 500 * retryCount)
+          }
         })
-      }, 180)
+      }, delayMs)
     }
+
+    const apply = () => {
+      const rect = stage.getBoundingClientRect()
+      const box = computeBrowserViewport(rect.width, rect.height, keepAspectRatio, window.devicePixelRatio || 1)
+      if (rect.width < 40 || rect.height < 40) return
+      setViewportBox((prev) =>
+        prev && prev.width === box.width && prev.height === box.height
+          ? prev
+          : { width: box.width, height: box.height }
+      )
+      retryCount = 0
+      scheduleSend(box.width, box.height, box.scaleFactor, 180)
+    }
+
     apply()
     const observer = new ResizeObserver(() => apply())
     observer.observe(stage)
+    window.addEventListener("resize", apply)
     return () => {
+      disposed = true
       observer.disconnect()
+      window.removeEventListener("resize", apply)
       if (timer !== null) window.clearTimeout(timer)
     }
   }, [instanceId, activeTab?.tab_id, keepAspectRatio])
+
+  // 切到锁定态时：退出地址栏编辑态，并丢弃未提交的半截地址，回显当前标签真实 URL。
+  useEffect(() => {
+    if (inputState !== "locked") return
+    addressFocusedRef.current = false
+    setAddress(activeTab?.url ?? "")
+  }, [inputState, activeTab?.url])
 
   const drawFrame = useCallback(
     async (bytes: Uint8Array, mime: string) => {
@@ -648,7 +663,7 @@ export function BrowserPanel({ conversationId, ownerKey, preferredInstanceId, on
   }
 
   async function handleActivateTab(tab: BrowserTab) {
-    if (!instanceId || tab.active) return
+    if (!instanceId || tab.active || !canUseBrowserChrome(inputStateRef.current)) return
     setBusy(`tab-${tab.tab_id}`)
     try {
       applyDetail(await browserActivateTab(instanceId, tab.tab_id))
@@ -660,7 +675,7 @@ export function BrowserPanel({ conversationId, ownerKey, preferredInstanceId, on
   }
 
   async function handleNewTab() {
-    if (!instanceId) return
+    if (!instanceId || !canUseBrowserChrome(inputStateRef.current)) return
     setBusy("tab-new")
     try {
       applyDetail(await browserNewTab(instanceId, "about:blank"))
@@ -672,7 +687,7 @@ export function BrowserPanel({ conversationId, ownerKey, preferredInstanceId, on
   }
 
   async function handleCloseTab(tabId: string) {
-    if (!instanceId) return
+    if (!instanceId || !canUseBrowserChrome(inputStateRef.current)) return
     setBusy(`tab-close-${tabId}`)
     try {
       applyDetail(await browserCloseTab(instanceId, tabId))
@@ -684,7 +699,14 @@ export function BrowserPanel({ conversationId, ownerKey, preferredInstanceId, on
   }
 
   async function handleNavigate() {
-    if (!instanceId || !activeTab || !address.trim()) return
+    if (
+      !instanceId ||
+      !activeTab ||
+      !address.trim() ||
+      !canUseBrowserChrome(inputStateRef.current)
+    ) {
+      return
+    }
     setBusy("navigate")
     setError(null)
     try {
@@ -696,23 +718,13 @@ export function BrowserPanel({ conversationId, ownerKey, preferredInstanceId, on
     }
   }
 
-  async function handleFocus() {
-    if (!instanceId) return
-    try {
-      await browserFocus(instanceId)
-      onToast("已尝试将原生窗口置前")
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "弹出窗口失败。")
-    }
-  }
-
   return (
     <aside
       className="relative z-10 flex h-full w-full shrink-0 flex-col border-l border-border/60 bg-sidebar text-foreground"
       data-browser-input-state={inputState}
       data-browser-panel
     >
-      {/* 第一行实例工具栏：实例选择 + 锁定/解锁 + 比例切换 + 新建 + 外跳 + 收起 */}
+      {/* 第一行实例工具栏：实例选择 + 锁定/解锁 + 比例切换 + 新建 + 收起 */}
       <div className="flex h-10 shrink-0 items-center gap-1 border-b border-border/50 px-2">
         <Select onValueChange={(value) => rememberInstance(value || null)} value={instanceId ?? ""}>
           <SelectTrigger aria-label="选择浏览器实例" className="h-7 min-w-0 flex-1 rounded-md px-2 text-xs leading-4" size="sm">
@@ -762,7 +774,7 @@ export function BrowserPanel({ conversationId, ownerKey, preferredInstanceId, on
                   <LockIcon className="size-3.5" strokeWidth={1.6} />
                 </Button>
               </TooltipTrigger>
-              <TooltipContent>已锁定（模型操作中）· 点击解锁</TooltipContent>
+              <TooltipContent>已锁定（模型操作中）· 点击解锁后可操作画面、切换标签与使用地址栏</TooltipContent>
             </Tooltip>
           )}
 
@@ -815,23 +827,6 @@ export function BrowserPanel({ conversationId, ownerKey, preferredInstanceId, on
           <Tooltip>
             <TooltipTrigger asChild>
               <Button
-                aria-label="弹出窗口"
-                className="size-7 shrink-0 rounded-md p-0 text-muted-foreground hover:text-foreground"
-                disabled={!instanceId}
-                onClick={() => void handleFocus()}
-                size="icon-sm"
-                type="button"
-                variant="ghost"
-              >
-                <ExternalLinkIcon className="size-3.5" strokeWidth={1.5} />
-              </Button>
-            </TooltipTrigger>
-            <TooltipContent>将原生浏览器窗口置前</TooltipContent>
-          </Tooltip>
-
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Button
                 aria-label="收起浏览器面板"
                 className="size-7 shrink-0 rounded-md p-0 text-muted-foreground hover:text-foreground"
                 onClick={onClose}
@@ -863,9 +858,10 @@ export function BrowserPanel({ conversationId, ownerKey, preferredInstanceId, on
               >
                 <Button
                   aria-pressed={tab.active}
-                  className="h-full min-w-0 flex-1 justify-start rounded-none px-0 text-caption font-normal leading-4 hover:bg-transparent"
+                  className="h-full min-w-0 flex-1 justify-start rounded-none px-0 text-caption font-normal leading-4 hover:bg-transparent disabled:cursor-not-allowed"
+                  disabled={inputState !== "unlocked"}
                   onClick={() => void handleActivateTab(tab)}
-                  title={tab.url || tab.title}
+                  title={inputState === "locked" ? "已锁定，解锁后可切换标签" : tab.url || tab.title}
                   type="button"
                   variant="ghost"
                 >
@@ -877,7 +873,7 @@ export function BrowserPanel({ conversationId, ownerKey, preferredInstanceId, on
                     "browser-tab-close size-5 shrink-0 rounded-[4px] p-0 text-muted-foreground transition-colors duration-150 hover:text-foreground",
                     tab.active ? "opacity-100" : "opacity-0"
                   )}
-                  disabled={busy === `tab-close-${tab.tab_id}`}
+                  disabled={inputState !== "unlocked" || busy === `tab-close-${tab.tab_id}`}
                   onClick={(event) => {
                     event.stopPropagation()
                     void handleCloseTab(tab.tab_id)
@@ -893,10 +889,10 @@ export function BrowserPanel({ conversationId, ownerKey, preferredInstanceId, on
             <Button
               aria-label="新建标签"
               className="size-6 shrink-0 rounded-[5px] p-0 text-muted-foreground"
-              disabled={busy === "tab-new"}
+              disabled={inputState !== "unlocked" || busy === "tab-new"}
               onClick={() => void handleNewTab()}
               size="icon-xs"
-              title="新建标签"
+              title={inputState === "locked" ? "已锁定，解锁后可管理标签" : "新建标签"}
               type="button"
               variant="ghost"
             >
@@ -906,29 +902,35 @@ export function BrowserPanel({ conversationId, ownerKey, preferredInstanceId, on
 
           {/* 地址栏 */}
           <div className="flex shrink-0 items-center border-b border-border/55 bg-card/50 px-2 py-1">
-            <InputGroup className="h-7 rounded-md">
+            <InputGroup className="h-7 rounded-md" title={inputState === "locked" ? "已锁定，解锁后可使用地址栏" : undefined}>
               <InputGroupInput
                 aria-label="地址栏"
                 autoComplete="off"
                 className="h-full font-mono text-xs"
+                disabled={inputState !== "unlocked"}
                 onBlur={() => {
                   addressFocusedRef.current = false
                 }}
-                onChange={(event) => setAddress(event.target.value)}
+                onChange={(event) => {
+                  if (!canUseBrowserChrome(inputStateRef.current)) return
+                  setAddress(event.target.value)
+                }}
                 onFocus={() => {
+                  if (!canUseBrowserChrome(inputStateRef.current)) return
                   addressFocusedRef.current = true
                 }}
                 onKeyDown={(event) => {
+                  if (!canUseBrowserChrome(inputStateRef.current)) return
                   if (event.key === "Enter") void handleNavigate()
                 }}
-                placeholder="https://example.com"
+                placeholder={inputState === "locked" ? "已锁定 · 解锁后可修改地址" : "https://example.com"}
                 value={address}
               />
               <InputGroupAddon align="inline-end" className="shrink-0 py-0 pr-1">
                 <InputGroupButton
                   aria-label="前往"
                   className="size-5 shrink-0 rounded-[4px] p-0"
-                  disabled={!activeTab || busy === "navigate" || !address.trim()}
+                  disabled={inputState !== "unlocked" || !activeTab || busy === "navigate" || !address.trim()}
                   onClick={() => void handleNavigate()}
                   size="icon-xs"
                   type="button"

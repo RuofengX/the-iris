@@ -234,6 +234,30 @@ struct ScreencastState {
     tab_id: Option<String>,
 }
 
+/// 界面设定的目标视口：CSS 逻辑尺寸 + 屏幕像素密度（deviceScaleFactor）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ViewportSpec {
+    pub width: u32,
+    pub height: u32,
+    pub scale_factor: f64,
+}
+
+/// 归一化视口参数：宽度与高度贴合面板实际 CSS 尺寸（最小 40 防塌陷，最大 8192 防异常），
+/// 像素密度取真实 `devicePixelRatio`（限 0.5..=4.0 并保留三位小数，非有限数回退 1.0）。
+pub(crate) fn normalize_viewport(width: u32, height: u32, scale_factor: f64) -> ViewportSpec {
+    let raw_scale = if scale_factor.is_finite() {
+        scale_factor
+    } else {
+        1.0
+    };
+    let scale = ((raw_scale.clamp(0.5, 4.0)) * 1000.0).round() / 1000.0;
+    ViewportSpec {
+        width: width.clamp(40, 8192),
+        height: height.clamp(40, 8192),
+        scale_factor: scale,
+    }
+}
+
 /// 一个浏览器实例（独立 Chrome 进程 + 独立 profile）。
 pub struct Instance {
     pub id: String,
@@ -249,8 +273,8 @@ pub struct Instance {
     refs: Mutex<HashMap<(String, String), RefTarget>>,
     frames: tokio::sync::broadcast::Sender<ScreencastFrame>,
     screencast: tokio::sync::Mutex<ScreencastState>,
-    /// 界面设定的目标视口（CSS 像素）；切换/新建标签后继续保持，保证响应式排版一致。
-    desired_viewport: Mutex<Option<(u32, u32)>>,
+    /// 界面设定的目标视口（CSS 像素与 deviceScaleFactor）；切换/新建标签后继续保持，保证响应式排版一致。
+    desired_viewport: Mutex<Option<ViewportSpec>>,
 }
 
 impl Instance {
@@ -926,48 +950,46 @@ impl BrowserManager {
             .desired_viewport
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some((w, h)) = desired_viewport {
-            let _ = self.apply_viewport_to_tab(instance, tab_id, w, h).await;
+        if let Some(spec) = desired_viewport {
+            let _ = self.apply_viewport_to_tab(instance, tab_id, spec).await;
         }
         Ok(())
     }
 
-    /// 调整浏览器真实视口尺寸（CSS 像素），让网页按容器尺寸响应式排版而非拉伸画面。
+    /// 调整浏览器真实视口（CSS 像素 + deviceScaleFactor），让网页按面板真实像素分辨率渲染。
     pub async fn resize_viewport(
         &self,
         instance: &Arc<Instance>,
         width: u32,
         height: u32,
+        scale_factor: f64,
     ) -> Result<(), String> {
-        let width = width.clamp(320, 3840);
-        let height = height.clamp(240, 2160);
+        let spec = normalize_viewport(width, height, scale_factor);
         {
             let mut guard = instance
                 .desired_viewport
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-*guard = Some((width, height));
+            *guard = Some(spec);
         }
         let tab_id = self.ensure_active_tab(instance).await?;
-        self.apply_viewport_to_tab(instance, &tab_id, width, height)
-            .await
+        self.apply_viewport_to_tab(instance, &tab_id, spec).await
     }
 
     async fn apply_viewport_to_tab(
         &self,
         instance: &Instance,
         tab_id: &str,
-        width: u32,
-        height: u32,
+        spec: ViewportSpec,
     ) -> Result<(), String> {
         let page = instance.page(tab_id).await?;
         cdp::page_call(
             &page,
             "Emulation.setDeviceMetricsOverride",
             json!({
-                "width": width,
-                "height": height,
-                "deviceScaleFactor": 1,
+                "width": spec.width,
+                "height": spec.height,
+                "deviceScaleFactor": spec.scale_factor,
                 "mobile": false,
             }),
         )
@@ -1664,11 +1686,11 @@ impl BrowserManager {
             .desired_viewport
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some((w, h)) = desired_viewport {
+        if let Some(spec) = desired_viewport {
             let _ = cdp::page_call(
                 &page,
                 "Emulation.setDeviceMetricsOverride",
-                json!({"width": w, "height": h, "deviceScaleFactor": 1, "mobile": false}),
+                json!({"width": spec.width, "height": spec.height, "deviceScaleFactor": spec.scale_factor, "mobile": false}),
             )
             .await;
         }
@@ -1692,7 +1714,7 @@ impl BrowserManager {
                 let _ = cdp::page_call(
                     &page_for_task,
                     "Page.startScreencast",
-                    json!({"format": "jpeg", "quality": 80, "maxWidth": 2560, "everyNthFrame": 1}),
+                    json!({"format": "jpeg", "quality": 80, "everyNthFrame": 1}),
                 )
                 .await;
                 use futures::StreamExt;

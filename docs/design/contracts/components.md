@@ -41,6 +41,7 @@
 1. **会话标识走 A2A `message.contextId`**。不存在 `iris.contextId` metadata 键；任何组件不得把会话 id 写到虚构的 `iris.contextId` 里。
 2. **已固化的 A2A metadata 键**（常量定义在 `crates/core/src/protocol.rs`，新增键落地时同步加常量）：
    - `iris.mcp`（`META_MCP`）：值为 **`Vec<McpConfig>` JSON 数组**（不接受 `{servers:[...]}` 包装或单对象）。
+   - `iris.system_instructions`（`META_SYSTEM_INSTRUCTIONS`，目标新增）：非纯空白 UTF-8 字符串，字节长度 ≤ 65,536（64KB）。仅内部可信 `external_router`（Bearer 为本机内存 `infer_token`）保留透传；用于宿主按请求注入临时附加系统指令（如 A2UI 响应式的 Express 提示词片段）。`core::Inference` 只在每次请求的临时 `messages` 列表中插入（不写 `self.context`，故不进 `infer.db` 持久化历史与折叠账本），下一轮未带即失效。门控入站一律剥除；`delegate` 子任务与跨机出站一律不携带。
    - `iris.parent_task_id`（`META_PARENT_TASK_ID`）：父任务 id 字符串（子任务谱系，校验归属主体）。**只在同一个 infer 实例内有效**：本机内部 UDS `delegate` 会写入它；跨机器 A2A 调用（包括对端端口入站和 `delegate` 到 `peer:...` 出站）**一律不携带**该键，对端入口也必须剥掉外部传来的该键。
    - `iris.trace_id`（`META_TRACE_ID`，目标新增）：跨机/跨代理调用链追踪 id，推荐 16 字节随机 hex（32 位小写 hex），最长 64 字符且只允许 ASCII 字母数字与 `-`。**只做日志、审计与界面链路关联，不参与鉴权、任务归属或父任务存在性校验**；本地与远端 `delegate` 均透传（没有则由服务端生成），对端网关只放行格式合法的该值。
    - `iris.usage`（`META_USAGE`）：模型用量 JSON，由 `infer` 在终态 status/artifact metadata 写出，khala 读取；对端门控删除入站同名键防伪造。
@@ -60,7 +61,7 @@
 ## 5. 工具命名与重名规则（实现口径）
 
 - 聚合层与推理层**不静默合并同名工具**：`core::Inference` 开始前发现重名直接以 `InferError::DuplicateTool` 终止本轮（对外表现为 `TaskState::Failed`，文案含工具重名）。
-- 命名空间约定（宿主侧）：本机工具 `local_*`；记忆工具 `memory_*`；设置与策略 `settings_*` / `policy_*`；卡片管理 `card_*`（`card_list`、`card_get`、`card_create`、`card_update`、`card_delete`）；浏览器工具 `browser_*`（恰好 17 个，在 `/api/browser/mcp`，清单见 `browser.md`）；沙箱生命周期 `sandbox_*`；沙箱内执行工具保持裸名 `shell` / `fs_*`；上游 `skill` 用 `skill*` / `skills_list`（精确匹配，不做前缀通配）；`khala` 工具为裸名，与宿主内置工具无交集。
+- 命名空间约定（宿主侧）：本机工具 `local_*`；记忆工具 `memory_*`；设置与策略 `settings_*` / `policy_*`；卡片管理 `card_*`（`card_list`、`card_get`、`card_create`、`card_update`、`card_delete`）；界面编辑 `ui_*`（`ui_get`、`ui_update` 恰好 2 个，在宿主 `/api/mcp`，仅 `LocalConversation` 可见，对端恒 `off`，且 `ui_update` 只在 `ui.mode="a2ui_responsive"` 时挂载）；浏览器工具 `browser_*`（清单见 `browser.md`）；沙箱生命周期 `sandbox_*`；沙箱内执行工具保持裸名 `shell` / `fs_*`；上游 `skill` 用 `skill*` / `skills_list`（精确匹配，不做前缀通配）；`khala` 工具为裸名，与宿主内置工具无交集。
 - infer 原生 A2A 编排工具名固定为 **`delegate`** 与 **`agent_list`**（仅在卡片 `allow_delegate=true` 时注入，不来自 MCP，不占 `card_*`/`local_*` 前缀）。兼容保留的 `allow_self` 工具沿用 `A2aCardBuilder` 的 `a2a_<卡片名规范化>` 命名，默认关闭。
 - 工具策略对原生编排工具的适用：`agent_list` 与 `delegate` 默认放行；宿主策略集把 `delegate` 或 `agent_list` 配为 `off` 时，本轮任务对这两个工具不注入（`ask` 不在委派动作本身弹审批，因为被委派代理内部的危险工具仍走各自会话的 `ask` 审批）。
 - `McpConfig.prefix_tools` 按上游配置给 MCP 工具名加前缀，合并发生在前缀之后。
@@ -72,7 +73,8 @@
 | 模型推理上下文 | 本地目标归本地 `infer`（`infer.db`，按「主体+卡片+contextId」会话键存 rig-memory）；远端目标归**远端机器的 infer** | `app` 不得伪造模型上下文；宿主会话文件只是界面快照与 `contextId`/`taskId` 指针 |
 | 卡片与 provider 配置 | `infer`（`cards.db`）；运行时 API key 写 `cards_db` 同目录 `provider.key`（桌面为 `<数据目录>/infer/provider.key`，0600） | `config.json`、前端存储不得落 API key 明文 |
 | 任务与任务归属 | `infer`（`tasks.db`） | — |
-| 界面消息快照、`agent_ref`、`contextId`/`taskId` 指针、策略集、归档设置 | `app`（`config.json`、按会话划分的会话快照存储） | 推理循环不把界面消息快照当模型上下文；多会话各自独立 |
+| 界面消息快照、`agent_ref`、`contextId`/`taskId` 指针、策略集、折叠配置、界面主题 `ui.mode` | `app`（`config.json`、按会话划分的会话快照存储） | 推理循环不把界面消息快照当模型上下文；模型工具不能修改 `ui.mode` |
+| A2UI 主窗口工作区 `main` 重放消息序列与 `revision` | `app`（`<数据目录>/ui-workspace.json`，0600，原子写） | 模型只能经 `ui_update`（受策略、模式与作用域门控）修改；模型终端工具被 Landlock 禁止直写；推理上下文不直接读它 |
 | 设备身份、TLS 私钥与已配对设备 | `app`（`<数据目录>/peer/`，身份种子/TLS 私钥/出站 token 文件 0600，`peers.db` 只存入站 token 哈希） | 不进 `config.json`、不进日志；局域网对端永远读不到 |
 | 话题归档 Markdown | `app` 管理目录 `memory/` | — |
 | 浏览器实例与 profile、密码库 | `app` 管理（`<数据目录>/browser-profiles/<instance_id>/` 0700、`<数据目录>/browser/secrets.json` 0600）；浏览器进程由宿主在主机 OS 拉起 | 不进沙箱容器；不进 `config.json`；Landlock 禁止 `local_shell` 读取这两个目录；密码明文不回模型 |

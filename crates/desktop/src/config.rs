@@ -30,6 +30,83 @@ pub struct AppConfig {
     pub peer: PeerSection,
     /// 浏览器 MCP 配置（默认值即可工作，见 `docs/prd/browser.md`）。
     pub browser: BrowserSection,
+    /// 一级界面主题模式与二级 A2UI 风格（与 `compact` 上下文折叠无关）。
+    #[serde(default)]
+    pub ui: UiSection,
+}
+
+/// 一级界面主题：预设紧凑 / A2UI 响应式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiMode {
+    /// 预设紧凑界面（默认）。
+    #[default]
+    PresetCompact,
+    /// A2UI 响应式界面。
+    A2uiResponsive,
+}
+
+impl UiMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PresetCompact => "preset_compact",
+            Self::A2uiResponsive => "a2ui_responsive",
+        }
+    }
+}
+
+/// 二级 A2UI 风格（14 个内置值）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum A2uiStyle {
+    /// Iris 原生（默认）。
+    #[default]
+    Iris,
+    Basic,
+    Shadcn,
+    Lobehub,
+    #[serde(rename = "m3e")]
+    M3e,
+    Copilotkit,
+    VoidDefault,
+    VoidAurora,
+    VoidCapsule,
+    VoidConsole,
+    VoidDune,
+    VoidIris,
+    VoidOrbit,
+    VoidPaper,
+}
+
+impl A2uiStyle {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Iris => "iris",
+            Self::Basic => "basic",
+            Self::Shadcn => "shadcn",
+            Self::Lobehub => "lobehub",
+            Self::M3e => "m3e",
+            Self::Copilotkit => "copilotkit",
+            Self::VoidDefault => "void_default",
+            Self::VoidAurora => "void_aurora",
+            Self::VoidCapsule => "void_capsule",
+            Self::VoidConsole => "void_console",
+            Self::VoidDune => "void_dune",
+            Self::VoidIris => "void_iris",
+            Self::VoidOrbit => "void_orbit",
+            Self::VoidPaper => "void_paper",
+        }
+    }
+}
+
+/// 界面主题配置节（存服务端 `config.json`，只能由人工界面接口修改）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiSection {
+    pub mode: UiMode,
+    pub a2ui_style: A2uiStyle,
+    /// 实验性功能总开关：开启后设置中才显示 A2UI 界面主题切换入口（默认关闭）。
+    pub experimental: bool,
 }
 
 /// 对端配置节。
@@ -98,6 +175,7 @@ impl Default for AppConfig {
             compact: core::compact::CompactConfig::default(),
             peer: PeerSection::default(),
             browser: BrowserSection::default(),
+            ui: UiSection::default(),
         }
     }
 }
@@ -120,7 +198,7 @@ pub fn data_dir() -> PathBuf {
 }
 
 /// 读 `config.json`；不存在或坏文件时退回默认值（并写回一份正常的）。
-const CONFIG_VERSION: u32 = 3;
+pub const CONFIG_VERSION: u32 = 4;
 
 fn legacy_version() -> u32 {
     0
@@ -167,7 +245,13 @@ mod tests {
         )
         .unwrap();
         let cfg = super::load(&dir);
-        assert_eq!(cfg.version, 3);
+        assert_eq!(cfg.version, 4);
+        assert_eq!(cfg.ui.mode, super::UiMode::PresetCompact);
+        assert_eq!(cfg.ui.a2ui_style, super::A2uiStyle::Iris);
+        assert_eq!(
+            cfg.policy.value_for("ui_get"),
+            crate::policy::PolicyValue::Allow
+        );
         assert_eq!(
             cfg.policy.value_for("skill_write"),
             crate::policy::PolicyValue::Allow
@@ -212,5 +296,89 @@ mod tests {
         assert!(!loaded.compact.enabled);
         assert_eq!(loaded.compact.model_context_limit, 64_000);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v3_配置升级补_ui_与工具策略且不覆盖显式策略() {
+        let dir = std::env::temp_dir().join(format!(
+            "iris-cfg-ui-mig-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"version":3,"policy":{"active":"standard","sets":{"standard":{"ui_update":"off","ui_get":"off"}}}}"#,
+        )
+        .unwrap();
+        let cfg = super::load(&dir);
+        assert_eq!(cfg.version, 4);
+        assert_eq!(cfg.ui, super::UiSection::default());
+        assert_eq!(
+            cfg.policy.value_for("ui_get"),
+            crate::policy::PolicyValue::Off
+        );
+        assert_eq!(
+            cfg.policy.value_for("ui_update"),
+            crate::policy::PolicyValue::Off
+        );
+
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"version":3,"policy":{"active":"standard","sets":{"standard":{"ui_get":"off"}}}}"#,
+        )
+        .unwrap();
+        let cfg = super::load(&dir);
+        assert_eq!(
+            cfg.policy.value_for("ui_get"),
+            crate::policy::PolicyValue::Off
+        );
+        assert_eq!(
+            cfg.policy.value_for("ui_update"),
+            crate::policy::PolicyValue::Allow
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn 十四种二级风格与两种一级模式序列化精确匹配() {
+        let styles = [
+            (super::A2uiStyle::Iris, "iris"),
+            (super::A2uiStyle::Basic, "basic"),
+            (super::A2uiStyle::Shadcn, "shadcn"),
+            (super::A2uiStyle::Lobehub, "lobehub"),
+            (super::A2uiStyle::M3e, "m3e"),
+            (super::A2uiStyle::Copilotkit, "copilotkit"),
+            (super::A2uiStyle::VoidDefault, "void_default"),
+            (super::A2uiStyle::VoidAurora, "void_aurora"),
+            (super::A2uiStyle::VoidCapsule, "void_capsule"),
+            (super::A2uiStyle::VoidConsole, "void_console"),
+            (super::A2uiStyle::VoidDune, "void_dune"),
+            (super::A2uiStyle::VoidIris, "void_iris"),
+            (super::A2uiStyle::VoidOrbit, "void_orbit"),
+            (super::A2uiStyle::VoidPaper, "void_paper"),
+        ];
+        assert_eq!(styles.len(), 14);
+        for (style, name) in styles {
+            assert_eq!(style.as_str(), name);
+            assert_eq!(
+                serde_json::to_value(style).unwrap(),
+                serde_json::json!(name)
+            );
+            let parsed: super::A2uiStyle = serde_json::from_value(serde_json::json!(name)).unwrap();
+            assert_eq!(parsed, style);
+        }
+        assert_eq!(
+            serde_json::to_value(super::UiMode::PresetCompact).unwrap(),
+            "preset_compact"
+        );
+        assert_eq!(
+            serde_json::to_value(super::UiMode::A2uiResponsive).unwrap(),
+            "a2ui_responsive"
+        );
+        assert!(serde_json::from_value::<super::UiMode>(serde_json::json!("weird")).is_err());
     }
 }

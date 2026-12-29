@@ -221,6 +221,14 @@ async fn call_local_agent(
             serde_json::to_value(&configs).unwrap_or_default(),
         );
     }
+    if let Some(instructions) =
+        crate::ui_workspace::prompt_instructions(state, !record.is_peer_origin())
+    {
+        metadata.insert(
+            core::protocol::META_SYSTEM_INSTRUCTIONS.to_string(),
+            Value::String(instructions),
+        );
+    }
     let mut message = Message::new(Role::User, vec![Part::text(text.to_string())]);
     message.context_id = record.context_id.clone();
     message.task_id = record.task_id.clone();

@@ -1,0 +1,135 @@
+/* Material 3 Expressive：#6750a4 主色、Tonal 色块、全胶囊按钮与输入框、16px 卡片、Chip Badge。
+ * 字体只用本地 Noto 栈，绝不请求外部网络字体。 */
+.a2ui-skin-m3e {
+  --a2ui-bg: #f7f2fa;
+  --a2ui-card: #f3edf7;
+  --a2ui-fg: #1d1b20;
+  --a2ui-muted-bg: #ece6f0;
+  --a2ui-muted-fg: #49454f;
+  --a2ui-border: #cac4d0;
+  --a2ui-input-border: #79747e;
+  --a2ui-primary: #6750a4;
+  --a2ui-primary-hover: #563f93;
+  --a2ui-on-primary: #ffffff;
+  --a2ui-secondary: #eaddff;
+  --a2ui-on-secondary: #21005d;
+  --a2ui-success: #146c43;
+  --a2ui-warning: #8d4e00;
+  --a2ui-error: #b3261e;
+  --a2ui-radius: 16px;
+  --a2ui-control-radius: 999px;
+  --a2ui-input-radius: 999px;
+  --a2ui-badge-radius: 999px;
+  --a2ui-control-h: 36px;
+  --a2ui-font-size: 14px;
+  --a2ui-text-body-size: 14px;
+  --a2ui-line-height: 20px;
+  --a2ui-gap: 10px;
+  --a2ui-card-pad: 16px;
+  --a2ui-card-shadow: none;
+  --a2ui-root-bg: #f7f2fa;
+  --a2ui-root-padding: 6px;
+  --a2ui-font-sans: "Iris Noto Sans", "Iris Noto Sans SC", system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+.a2ui-skin-m3e .a2ui-card {
+  border-color: transparent;
+  background: #f3edf7;
+  border-radius: 16px;
+}
+
+.a2ui-skin-m3e .a2ui-card-header {
+  border-bottom-color: transparent;
+  padding-bottom: 6px;
+}
+
+.a2ui-skin-m3e .a2ui-card-title {
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.a2ui-skin-m3e .a2ui-btn {
+  border-radius: 999px;
+  border-color: transparent;
+  background: var(--a2ui-secondary);
+  color: var(--a2ui-on-secondary);
+  padding: 0 20px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.a2ui-skin-m3e .a2ui-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--a2ui-secondary) 85%, var(--a2ui-primary));
+  border-color: transparent;
+}
+
+.a2ui-skin-m3e .a2ui-btn.a2ui-btn-primary {
+  background: var(--a2ui-primary);
+  color: var(--a2ui-on-primary);
+  border-color: transparent;
+}
+
+.a2ui-skin-m3e .a2ui-btn.a2ui-btn-borderless {
+  background: transparent;
+  color: var(--a2ui-primary);
+}
+
+.a2ui-skin-m3e .a2ui-input,
+.a2ui-skin-m3e .a2ui-select-trigger {
+  background: var(--a2ui-card);
+  border-radius: 999px;
+  border-color: var(--a2ui-input-border);
+  padding: 0 16px;
+}
+
+.a2ui-skin-m3e .a2ui-stat {
+  background: var(--a2ui-secondary);
+  color: var(--a2ui-on-secondary);
+  border: none;
+  border-radius: 20px;
+  padding: 14px 16px;
+}
+
+.a2ui-skin-m3e .a2ui-stat-label,
+.a2ui-skin-m3e .a2ui-stat-value,
+.a2ui-skin-m3e .a2ui-stat-delta {
+  color: var(--a2ui-on-secondary);
+}
+
+.a2ui-skin-m3e .a2ui-tab-trigger {
+  border-radius: 999px;
+}
+
+.a2ui-skin-m3e .a2ui-tabs-list {
+  border-radius: 999px;
+  border: none;
+}
+
+.a2ui-skin-m3e .a2ui-step {
+  background: var(--a2ui-card);
+  border-radius: 16px;
+  padding: 8px 12px;
+}
+
+.dark .a2ui-skin-m3e {
+  --a2ui-bg: #141218;
+  --a2ui-card: #211f26;
+  --a2ui-fg: #e6e0e9;
+  --a2ui-muted-bg: #2b2930;
+  --a2ui-muted-fg: #cac4d0;
+  --a2ui-border: #49454f;
+  --a2ui-input-border: #938f99;
+  --a2ui-primary: #d0bcff;
+  --a2ui-primary-hover: #dcc8ff;
+  --a2ui-on-primary: #381e72;
+  --a2ui-secondary: #4f378b;
+  --a2ui-on-secondary: #eaddff;
+  --a2ui-success: #6dd58c;
+  --a2ui-warning: #f5bd41;
+  --a2ui-error: #ffb4ab;
+  --a2ui-root-bg: #141218;
+}
+
+.dark .a2ui-skin-m3e .a2ui-card {
+  background: #211f26;
+}

@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/core", "crates/irish", "crates/khala", "crates/infer", "crates/skill", "crates/boxes", "crates/desktop", "crates/e2e"]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 # rig 0.47 的下限。系统 rustc 是 1.96，所以要进 nix devShell。
 rust-version = "1.97.1"
@@ -88,3 +88,7 @@ chacha20poly1305 = "0.10.1"
 hkdf = "0.12.4"
 hmac = "0.12.1"
 zeroize = "1.9.2"
+# A2UI 工作区 schema 校验：关闭默认 HTTP/文件远程解析，避免外部 $ref 触发网络访问与 SSRF。
+jsonschema = { version = "0.68.0", default-features = false }
+# 工作区压缩存档体积测量（纯 Rust miniz_oxide 后端，不引 C 库，文件仍存 JSON）。
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

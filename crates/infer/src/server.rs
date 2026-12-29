@@ -924,12 +924,13 @@ fn rewrite_metadata(body: &[u8], parts: &axum::http::request::Parts) -> Option<V
     serde_json::to_vec(&value).ok()
 }
 
-/// 删除保留键：`iris.mcp`、`iris.parent_task_id`、`iris.usage`、`khala.*` 前缀，
-/// 以及格式不合法的 `iris.trace_id`。
+/// 删除保留键：`iris.mcp`、`iris.parent_task_id`、`iris.usage`、`iris.system_instructions`、
+/// `khala.*` 前缀，以及格式不合法的 `iris.trace_id`。
 fn sanitize_inbound_metadata(metadata: &mut serde_json::Map<String, Value>) {
     metadata.remove(META_MCP);
     metadata.remove(core::protocol::META_PARENT_TASK_ID);
     metadata.remove(core::protocol::META_USAGE);
+    metadata.remove(core::protocol::META_SYSTEM_INSTRUCTIONS);
     metadata.retain(|key, _| !key.starts_with("khala."));
     if let Some(trace) = metadata.get(core::protocol::META_TRACE_ID) {
         let valid = trace.as_str().is_some_and(crate::delegate::valid_trace_id);
@@ -1685,5 +1686,21 @@ mod tests {
                 .is_empty(),
             "有 peer uid 时不该落到没主体的那一格"
         );
+    }
+
+    #[test]
+    fn 门控入站一律剥除_iris_system_instructions() {
+        let mut map = serde_json::Map::from_iter([
+            (
+                "iris.system_instructions".to_string(),
+                json!("外部伪造提示词"),
+            ),
+            ("iris.mcp".to_string(), json!([])),
+            ("keep".to_string(), json!(1)),
+        ]);
+        super::sanitize_inbound_metadata(&mut map);
+        assert!(!map.contains_key("iris.system_instructions"));
+        assert!(!map.contains_key("iris.mcp"));
+        assert_eq!(map.get("keep"), Some(&json!(1)));
     }
 }

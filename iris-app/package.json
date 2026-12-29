@@ -7,10 +7,14 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "preview": "vite preview",
+    "a2ui:export": "node scripts/export-a2ui-contract.mjs",
     "typecheck": "tsc -b --pretty false",
-    "test": "node --test src/lib/tool-terminal.test.ts src/lib/stream.test.ts src/lib/process-segments.test.ts src/lib/generative-ui.test.ts src/lib/agent-icon.test.ts src/lib/conversation-archive.test.ts"
+    "test": "node --test src/lib/tool-terminal.test.ts src/lib/stream.test.ts src/lib/process-segments.test.ts src/lib/generative-ui.test.ts src/lib/agent-icon.test.ts src/lib/conversation-archive.test.ts src/lib/browser-panel-guards.test.ts src/lib/a2ui/a2ui.test.ts src/lib/a2ui/inline-a2ui.test.ts src/lib/a2ui/workspace-sync.test.ts src/lib/a2ui/ui-update-status.test.ts"
   },
   "dependencies": {
+    "@a2ui/agent": "0.4.1",
+    "@a2ui/react": "0.17.3",
+    "@a2ui/web_core": "0.19.1",
     "@ai-sdk/react": "^4.0.212",
     "@iconify-json/mingcute": "^1.2.10",
     "@iconify/react": "^6.0.5",
@@ -30,10 +34,12 @@
     "radix-ui": "^1.9.1",
     "react": "^19.3.0",
     "react-dom": "^19.3.0",
+    "react-resizable-panels": "^4.28.2",
     "shiki": "^4.7.0",
     "streamdown": "^2.8.3",
     "tailwind-merge": "^3.7.0",
-    "use-stick-to-bottom": "^1.1.6"
+    "use-stick-to-bottom": "^1.1.6",
+    "zod": "3.25.76"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.5",

@@ -52,6 +52,8 @@ url.workspace = true
 rmcp = { workspace = true, features = ["macros", "server", "transport-streamable-http-server"] }
 getrandom.workspace = true
 hex.workspace = true
+jsonschema.workspace = true
+flate2.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "0.4"

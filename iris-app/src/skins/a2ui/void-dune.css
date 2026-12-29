@@ -1,0 +1,50 @@
+/* Voidable 琥珀 dune：hue 40 / chroma 0.15 暖琥珀色板、10px 圆角、density 1.12 舒展留白。 */
+.a2ui-skin-void_dune {
+  --a2ui-bg: #fbf2ea;
+  --a2ui-card: #fffbf8;
+  --a2ui-fg: #211814;
+  --a2ui-muted-bg: #f0e4da;
+  --a2ui-muted-fg: #6b5a50;
+  --a2ui-border: #e3d3c7;
+  --a2ui-input-border: #d6bead;
+  --a2ui-primary: #b8451e;
+  --a2ui-primary-hover: #983614;
+  --a2ui-on-primary: #ffffff;
+  --a2ui-secondary: #f7dfd0;
+  --a2ui-on-secondary: #7e2500;
+  --a2ui-success: #3f7d3a;
+  --a2ui-warning: #b45309;
+  --a2ui-error: #b42318;
+  --a2ui-radius: 10px;
+  --a2ui-control-radius: 10px;
+  --a2ui-input-radius: 10px;
+  --a2ui-badge-radius: 10px;
+  --a2ui-control-h: 31px;
+  --a2ui-font-size: 13.5px;
+  --a2ui-text-body-size: 13.5px;
+  --a2ui-line-height: 21px;
+  --a2ui-gap: 11px;
+  --a2ui-card-pad: 15px;
+  --a2ui-stat-pad: 12px 14px;
+  --a2ui-card-shadow: 0 2px 8px rgba(126, 37, 0, 0.04);
+  --a2ui-root-bg: #fbf2ea;
+  --a2ui-root-padding: 8px;
+}
+
+.dark .a2ui-skin-void_dune {
+  --a2ui-bg: #191210;
+  --a2ui-card: #231e1c;
+  --a2ui-fg: #e7e4e2;
+  --a2ui-muted-bg: #2e2724;
+  --a2ui-muted-fg: #b8a99f;
+  --a2ui-border: #3f3937;
+  --a2ui-input-border: #544942;
+  --a2ui-primary: #e67d58;
+  --a2ui-primary-hover: #ef9575;
+  --a2ui-on-primary: #23100a;
+  --a2ui-secondary: #3d261c;
+  --a2ui-on-secondary: #ffceb2;
+  --a2ui-success: #86c58b;
+  --a2ui-card-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
+  --a2ui-root-bg: #191210;
+}

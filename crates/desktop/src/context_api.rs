@@ -1038,6 +1038,7 @@ async fn call_context_agent(
         text.to_string(),
         configs,
         cancel,
+        TargetKind::Local,
     )
     .await
 }
@@ -1073,8 +1074,16 @@ async fn call_remote_context_agent(
         text,
         &[],
         cancel,
+        TargetKind::RemotePeer,
     )
     .await
+}
+
+/// 直聊目标种类：本机本地卡 / 远端对端卡（决定能否注入 A2UI 临时系统提示词）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetKind {
+    Local,
+    RemotePeer,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1086,12 +1095,21 @@ async fn execute_context_call(
     text: String,
     configs: &[core::McpConfig],
     cancel: core::Cancel,
+    target_kind: TargetKind,
 ) -> Result<(), String> {
     let mut metadata = HashMap::new();
     if !configs.is_empty() {
         metadata.insert(
             core::protocol::META_MCP.to_string(),
             serde_json::to_value(configs).unwrap_or_default(),
+        );
+    }
+    if let Some(instructions) =
+        crate::ui_workspace::prompt_instructions(state, target_kind == TargetKind::Local)
+    {
+        metadata.insert(
+            core::protocol::META_SYSTEM_INSTRUCTIONS.to_string(),
+            Value::String(instructions),
         );
     }
     let mut message = ::a2a::Message::new(::a2a::Role::User, vec![::a2a::Part::text(text)]);

@@ -1,0 +1,51 @@
+/* Voidable 锐利 orbit：hue 250 冷灰色板、2px 锐利圆角、density 0.95。 */
+.a2ui-skin-void_orbit {
+  --a2ui-bg: #f3f5f7;
+  --a2ui-card: #fcfdfe;
+  --a2ui-fg: #171a1f;
+  --a2ui-muted-bg: #e6e9ee;
+  --a2ui-muted-fg: #5c6470;
+  --a2ui-border: #d2d8e0;
+  --a2ui-input-border: #bfc7d2;
+  --a2ui-primary: #334155;
+  --a2ui-primary-hover: #1e293b;
+  --a2ui-on-primary: #ffffff;
+  --a2ui-secondary: #e6e9ee;
+  --a2ui-on-secondary: #1e293b;
+  --a2ui-success: #15803d;
+  --a2ui-warning: #b45309;
+  --a2ui-error: #b91c1c;
+  --a2ui-radius: 2px;
+  --a2ui-control-radius: 2px;
+  --a2ui-input-radius: 2px;
+  --a2ui-badge-radius: 2px;
+  --a2ui-control-h: 26px;
+  --a2ui-font-size: 12.5px;
+  --a2ui-text-body-size: 12.5px;
+  --a2ui-line-height: 18px;
+  --a2ui-gap: 6px;
+  --a2ui-card-pad: 10px;
+  --a2ui-card-shadow: none;
+  --a2ui-root-bg: #f3f5f7;
+  --a2ui-root-padding: 4px;
+}
+
+.a2ui-skin-void_orbit .a2ui-stat {
+  border-left: 2px solid var(--a2ui-primary);
+}
+
+.dark .a2ui-skin-void_orbit {
+  --a2ui-bg: #101318;
+  --a2ui-card: #191d24;
+  --a2ui-fg: #e2e6ec;
+  --a2ui-muted-bg: #232933;
+  --a2ui-muted-fg: #9aa4b2;
+  --a2ui-border: #343c48;
+  --a2ui-input-border: #434e5e;
+  --a2ui-primary: #cbd5e1;
+  --a2ui-primary-hover: #e2e8f0;
+  --a2ui-on-primary: #0f172a;
+  --a2ui-secondary: #232933;
+  --a2ui-on-secondary: #e2e6ec;
+  --a2ui-root-bg: #101318;
+}

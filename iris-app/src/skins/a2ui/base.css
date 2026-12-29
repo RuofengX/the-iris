@@ -1,0 +1,928 @@
+/* A2UI 工作区共享结构规则：全部限定在带 data-a2ui-style 的根容器内部。
+ * 未加 @layer，优先级高于 Tailwind utilities 层，避免 ui/* 默认类盖掉皮肤 token。 */
+
+[data-a2ui-style],
+[data-a2ui-style] *,
+[data-a2ui-style] *::before,
+[data-a2ui-style] *::after {
+  box-sizing: border-box;
+}
+
+[data-a2ui-style] {
+  color: var(--a2ui-fg);
+  font-family: var(--a2ui-font-sans);
+  font-size: var(--a2ui-font-size);
+  line-height: var(--a2ui-line-height);
+  -webkit-font-smoothing: antialiased;
+}
+
+.a2ui-skin-iris,
+.a2ui-skin-basic,
+.a2ui-skin-shadcn,
+.a2ui-skin-lobehub,
+.a2ui-skin-m3e,
+.a2ui-skin-copilotkit,
+.a2ui-skin-void_default,
+.a2ui-skin-void_aurora,
+.a2ui-skin-void_capsule,
+.a2ui-skin-void_console,
+.a2ui-skin-void_dune,
+.a2ui-skin-void_iris,
+.a2ui-skin-void_orbit,
+.a2ui-skin-void_paper {
+  --a2ui-bg: #ffffff;
+  --a2ui-card: #ffffff;
+  --a2ui-fg: #1e242b;
+  --a2ui-muted-bg: #f0f2f5;
+  --a2ui-muted-fg: #5b6673;
+  --a2ui-border: #d4dae2;
+  --a2ui-input-border: #c4cdd8;
+  --a2ui-primary: #35536d;
+  --a2ui-on-primary: #ffffff;
+  --a2ui-secondary: #f0f2f5;
+  --a2ui-on-secondary: #1e242b;
+  --a2ui-success: #18794e;
+  --a2ui-warning: #b45309;
+  --a2ui-error: #c92a2a;
+  --a2ui-radius: 4px;
+  --a2ui-control-radius: 4px;
+  --a2ui-input-radius: 4px;
+  --a2ui-badge-radius: 4px;
+  --a2ui-control-h: 26px;
+  --a2ui-font-size: 12px;
+  --a2ui-text-body-size: 13px;
+  --a2ui-line-height: 18px;
+  --a2ui-gap: 6px;
+  --a2ui-card-pad: 8px;
+  --a2ui-card-shadow: none;
+  --a2ui-root-bg: transparent;
+  --a2ui-root-padding: 0px;
+  --a2ui-font-sans: "Iris Noto Sans", "Iris Noto Sans SC", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --a2ui-font-mono: "Iris Noto Mono", "Iris Noto Sans SC", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --a2ui-title-font: var(--a2ui-font-sans);
+}
+
+/* 主工作区根容器铺满可用高度：A2uiSurface 会在根组件外包一层 display:contents 的
+ * `<a2ui-react-*>` 宿主元素，因此用后代选择器（而不是直接子代选择器）保证 flex/高度链不断。 */
+.a2ui-root {
+  background: var(--a2ui-root-bg);
+  color: var(--a2ui-fg);
+  border-radius: 0;
+  min-width: 0;
+  min-height: 0;
+  flex: 1 1 auto;
+  height: 100%;
+  width: 100%;
+  /* 主画布满铺贴合，不留皮肤外边距留白（皮肤 --a2ui-root-padding 仅用于非主画布卡片表面）。 */
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.a2ui-root > * {
+  flex: 1 1 0px;
+  min-height: 0;
+  min-width: 0;
+}
+
+/* 根直接是行/列/分隔器时，确保内部布局容器同样能伸展到整高。 */
+.a2ui-root > .a2ui-box,
+.a2ui-root > .a2ui-split-wrap {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.a2ui-box {
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+}
+
+/* 注意：官方渲染器在每个组件 DOM 外再包一层 <a2ui-react-*>（display: contents），
+ * 因此 flex item 虽然是组件自身的 div，但 DOM 层级上隔着宿主标签，不能用 `>` 子代选择器
+ * 去给子项分配 flex。flex 尺寸规则直接写在各组件类上（weight 由内联 flexGrow/flexBasis 表达）。 */
+
+.a2ui-row {
+  flex-direction: row;
+  /* 画板行禁止换行：wrap 会让 flex 行高按内容撑大，超出画板后被根容器裁剪，把底部输入框挤出视口。 */
+  flex-wrap: nowrap;
+  /* 主画布分栏组件贴合排列（0 间距），靠组件自身边框分隔，避免松散缝隙。 */
+  gap: 0;
+}
+
+.a2ui-column {
+  flex-direction: column;
+  gap: 0;
+}
+
+.a2ui-list {
+  display: flex;
+  gap: var(--a2ui-gap);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.a2ui-list-vertical {
+  flex-direction: column;
+}
+
+.a2ui-list-horizontal {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.a2ui-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  padding: 0;
+  min-width: 0;
+  min-height: 0;
+  background-color: var(--a2ui-card);
+  color: var(--a2ui-fg);
+  border: 1px solid var(--a2ui-border);
+  border-radius: var(--a2ui-radius);
+  box-shadow: var(--a2ui-card-shadow);
+  overflow: hidden;
+}
+
+.a2ui-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: calc(var(--a2ui-card-pad) * 0.75) var(--a2ui-card-pad);
+  border-bottom: 1px solid var(--a2ui-border);
+}
+
+.a2ui-card-title {
+  font-family: var(--a2ui-title-font);
+  font-size: var(--a2ui-font-size);
+  font-weight: 600;
+  line-height: var(--a2ui-line-height);
+  color: var(--a2ui-fg);
+}
+
+.a2ui-card-content {
+  padding: var(--a2ui-card-pad);
+  display: flex;
+  flex-direction: column;
+  gap: var(--a2ui-gap);
+  min-width: 0;
+  min-height: 0;
+  flex: 1 1 auto;
+}
+
+/* 卡片直接包裹宿主视图（消息流/浏览器/输入框）时，卡片内容区不额外内边距裁剪宿主控件，滚动交给内部流容器。 */
+.a2ui-card-content:has(.a2ui-conversation-view, .a2ui-browser-view, .a2ui-composer-view) {
+  padding: 0;
+  overflow: hidden;
+  gap: 0;
+}
+
+/* 卡片包裹消息流或浏览器时，默认占满所在纵向 Column 的剩余空间并内部滚动；显式 weight 由内联样式覆盖。 */
+.a2ui-card:has(.a2ui-conversation-view),
+.a2ui-card:has(.a2ui-browser-view) {
+  flex: 1 1 0px;
+}
+
+.a2ui-text {
+  display: block;
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--a2ui-fg);
+}
+
+.a2ui-text-caption {
+  font-size: max(11px, calc(var(--a2ui-font-size) - 1.5px));
+  line-height: 1.45;
+  color: var(--a2ui-muted-fg);
+}
+
+.a2ui-text-body {
+  font-size: var(--a2ui-text-body-size);
+  line-height: var(--a2ui-line-height);
+  color: var(--a2ui-fg);
+}
+
+.a2ui-text-title {
+  font-family: var(--a2ui-title-font);
+  font-size: calc(var(--a2ui-text-body-size) + 2px);
+  line-height: 1.4;
+  font-weight: 600;
+  color: var(--a2ui-fg);
+}
+
+.a2ui-button-wrap {
+  display: inline-flex;
+  max-width: 100%;
+}
+
+.a2ui-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: var(--a2ui-control-h);
+  min-height: var(--a2ui-control-h);
+  padding: 0 10px;
+  border-radius: var(--a2ui-control-radius);
+  border: 1px solid var(--a2ui-border);
+  background: var(--a2ui-card);
+  color: var(--a2ui-fg);
+  font-family: var(--a2ui-font-sans);
+  font-size: var(--a2ui-font-size);
+  font-weight: 500;
+  line-height: 1.2;
+  box-shadow: none;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.a2ui-btn:hover:not(:disabled) {
+  border-color: var(--a2ui-primary);
+  background: var(--a2ui-muted-bg);
+}
+
+.a2ui-btn.a2ui-btn-primary {
+  background: var(--a2ui-primary);
+  border-color: var(--a2ui-primary);
+  color: var(--a2ui-on-primary);
+}
+
+.a2ui-btn.a2ui-btn-primary:hover:not(:disabled) {
+  background: var(--a2ui-primary-hover, var(--a2ui-primary));
+  border-color: var(--a2ui-primary-hover, var(--a2ui-primary));
+  color: var(--a2ui-on-primary);
+}
+
+.a2ui-btn.a2ui-btn-borderless {
+  background: transparent;
+  border-color: transparent;
+  color: var(--a2ui-primary);
+}
+
+.a2ui-btn.a2ui-btn-borderless:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--a2ui-primary) 10%, transparent);
+  border-color: transparent;
+}
+
+.a2ui-btn .a2ui-text {
+  display: inline;
+  font-size: inherit;
+  line-height: inherit;
+  color: inherit;
+}
+
+.a2ui-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.a2ui-label {
+  font-family: var(--a2ui-font-sans);
+  font-size: var(--a2ui-font-size);
+  line-height: 1.4;
+  font-weight: 500;
+  color: var(--a2ui-fg);
+}
+
+.a2ui-input {
+  width: 100%;
+  height: var(--a2ui-control-h);
+  min-height: var(--a2ui-control-h);
+  padding: 0 8px;
+  border-radius: var(--a2ui-input-radius);
+  border: 1px solid var(--a2ui-input-border);
+  background: var(--a2ui-card);
+  color: var(--a2ui-fg);
+  font-family: var(--a2ui-font-sans);
+  font-size: var(--a2ui-font-size);
+  line-height: 1.3;
+  box-shadow: none;
+}
+
+textarea.a2ui-input {
+  height: auto;
+  min-height: calc(var(--a2ui-control-h) * 2.6);
+  padding: 6px 8px;
+  resize: vertical;
+}
+
+.a2ui-input::placeholder {
+  color: var(--a2ui-muted-fg);
+}
+
+.a2ui-input:focus {
+  outline: none;
+  border-color: var(--a2ui-primary);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--a2ui-primary) 18%, transparent);
+}
+
+.a2ui-field-error {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--a2ui-error);
+}
+
+.a2ui-check-row,
+.a2ui-switch-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: calc(var(--a2ui-control-h) * 0.85);
+}
+
+.a2ui-switch-row {
+  justify-content: space-between;
+}
+
+.a2ui-inline-label {
+  font-weight: 400;
+  cursor: pointer;
+}
+
+.a2ui-check-row [data-slot="checkbox"] {
+  border-radius: var(--a2ui-control-radius);
+  border-color: var(--a2ui-input-border);
+  background: var(--a2ui-card);
+}
+
+.a2ui-check-row [data-slot="checkbox"][data-state="checked"] {
+  background: var(--a2ui-primary);
+  border-color: var(--a2ui-primary);
+  color: var(--a2ui-on-primary);
+}
+
+.a2ui-switch {
+  border-radius: 999px;
+  border: 1px solid transparent;
+  box-shadow: none;
+}
+
+.a2ui-switch [data-slot="switch-thumb"] {
+  border-radius: 50%;
+  background: #ffffff;
+}
+
+.a2ui-switch[data-state="checked"] [data-slot="switch-thumb"] {
+  background: var(--a2ui-on-primary);
+}
+
+.a2ui-switch[data-state="unchecked"] {
+  background: color-mix(in srgb, var(--a2ui-muted-fg) 35%, transparent);
+  border-color: var(--a2ui-border);
+}
+
+.a2ui-switch[data-state="checked"] {
+  background: var(--a2ui-primary);
+  border-color: var(--a2ui-primary);
+}
+
+.a2ui-choice-field .a2ui-select-trigger,
+.a2ui-select-trigger {
+  width: 100%;
+  height: var(--a2ui-control-h);
+  min-height: var(--a2ui-control-h);
+  padding: 0 8px;
+  border-radius: var(--a2ui-input-radius);
+  border: 1px solid var(--a2ui-input-border);
+  background: var(--a2ui-card);
+  color: var(--a2ui-fg);
+  font-family: var(--a2ui-font-sans);
+  font-size: var(--a2ui-font-size);
+  box-shadow: none;
+}
+
+/* 下拉浮层通过 Radix Portal 挂到 body 下，不在 .a2ui-root 内，因此浮层自带 .a2ui-skin-<id>
+   类名以继承皮肤变量，并用显式规则确保圆角/配色/字体与当前皮肤一致。 */
+.a2ui-select-content {
+  z-index: 60;
+  border-radius: var(--a2ui-input-radius);
+  border: 1px solid var(--a2ui-border);
+  background: var(--a2ui-card);
+  color: var(--a2ui-fg);
+  font-family: var(--a2ui-font-sans);
+  font-size: var(--a2ui-font-size);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.14);
+  overflow: hidden;
+}
+
+.a2ui-select-item {
+  border-radius: calc(var(--a2ui-input-radius) - 2px);
+  color: var(--a2ui-fg);
+  font-family: var(--a2ui-font-sans);
+  font-size: var(--a2ui-font-size);
+}
+
+.a2ui-select-item[data-highlighted] {
+  background: var(--a2ui-muted-bg);
+  color: var(--a2ui-fg);
+}
+
+.a2ui-divider {
+  background: var(--a2ui-border);
+}
+
+.a2ui-divider-h {
+  height: 1px;
+  width: 100%;
+}
+
+.a2ui-divider-v {
+  width: 1px;
+  align-self: stretch;
+  min-height: 16px;
+}
+
+.a2ui-tabs {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  min-width: 0;
+  min-height: 0;
+}
+
+.a2ui-tabs-list {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  width: fit-content;
+  max-width: 100%;
+  height: auto;
+  padding: 2px;
+  gap: 2px;
+  border-radius: var(--a2ui-control-radius);
+  background: var(--a2ui-muted-bg);
+  border: 1px solid var(--a2ui-border);
+  color: var(--a2ui-muted-fg);
+}
+
+.a2ui-tab-trigger {
+  height: calc(var(--a2ui-control-h) - 4px);
+  min-height: 20px;
+  padding: 0 10px;
+  border-radius: var(--a2ui-control-radius);
+  font-family: var(--a2ui-font-sans);
+  font-size: var(--a2ui-font-size);
+  font-weight: 500;
+  color: var(--a2ui-muted-fg);
+  background: transparent;
+  border: 1px solid transparent;
+  box-shadow: none;
+}
+
+.a2ui-tab-trigger[data-state="active"] {
+  background: var(--a2ui-card);
+  color: var(--a2ui-fg);
+  border-color: var(--a2ui-border);
+  box-shadow: none;
+}
+
+.a2ui-tab-content {
+  min-width: 0;
+  min-height: 0;
+  outline: none;
+}
+
+.a2ui-split-wrap {
+  width: 100%;
+  min-height: 0;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  overflow: hidden;
+  border-radius: var(--a2ui-radius);
+}
+
+.a2ui-split-group {
+  min-height: 0;
+  height: 100%;
+  border-radius: var(--a2ui-radius);
+}
+
+.a2ui-split-panel {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* 子组件根元素外面固定包一层 display:contents 的 <a2ui-react-*>[data-a2ui-id] 宿主，
+ * 因此用 "> [data-a2ui-id] > *" 精确选中面板的直接 flex 子组件根元素。 */
+.a2ui-split-panel > [data-a2ui-id] > * {
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+}
+
+.a2ui-split-separator {
+  background: var(--a2ui-border);
+  transition: background-color 120ms ease;
+  position: relative;
+  z-index: 2;
+}
+
+.a2ui-split-sep-horizontal {
+  width: 4px;
+  cursor: col-resize;
+}
+
+.a2ui-split-sep-vertical {
+  height: 4px;
+  cursor: row-resize;
+}
+
+.a2ui-split-separator:hover,
+.a2ui-split-separator[data-state="hover"],
+.a2ui-split-separator[data-state="active"],
+.a2ui-split-separator[data-resize-handle-state="drag"] {
+  background: var(--a2ui-primary);
+}
+
+.a2ui-host-view {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+}
+
+.a2ui-sidebar-view {
+  display: flex;
+  flex-direction: column;
+  min-width: 160px;
+  min-height: 0;
+  width: 272px;
+  flex: 0 0 auto;
+  align-self: stretch;
+  overflow: hidden;
+  border-right: 1px solid var(--a2ui-border);
+}
+
+.a2ui-sidebar-view > * {
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+}
+
+.a2ui-composer-view {
+  display: flex;
+  flex-direction: column;
+  flex: 0 0 auto;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: visible;
+  background: transparent;
+}
+
+.a2ui-composer-view > * {
+  width: 100%;
+}
+
+.a2ui-row.a2ui-root {
+  flex-direction: row;
+  flex-wrap: nowrap;
+}
+
+.a2ui-conversation-view {
+  display: flex;
+  flex-direction: column;
+  /* basis auto + flex-shrink 1 + min-height 0：父高度受限时收缩到剩余空间并内部滚动，
+     父高度自适应（Split/普通容器）时按内容展开、不会像 basis 0 那样坍缩成 0。 */
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.a2ui-conversation-view > * {
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+}
+
+.a2ui-host-placeholder {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  min-height: 120px;
+  padding: 14px;
+  border: 1px dashed var(--a2ui-border);
+  border-radius: var(--a2ui-radius);
+  background: var(--a2ui-muted-bg);
+  color: var(--a2ui-muted-fg);
+  font-family: var(--a2ui-font-sans);
+  font-size: var(--a2ui-font-size);
+  line-height: 1.6;
+}
+
+.a2ui-stat-group {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: var(--a2ui-gap);
+  min-width: 0;
+}
+
+.a2ui-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: var(--a2ui-stat-pad, 8px 10px);
+  background: var(--a2ui-card);
+  border: 1px solid var(--a2ui-border);
+  border-radius: var(--a2ui-radius);
+  box-shadow: var(--a2ui-card-shadow);
+  min-width: 0;
+}
+
+.a2ui-stat-label {
+  font-size: max(11px, calc(var(--a2ui-font-size) - 1px));
+  line-height: 1.4;
+  color: var(--a2ui-muted-fg);
+}
+
+.a2ui-stat-main {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+}
+
+.a2ui-stat-value {
+  font-size: calc(var(--a2ui-text-body-size) * 1.45);
+  line-height: 1.2;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  color: var(--a2ui-fg);
+  font-variant-numeric: tabular-nums;
+}
+
+.a2ui-stat-delta {
+  font-size: max(11px, calc(var(--a2ui-font-size) - 1px));
+  line-height: 1.4;
+  color: var(--a2ui-muted-fg);
+}
+
+.a2ui-stat-up .a2ui-stat-delta {
+  color: var(--a2ui-success);
+}
+
+.a2ui-stat-down .a2ui-stat-delta {
+  color: var(--a2ui-error);
+}
+
+.a2ui-tone-success-text {
+  color: var(--a2ui-success);
+}
+
+.a2ui-tone-error-text {
+  color: var(--a2ui-error);
+}
+
+.a2ui-trend {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 4px 0;
+}
+
+.a2ui-trend-label {
+  font-size: max(11px, calc(var(--a2ui-font-size) - 1px));
+  line-height: 1.4;
+  color: var(--a2ui-muted-fg);
+}
+
+.a2ui-trend-svg {
+  display: block;
+  width: 100%;
+  height: 64px;
+  overflow: visible;
+}
+
+.a2ui-trend-grid {
+  stroke: var(--a2ui-border);
+  stroke-dasharray: 2 3;
+  opacity: 0.55;
+}
+
+.a2ui-trend-baseline {
+  stroke: var(--a2ui-border);
+  opacity: 0.9;
+}
+
+.a2ui-trend-line {
+  stroke: var(--a2ui-primary);
+}
+
+.a2ui-trend-bar {
+  fill: var(--a2ui-primary);
+  opacity: 0.88;
+}
+
+.a2ui-step-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.a2ui-step {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 5px 6px;
+  border-radius: var(--a2ui-control-radius);
+  border: 1px solid transparent;
+  background: transparent;
+}
+
+.a2ui-step-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  margin-top: 1px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  color: var(--a2ui-muted-fg);
+  background: var(--a2ui-muted-bg);
+}
+
+.a2ui-step-done .a2ui-step-icon {
+  color: var(--a2ui-success);
+  background: color-mix(in srgb, var(--a2ui-success) 12%, transparent);
+}
+
+.a2ui-step-running .a2ui-step-icon {
+  color: var(--a2ui-primary);
+  background: color-mix(in srgb, var(--a2ui-primary) 12%, transparent);
+}
+
+.a2ui-step-error .a2ui-step-icon {
+  color: var(--a2ui-error);
+  background: color-mix(in srgb, var(--a2ui-error) 12%, transparent);
+}
+
+.a2ui-step-body {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.a2ui-step-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--a2ui-font-size);
+  line-height: 1.45;
+}
+
+.a2ui-step-title {
+  font-weight: 500;
+  color: var(--a2ui-fg);
+}
+
+.a2ui-step-status {
+  font-size: max(11px, calc(var(--a2ui-font-size) - 1.5px));
+  color: var(--a2ui-muted-fg);
+  flex-shrink: 0;
+}
+
+.a2ui-step-running .a2ui-step-status {
+  color: var(--a2ui-primary);
+}
+
+.a2ui-step-done .a2ui-step-status {
+  color: var(--a2ui-success);
+}
+
+.a2ui-step-error .a2ui-step-status {
+  color: var(--a2ui-error);
+}
+
+.a2ui-step-detail {
+  margin-top: 2px;
+  font-size: max(11px, calc(var(--a2ui-font-size) - 1px));
+  line-height: 1.45;
+  color: var(--a2ui-muted-fg);
+}
+
+.a2ui-spin {
+  animation: a2ui-spin 1.2s linear infinite;
+}
+
+@keyframes a2ui-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+.a2ui-table-wrap {
+  width: 100%;
+  overflow: auto;
+  max-height: 460px;
+  border: 1px solid var(--a2ui-border);
+  border-radius: var(--a2ui-radius);
+  background: var(--a2ui-card);
+}
+
+.a2ui-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-family: var(--a2ui-font-sans);
+  font-size: var(--a2ui-font-size);
+  color: var(--a2ui-fg);
+}
+
+.a2ui-table th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  text-align: left;
+  font-weight: 600;
+  background: var(--a2ui-muted-bg);
+  color: var(--a2ui-muted-fg);
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--a2ui-border);
+  white-space: nowrap;
+}
+
+.a2ui-table td {
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--a2ui-border);
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+
+.a2ui-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.a2ui-table-empty {
+  text-align: center;
+  color: var(--a2ui-muted-fg);
+}
+
+.a2ui-badge-wrap {
+  display: inline-flex;
+}
+
+.a2ui-badge {
+  display: inline-flex;
+  align-items: center;
+  height: auto;
+  min-height: 20px;
+  padding: 2px 7px;
+  border-radius: var(--a2ui-badge-radius);
+  border: 1px solid transparent;
+  font-family: var(--a2ui-font-sans);
+  font-size: max(11px, calc(var(--a2ui-font-size) - 1px));
+  font-weight: 500;
+  line-height: 1.3;
+  box-shadow: none;
+}
+
+.a2ui-badge.a2ui-tone-neutral {
+  background: var(--a2ui-muted-bg);
+  color: var(--a2ui-muted-fg);
+  border-color: var(--a2ui-border);
+}
+
+.a2ui-badge.a2ui-tone-primary {
+  background: color-mix(in srgb, var(--a2ui-primary) 13%, transparent);
+  color: var(--a2ui-primary);
+  border-color: color-mix(in srgb, var(--a2ui-primary) 24%, transparent);
+}
+
+.a2ui-badge.a2ui-tone-success {
+  background: color-mix(in srgb, var(--a2ui-success) 12%, transparent);
+  color: var(--a2ui-success);
+  border-color: color-mix(in srgb, var(--a2ui-success) 24%, transparent);
+}
+
+.a2ui-badge.a2ui-tone-warning {
+  background: color-mix(in srgb, var(--a2ui-warning) 13%, transparent);
+  color: var(--a2ui-warning);
+  border-color: color-mix(in srgb, var(--a2ui-warning) 26%, transparent);
+}
+
+.a2ui-badge.a2ui-tone-error {
+  background: color-mix(in srgb, var(--a2ui-error) 12%, transparent);
+  color: var(--a2ui-error);
+  border-color: color-mix(in srgb, var(--a2ui-error) 24%, transparent);
+}

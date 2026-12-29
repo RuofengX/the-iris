@@ -340,6 +340,8 @@ pub struct Inference {
     compact: Option<crate::compact::CompactConfig>,
     /// 可选的中途插话队列：在步间与流式读取中响应外部 steer 消息。
     steer: Option<SteerQueue>,
+    /// 只在本次推理的模型请求消息列表中临时插入的附加系统指令，不写 `self.context`。
+    ephemeral_system: Option<String>,
 }
 
 impl Inference {
@@ -366,6 +368,7 @@ impl Inference {
             step_hook: None,
             compact: None,
             steer: None,
+            ephemeral_system: None,
         }
     }
 
@@ -378,6 +381,15 @@ impl Inference {
     /// - `run_tool` 时通过 `context.with_scope(Arc::new(self.context.clone()))` 把原始上下文快照注入 ToolContext。
     pub fn with_compact(mut self, config: crate::compact::CompactConfig) -> Self {
         self.compact = Some(config);
+        self
+    }
+
+    /// 设置本轮临时附加系统指令：每次构造模型请求时插在基础 system 消息之后。
+    ///
+    /// 它与 `with_compact` 的投影兼容（折叠先 `render_view`，再插入临时 system），
+    /// 但绝不写入 `self.context`、`with_step_hook` 回调或持久化存储；下一轮不调用即消失。
+    pub fn with_ephemeral_system(mut self, instructions: impl Into<String>) -> Self {
+        self.ephemeral_system = Some(instructions.into());
         self
     }
 
@@ -720,10 +732,21 @@ impl Inference {
 
     /// 按当前上下文拼一个请求（开启折叠时只替换本次临时视图，不改写原始上下文）。
     fn request(&self, tools: &[DynamicTool]) -> CompletionRequest {
-        let messages = match &self.compact {
+        let mut messages = match &self.compact {
             Some(config) if config.enabled => crate::compact::render_view(&self.context, config),
             _ => self.context.messages().to_vec(),
         };
+        if let Some(extra) = self
+            .ephemeral_system
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            let position = messages
+                .iter()
+                .position(|message| matches!(message, Message::System { .. }))
+                .map_or(0, |index| index + 1);
+            messages.insert(position, Message::system(extra.to_string()));
+        }
         CompletionRequest::from(messages)
             .tools(self.definitions(tools))
             .temperature(self.temperature)
@@ -2102,5 +2125,125 @@ mod tests {
             texts.iter().any(|t| t.contains("插话：别继续写了")),
             "插话消息已写入上下文: {texts:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn 临时系统指令只进本轮模型请求不进上下文与持久化库() {
+        const MARKER: &str = "A2UI_EPHEMERAL_INSTRUCTIONS_9f27";
+        let dir = std::env::temp_dir().join(format!(
+            "core-ephemeral-sys-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("infer.db");
+        let store = crate::SessionStore::open(&db_path).await.unwrap();
+
+        let model = MockCompletionModel::from_stream_turns([
+            turn([MockStreamEvent::text("第一轮回答")]),
+            turn([MockStreamEvent::text("第二轮回答")]),
+            turn([MockStreamEvent::text("折叠投影回答")]),
+        ]);
+        let saved_steps = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let saved_steps_cb = saved_steps.clone();
+        let first_ctx =
+            Context::from_messages([Message::system("基础规则"), Message::user("你好")]).await;
+        let mut first = Inference::new(model.clone(), first_ctx)
+            .with_ephemeral_system(MARKER.to_string())
+            .with_step_hook(move |ctx| saved_steps_cb.lock().unwrap().push(ctx.clone()));
+        first.run().await.unwrap();
+        let first_ctx = first.into_context();
+
+        let requests = model.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].chat_history.len(), 3);
+        assert!(matches!(
+            requests[0].chat_history[0].as_ref(),
+            Message::System { content } if content.contains("基础规则")
+        ));
+        assert!(matches!(
+            requests[0].chat_history[1].as_ref(),
+            Message::System { content } if content == MARKER
+        ));
+        assert!(
+            first_ctx
+                .messages()
+                .iter()
+                .all(|m| { !serde_json::to_string(m).unwrap().contains(MARKER) })
+        );
+        assert!(saved_steps.lock().unwrap().iter().all(|ctx| {
+            ctx.messages()
+                .iter()
+                .all(|m| !serde_json::to_string(m).unwrap().contains(MARKER))
+        }));
+
+        store.save("s1", &first_ctx).await.unwrap();
+        let mut reloaded = store.load("s1").await.unwrap();
+        assert!(
+            reloaded
+                .messages()
+                .iter()
+                .all(|m| { !serde_json::to_string(m).unwrap().contains(MARKER) })
+        );
+
+        // 第二轮不携带临时指令：请求与存储里都不再出现。
+        reloaded.push(Message::user("继续")).await;
+        let mut second = Inference::new(model.clone(), reloaded)
+            .with_compact(crate::compact::CompactConfig::default());
+        second.run().await.unwrap();
+        assert!(
+            second
+                .context()
+                .messages()
+                .iter()
+                .all(|m| { !serde_json::to_string(m).unwrap().contains(MARKER) })
+        );
+        let requests = model.requests();
+        assert!(
+            !requests[1]
+                .chat_history
+                .iter()
+                .any(|m| serde_json::to_string(m.as_ref()).unwrap().contains(MARKER))
+        );
+
+        let fold_ctx =
+            Context::from_messages([Message::system("基础规则"), Message::user("折叠前问题")])
+                .await;
+        let mut folded = Inference::new(model.clone(), fold_ctx)
+            .with_compact(crate::compact::CompactConfig::default())
+            .with_ephemeral_system(MARKER.to_string());
+        folded.run().await.unwrap();
+        let requests = model.requests();
+        let hist = &requests[2].chat_history;
+        assert!(matches!(
+            hist[0].as_ref(),
+            Message::System { content } if content.contains("基础规则")
+        ));
+        assert!(matches!(
+            hist[1].as_ref(),
+            Message::System { content } if content == MARKER
+        ));
+        assert!(
+            folded
+                .context()
+                .messages()
+                .iter()
+                .all(|m| { !serde_json::to_string(m).unwrap().contains(MARKER) })
+        );
+
+        store.save("s1-folded", folded.context()).await.unwrap();
+        let stored_folded = store.load("s1-folded").await.unwrap();
+        assert!(
+            stored_folded
+                .messages()
+                .iter()
+                .all(|m| { !serde_json::to_string(m).unwrap().contains(MARKER) })
+        );
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,0 +1,1932 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://iris.local/catalogs/iris-main/v1/catalog.json",
+  "title": "Iris A2UI v1.0 Workspace Message Envelope Schema",
+  "description": "合并 v1.0 agent_to_renderer 信封与 Iris 超集组件 props 校验；surfaceId 限 main，禁 createSurface.theme 与组件 className 等注入属性。树不变量（至少一个 ConversationView、动作白名单、禁 deleteSurface）由 WorkspaceStore 复核。",
+  "type": "object",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/IrisCreateSurfaceMessage"
+    },
+    {
+      "$ref": "#/$defs/IrisUpdateComponentsMessage"
+    },
+    {
+      "$ref": "#/$defs/IrisUpdateDataModelMessage"
+    }
+  ],
+  "$defs": {
+    "anyComponent": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/IrisComp_Row"
+        },
+        {
+          "$ref": "#/$defs/IrisComp_Column"
+        },
+        {
+          "$ref": "#/$defs/IrisComp_List"
+        },
+        {
+          "$ref": "#/$defs/IrisComp_Card"
+        },
+        {
+          "$ref": "#/$defs/IrisComp_Text"
+        },
+        {
+          "$ref": "#/$defs/IrisComp_Button"
+        },
+        {
+          "$ref": "#/$defs/IrisComp_TextField"
+        },
+        {
+          "$ref": "#/$defs/IrisComp_CheckBox"
+        },
+        {
+          "$ref": "#/$defs/IrisComp_Switch"
+        },
+        {
+          "$ref": "#/$defs/IrisComp_ChoicePicker"
+        },
+        {
+          "$ref": "#/$defs/IrisComp_Divider"
+        },
+        {
+          "$ref": "#/$defs/IrisComp_Tabs"
+        },
+        {
+          "$ref": "#/$defs/IrisComp_Split"
+        },
+        {
+          "$ref": "#/$defs/IrisComp_ConversationView"
+        },
+        {
+          "$ref": "#/$defs/IrisComp_MessageStreamView"
+        },
+        {
+          "$ref": "#/$defs/IrisComp_SidebarView"
+        },
+        {
+          "$ref": "#/$defs/IrisComp_ComposerView"
+        },
+        {
+          "$ref": "#/$defs/IrisComp_BrowserView"
+        },
+        {
+          "$ref": "#/$defs/IrisComp_StatGroup"
+        },
+        {
+          "$ref": "#/$defs/IrisComp_Stat"
+        },
+        {
+          "$ref": "#/$defs/IrisComp_Trend"
+        },
+        {
+          "$ref": "#/$defs/IrisComp_StepList"
+        },
+        {
+          "$ref": "#/$defs/IrisComp_DataTable"
+        },
+        {
+          "$ref": "#/$defs/IrisComp_Badge"
+        }
+      ],
+      "discriminator": {
+        "propertyName": "component"
+      }
+    },
+    "anyFunction": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/IrisFn_required"
+        },
+        {
+          "$ref": "#/$defs/IrisFn_regex"
+        },
+        {
+          "$ref": "#/$defs/IrisFn_length"
+        },
+        {
+          "$ref": "#/$defs/IrisFn_numeric"
+        },
+        {
+          "$ref": "#/$defs/IrisFn_email"
+        },
+        {
+          "$ref": "#/$defs/IrisFn_formatString"
+        },
+        {
+          "$ref": "#/$defs/IrisFn_formatNumber"
+        },
+        {
+          "$ref": "#/$defs/IrisFn_and"
+        },
+        {
+          "$ref": "#/$defs/IrisFn_or"
+        },
+        {
+          "$ref": "#/$defs/IrisFn_not"
+        }
+      ]
+    },
+    "ComponentId": {
+      "type": "string",
+      "description": "The unique identifier for a component, used for both definitions and references within the same surface.",
+      "pattern": "^[\\p{XID_Start}_][\\p{XID_Continue}]*$"
+    },
+    "ChildList": {
+      "oneOf": [
+        {
+          "type": "array",
+          "description": "A static list of child component IDs.",
+          "items": {
+            "$ref": "#/$defs/ComponentId"
+          }
+        },
+        {
+          "type": "object",
+          "description": "A template for generating a dynamic list of children from a data model list. The `componentId` is the component to use as a template.",
+          "properties": {
+            "componentId": {
+              "$ref": "#/$defs/ComponentId"
+            },
+            "path": {
+              "type": "string",
+              "description": "The path to the list of component property objects in the data model."
+            }
+          },
+          "required": [
+            "componentId",
+            "path"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Weight": {
+      "type": "number",
+      "description": "The relative weight of this component within a Row or Column. This is similar to the CSS 'flex-grow' property. Note: this may ONLY be set when the component is a direct descendant of a Row or Column."
+    },
+    "Child": {
+      "$ref": "#/$defs/ComponentId",
+      "description": "A reference to a single child component ID."
+    },
+    "DynamicString": {
+      "description": "Represents a string",
+      "oneOf": [
+        {
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/DataBinding"
+        },
+        {
+          "$ref": "#/$defs/FunctionCall"
+        }
+      ]
+    },
+    "CheckRule": {
+      "type": "object",
+      "description": "A single validation check rule applied to an input component. The condition function or path evaluates to a structured validation result object or a boolean (which is coerced to a validation result object).",
+      "properties": {
+        "condition": {
+          "description": "Path or function call evaluating to a structured validation result object or a boolean.",
+          "oneOf": [
+            {
+              "$ref": "#/$defs/DataBinding"
+            },
+            {
+              "$ref": "#/$defs/FunctionCall"
+            }
+          ]
+        },
+        "message": {
+          "type": "string",
+          "description": "Optional error message. Overrides the default message returned by a condition function call; used as a fallback when a @path-bound ValidationResult omits message."
+        }
+      },
+      "required": [
+        "condition"
+      ],
+      "additionalProperties": false
+    },
+    "Action": {
+      "description": "Defines an interaction handler that can either trigger an agent-side event or execute a local renderer-side function.",
+      "oneOf": [
+        {
+          "type": "object",
+          "description": "Triggers an agent-side event.",
+          "properties": {
+            "event": {
+              "type": "object",
+              "description": "The event to dispatch to the agent.",
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "description": "The name of the action to be dispatched to the agent."
+                },
+                "userMessage": {
+                  "$ref": "#/$defs/DynamicString",
+                  "description": "An optional human-readable message describing the action performed by the user, resolved by the renderer and included in the outbound action message."
+                },
+                "context": {
+                  "type": "object",
+                  "description": "A JSON object containing the key-value pairs for the action context. Values can be literals or paths. Use literal values unless the value must be dynamically bound to the data model. Do NOT use paths for static IDs.",
+                  "additionalProperties": {
+                    "$ref": "#/$defs/DynamicValue"
+                  }
+                }
+              },
+              "required": [
+                "name"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "event"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "description": "Executes a renderer or agent-side function.",
+          "properties": {
+            "functionCall": {
+              "$ref": "#/$defs/FunctionCall"
+            }
+          },
+          "required": [
+            "functionCall"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "DynamicBoolean": {
+      "description": "A boolean value that can be a literal, a path, or a function call returning a boolean or a validation result object (coerced to its 'valid' boolean).",
+      "oneOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "$ref": "#/$defs/DataBinding"
+        },
+        {
+          "$ref": "#/$defs/FunctionCall"
+        }
+      ]
+    },
+    "DynamicStringList": {
+      "description": "Represents a value that can be either a literal array of strings, a path to a string array in the data model, or a function call returning a string array.",
+      "oneOf": [
+        {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        {
+          "$ref": "#/$defs/DataBinding"
+        },
+        {
+          "$ref": "#/$defs/FunctionCall"
+        }
+      ]
+    },
+    "DataBinding": {
+      "type": "object",
+      "properties": {
+        "@path": {
+          "type": "string",
+          "description": "A JSON Pointer path to a value in the data model."
+        }
+      },
+      "required": [
+        "@path"
+      ],
+      "additionalProperties": false
+    },
+    "FunctionCall": {
+      "type": "object",
+      "description": "Invokes a named function, either a reserved system function (such as @index) or a catalog/agent function validated against its resolved catalog.",
+      "allOf": [
+        {
+          "$ref": "#/$defs/FunctionCommon"
+        },
+        {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/IndexSystemFunction"
+            },
+            {
+              "type": "object",
+              "properties": {
+                "@call": {
+                  "type": "string",
+                  "pattern": "^[^@]"
+                },
+                "catalogId": {
+                  "type": "string"
+                },
+                "args": {
+                  "type": "object",
+                  "description": "Arguments passed to the function, validated against the resolved catalog's function schema when declared.",
+                  "additionalProperties": true
+                }
+              },
+              "required": [
+                "@call"
+              ],
+              "additionalProperties": false
+            }
+          ]
+        }
+      ]
+    },
+    "DynamicNumber": {
+      "description": "Represents a value that can be either a literal number, a path to a number in the data model, or a function call returning a number.",
+      "oneOf": [
+        {
+          "type": "number"
+        },
+        {
+          "$ref": "#/$defs/DataBinding"
+        },
+        {
+          "$ref": "#/$defs/FunctionCall"
+        }
+      ]
+    },
+    "DynamicValue": {
+      "description": "A value that can be a literal, a path, or a function call returning any type.",
+      "oneOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "number"
+        },
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "array"
+        },
+        {
+          "type": "object",
+          "propertyNames": {
+            "not": {
+              "pattern": "^@([^@]|$)"
+            }
+          },
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "@path"
+                ]
+              },
+              {
+                "required": [
+                  "@call"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "$ref": "#/$defs/DataBinding"
+        },
+        {
+          "$ref": "#/$defs/FunctionCall"
+        }
+      ]
+    },
+    "FunctionCommon": {
+      "type": "object",
+      "description": "Baseline envelope properties common to all function calls. Function-specific argument schemas ('args') are defined individually by each function in the active catalog.",
+      "properties": {
+        "@call": {
+          "type": "string",
+          "description": "The name of the function to call."
+        },
+        "catalogId": {
+          "type": "string",
+          "description": "The catalog ID for this function, overriding any surface-level default catalogId."
+        }
+      },
+      "required": [
+        "@call"
+      ]
+    },
+    "IndexSystemFunction": {
+      "type": "object",
+      "description": "Returns the 0-based index of the current item when rendering a dynamic list from a template. This function MUST ONLY be available when evaluating template items within a list context.",
+      "properties": {
+        "@call": {
+          "const": "@index"
+        },
+        "args": {
+          "type": "object",
+          "properties": {
+            "offset": {
+              "$ref": "#/$defs/DynamicNumber",
+              "description": "Optional. An offset to add to the 0-based index (e.g., 1 for 1-based indexing). Defaults to 0.",
+              "default": 0
+            }
+          },
+          "unevaluatedProperties": false
+        }
+      },
+      "required": [
+        "@call"
+      ],
+      "unevaluatedProperties": false,
+      "returnType": "number"
+    },
+    "IrisComp_Row": {
+      "type": "object",
+      "description": "A layout component that arranges its children horizontally. To create a grid layout, nest Columns within this Row.",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/ComponentId",
+          "description": "The unique identifier for a component, used for both definitions and references within the same surface."
+        },
+        "children": {
+          "$ref": "#/$defs/ChildList",
+          "description": "Defines the children. Use an array of strings for a fixed set of children, or a template object to generate children from a data list. Children cannot be defined inline, they must be referred to by ID."
+        },
+        "justify": {
+          "type": "string",
+          "enum": [
+            "center",
+            "end",
+            "spaceAround",
+            "spaceBetween",
+            "spaceEvenly",
+            "start",
+            "stretch"
+          ],
+          "description": "Defines the arrangement of children along the main axis (horizontally). Use 'spaceBetween' to push items to the edges, or 'start'/'end'/'center' to pack them together.",
+          "default": "start"
+        },
+        "align": {
+          "type": "string",
+          "enum": [
+            "start",
+            "center",
+            "end",
+            "stretch"
+          ],
+          "description": "Defines the alignment of children along the cross axis (vertically). This is similar to the CSS 'align-items' property, but uses camelCase values (e.g., 'start').",
+          "default": "stretch"
+        },
+        "weight": {
+          "$ref": "#/$defs/Weight"
+        },
+        "component": {
+          "const": "Row"
+        }
+      },
+      "required": [
+        "id",
+        "children",
+        "component"
+      ],
+      "additionalProperties": false
+    },
+    "IrisComp_Column": {
+      "type": "object",
+      "description": "A layout component that arranges its children vertically. To create a grid layout, nest Rows within this Column.",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/ComponentId",
+          "description": "The unique identifier for a component, used for both definitions and references within the same surface."
+        },
+        "children": {
+          "$ref": "#/$defs/ChildList",
+          "description": "Defines the children. Use an array of strings for a fixed set of children, or a template object to generate children from a data list. Children cannot be defined inline, they must be referred to by ID."
+        },
+        "justify": {
+          "type": "string",
+          "enum": [
+            "start",
+            "center",
+            "end",
+            "spaceBetween",
+            "spaceAround",
+            "spaceEvenly",
+            "stretch"
+          ],
+          "description": "Defines the arrangement of children along the main axis (vertically). Use 'spaceBetween' to push items to the edges (e.g. header at top, footer at bottom), or 'start'/'end'/'center' to pack them together.",
+          "default": "start"
+        },
+        "align": {
+          "type": "string",
+          "enum": [
+            "center",
+            "end",
+            "start",
+            "stretch"
+          ],
+          "description": "Defines the alignment of children along the cross axis (horizontally). This is similar to the CSS 'align-items' property.",
+          "default": "stretch"
+        },
+        "weight": {
+          "$ref": "#/$defs/Weight"
+        },
+        "component": {
+          "const": "Column"
+        }
+      },
+      "required": [
+        "id",
+        "children",
+        "component"
+      ],
+      "additionalProperties": false
+    },
+    "IrisComp_List": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/ComponentId",
+          "description": "The unique identifier for a component, used for both definitions and references within the same surface."
+        },
+        "children": {
+          "$ref": "#/$defs/ChildList",
+          "description": "Defines the children. Use an array of strings for a fixed set of children, or a template object to generate children from a data list."
+        },
+        "direction": {
+          "type": "string",
+          "enum": [
+            "vertical",
+            "horizontal"
+          ],
+          "description": "The direction in which the list items are laid out.",
+          "default": "vertical"
+        },
+        "align": {
+          "type": "string",
+          "enum": [
+            "start",
+            "center",
+            "end",
+            "stretch"
+          ],
+          "description": "Defines the alignment of children along the cross axis.",
+          "default": "stretch"
+        },
+        "weight": {
+          "$ref": "#/$defs/Weight"
+        },
+        "component": {
+          "const": "List"
+        }
+      },
+      "required": [
+        "id",
+        "children",
+        "component"
+      ],
+      "additionalProperties": false
+    },
+    "IrisComp_Card": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/ComponentId",
+          "description": "The unique identifier for a component, used for both definitions and references within the same surface."
+        },
+        "child": {
+          "$ref": "#/$defs/Child",
+          "description": "卡片内唯一子组件的 ID；多元素请先用 Column 或 Row 包装。"
+        },
+        "title": {
+          "$ref": "#/$defs/DynamicString",
+          "description": "Represents a string"
+        },
+        "weight": {
+          "$ref": "#/$defs/Weight"
+        },
+        "component": {
+          "const": "Card"
+        }
+      },
+      "required": [
+        "id",
+        "child",
+        "component"
+      ],
+      "additionalProperties": false
+    },
+    "IrisComp_Text": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/ComponentId",
+          "description": "The unique identifier for a component, used for both definitions and references within the same surface."
+        },
+        "text": {
+          "$ref": "#/$defs/DynamicString",
+          "description": "Represents a string"
+        },
+        "variant": {
+          "type": "string",
+          "enum": [
+            "caption",
+            "body",
+            "title"
+          ]
+        },
+        "weight": {
+          "$ref": "#/$defs/Weight"
+        },
+        "component": {
+          "const": "Text"
+        }
+      },
+      "required": [
+        "id",
+        "text",
+        "component"
+      ],
+      "additionalProperties": false
+    },
+    "IrisComp_Button": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/ComponentId",
+          "description": "The unique identifier for a component, used for both definitions and references within the same surface."
+        },
+        "@checks": {
+          "type": "array",
+          "description": "A list of validation check rules to perform on the component.",
+          "items": {
+            "$ref": "#/$defs/CheckRule",
+            "description": "A single validation check rule applied to an input component. The condition function or path evaluates to a structured validation result object or a boolean (which is coerced to a validation result object)."
+          }
+        },
+        "child": {
+          "$ref": "#/$defs/Child",
+          "description": "The ID of the child component. Use a 'Text' component for a labeled button. Only use an 'Icon' if the requirements explicitly ask for an icon-only button."
+        },
+        "variant": {
+          "type": "string",
+          "enum": [
+            "default",
+            "primary",
+            "borderless"
+          ],
+          "description": "A hint for the button style. If omitted, a default button style is used. 'primary' indicates this is the main call-to-action button. 'borderless' means the button has no visual border or background, making its child content appear like a clickable link.",
+          "default": "default"
+        },
+        "action": {
+          "$ref": "#/$defs/Action",
+          "description": "Defines an interaction handler that can either trigger an agent-side event or execute a local renderer-side function."
+        },
+        "weight": {
+          "$ref": "#/$defs/Weight"
+        },
+        "component": {
+          "const": "Button"
+        }
+      },
+      "required": [
+        "id",
+        "action",
+        "child",
+        "component"
+      ],
+      "additionalProperties": false
+    },
+    "IrisComp_TextField": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/ComponentId",
+          "description": "The unique identifier for a component, used for both definitions and references within the same surface."
+        },
+        "@checks": {
+          "type": "array",
+          "description": "A list of validation check rules to perform on the component.",
+          "items": {
+            "$ref": "#/$defs/CheckRule",
+            "description": "A single validation check rule applied to an input component. The condition function or path evaluates to a structured validation result object or a boolean (which is coerced to a validation result object)."
+          }
+        },
+        "label": {
+          "$ref": "#/$defs/DynamicString",
+          "description": "The text label for the input field."
+        },
+        "value": {
+          "$ref": "#/$defs/DynamicString",
+          "description": "The value of the text field."
+        },
+        "placeholder": {
+          "$ref": "#/$defs/DynamicString",
+          "description": "The placeholder text for the input field."
+        },
+        "variant": {
+          "type": "string",
+          "enum": [
+            "longText",
+            "number",
+            "shortText",
+            "obscured"
+          ],
+          "description": "The type of input field to display.",
+          "default": "shortText"
+        },
+        "weight": {
+          "$ref": "#/$defs/Weight"
+        },
+        "component": {
+          "const": "TextField"
+        }
+      },
+      "required": [
+        "id",
+        "label",
+        "value",
+        "component"
+      ],
+      "additionalProperties": false
+    },
+    "IrisComp_CheckBox": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/ComponentId",
+          "description": "The unique identifier for a component, used for both definitions and references within the same surface."
+        },
+        "@checks": {
+          "type": "array",
+          "description": "A list of validation check rules to perform on the component.",
+          "items": {
+            "$ref": "#/$defs/CheckRule",
+            "description": "A single validation check rule applied to an input component. The condition function or path evaluates to a structured validation result object or a boolean (which is coerced to a validation result object)."
+          }
+        },
+        "label": {
+          "$ref": "#/$defs/DynamicString",
+          "description": "The text to display next to the checkbox."
+        },
+        "value": {
+          "$ref": "#/$defs/DynamicBoolean",
+          "description": "The current state of the checkbox (true for checked, false for unchecked)."
+        },
+        "weight": {
+          "$ref": "#/$defs/Weight"
+        },
+        "component": {
+          "const": "CheckBox"
+        }
+      },
+      "required": [
+        "id",
+        "label",
+        "value",
+        "component"
+      ],
+      "additionalProperties": false
+    },
+    "IrisComp_Switch": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/ComponentId",
+          "description": "The unique identifier for a component, used for both definitions and references within the same surface."
+        },
+        "value": {
+          "$ref": "#/$defs/DynamicBoolean",
+          "description": "A boolean value that can be a literal, a path, or a function call returning a boolean or a validation result object (coerced to its 'valid' boolean)."
+        },
+        "label": {
+          "$ref": "#/$defs/DynamicString",
+          "description": "Represents a string"
+        },
+        "weight": {
+          "$ref": "#/$defs/Weight"
+        },
+        "component": {
+          "const": "Switch"
+        }
+      },
+      "required": [
+        "id",
+        "value",
+        "component"
+      ],
+      "additionalProperties": false
+    },
+    "IrisComp_ChoicePicker": {
+      "type": "object",
+      "description": "A component that allows selecting one or more options from a list.",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/ComponentId",
+          "description": "The unique identifier for a component, used for both definitions and references within the same surface."
+        },
+        "@checks": {
+          "type": "array",
+          "description": "A list of validation check rules to perform on the component.",
+          "items": {
+            "$ref": "#/$defs/CheckRule",
+            "description": "A single validation check rule applied to an input component. The condition function or path evaluates to a structured validation result object or a boolean (which is coerced to a validation result object)."
+          }
+        },
+        "label": {
+          "$ref": "#/$defs/DynamicString",
+          "description": "The label for the group of options."
+        },
+        "variant": {
+          "type": "string",
+          "enum": [
+            "multipleSelection",
+            "mutuallyExclusive"
+          ],
+          "description": "A hint for how the choice picker should be displayed and behave.",
+          "default": "mutuallyExclusive"
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "label": {
+                "$ref": "#/$defs/DynamicString",
+                "description": "The text to display for this option."
+              },
+              "value": {
+                "type": "string",
+                "description": "The stable value associated with this option."
+              }
+            },
+            "required": [
+              "label",
+              "value"
+            ],
+            "additionalProperties": false
+          },
+          "description": "The list of available options to choose from."
+        },
+        "value": {
+          "$ref": "#/$defs/DynamicStringList",
+          "description": "The list of currently selected values. This should be bound to a string array in the data model."
+        },
+        "displayStyle": {
+          "type": "string",
+          "enum": [
+            "checkbox",
+            "chips"
+          ],
+          "description": "The display style of the component.",
+          "default": "checkbox"
+        },
+        "filterable": {
+          "type": "boolean",
+          "description": "If true, displays a search input to filter the options.",
+          "default": false
+        },
+        "weight": {
+          "$ref": "#/$defs/Weight"
+        },
+        "component": {
+          "const": "ChoicePicker"
+        }
+      },
+      "required": [
+        "id",
+        "options",
+        "value",
+        "component"
+      ],
+      "additionalProperties": false
+    },
+    "IrisComp_Divider": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/ComponentId",
+          "description": "The unique identifier for a component, used for both definitions and references within the same surface."
+        },
+        "axis": {
+          "type": "string",
+          "enum": [
+            "horizontal",
+            "vertical"
+          ],
+          "description": "The orientation of the divider.",
+          "default": "horizontal"
+        },
+        "weight": {
+          "$ref": "#/$defs/Weight"
+        },
+        "component": {
+          "const": "Divider"
+        }
+      },
+      "required": [
+        "id",
+        "component"
+      ],
+      "additionalProperties": false
+    },
+    "IrisComp_Tabs": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/ComponentId",
+          "description": "The unique identifier for a component, used for both definitions and references within the same surface."
+        },
+        "tabs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "title": {
+                "$ref": "#/$defs/DynamicString",
+                "description": "The tab title."
+              },
+              "child": {
+                "$ref": "#/$defs/Child",
+                "description": "The ID of the child component."
+              }
+            },
+            "required": [
+              "title",
+              "child"
+            ],
+            "additionalProperties": false
+          },
+          "minItems": 1,
+          "description": "An array of objects, where each object defines a tab with a title and a child component."
+        },
+        "weight": {
+          "$ref": "#/$defs/Weight"
+        },
+        "component": {
+          "const": "Tabs"
+        }
+      },
+      "required": [
+        "id",
+        "tabs",
+        "component"
+      ],
+      "additionalProperties": false
+    },
+    "IrisComp_Split": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/ComponentId",
+          "description": "The unique identifier for a component, used for both definitions and references within the same surface."
+        },
+        "direction": {
+          "type": "string",
+          "enum": [
+            "horizontal",
+            "vertical"
+          ]
+        },
+        "children": {
+          "$ref": "#/$defs/ChildList"
+        },
+        "sizes": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "number"
+              }
+            },
+            {
+              "$ref": "#/$defs/DataBinding"
+            }
+          ]
+        },
+        "weight": {
+          "$ref": "#/$defs/Weight"
+        },
+        "component": {
+          "const": "Split"
+        }
+      },
+      "required": [
+        "id",
+        "children",
+        "component"
+      ],
+      "additionalProperties": false
+    },
+    "IrisComp_ConversationView": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/ComponentId",
+          "description": "The unique identifier for a component, used for both definitions and references within the same surface."
+        },
+        "layout": {
+          "type": "string",
+          "enum": [
+            "bubble",
+            "compact",
+            "card",
+            "log"
+          ]
+        },
+        "showTools": {
+          "type": "boolean"
+        },
+        "showReasoning": {
+          "type": "boolean"
+        },
+        "showTimestamps": {
+          "type": "boolean"
+        },
+        "compactTools": {
+          "type": "boolean"
+        },
+        "headerText": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "emptyText": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "weight": {
+          "$ref": "#/$defs/Weight"
+        },
+        "component": {
+          "const": "ConversationView"
+        }
+      },
+      "required": [
+        "id",
+        "component"
+      ],
+      "additionalProperties": false
+    },
+    "IrisComp_MessageStreamView": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/ComponentId",
+          "description": "The unique identifier for a component, used for both definitions and references within the same surface."
+        },
+        "layout": {
+          "type": "string",
+          "enum": [
+            "bubble",
+            "compact",
+            "card",
+            "log"
+          ]
+        },
+        "showTools": {
+          "type": "boolean"
+        },
+        "showReasoning": {
+          "type": "boolean"
+        },
+        "showTimestamps": {
+          "type": "boolean"
+        },
+        "compactTools": {
+          "type": "boolean"
+        },
+        "headerText": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "emptyText": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "weight": {
+          "$ref": "#/$defs/Weight"
+        },
+        "component": {
+          "const": "MessageStreamView"
+        }
+      },
+      "required": [
+        "id",
+        "component"
+      ],
+      "additionalProperties": false
+    },
+    "IrisComp_SidebarView": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/ComponentId",
+          "description": "The unique identifier for a component, used for both definitions and references within the same surface."
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 160,
+          "maximum": 720
+        },
+        "weight": {
+          "$ref": "#/$defs/Weight"
+        },
+        "component": {
+          "const": "SidebarView"
+        }
+      },
+      "required": [
+        "id",
+        "component"
+      ],
+      "additionalProperties": false
+    },
+    "IrisComp_ComposerView": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/ComponentId",
+          "description": "The unique identifier for a component, used for both definitions and references within the same surface."
+        },
+        "placeholder": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "weight": {
+          "$ref": "#/$defs/Weight",
+          "description": "输入框固定自然高度，weight 会被忽略"
+        },
+        "component": {
+          "const": "ComposerView"
+        }
+      },
+      "required": [
+        "id",
+        "component"
+      ],
+      "additionalProperties": false
+    },
+    "IrisComp_BrowserView": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/ComponentId",
+          "description": "The unique identifier for a component, used for both definitions and references within the same surface."
+        },
+        "instanceId": {
+          "type": "string"
+        },
+        "weight": {
+          "$ref": "#/$defs/Weight"
+        },
+        "component": {
+          "const": "BrowserView"
+        }
+      },
+      "required": [
+        "id",
+        "component"
+      ],
+      "additionalProperties": false
+    },
+    "IrisComp_StatGroup": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/ComponentId",
+          "description": "The unique identifier for a component, used for both definitions and references within the same surface."
+        },
+        "children": {
+          "$ref": "#/$defs/ChildList"
+        },
+        "weight": {
+          "$ref": "#/$defs/Weight"
+        },
+        "component": {
+          "const": "StatGroup"
+        }
+      },
+      "required": [
+        "id",
+        "children",
+        "component"
+      ],
+      "additionalProperties": false
+    },
+    "IrisComp_Stat": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/ComponentId",
+          "description": "The unique identifier for a component, used for both definitions and references within the same surface."
+        },
+        "label": {
+          "$ref": "#/$defs/DynamicString",
+          "description": "Represents a string"
+        },
+        "value": {
+          "$ref": "#/$defs/DynamicString",
+          "description": "Represents a string"
+        },
+        "trend": {
+          "type": "string",
+          "enum": [
+            "up",
+            "down",
+            "flat"
+          ]
+        },
+        "deltaText": {
+          "$ref": "#/$defs/DynamicString",
+          "description": "Represents a string"
+        },
+        "weight": {
+          "$ref": "#/$defs/Weight"
+        },
+        "component": {
+          "const": "Stat"
+        }
+      },
+      "required": [
+        "id",
+        "label",
+        "value",
+        "component"
+      ],
+      "additionalProperties": false
+    },
+    "IrisComp_Trend": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/ComponentId",
+          "description": "The unique identifier for a component, used for both definitions and references within the same surface."
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "line",
+            "bar"
+          ]
+        },
+        "label": {
+          "$ref": "#/$defs/DynamicString",
+          "description": "Represents a string"
+        },
+        "points": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "number"
+              }
+            },
+            {
+              "$ref": "#/$defs/DataBinding"
+            }
+          ]
+        },
+        "maxPoints": {
+          "type": "integer",
+          "exclusiveMinimum": 0
+        },
+        "weight": {
+          "$ref": "#/$defs/Weight"
+        },
+        "component": {
+          "const": "Trend"
+        }
+      },
+      "required": [
+        "id",
+        "points",
+        "component"
+      ],
+      "additionalProperties": false
+    },
+    "IrisComp_StepList": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/ComponentId",
+          "description": "The unique identifier for a component, used for both definitions and references within the same surface."
+        },
+        "items": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "title": {
+                    "type": "string"
+                  },
+                  "status": {
+                    "type": "string",
+                    "enum": [
+                      "pending",
+                      "running",
+                      "done",
+                      "error"
+                    ]
+                  },
+                  "detail": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "title"
+                ],
+                "additionalProperties": false
+              }
+            },
+            {
+              "$ref": "#/$defs/DataBinding"
+            }
+          ]
+        },
+        "weight": {
+          "$ref": "#/$defs/Weight"
+        },
+        "component": {
+          "const": "StepList"
+        }
+      },
+      "required": [
+        "id",
+        "items",
+        "component"
+      ],
+      "additionalProperties": false
+    },
+    "IrisComp_DataTable": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/ComponentId",
+          "description": "The unique identifier for a component, used for both definitions and references within the same surface."
+        },
+        "columns": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "key",
+              "label"
+            ],
+            "additionalProperties": false
+          },
+          "minItems": 1
+        },
+        "rows": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": {
+                  "oneOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              }
+            },
+            {
+              "$ref": "#/$defs/DataBinding"
+            }
+          ]
+        },
+        "weight": {
+          "$ref": "#/$defs/Weight"
+        },
+        "component": {
+          "const": "DataTable"
+        }
+      },
+      "required": [
+        "id",
+        "columns",
+        "rows",
+        "component"
+      ],
+      "additionalProperties": false
+    },
+    "IrisComp_Badge": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/ComponentId",
+          "description": "The unique identifier for a component, used for both definitions and references within the same surface."
+        },
+        "text": {
+          "$ref": "#/$defs/DynamicString",
+          "description": "Represents a string"
+        },
+        "tone": {
+          "type": "string",
+          "enum": [
+            "neutral",
+            "primary",
+            "success",
+            "warning",
+            "error"
+          ]
+        },
+        "weight": {
+          "$ref": "#/$defs/Weight"
+        },
+        "component": {
+          "const": "Badge"
+        }
+      },
+      "required": [
+        "id",
+        "text",
+        "component"
+      ],
+      "additionalProperties": false
+    },
+    "IrisFn_required": {
+      "type": "object",
+      "description": "Checks that the value is not null, undefined, or empty.",
+      "returnType": "validationResult",
+      "properties": {
+        "@call": {
+          "const": "required"
+        },
+        "args": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "description": "The value to check."
+            }
+          },
+          "required": [
+            "value"
+          ],
+          "unevaluatedProperties": false
+        }
+      },
+      "required": [
+        "@call",
+        "args"
+      ]
+    },
+    "IrisFn_regex": {
+      "type": "object",
+      "description": "Checks that the value matches a regular expression string.",
+      "returnType": "validationResult",
+      "properties": {
+        "@call": {
+          "const": "regex"
+        },
+        "args": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "$ref": "#/$defs/DynamicString",
+              "description": "Represents a string"
+            },
+            "pattern": {
+              "type": "string",
+              "description": "The regular expression to search for in the value. Uses the A2UI regex dialect: a portable subset of ECMAScript pattern syntax in Unicode mode with no flags. Matching is case-sensitive, '.' excludes line terminators, and '^' and '$' match only at the ends of the value. Backreferences, lookbehind, named groups and '\\p{...}' are not allowed. Patterns longer than 256 code points or that could backtrack catastrophically are rejected."
+            }
+          },
+          "required": [
+            "value",
+            "pattern"
+          ],
+          "unevaluatedProperties": false
+        }
+      },
+      "required": [
+        "@call",
+        "args"
+      ]
+    },
+    "IrisFn_length": {
+      "type": "object",
+      "description": "Checks string or array length constraints.",
+      "returnType": "validationResult",
+      "properties": {
+        "@call": {
+          "const": "length"
+        },
+        "args": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "oneOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array"
+                },
+                {
+                  "$ref": "#/$defs/DataBinding"
+                },
+                {
+                  "$ref": "#/$defs/FunctionCall",
+                  "description": "Invokes a named function, either a reserved system function (such as @index) or a catalog/agent function validated against its resolved catalog."
+                }
+              ],
+              "description": "The string or array whose length to check."
+            },
+            "min": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "The minimum allowed length."
+            },
+            "max": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "The maximum allowed length."
+            }
+          },
+          "required": [
+            "value"
+          ],
+          "unevaluatedProperties": false,
+          "anyOf": [
+            {
+              "required": [
+                "min"
+              ]
+            },
+            {
+              "required": [
+                "max"
+              ]
+            }
+          ]
+        }
+      },
+      "required": [
+        "@call",
+        "args"
+      ]
+    },
+    "IrisFn_numeric": {
+      "type": "object",
+      "description": "Checks numeric range constraints.",
+      "returnType": "validationResult",
+      "properties": {
+        "@call": {
+          "const": "numeric"
+        },
+        "args": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "$ref": "#/$defs/DynamicNumber",
+              "description": "Represents a value that can be either a literal number, a path to a number in the data model, or a function call returning a number."
+            },
+            "min": {
+              "type": "number",
+              "description": "The minimum allowed value."
+            },
+            "max": {
+              "type": "number",
+              "description": "The maximum allowed value."
+            }
+          },
+          "required": [
+            "value"
+          ],
+          "unevaluatedProperties": false,
+          "anyOf": [
+            {
+              "required": [
+                "min"
+              ]
+            },
+            {
+              "required": [
+                "max"
+              ]
+            }
+          ]
+        }
+      },
+      "required": [
+        "@call",
+        "args"
+      ]
+    },
+    "IrisFn_email": {
+      "type": "object",
+      "description": "Checks that the value is a valid email address.",
+      "returnType": "validationResult",
+      "properties": {
+        "@call": {
+          "const": "email"
+        },
+        "args": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "$ref": "#/$defs/DynamicString",
+              "description": "Represents a string"
+            }
+          },
+          "required": [
+            "value"
+          ],
+          "unevaluatedProperties": false
+        }
+      },
+      "required": [
+        "@call",
+        "args"
+      ]
+    },
+    "IrisFn_formatString": {
+      "type": "object",
+      "description": "Performs string interpolation of data model values and other functions in the catalog functions list and returns the resulting string. The value string can contain interpolated expressions in the `${expression}` format. Supported expression types include: JSON Pointer paths to the data model (e.g., `${/absolute/path}` or `${relative/path}`), and renderer-side function calls (e.g., `${now()}`). Function arguments must be named (e.g., `${formatDate(value:${/currentDate}, format:'MM-dd')}`). To include a literal `${` sequence, escape it as `\\${`.",
+      "returnType": "string",
+      "properties": {
+        "@call": {
+          "const": "formatString"
+        },
+        "args": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "$ref": "#/$defs/DynamicString",
+              "description": "Represents a string"
+            }
+          },
+          "required": [
+            "value"
+          ],
+          "unevaluatedProperties": false
+        }
+      },
+      "required": [
+        "@call",
+        "args"
+      ]
+    },
+    "IrisFn_formatNumber": {
+      "type": "object",
+      "description": "Formats a number with the specified grouping and decimal precision.",
+      "returnType": "string",
+      "properties": {
+        "@call": {
+          "const": "formatNumber"
+        },
+        "args": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "$ref": "#/$defs/DynamicNumber",
+              "description": "The number to format."
+            },
+            "decimals": {
+              "$ref": "#/$defs/DynamicNumber",
+              "description": "Optional. The number of decimal places to show. Defaults to 0 or 2 depending on locale."
+            },
+            "grouping": {
+              "$ref": "#/$defs/DynamicBoolean",
+              "description": "Optional. If true, uses locale-specific grouping separators (e.g. '1,000'). If false, returns raw digits (e.g. '1000'). Defaults to true."
+            }
+          },
+          "required": [
+            "value"
+          ],
+          "unevaluatedProperties": false
+        }
+      },
+      "required": [
+        "@call",
+        "args"
+      ]
+    },
+    "IrisFn_and": {
+      "type": "object",
+      "description": "Performs a logical AND operation on a list of boolean values.",
+      "returnType": "boolean",
+      "properties": {
+        "@call": {
+          "const": "and"
+        },
+        "args": {
+          "type": "object",
+          "properties": {
+            "values": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/DynamicBoolean",
+                "description": "A boolean value that can be a literal, a path, or a function call returning a boolean or a validation result object (coerced to its 'valid' boolean)."
+              },
+              "minItems": 2,
+              "description": "The list of boolean values to evaluate."
+            }
+          },
+          "required": [
+            "values"
+          ],
+          "unevaluatedProperties": false
+        }
+      },
+      "required": [
+        "@call",
+        "args"
+      ]
+    },
+    "IrisFn_or": {
+      "type": "object",
+      "description": "Performs a logical OR operation on a list of boolean values.",
+      "returnType": "boolean",
+      "properties": {
+        "@call": {
+          "const": "or"
+        },
+        "args": {
+          "type": "object",
+          "properties": {
+            "values": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/DynamicBoolean",
+                "description": "A boolean value that can be a literal, a path, or a function call returning a boolean or a validation result object (coerced to its 'valid' boolean)."
+              },
+              "minItems": 2,
+              "description": "The list of boolean values to evaluate."
+            }
+          },
+          "required": [
+            "values"
+          ],
+          "unevaluatedProperties": false
+        }
+      },
+      "required": [
+        "@call",
+        "args"
+      ]
+    },
+    "IrisFn_not": {
+      "type": "object",
+      "description": "Performs a logical NOT operation on a boolean value.",
+      "returnType": "boolean",
+      "properties": {
+        "@call": {
+          "const": "not"
+        },
+        "args": {
+          "type": "object",
+          "properties": {
+            "value": {
+              "$ref": "#/$defs/DynamicBoolean",
+              "description": "The boolean value to negate."
+            }
+          },
+          "required": [
+            "value"
+          ],
+          "unevaluatedProperties": false
+        }
+      },
+      "required": [
+        "@call",
+        "args"
+      ]
+    },
+    "IrisComponentsList": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/anyComponent"
+      }
+    },
+    "IrisCreateSurfaceMessage": {
+      "type": "object",
+      "description": "A2UI v1.0 createSurface（仅允许主工作区 main，禁 theme，catalogId 缺省由宿主补齐）",
+      "properties": {
+        "version": {
+          "const": "1.0"
+        },
+        "createSurface": {
+          "type": "object",
+          "properties": {
+            "surfaceId": {
+              "type": "string",
+              "const": "main"
+            },
+            "catalogId": {
+              "type": "string",
+              "const": "https://iris.local/catalogs/iris-main/v1/catalog.json"
+            },
+            "sendDataModel": {
+              "type": "boolean"
+            },
+            "components": {
+              "$ref": "#/$defs/IrisComponentsList"
+            },
+            "dataModel": {
+              "type": "object",
+              "additionalProperties": true
+            }
+          },
+          "required": [
+            "surfaceId"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "version",
+        "createSurface"
+      ],
+      "additionalProperties": false
+    },
+    "IrisUpdateComponentsMessage": {
+      "type": "object",
+      "description": "A2UI v1.0 updateComponents（仅允许 surfaceId=main）",
+      "properties": {
+        "version": {
+          "const": "1.0"
+        },
+        "updateComponents": {
+          "type": "object",
+          "properties": {
+            "surfaceId": {
+              "type": "string",
+              "const": "main"
+            },
+            "components": {
+              "$ref": "#/$defs/IrisComponentsList"
+            }
+          },
+          "required": [
+            "surfaceId",
+            "components"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "version",
+        "updateComponents"
+      ],
+      "additionalProperties": false
+    },
+    "IrisUpdateDataModelMessage": {
+      "type": "object",
+      "description": "A2UI v1.0 updateDataModel（仅允许 surfaceId=main）",
+      "properties": {
+        "version": {
+          "const": "1.0"
+        },
+        "updateDataModel": {
+          "type": "object",
+          "properties": {
+            "surfaceId": {
+              "type": "string",
+              "const": "main"
+            },
+            "path": {
+              "type": "string"
+            },
+            "value": true
+          },
+          "required": [
+            "surfaceId",
+            "value"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "version",
+        "updateDataModel"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

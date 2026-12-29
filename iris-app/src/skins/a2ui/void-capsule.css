@@ -1,0 +1,62 @@
+/* Voidable 胶囊 capsule：hue 270 / chroma 0 色板、999px 全胶囊控件与按钮、density 1.05。 */
+.a2ui-skin-void_capsule {
+  --a2ui-bg: #f5f5f7;
+  --a2ui-card: #fcfcfc;
+  --a2ui-fg: #1a1a1d;
+  --a2ui-muted-bg: #e8e8ea;
+  --a2ui-muted-fg: #626366;
+  --a2ui-border: #d7d7dc;
+  --a2ui-input-border: #cfcfd6;
+  --a2ui-primary: #2e2e33;
+  --a2ui-primary-hover: #18181b;
+  --a2ui-on-primary: #ffffff;
+  --a2ui-secondary: #e8e8ec;
+  --a2ui-on-secondary: #27272a;
+  --a2ui-radius: 22px;
+  --a2ui-control-radius: 999px;
+  --a2ui-input-radius: 999px;
+  --a2ui-badge-radius: 999px;
+  --a2ui-control-h: 30px;
+  --a2ui-font-size: 13.5px;
+  --a2ui-text-body-size: 13.5px;
+  --a2ui-line-height: 20px;
+  --a2ui-gap: 8px;
+  --a2ui-card-pad: 12px;
+  --a2ui-root-bg: #f5f5f7;
+  --a2ui-root-padding: 6px;
+}
+
+.a2ui-skin-void_capsule .a2ui-stat,
+.a2ui-skin-void_capsule .a2ui-trend {
+  border-radius: 22px;
+}
+
+.a2ui-skin-void_capsule .a2ui-stat {
+  padding: 10px 14px;
+}
+
+.a2ui-skin-void_capsule .a2ui-trend {
+  padding: 10px 14px;
+  background: var(--a2ui-card);
+  border: 1px solid var(--a2ui-border);
+}
+
+.a2ui-skin-void_capsule .a2ui-tabs-list {
+  border-radius: 999px;
+}
+
+.dark .a2ui-skin-void_capsule {
+  --a2ui-bg: #141414;
+  --a2ui-card: #1f1f1f;
+  --a2ui-fg: #e4e4e4;
+  --a2ui-muted-bg: #292929;
+  --a2ui-muted-fg: #9e9e9e;
+  --a2ui-border: #3a3a3a;
+  --a2ui-input-border: #4a4a50;
+  --a2ui-primary: #e4e4e7;
+  --a2ui-primary-hover: #fafafa;
+  --a2ui-on-primary: #18181b;
+  --a2ui-secondary: #292929;
+  --a2ui-on-secondary: #e4e4e4;
+  --a2ui-root-bg: #141414;
+}

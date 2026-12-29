@@ -23,4 +23,10 @@ pub mod state;
 pub mod title;
 pub mod tools;
 pub mod turn;
+pub mod ui_api;
+pub mod ui_workspace;
 pub mod windows;
+
+/// 契约别名：`a2ui::prompt_metadata` 与 `ui_tools::call_ui` 复用同一实现，不另建模块。
+pub use ui_workspace as a2ui;
+pub use ui_workspace as ui_tools;

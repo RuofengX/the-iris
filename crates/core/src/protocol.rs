@@ -11,6 +11,9 @@ pub const META_PARENT_TASK_ID: &str = "iris.parent_task_id";
 /// 请求 metadata 里的按任务 MCP 服务器列表键（`McpConfig` 的 JSON 数组）。
 pub const META_MCP: &str = "iris.mcp";
 
+/// 本轮临时附加系统指令键：只在模型请求的临时消息列表里插入，不写持久化上下文。
+pub const META_SYSTEM_INSTRUCTIONS: &str = "iris.system_instructions";
+
 /// 终态 metadata 里的累计用量键（rig `Usage` 的 JSON）。
 pub const META_USAGE: &str = "iris.usage";
 

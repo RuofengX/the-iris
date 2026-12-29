@@ -3,8 +3,11 @@ import type { ReactNode } from "react"
 import {
   buildCardSrcDoc,
   decideGenerativeRender,
+  isThemeAttributeName,
+  parseCardIncomingMessage,
   type UiCardDoc,
 } from "@/lib/generative-ui"
+import { WorkspaceWindowContext } from "@/lib/a2ui/context"
 
 /** 生成式卡片内的交互回传：只放行显式动作，回传文本会作为用户可见消息发出。 */
 export type GenerativeAction =
@@ -65,15 +68,32 @@ function readHostThemeVars(): { vars: Record<string, string>; scheme: "light" | 
 
 function AiGeneratedCard({ doc }: { doc: UiCardDoc }) {
   const { onAction } = useContext(GenerativeUIContext)
+  const windowContext = useContext(WorkspaceWindowContext)
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
   const [height, setHeight] = useState(120)
   const [themeTick, setThemeTick] = useState(0)
 
-  // 主题切换时只通过 postMessage 更新 iframe 内 CSS 变量，不重载 iframe（保留卡片内交互状态）。
+  // 同时观察 <html> 的 class 与 data-*（如 Lumon 只改 data-* 属性），微任务防抖合并连续属性变更。
+  // 回调只读变量并向 iframe postMessage，不回写 <html> 属性，不会形成自触发循环。
   useEffect(() => {
-    const observer = new MutationObserver(() => setThemeTick((t) => t + 1))
-    observer.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] })
-    return () => observer.disconnect()
+    let scheduled = false
+    let disposed = false
+    const observer = new MutationObserver((records) => {
+      const relevant = records.some(
+        (record) => record.type === "attributes" && isThemeAttributeName(record.attributeName)
+      )
+      if (!relevant || scheduled) return
+      scheduled = true
+      queueMicrotask(() => {
+        scheduled = false
+        if (!disposed) setThemeTick((t) => t + 1)
+      })
+    })
+    observer.observe(document.documentElement, { attributes: true })
+    return () => {
+      disposed = true
+      observer.disconnect()
+    }
   }, [])
 
   useEffect(() => {
@@ -90,19 +110,27 @@ function AiGeneratedCard({ doc }: { doc: UiCardDoc }) {
     const onMessage = (event: MessageEvent) => {
       // 严格只接受当前卡片 iframe 自身窗口发来的消息。
       if (!iframeRef.current || event.source !== iframeRef.current.contentWindow) return
-      const data = event.data as { type?: unknown; height?: unknown; text?: unknown } | null
-      if (!data || typeof data !== "object") return
-      if (data.type === "iris:ui-height" && typeof data.height === "number" && Number.isFinite(data.height)) {
-        const next = Math.min(720, Math.max(44, Math.ceil(data.height) + 2))
+      const incoming = parseCardIncomingMessage(event.data)
+      if (!incoming) return
+      if (incoming.kind === "height") {
+        const next = Math.min(720, Math.max(44, Math.ceil(incoming.height) + 2))
         setHeight((prev) => (Math.abs(prev - next) > 1 ? next : prev))
-      } else if (data.type === "iris:ui-send" && typeof data.text === "string") {
-        const text = data.text.trim()
-        if (text) onAction?.({ type: "send_message", text })
+      } else if (incoming.kind === "send_message") {
+        if (onAction) {
+          onAction({ type: "send_message", text: incoming.text })
+        } else if (windowContext) {
+          // 无外层 onAction 时（如内嵌会话视图），退回当前窗口可见会话而非全局会话。
+          const pending = windowContext.sendVisibleMessage(incoming.text)
+          if (pending && typeof pending.then === "function") void pending.catch(() => {})
+        }
+      } else if (incoming.kind === "switch_agent") {
+        // 映射到 App.tsx 已处理的既有动作 type：App.tsx 校验本地非 peer 会话存在则切换，否则按 agent_ref 新建。
+        onAction?.({ type: "switch_agent", agent_ref: incoming.agent_ref })
       }
     }
     window.addEventListener("message", onMessage)
     return () => window.removeEventListener("message", onMessage)
-  }, [onAction])
+  }, [onAction, windowContext])
 
   const srcDoc = useMemo(() => {
     const { vars, scheme } = readHostThemeVars()

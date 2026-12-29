@@ -43,6 +43,11 @@ import { Button } from "@/components/ui/button"
 import { Collapsible, CollapsibleTrigger } from "@/components/ui/collapsible"
 import { SmoothDisclosure } from "@/components/ui/smooth-disclosure"
 import { GenerativeOrFallback } from "@/components/generative-ui"
+import { InlineA2uiCard, InlineA2uiCollapsed } from "@/components/a2ui/inline-a2ui-card"
+import { splitInlineA2ui } from "@/lib/a2ui/inline-segments"
+import type { StreamViewOptions } from "@/lib/a2ui/context"
+import { useUiMode } from "@/lib/a2ui/ui-mode-store"
+import type { UiMode } from "@/lib/a2ui/types"
 import { resolveGenerativeToolName } from "@/lib/generative-ui"
 import {
   arrangeTurnBlocks,
@@ -81,7 +86,9 @@ function buildAssistantBlocks(
   parts: MessagePart[],
   streaming: boolean,
   onApproval: (tool: ToolPart, decision: Decision) => Promise<void>,
-  delegateActions?: DelegateActions
+  delegateActions?: DelegateActions,
+  uiMode: UiMode = "preset_compact",
+  onSendMessage?: (text: string) => void | Promise<void>
 ): ReactNode[] {
   const isGenPart = (part: MessagePart) =>
     part.type === "tool" &&
@@ -122,11 +129,40 @@ function buildAssistantBlocks(
     const arranged = arrangeTurnBlocks(group.items)
     arranged.forEach((block, blockIdx) => {
       if (block.kind === "text") {
-        blocks.push(
-          <MessageResponse key={`text-${seq++}`} className="mb-0 text-reading">
-            {block.text}
-          </MessageResponse>
-        )
+        const blockFinalize = !(streaming && group.isTail && blockIdx === arranged.length - 1)
+        const segments = splitInlineA2ui(block.text, uiMode, blockFinalize)
+        const baseKey = `text-${seq++}`
+        // 无内联标记时保持原有单个 MessageResponse DOM，避免多余包裹影响排版。
+        if (segments.length === 1 && segments[0].kind === "text") {
+          blocks.push(
+            <MessageResponse key={baseKey} className="mb-0 text-reading">
+              {block.text}
+            </MessageResponse>
+          )
+          return
+        }
+        segments.forEach((segment, segIdx) => {
+          if (segment.kind === "text") {
+            blocks.push(
+              <MessageResponse key={`${baseKey}-${segIdx}`} className="mb-0 text-reading">
+                {segment.text}
+              </MessageResponse>
+            )
+          } else if (segment.kind === "a2ui") {
+            blocks.push(
+              <InlineA2uiCard
+                key={`${baseKey}-a2ui-${segIdx}`}
+                dsl={segment.dsl}
+                streaming={Boolean(segment.streaming)}
+                onSendMessage={onSendMessage}
+              />
+            )
+          } else {
+            blocks.push(
+              <InlineA2uiCollapsed key={`${baseKey}-collapsed-${segIdx}`} count={segment.count} />
+            )
+          }
+        })
       } else {
         blocks.push(
           <ProcessSegmentView
@@ -150,6 +186,148 @@ export type ChatConversationProps = {
   delegateActions?: DelegateActions
   /** 当前会话底层上下文：传入后折叠任务段直接在会话流顶部以卡片形式呈现，不再挤在侧栏。 */
   compactContext?: { agent_ref: string; context_id: string } | null
+  /** 内联 <a2ui> 卡片在未挂载窗口上下文时的可选消息发送兜底。 */
+  onSendMessage?: (text: string) => void | Promise<void>
+  /** A2UI `MessageStreamView` 传入的对话流展示配置（不传时保持原默认气泡流）。 */
+  streamView?: StreamViewOptions
+}
+
+function isPendingApprovalTool(part: MessagePart): boolean {
+  return (
+    part.type === "tool" &&
+    (part.state === "approval-requested" || (part.approval !== undefined && !part.approval.decision))
+  )
+}
+
+function applyStreamViewFilter(messages: UiMessage[], view: StreamViewOptions | undefined): UiMessage[] {
+  if (!view) return messages
+  const { showTools = true, showReasoning = true } = view
+  if (showTools && showReasoning) return messages
+  return messages.map((m) => ({
+    ...m,
+    parts: m.parts.filter((part) => {
+      if (part.type === "reasoning") return showReasoning
+      if (part.type === "tool") {
+        // 安全底线：待用户审批的工具卡绝不因 showTools=false 被隐藏。
+        if (isPendingApprovalTool(part)) return true
+        return showTools || resolveGenerativeToolName({ type: part.type, name: part.name }) === "render_ui"
+      }
+      return true
+    }),
+  }))
+}
+
+function MessageStreamItem({
+  message,
+  index,
+  layout,
+  compactTools,
+  showTimestampIndex,
+  onApproval,
+  delegateActions,
+  onSendMessage,
+}: {
+  message: UiMessage
+  index: number
+  layout: "bubble" | "compact" | "card" | "log"
+  compactTools?: boolean
+  showTimestampIndex: boolean
+  onApproval: (tool: ToolPart, decision: Decision) => Promise<void>
+  delegateActions?: DelegateActions
+  onSendMessage?: (text: string) => void | Promise<void>
+}) {
+  if (layout === "bubble") {
+    return (
+      <MessageView
+        message={message}
+        onApproval={onApproval}
+        delegateActions={delegateActions}
+        onSendMessage={onSendMessage}
+      />
+    )
+  }
+
+  const text = message.parts
+    .filter((p) => p.type === "text")
+    .map((p) => (p.type === "text" ? p.text : ""))
+    .join("")
+  const toolCount = message.parts.filter((p) => p.type === "tool").length
+  const pendingApprovals = message.parts.filter(isPendingApprovalTool)
+
+  if (layout === "compact") {
+    return (
+      <div
+        className="flex flex-col gap-1 rounded-sm border-b border-border/35 px-3 py-1.5 text-xs leading-5"
+        data-stream-item={layout}
+        data-message-id={message.id}
+      >
+        <div className="flex min-w-0 items-start gap-2">
+          <span
+            className={cn(
+              "w-12 shrink-0 font-mono text-caption",
+              message.role === "user" ? "text-primary" : "text-muted-foreground"
+            )}
+          >
+            {message.role === "user" ? "用户" : "Iris"}
+          </span>
+          <span className="min-w-0 flex-1 whitespace-pre-wrap text-foreground">{text}</span>
+        </div>
+        {pendingApprovals.map((pt) =>
+          pt.type === "tool" ? (
+            <ToolPartView key={pt.id} part={pt} onApproval={onApproval} delegateActions={delegateActions} />
+          ) : null
+        )}
+        {(compactTools !== false && toolCount > 0) && (
+          <span className="pl-14 text-caption text-muted-foreground">{toolCount} 次工具调用</span>
+        )}
+      </div>
+    )
+  }
+
+  if (layout === "log") {
+    return (
+      <div
+        className="flex flex-col border-b border-border/20 px-3 py-1 font-mono text-[12px] leading-5"
+        data-stream-item={layout}
+        data-message-id={message.id}
+      >
+        <div className="flex gap-2">
+          <span className="shrink-0 text-muted-foreground">{String(index + 1).padStart(3, "0")}</span>
+          <span className={cn("shrink-0", message.role === "user" ? "text-primary" : "text-emerald-500")}>
+            [{message.role === "user" ? "USER" : "IRIS"}]
+          </span>
+          <span className="min-w-0 flex-1 whitespace-pre-wrap">{text}</span>
+        </div>
+        {pendingApprovals.map((pt) =>
+          pt.type === "tool" ? (
+            <ToolPartView key={pt.id} part={pt} onApproval={onApproval} delegateActions={delegateActions} />
+          ) : null
+        )}
+      </div>
+    )
+  }
+
+  // layout === "card"
+  return (
+    <div
+      className="flex flex-col gap-2 rounded-md border border-border/60 bg-card/70 p-3 text-sm shadow-sm"
+      data-stream-item={layout}
+      data-message-id={message.id}
+    >
+      <div className="flex items-center justify-between gap-2 border-b border-border/40 pb-1.5 text-caption text-muted-foreground">
+        <span className="font-medium text-foreground">{message.role === "user" ? "用户消息" : "Iris 回复"}</span>
+        {showTimestampIndex && <span className="font-mono">#{index + 1}</span>}
+      </div>
+      <div className="flex flex-col gap-2">
+        <MessageView
+          message={message}
+          onApproval={onApproval}
+          delegateActions={delegateActions}
+          onSendMessage={onSendMessage}
+        />
+      </div>
+    </div>
+  )
 }
 
 export function ChatConversation({
@@ -157,20 +335,87 @@ export function ChatConversation({
   onApproval,
   delegateActions,
   compactContext,
+  onSendMessage,
+  streamView,
 }: ChatConversationProps) {
   const reduceMotion = useReducedMotion()
+  const layout = streamView?.layout ?? "bubble"
+  const visibleMessages = applyStreamViewFilter(messages, streamView)
 
-  if (!messages.length && !compactContext) return null
+  if (!messages.length && !compactContext && !streamView?.emptyText) return null
+
+  const headerNode = streamView?.headerText ? (
+    <div
+      className="sticky top-0 z-10 flex items-center justify-between border-b border-border/40 bg-background/90 px-3 py-1.5 text-xs font-medium text-muted-foreground backdrop-blur"
+      data-stream-header
+    >
+      {streamView.headerText}
+    </div>
+  ) : null
+
+  if (layout === "compact" || layout === "log") {
+    return (
+      <ConversationRoot
+        initial={reduceMotion ? "instant" : "smooth"}
+        resize={reduceMotion ? "instant" : "smooth"}
+        className="iris-conversation min-h-0 flex-1 overflow-x-clip bg-transparent"
+      >
+        {headerNode}
+        <ConversationContent
+          scrollClassName="overflow-x-hidden overflow-y-auto"
+          className={cn(layout === "compact" ? "gap-0.5 py-1" : "gap-0 py-1", "min-h-full w-full")}
+        >
+          {compactContext && (
+            <CompactBlocksInStream agentRef={compactContext.agent_ref} contextId={compactContext.context_id} />
+          )}
+          {visibleMessages.map((message, idx) => (
+            <MessageStreamItem
+              key={message.id}
+              message={message}
+              index={idx}
+              layout={layout}
+              compactTools={streamView?.compactTools}
+              showTimestampIndex={Boolean(streamView?.showTimestamps)}
+              onApproval={onApproval}
+              delegateActions={delegateActions}
+              onSendMessage={onSendMessage}
+            />
+          ))}
+          {!messages.length && streamView?.emptyText && (
+            <div className="px-3 py-8 text-center text-xs text-muted-foreground">{streamView.emptyText}</div>
+          )}
+        </ConversationContent>
+        <ConversationScrollButton aria-label="回到底部" />
+      </ConversationRoot>
+    )
+  }
 
   return (
     <ConversationRoot initial={reduceMotion ? "instant" : "smooth"} resize={reduceMotion ? "instant" : "smooth"} className="iris-conversation min-h-0 flex-1 overflow-x-clip bg-transparent">
-      <ConversationContent scrollClassName="overflow-x-hidden overflow-y-auto" className="app-column-inner min-h-full gap-4 py-4">
+      {headerNode}
+      <ConversationContent scrollClassName="overflow-x-hidden overflow-y-auto" className={cn("app-column-inner min-h-full gap-4 py-4", streamView?.compactTools && "gap-2")}>
         {compactContext && (
           <CompactBlocksInStream agentRef={compactContext.agent_ref} contextId={compactContext.context_id} />
         )}
-        {messages.map((message) => (
-          <MessageView key={message.id} message={message} onApproval={onApproval} delegateActions={delegateActions} />
+        {visibleMessages.map((message, idx) => (
+          layout === "card" ? (
+            <MessageStreamItem
+              key={message.id}
+              message={message}
+              index={idx}
+              layout="card"
+              showTimestampIndex={Boolean(streamView?.showTimestamps)}
+              onApproval={onApproval}
+              delegateActions={delegateActions}
+              onSendMessage={onSendMessage}
+            />
+          ) : (
+            <MessageView key={message.id} message={message} onApproval={onApproval} delegateActions={delegateActions} onSendMessage={onSendMessage} />
+          )
         ))}
+        {!messages.length && streamView?.emptyText && (
+          <div className="py-8 text-center text-xs text-muted-foreground">{streamView.emptyText}</div>
+        )}
       </ConversationContent>
       <ConversationScrollButton aria-label="回到底部" />
     </ConversationRoot>
@@ -304,11 +549,14 @@ function MessageView({
   message,
   onApproval,
   delegateActions,
+  onSendMessage,
 }: {
   message: UiMessage
   onApproval: (tool: ToolPart, decision: Decision) => Promise<void>
   delegateActions?: DelegateActions
+  onSendMessage?: (text: string) => void | Promise<void>
 }) {
+  const { mode: uiMode } = useUiMode()
   const from = message.role
   const streaming = Boolean(message.streaming)
 
@@ -331,7 +579,14 @@ function MessageView({
     .map((part) => (part.type === "text" ? part.text : ""))
     .join("")
   const hasContent = message.parts.length > 0 || Boolean(message.error)
-  const assistantBlocks = buildAssistantBlocks(message.parts, streaming, onApproval, delegateActions)
+  const assistantBlocks = buildAssistantBlocks(
+    message.parts,
+    streaming,
+    onApproval,
+    delegateActions,
+    uiMode,
+    onSendMessage
+  )
 
   if (!hasContent && !streaming) return null
 

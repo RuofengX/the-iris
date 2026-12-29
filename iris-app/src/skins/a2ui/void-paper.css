@@ -1,0 +1,67 @@
+/* Voidable 纸张 paper：低饱和暖纸色板（米纸底深墨字，暗色切暗纸）、2px 圆角、density 1.04。
+ * 标题用本地/系统衬线回退栈，绝不联网拉字体。 */
+.a2ui-skin-void_paper {
+  --a2ui-bg: #f4efe4;
+  --a2ui-card: #fbf8f0;
+  --a2ui-fg: #2a241c;
+  --a2ui-muted-bg: #ebe4d4;
+  --a2ui-muted-fg: #6e6454;
+  --a2ui-border: #d9cfba;
+  --a2ui-input-border: #cbbfa8;
+  --a2ui-primary: #4e5d78;
+  --a2ui-primary-hover: #3c495f;
+  --a2ui-on-primary: #ffffff;
+  --a2ui-secondary: #e9e2d1;
+  --a2ui-on-secondary: #3d3528;
+  --a2ui-success: #3e6b43;
+  --a2ui-warning: #8c5a14;
+  --a2ui-error: #a13d2d;
+  --a2ui-radius: 2px;
+  --a2ui-control-radius: 2px;
+  --a2ui-input-radius: 2px;
+  --a2ui-badge-radius: 2px;
+  --a2ui-control-h: 29px;
+  --a2ui-font-size: 13.5px;
+  --a2ui-text-body-size: 13.5px;
+  --a2ui-line-height: 21px;
+  --a2ui-gap: 8px;
+  --a2ui-card-pad: 12px;
+  --a2ui-card-shadow: none;
+  --a2ui-root-bg: #f4efe4;
+  --a2ui-root-padding: 6px;
+  --a2ui-title-font: Georgia, "Songti SC", "Noto Serif", "Iris Noto Sans SC", serif;
+  --a2ui-font-sans: "Iris Noto Sans", "Iris Noto Sans SC", system-ui, -apple-system, serif;
+}
+
+.a2ui-skin-void_paper .a2ui-card-title {
+  font-size: calc(var(--a2ui-font-size) + 1px);
+  letter-spacing: 0.01em;
+}
+
+.a2ui-skin-void_paper .a2ui-stat-value {
+  font-family: var(--a2ui-title-font);
+  font-weight: 600;
+}
+
+.a2ui-skin-void_paper .a2ui-table th {
+  font-family: var(--a2ui-title-font);
+}
+
+.dark .a2ui-skin-void_paper {
+  --a2ui-bg: #1c1915;
+  --a2ui-card: #25211b;
+  --a2ui-fg: #e8dfcf;
+  --a2ui-muted-bg: #2e2921;
+  --a2ui-muted-fg: #b2a691;
+  --a2ui-border: #3f382d;
+  --a2ui-input-border: #504739;
+  --a2ui-primary: #8fa2bf;
+  --a2ui-primary-hover: #a6b6cf;
+  --a2ui-on-primary: #161c27;
+  --a2ui-secondary: #322c23;
+  --a2ui-on-secondary: #e8dfcf;
+  --a2ui-success: #8bc58c;
+  --a2ui-warning: #d8a858;
+  --a2ui-error: #e0897c;
+  --a2ui-root-bg: #1c1915;
+}

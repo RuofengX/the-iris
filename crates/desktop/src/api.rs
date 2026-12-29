@@ -35,6 +35,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/ui-skin", get(get_ui_skin).put(put_ui_skin))
         .route("/api/policy/sets/{name}", put(put_policy_set))
         .route("/api/archive", post(post_archive))
+        .merge(crate::ui_api::router())
         .route("/api/mcp", any(handle_mcp))
         .route("/api/agents", get(get_agents))
         .route("/api/cards", post(create_card))
@@ -96,6 +97,12 @@ async fn get_state(State(state): State<Shared>) -> axum::Json<Value> {
         "tools": tools,
         "runtime": {"running": running, "error": error},
         "peer_open_pairing": config.peer.open_pairing,
+        "ui": {
+            "mode": config.ui.mode,
+            "a2ui_style": config.ui.a2ui_style,
+            "experimental": config.ui.experimental,
+            "workspace_revision": state.ui_workspace().revision(),
+        },
         "session": {
             "contextId": active.as_ref().and_then(|record| record.context_id.clone()),
             "messages": active.map(|record| record.messages.clone()).unwrap_or_default(),
@@ -1246,9 +1253,15 @@ mod api_tests {
         );
         assert!(value.get("policy_active").is_some());
         assert!(value.get("workspace_root").is_some());
-        // settings_set 不再接受 archive_threshold（不报错但也不落盘字段）。
-        crate::tools::call_settings(&state, "settings_set", &json!({"archive_threshold": 10}))
-            .expect("settings_set 仍可调用");
+        assert_eq!(value["ui_mode"], "preset_compact");
+        assert_eq!(value["ui_style"], "iris");
+        // settings_set 拒绝任何参数键，空对象仍可调用且不写文件。
+        assert!(
+            crate::tools::call_settings(&state, "settings_set", &json!({"archive_threshold": 10}))
+                .is_err()
+        );
+        crate::tools::call_settings(&state, "settings_set", &json!({}))
+            .expect("空参数 settings_set 可调用");
         let raw = std::fs::read_to_string(dir.join("config.json")).unwrap_or_default();
         assert!(
             !raw.contains("archive_threshold"),

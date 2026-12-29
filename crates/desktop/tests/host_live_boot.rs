@@ -35,7 +35,7 @@ async fn host_boots_and_serves_real_routes_and_browser() {
             iris_app::host::run(
                 iris_app::host::HostOptions {
                     listen: "127.0.0.1:0".to_string(),
-                    dist: PathBuf::from("iris-app/dist"),
+                    dist: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../iris-app/dist"),
                     data_dir: Some(data_dir),
                     peer_listen: Some(format!("127.0.0.1:{peer_port}")),
                     allow_mdns: false,
@@ -62,6 +62,18 @@ async fn host_boots_and_serves_real_routes_and_browser() {
     // 1. 健康检查与聚合状态（含默认 iris 会话）。
     let health = client.get(format!("{base}/healthz")).send().await.unwrap();
     assert_eq!(health.status(), 200);
+
+    // 1b. 页面响应必须带严格 CSP（禁 unsafe-inline 脚本，含桥接脚本 SHA-256 哈希）。
+    let page_resp = client.get(format!("{base}/")).send().await.unwrap();
+    assert_eq!(page_resp.status(), 200);
+    let csp = page_resp
+        .headers()
+        .get(axum::http::header::CONTENT_SECURITY_POLICY)
+        .and_then(|v| v.to_str().ok())
+        .expect("serve_static 必须下发 Content-Security-Policy 响应头")
+        .to_string();
+    assert!(csp.contains("script-src 'self' 'sha256-"), "script-src 策略异常: {csp}");
+    assert!(!csp.contains("script-src 'unsafe-inline'"), "脚本不允许 unsafe-inline: {csp}");
     let state: Value = client
         .get(format!("{base}/api/state"))
         .send()

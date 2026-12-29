@@ -395,12 +395,20 @@ fn prefer_x11_backend() {
 /// 应用窗口运行时图标：读取由 `scripts/build-brand-assets.py` 与 `IrisMark` 同步生成的 PNG。
 /// 主窗口/副窗口的导航白名单：只允许当前宿主回环地址；初始 `data:` 启动页只放行一次，
 /// 之后鼠标侧键后退/前进、历史回退或脚本跳回 `data:` 一律拒绝。
+///
+/// `about:` 也放行：WebKitGTK / WebView2 的 `srcdoc` iframe 文档导航就是 `about:srcdoc`，
+/// 拦截它会导致 `render_ui` 沙箱卡片全部空白（卡片 iframe 无法加载，桥接脚本不上报高度）。
+/// `about:` 没有网络来源，不会把人带回旧页面或外来地址，安全上等同于当前文档的
+/// 空源沙箱子树。
 fn make_navigation_guard(
     base_url_slot: BaseUrlSlot,
     allow_initial_data: bool,
 ) -> impl Fn(&tauri::Url) -> bool + Send + 'static {
     let allow_data_once = std::sync::atomic::AtomicBool::new(allow_initial_data);
     move |url: &tauri::Url| {
+        if url.scheme() == "about" {
+            return true;
+        }
         if url.scheme() == "data" {
             return allow_data_once.swap(false, std::sync::atomic::Ordering::SeqCst)
                 && url.path().starts_with("text/html");
@@ -849,4 +857,23 @@ fn main() {
     });
     runtime.shutdown_timeout(Duration::from_secs(3));
     append_startup_log(&log_path, "桌面壳进程正常结束");
+}
+
+#[cfg(test)]
+mod nav_guard_tests {
+    use super::*;
+
+    #[test]
+    fn 导航白名单放行_srcdoc_about_且外部与重复_data_拒绝() {
+        let slot: BaseUrlSlot = Arc::new(Mutex::new(Some("http://127.0.0.1:37141".to_string())));
+        let guard = make_navigation_guard(slot, true);
+
+        assert!(guard(&tauri::Url::parse("about:srcdoc").unwrap()));
+        assert!(guard(&tauri::Url::parse("about:blank").unwrap()));
+        assert!(guard(&tauri::Url::parse("http://127.0.0.1:37141/").unwrap()));
+        assert!(!guard(&tauri::Url::parse("http://127.0.0.1:9999/").unwrap()));
+        assert!(!guard(&tauri::Url::parse("https://evil.example/").unwrap()));
+        assert!(guard(&tauri::Url::parse("data:text/html,%3Ch1%3Eboot%3C/h1%3E").unwrap()));
+        assert!(!guard(&tauri::Url::parse("data:text/html,%3Ch1%3Eboot%3C/h1%3E").unwrap()));
+    }
 }

@@ -233,6 +233,16 @@ fn failure(message: String) -> Response {
     (status, message).into_response()
 }
 
+/// 界面操作锁拦截响应（409 JSON，方便前端直接展示中文原因）。
+/// 只挂在 `/api/browser` 的界面 HTTP 接口上；模型 MCP 工具直接调 `manager` 不受影响。
+fn locked_conflict(action: &str) -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({"error": format!("当前窗口已锁定，请先点击画面解锁后再{action}")})),
+    )
+        .into_response()
+}
+
 async fn list_instances(State(state): State<Arc<AppState>>) -> Response {
     let instances: Vec<Value> = state
         .manager
@@ -384,6 +394,9 @@ async fn create_tab(
     let Some(instance) = state.manager.instance(&instance_id) else {
         return failure(format!("没有这个浏览器实例：{instance_id}"));
     };
+    if !instance.unlocked() {
+        return locked_conflict("新建标签");
+    }
     let url = body.url.as_deref().unwrap_or("about:blank");
     match state.manager.create_tab(&instance, url, true).await {
         Ok(_) => detail_response(&state.manager, &instance).await,
@@ -409,6 +422,9 @@ async fn activate_tab(
     let Some(instance) = state.manager.instance(&instance_id) else {
         return failure(format!("没有这个浏览器实例：{instance_id}"));
     };
+    if !instance.unlocked() {
+        return locked_conflict("切换标签");
+    }
     match state.manager.activate_tab(&instance, &tab_id).await {
         Ok(()) => detail_response(&state.manager, &instance).await,
         Err(message) => failure(message),
@@ -422,6 +438,9 @@ async fn close_tab(
     let Some(instance) = state.manager.instance(&instance_id) else {
         return failure(format!("没有这个浏览器实例：{instance_id}"));
     };
+    if !instance.unlocked() {
+        return locked_conflict("关闭标签");
+    }
     match state.manager.close_tab(&instance, &tab_id).await {
         Ok(_) => detail_response(&state.manager, &instance).await,
         Err(message) => failure(message),
@@ -444,6 +463,9 @@ async fn navigate(
     let Some(instance) = state.manager.instance(&instance_id) else {
         return failure(format!("没有这个浏览器实例：{instance_id}"));
     };
+    if !instance.unlocked() {
+        return locked_conflict("使用地址栏导航");
+    }
     let tab_id = match state
         .manager
         .resolve_tab(
@@ -497,9 +519,15 @@ async fn control_instance(
 struct ViewportBody {
     width: u32,
     height: u32,
+    #[serde(default = "default_viewport_scale")]
+    device_scale_factor: f64,
 }
 
-/// POST /instances/{instance_id}/viewport：把浏览器真实视口调成面板尺寸（响应式排版）。
+fn default_viewport_scale() -> f64 {
+    1.0
+}
+
+/// POST /instances/{instance_id}/viewport：把浏览器真实视口调成面板尺寸（CSS 像素 + 屏幕 DPR）。
 async fn set_viewport(
     State(state): State<Arc<AppState>>,
     Path(instance_id): Path<String>,
@@ -510,7 +538,7 @@ async fn set_viewport(
     };
     match state
         .manager
-        .resize_viewport(&instance, body.width, body.height)
+        .resize_viewport(&instance, body.width, body.height, body.device_scale_factor)
         .await
     {
         Ok(()) => detail_response(&state.manager, &instance).await,
@@ -902,6 +930,41 @@ mod input_tests {
             serde_json::from_value::<InputBody>(c)
                 .expect("前端输入 payload 必须能被 InputBody 反序列化");
         }
+    }
+
+    #[test]
+    fn locked_conflict_returns_409_with_json_error() {
+        let response = super::locked_conflict("切换标签");
+        assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
+    }
+
+    #[test]
+    fn viewport_body_accepts_dpr_and_defaults_to_one() {
+        let with_dpr: super::ViewportBody = serde_json::from_value(
+            serde_json::json!({"width": 1920, "height": 1080, "device_scale_factor": 1.5}),
+        )
+        .expect("带 DPR 的视口参数");
+        assert!((with_dpr.device_scale_factor - 1.5).abs() < f64::EPSILON);
+        let legacy: super::ViewportBody =
+            serde_json::from_value(serde_json::json!({"width": 800, "height": 600}))
+                .expect("旧客户端不带 DPR 字段仍可兼容");
+        assert!((legacy.device_scale_factor - 1.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn normalize_viewport_preserves_real_dpr_and_clamps_bounds() {
+        use crate::browser::manager::normalize_viewport;
+        let spec = normalize_viewport(1920, 1080, 1.5);
+        assert_eq!((spec.width, spec.height), (1920, 1080));
+        assert!((spec.scale_factor - 1.5).abs() < f64::EPSILON);
+        let small = normalize_viewport(20, 10, 0.1);
+        assert_eq!((small.width, small.height), (40, 40));
+        assert!((small.scale_factor - 0.5).abs() < f64::EPSILON);
+        let huge = normalize_viewport(20_000, 20_000, 9.0);
+        assert_eq!((huge.width, huge.height), (8192, 8192));
+        assert!((huge.scale_factor - 4.0).abs() < f64::EPSILON);
+        let nan = normalize_viewport(800, 600, f64::NAN);
+        assert!((nan.scale_factor - 1.0).abs() < f64::EPSILON);
     }
 }
 

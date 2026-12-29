@@ -362,6 +362,25 @@ impl ScopeRegistry {
 
     /// 按快照算某个工具的最终策略值（不重新拿锁）。
     pub fn policy_value(&self, snap: &ScopeSnapshot, tool: &str) -> PolicyValue {
+        if tool.starts_with("ui_") {
+            if !snap.is_local_conversation {
+                return PolicyValue::Off;
+            }
+            if tool == "ui_update" {
+                // std::sync::Mutex 不可重入：在短作用域内取出 Copy 枚举立即释放锁，
+                // 再进入内部会锁 self.config 的 policy_map_for。
+                let mode = {
+                    let config = self
+                        .config
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    config.ui.mode
+                };
+                if mode != crate::config::UiMode::A2uiResponsive {
+                    return PolicyValue::Off;
+                }
+            }
+        }
         if tool.starts_with("card_") && !snap.card_admin {
             return PolicyValue::Off;
         }
@@ -574,5 +593,37 @@ mod connector_scope_tests {
             fresh.sandbox_allow.as_deref(),
             Some(&["new-sb".to_string()][..])
         );
+    }
+
+    #[test]
+    fn ui_工具对端恒关且预设紧凑下_ui_update_强制关闭() {
+        use crate::config::{AppConfig, UiMode};
+        let cfg = std::sync::Arc::new(std::sync::Mutex::new(AppConfig::default()));
+        let reg = ScopeRegistry::new(cfg.clone());
+        let local = reg.create_local_conversation("cv_local_ui");
+        assert_eq!(reg.policy_value(&local, "ui_get"), PolicyValue::Allow);
+        assert_eq!(reg.policy_value(&local, "ui_update"), PolicyValue::Off);
+
+        cfg.lock().unwrap().ui.mode = UiMode::A2uiResponsive;
+        assert_eq!(reg.policy_value(&local, "ui_update"), PolicyValue::Allow);
+        cfg.lock().unwrap().ui.mode = UiMode::PresetCompact;
+        assert_eq!(reg.policy_value(&local, "ui_update"), PolicyValue::Off);
+
+        let peer = reg.create_peer_session(
+            "cv_peer_ui",
+            "peerui",
+            "ctx-peer-ui",
+            PeerScopePolicy {
+                tool_policy_map: BTreeMap::from([
+                    ("*".to_string(), PolicyValue::Allow),
+                    ("ui_get".to_string(), PolicyValue::Allow),
+                    ("ui_update".to_string(), PolicyValue::Allow),
+                ]),
+                ..Default::default()
+            },
+        );
+        assert_eq!(reg.policy_value(&peer, "ui_get"), PolicyValue::Off);
+        cfg.lock().unwrap().ui.mode = UiMode::A2uiResponsive;
+        assert_eq!(reg.policy_value(&peer, "ui_update"), PolicyValue::Off);
     }
 }

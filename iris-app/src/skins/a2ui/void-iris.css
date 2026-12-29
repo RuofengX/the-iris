@@ -1,0 +1,47 @@
+/* Voidable 紫 iris（void_iris 前缀避免与一级皮肤撞名）：hue 288 / chroma 0.17、6px 圆角、density 1.0。 */
+.a2ui-skin-void_iris {
+  --a2ui-bg: #f4f2fe;
+  --a2ui-card: #fbfbff;
+  --a2ui-fg: #1a1a21;
+  --a2ui-muted-bg: #e7e4f7;
+  --a2ui-muted-fg: #5d5a75;
+  --a2ui-border: #d7d2ee;
+  --a2ui-input-border: #c4bce5;
+  --a2ui-primary: #684bc9;
+  --a2ui-primary-hover: #553ab0;
+  --a2ui-on-primary: #ffffff;
+  --a2ui-secondary: #e1dbff;
+  --a2ui-on-secondary: #4b329e;
+  --a2ui-success: #188a52;
+  --a2ui-warning: #b45309;
+  --a2ui-error: #d1334d;
+  --a2ui-radius: 6px;
+  --a2ui-control-radius: 6px;
+  --a2ui-input-radius: 6px;
+  --a2ui-badge-radius: 6px;
+  --a2ui-control-h: 28px;
+  --a2ui-font-size: 13.5px;
+  --a2ui-text-body-size: 13.5px;
+  --a2ui-line-height: 20px;
+  --a2ui-gap: 8px;
+  --a2ui-card-pad: 12px;
+  --a2ui-root-bg: #f4f2fe;
+  --a2ui-root-padding: 6px;
+}
+
+.dark .a2ui-skin-void_iris {
+  --a2ui-bg: #13131a;
+  --a2ui-card: #1f1f2b;
+  --a2ui-fg: #e4e4ec;
+  --a2ui-muted-bg: #2a2838;
+  --a2ui-muted-fg: #a8a4bf;
+  --a2ui-border: #3a364e;
+  --a2ui-input-border: #4d4768;
+  --a2ui-primary: #aa9eff;
+  --a2ui-primary-hover: #bfb6ff;
+  --a2ui-on-primary: #221548;
+  --a2ui-secondary: #2d225c;
+  --a2ui-on-secondary: #e1dbff;
+  --a2ui-success: #5cd396;
+  --a2ui-root-bg: #13131a;
+}

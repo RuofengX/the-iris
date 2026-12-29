@@ -874,7 +874,7 @@ async fn serve_static(
     } else {
         index
     };
-    match tokio::fs::read(&candidate).await {
+    let response = match tokio::fs::read(&candidate).await {
         Ok(bytes) => {
             let content_type = match candidate.extension().and_then(|ext| ext.to_str()) {
                 Some("html") => "text/html; charset=utf-8",
@@ -893,5 +893,19 @@ async fn serve_static(
             "前端还没构建：在 iris-app/ 里跑 npm run build，或 npm run dev 用 Vite 开发服务器（5173）。",
         )
             .into_response(),
+    };
+    let mut response = response;
+    // Tauri 窗口以 http://127.0.0.1:<port> 外部源加载本页面，tauri.conf.json 的 CSP 不作用于它，
+    // 必须在 axum HTTP 响应头下发。禁 unsafe-inline/unsafe-eval 脚本；srcdoc 沙箱继承父页 CSP，
+    // 仅按精确 SHA-256 哈希放行官方固定桥接脚本（模型自写内联脚本仍被拦截）。
+    let script_hash = include_str!("../assets/card-bridge-script-hash.txt").trim();
+    let csp = format!(
+        "default-src 'self'; script-src 'self' {script_hash}; worker-src 'self' blob:; connect-src 'self' ws://127.0.0.1:* ws://localhost:* wss://127.0.0.1:* wss://localhost:*; img-src 'self' data: blob:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; frame-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'"
+    );
+    if let Ok(value) = axum::http::HeaderValue::from_str(&csp) {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_SECURITY_POLICY, value);
     }
+    response
 }

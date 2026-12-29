@@ -94,6 +94,10 @@ pub struct HostState {
     pub peer: std::sync::OnceLock<crate::peer::PeerManager>,
     /// 远程智能体目录（`host.rs` 装配后填入）。
     pub peer_directory: std::sync::OnceLock<Arc<crate::peer_a2a::PeerDirectory>>,
+    /// A2UI 主窗口工作区（惰性加载，避免启动阶段读盘或编译 schema 失败阻塞宿主）。
+    pub ui_workspace: std::sync::OnceLock<Arc<crate::ui_workspace::WorkspaceStore>>,
+    /// 人工切换界面模式 / 二级风格的配置写锁（只串行 `config_snapshot`+`save_config`，不持配置锁跨调用）。
+    pub ui_config_lock: tokio::sync::Mutex<()>,
 }
 
 /// 宿主聚合 MCP 端点的 service 类型。
@@ -166,6 +170,8 @@ impl HostState {
             infer_registry: std::sync::OnceLock::new(),
             peer: std::sync::OnceLock::new(),
             peer_directory: std::sync::OnceLock::new(),
+            ui_workspace: std::sync::OnceLock::new(),
+            ui_config_lock: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -307,6 +313,13 @@ impl HostState {
         self.config
             .lock()
             .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    /// 主窗口 A2UI 工作区存储（首次访问时惰性初始化）。
+    pub fn ui_workspace(&self) -> Arc<crate::ui_workspace::WorkspaceStore> {
+        self.ui_workspace
+            .get_or_init(|| Arc::new(crate::ui_workspace::WorkspaceStore::open(self.dir.clone())))
             .clone()
     }
 

@@ -1,0 +1,108 @@
+/* LobeHub 扩展产品风：CSS 点阵背景 + 12px 独立卡片轻阴影 + 胶囊按钮 + 指标卡片（无 MapView）。 */
+.a2ui-skin-lobehub {
+  --a2ui-bg: #f7f8fa;
+  --a2ui-card: #ffffff;
+  --a2ui-fg: #1f2328;
+  --a2ui-muted-bg: #f2f4f7;
+  --a2ui-muted-fg: #6b7280;
+  --a2ui-border: rgba(0, 0, 0, 0.07);
+  --a2ui-input-border: rgba(0, 0, 0, 0.11);
+  --a2ui-primary: #1677ff;
+  --a2ui-primary-hover: #0e64e0;
+  --a2ui-on-primary: #ffffff;
+  --a2ui-secondary: #f0f5ff;
+  --a2ui-on-secondary: #1677ff;
+  --a2ui-success: #16a34a;
+  --a2ui-warning: #d97706;
+  --a2ui-error: #e11d48;
+  --a2ui-radius: 12px;
+  --a2ui-control-radius: 999px;
+  --a2ui-input-radius: 8px;
+  --a2ui-badge-radius: 999px;
+  --a2ui-control-h: 30px;
+  --a2ui-font-size: 13px;
+  --a2ui-text-body-size: 13px;
+  --a2ui-line-height: 20px;
+  --a2ui-gap: 10px;
+  --a2ui-card-pad: 14px;
+  --a2ui-card-shadow: 0 4px 16px rgba(0, 0, 0, 0.05);
+  --a2ui-root-bg: #f7f8fa;
+  --a2ui-root-padding: 8px;
+}
+
+.a2ui-skin-lobehub.a2ui-root {
+  background-color: #f7f8fa;
+  background-image: radial-gradient(rgba(0, 0, 0, 0.11) 1px, transparent 1px);
+  background-size: 16px 16px;
+}
+
+.a2ui-skin-lobehub .a2ui-btn {
+  border-radius: 999px;
+  padding: 0 15px;
+}
+
+.a2ui-skin-lobehub .a2ui-stat {
+  padding: 14px;
+  background: #ffffff;
+  border-color: rgba(0, 0, 0, 0.06);
+  box-shadow: 0 6px 20px rgba(22, 119, 255, 0.06);
+}
+
+.a2ui-skin-lobehub .a2ui-stat-value {
+  font-size: 24px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  color: #1f2328;
+}
+
+.a2ui-skin-lobehub .a2ui-trend {
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: #ffffff;
+  border: 1px solid rgba(0, 0, 0, 0.06);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.03);
+}
+
+.a2ui-skin-lobehub .a2ui-step {
+  background: rgba(255, 255, 255, 0.86);
+  border: 1px solid rgba(0, 0, 0, 0.06);
+  border-radius: 10px;
+  padding: 8px 10px;
+}
+
+.dark .a2ui-skin-lobehub {
+  --a2ui-bg: #131417;
+  --a2ui-card: #1d1f24;
+  --a2ui-fg: #eceef2;
+  --a2ui-muted-bg: #262931;
+  --a2ui-muted-fg: #9ca3af;
+  --a2ui-border: rgba(255, 255, 255, 0.09);
+  --a2ui-input-border: rgba(255, 255, 255, 0.14);
+  --a2ui-primary: #3b8cff;
+  --a2ui-primary-hover: #5aa0ff;
+  --a2ui-on-primary: #ffffff;
+  --a2ui-secondary: rgba(59, 140, 255, 0.16);
+  --a2ui-on-secondary: #7cb4ff;
+  --a2ui-card-shadow: 0 6px 20px rgba(0, 0, 0, 0.25);
+  --a2ui-root-bg: #131417;
+}
+
+.dark .a2ui-skin-lobehub.a2ui-root {
+  background-color: #131417;
+  background-image: radial-gradient(rgba(255, 255, 255, 0.1) 1px, transparent 1px);
+}
+
+.dark .a2ui-skin-lobehub .a2ui-stat {
+  background: #1d1f24;
+  border-color: rgba(255, 255, 255, 0.09);
+}
+
+.dark .a2ui-skin-lobehub .a2ui-stat-value {
+  color: #eceef2;
+}
+
+.dark .a2ui-skin-lobehub .a2ui-trend,
+.dark .a2ui-skin-lobehub .a2ui-step {
+  background: #1d1f24;
+  border-color: rgba(255, 255, 255, 0.08);
+}

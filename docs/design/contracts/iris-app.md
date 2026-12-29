@@ -1,6 +1,8 @@
 # iris-app 技术与接口契约参考
 
 > 性质：技术与接口契约参考（非 PRD）。产品需求、行为规则与验收标准以 `docs/prd/iris-app.md` 为准；本文件承接原 PRD 中的接口、配置、协议与界面实现约束细节，供设计与实现参考。与代码现状冲突处以代码及最新审计为准。注意：原 PRD 中关于「侧边栏 bento/时间倒序索引、归档后 reset、阈值自动归档写回、只有一个 main 窗口」等旧目标已被 `docs/prd/session-workspace.md` 及新 `iris-app.md` 取代，本文件对应章节仅作历史接口记录，实施前须按新 PRD 更新。
+>
+> **本轮优先契约**：双界面主题（`preset_compact` / `a2ui_responsive`）、A2UI 主工作区存储与 `/api/ui/*` 路由、`ui_*` 工具与全组件离线约束以 **第 12.1 节** 为准，优先于第一至十一节中旧单窗口/旧侧栏/旧归档条款。
 
 **来源与范围**：本文件由原 `docs/prd/iris-app.md`（改写为纯 PRD 之前）的实现细节整体迁移而来，章节结构沿用原 PRD 并重新编号；原「当前实现基线与本轮待做缺口」整表搬到文末第十二节。原文件引用关系照旧有效：
 
@@ -525,6 +527,176 @@ iris-app/
 ## 十二、新 PRD 引入能力的接口契约（待补，实施前必须与本文件对齐）
 
 `docs/prd/session-workspace.md` 与新 `docs/prd/iris-app.md` 引入的以下能力在原 PRD 中没有对应技术契约，实施前必须补入本文件或各自组件契约；补写时须与「不改底层数据架构、会话归 `infer` 管、UI 由底层驱动」三条原则一致：
+
+### 12.1 界面主题与 A2UI 工作区契约（本轮定稿）
+
+#### 12.1.1 术语与模式存储
+
+- `ui.mode` 是**一级界面主题**（界面布局模式），枚举值：`"preset_compact"`（预设紧凑，默认）与 `"a2ui_responsive"`（A2UI 响应式）。它与亮暗颜色主题（`light`/`dark`）、Lumon 外观皮肤（`ui-skin.json`）正交，也与**底层上下文折叠**（`config.compact` / `core::compact`）无关——禁止把界面模式写进 `config.compact` 节。
+- `ui.a2ui_style` 是**二级「A2UI 风格」**配置，内置 **14 个**可选值（snake_case 枚举）：`"iris"`（Iris 原生，默认）、`"basic"`（官方 Basic）、`"shadcn"`（ShadCN 极简 / Xpert 风）、`"lobehub"`（LobeHub 扩展产品风）、`"m3e"`（Material 3 Expressive）、`"copilotkit"`（CopilotKit 工作流风），以及 8 个 Voidable 主题 `"void_default"`、`"void_aurora"`、`"void_capsule"`、`"void_console"`、`"void_dune"`、`"void_iris"`、`"void_orbit"`、`"void_paper"`（Voidable 自带的 `iris` 主题用 `void_iris` 前缀命名，避免与一级皮肤 `iris` 撞名）。仅在 `ui.mode == "a2ui_responsive"` 时显示并生效；在 `preset_compact` 下保留记忆但不作用于预设紧凑界面。
+- `AppConfig` 增加 `pub ui: UiSection`（`#[serde(default)]`），`UiSection { pub mode: UiMode, pub a2ui_style: A2uiStyle }`；`UiMode` 用 `#[serde(rename_all = "snake_case")]`；`A2uiStyle` 对应变体 `Iris`/`Basic`/`Shadcn`/`Lobehub`/`M3e`（`M3e` 变体显式加 `#[serde(rename = "m3e")]` 防自动改名规则歧义）/`Copilotkit`/`VoidDefault`/`VoidAurora`/`VoidCapsule`/`VoidConsole`/`VoidDune`/`VoidIris`/`VoidOrbit`/`VoidPaper` 并加 `#[serde(rename_all = "snake_case")]`。`config.json` 的 `CONFIG_VERSION` 从 3 升到 4：启动迁移补 `ui.mode = "preset_compact"`、`ui.a2ui_style = "iris"` 并把 `ui_get`/`ui_update` 按预设默认补齐进 `policy.sets`（`upgrade_builtin_entries` 只补缺失键，不覆盖用户已显式改过的策略值），`version` 写为 4。
+- `ui.mode` 与 `ui.a2ui_style` 都存服务端 `config.json`（`0600`），**不存 `localStorage`**（桌面页面 origin 为 `http://127.0.0.1:<随机端口>`，端口变化会导致 localStorage 丢失）。两者只能分别由 `PUT /api/ui/mode` 与 `PUT /api/ui/style` 修改（仅人工界面调用，不进模型工具）。
+
+#### 12.1.2 回环 `/api` 路由（避开上游已占用的 `/api/workspace*`）
+
+上游 `context_api.rs` 已占用 `/api/workspace`（返回主会话身份、折叠配置与窗口列表）和 `/api/workspace/compact`。A2UI 主工作区接口**一律挂在 `/api/ui/*` 下**，绝不复用或改变 `/api/workspace` 的现有响应结构：
+
+| 方法 | 路径 | 请求与行为契约 |
+| --- | --- | --- |
+| PUT | `/api/ui/mode` | body `{"mode":"preset_compact"\|"a2ui_responsive"}`；非法值 400。在配置锁内更新 `AppConfig.ui.mode` 并调用 `state.save_config`（不在持锁时嵌套获取配置锁，防与 `settings_set` 读改写互相覆盖），写盘后立即生效并向工作区 SSE 广播 `{type:"mode", mode}`，返回 `{"mode":...}` |
+| PUT | `/api/ui/experimental` | body `{"experimental": true\|false}`；非布尔 400。更新 `AppConfig.ui.experimental` 落盘并广播 `{type:"ui_experimental", experimental}`，返回 `{"experimental":...}` |
+| PUT | `/api/ui/style` | 二级 A2UI 风格切换：body `{"style": <A2uiStyle 14 值之一>}`（`iris`/`basic`/`shadcn`/`lobehub`/`m3e`/`copilotkit`/`void_default`/`void_aurora`/`void_capsule`/`void_console`/`void_dune`/`void_iris`/`void_orbit`/`void_paper`）；非法值 400。更新 `AppConfig.ui.a2ui_style` 并经 `state.save_config` 落盘，向同一 SSE 通道广播 `{type:"ui_style", style}`，返回 `{"style":...}`；**只改皮肤配置，不改 `ui-workspace.json` 与布局 revision** |
+| GET | `/api/ui/workspace` | 返回 `{ "schema_version": 2, "surface_id": "main", "revision": number, "messages": [AgentToRendererMessage...] }`；`messages` 第一条为当前完整快照 `createSurface`（含 `surfaceId:"main"`、Iris `catalogId`、完整扁平 `components` 与当前 `dataModel`）。启动恢复时若磁盘存档 `schema_version < 2`（旧版仅含 `ConversationView`），自动迁移到新版默认简陋骨架（`SidebarView` + `MessageStreamView` + `ComposerView`，保留原 revision）并落盘 |
+| POST | `/api/ui/workspace/messages` | 人工界面操作写 `main`（顶栏浏览器开关、拖 `Split` 比例回写）：body `{"expected_revision":number,"messages":[...],"reason"?:string}`；`ui.mode != "a2ui_responsive"` 返回 409 `{"error":"ui_mode_inactive"}`，`expected_revision` 不符返回 409 `{"error":"revision_conflict","revision":...}`；与 `ui_update` 走同一个 `WorkspaceStore::commit` 校验与原子落盘，广播时 `source.kind = "user"` |
+| POST | `/api/ui/workspace/undo` | 人工撤销上一批已提交变更：宿主内存保留最近 50 份已提交工作区快照（栈空返回 409 `{"error":"nothing_to_undo"}`），把上一快照作为新消息提交，**`revision` 继续加 1 不回退**，写盘并广播 `source.kind = "undo"` |
+| POST | `/api/ui/workspace/reset` | 人工恢复默认 `main`（未装修简陋骨架：`Row(children=[sidebar, Column(children=[stream, composer])])`，含 `SidebarView`、`MessageStreamView` 与 `ComposerView`）：以新 `revision` 写快照、清空内存撤销栈并广播 `source.kind = "reset"`；不动会话、消息、上下文折叠或 `ui.mode` |
+| GET | `/api/ui/workspace/events` | 常驻 SSE（`Sse::new(...).keep_alive(KeepAlive::default())`，独立 `tokio::sync::broadcast` 通道容量 512）：连接即发 `hello` 事件携带 `{mode, a2ui_style, revision}`；后续推 `mode`、`ui_style`（`{type:"ui_style", style}`）与 `workspace` 事件（`{type:"workspace", base_revision, revision, messages, source, reason?}`） |
+
+- 以上路由挂在现有 `/api/*` 层下自动经过 `api_guard`（回环 Host、拒绝跨站 `Sec-Fetch-Site` 与非回环 `Origin`、写请求 JSON Content-Type）；不新增自定义 Tauri command，不修改 `capabilities/default.json`（当前已覆盖 `"main"` 与 `"win-*"`）。
+- `GET /api/state` 响应增加 `ui: {"mode":..., "a2ui_style":..., "workspace_revision":...}`，供前端首屏同步。
+
+#### 12.1.3 `ui_*` 工具与策略门控（恰好 2 个，计数测试锁定）
+
+- `tools.rs` `builtin_specs()` 新增 `ui_get`、`ui_update`（`group_of` 归 `"ui"`，前端 `lib/policy.ts` 的 `GROUP_LABELS`/`GROUP_ORDER` 加「界面」）；`agent_mcp.rs` `execute_tool` 分发 `name.starts_with("ui_")` 到 `ui_tools::call_ui(state, &scope, name, input).await`，审批、工具卡记录与 SSE 由现有 `run_scoped_call` 统一处理。
+- `ScopeRegistry::policy_value` 硬门控：
+  1. `!snap.is_local_conversation`（对端 `PeerSession`）→ 所有 `ui_*` 恒 `PolicyValue::Off`（即使对端 `tool_policy` 误配 `allow`）。
+  2. `tool == "ui_update"` 且当前 `AppConfig.ui.mode != A2uiResponsive` → 强制 `PolicyValue::Off`（预设紧凑下不出现在 `tools/list`、调用也拒绝）。
+  3. 注意 `std::sync::Mutex` 不可重入：读 `config.ui.mode` 在独立短作用域内克隆枚举后立即释放锁，再调用会内部锁 `self.config` 的 `policy_map_for`。
+- 预设默认：`ui_get` 在 strict/standard/relaxed/open 全 `allow`；`ui_update` 在 `strict` 为 `ask`，在 `standard`/`relaxed`/`open` 为 `allow`。
+- `settings_get` 返回增加只读 `"ui_mode"`；`settings_set` 参数 JSON Schema 改为 `{"type":"object","additionalProperties":false,"properties":{}}`（拒绝任何参数键，模型不能借它改 `ui.mode`）。
+
+**`ui_get`**：入参 `{"type":"object","additionalProperties":false,"properties":{"include_summary":{"type":"boolean"}}}`（默认 true）。返回 `{ok, mode, a2ui_style, revision, surface_id:"main", summary, last_error}`（`a2ui_style` 为当前二级风格只读字符串，供模型了解用户所选密度风格，但模型不可写它）；`summary` 只给从 `root` 可达节点的 `id`/`component`/`children`（或子引用）/静态短标题或文本摘要/绑定路径，**不返回整份 dataModel**；`last_error` 为最近一次提交/前端拒绝的 `{code, message(≤1000字)}` 或 `null`。
+
+**`ui_update`**：入参：
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["expected_revision", "messages"],
+  "properties": {
+    "expected_revision": { "type": "integer", "minimum": 0 },
+    "reason": { "type": "string", "maxLength": 200 },
+    "messages": { "type": "array", "minItems": 1, "maxItems": 100, "items": { "type": "object" } }
+  }
+}
+```
+
+- `messages[i]` 必须是 A2UI **v1.0** `agent_to_renderer` 信封（`version: "1.0"`），除 `version` 外恰好一个消息键，且只许 `createSurface`、`updateComponents`、`updateDataModel`、`deleteSurface` 四类（**禁 `callRendererFunction` / `agentFunctionResponse`**）。所有消息内层 `surfaceId` 必须等于 `"main"`，**禁对 `"main"` 发 `deleteSurface`**。
+- 返回给模型的文本与 `ToolPart.output` 只写紧凑摘要 `{"ok":true,"revision":<新>,"applied":<条数>}`（`agent_mcp.rs` 仿 `render_ui` 加短文本分支），不把整份组件树回显进模型上下文；审批卡展示 `input`（UI 折叠 JSON）。
+
+#### 12.1.4 `WorkspaceStore` 校验与原子持久化
+
+宿主 `HostState` 持有 `WorkspaceStore`（互斥锁串行提交，状态 `{ revision, messages }` 落 `<数据目录>/ui-workspace.json`，权限 `0600`、目录 `0700`、随机后缀临时文件 + `rename` 原子替换）：
+
+1. 校验 `expected_revision == store.revision`（不符报 `revision_conflict:`）。
+2. 用 Rust `jsonschema` crate（新增直接依赖，启动时编译一次缓存，Draft 2020-12）按导出的 v1.0 信封与目录合并 JSON Schema 逐条校验；组件类型在白名单、catalogId 缺省补齐后校验、props 满足 `.strict()` schema，`createSurface.theme` 与未知信封字段拒绝（对应前端 `STRICT_VALIDATION`）。
+3. 整批应用到候选重放序列与候选影子组件树（`updateComponents` 按组件 id upsert，`updateDataModel` 按 v1.0 JSON Pointer 规则写 `dataModel`，只校验整批最终态）：`root` 存在且 `id=="root"`；可达引用无环；可达组件 ≤ 1000、深度 ≤ 16；**可达树至少含一个 `MessageStreamView` 或 `ConversationView`，且至少含一个 `ComposerView`**；所有 `action` 仅为白名单 `event`（拒绝 `functionCall` 与非白名单事件名）；单批序列化 ≤ 128KB、单值 `dataModel` ≤ 256KB、压缩后存档 ≤ 1MB。失败整批不落盘、revision 不变，报带前缀的错误码（`catalog_validation_failed:` / `workspace_invariant_violation:` / `workspace_limit_exceeded:`）并记 `last_error`。
+4. 通过则落盘、内存 `revision + 1`、广播 SSE。增量序列超过 100 条或 512KB 时折叠成「一条内嵌完整 `components` 与 `dataModel` 的 `createSurface` 快照 + 后续增量」再存盘，保证文件有界。
+5. 前端 `mp_workspace`（`MessageProcessor` 配 `{version:"1.0", validationConfig: STRICT_VALIDATION}`）只通过 `rs_workspace = RendererState.of(mp_workspace)` 接收消息（禁止绕过 `rs_workspace` 调 `mp.processMessages`）。挂载时先开 SSE 缓存事件、再 `GET /api/ui/workspace` 重放快照、再补 `base_revision` 连续的缓存批次；跳号重新拉快照。若 `rs_workspace` 拒绝已落盘消息，前端重新拉快照并在顶部显示非阻塞错误条（带「恢复默认界面」按钮），绝不自动清空用户布局。
+6. `local_shell` / `local_fs_*` 的 Landlock 可写根不含 `ui-workspace.json`，模型不能用终端工具绕过校验直写该文件。
+
+#### 12.1.5 窗口绑定与前端渲染位置（适配多窗口模型）
+
+- **主窗口**（URL 无参数或 `window_role=main`，`App` 主分支）：`TopBar`（标题栏）与全局系统弹窗永久固定在外壳，不受 `ui.mode` 或画板修改影响；在 `preset_compact` 下渲染固定左侧栏、会话视图、底部输入框与可选 `browserOpen` 浏览器面板；在 `a2ui_responsive` 下标题栏以下整个区域只挂载 `A2uiWorkspace`（`<A2uiSurface>` 对应 `mp_workspace` 的 `"main"`），侧栏、消息流、输入框与浏览器全部由画板组件渲染。
+- **顶栏「界面更新中」胶囊**：`TopBar` 居中渲染 `role="status"`（`data-ui-updating-pill`）胶囊，左侧旋转 SVG、右侧文字「界面更新中」。纯函数 `computeUiUpdating`（`src/lib/a2ui/ui-update-status.ts`）在以下任一条件成立且处于 A2UI 模式时返回 true：最近一条含 `ui_update` 的 assistant 消息中工具参数尚在流式/待执行、`output-available` 的 `revision` 高于前端当前已对齐的 `workspaceRevision`、或该消息仍在流式收尾；已有画板时控制器正在重拉快照（`loading`）；或前端本地 `updating` 提交进行中。对齐完成后自动熄灭。
+- **实验性功能开关与设置「装修」入口**：`ui.experimental`（默认 `false`）存于 `AppConfig.ui`，通过 `PUT /api/ui/experimental`（body `{"experimental": bool}`）修改并广播 SSE `{type:"ui_experimental", experimental}`，`GET /api/state` 的 `ui.experimental` 同步返回；仅当该开关开启时，设置弹窗才渲染「界面主题」（预设紧凑 / A2UI 响应式、A2UI 风格）与「让 AI 装修界面」「撤销上次界面调整」「恢复默认界面」入口。标题栏（TopBar）**不加入装修/撤销/恢复按钮**，只保留居中「界面更新中」状态胶囊。`WorkspaceController.requestDecorations()` 通过 `windowContext.sendVisibleMessage(DECORATE_UI_PROMPT)` 发送带「【界面装修请求】」的用户可见消息，模型收到后自行用 `ui_get`/`ui_update` 装修画板。
+- **副会话窗口**（`window_role=conversation`，`ConversationWindow`）：**固定渲染其 URL 绑定的 `agent_ref` + `context_id` 的完整会话视图**（现有 `ConversationWindow`/`ContextSessionView` + 自己的输入框与内嵌浏览器），不随 `ui.mode` 替换布局、不被主窗口工作区改动覆盖。
+- **窗口级上下文 `WorkspaceWindowContext`**：`A2uiWorkspace` 由主窗口挂载时注入 `{ agentRef, contextId, sendVisibleMessage(text), switchConversation(conversationId), openBrowserInstance(instanceId) }`，全部绑定**本窗口当前显示的会话身份**：
+  - `MessageStreamView` / `ConversationView`（旧别名）渲染当前会话流，支持 `layout`（`bubble`/`compact`/`card`/`log`）、`showTools`、`showReasoning`、`compactTools`、`headerText`、`emptyText` 等展示参数；**待审批工具卡（`state==="approval-requested"` 或未决 `approval`）强制过滤豁免始终显示**。不接受 `conversation_id` 身份参数。
+  - `SidebarView` 渲染宿主 `AgentSidebar`（宽 160..=720，缺省 272px）；`ComposerView` 渲染宿主 `Composer` 输入框。顶栏侧栏开关与浏览器开关在 A2UI 模式下分别通过 `setSidebarViewVisible` / `setBrowserViewVisible`（`POST /api/ui/workspace/messages`）控制 `main` 树中的 `SidebarView` / `BrowserView`。
+  - `ContextSessionView` 的 `onBrowserAutoOpen` 回调在 A2UI 模式下改为向 `main` 提交固定模板插入 `BrowserView`（用户操作通道 `POST /api/ui/workspace/messages`），保持「模型调 `browser_open` 自动展开本窗口画面」的上游规则；顶栏浏览器开关在 A2UI 模式下同样通过插入/移除 `main` 树中的 `BrowserView` 控制。
+  - 按钮 `send_message` 调 `windowContext.sendVisibleMessage`（走该窗口输入框相同的直聊发送函数，如 `POST /api/contexts/{context_id}/chat`），**绝不使用全局 `active_id`**；目标会话正忙时按该会话既有忙碌规则非阻塞提示。
+
+#### 12.1.6 A2UI 依赖、自定义 catalog 与 Compact Chrome 1.0 映射
+
+- 依赖锁版本：`@a2ui/web_core@0.19.1`、`@a2ui/react@0.17.3`、`@a2ui/agent@0.4.1`、`zod@3.25.76`，分隔条组件 `react-resizable-panels@4`（v4 API `Group`/`Panel`/`Separator`）。只用协议 `"1.0"` 与 `STRICT_VALIDATION`，不引 AG-UI / CopilotKit / `json-render` / `@json-render/mcp` / Node sidecar。不调用 `A2uiGenerator` 的模型调用接口（推理归 `infer`）。
+- 目录 ID `https://iris.local/catalogs/iris-main/v1/catalog.json`，`themeSchema = z.object({}).strict()`，分 `irisPromptCatalog`（纯 schema 无 React/CSS，供 Node 导出 prompt 与 JSON Schema）和 `irisReactCatalog(style: A2uiStyle)`（**同一份超集 schema**，按 `A2uiStyle` 14 值返回带对应 React 实现的 `Catalog` 工厂）。
+- **视觉基准分两层**：固定外壳（标题栏、全局系统弹窗）永远遵循 `docs/design/compact-ui-spec.md`（Compact Chrome 1.0）；**A2UI 全画板内组件（含 SidebarView/MessageStreamView/ComposerView）**按所选皮肤自身的圆角/密度/字体/色板 token 渲染（外壳仍保持不变，模型仍不能传任何样式参数）。Compact Chrome 1.0 基准细节：按钮、输入框、卡片与徽标圆角 `4px`（`--control-radius`），消息气泡 ≤ `6px`；列表行与标签触发条 `0` 圆角平铺；间距 2/4/6/8/10/12/16px；标准按钮/输入 `26px`（`h-action`）；本地字体栈 `"Iris Noto Sans"` / `"Iris Noto Sans SC"` / `"Iris Noto Mono"`。
+- **超集组件白名单（14 套皮肤共享同一份组件 schema，保证任意切换不出现未知组件）**：在基础交互与宿主组件之上补齐各风格展示所需的通用数据/步骤组件：
+  - 基础与宿主组件：`Split`（自定义：`direction?: "horizontal"|"vertical"`、`children: ChildList`、`sizes?: number[] | {"@path": string}`，容器宽 <760px 时横向自动纵向堆叠；`sizes` 缺省读写 dataModel `/_host/splits/<组件id>`，用户拖动防抖 300ms 经 `/api/ui/workspace/messages` 持久化，组件卸载/切模式清理定时器）、`Row`/`Column`/`List`（Basic 同名 API schema）、`Tabs`（Basic `Tabs` schema，本地 `ui/tabs.tsx` Radix 实现）、`Card`（`child: ComponentId`、可选 `title?: DynamicString`）、`Text`（`text: DynamicString`、`variant?: "caption"|"body"|"title"`）、`Button`（Basic schema，本地 `ui/Button`）、`TextField`（Basic schema，`ui/Input`）、`CheckBox`（`ui/Checkbox`）、`Switch`（`value: DynamicBoolean`、可选 `label`、禁原生自定义不可控状态，用 shadcn CLI 补装的 `ui/switch.tsx` Radix Switch）、`ChoicePicker`（`ui/Select`，禁原生 select）、`Divider`（`ui/Separator`）、`ConversationView`（同 MessageStreamView）、`MessageStreamView`（可选 `layout`/`showTools`/`showReasoning`/`showTimestamps`/`compactTools`/`headerText`/`emptyText`/`weight`）、`SidebarView`（可选 `width`/`weight`）、`ComposerView`（可选 `placeholder`/`weight`）、`BrowserView`（可选 `instanceId`/`weight`，渲染本窗口 `BrowserPanel` canvas 与锁定状态机）。
+  - 展示扩展组件（全部纯本地渲染、无网络资源，14 套皮肤各有实现）：
+    - `StatGroup`（`children: ChildList`，横向或栅格指标组）与 `Stat`（`label: DynamicString`、`value: DynamicString`、`trend?: "up"|"down"|"flat"`、`deltaText?: DynamicString`）：承载 LobeHub / 仪表盘风指标卡。
+    - `Trend`（`kind?: "line"|"bar"`、`label?: DynamicString`、`points: number[]` 或 `{"@path": string}`、`maxPoints?: number`）：**本地内联 SVG 趋势折线/柱状小图**（纯 SVG `<polyline>`/`<rect>` + 网格基线，禁止渲染外部图片 URL）。自研最小评估：现成 `@lobehub/charts` 拉整套图表/地图生态且偏重量，`recharts` 对纯趋势微图引入过重；这里只做百行内的纯展示 SVG 坐标映射（坐标换算抽纯函数单测），符合 AGENTS.md「最小自研」并在提交信息注明评估。
+    - `StepList`（`items: Array<{ title: string; status?: "pending"|"running"|"done"|"error"; detail?: string }>`）：工作流步骤列表，承载 CopilotKit 风步骤卡与其他风格的任务进度展示。
+    - `DataTable`（`columns: Array<{ key: string; label: string }>`、`rows: Array<Record<string, string|number|boolean|null>>` 或 `{"@path": string}`，行数上限 200 由宿主截断）：本地语义 `<table>`，不引在线 DataGrid。
+    - `Badge`（`text: DynamicString`、`tone?: "neutral"|"primary"|"success"|"warning"|"error"`）：徽标/Chip（`iris` 下 4px 直角小圆角，M3E/capsule 等风格下自然渲染成胶囊形态）。
+  - 实现需要的 `ui/card.tsx`、`ui/tabs.tsx`、`ui/switch.tsx` 用 shadcn CLI 安装，不自造平行控件。
+- **不进目录（14 套皮肤一律不放，含 LobeHub 风也不放）**：`Modal`、`Image`、`Video`、`AudioPlayer`、`Slider`、**`MapView` 或任何地图瓦片组件**（LobeHub 默认拉 OpenFreeMap 在线瓦片，违反不变量 16 离线硬底线）、任何带外链媒体 URL 的组件；`openUrl` 函数；所有组件 `className`/`style`/`html`/`color`/`fontSize`/`fontFamily`/`borderRadius` 样式注入 props；`functionCall` action；agent 主动 `callRendererFunction`。函数只留本地纯计算白名单：`required`/`regex`/`length`/`numeric`/`email`/`formatString`/`formatNumber`/`and`/`or`/`not` 与系统 `@index`。
+- **动作白名单（`outboundListener`）**：仅处理 `action` 消息且 `event.name` 属于：`send_message`（文本取 `userMessage` 或 `context.text`，非空且 ≤4000 字，调 `windowContext.sendVisibleMessage`）、`switch_conversation`（`context.conversation_id` 存在则只切**主窗口当前查看会话**，不动副窗口）、`open_settings`（打开固定设置弹窗）、`open_tools`（打开工具与策略弹窗）。其他一律忽略并记脱敏日志。
+- **构建期导出（无需运行时 Node）**：`iris-app/scripts/export-a2ui-contract.mjs`（`npm run a2ui:export`）读取 `irisPromptCatalog`（超集 schema 唯一真源，与皮肤无关）导出并提交：
+  1. `crates/desktop/assets/a2ui-express-prompt.md`：`new A2uiRequestProcessor([irisPromptCatalog], A2UI_LAYOUT_EXAMPLES, new ExpressFormatFactory()).promptSnippet`（0.4.1 第一参数直接传 `Catalog[]`，不包 `CatalogConfig`）。`instructions` 内嵌规则：子列表用 `[...]`；改主工作区用 `ui_update` 工具提交 JSON `messages`（全量装修推荐 `createSurface` 整体替换 `main`，小改用 `updateComponents`）；正文内联卡片推荐 `surface("card_<唯一后缀>")`；可选位置参数跳过用 `_`；**禁止指定配色/字体/圆角/类名或修改标题栏，组件视觉完全由宿主二级风格决定**。
+  2. `crates/desktop/schemas/a2ui-catalog.schema.json`：官方 v1.0 `agent_to_renderer` 信封 schema 与 `irisPromptCatalog.validationSchema` 的合并校验文档。契约测试校验导出产物与 TS 超集目录不漂移。
+
+- **14 套二级 A2UI 风格皮肤实现契约（同内核、同一超集 schema、只换 React 皮肤实现）**：
+  - **统一协议内核，不混装第三方旧运行时**（这是把对比网页全部风格装进 Iris 的关键取舍）：全部 14 个皮肤都跑在同一个 `@a2ui/web_core@0.19.1` + 官方 `@a2ui/react@0.17.3` 上。**不**直接安装 `@xpert-ai/a2ui-react`（拖 Lit 0.8 链）、`@lobehub/a2ui`（锁 `web_core@0.16.1` 并带 maplibre 在线瓦片）、`@copilotkit/a2ui-renderer`（锁 `0.15.0` 内核与 `@copilotkit/shared`）或 `@voidable/a2ui`（Lit Light DOM、全局 `@layer` 与 Tailwind 4 冲突、内部原生 `<select>`）作为运行时——否则一个 WebView 里会同时存在 4 个不同版本的 A2UI 协议处理器和互相污染的样式。皮肤本质是官方 `createComponentImplementation(api, RenderFn)` 传入不同本地 React `RenderFn`：组件名、props Zod schema、catalog ID、提示词和 wire 消息 100% 相同，只有视觉映射不同。
+  - **复用评估（遵守不造轮子硬规则）**：复用官方 `createComponentImplementation` 渲染胶水 + 本地已装或 shadcn CLI 补装的 `ui/*`（Radix Button/Input/Select/Checkbox/Switch/Tabs/Separator/Card）+ 本地 MingCute 内联 SVG 图标 + 本地打包 `fonts.css` 字体。皮肤只是给这些现成原语传不同的固定 Tailwind 类/CSS 变量组合，不重造按钮、下拉、开关、表格或弹窗控件。
+  - **样式与色板隔离规则**：每套皮肤的实现类名或 CSS 变量全部收拢在皮肤根容器类 `.a2ui-skin-<id>`（且外层容器带 `data-a2ui-style="<id>"`）下定义；**禁止修改全局 `body`/`*` 样式、禁止向文档全局注入无作用域 `<style>` 或第三方全局 CSS**。`basic` 皮肤的 `--a2ui-*` 变量直接写在 `.a2ui-skin-basic` 作用域里，不调用会把样式注入全局的 `injectBasicCatalogStyles()`（若复用官方样式文本则改写为 `.a2ui-skin-basic` 前缀本地插入一次）。色板同时给亮色与暗色两套变量（随宿主 `light`/`dark` 切换；`void_console` 保持终端深底专属色板）。模型传 `theme` 一律被校验拒绝。
+  - **14 个皮肤 ID 与真实 token 对照表**（与对比网页 `docs/design/a2ui-style-comparison.html` 的 A–G 及 G 内 8 个主题一一对应）：
+
+| `A2uiStyle` 枚举值 | 设置显示名（对应网页项） | 皮肤视觉与映射要点（固定参数，模型不可覆盖） |
+| --- | --- | --- |
+| `iris` | Iris 原生（默认，A） | Compact Chrome 1.0：4px 圆角控件/卡片、0 圆角平铺行、禁 999px 胶囊、26px 控件高、本地 Noto 字体栈、颜色取宿主主题变量 |
+| `basic` | 官方 Basic（B） | 官方 Basic 组件结构与 `--a2ui-*` 默认参数（4px 圆角、正文 16px、官方蓝 `--a2ui-color-primary` 参考色板，亮暗两套），作用域内定义不污染外壳 |
+| `shadcn` | ShadCN 极简（C） | 对应 Xpert ShadCN 中性风：zinc 灰阶中性色（浅 `zinc-50/950`、深 `zinc-950/50` 对比黑白主按钮）、卡片 `8px` 圆角与细边框、控件 14px 字号、标准留白（非紧凑 4px） |
+| `lobehub` | LobeHub 扩展产品风（D） | 本地 CSS 点阵背景（`radial-gradient` 生成点阵，0 图片请求）+ 12px 独立圆角卡片与卡片轻阴影 + 胶囊按钮（999px）+ `StatGroup`/`Trend`/`DataTable` 默认采用卡片化丰富呈现；色板用 LobeHub 品牌蓝/紫调（适配亮暗），**不放 `MapView`** |
+| `m3e` | Material 3 Expressive（E） | 公开 M3E token：主色 `#6750a4`（暗色 `#d0bcff`）、Tonal secondary/surface 色块容器、全胶囊按钮与输入框、卡片 16–24px 大圆角、`Badge` 映射 M3 Chip、`Switch` 映射 M3 形态滑块、内嵌本地 SVG 图标；字体用本地 Noto 栈，**不请求 Google Fonts/Roboto** |
+| `copilotkit` | CopilotKit 工作流风（F） | 品牌蓝 `#007bff`、浅灰画布底（亮 `#f6f8fa` / 暗 `#0d1117` 类）、白底/深底工具工作流步骤卡与蓝色细描边、8px 圆角；`StepList` 作为默认重点展示组件，图标全部本地 SVG |
+| `void_default` | Voidable · 默认（G/void） | 中性 hue 250 / chroma 0 色板、4px 圆角、density 1.0、常规无衬线本地字体 |
+| `void_aurora` | Voidable · 青绿（G/aurora） | hue 162 / chroma 0.19 青绿色板、8px 圆角、density 1.0、纯 CSS 极光色边缘点缀（无图片） |
+| `void_capsule` | Voidable · 胶囊（G/capsule） | hue 270 / chroma 0 色板、999px 全胶囊圆角控件与按钮、density 1.05 |
+| `void_console` | Voidable · 终端（G/console） | hue 155 终端绿色板、0px 直角、density 0.8 紧凑密度、终端深色底（亮暗均保持终端深底辨识度），等宽字体栈（本地打包 `"Iris Noto Mono"` + 系统 monospace，中文回退 `"Iris Noto Sans SC"`） |
+| `void_dune` | Voidable · 琥珀（G/dune） | hue 40 / chroma 0.15 暖琥珀色板、10px 圆角、density 1.12 舒展留白 |
+| `void_iris` | Voidable · 紫（G/iris） | hue 288 / chroma 0.17 紫罗兰色板、6px 圆角、density 1.0（配置 key 带 `void_` 前缀防与 `iris` 冲突） |
+| `void_orbit` | Voidable · 锐利（G/orbit） | hue 250 / chroma 0 冷灰色板、2px 锐利小圆角、density 0.95 |
+| `void_paper` | Voidable · 纸张（G/paper） | hue 258 低饱和暖纸色板（米纸底深墨字，亮暗可切暗纸色）、2px 圆角、density 1.04；标题用本地/系统衬线回退栈（`Georgia, "Songti SC", "Noto Serif", serif`，缺字回退本地 Noto，**绝不联网拉衬线字体**） |
+
+  - 各 `void_*` 色板的 OKLCH 值以对比网页实测参数（`hue`/`chroma` 与 L 基准）生成为固定常量并附带 hex 兜底，或直接用 hex 常量写入 CSS 变量，避免不同 WebKitGTK 版本对 `oklch()` 支持差异。
+  - **前端切换风格流程（14 套之间任意切换均适用，零模型调用、不丢数据）**：宿主广播或本地 `PUT /api/ui/style` 成功后，前端先从当前 `mp_workspace` 的 `main` 读出最新 `dataModel` 全量快照（保留用户刚在 `TextField`/`Switch`/`ChoicePicker` 输入的本地值），用目标风格的 `irisReactCatalog(style)` 新建 `MessageProcessor` 与 `RendererState.of(...)`，重放宿主持久化工作区消息序列，再追加应用一条 `{"version":"1.0","updateDataModel":{"surfaceId":"main","path":"/","value":<最新 dataModel 快照>}}` 后替换 `mp_workspace`/`rs_workspace` 引用；同时把主工作区根容器 `data-a2ui-style` 属性改为目标风格并解除旧处理器订阅。由于 14 套皮肤共享同一超集组件 schema，扩展组件（`Stat`/`Trend`/`StepList`/`DataTable`/`Switch`/`Badge` 等）在任一套皮肤中都有实现，切换不会出现未知组件或属性不匹配。整个切换**组件树、组件 ID、布局 revision 和持久化文件都不变**，不调用 `ui_update` 工具。
+
+#### 12.1.7 内联 `<a2ui>` Express 与提示词临时注入（与上下文折叠兼容）
+
+- **临时提示词注入**：`core/src/protocol.rs` 新增 `META_SYSTEM_INSTRUCTIONS = "iris.system_instructions"`。
+  - 上游现在有两条发推理请求的代码路径，必须抽一个共享函数 `a2ui::prompt_metadata(state, is_local_target) -> Option<String>` 在两处同时挂接：旧会话路径 `turn.rs`（约 219 行构造 `metadata` 处）与新会话直聊路径 `context_api.rs::execute_context_call`（约 1090 行构造 `metadata` 处，给该函数显式传 `target_kind: Local | RemotePeer` 参数区分本地卡与远端对端卡）。仅当 `ui.mode == "a2ui_responsive"` 且目标为本机本地卡会话（非对端会话 scope）时返回 `include_str!("../assets/a2ui-express-prompt.md")`（≤64KB），写入 `metadata["iris.system_instructions"]`。远端会话、对端会话与 `preset_compact` 一律不写。
+  - `core::Inference` 新增 `with_ephemeral_system(String)` 字段与方法：在 `core/src/infer.rs` 的 `request(&self, ...)`（每次请求构造 `messages` 处：折叠开启走 `render_view(&self.context, config)`，否则克隆 `self.context`）里，把该临时 `RigMessage::system` 插入首条 system 消息之后返回给模型；**绝不写进 `self.context`**。这样它与 `with_compact` 投影完全兼容（每个 step 请求都带，折叠投影不会把它折掉），而 `with_step_hook` 保存的是 `self.context`，临时指令**永不落 `infer.db`**，下一轮未带即自动消失。
+  - `infer` 门控 `server.rs` 在入站 metadata 保留键删除列表中加入 `iris.system_instructions`（仅内部可信 `external_router` 允许保留透传）；`executor.rs` 读取并校验该键为非纯空白字符串且 UTF-8 ≤65,536 字节（否则 `INVALID_PARAMS`），调用 `Inference::with_ephemeral_system`；`delegate.rs` 构造子任务 metadata 时不携带它。
+- **前端内联编译**：仅 `a2ui_responsive` 下对每条流式 assistant 消息建立独立的 `MessageProcessor` + `RendererState` 与 `openStream({ afterRejectedBlock: "continue" })`，SSE `text` 增量喂入、`close()` 收尾；`TextPart` 走现有 Markdown（Streamdown），`A2uiPart` 渲染在该消息气泡下方的隔离 `<A2uiSurface>` 内，`ErrorPart` 显示可展开错误的小占位条且不中断后续正文/UI。快照回放用 `parseResponse(content, { state })` 重建。
+  - **隔离硬规则**：内联流的消息只进该消息自己的隔离 `MessageProcessor`，即使含 `surfaceId == "main"` 也只改消息内本地副本并在卡片底部标注「消息内卡片；改主工作区请用界面编辑工具」，绝不写 `mp_workspace`、绝不调 `/api/ui/*` 接口，彻底避免绕过 `ui_update` 的 `ask` 审批。
+  - `preset_compact` 下不挂载内联编译器；历史文本含 `<a2ui>...</a2ui>` 时用纯标签边界函数折叠成「A2UI 片段已收起（切到 A2UI 响应式查看）」占位，不裸露 DSL。
+
+#### 12.1.8 全组件离线可用硬契约与主窗口 CSP
+
+1. **零外网运行时依赖**：所有第三方包（A2UI、分隔条、shadcn/Radix、Streamdown、MingCute 图标数据）静态打包进 Vite 本地 bundle，禁止运行时从 CDN/`https://` 动态 `import` 或加载 `<script>`/`<link>`；禁止 Google Fonts 与任何远程 `@font-face`。
+2. **字体**：只使用 `src/fonts.css` 中已随包本地打包的 `assets/fonts/*.woff2`（SIL OFL 1.1，`OFL.txt` 同目录已附带）以及系统兜底栈；A2UI 自定义组件不得声明其他需要下载的字体名。第三方渲染器若默认带 `--font-family: "Roboto"` 等名称，我们的自定义 catalog 实现只写本地 `"Iris Noto Sans"` 栈，不引第三方全局样式覆盖。
+3. **图标**：只使用 `components/icons.tsx` 的本地内联 SVG（`icon-data.json` 本地打包），不使用在线 iconfont、SVG sprite URL 或图片 URL。
+4. **内容源限制**：目录已剔除 `Image`/`Video`/`AudioPlayer`/`openUrl`；Markdown 渲染禁用原始 HTML 并拦截外链图片（仅允许 `data:image/` 内嵌资源或同源本地资源，外链图片替换为文字链接文本且不自动发起请求）；图表如需展示用本地内联 SVG 组件实现（不引拉远程 tile/字体的地图库）。
+5. **主窗口 CSP 响应头（落在 axum，不在 Tauri 配置空写）**：当前 Tauri 窗口通过 `WebviewUrl::External(http://127.0.0.1:<port>)` 加载 axum `serve_static` 的页面，`tauri.conf.json` 的 `security.csp` 只作用于 Tauri 本地资产协议，不会自动加到回环 HTTP 响应上。已落地在 `host.rs::serve_static` 对全部静态响应加 `Content-Security-Policy`：
+   `default-src 'self'; script-src 'self' 'sha256-<桥接脚本哈希>'; worker-src 'self' blob:; connect-src 'self' ws://127.0.0.1:* ws://localhost:* wss://127.0.0.1:* wss://localhost:*; img-src 'self' data: blob:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; frame-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'`
+   - `srcdoc` iframe 会继承父页 CSP，因此不能用 `script-src 'unsafe-inline'`。官方固定桥接脚本 `BRIDGE_SCRIPT` 的精确 SHA-256 哈希由 `npm run a2ui:export` 导出到 `crates/desktop/assets/card-bridge-script-hash.txt`，`host.rs` 以 `include_str!` 读入并只放行这一个哈希；模型自写在 iframe 里的其他内联脚本仍被父页 CSP 拦截（测试页实测 `window.__evilScriptExecuted` 未被置位、而桥接脚本正常执行）。
+   - 模型推理请求由 Rust 后端发起，不经过页面 `fetch`；浏览器画面 WebSocket 为本机回环可在 `connect-src` 放行。
+   - `style-src` 中的 `'unsafe-inline'` 仅为兼容分隔条与 Radix 的内联尺寸样式；严禁给 `script-src` 开 `unsafe-inline`、`unsafe-eval` 或 `data:`/`blob:`。
+6. **离线验收测试**：在拒绝一切非回环外连的网络环境/测试代理下启动桌面应用，分别切换 `preset_compact` 与 `a2ui_responsive`，并在 `a2ui_responsive` 下**遍历全部 14 个 `ui.a2ui_style` 值**逐一渲染同一棵含扩展组件的工作区树，断言：WebView 发出的非 `127.0.0.1`/`localhost`/`data:`/`blob:` 请求数为 0（无 LobeHub 在线瓦片请求、无 Google Fonts/Roboto 请求、无外部图片或 iconfont 请求）、所有字体请求均为打包 `.woff2`、每个皮肤下组件均正常渲染无未知组件报错、且各皮肤的圆角/胶囊样式只作用于 `.a2ui-skin-<id>` 内部不外溢到固定外壳。
+
+#### 12.1.9 设置弹窗与 `render_ui` 对齐改动
+
+- 设置弹窗继续扩展 `components/model-dialog.tsx`（不另建平行弹窗）：模型未配置的强制弹窗只渲染原 provider 表单；已配置时在现有「模型配置」「上下文折叠」表单之外新增紧凑「界面主题」区块（`border-t border-border/50 pt-3`，无额外套盒），用 4px 圆角按钮或 `role="radiogroup"` 二段分段按钮展示「预设紧凑」「A2UI 响应式」，遵循 Compact Chrome 1.0 高度与间距。**仅当一级选「A2UI 响应式」时**，其下方再显示二级「A2UI 风格」选择器：复用现成的 `components/ui/select.tsx`（Radix `Select`，禁原生 `<select>`，遵守 Compact Chrome 1.0 高度与边框刻度），下拉分两组用 `SelectGroup` + `SelectLabel` 列出全部 14 项——第一组「A2UI 与套件风格」6 项，第二组「Voidable 主题系列」8 项，每项左侧可带一个纯 CSS 圆角色点提示该风格主色，标签用 12.1.6 对照表中的中文显示名；切到预设紧凑时隐藏该二级控件（保留已选值）。下方在 A2UI 模式下提供「撤销上次界面调整」「恢复默认界面」（行内非阻塞确认）按钮。一级切换调 `PUT /api/ui/mode`，二级切换调 `PUT /api/ui/style`（切换后立即本地换肤，无需重新加载页面或调用模型），失败显示 `FieldError` 并保持原值。
+- `render_ui` 沙箱卡前后端 `html` 上限统一 200KB（UTF-8 字节）；主题监听同时观察 `<html>` 的 `class` 与 `data-*` 属性（解决仅换 Lumon 配色时 iframe 不刷新）；白名单 `postMessage` 增加第三种 `{type:"iris:ui-switch-agent", agent_ref}`（桥接 `window.irisCard.switchAgent`），宿主校验目标本地卡存在后切/建会话；`send_message` 回传目标改为卡片所在窗口当前显示的会话而非全局激活会话。
+
+#### 12.1.10 紧凑界面浏览器面板三处修正与集成期样式隔离（本轮已实现代码，非待办）
+
+以下改动已在本轮直接落地到代码（同时写入 `docs/prd/browser.md` 与 `docs/design/contracts/browser.md`）：
+
+1. **锁定态禁切标签、禁碰地址栏**：
+   - 前端 `iris-app/src/components/browser-panel.tsx`：标签切换、新建标签、关闭标签按钮在 `inputState !== "unlocked"` 时 `disabled`，对应 handler 首行用 `inputStateRef` 再查一次锁态；地址栏 `InputGroupInput` 与「前往」按钮在锁定态 `disabled`，`onChange`/`onFocus`/`onKeyDown(Enter)`/`handleNavigate` 均检查锁态；切到锁定态的 `useEffect` 清 `addressFocusedRef` 并把 `address` 回显为当前标签 URL（丢弃未提交半截输入）。纯判断抽在 `src/lib/browser-panel-guards.ts` 的 `canUseBrowserChrome`。
+   - 后端 `crates/desktop/src/browser/http.rs`：界面 HTTP 接口 `create_tab`、`activate_tab`、`close_tab`、`navigate` 在 `!instance.unlocked()` 时返回 **409** JSON `{"error":"当前窗口已锁定，请先点击画面解锁后再..."}`。模型 MCP（`browser/mcp.rs`）直接调 `manager.activate_tab`/`create_tab`/`goto`/`close_tab`，不经过这些 handler，因此**模型在锁定态照常工作**。
+2. **填满窗口使用真实分辨率**：
+   - 后端 `manager.rs`：`desired_viewport` 改为存 `ViewportSpec { width, height, scale_factor }`（`normalize_viewport` 尺寸限 40–8192、DPR 限 0.5–4.0 三位小数）；`resize_viewport` 接收 `scale_factor` 并在 `Emulation.setDeviceMetricsOverride` 传真实 `deviceScaleFactor`（替换原先两处写死的 `deviceScaleFactor: 1`）；`Page.startScreencast` 去掉固定 `maxWidth: 2560` 上限，让推流帧按真实物理像素输出。`http.rs` 的 `ViewportBody` 增加可选 `device_scale_factor`（缺省 1.0 向后兼容）。
+   - 前端：`computeBrowserViewport`（`browser-panel-guards.ts`）按舞台实测 CSS 尺寸与 `window.devicePixelRatio` 计算视口与物理像素；`browserSetViewport` 传 `device_scale_factor`；视口同步失败改为**最多 4 次递增退避重试**（修复首次失败后因面板不再触发 ResizeObserver 而永久卡在 1280×800 启动小视口的问题），并监听窗口 `resize` 以响应跨屏 DPR 变化。`lastSentViewportRef` 同时比对 DPR，DPR 变化时重发。组件卸载时取消重试定时器。
+3. **移除浏览器「前置 / 置前」按钮**：删除 `browser-panel.tsx` 工具栏中 `aria-label="弹出窗口"`、提示「将原生浏览器窗口置前」的按钮及 `handleFocus` 函数、未再使用的 `ExternalLinkIcon` 与 `browserFocus` 前端导入。后端 `/api/browser/instances/{id}/focus` 接口、前端 `api.ts` 中的 `browserFocus` 导出和模型工具 `browser_focus` 均保留不动（原生证书/PIN 弹窗仍由 `browser_handoff` 等交接流程自动浮出）。
+
+**本轮验证结果**：`npm test`（43 项含新增 4 项视口/锁态测试）通过；`npm run build` 通过；`cargo test -p iris-app --lib browser:: --locked`（7 项含新增 3 项 409/DPR 参数测试）通过；`cargo clippy -p iris-app --lib --locked -- -D warnings` 通过；修改的两个 Rust 文件单独 `rustfmt --check` 通过（工作区 `cargo fmt --check` 仅报上游原有的 `context_api.rs` 与 `state.rs` 两处未格式化差异，未顺手改无关文件）。真实窗口里启动 Chromium 切标签与高分屏填满窗口的端到端手测未在本轮执行。
+
+### 12.2 其余待补接口（实施前按新 PRD 对齐）
 
 1. **侧边栏与主工作台**：
    - 主工作台入口、任务段、子代理、已打开窗口、历史与远程会话分组的查询接口（数据直接派生自底层会话、委派记录与折叠块，宿主不另建子会话账本）。
