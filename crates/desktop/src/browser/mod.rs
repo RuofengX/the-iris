@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use axum::Router;
 
-pub use manager::BrowserManager;
+pub use manager::{BrowserLaunchSettings, BrowserManager};
 
 /// 18 个 `browser_*` 工具的规范顺序（与 PRD 5 节工具表一致）。
 pub const BROWSER_TOOL_NAMES: [&str; 18] = [
@@ -59,6 +59,8 @@ pub struct BrowserOptions {
     pub data_dir: PathBuf,
     /// 指定的 Chromium/Chrome 可执行文件绝对路径。
     pub executable: Option<String>,
+    /// 等待 DevTools 端口就绪的默认超时秒数（设置里可改并即时生效）。
+    pub startup_timeout_secs: u64,
     /// `browser_open` 未显式传 `headless` 时的默认值。
     pub default_headless: bool,
     /// 要用 `modutil` 注册进实例 NSS DB 的 PKCS#11 模块路径。
@@ -71,11 +73,21 @@ impl BrowserOptions {
         Self {
             data_dir: data_dir.into(),
             executable: None,
+            startup_timeout_secs: 60,
             default_headless: false,
             pkcs11_modules: Vec::new(),
         }
     }
 }
+
+/// 持久化浏览器可执行文件路径与启动超时（写 `config.json`）。
+pub type LaunchConfigPersist = dyn Fn(&str, u64) -> Result<(), String> + Send + Sync;
+
+/// 打开原生文件选择框挑浏览器可执行文件；返回 None 表示用户取消或不可用。
+pub type FilePickerHook = dyn Fn() -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Option<String>> + Send>,
+    > + Send
+    + Sync;
 
 /// 一个会话作用域在宿主眼里的样子（由 [`BrowserScopeResolver`] 提供）。
 ///

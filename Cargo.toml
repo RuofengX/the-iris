@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/core", "crates/irish", "crates/khala", "crates/infer", "crates/skill", "crates/boxes", "crates/desktop", "crates/e2e"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 # rig 0.47 的下限。系统 rustc 是 1.96，所以要进 nix devShell。
 rust-version = "1.97.1"
@@ -67,6 +67,13 @@ rustix = { version = "1", features = ["fs"] }
 libc = "0.2"
 # 按主体分发 A2A 请求时，把官方 jsonrpc 路由当 tower Service 调用。
 tower = { version = "0.5", default-features = false, features = ["util"] }
+# Windows Job Object 杀进程树用系统 API，不拉起 taskkill 子进程。
+windows-sys = { version = "0.61", default-features = false, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
 base64 = "0.23"
 # 主机浏览器 CDP 客户端（默认特性只含 bytes，不含下载器 fetcher）。
 chromiumoxide = { version = "0.9.1", default-features = false }

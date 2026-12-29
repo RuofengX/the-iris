@@ -40,6 +40,7 @@ async fn host_boots_and_serves_real_routes_and_browser() {
                     peer_listen: Some(format!("127.0.0.1:{peer_port}")),
                     allow_mdns: false,
                     window_manager: None,
+                    browser_file_picker: None,
                 },
                 move |ready| {
                     let _ = ready_tx.send(ready);

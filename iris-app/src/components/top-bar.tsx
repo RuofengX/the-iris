@@ -185,7 +185,7 @@ export function TopBar({
           >
             <Grid2X2Icon />
           </IconAction>
-          <IconAction label="模型配置" onClick={onOpenSettings}>
+          <IconAction label="设置" onClick={onOpenSettings}>
             <SlidersHorizontalIcon />
           </IconAction>
           <DropdownMenu>

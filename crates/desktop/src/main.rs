@@ -17,6 +17,7 @@ use base64::Engine as _;
 use tauri::{
     AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
+use tauri_plugin_dialog::DialogExt;
 
 use iris_app::host::{HostOptions, RunningHost};
 use iris_app::windows::{
@@ -562,6 +563,27 @@ async fn show_main_failure(app: &AppHandle, log_path: &Path, error: &str) {
     }
 }
 
+/// 构造原生浏览器可执行文件选择器（复用 Tauri 官方 dialog 插件，异步 oneshot 等待用户选择，不占线程）。
+fn make_file_picker(
+    app_slot: Arc<std::sync::OnceLock<AppHandle>>,
+) -> Arc<iris_app::browser::FilePickerHook> {
+    Arc::new(move || {
+        let app = app_slot.get().cloned();
+        Box::pin(async move {
+            let app = app?;
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            app.dialog()
+                .file()
+                .add_filter("可执行文件", &["exe"])
+                .pick_file(move |picked| {
+                    let _ = tx.send(picked);
+                });
+            let picked = rx.await.ok().flatten()?;
+            picked.into_path().ok().map(|p| p.to_string_lossy().into_owned())
+        })
+    })
+}
+
 fn main() {
     prefer_x11_backend();
     setup_linux_ime();
@@ -598,6 +620,9 @@ fn main() {
     let manager_slot = Arc::clone(&window_manager_slot);
     let host_log_path = log_path.clone();
     let host_data_dir = data_dir.clone();
+    let picker_app_slot: Arc<std::sync::OnceLock<AppHandle>> = Arc::new(std::sync::OnceLock::new());
+    let picker_slot_for_host = Arc::clone(&picker_app_slot);
+    let picker_slot_for_setup = Arc::clone(&picker_app_slot);
     let host = runtime.spawn(async move {
         append_startup_log(&host_log_path, "宿主后台任务开始调用 host::run");
         let ready_log_path = host_log_path.clone();
@@ -610,6 +635,7 @@ fn main() {
                 peer_listen: None,
                 allow_mdns: true,
                 window_manager: Some(manager_slot),
+                browser_file_picker: Some(make_file_picker(picker_slot_for_host)),
             },
             move |ready: RunningHost| {
                 append_startup_log(
@@ -644,7 +670,9 @@ fn main() {
     let setup_log_path = log_path.clone();
     let supervisor_shutdown = shutdown.clone();
     let app = match tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
+            let _ = picker_slot_for_setup.set(app.handle().clone());
             // 先注入窗口管理器：base_url 共享槽在 on_ready 时已写入，副窗口调用时读取最新值。
             let setup_main_nav_slot = Arc::clone(&setup_base_url_slot);
             let manager: Arc<dyn WindowManager> = Arc::new(TauriWindowManager::new(

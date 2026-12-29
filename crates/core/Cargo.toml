@@ -49,6 +49,9 @@ store-dir = ["dep:rig-memory"]
 # Windows 客户端只复用 core 的 A2A/MCP/会话能力，不包含这些 Unix 模块。
 rustix = { workspace = true, features = ["process"] }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
 [dev-dependencies]
 rig-core = { workspace = true, features = ["test-utils"] }
 a2a-server-lf.workspace = true

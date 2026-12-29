@@ -76,7 +76,6 @@ const MOUSE_BUTTONS: Record<number, "left" | "right" | "middle"> = {
 
 export function BrowserPanel({ conversationId, ownerKey, preferredInstanceId, onToast, onClose }: BrowserPanelProps) {
   const bindingKey = `iris-browser-instance:${ownerKey || conversationId || "main"}`
-  const autoCreatingRef = useRef(false)
   const [instances, setInstances] = useState<BrowserInstance[]>([])
   const [instanceId, setInstanceId] = useState<string | null>(null)
   const [instance, setInstance] = useState<BrowserInstance | null>(null)
@@ -126,8 +125,9 @@ export function BrowserPanel({ conversationId, ownerKey, preferredInstanceId, on
     }
   }, [preferredInstanceId, rememberInstance])
 
-  // ---- 实例列表（1.5 秒轮询）--------------------------------------------------
-  // 每个会话窗口只选自己绑定的浏览器实例；尚未绑定时自动为本窗口新建专属实例（不与其他窗口抢第一个）。
+  // ---- 实例列表（1.5 秒只读同步，绝不自动拉起浏览器进程）----------------------------------
+  // 有守护进程/安全审计的环境不允许后台自动新建浏览器子进程：这里只找回已存在的实例并绑定，
+  // 没有实例时保持空状态，由用户手动点「启动浏览器」（或模型显式调 browser_open）。
   const loadInstances = useCallback(async () => {
     const list = await getBrowserInstances()
     setInstances(list)
@@ -141,7 +141,7 @@ export function BrowserPanel({ conversationId, ownerKey, preferredInstanceId, on
       rememberInstance(remembered)
       return
     }
-    // 优先复用未被其它窗口绑定的现有实例，避免每次重开都多建闲置空白实例。
+    // 优先复用未被其它窗口绑定的现有实例，避免每个窗口各拉一套浏览器。
     const claimed = new Set<string>()
     try {
       for (let i = 0; i < window.localStorage.length; i++) {
@@ -155,28 +155,8 @@ export function BrowserPanel({ conversationId, ownerKey, preferredInstanceId, on
     const unclaimed = list.filter((i) => !claimed.has(i.instance_id))
     if (unclaimed.length > 0) {
       rememberInstance(unclaimed[0].instance_id)
-      return
     }
-    if (autoCreatingRef.current) return
-    autoCreatingRef.current = true
-    try {
-      const created = await openBrowser({
-        ...(conversationId ? { conversation_id: conversationId } : {}),
-        url: "about:blank",
-      })
-      if (created?.instance_id) {
-        rememberInstance(created.instance_id)
-        setInstances((cur) => [created!, ...cur.filter((i) => i.instance_id !== created.instance_id)])
-      } else {
-        // 兜底：只在没有任何其它实例可用时退回第一个
-        setInstanceId((cur) => cur ?? list[0]?.instance_id ?? null)
-      }
-    } catch {
-      setInstanceId((cur) => cur ?? list[0]?.instance_id ?? null)
-    } finally {
-      autoCreatingRef.current = false
-    }
-  }, [bindingKey, conversationId, rememberInstance])
+  }, [bindingKey, rememberInstance])
 
   useEffect(() => {
     void loadInstances()
@@ -655,13 +635,13 @@ export function BrowserPanel({ conversationId, ownerKey, preferredInstanceId, on
       })
       await loadInstances()
       if (created?.instance_id) {
-        setInstanceId(created.instance_id)
+        rememberInstance(created.instance_id)
         await loadInstance(created.instance_id)
       } else {
         onToast("已新建浏览器")
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "新建浏览器失败。")
+      setError(err instanceof Error ? err.message : "启动浏览器失败。")
     } finally {
       setBusy(null)
     }
@@ -1036,7 +1016,10 @@ export function BrowserPanel({ conversationId, ownerKey, preferredInstanceId, on
           <div className="flex flex-col items-center">
             <MonitorIcon className="size-[22px] text-muted-foreground/60" strokeWidth={1.5} />
             <p className="mt-2.5 text-xs leading-4 text-muted-foreground">
-              {error ? "浏览器暂不可用" : "尚未打开浏览器"}
+              {error ? "浏览器启动失败" : "尚未启动浏览器"}
+            </p>
+            <p className="mt-1.5 max-w-xs text-caption leading-4 text-muted-foreground">
+              浏览器只在你手动点击时启动，不会后台自动拉起或反复重试。若未安装 Chrome，请在「设置」里填写浏览器可执行文件路径。
             </p>
             {error && (
               <p className="mt-1.5 max-w-xs text-caption leading-4 text-destructive">{error}</p>
@@ -1050,7 +1033,7 @@ export function BrowserPanel({ conversationId, ownerKey, preferredInstanceId, on
               variant="default"
             >
               <PlusIcon className="size-3" strokeWidth={1.6} />
-              新建浏览器
+              {busy === "open" ? "启动中…" : "启动浏览器"}
             </Button>
           </div>
         </div>

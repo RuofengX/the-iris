@@ -7,7 +7,7 @@ the-iris 项目的 Rust 工作区：以上下文为中心的 agent 基础件，�
 
 `.github/workflows/desktop-build.yml` 只在 Linux 与 Windows 的 GitHub runner 上原生构建安装包（CI 忽略 macOS）：
 
-- **触发**：手动在 Actions → `desktop-build` → Run workflow，或推送 `v*` / `0.*` 标签（如 `git tag 0.2.0 && git push origin 0.2.0`）。
+- **触发**：手动在 Actions → `desktop-build` → Run workflow，或推送 `v*` / `0.*` 标签（如 `git tag 0.2.1 && git push origin 0.2.1`）。
 - **平台要求与产物**：Linux（`AppImage`）与 Windows（NSIS `.exe` + MSI `.msi`）均为必过项，任一失败则不发 Release（Linux 额外跑宿主核心单测）。产物同时上传到 Actions 运行页的 Artifacts（保留 30 天）和对应标签的 GitHub Release；若 Release 已存在会先清理旧安装包附件再上传新版本文件。
 - **跨平台本地通信**：Windows 下宿主内部 A2A 与 khala 节点 MCP 走回环 TCP（`127.0.0.1`）替代 Unix 套接字；khala 节点端点用每尝试随机 Bearer token 隔离，POSIX 文件权限设置只在 Unix 下生效。
 

@@ -75,6 +75,7 @@ impl TestEnv {
             executable: std::env::var("IRIS_APP__BROWSER_BIN").ok(),
             default_headless: true,
             pkcs11_modules: Vec::new(),
+            startup_timeout_secs: 60,
         };
         let manager = Arc::new(BrowserManager::new(options, resolver, None));
         let manager_router = manager.router();

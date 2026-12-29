@@ -32,6 +32,8 @@ pub struct HostOptions {
     /// 会话窗口管理器槽：桌面壳先建槽交给宿主，`setup` 里拿到 `AppHandle` 后再
     /// 填入实现（无头模式为 `None`，窗口类接口返回 501）。
     pub window_manager: Option<crate::windows::WindowManagerSlot>,
+    /// 可选的原生浏览器可执行文件选择器（桌面壳注入 Tauri dialog 插件；无头模式为 None）。
+    pub browser_file_picker: Option<std::sync::Arc<crate::browser::FilePickerHook>>,
 }
 
 impl std::fmt::Debug for HostOptions {
@@ -43,6 +45,7 @@ impl std::fmt::Debug for HostOptions {
             .field("peer_listen", &self.peer_listen)
             .field("allow_mdns", &self.allow_mdns)
             .field("window_manager", &self.window_manager.is_some())
+            .field("browser_file_picker", &self.browser_file_picker.is_some())
             .finish()
     }
 }
@@ -406,6 +409,7 @@ where
     };
     browser_options.default_headless = browser_cfg.default_headless;
     browser_options.pkcs11_modules = browser_cfg.pkcs11_modules.clone();
+    browser_options.startup_timeout_secs = browser_cfg.startup_timeout_secs;
     let browser_bridge = std::sync::Arc::new(crate::browser_bridge::BrowserBridge::new(
         std::sync::Arc::clone(&state),
     ));
@@ -415,6 +419,21 @@ where
         Some(browser_bridge),
     ));
     browser_manager.set_save_space(save_space.clone());
+    {
+        let weak_state = std::sync::Arc::downgrade(&state);
+        browser_manager.set_config_persist(std::sync::Arc::new(move |exe, timeout| {
+            let state = weak_state
+                .upgrade()
+                .ok_or_else(|| "宿主已关闭，无法保存浏览器配置".to_string())?;
+            let mut cfg = state.config_snapshot();
+            cfg.browser.executable = exe.to_string();
+            cfg.browser.startup_timeout_secs = timeout;
+            state.save_config(cfg)
+        }));
+        if let Some(picker) = &options.browser_file_picker {
+            browser_manager.set_file_picker(std::sync::Arc::clone(picker));
+        }
+    }
     browser_manager.set_tool_reporter({
         let state = std::sync::Arc::clone(&state);
         std::sync::Arc::new(move |report: crate::browser::ToolReport<'_>| {

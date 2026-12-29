@@ -143,6 +143,13 @@ export type BrowserTab = {
 }
 
 /** 内嵌浏览器实例（GET /api/browser/instances 与单实例详情）。 */
+export type BrowserSettings = {
+  /** 手动配置的浏览器可执行文件路径（空字符串为自动探测）。 */
+  executable: string
+  startup_timeout_secs: number
+  effective_executable: string | null
+}
+
 export type BrowserInstance = {
   instance_id: string
   conversation_id?: string

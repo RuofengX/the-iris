@@ -61,17 +61,31 @@ impl Default for PeerSection {
 }
 
 /// 浏览器配置节。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BrowserSection {
-    /// Chromium 可执行文件绝对路径（空表示自动解析）。
+    /// Chromium 兼容浏览器可执行文件绝对路径（空表示自动解析 Chrome/Chromium）。
     pub executable: String,
+    /// 等待浏览器 DevTools 端口就绪的超时秒数（安全审计注入环境可调大）。
+    pub startup_timeout_secs: u64,
     /// 新实例是否默认无头。
     pub default_headless: bool,
     /// 允许加载的 PKCS#11 模块路径。
     pub pkcs11_modules: Vec<String>,
     /// 允许使用摄像头的来源（origin 列表）。
     pub camera_allowed_origins: Vec<String>,
+}
+
+impl Default for BrowserSection {
+    fn default() -> Self {
+        Self {
+            executable: String::new(),
+            startup_timeout_secs: 60,
+            default_headless: false,
+            pkcs11_modules: Vec::new(),
+            camera_allowed_origins: Vec::new(),
+        }
+    }
 }
 
 impl Default for AppConfig {

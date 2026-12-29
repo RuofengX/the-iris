@@ -14,6 +14,8 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = ["image-png", "webview-data-url"] }
+# 设置里选择浏览器可执行文件的原生系统对话框（Linux 走 XDG portal，不引 GTK3）。
+tauri-plugin-dialog = { version = "2", default-features = false, features = ["xdg-portal"] }
 core = { path = "../core" }
 infer = { path = "../infer" }
 khala = { path = "../khala" }

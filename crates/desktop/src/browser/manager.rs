@@ -21,6 +21,19 @@ use super::cdp;
 use super::secrets::SecretStore;
 use super::{BrowserApprover, BrowserOptions, BrowserScopeResolver, ToolReporter};
 
+pub use super::{FilePickerHook, LaunchConfigPersist};
+
+/// 界面/接口看到的浏览器启动设置。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrowserLaunchSettings {
+    /// 手动配置的浏览器绝对路径（空字符串表示自动探测 Chrome/Chromium）。
+    pub executable: String,
+    /// 启动等待超时秒数。
+    pub startup_timeout_secs: u64,
+    /// 当前生效的可执行文件绝对路径（探测不到时为 null）。
+    pub effective_executable: Option<String>,
+}
+
 /// 画面输入锁状态（只存宿主内存，只能由界面 API 切换）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -187,6 +200,10 @@ pub struct ManagerInner {
     tickets: Mutex<HashMap<String, Ticket>>,
     shutdown: AtomicBool,
     next_ticket: AtomicUsize,
+    executable_setting: tokio::sync::RwLock<String>,
+    startup_timeout: tokio::sync::RwLock<Duration>,
+    config_persist: Mutex<Option<Arc<LaunchConfigPersist>>>,
+    file_picker: Mutex<Option<Arc<FilePickerHook>>>,
 }
 
 /// 一个元素引用映射：宿主保存 `ref` 到 CSS 选择器与元素信息，供 click/type 使用。
@@ -205,6 +222,8 @@ struct CdpHandle {
     browser: Option<Browser>,
     handler_task: Option<tokio::task::JoinHandle<()>>,
     pid: Option<u32>,
+    child: Option<tokio::process::Child>,
+    job: Option<core::process::TreeJob>,
 }
 
 /// screencast 订阅状态。
@@ -382,6 +401,8 @@ impl BrowserManager {
         approver: Option<Arc<dyn BrowserApprover>>,
     ) -> Self {
         let secrets = Arc::new(SecretStore::open(&options.data_dir));
+        let executable_setting = options.executable.clone().unwrap_or_default();
+        let startup_timeout = Duration::from_secs(options.startup_timeout_secs.clamp(5, 300));
         Self {
             inner: Arc::new(ManagerInner {
                 options,
@@ -395,8 +416,89 @@ impl BrowserManager {
                 tickets: Mutex::new(HashMap::new()),
                 shutdown: AtomicBool::new(false),
                 next_ticket: AtomicUsize::new(1),
+                executable_setting: tokio::sync::RwLock::new(executable_setting),
+                startup_timeout: tokio::sync::RwLock::new(startup_timeout),
+                config_persist: Mutex::new(None),
+                file_picker: Mutex::new(None),
             }),
         }
+    }
+
+    /// 注入配置落盘回调（由宿主接 `HostState::save_config`）。
+    pub fn set_config_persist(&self, cb: Arc<LaunchConfigPersist>) {
+        *self.config_persist.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb);
+    }
+
+    /// 注入原生文件选择回调（桌面壳用 Tauri 官方 dialog 插件注入；无头模式不注入）。
+    pub fn set_file_picker(&self, picker: Arc<FilePickerHook>) {
+        *self.file_picker.lock().unwrap_or_else(|e| e.into_inner()) = Some(picker);
+    }
+
+    /// 读当前浏览器启动设置（含当前探测到的可执行文件路径）。
+    pub async fn launch_settings(&self) -> BrowserLaunchSettings {
+        let executable = self.executable_setting.read().await.clone();
+        let startup_timeout_secs = self.startup_timeout.read().await.as_secs();
+        let resolved = cdp::resolve_executable(if executable.trim().is_empty() {
+            None
+        } else {
+            Some(executable.as_str())
+        })
+        .ok()
+        .map(|p| p.display().to_string());
+        BrowserLaunchSettings {
+            executable,
+            startup_timeout_secs,
+            effective_executable: resolved,
+        }
+    }
+
+    /// 保存浏览器启动设置：校验路径与超时 → 先落盘 `config.json` → 更新内存，立即对后续新实例生效。
+    pub async fn update_launch_settings(
+        &self,
+        executable: Option<String>,
+        startup_timeout_secs: Option<u64>,
+    ) -> Result<BrowserLaunchSettings, String> {
+        let next_exe = match executable {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    String::new()
+                } else {
+                    let expanded = core::config::expand_home(trimmed);
+                    let text = expanded.display().to_string();
+                    cdp::resolve_executable(Some(&text))?;
+                    text
+                }
+            }
+            None => self.executable_setting.read().await.clone(),
+        };
+        let next_timeout = match startup_timeout_secs {
+            Some(secs) => {
+                if !(5..=300).contains(&secs) {
+                    return Err("启动等待超时必须在 5 到 300 秒之间".to_string());
+                }
+                secs
+            }
+            None => self.startup_timeout.read().await.as_secs(),
+        };
+        {
+            let persist = self.config_persist.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(cb) = persist {
+                cb(&next_exe, next_timeout)?;
+            }
+        }
+        *self.executable_setting.write().await = next_exe;
+        *self.startup_timeout.write().await = Duration::from_secs(next_timeout);
+        Ok(self.launch_settings().await)
+    }
+
+    /// 弹出原生文件选择框挑浏览器 exe；不自动保存，返回路径供前端回填输入框。
+    pub async fn pick_executable(&self) -> Result<Option<String>, String> {
+        let picker = self.file_picker.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(picker) = picker else {
+            return Err("当前环境不支持原生文件选择，请直接在输入框填写可执行文件绝对路径".to_string());
+        };
+        Ok(picker().await)
     }
 
     /// 注册浏览器工具调用事件上报器（宿主用于把浏览器调用显示为会话内工具卡）。
@@ -587,6 +689,8 @@ impl BrowserManager {
                 browser: None,
                 handler_task: None,
                 pid: None,
+                child: None,
+                job: None,
             }),
             tabs: Mutex::new(Vec::new()),
             refs: Mutex::new(HashMap::new()),
@@ -619,7 +723,12 @@ impl BrowserManager {
         instance: &Arc<Instance>,
         url: String,
     ) -> Result<(), String> {
-        let executable = cdp::resolve_executable(self.options.executable.as_deref())?;
+        let executable = {
+            let setting = self.executable_setting.read().await;
+            let trimmed = setting.trim();
+            cdp::resolve_executable(if trimmed.is_empty() { None } else { Some(trimmed) })?
+        };
+        let startup_timeout = *self.startup_timeout.read().await;
         make_private_dir(&instance.profile_dir)?;
         cdp::register_pkcs11(&instance.profile_dir, &self.options.pkcs11_modules).await;
         // 清理上次遗留的 DevToolsActivePort，避免读到旧端口。
@@ -629,35 +738,51 @@ impl BrowserManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let headless = instance.headless.load(Ordering::SeqCst) || mode == WindowMode::Embedded;
+        // 先收掉可能残留的上一代子进程（如 CDP 断开但进程未退）。
+        let (old_child, old_job) = {
+            let mut guard = instance.cdp.lock().await;
+            (guard.child.take(), guard.job.take())
+        };
+        if let Some(mut old_child) = old_child {
+            core::process::kill_tree(&mut old_child, old_job.as_ref()).await;
+        }
+        drop(old_job);
+
         let mut child = cdp::spawn_chrome(&executable, &instance.profile_dir, headless, &url)?;
+        let job = core::process::TreeJob::attach(&child);
         let pid = child.id();
-        let port =
-            match cdp::wait_devtools_port(&instance.profile_dir, Duration::from_secs(15)).await {
-                Ok(port) => port,
-                Err(error) => {
-                    let _ = child.kill().await;
-                    return Err(error);
-                }
-            };
+        let port = match cdp::wait_devtools_port(&instance.profile_dir, startup_timeout).await {
+            Ok(port) => port,
+            Err(error) => {
+                core::process::kill_tree(&mut child, job.as_ref()).await;
+                return Err(error);
+            }
+        };
         let ws_url = match cdp::fetch_ws_url(port).await {
             Ok(ws_url) => ws_url,
             Err(error) => {
-                let _ = child.kill().await;
+                core::process::kill_tree(&mut child, job.as_ref()).await;
                 return Err(error);
             }
         };
         let (browser, mut handler) = match Browser::connect(ws_url).await {
             Ok(pair) => pair,
             Err(error) => {
-                let _ = child.kill().await;
+                core::process::kill_tree(&mut child, job.as_ref()).await;
                 return Err(format!("连 CDP 失败：{error}"));
             }
         };
+        // 存活以 CDP 连接断开为准：兼容「启动器拉起真实浏览器子进程后自己先退出」的浏览器外壳，
+        // 不再用 child.wait() 判定 running=false（避免误判已退出又重拉新进程）。
+        let weak_for_exit = Arc::downgrade(instance);
         let handler_task = tokio::spawn(async move {
             use futures::StreamExt;
             while let Some(_event) = handler.next().await {}
+            if let Some(inst) = weak_for_exit.upgrade() {
+                inst.running.store(false, Ordering::SeqCst);
+            }
         });
-        // 确保发现所有 target，并把子进程退出监控挂上。
+        // 确保发现所有 target。
         let _ = cdp::browser_call(
             &browser,
             "Target.setDiscoverTargets",
@@ -669,16 +794,10 @@ impl BrowserManager {
             guard.browser = Some(browser);
             guard.handler_task = Some(handler_task);
             guard.pid = pid;
+            guard.child = Some(child);
+            guard.job = job;
         }
         instance.running.store(true, Ordering::SeqCst);
-        // 监控子进程退出：退出后标记 running = false。
-        let weak = Arc::downgrade(instance);
-        tokio::spawn(async move {
-            let _ = child.wait().await;
-            if let Some(instance) = weak.upgrade() {
-                instance.running.store(false, Ordering::SeqCst);
-            }
-        });
         instance.refresh_tabs().await?;
         let tabs = instance.tabs();
         if let Some(first) = tabs.first() {
@@ -1423,7 +1542,8 @@ impl BrowserManager {
 
     /// 停进程：先 CDP `Browser.close`，再超时 kill。
     pub(crate) async fn stop_process(&self, instance: &Arc<Instance>) {
-        {
+        instance.running.store(false, Ordering::SeqCst);
+        let (child, job) = {
             let mut guard = instance.cdp.lock().await;
             if let Some(browser) = guard.browser.as_mut() {
                 let _ = tokio::time::timeout(Duration::from_secs(3), browser.close()).await;
@@ -1432,8 +1552,13 @@ impl BrowserManager {
                 task.abort();
             }
             guard.browser = None;
+            guard.pid = None;
+            (guard.child.take(), guard.job.take())
+        };
+        if let Some(mut child) = child {
+            core::process::kill_tree(&mut child, job.as_ref()).await;
         }
-        instance.running.store(false, Ordering::SeqCst);
+        drop(job);
         if let Some(task) = instance.screencast.lock().await.task.take() {
             task.abort();
         }

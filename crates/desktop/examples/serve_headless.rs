@@ -38,6 +38,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             peer_listen: Some(peer_listen),
             allow_mdns: false,
             window_manager: None,
+            browser_file_picker: None,
         },
         |ready| eprintln!("无头宿主已就绪：{}", ready.base_url),
         shutdown,

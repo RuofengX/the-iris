@@ -5,6 +5,7 @@ import type {
   AgentInfo,
   AppState,
   BrowserInstance,
+  BrowserSettings,
   BrowserTicket,
   CompactConfig,
   ContextBlockDetail,
@@ -72,7 +73,11 @@ async function request<T>(path: string, init?: RequestOptions): Promise<T> {
     if (!friendlyMessage && envelope?.error === "attempts_exhausted") {
       throw new ApiError("配对码尝试次数已用完，请重新配对。", res.status)
     }
-    throw new ApiError(envelopeError ?? `请求失败：${res.status}`, res.status)
+    const plainText = text.trim().replace(/^"|"$/g, "").trim()
+    const fallback = plainText && !plainText.startsWith("{") && !plainText.startsWith("[")
+      ? plainText.slice(0, 300)
+      : `请求失败：${res.status}`
+    throw new ApiError(envelopeError ?? fallback, res.status)
   }
   return body as T
 }
@@ -708,10 +713,36 @@ export async function getBrowserInstance(
   return normalizeInstance(inner)
 }
 
+/** GET /api/browser/settings：读浏览器启动设置（可执行文件路径与启动超时）。 */
+export function getBrowserSettings(): Promise<BrowserSettings> {
+  return request<BrowserSettings>("/api/browser/settings")
+}
+
+/** PUT /api/browser/settings：保存浏览器启动设置并立即对后续新实例生效。 */
+export function saveBrowserSettings(input: {
+  executable?: string
+  startup_timeout_secs?: number
+}): Promise<BrowserSettings> {
+  return request<BrowserSettings>("/api/browser/settings", {
+    method: "PUT",
+    body: JSON.stringify(input),
+  })
+}
+
+/** POST /api/browser/settings/pick：弹原生文件选择框挑浏览器 exe，返回绝对路径（取消为 null）。 */
+export async function pickBrowserExecutable(): Promise<string | null> {
+  const res = await request<{ path?: string | null }>("/api/browser/settings/pick", {
+    method: "POST",
+    body: "{}",
+  })
+  return typeof res?.path === "string" && res.path.trim() ? res.path : null
+}
+
 /** POST /api/browser/open：为某会话新建浏览器实例。 */
 export async function openBrowser(input: {
   conversation_id?: string
   url?: string
+  instance_id?: string
 }): Promise<BrowserInstance | null> {
   const res = await request<unknown>("/api/browser/open", {
     method: "POST",

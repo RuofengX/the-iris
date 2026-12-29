@@ -129,6 +129,7 @@ fn nonce_hex() -> String {
 /// 常驻元数据命令通道（复用同一条 `<command>` shell 进程管道）。
 pub struct PersistentChannel {
     child: Child,
+    job: Option<core::process::TreeJob>,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     family: DialectFamily,
@@ -159,6 +160,7 @@ impl PersistentChannel {
         }
 
         let mut child = spawn_process(argv, true)?;
+        let job = core::process::TreeJob::attach(&child);
         // spawn_process 默认 stderr piped；元数据脚本内部已 2>&1 合并到 stdout，另起排空防管道满。
         if let Some(mut stderr) = child.stderr.take() {
             tokio::spawn(async move {
@@ -174,6 +176,7 @@ impl PersistentChannel {
         let stdout = BufReader::new(child.stdout.take().ok_or("常驻子进程缺少 stdout")?);
         let mut ch = Self {
             child,
+            job,
             stdin,
             stdout,
             family,
@@ -279,10 +282,10 @@ impl PersistentChannel {
         Ok(result)
     }
 
-    /// 关闭常驻通道（杀本地进程）。
+    /// 关闭常驻通道（杀本地进程及其进程树，Windows 下用 Job Object 不拉 taskkill）。
     pub async fn close(mut self) {
         let _ = self.stdin.shutdown().await;
-        kill_local_child(&mut self.child).await;
+        core::process::kill_tree(&mut self.child, self.job.as_ref()).await;
     }
 }
 

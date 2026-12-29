@@ -37,6 +37,8 @@ pub fn router(manager: &Arc<BrowserManager>) -> Router {
         .route("/mcp", any(handle_mcp))
         .route("/instances", get(list_instances))
         .route("/open", post(open_instance))
+        .route("/settings", get(get_settings).put(put_settings))
+        .route("/settings/pick", post(pick_executable))
         .route("/instances/{instance_id}", get(get_instance))
         .route("/instances/{instance_id}/tabs", post(create_tab))
         .route(
@@ -269,6 +271,50 @@ struct OpenRequest {
     headless: Option<bool>,
     #[serde(default)]
     display: Option<String>,
+    #[serde(default)]
+    instance_id: Option<String>,
+}
+
+async fn get_settings(State(state): State<Arc<AppState>>) -> Response {
+    Json(serde_json::to_value(state.manager.launch_settings().await).unwrap_or_default())
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SettingsRequest {
+    #[serde(default)]
+    executable: Option<String>,
+    #[serde(default)]
+    startup_timeout_secs: Option<u64>,
+}
+
+async fn put_settings(
+    State(state): State<Arc<AppState>>,
+    body: Result<Json<SettingsRequest>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(req)) = body else {
+        return settings_error(StatusCode::BAD_REQUEST, "请求体必须是 JSON 对象".to_string());
+    };
+    match state
+        .manager
+        .update_launch_settings(req.executable, req.startup_timeout_secs)
+        .await
+    {
+        Ok(settings) => Json(serde_json::to_value(settings).unwrap_or_default()).into_response(),
+        Err(message) => settings_error(StatusCode::BAD_REQUEST, message),
+    }
+}
+
+async fn pick_executable(State(state): State<Arc<AppState>>) -> Response {
+    match state.manager.pick_executable().await {
+        Ok(path) => Json(json!({ "path": path })).into_response(),
+        Err(message) => settings_error(StatusCode::NOT_IMPLEMENTED, message),
+    }
+}
+
+fn settings_error(status: StatusCode, message: String) -> Response {
+    (status, axum::Json(json!({ "error": message }))).into_response()
 }
 
 async fn open_instance(
@@ -300,7 +346,7 @@ async fn open_instance(
             body.url.as_deref(),
             body.headless,
             display,
-            None,
+            body.instance_id.as_deref(),
         )
         .await
     {
@@ -856,5 +902,125 @@ mod input_tests {
             serde_json::from_value::<InputBody>(c)
                 .expect("前端输入 payload 必须能被 InputBody 反序列化");
         }
+    }
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use std::sync::{Arc, Mutex};
+
+    use axum::http::{Method, Request, StatusCode};
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::browser::{BrowserOptions, BrowserScopeResolver};
+
+    struct DummyResolver;
+    impl BrowserScopeResolver for DummyResolver {
+        fn resolve(&self, _: &str) -> Option<crate::browser::BrowserScopeInfo> {
+            None
+        }
+    }
+
+    async fn call(
+        app: &axum::Router,
+        method: Method,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("Host", "127.0.0.1");
+        let req = if let Some(b) = body {
+            builder = builder.header("content-type", "application/json");
+            builder.body(axum::body::Body::from(b.to_string())).unwrap()
+        } else {
+            builder.body(axum::body::Body::empty()).unwrap()
+        };
+        let res = app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        (status, serde_json::from_str(&text).unwrap_or_else(|_| json!(text)))
+    }
+
+    #[tokio::test]
+    async fn 浏览器设置读写校验与文件选择路由() {
+        let dir = std::env::temp_dir().join(format!("iris-browser-settings-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let manager = Arc::new(BrowserManager::new(
+            BrowserOptions::new(&dir),
+            Arc::new(DummyResolver),
+            None,
+        ));
+        let persisted = Arc::new(Mutex::new(Vec::<(String, u64)>::new()));
+        {
+            let persisted = Arc::clone(&persisted);
+            manager.set_config_persist(Arc::new(move |exe, secs| {
+                persisted.lock().unwrap().push((exe.to_string(), secs));
+                Ok(())
+            }));
+        }
+        let app = router(&manager);
+
+        let (status, default_cfg) = call(&app, Method::GET, "/settings", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(default_cfg["executable"], "");
+        assert_eq!(default_cfg["startup_timeout_secs"], 60);
+
+        // 不存在的绝对路径：400 带中文错误信封，且不落盘不改内存。
+        let (status, bad) = call(
+            &app,
+            Method::PUT,
+            "/settings",
+            Some(json!({ "executable": "/nonexistent/iris-browser-nope.exe" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(bad["error"].as_str().is_some_and(|s| !s.is_empty()), "实得 {bad}");
+        assert!(persisted.lock().unwrap().is_empty());
+
+        // 超时超出 5..=300 范围拒绝。
+        let (status, _) = call(
+            &app,
+            Method::PUT,
+            "/settings",
+            Some(json!({ "startup_timeout_secs": 1 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(persisted.lock().unwrap().is_empty());
+
+        // 合法路径（当前测试可执行文件）：保存并更新内存。
+        let exe = std::env::current_exe().unwrap();
+        let exe_str = exe.display().to_string();
+        let (status, saved) = call(
+            &app,
+            Method::PUT,
+            "/settings",
+            Some(json!({ "executable": exe_str, "startup_timeout_secs": 90 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "保存应成功：{saved}");
+        assert_eq!(saved["executable"], exe_str);
+        assert_eq!(saved["startup_timeout_secs"], 90);
+        assert_eq!(persisted.lock().unwrap().as_slice(), &[(exe_str.clone(), 90)]);
+
+        // 无原生选择器时返回 501 中文错误信封。
+        let (status, pick_err) = call(&app, Method::POST, "/settings/pick", Some(json!({}))).await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+        assert!(pick_err["error"].as_str().is_some());
+
+        // 注入选择器后返回用户挑好的路径。
+        manager.set_file_picker(Arc::new(|| {
+            Box::pin(async { Some("C:\\Tools\\SafeBrowser.exe".to_string()) })
+        }));
+        let (status, picked) = call(&app, Method::POST, "/settings/pick", Some(json!({}))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(picked["path"], "C:\\Tools\\SafeBrowser.exe");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

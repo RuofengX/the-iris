@@ -2,7 +2,7 @@
 //!
 //! - `local_fs_*` 直接用 `core::dir_ops`（目录 FD + openat2）作用在工作目录根；
 //! - `local_shell`：Linux 在 Landlock 限制下跑 `/bin/bash`；macOS/其他 Unix 跑本地
-//!   bash/sh；Windows 跑 PowerShell（非 Landlock 环境，权限由策略审批控制）。
+//!   bash/sh；Windows 复用 `boxes` 常驻 PowerShell 通道池，不为每条命令新建进程。
 //!
 //! 这些工具按策略集逐条 `allow / ask / deny`，默认 `standard` 下是 `ask`。
 
@@ -12,20 +12,155 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 /// 本机工作目录的根。
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LocalTools {
     /// `workspace/` 根（`local_fs_*` 的边界、`local_shell` 的 cwd）。
     pub root: PathBuf,
+    /// Windows 下复用的空闲 PowerShell 常驻通道（取还时短暂加锁，执行期间不持锁）。
+    #[cfg(windows)]
+    ps_pool: std::sync::Arc<tokio::sync::Mutex<Vec<boxes::channel::PersistentChannel>>>,
+}
+
+impl std::fmt::Debug for LocalTools {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalTools")
+            .field("root", &self.root)
+            .finish()
+    }
 }
 
 impl LocalTools {
     pub fn new(root: PathBuf) -> Self {
         let _ = std::fs::create_dir_all(&root);
-        Self { root }
+        Self {
+            root,
+            #[cfg(windows)]
+            ps_pool: std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new())),
+        }
     }
 
-    /// `local_shell`：在 Landlock 限制下执行命令，返回退出码与合并输出。
+    /// `local_shell`：执行本机命令，返回退出码与合并输出。
     pub async fn shell(
+        &self,
+        command: &str,
+        timeout_secs: u64,
+        cancel: Option<core::Cancel>,
+    ) -> Result<String, String> {
+        #[cfg(windows)]
+        {
+            return self.shell_powershell(command, timeout_secs, cancel).await;
+        }
+        #[cfg(unix)]
+        {
+            self.shell_unix(command, timeout_secs, cancel).await
+        }
+    }
+
+    #[cfg(windows)]
+    async fn shell_powershell(
+        &self,
+        command: &str,
+        timeout_secs: u64,
+        cancel: Option<core::Cancel>,
+    ) -> Result<String, String> {
+        use boxes::channel::PersistentChannel;
+        use boxes::probe::{DialectFamily, ProbeCache};
+
+        // 从空闲池取一条还活着且不太久没用的通道；没有才启动新 PowerShell。
+        let mut channel = {
+            let mut pool = self.ps_pool.lock().await;
+            let mut picked = None;
+            while let Some(ch) = pool.pop() {
+                if ch.idle_secs() > 300 {
+                    tokio::spawn(ch.close());
+                    continue;
+                }
+                picked = Some(ch);
+                break;
+            }
+            picked
+        };
+        if channel.is_none() {
+            let cache = ProbeCache {
+                base: vec!["powershell".to_string()],
+                family: DialectFamily::PowerShell,
+                shell_name: "powershell".to_string(),
+                dialect_label: "PowerShell".to_string(),
+                os: "windows".to_string(),
+                arch: std::env::consts::ARCH.to_string(),
+                shell_bin: "powershell".to_string(),
+                work_root: self.root.display().to_string(),
+                home: std::env::var("USERPROFILE").unwrap_or_default(),
+                temp_dir: std::env::var("TEMP").unwrap_or_default(),
+                join_escape: false,
+            };
+            channel = Some(
+                PersistentChannel::open(&cache)
+                    .await
+                    .map_err(|error| format!("启动常驻 PowerShell 失败: {error}"))?,
+            );
+        }
+        let mut ch = channel.expect("已确认通道存在");
+
+        let root_lit = format!("'{}'", self.root.display().to_string().replace('\'', "''"));
+        // run_meta 默认设 ErrorActionPreference=Stop，这里改回 Continue 保持与旧 `-Command` 一致的容错行为。
+        let script = format!(
+            "$ErrorActionPreference = 'Continue'; $ProgressPreference = 'SilentlyContinue'; Set-Location -LiteralPath {root_lit};\n{command}"
+        );
+        let timeout_dur = Duration::from_secs(timeout_secs.max(1));
+        let cancelled = async {
+            match &cancel {
+                Some(token) => token.cancelled().await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        enum RunEnd {
+            Done(Result<(String, i32), String>),
+            Cancelled,
+        }
+        let end = {
+            tokio::pin!(cancelled);
+            tokio::select! {
+                biased;
+                _ = &mut cancelled => RunEnd::Cancelled,
+                res = ch.run_meta(&script, timeout_dur) => RunEnd::Done(res),
+            }
+        };
+
+        match end {
+            RunEnd::Done(Ok((output, code))) => {
+                let mut pool = self.ps_pool.lock().await;
+                if pool.len() < 4 {
+                    pool.push(ch);
+                } else {
+                    drop(pool);
+                    tokio::spawn(ch.close());
+                }
+                let output = truncate_text(&output, 64 * 1024);
+                Ok(json!({
+                    "exit_code": code,
+                    "output": output,
+                })
+                .to_string())
+            }
+            RunEnd::Done(Err(error)) => {
+                // 超时或通道出错后管道状态不可信，直接关闭这条 PowerShell，下次按需重开。
+                tokio::spawn(ch.close());
+                if error.contains("超时") && timeout_secs > 0 {
+                    Err(format!("命令超过 {timeout_secs} 秒未结束（已终止进程）"))
+                } else {
+                    Err(format!("执行命令失败: {error}"))
+                }
+            }
+            RunEnd::Cancelled => {
+                tokio::spawn(ch.close());
+                Err("已取消".to_string())
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    async fn shell_unix(
         &self,
         command: &str,
         timeout_secs: u64,
@@ -60,12 +195,6 @@ impl LocalTools {
             c.arg("-c").arg(command);
             c
         };
-        #[cfg(windows)]
-        let mut cmd = {
-            let mut c = core::process::silent_tokio_command("powershell");
-            c.arg("-NoProfile").arg("-Command").arg(command);
-            c
-        };
         cmd.current_dir(&root)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
@@ -75,23 +204,8 @@ impl LocalTools {
                 "PATH",
                 std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string()),
             );
-        #[cfg(not(windows))]
         cmd.env("HOME", std::env::var("HOME").unwrap_or_default())
             .env("TERM", "dumb");
-        #[cfg(windows)]
-        {
-            cmd.env(
-                "USERPROFILE",
-                std::env::var("USERPROFILE").unwrap_or_default(),
-            )
-            .env("TEMP", std::env::var("TEMP").unwrap_or_default())
-            .env("TMP", std::env::var("TMP").unwrap_or_default())
-            .env(
-                "SystemRoot",
-                std::env::var("SystemRoot").unwrap_or_default(),
-            )
-            .env("ComSpec", std::env::var("ComSpec").unwrap_or_default());
-        }
         #[cfg(unix)]
         cmd.process_group(0);
         let mut child = cmd
@@ -382,22 +496,13 @@ pub fn option_value(value: Option<usize>) -> Value {
     }
 }
 
+#[cfg(unix)]
 async fn kill_and_reap(child: &mut tokio::process::Child) {
-    #[cfg(unix)]
     if let Some(pid) = child.id()
         && pid > 0
         && let Some(raw) = rustix::process::Pid::from_raw(pid as i32)
     {
         let _ = rustix::process::kill_process_group(raw, rustix::process::Signal::KILL);
-    }
-    #[cfg(windows)]
-    if let Some(pid) = child.id() {
-        let _ = core::process::silent_tokio_command("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .await;
     }
     let _ = child.start_kill();
     let _ = child.wait().await;
