@@ -86,8 +86,10 @@ metadata:
    - 若不为空且用户**没有要求改 CI**：把 workflow 改动从本次推送剔除（如
      `git checkout origin/master -- .github/workflows/` 后整理提交；本地中间 commit 仍含改动时
      用第 3 步的单提交方式压平，确保相对 `origin/master` 的 workflow diff 为空），并告诉用户这部分未推。
-   - 若用户**明确要求改 CI workflow**：说明需要带 `workflow` scope 的凭证；优先请用户确认是否改用
-     有权限的登录，不要擅自拉用户走复杂的后台浏览器授权脚本（用户明确要求过「直接推、不要额外改动」时按上面剔除方式处理）。
+   - 若用户**明确要求改 CI workflow**：用官方命令一劳永逸补上 scope——在 tmux 里带代理运行
+     `tmux new-session -d -s gh-wf -e HTTPS_PROXY=http://127.0.0.1:7890 -e HTTP_PROXY=http://127.0.0.1:7890 "gh auth refresh -h github.com -s workflow; sleep 3600"`
+     （不带管道 `tee`、给足 keyring 读取时间），capture-pane 取出一次性授权码交给用户在浏览器确认；
+     gh 会自动换取新 token 并写回原 keyring，此后 `gh auth git-credential` 自动生效，推送不再被拒。
 7. **推送前核对远端与分支保护**（尽量用带代理与超时的只读命令；gh 失败不阻塞基本核对）：
    - `git remote get-url origin` 确认是 `https://github.com/RuofengX/the-iris.git`。
    - 可选核对默认分支/保护规则（加代理与 timeout）：
